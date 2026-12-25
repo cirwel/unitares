@@ -59,6 +59,7 @@ from agents.github_observer.events import (
     repo_key,
     review_events,
     run_belongs_to_pr,
+    slot_start_times_by_head,
     trusted_pr_author,
 )
 from agents.github_observer.outcomes import (
@@ -531,8 +532,11 @@ def collect_pr_events(
             continue
         eff_end = c_dt + claim_window
         for _later_sid, later_dt, later_excerpt in scoped_checkins[idx + 1 :]:
-            if is_success_claim(later_excerpt, claim_pattern=claim_pattern) or is_claim_correction(
-                later_excerpt, correction_pattern=correction_pattern
+            if is_success_claim(later_excerpt, claim_pattern=claim_pattern) or (
+                is_claim_correction(later_excerpt, correction_pattern=correction_pattern)
+                and not is_success_claim(
+                    later_excerpt, claim_pattern=claim_pattern, allow_truncated=True
+                )
             ):
                 if later_dt < eff_end:
                     eff_end = later_dt
@@ -742,6 +746,9 @@ def collect_pr_events(
         )
         pending_shas = frozenset(pending_by_head)
         starts = head_start_times(pr, runs, all_checks, pr_commit_shas=shas)
+        slot_starts = slot_start_times_by_head(
+            pr, runs, all_checks, pr_commit_shas=shas, skipped_checks=skipped_checks
+        )
         claim_ev, claim_records = claim_checked_events(
             repo,
             pr,
@@ -756,6 +763,7 @@ def collect_pr_events(
             unreadable_head_shas=unreadable_shas,
             run_events_by_id=run_events_by_id,
             head_first_seen=starts,
+            slot_started_by_head=slot_starts,
             settled_claim=lambda ckey: settled_claim(ckey) or seen(f"{ckey}:open"),
             settled_claim_keys=settled_out,
             now=now,

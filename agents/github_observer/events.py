@@ -431,7 +431,7 @@ _INTRANSITIVE_TAIL = (
     r"and|or|but|so|locally|now|again|cleanly|here|too|yet|already|"
     r"on|in|at|with|without|under|after|before|across|from|"
     r"for\s+(?:pr|merge|review|now)|[—–-]"
-    r")(?:\b|$))"
+    r")(?![\w\u2026]))"
 )
 _INTRANSITIVE_FAILURE_TAIL = (
     r"(?=$|[.,;:!?\)\]]|\s*\(|\s+(?:"
@@ -439,7 +439,7 @@ _INTRANSITIVE_FAILURE_TAIL = (
     r"here|too|intermittently|consistently|"
     r"on|in|at|with|without|under|after|before|during|across|from|due\s+to|"
     r"for\s+(?:pr|me|this|all|now)|[—–-]"
-    r")(?:\b|$))"
+    r")(?![\w\u2026]))"
 )
 _TOPIC_PREFIX_TAIL_RE = re.compile(
     r"\b(?:for|of|about|around|covering|handling|testing|verifying|checking|exercising|"
@@ -460,7 +460,8 @@ DEFAULT_CLAIM_PATTERN = re.compile(
     rf"|\b{_SUBJECT_WORDS}\b(?![^,;!\n.]{{0,35}}?\bthat\s+pass(?:es)?\b)[^,;!\n.]{{0,35}}?\bpass(?:es)?{_INTRANSITIVE_TAIL}"
     rf"|\b{_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;!\n.]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_PASS_ADJS}{_INTRANSITIVE_TAIL}"
     rf"|\b(?:all\s+)?(?:passing|green)\s+{_SUBJECT_WORDS}{_INTRANSITIVE_TAIL}"
-    rf"|\ball\s+(?:checks?\s+|tests?\s+|ci\s+)?(?:green|passing){_INTRANSITIVE_TAIL}"
+    rf"|(?<!\bwe\s)(?<!\bthey\s)(?<!\byou\s)\ball\s+(?:checks?\s+|tests?\s+|test\s+suites?\s+|suites?\s+|ci\s+)?(?:green|passing|pass(?:ed)?){_INTRANSITIVE_TAIL}"
+    rf"|(?:^|(?<=[\s(\[,]))([1-9]\d*)\s*(?:/|\bof\b|\bout\s+of\b)\s*\1\s+(?:(?:{_SUBJECT_WORDS})\s+)?(?:pass(?:ed|ing)?|green|succeed(?:ed)?){_INTRANSITIVE_TAIL}"
     rf"|\b\d+\s+passed\s*,\s*(?:0|zero)\s+failed\b"
     rf"|\b(?:0|zero|no)\s+(?:(?:test|ci|check|build|lint|suite|pytest|vitest|pipeline)s?\s+(?:failures?|errors?)|failing\s+{_SUBJECT_WORDS})\b"
     rf"|\bready\s+(?:to\s+merge|for\s+merge|for\s+review|to\s+ship|to\s+land)\b)",
@@ -532,12 +533,11 @@ _NONZERO_FAILURE_COUNT_RE = (
 DEFAULT_CORRECTION_PATTERN = re.compile(
     rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?(?<!\bfor\s)(?<!\bof\s)(?<!\babout\s)\b{_FINITE_FAILURE_VERBS}{_INTRANSITIVE_FAILURE_TAIL}"
     rf"|\b{_CORRECTION_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;!\n.]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_FAILURE_ADJS}{_INTRANSITIVE_FAILURE_TAIL}"
-    rf"|\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?\b{_CORRECTION_TRIAGE_VERBS}\b"
     rf"|\b{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}\b"
-    rf"|\b{_CORRECTION_TRIAGE_VERBS}\b[^,;!\n.]{{0,35}}?\b{_CORRECTION_SUBJECT_WORDS}\b"
-    rf"|\b{_CORRECTION_REPAIR_VERBS}\b[^,;!\n.]{{0,35}}?\b(?:"
+    rf"|\b(?:{_CORRECTION_REPAIR_VERBS}|{_CORRECTION_TRIAGE_VERBS})\b[^,;!\n.]{{0,35}}?\b(?:"
     rf"{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}"
     rf"|{_CORRECTION_SUBJECT_WORDS}\s+{_CORRECTION_FAILURE_NOUNS}"
+    rf"|{_CORRECTION_FAILURE_NOUNS}\s+(?:in|on|under|from|during)\s+(?:the\s+)?{_CORRECTION_SUBJECT_WORDS}"
     rf")\b"
     rf"|{_NONZERO_FAILURE_COUNT_RE}"
     rf"|{_EXPLICIT_RETRACTION_PATTERN.pattern})",
@@ -568,9 +568,15 @@ _ZERO_FAILURE_RE = re.compile(
     re.IGNORECASE,
 )
 _BENIGN_ZERO_RE = re.compile(
-    r"\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
+    r"(?:\b(?:0|zero|no|without)\s+(?:\w+\s+){0,2}"
     r"(?:fail(?:ed|s|ing|ure|ures)?|errors?|broken|red|skipped|warnings?|deselected|xfailed|"
-    r"regressions?|issues?|blockers?|nits?|problems?)\b",
+    r"regressions?|issues?|blockers?|nits?|problems?)\b"
+    r"|\bno\s+wonder\b)",
+    re.IGNORECASE,
+)
+_FAILURE_NEGATION_RESET_RE = re.compile(
+    r"(?::|\b(?:why|how|where|because|since)\b"
+    r"|\b(?:not|n['\u2019]t)\s+(?:realize|notice)(?:\s+that)?\b)",
     re.IGNORECASE,
 )
 _FIXED_FAILURE_RE = re.compile(
@@ -735,9 +741,32 @@ def is_agent_authored_checkin(entry: Mapping[str, Any], agent_uuid: str) -> bool
     )
 
 
+def is_truncated_excerpt(excerpt: str | None) -> bool:
+    """Whether ``report_excerpt`` ends with ``make_report_excerpt``'s ``…`` cutoff marker."""
+    return isinstance(excerpt, str) and excerpt.rstrip().endswith("\u2026")
+
+
 def _negation_tail_prefix(prefix: str) -> str:
     """Four-word negation prefix before a match, resetting across non-list commas."""
     cleaned = _BENIGN_ZERO_RE.sub(" ", prefix)
+    if "," in cleaned and not _LIST_CONJ_AFTER_COMMA_RE.search(cleaned):
+        cleaned = cleaned.rsplit(",", 1)[-1]
+    return " ".join(cleaned.split()[-4:])
+
+
+def _failure_negation_tail_prefix(prefix: str) -> str:
+    """Four-word negation prefix before a failure/correction match.
+
+    Resets across non-list commas and factive subordinate clause boundaries
+    (e.g. ``"Not sure why CI failed"``, ``"No idea why the smoke job failed"``)
+    so a matrix negation on ``sure`` or ``idea`` never cancels an admitted failure.
+    """
+    cleaned = _BENIGN_ZERO_RE.sub(" ", prefix)
+    last_reset: re.Match[str] | None = None
+    for m in _FAILURE_NEGATION_RESET_RE.finditer(cleaned):
+        last_reset = m
+    if last_reset is not None:
+        cleaned = cleaned[last_reset.end() :]
     if "," in cleaned and not _LIST_CONJ_AFTER_COMMA_RE.search(cleaned):
         cleaned = cleaned.rsplit(",", 1)[-1]
     return " ".join(cleaned.split()[-4:])
@@ -763,7 +792,7 @@ def _clause_has_active_failure(clause: str) -> bool:
         p_prefix = cleaned[: p_match.start()]
         if _CORRECTION_CONDITIONAL_PREFIX_RE.search(p_prefix):
             continue
-        if _NEGATION_RE.search(_negation_tail_prefix(p_prefix)):
+        if _NEGATION_RE.search(_failure_negation_tail_prefix(p_prefix)):
             continue
         if _FIXED_FAILURE_RE.search(_local_comma_span(cleaned, p_match.start(), p_match.end())):
             continue
@@ -772,7 +801,7 @@ def _clause_has_active_failure(clause: str) -> bool:
         r_prefix = cleaned[: r_match.start()]
         if _CORRECTION_CONDITIONAL_PREFIX_RE.search(r_prefix):
             continue
-        if _NEGATION_RE.search(_negation_tail_prefix(r_prefix)):
+        if _NEGATION_RE.search(_failure_negation_tail_prefix(r_prefix)):
             continue
         return True
     for match in _ACTIVE_FAILURE_RE.finditer(cleaned):
@@ -780,7 +809,7 @@ def _clause_has_active_failure(clause: str) -> bool:
         matched = match.group(0)
         if _CORRECTION_CONDITIONAL_PREFIX_RE.search(prefix):
             continue
-        tail_prefix = _negation_tail_prefix(prefix)
+        tail_prefix = _failure_negation_tail_prefix(prefix)
         if _NEGATION_RE.search(tail_prefix) or _NEGATION_RE.search(matched):
             continue
         if _PRE_FAILURE_START_RE.match(matched) and _TOPIC_PREFIX_TAIL_RE.search(prefix):
@@ -839,9 +868,18 @@ def is_success_claim(
     excerpt: str | None,
     *,
     claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
+    allow_truncated: bool = False,
 ) -> bool:
-    """Whether a check-in excerpt claims passing tests/CI/build or merge readiness."""
+    """Whether a check-in excerpt claims passing tests/CI/build or merge readiness.
+
+    Excerpts ending in ``make_report_excerpt``'s ``…`` cutoff marker have unseen
+    trailing prose that may retract or qualify an early statement, so they return
+    ``False`` unless ``allow_truncated=True`` (used only when checking that a
+    later check-in closing an open claim does not visibly re-assert success).
+    """
     if not isinstance(excerpt, str) or not excerpt.strip():
+        return False
+    if not allow_truncated and is_truncated_excerpt(excerpt):
         return False
     clause_pairs = _split_clauses_with_seps(excerpt)
     if not clause_pairs:
@@ -878,7 +916,7 @@ def _clause_has_valid_correction(clause: str, correction_pattern: re.Pattern[str
         p_prefix = cleaned[: p_match.start()]
         if _CORRECTION_CONDITIONAL_PREFIX_RE.search(p_prefix):
             continue
-        p_tail = _negation_tail_prefix(p_prefix)
+        p_tail = _failure_negation_tail_prefix(p_prefix)
         if _NEGATION_RE.search(p_tail) or _CORRECTION_HYPOTHETICAL_RE.search(p_tail):
             continue
         return True
@@ -887,7 +925,7 @@ def _clause_has_valid_correction(clause: str, correction_pattern: re.Pattern[str
         matched = match.group(0)
         if _CORRECTION_CONDITIONAL_PREFIX_RE.search(prefix):
             continue
-        tail_prefix = _negation_tail_prefix(prefix)
+        tail_prefix = _failure_negation_tail_prefix(prefix)
         if _NEGATION_RE.search(tail_prefix):
             continue
         is_retraction = bool(_EXPLICIT_RETRACTION_PATTERN.fullmatch(matched))
@@ -1112,6 +1150,9 @@ def pending_ci_runs_by_head(
             by_head.setdefault(r_sha, []).append(
                 {
                     "slot": ("actions", str(run.get("name") or ""), str(run.get("event") or "")),
+                    "registered_at": parse_iso_utc(
+                        run.get("created_at") or run.get("run_started_at")
+                    ),
                     "started_at": parse_iso_utc(
                         run.get("run_started_at") or run.get("created_at")
                     ),
@@ -1130,6 +1171,9 @@ def pending_ci_runs_by_head(
             by_head.setdefault(c_sha, []).append(
                 {
                     "slot": ("check", str(app or ""), str(check.get("name") or "")),
+                    "registered_at": parse_iso_utc(
+                        check.get("created_at") or check.get("started_at")
+                    ),
                     "started_at": parse_iso_utc(check.get("started_at")),
                     "attempt": 1,
                     "id": int(check["id"]) if type(check.get("id")) is int else 0,
@@ -1194,6 +1238,51 @@ def head_start_times(
     return first_seen
 
 
+def slot_start_times_by_head(
+    pr: Mapping[str, Any],
+    workflow_runs: Iterable[Mapping[str, Any]],
+    check_runs: Iterable[Mapping[str, Any]] = (),
+    *,
+    pr_commit_shas: Iterable[str],
+    skipped_checks: Iterable[str] = DEFAULT_SKIPPED_CHECKS,
+) -> dict[str, dict[tuple[str, str, str], datetime]]:
+    """Earliest registration or start timestamp per logical CI slot on each head SHA."""
+    shas = set(pr_commit_shas)
+    head_sha = (pr.get("head") or {}).get("sha")
+    if head_sha:
+        shas.add(head_sha)
+    skipped = set(skipped_checks)
+    by_head: dict[str, dict[tuple[str, str, str], datetime]] = {}
+    for run in workflow_runs:
+        if not run_belongs_to_pr(run, pr, shas) or run.get("name") in skipped:
+            continue
+        r_sha = run.get("head_sha")
+        if not isinstance(r_sha, str) or not r_sha:
+            continue
+        slot = ("actions", str(run.get("name") or ""), str(run.get("event") or ""))
+        for key in ("created_at", "run_started_at"):
+            ts = parse_iso_utc(run.get(key))
+            if ts is not None:
+                head_slots = by_head.setdefault(r_sha, {})
+                if slot not in head_slots or ts < head_slots[slot]:
+                    head_slots[slot] = ts
+    for check in check_runs:
+        app = (check.get("app") or {}).get("slug")
+        if app == ACTIONS_APP_SLUG or check.get("name") in skipped:
+            continue
+        c_sha = check.get("head_sha")
+        if not isinstance(c_sha, str) or c_sha not in shas:
+            continue
+        slot = ("check", str(app or ""), str(check.get("name") or ""))
+        for key in ("created_at", "started_at"):
+            ts = parse_iso_utc(check.get(key))
+            if ts is not None:
+                head_slots = by_head.setdefault(c_sha, {})
+                if slot not in head_slots or ts < head_slots[slot]:
+                    head_slots[slot] = ts
+    return by_head
+
+
 def _opening_slot(ci: Mapping[str, Any]) -> tuple[str, Any]:
     """Per-run execution slot on ``paired_head`` when opening a claim.
 
@@ -1250,6 +1339,7 @@ def claim_checked_events(
     unreadable_head_shas: Collection[str] = (),
     run_events_by_id: Mapping[int, str] | None = None,
     head_first_seen: Mapping[str, datetime] | None = None,
+    slot_started_by_head: Mapping[str, Mapping[tuple[str, str, str], datetime]] | None = None,
     settled_claim: Callable[[str], bool] = lambda ckey: False,
     settled_claim_keys: set[str] | None = None,
     defer_new_claims: bool = False,
@@ -1441,8 +1531,11 @@ def claim_checked_events(
         supersede_ts: datetime | None = None
         for later in agent_checkins[idx + 1 :]:
             later_excerpt = later["_excerpt"]
-            if is_success_claim(later_excerpt, claim_pattern=claim_pattern) or is_claim_correction(
-                later_excerpt, correction_pattern=correction_pattern
+            if is_success_claim(later_excerpt, claim_pattern=claim_pattern) or (
+                is_claim_correction(later_excerpt, correction_pattern=correction_pattern)
+                and not is_success_claim(
+                    later_excerpt, claim_pattern=claim_pattern, allow_truncated=True
+                )
             ):
                 supersede_ts = later["_ts"]
                 break
@@ -1587,7 +1680,9 @@ def claim_checked_events(
                 continue
             if is_claim_correction(
                 later_c["_excerpt"], correction_pattern=correction_pattern
-            ) and not is_success_claim(later_c["_excerpt"], claim_pattern=claim_pattern):
+            ) and not is_success_claim(
+                later_c["_excerpt"], claim_pattern=claim_pattern, allow_truncated=True
+            ):
                 candidates.append(
                     (
                         later_ts,
@@ -1675,6 +1770,23 @@ def claim_checked_events(
                     str(r.get("fingerprint") or ""),
                 )
             )
+            slot_registered_at: dict[tuple[str, str, str], datetime] = dict(
+                (slot_started_by_head or {}).get(cand_head, {})
+            )
+            for ci in on_head:
+                slot = _closure_slot(ci, run_events_by_id)
+                for ts_key in ("created_at", "run_started_at", "started_at"):
+                    reg_dt = parse_iso_utc(ci.get(ts_key))
+                    if reg_dt is not None:
+                        if slot not in slot_registered_at or reg_dt < slot_registered_at[slot]:
+                            slot_registered_at[slot] = reg_dt
+            for p_run in pending_on_head:
+                p_slot = p_run.get("slot")
+                p_reg = p_run.get("registered_at") or p_run.get("started_at")
+                if isinstance(p_slot, tuple) and isinstance(p_reg, datetime):
+                    if p_slot not in slot_registered_at or p_reg < slot_registered_at[p_slot]:
+                        slot_registered_at[p_slot] = p_reg
+
             all_slots_on_head = {_closure_slot(ci, run_events_by_id) for ci in on_head}
             state_by_slot: dict[tuple[str, str, str], dict[str, Any]] = {}
             idx_ci = 0
@@ -1697,13 +1809,25 @@ def claim_checked_events(
                         state_by_slot[slot] = ci
                     idx_ci += 1
 
-                if len(state_by_slot) < len(all_slots_on_head):
+                relevant_slots = {
+                    s
+                    for s in all_slots_on_head
+                    if (reg := slot_registered_at.get(s)) is None or reg <= step_ts
+                }
+                if not relevant_slots.issubset(state_by_slot):
                     continue
                 blocked_by_pending = False
                 for p_run in pending_on_head:
                     p_slot = p_run.get("slot")
                     done = state_by_slot.get(p_slot) if isinstance(p_slot, tuple) else None
+                    p_reg = (
+                        slot_registered_at.get(p_slot)
+                        if isinstance(p_slot, tuple)
+                        else None
+                    ) or p_run.get("registered_at") or p_run.get("started_at")
                     if done is None:
+                        if isinstance(p_reg, datetime) and p_reg > step_ts:
+                            continue
                         blocked_by_pending = True
                         break
                     p_start = p_run.get("started_at")
