@@ -91,6 +91,11 @@ async def http_agent_history(request):
             inst_id = r.get("instrument_id") if "instrument_id" in r else (
                 raw_inst.get("id") if isinstance(raw_inst, dict) else None
             )
+            eff_inst_id = (
+                r.get("effective_instrument_id")
+                if "effective_instrument_id" in r
+                else inst_id
+            )
             point = {
                 "t": r["recorded_at"].isoformat(),
                 "E": r["e"], "I": r["i"], "S": r["s_entropy"], "V": r["v"],
@@ -114,6 +119,7 @@ async def http_agent_history(request):
                 "telemetry_available": bool(r["telemetry_available"]),
                 "telemetry": telemetry_summary,
                 "instrument_id": inst_id,
+                "effective_instrument_id": eff_inst_id,
                 "axis_readings": axis_readings,
                 "stated_confidence": stated_traces[index],
                 # Response-local source runs over unsampled history. Consumers
@@ -496,6 +502,11 @@ def _unsampled_prev_point_projection(
         ),
         "telemetry_available": bool(sql_prev.get("telemetry_available")),
         "instrument_id": sql_prev.get("instrument_id"),
+        "effective_instrument_id": (
+            sql_prev.get("effective_instrument_id")
+            if "effective_instrument_id" in sql_prev
+            else sql_prev.get("instrument_id")
+        ),
         "telemetry": {
             "primary_source": prev_primary,
             "measurement_source": prev_meas,
@@ -543,17 +554,29 @@ def _transition_inflection_between(
             "to": f"{curr_primary}/{curr_meas}",
         }
 
-    prev_inst = prev_point.get("instrument_id")
-    curr_inst = curr_point.get("instrument_id")
+    prev_inst = (
+        prev_point.get("effective_instrument_id")
+        if "effective_instrument_id" in prev_point
+        else prev_point.get("instrument_id")
+    )
+    curr_raw_inst = curr_point.get("instrument_id")
+    curr_eff_inst = (
+        curr_point.get("effective_instrument_id")
+        if "effective_instrument_id" in curr_point
+        else curr_raw_inst
+    )
+    # Only emit instrument_change on a row that actually carries a new recorded
+    # stamp (never on an unstamped row itself, and never on initial NULL -> v1).
     if (
         _recorded_instrument_id(prev_inst)
-        and _recorded_instrument_id(curr_inst)
-        and prev_inst != curr_inst
+        and _recorded_instrument_id(curr_raw_inst)
+        and _recorded_instrument_id(curr_eff_inst)
+        and prev_inst != curr_eff_inst
     ):
         causes.append("instrument_change")
         detail["instrument_change"] = {
             "from": prev_inst,
-            "to": curr_inst,
+            "to": curr_eff_inst,
         }
 
     curr_terms = curr_tel.get("active_terms")
@@ -643,6 +666,8 @@ def _resolve_inflection_predecessor(
                 _has_recorded_source(prev_returned_point)
                 and _has_recorded_source(obs_prev)
             )
+            prev_tel = prev_returned_point.get("telemetry") or {}
+            obs_prev_tel = obs_prev.get("telemetry") or {}
             prev_src_run = prev_ret_d.get("source_run")
             obs_prev_src_run = curr_d.get("prev_obs_source_run")
             if (
@@ -651,12 +676,41 @@ def _resolve_inflection_predecessor(
                 and isinstance(obs_prev_src_run, int)
                 and obs_prev_src_run > prev_src_run
             ):
+                same_recorded_source = (
+                    both_sources_recorded
+                    and prev_tel.get("primary_source") == obs_prev_tel.get("primary_source")
+                    and prev_tel.get("measurement_source") == obs_prev_tel.get("measurement_source")
+                )
                 gap_causes.append(
                     "source_excursion"
-                    if both_sources_recorded
+                    if same_recorded_source
                     else "unplotted_source_transition"
                 )
                 gap_detail["source_transitions"] = obs_prev_src_run - prev_src_run
+
+            # Check effective instrument difference across skipped gap even if
+            # obs_prev itself was unstamped (e.g. skipped v2 followed by skipped NULL).
+            prev_eff_inst = (
+                prev_returned_point.get("effective_instrument_id")
+                if "effective_instrument_id" in prev_returned_point
+                else prev_returned_point.get("instrument_id")
+            )
+            obs_prev_eff_inst = (
+                obs_prev.get("effective_instrument_id")
+                if "effective_instrument_id" in obs_prev
+                else obs_prev.get("instrument_id")
+            )
+            if (
+                "instrument_change" not in gap_causes
+                and _recorded_instrument_id(prev_eff_inst)
+                and _recorded_instrument_id(obs_prev_eff_inst)
+                and prev_eff_inst != obs_prev_eff_inst
+            ):
+                gap_causes.append("instrument_change")
+                gap_detail["instrument_change"] = {
+                    "from": prev_eff_inst,
+                    "to": obs_prev_eff_inst,
+                }
 
             prev_inst_run = prev_ret_d.get("instrument_run")
             obs_prev_inst_run = curr_d.get("prev_obs_instrument_run")
@@ -666,13 +720,14 @@ def _resolve_inflection_predecessor(
                 and isinstance(obs_prev_inst_run, int)
                 and obs_prev_inst_run > prev_inst_run
             ):
-                both_inst_recorded = (
-                    _recorded_instrument_id(prev_returned_point.get("instrument_id"))
-                    and _recorded_instrument_id(obs_prev.get("instrument_id"))
+                same_recorded_inst = (
+                    _recorded_instrument_id(prev_eff_inst)
+                    and _recorded_instrument_id(obs_prev_eff_inst)
+                    and prev_eff_inst == obs_prev_eff_inst
                 )
                 gap_causes.append(
                     "instrument_excursion"
-                    if both_inst_recorded
+                    if same_recorded_inst
                     else "unplotted_instrument_transition"
                 )
                 gap_detail["instrument_transitions"] = obs_prev_inst_run - prev_inst_run
@@ -685,16 +740,20 @@ def _resolve_inflection_predecessor(
                 and isinstance(obs_prev_comp_run, int)
                 and obs_prev_comp_run > prev_comp_run
             ):
-                prev_terms = (prev_returned_point.get("telemetry") or {}).get("active_terms")
-                obs_prev_terms = (obs_prev.get("telemetry") or {}).get("active_terms")
-                both_terms_recorded = (
+                prev_terms = prev_tel.get("active_terms")
+                obs_prev_terms = obs_prev_tel.get("active_terms")
+                same_behavioral_terms = (
                     both_sources_recorded
+                    and prev_tel.get("primary_source") == "behavioral"
+                    and obs_prev_tel.get("primary_source") == "behavioral"
+                    and prev_tel.get("measurement_source") == obs_prev_tel.get("measurement_source")
                     and isinstance(prev_terms, dict)
                     and isinstance(obs_prev_terms, dict)
+                    and prev_terms == obs_prev_terms
                 )
                 gap_causes.append(
                     "composition_excursion"
-                    if both_terms_recorded
+                    if same_behavioral_terms
                     else "unplotted_composition_transition"
                 )
                 gap_detail["composition_transitions"] = obs_prev_comp_run - prev_comp_run
