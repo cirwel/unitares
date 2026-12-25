@@ -407,10 +407,11 @@ class StateMixin:
         """Get latest measured state summaries without transferring full state_json blobs.
 
         Unpacks ``s.state_json`` at most once per row in PostgreSQL via
-        ``jsonb_each`` and projects only the 10 scalar keys read by
-        ``_persisted_state_metrics`` / ``_row_to_agent_state``, avoiding repeated
-        per-key TOAST reads as well as multi-megabyte ``state_json`` history-array
-        wire transfer and full-blob ``json.loads`` decoding in Python.
+        ``jsonb_each`` and projects the 10 scalar keys, lean ``behavioral_eisv``
+        reading counters, and ``eisv_telemetry.measurement.{primary,ode}``
+        headers read by ``_persisted_state_metrics`` / ``_row_to_agent_state``,
+        avoiding repeated per-key TOAST reads as well as multi-megabyte
+        ``state_json`` history-array and derivation wire transfer.
         """
         if agent_ids is not None:
             ids = list(dict.fromkeys(str(aid) for aid in agent_ids if aid))

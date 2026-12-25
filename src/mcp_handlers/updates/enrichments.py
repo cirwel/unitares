@@ -1134,29 +1134,50 @@ def enrich_axis_readings(ctx: UpdateContext) -> None:
 
     Restates the source the check-in already chose and the reading counters
     the behavioral state already keeps; display only. ``source_changed`` is
-    added when the source differs from this agent's previous check-in in this
-    process, so a jump between the two vectors is not read as a state change.
+    added when the source differs from the last check-in response in this
+    process that actually published E/I/S/V (``sync_state`` receipt replies
+    omit E/I/S/V and defer the notice until a shown vector is served), so a
+    jump between the two vectors is not read as a state change.
     """
     try:
         from src.mcp_handlers.response_formatter import resolve_checkin_response_mode
+        from src.mcp_handlers.support.param_normalization import (
+            ALIAS_RESPONSE_MODE_KEY,
+            SYNC_STATE_ALIAS_KEY,
+        )
         from src.reading_coverage import axis_readings_for_response, mark_source_change
 
         readings = axis_readings_for_response(ctx.response_data)
         if readings is None:
             return
         monitor = ctx.monitor
+        args = getattr(ctx, "arguments", None)
+        args_dict = args if isinstance(args, dict) else {}
         resolved_mode = resolve_checkin_response_mode(
-            getattr(ctx, "arguments", None),
+            args_dict,
             ctx.response_data,
             meta=getattr(ctx, "meta", None),
         )
-        # Receipt replies omit E/I/S/V and axis_readings, so do not advance
-        # _axis_readings_shown_from or consume source_changed until a response
-        # actually shows the vector.
-        if resolved_mode != "receipt":
-            mark_source_change(readings, getattr(monitor, "_axis_readings_shown_from", None))
+        # Only sync_state receipt replies project away E/I/S/V and axis_readings;
+        # canonical process_agent_update(response_mode="receipt") returns compact.
+        is_sync_state = bool(
+            args_dict.get(SYNC_STATE_ALIAS_KEY)
+            or args_dict.get(ALIAS_RESPONSE_MODE_KEY)
+        )
+        omits_axis_readings = is_sync_state and resolved_mode == "receipt"
+        if omits_axis_readings:
+            if monitor is not None and getattr(monitor, "_axis_readings_shown_from", None) is not None:
+                monitor._axis_readings_after_receipt = True
+        else:
+            after_receipt = bool(getattr(monitor, "_axis_readings_after_receipt", False))
+            mark_source_change(
+                readings,
+                getattr(monitor, "_axis_readings_shown_from", None),
+                after_receipt=after_receipt,
+            )
             if monitor is not None:
                 monitor._axis_readings_shown_from = readings["shown_from"]
+                monitor._axis_readings_after_receipt = False
         ctx.response_data["axis_readings"] = readings
     except Exception as e:
         logger.debug(f"Could not build axis_readings: {e}")

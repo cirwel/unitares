@@ -371,8 +371,12 @@ def test_source_tracking_enrichment_runs_on_minimal_check_ins():
 
 
 def test_receipt_check_in_does_not_consume_source_changed_notice():
-    """Receipt replies omit E/I/S/V and axis_readings, so source_changed waits for a shown vector."""
-    from src.mcp_handlers.support.param_normalization import ALIAS_RESPONSE_MODE_KEY
+    """sync_state receipt replies omit E/I/S/V and defer source_changed; direct process_agent_update keeps it."""
+    from src.mcp_handlers.response_formatter import format_response
+    from src.mcp_handlers.support.param_normalization import (
+        ALIAS_RESPONSE_MODE_KEY,
+        SYNC_STATE_ALIAS_KEY,
+    )
 
     monitor = SimpleNamespace()
     # Check-in 1: compact check-in shows ode_fallback.
@@ -386,30 +390,41 @@ def test_receipt_check_in_does_not_consume_source_changed_notice():
     )
     assert monitor._axis_readings_shown_from == "ode_fallback"
 
-    # Check-in 5: default sync_state receipt crosses to behavioral without showing E/I/S/V.
-    receipt_ctx = SimpleNamespace(
-        response_data=_response(_state(0, 6), "behavioral"),
-        monitor=monitor,
-        arguments={ALIAS_RESPONSE_MODE_KEY: "receipt"},
-        meta=None,
-    )
-    enrich_axis_readings(receipt_ctx)
-    assert receipt_ctx.response_data["axis_readings"]["shown_from"] == "behavioral"
-    assert "source_changed" not in receipt_ctx.response_data["axis_readings"]
-    assert monitor._axis_readings_shown_from == "ode_fallback"
+    # Check-in 5: sync_state receipt (default or explicit response_mode='receipt') crosses to behavioral without showing E/I/S/V.
+    for receipt_args in (
+        {ALIAS_RESPONSE_MODE_KEY: "receipt", SYNC_STATE_ALIAS_KEY: True},
+        {"response_mode": "receipt", SYNC_STATE_ALIAS_KEY: True},
+    ):
+        receipt_ctx = SimpleNamespace(
+            response_data=_response(_state(0, 6), "behavioral"),
+            monitor=monitor,
+            arguments=receipt_args,
+            meta=None,
+        )
+        enrich_axis_readings(receipt_ctx)
+        assert receipt_ctx.response_data["axis_readings"]["shown_from"] == "behavioral"
+        assert "source_changed" not in receipt_ctx.response_data["axis_readings"]
+        assert monitor._axis_readings_shown_from == "ode_fallback"
 
-    # Check-in 6: non-receipt check-in shows behavioral E/I/S/V and emits source_changed once.
+    # Check-in 6: mirror check-in shows behavioral E/I/S/V, marks after_receipt, and says "when last shown".
     shown_ctx = SimpleNamespace(
         response_data=_response(_state(0, 7), "behavioral"),
         monitor=monitor,
-        arguments={"response_mode": "compact"},
+        arguments={"response_mode": "mirror"},
         meta=None,
     )
     enrich_axis_readings(shown_ctx)
-    assert shown_ctx.response_data["axis_readings"]["source_changed"] == {
+    formatted_mirror = format_response(shown_ctx.response_data, {"response_mode": "mirror"})
+    assert formatted_mirror["axis_readings"]["source_changed"] == {
         "from": "ode_fallback",
         "to": "behavioral",
+        "after_receipt": True,
     }
+    assert any(
+        "when last shown they came from the legacy estimator (ODE fallback)" in line
+        for line in formatted_mirror["mirror"]
+    )
+    assert not any("last check-in they came from" in line for line in formatted_mirror["mirror"])
     assert monitor._axis_readings_shown_from == "behavioral"
 
     # Check-in 7: subsequent shown check-in does not repeat source_changed.
@@ -421,6 +436,32 @@ def test_receipt_check_in_does_not_consume_source_changed_notice():
     )
     enrich_axis_readings(next_ctx)
     assert "source_changed" not in next_ctx.response_data["axis_readings"]
+
+    # Direct canonical process_agent_update(response_mode="receipt") publishes compact E/I/S/V and emits source_changed immediately.
+    direct_monitor = SimpleNamespace()
+    enrich_axis_readings(
+        SimpleNamespace(
+            response_data=_response(_state(0, 2), "ode_fallback"),
+            monitor=direct_monitor,
+            arguments={"response_mode": "receipt"},
+            meta=None,
+        )
+    )
+    direct_switch = SimpleNamespace(
+        response_data=_response(_state(0, 6), "behavioral"),
+        monitor=direct_monitor,
+        arguments={"response_mode": "receipt"},
+        meta=None,
+    )
+    enrich_axis_readings(direct_switch)
+    direct_formatted = format_response(direct_switch.response_data, {"response_mode": "receipt"})
+    assert direct_formatted["_mode"] == "receipt"
+    assert direct_formatted["metrics"]["E"] is not None
+    assert direct_formatted["axis_readings"]["source_changed"] == {
+        "from": "ode_fallback",
+        "to": "behavioral",
+    }
+    assert direct_monitor._axis_readings_shown_from == "behavioral"
 
 
 def test_full_mode_carries_held_axes_parity():
@@ -455,6 +496,21 @@ def test_unscored_behavioral_axes_do_not_fabricate_boundary_basin():
     assert metrics["primary_eisv_source"] == "behavioral"
     assert metrics["I"] == pytest.approx(0.50)
     assert metrics["unitares_v41"]["basin"] == "high"
+    # Convergence distance uses ODE fallback I rather than unread I=0.50 placeholder.
+    eq = metrics["unitares_v41"]["equilibrium"]
+    expected_eq_dist = ((eq["I_target"] - float(monitor.state.I)) ** 2 + (float(beh.S) - eq["S_target"]) ** 2) ** 0.5
+    assert metrics["unitares_v41"]["convergence"]["equilibrium_distance"] == pytest.approx(expected_eq_dist, rel=1e-4)
+
+    # Scored behavioral |V| > 0.30 does not override ODE V=state.V in get_monitor_metrics.
+    beh_high_v = BehavioralEISV()
+    beh_high_v.hold_unread = True
+    for _ in range(8):
+        beh_high_v.update(0.95, 0.72, 0.16)
+    beh_high_v.V = 0.35
+    monitor._behavioral_state = beh_high_v
+    assert abs(monitor.state.V) <= 0.15
+    assert monitor.get_metrics(include_state=False)["unitares_v41"]["basin"] == "high"
+    monitor._behavioral_state = beh
 
     # 2. _format_standard: state.basin uses ODE fallback for never-read I while metrics.I stays 0.50.
     resp = _response(beh, "behavioral")

@@ -231,10 +231,12 @@ def get_monitor_metrics(monitor: Any, include_state: bool = True) -> Dict:
         }
     }
 
-    # Basin classification — unified across all profiles via classify_basin().
-    # When primary_eisv_source is behavioral, fall back per axis to ODE state
-    # for never-read or stale dimensions so placeholder defaults (e.g. I=0.50)
-    # do not fabricate a "boundary" basin breach.
+    # Basin classification and convergence distance — unified across profiles
+    # via classify_basin(). When primary_eisv_source is behavioral, fall back
+    # per axis (E, I, S) to ODE state for never-read or stale dimensions so
+    # placeholder defaults (e.g. I=0.50) neither fabricate a "boundary" basin
+    # breach nor inflate equilibrium_distance. V stays state.V (paired with
+    # ODE coherence against BASIN_LOW_V_ABS_FLOOR).
     from config.governance_config import classify_basin
 
     profile = get_params_profile_name()
@@ -249,13 +251,12 @@ def get_monitor_metrics(monitor: Any, include_state: bool = True) -> Dict:
     bE = _scored_or_ode("E", pE, state.E)
     I = _scored_or_ode("I", pI, state.I)
     S = _scored_or_ode("S", pS, state.S)
-    bV = _scored_or_ode("V", pV, state.V)
 
     # Use risk from the metrics we just built, falling back to history
     _risk_for_basin = result.get("risk_score")
     if _risk_for_basin is None:
         _risk_for_basin = state.risk_history[-1] if state.risk_history else 0.0
-    basin = classify_basin(E=bE, I=I, S=S, V=bV,
+    basin = classify_basin(E=bE, I=I, S=S, V=state.V,
                            coherence=state.coherence, risk_score=_risk_for_basin)
 
     basin_warning = None
