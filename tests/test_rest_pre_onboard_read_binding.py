@@ -116,3 +116,16 @@ async def test_proof_read_stamps_no_target_and_leaves_no_cache(tool_name, argume
     assert "agent_id" not in _bind.last_arguments
     cache.assert_not_called()
     touch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [{"action": "server_info"}, '{"action":"server_info"}'])
+async def test_wrapped_admin_read_skips_sticky_and_inferred_resolution(monkeypatch, wrapped):
+    from src.http_routes import access
+
+    consult = AsyncMock()
+    monkeypatch.setattr(access, "_consult_http_sticky_binding", consult)
+    bound, resolve = await _bind("admin", "server_inferred", {"client_session_id": "", "kwargs": wrapped})
+    assert bound is None
+    consult.assert_not_awaited()
+    resolve.assert_not_awaited()

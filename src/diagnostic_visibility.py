@@ -4,12 +4,14 @@ from __future__ import annotations
 
 
 def can_read_diagnostics() -> bool:
-    from src.mcp_handlers.context import get_context_resolved_agent_id, get_session_signals
+    from src.mcp_handlers.context import (
+        get_context_resolved_agent_id, get_session_proof_origin, get_session_signals,
+    )
     from src.mcp_handlers.identity.operator import is_operator_caller
 
     signals = get_session_signals()
     return bool(
-        get_context_resolved_agent_id()
+        (get_context_resolved_agent_id() and get_session_proof_origin() != "server_inferred")
         or (signals and signals.diagnostic_reader is True)
         or is_operator_caller()
     )

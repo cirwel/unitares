@@ -371,3 +371,16 @@ def test_registered_review_read_runs_the_read_handler_and_returns_its_payload(ac
         })
     read.assert_awaited_once()
     assert _payload(result)["sessions"] == ["example"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [None, "thesis", "quick"])
+async def test_shared_dispatch_rejects_wrapped_non_review_action(action):
+    from src.services.http_dispatch_fallback import execute_http_dispatch_fallback
+
+    with patch("src.mcp_handlers.TOOL_HANDLERS", {"dialectic": AsyncMock()}) as handlers:
+        result = await execute_http_dispatch_fallback(
+            "request_review", {"issue_description": "do not file", "kwargs": {"action": action}},
+        )
+    handlers["dialectic"].assert_not_awaited()
+    assert _payload(result)["error_code"] == "USE_DIALECTIC"
