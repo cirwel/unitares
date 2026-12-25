@@ -6,6 +6,7 @@ existing storage transaction and calibration delivery implementation.
 """
 
 import hashlib
+import inspect
 import json
 import os
 import time as _time
@@ -432,6 +433,37 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:
                 prediction_binding = "missing_prediction"
 
+        # Durable PostgreSQL fallback across restarts (both assessed and
+        # UNITARES_CHECKIN_ASSESSOR=none servers where _monitors / _AGENT_PREDICTIONS
+        # started empty after a restart).
+        if prediction_record is None and prediction_binding != "ttl_expired_fallback":
+            lookup_durable = getattr(db, "lookup_tactical_prediction", None)
+            if callable(lookup_durable):
+                try:
+                    maybe_rec = lookup_durable(
+                        agent_id=agent_id, prediction_id=str(prediction_id)
+                    )
+                    durable_rec = (
+                        await maybe_rec if inspect.isawaitable(maybe_rec) else maybe_rec
+                    )
+                    if isinstance(durable_rec, dict) and "confidence" in durable_rec:
+                        # A previously consumed prediction still resolves its
+                        # record so record_bound_outcome_event can replay an
+                        # identical retry or return PREDICTION_REUSE_CONFLICT;
+                        # an unconsumed expired prediction yields ttl_expired_fallback.
+                        if not durable_rec.get("consumed") and durable_rec.get("expired"):
+                            prediction_binding = "ttl_expired_fallback"
+                        else:
+                            prediction_record = durable_rec
+                            _confidence = float(durable_rec["confidence"])
+                            prediction_source = "registry"
+                            prediction_binding = "registry"
+                    elif prediction_binding == "no_binding":
+                        prediction_binding = "missing_prediction"
+                except Exception:
+                    if prediction_binding == "no_binding":
+                        prediction_binding = "missing_prediction"
+
     if _confidence is None:
         _raw_conf = arguments.get("confidence")
         if _raw_conf is not None:
@@ -648,6 +680,18 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
                 prediction_id,
                 ttl_seconds=ttl_seconds,
             )
+        mark_durable = getattr(db, "mark_tactical_prediction_consumed", None)
+        if callable(mark_durable) and outcome_id:
+            try:
+                maybe_marked = mark_durable(
+                    agent_id=agent_id,
+                    prediction_id=str(prediction_id),
+                    outcome_id=str(outcome_id),
+                )
+                if inspect.isawaitable(maybe_marked):
+                    await maybe_marked
+            except Exception:
+                pass
     else:
         outcome_id = await db.record_outcome_event(
             # Declared, not inferred from the payload: this recorder already
