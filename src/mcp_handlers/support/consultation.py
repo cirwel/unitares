@@ -1704,7 +1704,7 @@ def _hosts_file_refusal(error: Any, *, council: bool = False) -> tuple[str, str,
         f"The inference hosts file does not load, so the thorough lane refuses: {error}",
         f"The operator fixes the file named by {inference_config.HOSTS_FILE_ENV}; "
         "the doctor's inference_hosts_file check names the line or field."
-        + ("" if council else " Standard effort still works."),
+        + ("" if council else " Standard effort still works when the model endpoint is local."),
     )
 
 

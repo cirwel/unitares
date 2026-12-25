@@ -381,7 +381,7 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
     return result
 
 
-def host_switched_off(host_id: str, environ: Mapping[str, str] | None = None) -> str | None:
+def host_switched_off(host_id: str) -> str | None:
     """Why the operator's file stops this host from being called, or None.
 
     A file that does not load cannot say which hosts are off. Where a call would
@@ -391,7 +391,7 @@ def host_switched_off(host_id: str, environ: Mapping[str, str] | None = None) ->
     answers. The reason names no path or detail, because unauthenticated
     discovery shows it; the doctor reports what is wrong with the file.
     """
-    result = load(environ)
+    result = load()
     if result.config is None:
         from src.local_inference_env import classify_endpoint
 
