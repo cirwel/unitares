@@ -229,3 +229,63 @@ async def test_failed_session_id_resume_falls_back_to_the_token_path(tmp_path):
 
     assert client.identity.await_count == 2
     assert client.identity.call_args.kwargs.get("agent_uuid") == UUID
+
+
+@pytest.mark.asyncio
+async def test_drift_reply_leaves_no_foreign_credentials_on_the_client(tmp_path):
+    agent = _agent(tmp_path, exp=int(time.time()) - 2 * 3600)
+    client = _client(uuid=OTHER)
+
+    with pytest.raises(IdentityDriftError):
+        await agent._resume_by_session_id(client)
+
+    assert client.agent_uuid is None
+    assert client.continuity_token is None
+    assert client.client_session_id == KEYED
+
+
+@pytest.mark.asyncio
+async def test_drift_from_the_client_on_the_session_path_is_raised(tmp_path):
+    """The real client raises IdentityDriftError itself when the reply names
+    another agent; the session path must not read that as a miss."""
+    agent = _agent(tmp_path, exp=int(time.time()) - 2 * 3600)
+    client = _client()
+    client.identity = AsyncMock(side_effect=IdentityDriftError(UUID, OTHER))
+
+    with pytest.raises(IdentityDriftError):
+        await agent._resume_by_session_id(client)
+
+
+@pytest.mark.asyncio
+async def test_uuid_path_drift_is_not_papered_over_by_the_session_path(tmp_path):
+    """A fresh token's PATH 0 reply that names another agent raises at once;
+    the session-id path is for refusals, not for a different agent."""
+    agent = _agent(tmp_path, exp=int(time.time()) + 3600)
+    client = _client()
+    real = client.identity.side_effect
+
+    async def _uuid_path_drifts(**kwargs):
+        if kwargs.get("agent_uuid"):
+            raise IdentityDriftError(UUID, OTHER)
+        return await real(**kwargs)
+
+    client.identity = AsyncMock(side_effect=_uuid_path_drifts)
+
+    with pytest.raises(IdentityDriftError):
+        await agent._ensure_identity(client)
+    assert client.identity.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_local_save_error_does_not_retry_by_session_id(tmp_path):
+    agent = _agent(tmp_path, exp=int(time.time()) + 3600)
+    client = _client()
+
+    def _boom():
+        raise OSError("disk full")
+
+    agent._save_session = _boom
+
+    with pytest.raises(OSError):
+        await agent._ensure_identity(client)
+    assert client.identity.await_count == 1

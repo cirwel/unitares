@@ -432,14 +432,18 @@ class GovernanceAgent:
                 if token:
                     identity_kwargs["continuity_token"] = token
                 await client.identity(**identity_kwargs)
-                self._sync_from_client(client)
-                self._save_session()
-                logger.info("%s: resumed via UUID %s", self.name, self.agent_uuid[:12])
             except Exception as e:
                 # The server may have refused the token (expired by its clock,
                 # or never readable here). A keyed session id still names this
-                # agent and cannot mint one, so try it before giving up.
-                if session_resume_ok and await self._resume_by_session_id(client):
+                # agent and cannot mint one, so try it before giving up. A
+                # reply naming another agent is not a refusal: never paper
+                # over it with a second path.
+                from .errors import IdentityDriftError
+                if (
+                    not isinstance(e, IdentityDriftError)
+                    and session_resume_ok
+                    and await self._resume_by_session_id(client)
+                ):
                     await self._reconcile_resident_tags(client)
                     return
                 logger.error(
@@ -447,6 +451,11 @@ class GovernanceAgent:
                     self.name, self.agent_uuid[:12], e,
                 )
                 raise
+            # Outside the try: a drift caught here, or a local save error, is
+            # not a server refusal and must not trigger the session-id path.
+            self._sync_from_client(client)
+            self._save_session()
+            logger.info("%s: resumed via UUID %s", self.name, self.agent_uuid[:12])
 
             # Resume already succeeded and is persisted above. Reconcile resident
             # tags as a best-effort, non-fatal step OUTSIDE the resume try block:
@@ -533,6 +542,9 @@ class GovernanceAgent:
             )
         except Exception as e:
             _restore()
+            from .errors import IdentityDriftError
+            if isinstance(e, IdentityDriftError):
+                raise  # the session id names another agent: not a miss
             logger.warning(
                 "%s: resume by client_session_id failed (%s)",
                 self.name, e,
@@ -551,6 +563,8 @@ class GovernanceAgent:
             raise AgentArchivedError(expected)
         got = getattr(result, "uuid", None) or client.agent_uuid
         if got != expected:
+            # Leave no other agent's credentials on the client.
+            _restore()
             from .errors import IdentityDriftError
             raise IdentityDriftError(expected, got)
         self._sync_from_client(client)
