@@ -202,7 +202,7 @@ Rollback is crash/partial-failure recovery within one custody, not a distributed
 
 ## 7. Identity (corrected to the live system)
 
-The running tiers are **`strong` / `medium` / `weak`** (`phases.py:71`, `_TIER_SCORES = {"strong": 1.0, "medium": 0.7, "weak": 0.35}` — live-verified). `caller_proven` is a boolean attribute (true when `proof_origin == "caller_asserted"`), **not** a tier. The real `tier == "strong"` write gate is **`phases.py:359`** (v0.1 cited `:345`, which is a `logger.info` format arg — corrected), and today it fires only when the caller passes `require_strong_identity=true` — it is **not yet** an automatic execute-custody gate. **There is no execute-custody tier gate in the running code** (the `execute` branch returns `execute_not_implemented`); §2's "execute gates on `strong`" is therefore a *to-be-built* binding of the existing `:359` strong-check onto the execute path, not an existing one. Re-verified server-side, never trusting a self-asserted claim.
+The running tiers are **`strong` / `medium` / `weak`** (`src/mcp_handlers/updates/phases.py`, `_TIER_SCORES = {"strong": 1.0, "medium": 0.7, "weak": 0.35}` — live-verified). `caller_proven` is a boolean attribute (true when `proof_origin == "caller_asserted"`), **not** a tier. The real `tier == "strong"` write gate is the **`require_strong_identity` check in `phases.py`** (v0.1 cited `:345`, which is a `logger.info` format arg — corrected), and it fires only when the caller passes `require_strong_identity=true` — it is **not** an automatic execute-custody gate. **The execute-custody tier gate is the strong-tier re-certification at `/v1/effect-veto`** (`recertify_strong_tier`, `src/http_routes/effects.py`; #1074, merged 2026-06-26), which binds §2's "execute gates on `strong`" onto the execute path; with the per-type execute flag unset the `execute` branch still returns `execute_not_implemented`. Re-verified server-side, never trusting a self-asserted claim.
 
 `record_only` floor is **`medium`** (not `weak`): shadow records are the evidence base for execute-promotion, and the #839 identity-bleed lesson is precisely that server-inferred context must not pass as caller-owned. Every shadow row is stamped with its **re-verified** tier so promotion can filter out low-attribution shadows rather than trusting them as readiness evidence.
 
@@ -218,9 +218,9 @@ The running tiers are **`strong` / `medium` / `weak`** (`phases.py:71`, `_TIER_S
 
 ## 9a. Relationship to fermata
 
-`fermata` (separate repo — the "governed-effect runtime seed") and this Governed-Effect Plane both explore the same primitive — *agents propose effects; only governed effects commit* — but as of **2026-06-22** they are **independent tracks**, not one implementation under two names. This plane is the in-repo realization: it reuses the lease plane (`/v1/lease/acquire`, §9) and a new `EffectCustodian` GenServer (§5a), and does **not** depend on, vendor, or supersede fermata. fermata remains its own seed.
+`fermata` (separate repo — the "governed-effect runtime seed") and this Governed-Effect Plane both explore the same primitive — *agents propose effects; only governed effects commit* — and as of **2026-06-22** they were **independent tracks**. The operator decision of **2026-06-28** has them **converge**: fermata owns the canonical contract and this plane is a UNITARES profile of it ([`governed-effect-convergence-v0.md`](../archive/governed-effect-convergence-v0.md), [`governed-effect-unitares-profile-v0.md`](governed-effect-unitares-profile-v0.md)). This plane is the in-repo realization: it reuses the lease plane (`/v1/lease/acquire`, §9) and a new `EffectCustodian` GenServer (§5a), vendors fermata's IR schema (`tests/vendored/fermata-governed-effect-ir-v0.schema.json`) and maps its envelope onto that IR (`governed_effect_ir.ex`). fermata remains its own repo.
 
-This is a deliberate *"independent for now"* call, not a supersession. Convergence is allowed later — fermata adopting this contract, or this plane extracting toward it — but requires an explicit decision amending this note. Until then: **cross-reference, do not couple**, and neither track should treat the other as its implementation.
+The 2026-06-22 call was a deliberate *"independent for now"*, not a supersession: convergence was allowed later — fermata adopting this contract, or this plane extracting toward it — by an explicit decision amending this note. The 2026-06-28 decision is that amendment.
 
 ## 10. First surfaces (operator decision 2026-06-18: **both classes**, one role each)
 
@@ -237,12 +237,12 @@ A `repo://` surface is **not** promoted to execute by default — if it ever is,
 
 ## 11. Gates remaining + still-open
 
-Closes Phase-3 gate (a). Gate (b) — operator names the first effect class — **closed 2026-06-18: both classes, per §10** (content/`doc_update` shadow on the lease-plane envelope; agent-spawn execute on the de-inerted orchestrator). Still required before `elixir/` code: only the **2026-06-24 Wave-3 read** (gate c). With both vehicles chosen, Phase 3 can build two tracks in parallel once the gate opens — the lease-plane envelope (shadow) and the orchestrator de-inerting (execute).
+Closes Phase-3 gate (a). Gate (b) — operator names the first effect class — **closed 2026-06-18: both classes, per §10** (content/`doc_update` shadow on the lease-plane envelope; agent-spawn execute on the de-inerted orchestrator, revised 2026-06-25 to `file_write` first, §10). No gate remains before `elixir/` code: the **2026-06-24 Wave-3 read** (gate c) is done (BEAM-stands) and the execute code has landed (§12). With both vehicles chosen, Phase 3 can build two tracks in parallel — the lease-plane envelope (shadow) and the orchestrator de-inerting (execute).
 
 Genuinely open (smaller, deferrable to impl):
 1. The `effects.payloads` schema columns + migration slot (assigned at impl time) — now also carries the §5b `rollback_state` for in-flight reversible effects.
 2. Exact global payload backstop value and the conservative per-class default.
-3. The governance-veto endpoint path/shape (stubbed in §6; finalize when `execute` is built) — **live-verify against the running governance MCP before wiring** (confirm an existing verdict endpoint vs. a new one).
+3. The governance-veto endpoint path/shape — closed: built as `POST /v1/effect-veto` (`src/http_routes/effects.py`; #1073, merged 2026-06-25; §6).
 
 ## 12. Execute build sequencing (dry-run-first, blast-radius ordered)
 

@@ -141,7 +141,8 @@ defer the architecture call." Fixed:
    path (like `file://`), NOT the auto-renewing `local_beam` holder every non-file
    scheme currently gets. That touches `Canonicalize` + acquire routing in **both**
    Elixir and Python (single-writer cross-repo coordination surface per CLAUDE.md)
-   — an operator/council follow-up. Until then, the self-heal caveat above stands.
+   — an operator/council follow-up, since resolved by #588 (merged 2026-06-04),
+   which added the `agent:/` scheme on the TTL-row path.
    The runner's `:surface_id` is overridable so a valid scheme works today.
 2. **`release_reason` is allowlisted.** Valid: `normal | down_local | reaped_* |
    handoff` (live-verifier confirmed a 7th, `forced`, in the DB CHECK). The runner
@@ -183,10 +184,11 @@ orchestrator is no longer drive-only-from-inside-the-VM.
   `Plug.Test` (no socket, no live plane) — auth (503/401/case-insensitive
   scheme), spawn→await round-trip, the 422/403/404/415/504 typed paths.
 - **Deploy:** `scripts/start.sh` (launchd entrypoint, sources secrets,
-  fail-closed). A `com.unitares.*` plist template is the remaining deploy step.
+  fail-closed); the plist template is
+  `scripts/ops/com.unitares.agent-orchestrator.plist.template`.
 
-Not yet covered by CI (the Elixir apps run `mix test` on the deploy host, not in
-GitHub Actions), so the operator's `mix deps.get && mix test` is the gate.
+Covered by CI: the `agent_orchestrator` job in
+`.github/workflows/elixir-tests.yml` runs the suite.
 
 ## Deferred (not in v0)
 
@@ -194,8 +196,10 @@ GitHub Actions), so the operator's `mix deps.get && mix test` is the gate.
   **HTTP surface shipped in v0.1 (above).** An MCP-shaped surface is still
   deferred.
 - Distributed Erlang multi-node fan-out.
-- The `agent:` surface scheme (finding 1) and any governance-onboarding env
+- ~~The `agent:` surface scheme (finding 1) and any governance-onboarding env
   injection contract for spawned agents (so a spawned agent declares lineage to
-  its orchestrator).
+  its orchestrator).~~ The `agent:/` scheme shipped in #588; the runner's
+  `lineage:` option puts `UNITARES_PARENT_AGENT_ID` and `UNITARES_SPAWN_REASON`
+  in the child's environment.
 - ~~A launchd plist + deploy story~~ — `scripts/start.sh` shipped in v0.1; the
-  `com.unitares.agent-orchestrator.plist` template is the remaining piece.
+  template is `scripts/ops/com.unitares.agent-orchestrator.plist.template`.
