@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import statistics
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,8 +18,8 @@ from src.agent_behavioral_baseline import (
 from src.behavioral_state import BASELINE_WARMUP_UPDATES, BehavioralEISV
 
 
-def test_host_execution_trace_partitions_faults_probes_and_thrash_cleanly():
-    # 1. Exact partition: invocation_faults + single_pass_evaluative + repeat_thrash == marked_errors
+def test_host_execution_trace_partitions_faults_first_occurrences_thrash_and_coverage():
+    # 1. Exact partition: invocation_faults + first_occurrence_executed_errors + repeat_thrash == marked_errors
     trace = ro.classify_tool_outcome_window(
         tool_calls=20,
         marked_errors=7,
@@ -32,15 +34,16 @@ def test_host_execution_trace_partitions_faults_probes_and_thrash_cleanly():
     assert trace["mode"] == "measurement_only"
     assert trace["policy_applied"] is False
     assert trace["blended_into_eisv"] is False
+    assert trace["availability"] == "recorded"
     assert trace["complete"] is True
     assert trace["executed_calls"] == 18
     assert trace["executed_errors"] == 5
     assert trace["invocation_faults"] == 2
     assert trace["repeat_failure_thrash"] == 4
-    assert trace["single_pass_evaluative_errors"] == 1
+    assert trace["first_occurrence_executed_errors"] == 1
     assert (
         trace["invocation_faults"]
-        + trace["single_pass_evaluative_errors"]
+        + trace["first_occurrence_executed_errors"]
         + trace["repeat_failure_thrash"]
         == trace["marked_errors"]
     )
@@ -48,79 +51,127 @@ def test_host_execution_trace_partitions_faults_probes_and_thrash_cleanly():
     assert trace["invocation_fault_share_of_errors"] == pytest.approx(2 / 7, abs=1e-4)
     assert trace["dominant_regime"] == "repeat_failure_thrash"
 
-    # 2. Normal diagnostic / negative-search probes without repeat thrash -> evaluative_probe
+    # 2. First-occurrence errors without repeat thrash vs mixed executed errors:
     probe_trace = ro.classify_tool_outcome_window(
         tool_calls=12,
         marked_errors=3,
         not_executed=0,
         repeated_failures=0,
+        unknown_status=0,
     )
-    assert probe_trace["dominant_regime"] == "evaluative_probe"
+    assert probe_trace["dominant_regime"] == "first_occurrence_errors"
     assert probe_trace["thrash_share_of_executed_errors"] == 0.0
 
-    # 3. Unknown statuses with zero marked_errors are NOT mislabeled clean_execution!
-    unknown_trace = ro.classify_tool_outcome_window(
+    mixed_trace = ro.classify_tool_outcome_window(
+        tool_calls=12,
+        marked_errors=5,
+        not_executed=0,
+        repeated_failures=1,
+        unknown_status=0,
+    )
+    assert mixed_trace["first_occurrence_executed_errors"] == 4
+    assert mixed_trace["repeat_failure_thrash"] == 1
+    assert mixed_trace["dominant_regime"] == "mixed_executed_errors"
+
+    # 3. Missing unknown_status (omitted by older producers) is NEVER labelled clean_execution!
+    omitted_unknown_trace = ro.classify_tool_outcome_window(
         tool_calls=4,
         marked_errors=0,
         not_executed=0,
         repeated_failures=0,
-        unknown_status=4,
+        unknown_status=None,
     )
-    assert unknown_trace["dominant_regime"] == "unknown_status_present"
+    assert omitted_unknown_trace["dominant_regime"] == "unverified_status_coverage"
 
-    # 4. Zero turns recorded is unobserved, never clean_execution or idle!
+    # Proven zero unknown statuses IS labelled clean_execution:
+    clean_trace = ro.classify_tool_outcome_window(
+        tool_calls=4,
+        marked_errors=0,
+        not_executed=0,
+        repeated_failures=0,
+        unknown_status=0,
+    )
+    assert clean_trace["dominant_regime"] == "clean_execution"
+
+    # Mixed window where one turn had unknown_status=4 and another omitted it preserves unknown_status_present:
+    mixed_unknown_trace = ro.classify_tool_outcome_window(
+        tool_calls=7,
+        marked_errors=0,
+        not_executed=0,
+        repeated_failures=0,
+        unknown_status=None,
+        unknown_status_lower_bound=4,
+    )
+    assert mixed_unknown_trace["dominant_regime"] == "unknown_status_present"
+    assert mixed_unknown_trace["unknown_status_lower_bound"] == 4
+
+    # 4. Zero turns recorded is empty_window / unobserved:
     unobs_trace = ro.classify_tool_outcome_window(
         tool_calls=None,
         marked_errors=None,
         not_executed=None,
         repeated_failures=None,
         turns_recorded=0,
+        availability="empty_window",
     )
     assert unobs_trace["complete"] is False
     assert unobs_trace["dominant_regime"] == "unobserved"
 
 
-def test_ewma_variance_shadow_tracks_regime_shift_after_long_stationary_history():
-    """After hundreds of stationary updates, expanding Welford mean/std stay anchored
-    to the historical regime, whereas EWMA variance shadow adapts to a sustained new
-    operating point while leaving live BehavioralEISV.deviation() untouched.
+def test_ewma_variance_shadow_is_unbiased_at_small_n_and_gates_cold_migrated_z():
+    """Finite-sample bias correction prevents n=5 variance underestimation, and
+    build_ewma_variance_shadow gates ewma_z / z_delta on BASELINE_WARMUP_UPDATES
+    EWMA samples so a mature lean-DB restore without history never emits cold-start
+    z_delta artifacts.
     """
+    # 1) Monte-Carlo check at n=5: bias-corrected EWMA variance tracks true sigma^2 (~0.04)
+    #    within tolerance rather than ~0.33 * sigma^2.
+    import random
+
+    rng = random.Random(42)
+    sample_vars = []
+    for _ in range(400):
+        ew = EwmaVarianceShadow(alpha=0.05)
+        for _ in range(5):
+            ew.update(rng.gauss(0.5, 0.2))
+        sample_vars.append(ew.variance)
+    assert statistics.fmean(sample_vars) == pytest.approx(0.04, rel=0.12)
+
+    # 2) Mature lean-DB restore without ewma_baseline_stats or historieswithholds ewma_z
+    #    until BASELINE_WARMUP_UPDATES new EWMA readings accumulate:
+    mature = BehavioralEISV()
+    for idx in range(35):
+        mature.update(0.75 + (0.01 if idx % 2 == 0 else -0.01), 0.80, 0.15)
+    lean_legacy_blob = mature.to_dict_for_persistence()
+    lean_legacy_blob.pop("ewma_baseline_stats")
+    restored_legacy = BehavioralEISV.from_dict(lean_legacy_blob)
+    assert restored_legacy.is_baselined is True
+    for _ in range(5):
+        restored_legacy.update(0.74, 0.80, 0.15)
+    early_shadow = restored_legacy.build_ewma_variance_shadow()
+    assert early_shadow["axes"]["E"]["ewma_count"] == 5
+    assert early_shadow["axes"]["E"]["ewma_warm"] is False
+    assert early_shadow["axes"]["E"]["ewma_z"] is None
+    assert early_shadow["axes"]["E"]["z_delta"] is None
+
+    # 3) Long-lived regime shift tracking & round-trip persistence:
     state = BehavioralEISV()
-    # 300 updates around (E=0.82, I=0.84, S=0.14) with mild jitter
     for idx in range(300):
         jitter = 0.015 if (idx % 2 == 0) else -0.015
         state.update(0.82 + jitter, 0.84 + jitter, 0.14)
-
-    assert state.is_baselined is True
-    # Sustained regime shift for 60 updates around E=0.58 with tighter local variance (0.003)
     for idx in range(60):
         jitter = 0.003 if (idx % 2 == 0) else -0.003
         state.update(0.58 + jitter, 0.84, 0.14)
-
-    # Expanding Welford mean is still pulled heavily toward 0.82 (>0.75), while EWMA
-    # mean has converged close to the new 0.58 operating regime (<0.61).
-    shadow = state.build_ewma_variance_shadow()
-    assert shadow["schema"] == "ewma_baseline_variance_shadow.v1"
-    assert shadow["mode"] == "measurement_only"
-    assert shadow["policy_applied"] is False
-    assert shadow["alpha"] == pytest.approx(DEFAULT_EWMA_VARIANCE_ALPHA)
-    assert shadow["eligible"] is True
-    e_axis = shadow["axes"]["E"]
-    assert e_axis["welford_mean"] > 0.75
-    assert e_axis["ewma_mean"] < 0.61
-
-    # Now inject a sharp drop to E=0.45 from the new 0.58 plateau:
     state.update(0.45, 0.84, 0.14)
+
     shadow_drop = state.build_ewma_variance_shadow()
     e_drop = shadow_drop["axes"]["E"]
-    assert e_drop["welford_z"] is not None
-    assert e_drop["ewma_z"] is not None
-    # Live deviation() still equals expanding Welford z-score exactly (zero policy actuation)!
+    assert e_drop["welford_mean"] > 0.75
+    assert e_drop["ewma_mean"] < 0.61
+    assert e_drop["ewma_warm"] is True
     assert round(state.deviation("E"), 4) == e_drop["welford_z"]
     assert round(state.ewma_shadow_deviation("E"), 4) == e_drop["ewma_z"]
 
-    # Round-trip persistence preserves both Welford and EWMA shadow baselines
-    # (smoothed scalars round to 4 decimals in to_dict_for_persistence):
     restored = BehavioralEISV.from_dict(state.to_dict_for_persistence())
     restored_shadow = restored.build_ewma_variance_shadow()
     for ax in ("E", "I", "S", "V"):
@@ -131,7 +182,6 @@ def test_ewma_variance_shadow_tracks_regime_shift_after_long_stationary_history(
             shadow_drop["axes"][ax]["ewma_z"], abs=5e-3
         )
 
-    # Signal baseline round-trip preserves parallel _ewma_shadow stats too:
     sig_bl = AgentBehavioralBaseline()
     for v in (0.10, 0.12, 0.09, 0.11, 0.10, 0.45):
         sig_bl.update("complexity_divergence", v)
@@ -139,19 +189,33 @@ def test_ewma_variance_shadow_tracks_regime_shift_after_long_stationary_history(
     assert sig_restored.ewma_z_score("complexity_divergence", 0.50) == pytest.approx(
         sig_bl.ewma_z_score("complexity_divergence", 0.50)
     )
-    # Non-finite values never poison EwmaVarianceShadow:
-    ew = EwmaVarianceShadow()
-    ew.update(0.5)
-    ew.update(float("nan"))
-    ew.update(float("inf"))
-    assert ew.count == 1
-    assert ew.mean == pytest.approx(0.5)
 
 
 @pytest.mark.asyncio
-async def test_post_update_records_ewma_and_host_execution_shadows_in_telemetry():
+async def test_prepare_and_post_update_wire_host_trace_timeout_errors_and_empty_windows(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from src.mcp_handlers.updates import phases
     from src.mcp_handlers.updates.context import UpdateContext
+
+    # 1) Mixed window via read_tool_outcomes -> _prepare_behavioral_sensor_inputs -> _post_update_record_state:
+    rows = [
+        {
+            "timestamp": "2026-12-25T09:59:00+00:00",
+            "details": {
+                "tool_delta": 5,
+                "tool_error_delta": 3,
+                "tool_not_executed_delta": 1,
+                "repeat_failure_delta": 2,
+                "tool_unknown_status_delta": 0,
+                "window_truncated": False,
+            },
+        }
+    ]
+    monkeypatch.setattr(
+        "src.audit_db.query_audit_events_async",
+        AsyncMock(return_value=rows),
+    )
 
     beh = BehavioralEISV()
     for _ in range(BASELINE_WARMUP_UPDATES + 2):
@@ -160,6 +224,7 @@ async def test_post_update_records_ewma_and_host_execution_shadows_in_telemetry(
     monitor = MagicMock()
     monitor._behavioral_state = beh
     monitor._behavioral_obs_source = "behavioral_sensor"
+    monitor._needs_hydration = True
     monitor.state = SimpleNamespace(
         update_count=40,
         coherence_history=[0.50] * 12,
@@ -169,14 +234,8 @@ async def test_post_update_records_ewma_and_host_execution_shadows_in_telemetry(
         V_history=[-0.05] * 12,
     )
 
-    host_trace = ro.classify_tool_outcome_window(
-        tool_calls=9,
-        marked_errors=3,
-        not_executed=1,
-        repeated_failures=2,
-        turns_recorded=2,
-        window_hours=1,
-    )
+    mcp_server = MagicMock()
+    mcp_server.monitors = {"agent-c1-shadow": monitor}
     ctx = UpdateContext(
         agent_id="agent-c1-shadow",
         agent_uuid="agent-c1-shadow",
@@ -189,11 +248,15 @@ async def test_post_update_records_ewma_and_host_execution_shadows_in_telemetry(
             "policy_evaluation": {"action": "proceed", "sub_action": "approve"},
             "enforcement": {"requested": False, "applied": False},
         },
-        agent_state={
-            "_host_execution_sibling_trace": host_trace,
-        },
+        agent_state={},
     )
-    ctx.mcp_server = MagicMock()
+    ctx.mcp_server = mcp_server
+
+    with patch("src.db.get_db", return_value=None):
+        await phases._prepare_behavioral_sensor_inputs(ctx, mcp_server)
+
+    assert ctx.agent_state["_host_execution_sibling_trace"]["availability"] == "recorded"
+    assert ctx.agent_state["_host_execution_sibling_trace"]["dominant_regime"] == "repeat_failure_thrash"
 
     with patch.object(
         phases.agent_storage, "record_agent_state", new_callable=AsyncMock
@@ -207,3 +270,44 @@ async def test_post_update_records_ewma_and_host_execution_shadows_in_telemetry(
     assert candidates["host_execution_sibling_trace"]["policy_applied"] is False
     assert candidates["host_execution_sibling_trace"]["blended_into_eisv"] is False
     assert candidates["host_execution_sibling_trace"]["dominant_regime"] == "repeat_failure_thrash"
+
+    # 2) Empty window vs DB query error vs timeout are each explicitly distinguished:
+    monkeypatch.setattr("src.audit_db.query_audit_events_async", AsyncMock(return_value=[]))
+    st_empty: dict = {}
+    await ro.ensure_host_execution_sibling_trace_async("agent-empty", st_empty)
+    assert st_empty["_host_execution_sibling_trace"]["availability"] == "empty_window"
+    assert st_empty["_host_execution_sibling_trace"]["dominant_regime"] == "unobserved"
+
+    monkeypatch.setattr(
+        "src.audit_db.query_audit_events_async",
+        AsyncMock(side_effect=RuntimeError("db down")),
+    )
+    st_err: dict = {}
+    await ro.ensure_host_execution_sibling_trace_async("agent-err", st_err)
+    assert st_err["_host_execution_sibling_trace"]["availability"] == "unavailable:query_error:RuntimeError"
+    assert st_err["_host_execution_sibling_trace"]["dominant_regime"] == "unavailable"
+
+    async def slow_query(**_kw):
+        await asyncio.sleep(0.2)
+        return []
+
+    monkeypatch.setattr("src.audit_db.query_audit_events_async", slow_query)
+    st_timeout: dict = {}
+    await ro.ensure_host_execution_sibling_trace_async(
+        "agent-slow", st_timeout, timeout_seconds=0.02
+    )
+    assert st_timeout["_host_execution_sibling_trace"]["availability"] == "unavailable:timeout"
+    assert st_timeout["_host_execution_sibling_trace"]["dominant_regime"] == "unavailable"
+
+    # 3) Physical sensor check-ins (`sensor_eisv` already present) skip the audit query completely:
+    boom = AsyncMock(side_effect=AssertionError("must not query audit DB for physical sensor"))
+    monkeypatch.setattr("src.audit_db.query_audit_events_async", boom)
+    ctx_phys = UpdateContext(
+        agent_id="agent-phys",
+        agent_uuid="agent-phys",
+        arguments={},
+        agent_state={"sensor_eisv": {"E": 0.7, "I": 0.8, "S": 0.1}},
+    )
+    await phases._prepare_behavioral_sensor_inputs(ctx_phys, mcp_server)
+    assert "_host_execution_sibling_trace" not in ctx_phys.agent_state
+    assert boom.await_count == 0

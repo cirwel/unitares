@@ -523,7 +523,12 @@ class BehavioralEISV:
     def ewma_shadow_deviation(self, dimension: str) -> float:
         """Measurement-only EWMA z-score parallel to ``deviation()``."""
         stats = getattr(self, f"_ewma_baseline_{dimension}", None)
-        if stats is None or not self.is_baselined or not self.is_scored(dimension):
+        if (
+            stats is None
+            or not self.is_baselined
+            or not self.is_scored(dimension)
+            or stats.count < BASELINE_WARMUP_UPDATES
+        ):
             return 0.0
         current = getattr(self, dimension, 0.5)
         return stats.z_score(
@@ -541,7 +546,8 @@ class BehavioralEISV:
             min_std = eisv_min_std_for_dimension(dim, self.alphas)
             current = float(getattr(self, dim, 0.5))
             wz = round(welford.z_score(current, min_std=min_std), 4) if (eligible and scored) else None
-            ez = round(ewma.z_score(current, min_std=min_std), 4) if (eligible and scored and ewma.count >= 5) else None
+            ewma_warm = eligible and scored and ewma.count >= BASELINE_WARMUP_UPDATES
+            ez = round(ewma.z_score(current, min_std=min_std), 4) if ewma_warm else None
             axes[dim] = {
                 "scored": scored,
                 "welford_count": welford.count,
@@ -549,6 +555,7 @@ class BehavioralEISV:
                 "welford_std": round(welford.std, 4) if welford.count >= 2 else None,
                 "welford_z": wz,
                 "ewma_count": ewma.count,
+                "ewma_warm": ewma_warm,
                 "ewma_mean": round(ewma.mean, 4) if ewma.count > 0 else None,
                 "ewma_std": round(ewma.std, 4) if ewma.count >= 2 else None,
                 "ewma_z": ez,

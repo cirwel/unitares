@@ -63,9 +63,22 @@ class EwmaVarianceShadow:
 
     @property
     def variance(self) -> float:
+        """Exact finite-sample bias-corrected EWMA variance.
+
+        For observations seeded at ``m_1 = x_1`` with smoothing factor ``alpha``,
+        ``E[ewma_var_n] = (1 - V_n) * sigma^2`` where ``V_n = sum_k w_k^2 =
+        v_inf + (1 - v_inf) * (1 - alpha)**(2 * (n - 1))`` and ``v_inf =
+        alpha / (2 - alpha)``. Dividing by ``1 - V_n`` makes ``E[variance] =
+        sigma^2`` across all ``count >= 2`` without cold-start underestimation.
+        """
         if self.count < 2:
             return 0.0
-        return self.ewma_var
+        v_inf = self.alpha / (2.0 - self.alpha)
+        v_n = v_inf + (1.0 - v_inf) * ((1.0 - self.alpha) ** (2 * (self.count - 1)))
+        bias = 1.0 - v_n
+        if bias <= 1e-12:
+            return 0.0
+        return self.ewma_var / bias
 
     @property
     def std(self) -> float:

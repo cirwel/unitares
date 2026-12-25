@@ -14,13 +14,17 @@ records who composed a row's text, never whether the row was chosen.  See
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import re
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+_logger = logging.getLogger(__name__)
 
 
 RUNTIME_EVENT_PREFIX = "runtime_observation."
@@ -770,21 +774,24 @@ def classify_tool_outcome_window(
     not_executed: int | None,
     repeated_failures: int | None,
     unknown_status: int | None = None,
+    unknown_status_lower_bound: int = 0,
     lower_bound: bool = False,
     turns_recorded: int | None = None,
     window_hours: int | float | None = None,
+    availability: str = "recorded",
 ) -> dict[str, Any]:
     """Partition host tool-outcome counts into measurement-only execution regimes.
 
-    Separates three qualitatively different host error modes that raw
+    Separates three qualitatively different host error counts that raw
     ``tool_error_rate`` collapses together:
     1. ``invocation_faults`` (``not_executed``): refused, blocked, or interrupted
        calls that never ran.
     2. ``repeat_failure_thrash`` (``repeated_failures``): executed errors
        identical to an earlier failing call in the window.
-    3. ``single_pass_evaluative_errors`` (``(marked_errors - not_executed) -
-       repeated_failures``): executed once without repeating, including normal
-       evaluative probes (negative search, lint check, diagnostic test run).
+    3. ``first_occurrence_executed_errors`` (``(marked_errors - not_executed) -
+       repeated_failures``): initial executed error occurrences in the window
+       before any identical retries (including single-pass diagnostic probes as
+       well as the first failure of a series that later repeated).
 
     Measurement-only: never blended into ``E_base``, risk, or policy actions.
     """
@@ -795,8 +802,18 @@ def classify_tool_outcome_window(
         and unknown_status >= 0
         else None
     )
+    known_unknown_min = (
+        max(0, int(unknown_status_lower_bound))
+        if isinstance(unknown_status_lower_bound, int)
+        and not isinstance(unknown_status_lower_bound, bool)
+        else 0
+    )
+    if valid_unknown is not None and valid_unknown > known_unknown_min:
+        known_unknown_min = valid_unknown
+
     complete = (
-        (turns_recorded is None or turns_recorded > 0)
+        availability == "recorded"
+        and (turns_recorded is None or turns_recorded > 0)
         and all(
             isinstance(v, int) and not isinstance(v, bool) and v >= 0
             for v in (tool_calls, marked_errors, not_executed, repeated_failures)
@@ -809,6 +826,7 @@ def classify_tool_outcome_window(
         "mode": "measurement_only",
         "policy_applied": False,
         "blended_into_eisv": False,
+        "availability": availability,
         "complete": complete,
         "lower_bound": bool(lower_bound),
     }
@@ -818,7 +836,12 @@ def classify_tool_outcome_window(
         base["window_hours"] = window_hours
 
     if not complete:
-        regime = "unobserved" if turns_recorded == 0 else "incomplete"
+        if availability.startswith("unavailable"):
+            regime = "unavailable"
+        elif turns_recorded == 0 or availability == "empty_window":
+            regime = "unobserved"
+        else:
+            regime = "incomplete"
         base.update(
             {
                 "tool_calls": tool_calls if isinstance(tool_calls, int) and not isinstance(tool_calls, bool) else None,
@@ -826,9 +849,10 @@ def classify_tool_outcome_window(
                 "marked_errors": marked_errors if isinstance(marked_errors, int) and not isinstance(marked_errors, bool) else None,
                 "executed_errors": None,
                 "invocation_faults": None,
-                "single_pass_evaluative_errors": None,
+                "first_occurrence_executed_errors": None,
                 "repeat_failure_thrash": None,
                 "unknown_status": valid_unknown,
+                "unknown_status_lower_bound": known_unknown_min,
                 "thrash_share_of_executed_errors": None,
                 "invocation_fault_share_of_errors": None,
                 "dominant_regime": regime,
@@ -845,7 +869,7 @@ def classify_tool_outcome_window(
     executed_errors = marked_errors - not_executed
     invocation_faults = not_executed
     repeat_thrash = repeated_failures
-    single_pass_evaluative = executed_errors - repeat_thrash
+    first_occurrence_errors = executed_errors - repeat_thrash
 
     thrash_share = (
         round(repeat_thrash / executed_errors, 4) if executed_errors > 0 else None
@@ -857,24 +881,27 @@ def classify_tool_outcome_window(
     if tool_calls == 0:
         dominant = "idle"
     elif marked_errors == 0:
-        dominant = (
-            "unknown_status_present"
-            if (valid_unknown is not None and valid_unknown > 0)
-            else "clean_execution"
-        )
+        if known_unknown_min > 0:
+            dominant = "unknown_status_present"
+        elif valid_unknown == 0:
+            dominant = "clean_execution"
+        else:
+            dominant = "unverified_status_coverage"
     elif (
         repeat_thrash > 0
         and repeat_thrash >= invocation_faults
-        and repeat_thrash >= single_pass_evaluative
+        and repeat_thrash >= first_occurrence_errors
     ):
         dominant = "repeat_failure_thrash"
     elif (
-        invocation_faults > single_pass_evaluative
+        invocation_faults > first_occurrence_errors
         and invocation_faults > repeat_thrash
     ):
         dominant = "invocation_fault"
+    elif repeat_thrash > 0:
+        dominant = "mixed_executed_errors"
     else:
-        dominant = "evaluative_probe"
+        dominant = "first_occurrence_errors"
 
     base.update(
         {
@@ -883,9 +910,10 @@ def classify_tool_outcome_window(
             "marked_errors": marked_errors,
             "executed_errors": executed_errors,
             "invocation_faults": invocation_faults,
-            "single_pass_evaluative_errors": single_pass_evaluative,
+            "first_occurrence_executed_errors": first_occurrence_errors,
             "repeat_failure_thrash": repeat_thrash,
             "unknown_status": valid_unknown,
+            "unknown_status_lower_bound": known_unknown_min,
             "thrash_share_of_executed_errors": thrash_share,
             "invocation_fault_share_of_errors": fault_share,
             "dominant_regime": dominant,
@@ -957,6 +985,11 @@ async def read_tool_outcomes(
     not_executed = total("not_executed")
     repeated_failures = total("repeated_failures")
     unknown_status = total("unknown_status")
+    known_unknown_min = sum(
+        t["unknown_status"]
+        for t in turns
+        if isinstance(t["unknown_status"], int) and not isinstance(t["unknown_status"], bool)
+    )
     lower_bound = more or any(turn["lower_bound"] for turn in turns)
 
     return {
@@ -974,13 +1007,22 @@ async def read_tool_outcomes(
             not_executed=not_executed,
             repeated_failures=repeated_failures,
             unknown_status=unknown_status,
+            unknown_status_lower_bound=known_unknown_min,
             lower_bound=lower_bound,
             turns_recorded=len(turns),
             window_hours=hours,
+            availability="recorded" if turns_recorded_positive(len(turns)) else "empty_window",
         ),
         "recent_turns": list(reversed(turns[:recent])) if recent > 0 else [],
         "note": TOOL_OUTCOME_NOTE,
     }
+
+
+def turns_recorded_positive(count: int) -> bool:
+    return count > 0
+
+
+HOST_EXECUTION_FETCH_TIMEOUT_S = 0.25
 
 
 async def ensure_host_execution_sibling_trace_async(
@@ -988,32 +1030,79 @@ async def ensure_host_execution_sibling_trace_async(
     agent_state: dict[str, Any] | None,
     *,
     window_hours: int = 1,
-) -> dict[str, Any] | None:
-    """Best-effort unlocked fetch of the recent host-execution sibling trace.
+    timeout_seconds: float = HOST_EXECUTION_FETCH_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Bounded unlocked fetch of the recent host-execution sibling trace.
 
-    Fail-open: returns None when no tool-outcome rows exist or audit storage is
-    unavailable, and never writes into EISV or blocks a check-in.
+    Caps audit read wait to ``timeout_seconds`` (default 250ms) and always
+    distinguishes ``recorded``, ``empty_window``, ``unavailable:timeout``, and
+    ``unavailable:query_error:<Type>`` so storage outages never masquerade as
+    an uninstrumented host.
     """
     if isinstance(agent_state, dict) and isinstance(
         agent_state.get("_host_execution_sibling_trace"), dict
     ):
         return agent_state["_host_execution_sibling_trace"]
     if not agent_id or agent_id == "_simulation_temp_":
-        return None
-    try:
-        window = await read_tool_outcomes(
-            agent_id, hours=window_hours, limit=50, recent=0
+        availability = "unavailable:no_agent_id" if not agent_id else "unavailable:simulation_temp"
+        trace = classify_tool_outcome_window(
+            tool_calls=None,
+            marked_errors=None,
+            not_executed=None,
+            repeated_failures=None,
+            turns_recorded=None,
+            window_hours=window_hours,
+            availability=availability,
         )
-        trace = (
-            dict(window["execution_trace"])
-            if isinstance(window, dict)
-            and (window.get("turns_recorded") or 0) > 0
-            and isinstance(window.get("execution_trace"), dict)
-            else None
-        )
-    except Exception:
-        trace = None
-    if trace is not None and isinstance(agent_state, dict):
+    else:
+        try:
+            window = await asyncio.wait_for(
+                read_tool_outcomes(agent_id, hours=window_hours, limit=50, recent=0),
+                timeout=timeout_seconds,
+            )
+            if isinstance(window, dict) and isinstance(window.get("execution_trace"), dict):
+                trace = dict(window["execution_trace"])
+            else:
+                trace = classify_tool_outcome_window(
+                    tool_calls=None,
+                    marked_errors=None,
+                    not_executed=None,
+                    repeated_failures=None,
+                    turns_recorded=None,
+                    window_hours=window_hours,
+                    availability="unavailable:db_unavailable",
+                )
+        except asyncio.TimeoutError:
+            _logger.debug(
+                "Host-execution sibling trace timed out after %.2fs for %s",
+                timeout_seconds,
+                agent_id,
+            )
+            trace = classify_tool_outcome_window(
+                tool_calls=None,
+                marked_errors=None,
+                not_executed=None,
+                repeated_failures=None,
+                turns_recorded=None,
+                window_hours=window_hours,
+                availability="unavailable:timeout",
+            )
+        except Exception as exc:
+            _logger.debug(
+                "Host-execution sibling trace query failed for %s: %s",
+                agent_id,
+                exc,
+            )
+            trace = classify_tool_outcome_window(
+                tool_calls=None,
+                marked_errors=None,
+                not_executed=None,
+                repeated_failures=None,
+                turns_recorded=None,
+                window_hours=window_hours,
+                availability=f"unavailable:query_error:{type(exc).__name__}",
+            )
+    if isinstance(agent_state, dict):
         agent_state["_host_execution_sibling_trace"] = trace
     return trace
 
