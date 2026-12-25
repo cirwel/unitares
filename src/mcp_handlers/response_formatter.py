@@ -1053,7 +1053,7 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
         mirror_signals.append(coverage_line(reading_coverage))
 
     # 8b. Source change: the published vector switched between behavioral
-    # readings and the legacy estimator since the previous check-in.
+    # readings and the legacy estimator since the vector was last shown.
     from src.reading_coverage import axis_readings_for_response, source_change_line
     source_line = source_change_line(axis_readings_for_response(response_data))
     if source_line:
