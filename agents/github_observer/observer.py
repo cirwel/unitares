@@ -52,7 +52,6 @@ from agents.github_observer.events import (
     is_claim_correction,
     is_success_claim,
     parse_iso_utc,
-    pending_ci_head_shas,
     pending_ci_runs_by_head,
     pr_state_events,
     pr_summary_for_scoping,
