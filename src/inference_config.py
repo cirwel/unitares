@@ -1,10 +1,11 @@
 """Inference hosts and jobs from one operator file: vocabulary and parser.
 
-Design: ``docs/proposals/active/inference-hosts-config-v0.md``. This module is
-step 1 of that design. It defines the closed vocabularies every inference
-caller will share and parses the operator file named by
-``UNITARES_INFERENCE_HOSTS_FILE``. It does not route anything yet: the registry
-reads only ``family`` from it, and the doctor shows what the server would load.
+Reference: ``docs/operations/inference-hosts-reference.md``. It defines the
+closed vocabularies inference callers share and parses the operator file named
+by ``UNITARES_INFERENCE_HOSTS_FILE``. ``consult`` and ``delegate_inference`` read
+the ``consult.thorough`` job, and the orchestrated reviewer reads
+``dialectic_reviewer``. The ``pr_review`` job and declared hosts are validated
+but nothing uses them yet.
 
 Loading fails closed. A file that does not load is reported as an error, and
 callers must refuse the jobs it would configure rather than fall back to the
@@ -383,16 +384,20 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
 def host_switched_off(host_id: str, environ: Mapping[str, str] | None = None) -> str | None:
     """Why the operator's file stops this host from being called, or None.
 
-    A file that does not load cannot say which hosts are off. For a host that
-    always leaves the operator's machines (``hf:router``) that is a refusal:
-    guessing "on" could send text where the operator had switched it off. The
-    local endpoint is not refused for it; its own privacy check still applies.
+    A file that does not load cannot say which hosts are off. Where a call would
+    leave the operator's machines (``hf:router``, or a configured endpoint that
+    classifies external) that is a refusal: guessing "on" could send text where
+    the operator had switched it off. An endpoint that classifies local still
+    answers. The reason names no path or detail, because unauthenticated
+    discovery shows it; the doctor reports what is wrong with the file.
     """
     result = load(environ)
     if result.config is None:
-        if host_id == "hf:router":
-            return f"the inference hosts file does not load ({result.error}), so {host_id} is not called"
-        return None
+        from src.local_inference_env import classify_endpoint
+
+        if host_id == "ollama:local" and classify_endpoint().is_local:
+            return None
+        return f"the inference hosts file does not load, so {host_id} is not called"
     entry = result.config.hosts.get(host_id)
     if entry is not None and not entry.enabled:
         return f"{host_id} is switched off in the inference hosts file"
@@ -427,5 +432,8 @@ def describe(result: LoadResult) -> list[str]:
         lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
-    lines.append("routing does not read this file yet (inference-hosts-config-v0 step 2)")
+    if "pr_review" in config.jobs:
+        lines.append("note: nothing reads the pr_review job yet")
+    if any(host.kind != "builtin" for host in config.hosts.values()):
+        lines.append("note: declared (external:) hosts cannot be called yet; jobs skip them")
     return lines

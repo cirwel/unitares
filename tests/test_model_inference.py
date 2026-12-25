@@ -2326,6 +2326,27 @@ class TestHostsFileSwitch:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("arguments", [
+        {"provider": "ollama", "privacy": "cloud"}, {"provider": "auto", "privacy": "cloud"},
+    ])
+    async def test_a_broken_file_stops_an_external_endpoint(self, hosts_file, monkeypatch, arguments):
+        monkeypatch.setenv("UNITARES_MODEL_BASE_URL", "https://models.example.com/v1")
+        for name in ("UNITARES_MODEL_PRIVACY", "UNITARES_MODEL_LOCAL_HOSTS", "HF_TOKEN"):
+            monkeypatch.delenv(name, raising=False)
+        hosts_file(self.BROKEN)
+        parsed, create = await self._call(True, **arguments)
+        create.assert_not_called()
+        assert parsed["error_code"] == "INFERENCE_HOST_UNAVAILABLE"
+
+    def test_discovery_does_not_quote_the_load_error(self, hosts_file, tmp_path):
+        from src.mcp_handlers.support.inference_registry import get_inference_host
+
+        hosts_file(self.BROKEN)
+        notes = get_inference_host("hf:router")["notes"]
+        assert notes.startswith("Not callable: the inference hosts file does not load")
+        assert str(tmp_path) not in notes and "summarize" not in notes
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", [
         {}, {"provider": "ollama"}, {"host_id": "ollama:local"}, {"privacy": "local"},
     ])
     async def test_a_switched_off_local_host_is_not_called(self, hosts_file, arguments):
