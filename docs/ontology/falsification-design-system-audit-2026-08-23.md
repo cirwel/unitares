@@ -92,7 +92,9 @@ The fixed date, cohort, thresholds, four PASS conditions, and operational kill
 criterion remain in force. Preserving a preregistered decision is different from
 overstating what its evidence means.
 
-The December report must:
+The December report (the read ran early, on 2026-11-03;
+[result](../proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#result-2026-11-03))
+must:
 
 1. disclose every known interim outcome read and state that the original
    single-read/blinding condition was violated;
