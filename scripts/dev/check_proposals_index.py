@@ -20,7 +20,9 @@ nobody updated the count. Nothing failed, because nothing was checking.
 WHAT THIS GUARD DOES AND DOES NOT DECIDE
 ----------------------------------------
 It checks the index against itself and against the filesystem — coverage, dead
-links, count arithmetic, presence of a status line. All four are mechanical.
+links, count arithmetic, presence of a status line — and reports a row tagged
+Built whose document's own status line still says draft or design only. All
+five are mechanical.
 
 It deliberately does **not** decide whether a tag is *right*. The index's
 30-day Active line is stated there as a choice ("a choice, not a measurement"),
@@ -137,6 +139,53 @@ COUNTS_RE = re.compile(
 )
 
 
+# Rows tagged Built whose status line opens with DRAFT or Proposed on purpose:
+# the line states what the document itself authorizes, and the stages shipped
+# under it are recorded in the index row. Changing that wording is a judgment
+# about authority, not a correction. The check fails if an entry stops
+# disagreeing, so this cannot grow into a list of excuses.
+BUILT_WITH_DRAFT_STATUS = {
+    "active/eisv-core-boundary-v0.md",
+    "active/eisv-per-agent-i-calibration-v0.md",
+    "active/federation-component-boundaries-v0.md",
+}
+
+# A status line that says the work is not built, read against a row tagged Built.
+# Neither side is treated as right: the check reports that they disagree. It was
+# measured on 2026-12-24 against a full read of the proposals: six rows
+# disagreed and all six bodies were behind the index.
+UNBUILT_STATUS_RE = re.compile(
+    r"\b(?:design[- ]only|not built|unbuilt|not implemented|draft|proposed)\b",
+    re.IGNORECASE,
+)
+BUILT_STATUS_RE = re.compile(
+    r"\b(?:built|shipped|implemented|merged|landed|deployed|partial(?:ly)?)\b",
+    re.IGNORECASE,
+)
+NEGATED_BUILT_RE = re.compile(r"\b(?:not|never)\s+(?:yet\s+)?(?:built|implemented)\b", re.IGNORECASE)
+STATUS_VALUE_RE = re.compile(
+    r"(?:^\s*[-*>]?\s*|[·|]\s*)\**status\**\s*[:：]\**\s*(.*)", re.IGNORECASE
+)
+
+
+def status_text(path: Path) -> str | None:
+    """The text of the first labelled status field in the first 15 lines."""
+    with path.open(encoding="utf-8") as fh:
+        for i, line in enumerate(fh):
+            if i >= 15:
+                break
+            m = STATUS_VALUE_RE.search(line)
+            if m:
+                return m.group(1).strip()
+    return None
+
+
+def status_says_unbuilt(status: str) -> bool:
+    if not UNBUILT_STATUS_RE.search(status):
+        return False
+    return not BUILT_STATUS_RE.search(NEGATED_BUILT_RE.sub("", status))
+
+
 def has_status_line(path: Path) -> bool:
     with path.open(encoding="utf-8") as fh:
         for i, line in enumerate(fh):
@@ -229,6 +278,37 @@ def main() -> int:
             m = ROW_TAG_RE.match(line)
             if m:
                 actual[m.group(1)] += 1
+
+    # 6. Index against body — a row tagged Built whose document still says it
+    # is a draft or design only. One of the two is behind.
+    # The archive is left alone: its documents are records and keep the status
+    # they had when they were written.
+    disagreeing: set[str] = set()
+    for path, body in index_texts.items():
+        if path.parent.name == "archive":
+            continue
+        for line in body.splitlines():
+            tag = ROW_TAG_RE.match(line)
+            link = ROW_LINK_RE.match(line)
+            if not tag or not link or tag.group(1) != "Built" or not link.group(1).endswith(".md"):
+                continue
+            doc = (path.parent / link.group(1)).resolve()
+            status = status_text(doc) if doc.is_file() else None
+            if not status or not status_says_unbuilt(status):
+                continue
+            name = doc.relative_to(PROPOSALS.resolve()).as_posix()
+            if name.startswith("archive/"):
+                continue
+            disagreeing.add(name)
+            if name not in BUILT_WITH_DRAFT_STATUS:
+                problems.append(
+                    f"index and document disagree: {name} is tagged **Built** but its own "
+                    f"status line reads '{status[:80]}'. Correct whichever is behind."
+                )
+    for name in sorted(BUILT_WITH_DRAFT_STATUS - disagreeing):
+        problems.append(
+            f"BUILT_WITH_DRAFT_STATUS is out of date: '{name}' no longer disagrees with its row; remove it"
+        )
 
     m = COUNTS_RE.search(index_text)
     if not m:

@@ -335,3 +335,50 @@ def test_guard_does_not_adjudicate_tag_correctness(tree: Path):
     readme.write_text(text)
     result = _run_tree(tree)
     assert result.returncode == 0, result.stdout
+
+
+# --- index against body --------------------------------------------------------
+
+
+def _add_built_row(tree: Path, name: str, status: str, folder: str = "active") -> None:
+    """Add a document with `status` and a row tagged Built in its folder's index."""
+    (tree / "docs" / "proposals" / folder / name).write_text(f"# Doc\n\n**Status:** {status}\n")
+    readme = tree / "docs" / "proposals" / "README.md"
+    line, counts = _counts_line(readme)
+    readme.write_text(
+        readme.read_text().replace(
+            line, line.replace(f"Built {counts['Built']}", f"Built {counts['Built'] + 1}"), 1
+        )
+    )
+    index = tree / "docs" / "proposals" / folder / "README.md"
+    index.write_text(index.read_text() + f"\n| [`{name}`]({name}) | **Built** · x |\n")
+
+
+@pytest.mark.parametrize("status", ["Draft v0, design-only, unreviewed", "Proposed; not built"])
+def test_built_row_with_unbuilt_status_is_reported(tree: Path, status: str):
+    _add_built_row(tree, "zz-fixture-v0.md", status)
+    result = _run_tree(tree)
+    assert result.returncode == 1
+    assert "index and document disagree: active/zz-fixture-v0.md" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["Built (partial): step 1 shipped; steps 2 and 3 are not built", "Shipped in #1", "Prerequisite artifact, not a proposal."],
+)
+def test_built_row_with_built_status_passes(tree: Path, status: str):
+    _add_built_row(tree, "zz-fixture-v0.md", status)
+    assert _run_tree(tree).returncode == 0
+
+
+def test_archived_record_keeps_its_original_status(tree: Path):
+    _add_built_row(tree, "zz-fixture-v0.md", "Draft plan", folder="archive")
+    assert _run_tree(tree).returncode == 0
+
+
+def test_built_with_draft_status_list_cannot_go_stale(tree: Path):
+    doc = tree / "docs" / "proposals" / "active" / "eisv-core-boundary-v0.md"
+    doc.write_text(re.sub(r"\*\*Status:\*\* DRAFT proposal", "**Status:** Built (partial)", doc.read_text(), count=1))
+    result = _run_tree(tree)
+    assert result.returncode == 1
+    assert "BUILT_WITH_DRAFT_STATUS is out of date" in result.stdout
