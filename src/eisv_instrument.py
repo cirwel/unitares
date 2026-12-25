@@ -94,6 +94,10 @@ def _static_config() -> Dict[str, Any]:
         per_agent_i_calibration_enabled,
         sensor_drift_agent_local_enabled,
     )
+    from src.confidence import (
+        STATED_CONFIDENCE_ESTIMATOR_INERT_MODE,
+        confidence_statement_inert_enabled,
+    )
     from src.grounding.class_indicator import load_resident_labels
 
     cfg: Dict[str, Any] = {
@@ -124,6 +128,8 @@ def _static_config() -> Dict[str, Any]:
         cfg["drop_unique_tools_i_blend"] = DROP_UNIQUE_TOOLS_I_BLEND_MODE
     if actor_work_tool_stats_enabled():
         cfg["actor_work_tool_stats"] = ACTOR_WORK_TOOL_STATS_MODE
+    if confidence_statement_inert_enabled():
+        cfg["confidence_statement_inert"] = STATED_CONFIDENCE_ESTIMATOR_INERT_MODE
     return cfg
 
 
