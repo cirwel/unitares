@@ -583,7 +583,7 @@ class TestProcessAgentUpdate:
             })
 
             data = parse_result(result)
-            assert "loop" in json.dumps(data).lower()
+            assert data["error_code"] == "LOOP_DETECTED"
 
     @pytest.mark.asyncio
     async def test_value_error_validation(self, mock_server, mock_monitor):

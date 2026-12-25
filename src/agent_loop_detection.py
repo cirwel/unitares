@@ -53,6 +53,10 @@ class LoopDetectedError(ValueError):
     """A check-in was refused by a loop cooldown (enforce posture only)."""
 
 
+class PolicyConfigurationError(ValueError):
+    """The server's own policy setting is not a value it accepts."""
+
+
 def policy_actuation_posture() -> str:
     """Return the operator-owned policy actuation posture.
 
@@ -64,7 +68,7 @@ def policy_actuation_posture() -> str:
     posture = os.getenv("UNITARES_POLICY_ACTUATION", "observe").strip().lower()
     if posture not in _POLICY_ACTUATION_MODES:
         choices = ", ".join(sorted(_POLICY_ACTUATION_MODES))
-        raise ValueError(
+        raise PolicyConfigurationError(
             "UNITARES_POLICY_ACTUATION must be one of "
             f"{choices}; got {posture!r}"
         )

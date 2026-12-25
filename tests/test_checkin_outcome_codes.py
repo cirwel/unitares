@@ -39,6 +39,7 @@ async def _reply(monkeypatch, exc):
         (socket.gaierror(8, "database"), "CONNECTION_ERROR", "system_error"),
         (OSError(errno.EHOSTUNREACH, "invalid"), "CONNECTION_ERROR", "system_error"),
         (OSError("Multiple exceptions: [Errno 61]"), "CONNECTION_ERROR", "system_error"),
+        (FileNotFoundError("state file missing"), "UNEXPECTED_ERROR", "system_error"),
         (OSError(errno.ENOSPC, "connection"), "UNEXPECTED_ERROR", "system_error"),
         (FileNotFoundError(errno.ENOENT, "connection"), "UNEXPECTED_ERROR", "system_error"),
         (asyncpg.ConnectionDoesNotExistError("not found"), "CONNECTION_ERROR", "system_error"),
@@ -115,6 +116,17 @@ async def test_the_locked_updates_wrapper_does_not_hide_the_cause(monkeypatch, c
         await scope["wrapped"]()
     assert raised.value is not cause
     assert (await _reply(monkeypatch, raised.value))["error_code"] == code
+
+
+@pytest.mark.asyncio
+async def test_a_bad_server_setting_is_not_the_callers_fault(monkeypatch):
+    from src.agent_loop_detection import policy_actuation_posture
+
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "strict")
+    with pytest.raises(ValueError) as raised:
+        policy_actuation_posture()
+    data = await _reply(monkeypatch, raised.value)
+    assert (data["error_code"], data["error_category"]) == ("SERVER_MISCONFIGURED", "system_error")
 
 
 @pytest.mark.asyncio

@@ -733,8 +733,10 @@ def _unexpected_failure_code(exc: BaseException) -> str:
     if isinstance(exc, OSError):
         # OSError also covers files: a full disk is not a lost connection.
         # asyncio reports several failed addresses in one OSError without errno.
-        network = isinstance(exc, (ConnectionError, socket.gaierror)) or exc.errno in (
-            None, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL,
+        network = (
+            isinstance(exc, (ConnectionError, socket.gaierror))
+            or (type(exc) is OSError and exc.errno is None)
+            or exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL)
         )
         return "CONNECTION_ERROR" if network else "UNEXPECTED_ERROR"
     if isinstance(exc, (asyncpg.PostgresError, asyncpg.InterfaceError)):
@@ -816,7 +818,9 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
             }
         )]
     except ValueError as e:
-        from src.agent_loop_detection import AgentArchivedError, LoopDetectedError
+        from src.agent_loop_detection import (
+            AgentArchivedError, LoopDetectedError, PolicyConfigurationError,
+        )
 
         error_msg = str(e)
         if isinstance(e, LoopDetectedError):
@@ -843,6 +847,18 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
                         "process, or start over with start_session(force_new=true)"
                     ),
                     "related_tools": ["start_session"],
+                }
+            )]
+        if isinstance(e, PolicyConfigurationError):
+            logger.error(f"Check-in refused by a server setting: {e}")
+            return [error_response(
+                f"The server is misconfigured: {error_msg}",
+                error_code="SERVER_MISCONFIGURED",
+                error_category="system_error",
+                details={"error_type": "unexpected_error"},
+                recovery={
+                    "action": "Nothing in this call is wrong. The operator must correct the server setting",
+                    "related_tools": ["health_check"],
                 }
             )]
         return [error_response(
