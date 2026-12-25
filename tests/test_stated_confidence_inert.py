@@ -123,6 +123,35 @@ def test_stating_a_confidence_changes_no_estimator_output(monkeypatch, estimator
         assert a == b, f"check-in {i + 1} differs when a confidence is stated ({pattern})"
 
 
+def test_the_comparison_covers_trajectory_validation_and_calibration(monkeypatch, estimator):
+    """The equality above is not vacuous for the retrospective step.
+
+    The driver's injected clock moves `src.monitor_calibration`'s monotonic
+    time, so trajectory validation runs between check-ins. A statement still
+    leaves a row in the self-relative `trajectory` channel of the calibration
+    record. That channel is reporting only: the strategic bins the estimator
+    reads for its calibration penalty, and the aggregate tactical bins the
+    drift fallback reads, get nothing from it.
+    """
+    from src.calibration import calibration_checker
+
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
+    calibration_checker.tactical_bin_stats_by_channel.clear()
+    omitted, _, _ = _run("inert-probe", lambda i: None)
+    assert sum(o["trajectory_validation"] is not None for o in omitted) >= CHECKINS - 2
+    assert not calibration_checker.tactical_bin_stats_by_channel.get("trajectory")
+
+    stated, _, _ = _run("inert-probe", STATED_PATTERNS["0.80_then_0.30"])
+    assert [o["trajectory_validation"] for o in stated] == [
+        o["trajectory_validation"] for o in omitted
+    ]
+    channel = calibration_checker.tactical_bin_stats_by_channel.get("trajectory") or {}
+    assert sum(row["count"] for row in channel.values()) > 0
+    assert not any(row["count"] for row in calibration_checker.bin_stats.values())
+    assert not any(row["count"] for row in calibration_checker.tactical_bin_stats.values())
+    calibration_checker.tactical_bin_stats_by_channel.clear()
+
+
 def test_with_the_switch_off_a_moving_statement_still_lowers_phi(monkeypatch, estimator):
     """The pre-CI1 behaviour, kept reachable: the switch is what removed it."""
     monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "0")
@@ -208,3 +237,53 @@ def test_a_dampened_statement_is_still_labelled_in_the_audit_row(monkeypatch, es
     row = attest.call_args.kwargs
     assert row["confidence"] == 0.55
     assert row["details"]["confidence_source"] == "reported_dampened"
+
+
+def test_a_relay_default_is_not_marked_as_a_statement(monkeypatch, estimator):
+    """The gateway's 0.7 stands in for a caller that stated nothing."""
+    import src.audit_log as audit_log
+
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
+    driver._reset_process_global_state()
+    driver._Clock.now = driver.START
+    monitor = driver._new_monitor("inert-probe")
+    with patch.object(audit_log.audit_logger, "log_auto_attest") as attest:
+        result = monitor.process_update(
+            {"response_text": TEXTS[0], "complexity": 0.35, "confidence_defaulted": True},
+            confidence=0.7,
+        )
+    assert result["confidence_reliability"]["stated_confidence_reported"] is False
+    # Like an omission everywhere a statement is recorded.
+    assert monitor._prev_confidence is None
+    assert monitor._last_prediction_id is None
+    assert not monitor._open_predictions
+    row = attest.call_args.kwargs
+    assert row["confidence"] == result["metrics"]["confidence"]
+    assert row["details"]["confidence_source"].startswith("derived:")
+    assert "estimator_confidence" not in row["details"]
+
+
+def test_the_ablation_label_says_a_statement_was_kept_out(monkeypatch, estimator):
+    from src.confidence import APPLIES_TO_STATEMENT_KEPT_OUT
+
+    def labels(result):
+        ablations = result["confidence_reliability"].get("shadow_ablations") or {}
+        return {a["applies_to"] for a in ablations.values() if "applies_to" in a}
+
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
+    _, stated, _ = _run("inert-probe", lambda i: 0.85)
+    _, omitted, _ = _run("inert-probe", lambda i: None)
+    seen_stated = set().union(*(labels(r) for r in stated))
+    seen_omitted = set().union(*(labels(r) for r in omitted))
+    assert seen_omitted == {"omitted_confidence_fallback_only"}
+    assert seen_stated == {APPLIES_TO_STATEMENT_KEPT_OUT}
+
+
+@pytest.mark.parametrize("switch, says_it_can", [("1", False), ("0", True)])
+def test_the_risk_text_follows_the_switch(monkeypatch, estimator, switch, says_it_can):
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, switch)
+    _, results, _ = _run("inert-probe", lambda i: 0.85)
+    text = str(results[0]["risk_attribution"])
+    assert ("compares the confidence this agent reports" in text) is says_it_can
+    assert ("can depend on the confidence you report" in text) is says_it_can
+    assert ("whether or not this agent states a confidence" in text) is not says_it_can

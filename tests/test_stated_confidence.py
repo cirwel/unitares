@@ -42,6 +42,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 AT = "2026-12-23T12:00:00+00:00"
 
 
+@pytest.fixture(autouse=True)
+def _switch_off(monkeypatch):
+    """These tests describe the intake with the estimator switch off, whatever
+    the default or the environment says; the cases about the switch set it."""
+    monkeypatch.setenv("UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT", "0")
+
+
 def _stated(value, at=AT):
     return classify_statement(value, value, capped=False, confidence_source=None, at=at)
 
@@ -328,14 +335,42 @@ def test_transform_inputs_classifies_each_source():
     defaulted = _transform({"confidence": 0.7, "confidence_source": "gateway_default"})
     assert defaulted.confidence == 0.7
     assert defaulted.stated_confidence == {"source": "defaulted"}
+    assert defaulted.confidence_defaulted is True
+    assert stated.confidence_defaulted is False
 
     assert _transform({}).stated_confidence is None
+    assert _transform({}).confidence_defaulted is False
+
+
+def test_a_relay_default_is_capped_only_while_the_switch_is_off(monkeypatch):
+    """With the switch on a relay default is an omission: nothing to cap."""
+    from src.confidence import STATED_CONFIDENCE_ESTIMATOR_INERT_ENV
+
+    default = {"confidence": 0.7, "confidence_source": "gateway_default"}
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "0")
+    off = _transform(default, tier="weak")
+    assert off.confidence == 0.55 and off.confidence_dampened is True
+    assert any("dampened" in w for w in off.warnings)
+
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
+    on = _transform(default, tier="weak")
+    # Cleared at intake, so the checkpoint-only prediction and evidence
+    # recording, which read ctx.confidence, see an omission too.
+    assert on.confidence is None and on.confidence_dampened is False
+    assert on.stated_confidence == {"source": "defaulted"}
+    assert _transform(default).confidence is None
+    assert not any("dampened" in w for w in on.warnings)
+    assert on.confidence_defaulted is True
+    # A real statement is still capped with the switch on.
+    stated = _transform({"confidence": 0.9}, tier="weak")
+    assert stated.confidence == 0.55 and stated.confidence_dampened is True
 
 
 def test_the_marker_leaves_every_other_transformed_input_unchanged():
     plain = _transform({"confidence": 0.7})
     marked = _transform({"confidence": 0.7, "confidence_source": "gateway_default"})
-    skip = {"arguments", "stated_confidence"}
+    # The marker itself is carried in two places: the trace and the flag.
+    skip = {"arguments", "stated_confidence", "confidence_defaulted"}
     for name in UpdateContext.__dataclass_fields__:
         if name not in skip:
             assert getattr(plain, name) == getattr(marked, name), name
