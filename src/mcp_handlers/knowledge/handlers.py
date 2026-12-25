@@ -139,6 +139,7 @@ from .search_helpers import (
     _parse_search_timestamp,
     _parse_half_life,
     _validate_search_backend,  # noqa: F401
+    how_to_enable_semantic,
     _retrieve_fts_candidates,  # noqa: F401
     _retrieve_substring_candidates,  # noqa: F401
     _within_window,  # noqa: F401
@@ -771,13 +772,18 @@ def _select_search_modes(
         state.use_semantic = has_semantic
         if not has_semantic:
             state.semantic_skipped_reason = (
-                f"backend {backend_label} has no semantic_search (set UNITARES_KNOWLEDGE_BACKEND=age to enable)"
+                f"backend {backend_label} has no semantic_search ({how_to_enable_semantic()} to enable)"
             )
 
     state.hybrid_path = request.search_mode_requested == "hybrid" or (
         request.search_mode_requested == "auto" and state.hybrid_on and state.use_semantic and has_fts
     )
-    if state.hybrid_path and request.search_mode_requested == "auto" and request.query_term_count > 12:
+    if (
+        state.hybrid_path
+        and request.search_mode_requested == "auto"
+        and request.query_term_count > 12
+        and getattr(state.graph, "fuses_long_queries", False) is not True
+    ):
         state.hybrid_path = False
         state.hybrid_skipped_reason = (
             f"auto hybrid skipped for {request.query_term_count}-term query "

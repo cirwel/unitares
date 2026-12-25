@@ -25,6 +25,7 @@ import importlib.util
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from src.local_embedding_model import local_runtime_selected
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
@@ -76,7 +77,7 @@ else:
 SENTENCE_TRANSFORMERS_AVAILABLE = (
     importlib.util.find_spec("sentence_transformers") is not None
 )
-if not SENTENCE_TRANSFORMERS_AVAILABLE:
+if not SENTENCE_TRANSFORMERS_AVAILABLE and not local_runtime_selected():
     logger.warning(
         "sentence-transformers not available; semantic search falls back to "
         "Postgres FTS, the Docker quickstart's default. To enable it, add "
@@ -257,7 +258,12 @@ async def get_embeddings_service() -> EmbeddingsService:
 
 
 def embeddings_available() -> bool:
-    """Check if embeddings are available (sentence-transformers installed)."""
+    """Whether text can be embedded now: sentence-transformers is installed, or
+    the default install's own model (src/local_embedding_model.py) is loaded."""
+    if local_runtime_selected():
+        from src import local_embedding_model
+
+        return local_embedding_model.ready()
     return SENTENCE_TRANSFORMERS_AVAILABLE
 
 

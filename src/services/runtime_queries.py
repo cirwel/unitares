@@ -1299,8 +1299,17 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         # unrecognised UNITARES_KNOWLEDGE_BACKEND makes every search raise, so
         # it stays a fault however the embedder is set up.
         backend_known = backend_name in _KNOWN_KG_BACKENDS
+        # The `unitares` command brings its own model (src/local_embedding_model.py).
+        from src import local_embedding_model
+
+        own_model = local_embedding_model.local_runtime_selected()
+        own_model_failed = own_model and local_embedding_model.failed()
+        if own_model:
+            configured_embedder = local_embedding_model.MODEL_NAME
         if semantic_search_reachable:
             kg_status = "healthy"
+        elif own_model_failed:
+            kg_status = "degraded"
         elif not embedder_ok and not embedder_requested and backend_known:
             kg_status = NOT_CONFIGURED
         else:
@@ -1318,7 +1327,21 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                 "rerank": rerank_on,
             },
         }
-        if kg_status == NOT_CONFIGURED:
+        if own_model_failed:
+            checks["knowledge_graph"]["warning"] = (
+                f"Knowledge search uses words only: {local_embedding_model.state()}. It keeps "
+                "trying; to do without, set search_by_meaning = false in settings.toml."
+            )
+        elif kg_status == NOT_CONFIGURED and own_model:
+            checks["knowledge_graph"]["note"] = (
+                "Knowledge search uses words until search by meaning is ready: "
+                f"{local_embedding_model.state()}."
+            )
+        elif kg_status == NOT_CONFIGURED and os.getenv("UNITARES_EMBEDDED_DATABASE", "") == "1":
+            checks["knowledge_graph"]["note"] = (
+                "Knowledge search uses words: search_by_meaning is off in settings.toml."
+            )
+        elif kg_status == NOT_CONFIGURED:
             checks["knowledge_graph"]["note"] = (
                 "No embedder installed, so knowledge search uses Postgres "
                 "full-text search, the Docker quickstart's default. To add "

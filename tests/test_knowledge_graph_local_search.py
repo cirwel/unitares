@@ -1,0 +1,212 @@
+"""Search by meaning on the install's own database, with a stand-in model."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from src import embeddings, local_embedding_model, local_install
+from src import knowledge_graph as kg
+from src.knowledge_graph import DiscoveryNode, ResponseTo
+from src.storage import knowledge_graph_local_search as local
+
+SQL = Path(__file__).resolve().parents[1] / "db" / "postgres"
+MEANINGS = (("login", "signed out", "cookie"), ("database", "connection", "pool"), ("clock", "daylight"))
+
+
+class FakeModel:
+    """One axis per meaning, so words that differ can still be close."""
+
+    def encode(self, text):
+        vector = np.array([sum(w in text.lower() for w in words) for words in MEANINGS] + [0.01], np.float32)
+        return vector / np.linalg.norm(vector)
+
+
+@pytest.fixture
+def selected(monkeypatch):
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "numpy")
+    monkeypatch.setattr(local_embedding_model, "_model", None)
+
+
+@pytest.mark.parametrize(("embedded", "runtime", "expected"), [
+    ("1", "numpy", True), ("1", "none", False), ("", "numpy", False), ("", "", False),
+])
+def test_only_the_default_install_with_the_switch_on_gets_it(monkeypatch, embedded, runtime, expected):
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", embedded)
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, runtime)
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    assert local_embedding_model.local_runtime_selected() is expected
+    assert kg.backend_supports_semantic_search() is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("runtime", "store"), [
+    ("numpy", "KnowledgeGraphLocalSearch"), ("none", "KnowledgeGraphPostgres"),
+])
+async def test_the_switch_picks_the_store_and_opening_it_starts_the_model(selected, monkeypatch, runtime, store):
+    import asyncio
+
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, runtime)
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.setattr(kg, "_graph_instance", None)
+    monkeypatch.setattr(kg, "_graph_lock", None)
+    started = []
+
+    async def nothing(self):
+        return None
+
+    async def start(self):
+        started.append(1)
+
+    monkeypatch.setattr(local.KnowledgeGraphPostgres, "load", nothing)
+    monkeypatch.setattr(local.KnowledgeGraphLocalSearch, "_bring_vectors_up", start)
+    assert type(await kg.get_knowledge_graph()).__name__ == store
+    await asyncio.sleep(0)
+    assert len(started) == (runtime == "numpy")
+
+
+@pytest.mark.asyncio
+async def test_one_failed_step_does_not_stop_the_download(selected, monkeypatch):
+    done = []
+
+    async def fails(self):
+        raise OSError("database busy")
+
+    async def download():
+        done.append("model")
+
+    async def backfill(self):
+        done.append("backfill")
+
+    monkeypatch.setattr(local.KnowledgeGraphLocalSearch, "_read_stored", fails)
+    monkeypatch.setattr(local_embedding_model, "prepare_with_retries", download)
+    monkeypatch.setattr(local.KnowledgeGraphLocalSearch, "_backfill", backfill)
+    await local.KnowledgeGraphLocalSearch()._bring_vectors_up()
+    assert done == ["model", "backfill"]
+
+
+@pytest.mark.asyncio
+async def test_before_the_model_arrives_the_reply_says_so(selected, monkeypatch):
+    monkeypatch.setattr(local_embedding_model, "_state", "downloading")
+    assert embeddings.embeddings_available() is False
+    found, why = await local.KnowledgeGraphLocalSearch().semantic_search("anything")
+    assert found == [] and why == {"error": "embeddings_unavailable", "message": "downloading"}
+
+
+@pytest.fixture
+def database_url():
+    pgserver = pytest.importorskip("pixeltable_pgserver")
+    home = Path(tempfile.mkdtemp(prefix="uls", dir="/tmp"))
+    server = pgserver.get_server(home / "database")
+    try:
+        local_install.prepare_database(server, SQL, home)
+        yield server.get_uri(local_install.DATABASE)
+    finally:
+        server.cleanup()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def _finding(number, summary, **fields):
+    return DiscoveryNode(
+        id=f"2026-12-0{number}T00:00:00+00:00", agent_id=fields.pop("agent_id", "a"),
+        type="insight", summary=summary, details="", **fields,
+    )
+
+
+@pytest.mark.asyncio
+async def test_findings_are_found_by_meaning_filtered_updated_and_backfilled(selected, monkeypatch, database_url):
+    import asyncio
+
+    import asyncpg
+
+    from src.db.mixins.knowledge_graph import KnowledgeGraphMixin
+
+    pool = await asyncpg.create_pool(database_url, min_size=1, max_size=4)
+
+    class Db(KnowledgeGraphMixin):
+        _pool = pool
+
+        def acquire(self):
+            return pool.acquire()
+
+    async def settled(graph):
+        while graph._embedding_refresh_running:
+            await asyncio.sleep(0.01)
+
+    async def search(graph, query, **kwargs):
+        found = await graph.semantic_search(
+            query, connectivity_weight=0.0, temporal_decay=False, status_weight=False, **kwargs
+        )
+        return [node.summary for node, _ in found]
+
+    monkeypatch.setattr(local.KnowledgeGraphPostgres, "add_discovery", _add_without_budget)
+    try:
+        graph = local.KnowledgeGraphLocalSearch()
+        graph._db = Db()
+        # Saved while the model is still downloading: kept, without a vector.
+        await graph.add_discovery(_finding(1, "Login cookies vanish", tags=["auth"]))
+        await settled(graph)
+        assert graph._vectors == {}
+
+        monkeypatch.setattr(local_embedding_model, "_model", FakeModel())
+        await graph._bring_vectors_up()
+        assert await search(graph, "people get signed out") == ["Login cookies vanish"]
+
+        await graph.add_discovery(_finding(2, "Database pool exhausted", agent_id="b"))
+        await graph.add_discovery(_finding(
+            3, "Clock change", response_to=ResponseTo(discovery_id=_finding(2, "").id, response_type="extend"),
+        ))
+        await settled(graph)
+        assert await search(graph, "connection refused") == ["Database pool exhausted"]
+        assert await search(graph, "connection refused", filters={"agent_id": "a"}) == []
+        assert await search(graph, "signed out", tags=["auth"]) == ["Login cookies vanish"]
+        assert await search(graph, "signed out", tags=["other"]) == []
+        scores = await graph.get_connectivity_scores_batch([_finding(2, "").id, _finding(3, "").id])
+        assert scores[_finding(2, "").id] > scores[_finding(3, "").id] == 0
+
+        # An edit moves the finding; a status change can hide it.
+        assert await graph.update_discovery(_finding(3, "").id, {"summary": "Login broke"})
+        await settled(graph)
+        assert set(await search(graph, "signed out")) == {"Login cookies vanish", "Login broke"}
+        assert await graph.update_discovery(_finding(1, "").id, {"status": "archived"})
+        assert await search(graph, "signed out", filters={"exclude_archived": True}) == ["Login broke"]
+
+        # Closing notes on a replaced finding are searched too, and so are details.
+        replaced = await graph.supersede_discovery_atomic(
+            _finding(3, "").id, _finding(2, "").id, {"status": "superseded", "details": "daylight"},
+        )
+        assert replaced["details_updated"]
+        await settled(graph)
+        assert "Database pool exhausted" in await search(graph, "clock")
+        assert await graph.update_discovery(_finding(3, "").id, {"summary": "Other", "details": "pool"})
+        await settled(graph)
+        assert "Other" in await search(graph, "connection refused")
+
+        # An edit made while there was no model is caught up with at the next start.
+        monkeypatch.setattr(local_embedding_model, "_model", None)
+        assert await graph.update_discovery(_finding(3, "").id, {"summary": "Clock", "details": ""})
+        await settled(graph)
+        monkeypatch.setattr(local_embedding_model, "_model", FakeModel())
+        again = local.KnowledgeGraphLocalSearch()
+        again._db = graph._db
+        await again._bring_vectors_up()
+        assert len(again._vectors) == 3
+        assert "Clock" in await search(again, "daylight")
+
+        # A model that fails on one question leaves the caller to go on with words.
+        monkeypatch.setattr(FakeModel, "encode", lambda self, text: 1 / 0)
+        found, why = await again.semantic_search("clock")
+        assert found == [] and why["error"] == "embeddings_failed"
+    finally:
+        await pool.close()
+
+
+async def _add_without_budget(self, discovery, *, must_be_new=False):
+    """The store without the hourly budget, which needs tables from the full backend."""
+    await (await self._get_db()).kg_add_discovery(discovery, must_be_new=must_be_new)

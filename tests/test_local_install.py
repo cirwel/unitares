@@ -361,6 +361,7 @@ def test_the_settings_file_explains_itself_and_starts_with_the_defaults(tmp_path
     chosen = local_install.read_settings(tmp_path)
     assert chosen == {
         "UNITARES_FILE_LEASES_ENABLED": "1", "UNITARES_HOST_ADAPTER_ENABLED": "1", "UNITARES_CHECKIN_ASSESSOR": "eisv",
+        "UNITARES_EMBEDDING_RUNTIME": "numpy",
     }
     text = local_install.settings_file(tmp_path).read_text(encoding="utf-8")
     assert "unitares stop" in text

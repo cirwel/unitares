@@ -1007,6 +1007,37 @@ class TestIssue165HealthCapabilitySplit:
             assert data["status_breakdown"]["degraded"] >= 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("runtime", "state", "status", "says"), [
+        ("numpy", "downloading the search model (about 91 MB, once)", "not_configured", "until search by meaning is ready"),
+        ("numpy", "could not get the search model (no route)", "degraded", "search_by_meaning = false"),
+        ("none", "not started", "not_configured", "search_by_meaning is off"),
+    ])
+    async def test_the_unitares_command_says_where_its_search_model_stands(
+        self, mock_mcp_server, patch_context_agent_id, monkeypatch, runtime, state, status, says,
+    ):
+        from src import local_embedding_model
+        from src.services.runtime_queries import get_health_check_data
+
+        monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
+        monkeypatch.setenv("UNITARES_EMBEDDING_RUNTIME", runtime)
+        monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+        monkeypatch.delenv("UNITARES_EMBEDDING_MODEL", raising=False)
+        monkeypatch.setattr(local_embedding_model, "_model", None)
+        monkeypatch.setattr(local_embedding_model, "_state", state)
+        mock_db = AsyncMock()
+        mock_db.health_check = AsyncMock(return_value={"status": "healthy"})
+        with patch("src.mcp_handlers.admin.handlers.mcp_server", mock_mcp_server), \
+             patch("src.db.get_db", return_value=mock_db), \
+             patch("src.embeddings.SENTENCE_TRANSFORMERS_AVAILABLE", False), \
+             patch("src.cache.is_redis_available", return_value=False), \
+             patch("src.services.runtime_queries._probe_lease_plane_boundary",
+                   new_callable=AsyncMock, return_value={"status": "unavailable"}):
+            data = await get_health_check_data({"lite": False})
+        kg = data["checks"]["knowledge_graph"]
+        assert kg["status"] == status
+        assert says in kg.get("warning", kg.get("note"))
+
+    @pytest.mark.asyncio
     async def test_no_embedder_on_a_default_install_is_not_configured_not_degraded(
         self, mock_mcp_server, patch_context_agent_id, monkeypatch, tmp_path,
     ):
