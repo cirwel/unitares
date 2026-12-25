@@ -12,6 +12,7 @@ backend it chose.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import math
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -29,6 +30,7 @@ logger = get_logger(__name__)
 
 TABLE = "core.discovery_embeddings"
 BACKFILL_BATCH = 16
+RETRY_DELAYS_S = (2, 10, 60, 300)  # The last one repeats.
 
 
 def _text(summary: Optional[str], details: Optional[str]) -> str:
@@ -71,11 +73,17 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         Covers findings saved while the model was still downloading, brought
         over from the trial, or saved by a version without this search.
         """
-        for step in (self._read_stored, local_embedding_model.prepare_with_retries, self._backfill):
+        await local_embedding_model.prepare_with_retries()
+        for delay in itertools.chain(RETRY_DELAYS_S, itertools.repeat(RETRY_DELAYS_S[-1])):
             try:
-                await step()
+                await self._read_stored()
+                await self._backfill()
+                return
             except Exception as exc:  # noqa: BLE001 - words still find findings
-                logger.warning("Search by meaning: %s did not finish: %s", step.__name__, exc)
+                logger.warning(
+                    "Search by meaning may miss findings: %s; trying again in %d s", exc, delay
+                )
+            await asyncio.sleep(delay)
 
     async def _read_stored(self) -> None:
         db = await self._get_db()
@@ -200,10 +208,13 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         if not ids:
             return []
 
+        # More than asked for, because links, age and status reorder them below.
+        candidates = len(ids) if exclude_orphans else max(4 * limit, 100)
+
         def rank() -> List[tuple[str, float]]:
             wanted = local_embedding_model.get_model().encode(query)
             scores = np.stack([self._vectors[found] for found in ids]) @ wanted
-            best = np.argsort(-scores, kind="stable")[:limit]
+            best = np.argsort(-scores, kind="stable")[:candidates]
             return [(ids[i], float(scores[i])) for i in best if scores[i] >= floor]
 
         try:

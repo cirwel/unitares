@@ -1009,7 +1009,7 @@ class TestIssue165HealthCapabilitySplit:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("runtime", "state", "status", "says"), [
         ("numpy", "downloading the search model (about 91 MB, once)", "not_configured", "until search by meaning is ready"),
-        ("numpy", "could not get the search model (no route)", "degraded", "search_by_meaning = false"),
+        ("numpy", "could not download the search model (no route)", "degraded", "search_by_meaning = false"),
         ("none", "not started", "not_configured", "search_by_meaning is off"),
     ])
     async def test_the_unitares_command_says_where_its_search_model_stands(
@@ -1021,14 +1021,15 @@ class TestIssue165HealthCapabilitySplit:
         monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "1")
         monkeypatch.setenv("UNITARES_EMBEDDING_RUNTIME", runtime)
         monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
-        monkeypatch.delenv("UNITARES_EMBEDDING_MODEL", raising=False)
+        # Neither another model's name nor its package changes the answer.
+        monkeypatch.setenv("UNITARES_EMBEDDING_MODEL", "bge-m3")
         monkeypatch.setattr(local_embedding_model, "_model", None)
         monkeypatch.setattr(local_embedding_model, "_state", state)
         mock_db = AsyncMock()
         mock_db.health_check = AsyncMock(return_value={"status": "healthy"})
         with patch("src.mcp_handlers.admin.handlers.mcp_server", mock_mcp_server), \
              patch("src.db.get_db", return_value=mock_db), \
-             patch("src.embeddings.SENTENCE_TRANSFORMERS_AVAILABLE", False), \
+             patch("src.embeddings.SENTENCE_TRANSFORMERS_AVAILABLE", True), \
              patch("src.cache.is_redis_available", return_value=False), \
              patch("src.services.runtime_queries._probe_lease_plane_boundary",
                    new_callable=AsyncMock, return_value={"status": "unavailable"}):

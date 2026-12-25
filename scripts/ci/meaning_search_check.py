@@ -7,8 +7,9 @@
    for without its own key words; at least seven must come back in the top three.
    Ten did when this was written, and word search alone finds two.
 
-If the model cannot be downloaded in time, it says so as a warning and passes:
-that is not a fault in the change under test.
+If the model host cannot be reached or is too slow, it says so as a warning and
+passes: that is not a fault in the change under test. A wrong digest, a missing
+file or a model that does not load fails.
 
     python scripts/ci/meaning_search_check.py --url http://127.0.0.1:8767 --models HOME/models
 """
@@ -26,7 +27,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 NEEDED, WAIT_S = 7, 120
-NO_MODEL = ("could not get the search model", "downloading the search model")
+NO_MODEL = ("could not download the search model", "downloading the search model")
+BROKEN = "could not use the search model"
 
 # The first six numbers from sentence-transformers for the pinned model revision.
 REFERENCE = {
@@ -110,7 +112,7 @@ def main() -> int:
             else:
                 missed.append(summary)
         why = str(reply.get("search_degraded_message") or first(reply, "search_degraded_message") or "")
-        if found >= NEEDED or time.monotonic() > deadline or NO_MODEL[0] in why:
+        if found >= NEEDED or time.monotonic() > deadline or NO_MODEL[0] in why or BROKEN in why:
             break
         time.sleep(2)
     print(f"found by meaning: {found} of {len(FINDINGS)}; missed: {missed}")

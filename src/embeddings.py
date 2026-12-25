@@ -109,6 +109,10 @@ class EmbeddingsService:
 
     async def _ensure_model(self) -> SentenceTransformer:
         """Lazy load model on first use."""
+        if local_runtime_selected():
+            from src import local_embedding_model
+
+            return local_embedding_model.get_model()
         if not SENTENCE_TRANSFORMERS_AVAILABLE:
             raise RuntimeError(
                 "sentence-transformers not installed. Install the extra: "
@@ -233,7 +237,7 @@ class EmbeddingsService:
 
     def is_available(self) -> bool:
         """Check if embeddings service is available."""
-        return SENTENCE_TRANSFORMERS_AVAILABLE
+        return embeddings_available()
 
 
 # Global singleton

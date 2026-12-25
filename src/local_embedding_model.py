@@ -52,7 +52,8 @@ LAYERS, HEADS, WIDTH = 6, 12, 384
 MAX_TOKENS = 256  # The model's own limit; longer text is cut, as sentence-transformers does.
 RETRY_DELAYS_S = (60, 300, 1800, 7200)  # The last one repeats.
 DOWNLOADING = "downloading the search model"
-FAILED = "could not get the search model"
+NO_NETWORK = "could not download the search model"
+BROKEN = "could not use the search model"
 
 
 def local_runtime_selected() -> bool:
@@ -242,7 +243,7 @@ def state() -> str:
 
 def failed() -> bool:
     """The last try to get the model did not work; another one follows."""
-    return _model is None and _state.startswith(FAILED)
+    return _model is None and _state.startswith((NO_NETWORK, BROKEN))
 
 
 def ready() -> bool:
@@ -280,6 +281,16 @@ def _fetch(name: str, target: Path) -> None:
         partial.unlink(missing_ok=True)
 
 
+def _is_network_trouble(exc: Exception) -> bool:
+    """The model host was not reached or could not answer, as opposed to a wrong
+    pin, a missing file or a model that does not load."""
+    import httpx
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500 or exc.response.status_code in (408, 429)
+    return isinstance(exc, httpx.TransportError)
+
+
 def prepare() -> None:
     """Load the model, downloading what is missing. Blocking: call it in a thread."""
     global _model, _state
@@ -312,7 +323,7 @@ async def prepare_with_retries() -> None:
             await asyncio.to_thread(prepare)
             return
         except Exception as exc:  # noqa: BLE001 - search keeps working on words
-            _state = f"{FAILED} ({type(exc).__name__}: {str(exc)[:160]})"
+            _state = f"{NO_NETWORK if _is_network_trouble(exc) else BROKEN} ({type(exc).__name__}: {str(exc)[:160]})"
             logger.warning(
                 "Search by meaning is off for now, search uses words: %s; trying again in %d s", _state, delay
             )

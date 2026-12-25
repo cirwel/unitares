@@ -22,7 +22,7 @@ MEANINGS = (("login", "signed out", "cookie"), ("database", "connection", "pool"
 class FakeModel:
     """One axis per meaning, so words that differ can still be close."""
 
-    def encode(self, text):
+    def encode(self, text, **_):
         vector = np.array([sum(w in text.lower() for w in words) for words in MEANINGS] + [0.01], np.float32)
         return vector / np.linalg.norm(vector)
 
@@ -72,23 +72,31 @@ async def test_the_switch_picks_the_store_and_opening_it_starts_the_model(select
 
 
 @pytest.mark.asyncio
-async def test_one_failed_step_does_not_stop_the_download(selected, monkeypatch):
+@pytest.mark.parametrize("failing", ["_read_stored", "_backfill"])
+async def test_a_database_error_at_the_start_is_tried_again(selected, monkeypatch, failing):
+    import asyncio
+
     done = []
 
-    async def fails(self):
-        raise OSError("database busy")
+    def step(name):
+        async def run(self):
+            done.append(name)
+            if name == failing and done.count(name) < 3:
+                raise OSError("database busy")
+        return run
 
-    async def download():
-        done.append("model")
+    async def ready():
+        return None
 
-    async def backfill(self):
-        done.append("backfill")
+    async def no_wait(_seconds):
+        return None
 
-    monkeypatch.setattr(local.KnowledgeGraphLocalSearch, "_read_stored", fails)
-    monkeypatch.setattr(local_embedding_model, "prepare_with_retries", download)
-    monkeypatch.setattr(local.KnowledgeGraphLocalSearch, "_backfill", backfill)
+    for name in ("_read_stored", "_backfill"):
+        monkeypatch.setattr(local.KnowledgeGraphLocalSearch, name, step(name))
+    monkeypatch.setattr(local_embedding_model, "prepare_with_retries", ready)
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
     await local.KnowledgeGraphLocalSearch()._bring_vectors_up()
-    assert done == ["model", "backfill"]
+    assert done.count(failing) == 3 and done[-2:] == ["_read_stored", "_backfill"]
 
 
 @pytest.mark.asyncio
@@ -97,6 +105,15 @@ async def test_before_the_model_arrives_the_reply_says_so(selected, monkeypatch)
     assert embeddings.embeddings_available() is False
     found, why = await local.KnowledgeGraphLocalSearch().semantic_search("anything")
     assert found == [] and why == {"error": "embeddings_unavailable", "message": "downloading"}
+
+
+@pytest.mark.asyncio
+async def test_the_shared_embedding_service_uses_the_same_model(selected, monkeypatch):
+    service = embeddings.EmbeddingsService()
+    assert service.is_available() is False
+    monkeypatch.setattr(local_embedding_model, "_model", FakeModel())
+    assert service.is_available() is True
+    assert await service.embed("login") == FakeModel().encode("login").tolist()
 
 
 @pytest.fixture
@@ -170,6 +187,12 @@ async def test_findings_are_found_by_meaning_filtered_updated_and_backfilled(sel
         scores = await graph.get_connectivity_scores_batch([_finding(2, "").id, _finding(3, "").id])
         assert scores[_finding(2, "").id] > scores[_finding(3, "").id] == 0
 
+        # Links count before the list is cut: the one linked finding is not the closest.
+        linked = await graph.semantic_search(
+            "login cookie database", limit=1, min_similarity=0.0, exclude_orphans=True, temporal_decay=False,
+        )
+        assert [node.summary for node, _ in linked] == ["Database pool exhausted"]
+
         # An edit moves the finding; a status change can hide it.
         assert await graph.update_discovery(_finding(3, "").id, {"summary": "Login broke"})
         await settled(graph)
@@ -200,7 +223,7 @@ async def test_findings_are_found_by_meaning_filtered_updated_and_backfilled(sel
         assert "Clock" in await search(again, "daylight")
 
         # A model that fails on one question leaves the caller to go on with words.
-        monkeypatch.setattr(FakeModel, "encode", lambda self, text: 1 / 0)
+        monkeypatch.setattr(FakeModel, "encode", lambda self, text, **_: 1 / 0)
         found, why = await again.semantic_search("clock")
         assert found == [] and why["error"] == "embeddings_failed"
     finally:

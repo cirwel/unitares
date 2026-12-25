@@ -139,6 +139,39 @@ def test_a_good_copy_is_not_downloaded_again_and_a_damaged_one_is(unloaded, monk
     assert [path.name for path in lem.model_directory().iterdir()] == ["vocab.txt"]
 
 
+def _http_error(status):
+    import httpx
+
+    request = httpx.Request("GET", "https://example.org")
+    return httpx.HTTPStatusError("no", request=request, response=httpx.Response(status, request=request))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "says"), [
+    (lambda: __import__("httpx").ConnectError("no route"), lem.NO_NETWORK),
+    (lambda: _http_error(503), lem.NO_NETWORK),
+    (lambda: _http_error(404), lem.BROKEN),
+    (lambda: RuntimeError("does not match its pinned digest"), lem.BROKEN),
+    (lambda: KeyError("a tensor"), lem.BROKEN),
+])
+async def test_a_broken_model_is_not_reported_as_a_network_problem(unloaded, monkeypatch, error, says):
+    # scripts/ci/meaning_search_check.py passes on one and fails on the other.
+    def fail():
+        raise error()
+
+    class Stop(Exception):
+        pass
+
+    async def stop(_seconds):
+        raise Stop
+
+    monkeypatch.setattr(lem, "prepare", fail)
+    monkeypatch.setattr(asyncio, "sleep", stop)
+    with pytest.raises(Stop):
+        await lem.prepare_with_retries()
+    assert lem.failed() and lem.state().startswith(says)
+
+
 @pytest.mark.asyncio
 async def test_no_network_is_said_and_tried_again_for_as_long_as_it_takes(unloaded, monkeypatch):
     waits = []
