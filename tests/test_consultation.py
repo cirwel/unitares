@@ -758,6 +758,16 @@ async def test_truncation_is_explicit(monkeypatch):
         "finish_reason": "length",
         "answer_complete": False,
     }
+    assert "cut off at the model's output limit" in parsed["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_whole_answer_is_not_called_cut_off(monkeypatch):
+    monkeypatch.setattr(co, "run_model_inference", AsyncMock(return_value=_completed()))
+
+    parsed = _payload(await co.handle_consult({"brief": "Explain"}))
+
+    assert parsed["message"] == "Advisory consultation completed."
 
 
 @pytest.mark.asyncio
