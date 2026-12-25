@@ -61,9 +61,59 @@
     unknown: { mark: "Declared lineage", row: "declared lineage from", name: "declared, kind not registered" },
   };
 
+  // The server forwards an external event's optional fields unchecked. Turn
+  // any object into its JSON text here, once, so no later step can throw on it.
+  const plain = (v) => (v && typeof v === "object" ? JSON.stringify(v) : v);
+  function plainExternal(e) {
+    if (!e || e.kind !== "external") return e;
+    return Object.fromEntries(Object.entries(e).map(([k, v]) =>
+      [k, k === "failed_jobs" && Array.isArray(v) ? v.map(plain) : plain(v)]));
+  }
+
+  // One push starts a dozen or more workflows, each its own record. Draw one
+  // mark per agent, pull request and commit, at the latest result; every
+  // result stays in the mark's record. A result with no commit stays alone.
+  function foldCi(events) {
+    const groups = new Map();
+    events.forEach((e) => {
+      if (!e || e.event_type !== "github.ci_result" || !e.agent_id || !e.head_sha || isNaN(Date.parse(e.ts))) return;
+      const key = JSON.stringify(["ci", e.agent_id, e.repo, e.pr, e.head_sha]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(e);
+    });
+    const folded = new Set();
+    const marks = [];
+    groups.forEach((runs, key) => {
+      runs.forEach((e) => folded.add(e));
+      // One result is drawn as itself, but keeps the commit's key, so a
+      // selection survives the next result arriving.
+      if (runs.length < 2) { marks.push(Object.assign({}, runs[0], { group_key: key })); return; }
+      const last = runs.reduce((a, b) => (Date.parse(b.ts) > Date.parse(a.ts) ? b : a));
+      marks.push({ kind: "external", event_type: "github.ci_result", ts: last.ts, agent_id: last.agent_id,
+        repo: last.repo, pr: last.pr, head_sha: last.head_sha, group_key: key, runs });
+    });
+    return events.filter((e) => !folded.has(e)).concat(marks);
+  }
+
+  const CI_WORDS = new Map([["failure", "failed"], ["success", "passed"]]);
+  const CI_FAILED = new Set(["failed", "timed out", "startup failure"]);
+  // [word, results] pairs, failures first, then the most common.
+  function ciByConclusion(runs) {
+    const by = new Map();
+    runs.forEach((r) => {
+      const c = String(r.conclusion || "").trim().toLowerCase();
+      const w = CI_WORDS.get(c) || c.replace(/_/g, " ") || "completed";
+      if (!by.has(w)) by.set(w, []);
+      by.get(w).push(r);
+    });
+    return [...by].sort((a, b) => CI_FAILED.has(b[0]) - CI_FAILED.has(a[0]) || b[1].length - a[1].length);
+  }
+  const ciSummary = (runs) => ciByConclusion(runs).map(([w, rs]) => `${rs.length} ${w}`).join(", ");
+
   function externalTitle(e) {
     const pr = e.pr != null ? `PR #${e.pr}` : "PR";
     const t = e.event_type || "";
+    if (e.runs) return `CI · ${pr} · ${ciSummary(e.runs)}`;
     if (t === "github.pr_opened") return `${pr} opened`;
     if (t === "github.pr_merged") return `${pr} merged`;
     if (t === "github.pr_closed") return `${pr} closed`;
@@ -119,13 +169,13 @@
     // that adds or drops other events.
     BY_KEY = {};
     const keep = (e) => {
-      const key = [e.kind, e.agent_id, e.ts, e.event_id || e.fingerprint || e.outcome_id || e.session_id || e.authored_by || ""].join("|");
+      const key = e.group_key || [e.kind, e.agent_id, e.ts, e.event_id || e.fingerprint || e.outcome_id || e.session_id || e.authored_by || ""].join("|");
       BY_KEY[key] = e;
       return key;
     };
 
     const paused = {};
-    (model.events || []).forEach((e) => {
+    foldCi((model.events || []).map(plainExternal)).forEach((e) => {
       if (!e || !e.agent_id || isNaN(Date.parse(e.ts))) return;
       const t = Date.parse(e.ts);
       if (e.kind === "lineage" && e.parent_agent_id) {
@@ -284,7 +334,21 @@
           ["Repository", e.repo || "—"],
           ["PR", e.pr != null ? `#${e.pr}` : "—"]
         );
-        if (e.event_type === "github.ci_result") {
+        if (e.runs) {
+          note = "Every CI result recorded in this window for one commit. A re-run is its own result.";
+          ciByConclusion(e.runs).forEach(([word, runs]) => {
+            const names = runs.map((r) => {
+              const failedJobs = Array.isArray(r.failed_jobs) ? r.failed_jobs.filter((j) => j != null && j !== "") : [];
+              const jobs = failedJobs.length ? ` (${failedJobs.join(", ")})` : "";
+              const attempt = r.attempt > 1 ? `, attempt ${r.attempt}` : "";
+              return (r.workflow || r.app || "check") + attempt + jobs;
+            });
+            rows.push([`${word[0].toUpperCase()}${word.slice(1)} (${runs.length})`, names.join("; ")]);
+          });
+          const distinct = (k) => [...new Set(e.runs.map((r) => r[k]).filter(Boolean))].join("; ");
+          if (distinct("fingerprint")) rows.push(["Fingerprints", distinct("fingerprint")]);
+          if (distinct("producer")) rows.push(["Producer", distinct("producer")]);
+        } else if (e.event_type === "github.ci_result") {
           rows.push(["Workflow", e.workflow || e.app || "—"], ["Conclusion", e.conclusion || "—"]);
           if (Array.isArray(e.failed_jobs) && e.failed_jobs.length) {
             rows.push(["Failed jobs", e.failed_jobs.join(", ")]);

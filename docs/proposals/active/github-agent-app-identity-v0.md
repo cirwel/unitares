@@ -104,7 +104,9 @@ preselect settings; they do not create the App or prove installation.
 
 Registration completed on 2026-10-13 using an operator-authorized new Chrome
 tab and operator passkey confirmation. App ID **5306351**, installation ID
-**171128073**; only `cirwel/unitares` is selected. These are public identifiers,
+**171128073**; only `cirwel/unitares` was selected at registration, and the
+installation has since been extended beyond it (`cirwel/fleet-ops` at least).
+These are public identifiers,
 not credentials. The signing key is held in owner-only local configuration;
 its fingerprint was verified and the unused first key was revoked. No private
 key or installation token is committed, placed in a PR body, or stored in KG.
@@ -120,8 +122,8 @@ Before general rollout, prove a bot-attributed draft PR on an agent-owned smoke
 branch, a permitted push and label operation, CI visibility, token expiry, and
 denial on an unselected repository. Verify the human's normal CLI remains
 `cirwel`. Record evidence on the original KG audit, then migrate supported
-clients individually. Until those checks pass, this is prepared configuration,
-not a live bot identity. Cloud Claude's limitation and all operator-only acts
+clients individually. The live checks are recorded below, and the bot identity
+is live (it authored #2781, merged 2026-10-13). Cloud Claude's limitation and all operator-only acts
 retain the existing policy; actor `cirwel` alone remains insufficient proof.
 
 ## Local command path and verification
@@ -161,7 +163,8 @@ explicit revocation were checked separately.
 Local Codex and local Claude share the host contract directing UNITARES
 GitHub operations through this runner. Existing sessions need that instruction
 in their current context; there is no automatic shell-command rewriting.
-Other repositories and cloud Claude retain their existing paths. This is an
+Cloud Claude retains its existing path; other `cirwel` repositories where the
+App is installed use this runner with `--repo`. This is an
 attribution convention, not OS isolation: same-user processes can still read
 same-user files, so the runner cannot establish exclusive human credentials.
 It grants no new authority to the PR footer or bot actor.

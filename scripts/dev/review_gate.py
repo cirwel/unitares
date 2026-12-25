@@ -2177,6 +2177,8 @@ _FAMILY_TOKENS = {
     "anthropic": {"claude", "anthropic", "opus", "sonnet", "haiku"},
     # gemma: Google's open model, what a free local verifier runs.
     "google": {"antigravity", "agy", "gemini", "gemma", "google"},
+    # Recorded by hand (record --independent); no provider here runs it.
+    "zhipu": {"glm", "zhipu"},
 }
 
 
@@ -5091,7 +5093,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     print(f"[review] NEEDS SECOND FAMILY: {sensitive[0]} is security-sensitive and needs review "
           f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}. "
           "Or record an independent review under a name that carries its model family "
-          "(e.g. gemini-…, gpt-…) with ./scripts/dev/review.sh record --independent.")
+          "(e.g. gemini-…, gpt-…, glm-…) with ./scripts/dev/review.sh record --independent.")
     return NEEDS_SECOND_FAMILY
 
 

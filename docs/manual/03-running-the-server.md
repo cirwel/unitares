@@ -46,9 +46,8 @@ curl -s -X POST http://127.0.0.1:8767/v1/tools/call \
   -d '{"name":"<tool_name>","arguments":{ ... }}'
 ```
 
-Client-specific MCP configuration (Claude Code, Codex, Claude Desktop, others) is routed from
-[chapter 4](04-integrating-agents.md#45-connect-a-client-or-resident) and lives
-canonically in [`../integration/MCP_CLIENTS.md`](../integration/MCP_CLIENTS.md).
+Client-specific configuration (Claude Code, Codex, Claude Desktop, others) lives
+in one place: [Connecting a client](../integration/MCP_CLIENTS.md).
 
 ## 3.4 The dashboard
 
@@ -94,7 +93,7 @@ python src/mcp_server.py --port 8767
    export UNITARES_MCP_BEARER_TOKENS="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
    ```
 
-   Comma-separated values let an old and a new token overlap during a rotation; the server reads the list from its environment, so a changed list takes effect on restart. For OAuth 2.1, set `UNITARES_OAUTH_ISSUER_URL` instead (see [`../integration/MCP_CLIENTS.md`](../integration/MCP_CLIENTS.md#remote-connectors-hosted-claudeai-perplexity-etc) and `src/oauth_provider.py`). OAuth protects the `/mcp` resource by default; use `UNITARES_OAUTH_RESOURCE_URL` only if a proxy exposes it at a different public URL. OAuth gates `/mcp` on every request, which locks out local clients that do not speak OAuth; set `UNITARES_OAUTH_PUBLIC_PORT` to give the tunnel its own OAuth-gated loopback listener. Dynamic registration and automatic approval are closed by default. Configure a static client for ordinary use, or deliberately set both `UNITARES_OAUTH_DYNAMIC_REGISTRATION=true` and `UNITARES_OAUTH_AUTO_APPROVE=true` during a bounded enrollment window, then close them and restart.
+   Comma-separated values let an old and a new token overlap during a rotation; the server reads the list from its environment, so a changed list takes effect on restart. For OAuth 2.1, set `UNITARES_OAUTH_ISSUER_URL` instead (see [`../integration/REMOTE_CONNECTORS.md`](../integration/REMOTE_CONNECTORS.md#remote-connectors-hosted-claudeai-perplexity-etc) and `src/oauth_provider.py`). OAuth protects the `/mcp` resource by default; use `UNITARES_OAUTH_RESOURCE_URL` only if a proxy exposes it at a different public URL. OAuth gates `/mcp` on every request, which locks out local clients that do not speak OAuth; set `UNITARES_OAUTH_PUBLIC_PORT` to give the tunnel its own OAuth-gated loopback listener. Dynamic registration and automatic approval are closed by default. Configure a static client for ordinary use, or deliberately set both `UNITARES_OAUTH_DYNAMIC_REGISTRATION=true` and `UNITARES_OAUTH_AUTO_APPROVE=true` during a bounded enrollment window, then close them and restart.
 
 After changing any of these, restart and sanity-check from outside:
 
