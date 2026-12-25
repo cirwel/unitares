@@ -29,7 +29,7 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     )
     assert definition in product_text
     assert definition in landing_text
-    # Above the fold uses plain MCP-server framing matching README.md; the
+    # Above the fold uses plain MCP-server framing owned by index.md; the
     # precise definition sits below the fold under "In precise terms".
     above_the_fold, below_the_fold = landing_text.split('class="actions"', 1)
     assert "open-source, self-hosted MCP server" in above_the_fold

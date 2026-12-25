@@ -97,11 +97,14 @@ of truth are unchanged; only the served hostname moves.
 The landing page copies its shared wording verbatim:
 
 - The heading (the tagline, "Accountability infrastructure for long-running AI
-  agents") and the one-line summary under it come from the root `README.md`;
-  the above-the-fold lead describes UNITARES in plain words matching `README.md`.
+  agents") and the one-line summary under it come from the root `README.md`.
 - The paragraph beginning "UNITARES is self-hosted" comes from
   [`docs/PRODUCT_DEFINITION.md`](../PRODUCT_DEFINITION.md#how-it-fits-together)
   and sits below the fold under **In precise terms** (matching `cirwel.org`).
+
+The above-the-fold overview paragraph ("UNITARES is an open-source, self-hosted
+MCP server...") is a plain-language paraphrase owned by `index.md` itself, not a
+verbatim copy from `README.md`.
 
 To change one, change its owner first, then this landing page, then cirwel.org,
 which pins the same strings through its claims register
