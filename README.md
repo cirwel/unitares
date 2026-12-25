@@ -47,7 +47,7 @@ A new session can look up what earlier ones found, what is still open, and how t
 
 A different model may catch what yours missed. With `consult`, whichever agent you are using can put a plan, a diff or an assumption in front of another model and get its critique back in the same session.
 
-- **Ask one, or two or three at once.** Any connected agent can put a design in front of a different model family — Claude, Codex, Antigravity, or a local model. Each model answers separately and nothing blends the answers, so you see where they disagree.
+- **Ask one, or two or three at once.** Any connected agent can put a design in front of a different model, through Claude, Codex, Antigravity, or a local model. Each model answers separately and nothing blends the answers, so you see where they disagree.
 - **Private by default.** Questions go to a model you run yourself unless the agent explicitly allows an outside one.
 - **Uses what you already have.** A local model, or your existing Claude, Codex and Antigravity plans (calls count toward their limits).
 
