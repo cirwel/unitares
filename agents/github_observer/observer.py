@@ -449,6 +449,7 @@ def collect_pr_events(
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
 
     checkin_list = list(checkins) if checkins is not None else None
+    has_agent_claim_checkin = False
     earliest_unopened_claim_ts: datetime | None = None
     if checkin_list:
         for item in checkin_list:
@@ -459,6 +460,7 @@ def collect_pr_events(
                 continue
             if not is_success_claim(item.get("report_excerpt"), claim_pattern=claim_pattern):
                 continue
+            has_agent_claim_checkin = True
             if seen(claim_fingerprint(pr, int(item["state_id"]), "open")):
                 continue
             if earliest_unopened_claim_ts is None or c_dt < earliest_unopened_claim_ts:
@@ -490,7 +492,34 @@ def collect_pr_events(
         key = (int(run["id"]), int(run.get("run_attempt") or 1))
         if not seen(ci_fingerprint(pr, *key)):
             failed[key] = reader.failed_jobs(repo, *key)
-    checks = reader.check_runs(repo, str(head["sha"])) if head.get("sha") else []
+    checked_head_shas: set[str] = set()
+    checks: list[Mapping[str, Any]] = []
+    seen_check_keys: set[tuple[Any, Any, Any]] = set()
+
+    def _load_checks_for_sha(sha: str, *, filter_to_sha: bool) -> None:
+        if not sha or sha in checked_head_shas:
+            return
+        checked_head_shas.add(sha)
+        for chk in reader.check_runs(repo, sha):
+            if filter_to_sha and chk.get("head_sha") != sha:
+                continue
+            dedup = (chk.get("id"), chk.get("status"), chk.get("conclusion"))
+            if dedup not in seen_check_keys:
+                seen_check_keys.add(dedup)
+                checks.append(chk)
+
+    if head.get("sha"):
+        _load_checks_for_sha(str(head["sha"]), filter_to_sha=False)
+    if prior_claims or has_agent_claim_checkin:
+        extra_shas: list[str] = []
+        for saved in (prior_claims or {}).values():
+            s_head = saved.get("head_sha")
+            if isinstance(s_head, str) and s_head:
+                extra_shas.append(s_head)
+        extra_shas.extend(ordered_commits)
+        extra_shas.extend(str(r["head_sha"]) for r in runs if r.get("head_sha"))
+        for extra_sha in extra_shas:
+            _load_checks_for_sha(extra_sha, filter_to_sha=True)
     reviews, untrusted = review_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
@@ -526,6 +555,7 @@ def collect_pr_events(
             prior_claims=prior_claims,
             pr_commit_shas=ordered_commits,
             pending_head_shas=pending_shas,
+            checked_head_shas=checked_head_shas,
             head_first_seen=starts,
             merged_at=merged_ts,
             other_agent_prs=other_agent_prs,

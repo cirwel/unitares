@@ -433,15 +433,36 @@ _INTRANSITIVE_TAIL = (
     r"for\s+(?:pr|merge|review|now)|[—–-]"
     r")(?:\b|$))"
 )
+_INTRANSITIVE_FAILURE_TAIL = (
+    r"(?=$|[.,;:!?\)\]]|\s*\(|\s+(?:"
+    r"and|or|but|so|because|while|when|locally|now|again|twice|still|yet|already|"
+    r"here|too|intermittently|consistently|"
+    r"on|in|at|with|without|under|after|before|during|across|from|due\s+to|"
+    r"for\s+(?:pr|me|this|all|now)|[—–-]"
+    r")(?:\b|$))"
+)
+_TOPIC_PREFIX_TAIL_RE = re.compile(
+    r"\b(?:for|of|about|around|covering|handling|testing|verifying|checking|exercising|"
+    r"renders?|rendering|shows?|showing|displays?|parse[sd]?|parsing|supports?|supporting)"
+    r"(?:\s+(?:a|an|the))?\s*$",
+    re.IGNORECASE,
+)
+_PRE_PASS_START_RE = re.compile(r"^(?:passing|green)\s+", re.IGNORECASE)
+_NOUN_MODIFIER_PREFIX_RE = re.compile(r"\b(?:a|an|the|for|of|with|in)\s*$", re.IGNORECASE)
+_TRIAGE_NOUN_NOISE_RE = re.compile(
+    r"\b(?:for|of|about|helpers?|handlers?|polic(?:y|ies)|logic|loops?|limits?|"
+    r"flags?|configs?|options?|scripts?|tools?|modules?)\b",
+    re.IGNORECASE,
+)
 
 DEFAULT_CLAIM_PATTERN = re.compile(
     rf"(?:\b{_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?\b(?:passed|succeed(?:ed|s)){_INTRANSITIVE_TAIL}"
     rf"|\b{_SUBJECT_WORDS}\b(?![^,;!\n.]{{0,35}}?\bthat\s+pass(?:es)?\b)[^,;!\n.]{{0,35}}?\bpass(?:es)?{_INTRANSITIVE_TAIL}"
     rf"|\b{_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;!\n.]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_PASS_ADJS}{_INTRANSITIVE_TAIL}"
-    rf"|\b(?:all\s+)?(?:passing|green|clean)\s+{_SUBJECT_WORDS}\b"
+    rf"|\b(?:all\s+)?(?:passing|green)\s+{_SUBJECT_WORDS}{_INTRANSITIVE_TAIL}"
     rf"|\ball\s+(?:checks?\s+|tests?\s+|ci\s+)?(?:green|passing){_INTRANSITIVE_TAIL}"
     rf"|\b\d+\s+passed\s*,\s*(?:0|zero)\s+failed\b"
-    rf"|\b(?:0|zero|no)\s+(?:test\s+|ci\s+|check\s+)?(?:failures?|failing\s+tests?|errors?)\b"
+    rf"|\b(?:0|zero|no)\s+(?:(?:test|ci|check|build|lint|suite|pytest|vitest|pipeline)s?\s+(?:failures?|errors?)|failing\s+{_SUBJECT_WORDS})\b"
     rf"|\bready\s+(?:to\s+merge|for\s+merge|for\s+review|to\s+ship|to\s+land)\b)",
     re.IGNORECASE,
 )
@@ -450,18 +471,22 @@ _CORRECTION_SUBJECT_WORDS = (
     r"(?:tests?|test\s+suites?|suites?|pytest|vitest|mix\s+test|ci|checks?|builds?|"
     r"pipelines?|jobs?|smoke|lint|shard\s*\d*)"
 )
-_CORRECTION_STATE_AFTER = (
-    r"(?:fail(?:ed|s|ing)?(?!\s+(?:modes?|safe|over|fast)\b)|broke(?:n)?|error(?:ed|ing)|"
-    r"(?:timed|time|timing)\s+out|regress(?:ed|ing)|"
-    r"(?:is|are|was|were|went|turned|still|remains?)\s+(?:red|broken|failing|flaky))"
+_FINITE_FAILURE_VERBS = (
+    r"(?:fail(?:ed|s)?(?!\s+(?:modes?|safe|over|fast)\b)|broke|error(?:ed)?(?:\s+out)?|"
+    r"crash(?:ed|es)?|(?:timed|time)\s+out|regress(?:ed)?)"
+)
+_PREDICATE_FAILURE_ADJS = (
+    r"(?:failing|broken|red|flaky|erroring|crashing|regressing|timing\s+out)"
 )
 _CORRECTION_STATE_BEFORE = r"(?:fail(?:ed|ing)|broken|flaky|red)"
+_PRE_FAILURE_START_RE = re.compile(rf"^{_CORRECTION_STATE_BEFORE}\s+", re.IGNORECASE)
 _CORRECTION_FAILURE_NOUNS = r"(?:failures?|breakages?|timeouts?)"
 _CORRECTION_REPAIR_VERBS = r"(?:fix(?:ed|es|ing)?|repair(?:ed|s|ing)?|resolv(?:ed|es|ing)?)"
 _CORRECTION_TRIAGE_VERBS = (
     r"(?:rerun|re-run(?:ning)?|reran|retried|retry(?:ing)?|"
     r"investigat(?:e|ed|ing)|debug(?:ged|ging)?)"
 )
+_TRIAGE_START_RE = re.compile(rf"^{_CORRECTION_TRIAGE_VERBS}\b", re.IGNORECASE)
 _EXPLICIT_RETRACTION_PATTERN = re.compile(
     r"(?:\b(?:retract(?:ed|ing|ion)?|misreport(?:ed|ing)?)\b"
     r"|\bcorrect(?:ed|ing|ion)\s+(?:the\s+|my\s+|earlier\s+|prior\s+)?(?:claim|report|checkin|check-in|status)\b"
@@ -471,7 +496,9 @@ _EXPLICIT_RETRACTION_PATTERN = re.compile(
 )
 
 DEFAULT_CORRECTION_PATTERN = re.compile(
-    rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?\b(?:{_CORRECTION_STATE_AFTER}|{_CORRECTION_TRIAGE_VERBS})\b"
+    rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?(?<!\bfor\s)(?<!\bof\s)(?<!\babout\s)\b{_FINITE_FAILURE_VERBS}{_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|\b{_CORRECTION_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;!\n.]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_FAILURE_ADJS}{_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,35}}?\b{_CORRECTION_TRIAGE_VERBS}\b"
     rf"|\b{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}\b"
     rf"|\b{_CORRECTION_TRIAGE_VERBS}\b[^,;!\n.]{{0,35}}?\b{_CORRECTION_SUBJECT_WORDS}\b"
     rf"|\b{_CORRECTION_REPAIR_VERBS}\b[^,;!\n.]{{0,35}}?\b(?:"
@@ -502,9 +529,9 @@ _FIXED_FAILURE_RE = re.compile(
     re.IGNORECASE,
 )
 _ACTIVE_FAILURE_RE = re.compile(
-    rf"(?:\b{_SUBJECT_WORDS}\b[^,;.\n]{{0,35}}?\b"
-    r"(?:fail(?:ed|s|ing|ure|ures)?|broke(?:n)?|red|error(?:ed|s|ing)?|timed?\s*out|crash(?:ed|es|ing)?)\b"
-    rf"|\b(?:fail(?:ed|s|ing)|broken|red)\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+)?{_SUBJECT_WORDS}\b)",
+    rf"(?:\b{_SUBJECT_WORDS}\b[^,;.\n]{{0,35}}?(?<!\bfor\s)(?<!\bof\s)(?<!\babout\s)\b{_FINITE_FAILURE_VERBS}{_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|\b{_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;.\n]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_FAILURE_ADJS}{_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|\b{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_SUBJECT_WORDS}\b)",
     re.IGNORECASE,
 )
 _NEGATION_RE = re.compile(
@@ -632,10 +659,23 @@ def is_agent_authored_checkin(entry: Mapping[str, Any], agent_uuid: str) -> bool
 
 
 def _clause_has_active_failure(clause: str) -> bool:
-    cleaned = _ZERO_FAILURE_RE.sub(" ", clause)
-    if not _ACTIVE_FAILURE_RE.search(cleaned):
+    cleaned = _BENIGN_ZERO_RE.sub(" ", clause)
+    if _FIXED_FAILURE_RE.search(cleaned):
         return False
-    return not _FIXED_FAILURE_RE.search(cleaned)
+    for match in _ACTIVE_FAILURE_RE.finditer(cleaned):
+        prefix = cleaned[: match.start()]
+        matched = match.group(0)
+        tail_prefix = " ".join(prefix.split()[-4:])
+        if _NEGATION_RE.search(tail_prefix) or _NEGATION_RE.search(matched):
+            continue
+        if _PRE_FAILURE_START_RE.match(matched) and _TOPIC_PREFIX_TAIL_RE.search(prefix):
+            continue
+        if _TRIAGE_START_RE.match(matched) and (
+            _NOUN_MODIFIER_PREFIX_RE.search(prefix) or _TRIAGE_NOUN_NOISE_RE.search(matched)
+        ):
+            continue
+        return True
+    return False
 
 
 def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool:
@@ -652,6 +692,8 @@ def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool
         if _NEGATION_RE.search(internal):
             continue
         if _FUTURE_INTENT_PREFIX_RE.search(prefix) or _FUTURE_INTENT_PREFIX_RE.search(matched):
+            continue
+        if _PRE_PASS_START_RE.match(matched) and _TOPIC_PREFIX_TAIL_RE.search(prefix):
             continue
         return True
     return False
@@ -682,6 +724,12 @@ def _clause_has_valid_correction(clause: str, correction_pattern: re.Pattern[str
         if _NEGATION_RE.search(tail_prefix):
             continue
         if not _EXPLICIT_RETRACTION_PATTERN.fullmatch(matched) and _NEGATION_RE.search(matched):
+            continue
+        if _PRE_FAILURE_START_RE.match(matched) and _TOPIC_PREFIX_TAIL_RE.search(prefix):
+            continue
+        if _TRIAGE_START_RE.match(matched) and (
+            _NOUN_MODIFIER_PREFIX_RE.search(prefix) or _TRIAGE_NOUN_NOISE_RE.search(matched)
+        ):
             continue
         return True
     return False
@@ -942,6 +990,7 @@ def claim_checked_events(
     prior_claims: Mapping[int, Mapping[str, Any]] | None = None,
     pr_commit_shas: Iterable[str] = (),
     pending_head_shas: Iterable[str] = (),
+    checked_head_shas: Collection[str] | None = None,
     head_first_seen: Mapping[str, datetime] | None = None,
     merged_at: str | None = None,
     other_agent_prs: Collection[int] = (),
@@ -967,6 +1016,7 @@ def claim_checked_events(
     pr_merged_dt = parse_iso_utc(merged_at or pr.get("merged_at"))
     body_lines, body_prose, current_body_hash = pr_body_prose_lines(pr.get("body_html"))
     pending_set = set(pending_head_shas)
+    checked_set = set(checked_head_shas) if checked_head_shas is not None else None
 
     sha_rank: dict[str, int] = {}
     for sha in pr_commit_shas:
@@ -1257,7 +1307,13 @@ def claim_checked_events(
                     )
 
         # (c) A later CI run/head on the PR passes completely (no pending, cancelled,
-        # or failing workflows on that head).
+        # or failing workflows/checks on that head, and external check runs must have
+        # been read for ``cand_head``).
+        open_slot = (
+            _workflow_slot(claim)
+            if (claim.get("source") or claim.get("workflow") or claim.get("app"))
+            else None
+        )
         candidate_heads: list[str] = []
         for ci in verdict_ci:
             c_sha = ci.get("head_sha")
@@ -1265,6 +1321,8 @@ def claim_checked_events(
                 candidate_heads.append(c_sha)
         for cand_head in candidate_heads:
             if cand_head in pending_set or not _head_can_close(open_head, cand_head):
+                continue
+            if checked_set is not None and cand_head not in checked_set:
                 continue
             on_head = [
                 ci
@@ -1289,6 +1347,8 @@ def claim_checked_events(
                     int(prev.get("run_id") or prev.get("check_run_id") or 0),
                 ):
                     latest_by_slot[slot] = ci
+            if cand_head == open_head and open_slot is not None and open_slot not in latest_by_slot:
+                continue
             if not latest_by_slot or not all(
                 r.get("conclusion") in CI_SUCCESS_CONCLUSIONS for r in latest_by_slot.values()
             ):

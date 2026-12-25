@@ -2129,6 +2129,7 @@ def _checkin(
         "505 passed, 0 failed, CI green",
         "140 passed, 0 skipped, CI green",
         "505 passed, 0 failed",
+        "Added tests for failed logins; all tests pass.",
     ],
 )
 def test_is_success_claim_matches_positive_agent_claims(excerpt):
@@ -2145,6 +2146,9 @@ def test_is_success_claim_matches_positive_agent_claims(excerpt):
         "Added tests for clean shutdown.",
         "Added tests for passing args through the proxy.",
         "Added tests that pass args through the proxy.",
+        "Added a script for clean builds.",
+        "Added badge rendering for green checks.",
+        "The parser now raises no errors on empty input.",
         "Tests pass invalid headers to the endpoint.",
         "Tests clean up temp directories.",
         "No tests, builds, or checks passed.",
@@ -3573,3 +3577,177 @@ def test_round2_sibling_runs_sharing_workflow_name_and_rejected_open_guard(tmp_p
     )
     store.close()
     assert f"{RID}#3259:claim:840:closed" not in attempted_poll2
+
+
+def test_round3_external_check_failure_followed_by_new_push_never_false_closes(
+    tmp_path, pr_open
+):
+    # P1: Head A (262a42ab) fails external check CodeQL at t1 (00:35:00Z), opening claim 901,
+    # while Actions Tests on Head A passes later at t2 (00:42:18Z > t1).
+    # Then Head B (HEAD) is pushed and is still failing (or in_progress).
+    # Poll 2 MUST read external check runs for Head A too (and check open_slot) so Head A's
+    # passing Actions run never falsely closes claim 901 as ci_passed!
+    head_a = "262a42ab7e7469103ca1918471196a3bb8a96144"
+    pr_at_head_a = copy.deepcopy(pr_open)
+    pr_at_head_a["head"]["sha"] = head_a
+
+    codeql_fail_a = {
+        "id": 7770001,
+        "name": "CodeQL",
+        "head_sha": head_a,
+        "status": "completed",
+        "conclusion": "failure",
+        "started_at": "2026-11-14T00:33:00Z",
+        "completed_at": "2026-11-14T00:35:00Z",
+        "app": {"slug": "github-code-scanning"},
+    }
+    codeql_fail_b = dict(
+        codeql_fail_a,
+        id=7770002,
+        head_sha=HEAD,
+        started_at="2026-11-14T01:15:00Z",
+        completed_at="2026-11-14T01:26:00Z",
+    )
+
+    class Poll1HeadAReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_at_head_a])
+
+        def commit_shas(self, repo, number):
+            return [head_a]
+
+        def workflow_runs(self, repo, branch):
+            return [
+                dict(r, conclusion="success", updated_at="2026-11-14T00:42:18Z")
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == head_a and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            return [codeql_fail_a] if sha == head_a else []
+
+    store = FingerprintStore(tmp_path / "ext_check.sqlite3")
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(901, "2026-11-14T00:30:00Z", "All tests pass; ready to merge.")]}
+    )
+    posted1: list[dict] = []
+    obs.run_cycle(
+        Poll1HeadAReader(),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted1.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+    )
+    claims1 = [e for e in posted1 if e["type"] == "github.claim_checked"]
+    assert [(c["checkin_state_id"], c["status"], c["source"], c["workflow"]) for c in claims1] == [
+        (901, "open", "check", "CodeQL")
+    ]
+
+    # Poll 2: Head B (HEAD) is pushed; Head B passes Actions but fails CodeQL (and an
+    # intermediate head scenario where Head A had passing Actions + failing CodeQL).
+    class Poll2HeadBReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_open])
+            self.checked_shas: list[str] = []
+
+        def workflow_runs(self, repo, branch):
+            out = []
+            for r in super().workflow_runs(repo, branch):
+                if r["head_sha"] == head_a and r["name"] == "Tests":
+                    out.append(dict(r, conclusion="success", updated_at="2026-11-14T00:42:18Z"))
+                elif r["head_sha"] == HEAD:
+                    out.append(dict(r, conclusion="success"))
+            return out
+
+        def check_runs(self, repo, sha):
+            self.checked_shas.append(sha)
+            if sha == head_a:
+                return [codeql_fail_a]
+            if sha == HEAD:
+                return [codeql_fail_b]
+            return []
+
+    reader2 = Poll2HeadBReader()
+    posted2: list[dict] = []
+    obs.run_cycle(
+        reader2,
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted2.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store,
+    )
+    store.close()
+    assert head_a in reader2.checked_shas and HEAD in reader2.checked_shas
+    assert not [e for e in posted2 if e["type"] == "github.claim_checked"]
+
+
+def test_round3_work_descriptions_for_failed_logins_do_not_close_or_suppress_claims(pr_open):
+    # P1: "Added tests for failed logins." and "Added tests for failed logins; all tests pass."
+    # are descriptions of test topics, NOT claim corrections or active test failures.
+    for non_corr in (
+        "Added tests for failed logins.",
+        "Added tests for failed logins; all tests pass.",
+        "Added tests for failing sockets.",
+        "Added checks for broken links.",
+        "Added a retry helper for flaky tests.",
+        "Added parser for failed checks.",
+    ):
+        assert ev.is_claim_correction(non_corr) is False
+
+    # And genuine failure reports with prepositional subjects ("Tests for observer failed.")
+    # still register as corrections!
+    assert ev.is_claim_correction("Tests for observer failed.") is True
+
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] != HEAD and r.get("conclusion") != "cancelled"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    # 1. Before CI fails at 00:42:18Z, "Added tests for failed logins." at 00:35:00Z must NOT
+    # set supersede_ts and suppress claim 910 from opening!
+    # 2. After CI fails at 00:42:18Z, "Added tests for failed logins; all tests pass." at 00:48:00Z
+    # must NOT close claim 910!
+    tl = _StaticTimelineReader(
+        {
+            AGENT: [
+                _checkin(910, "2026-11-14T00:30:00Z", "All tests pass; ready to merge."),
+                _checkin(911, "2026-11-14T00:35:00Z", "Added tests for failed logins."),
+                _checkin(
+                    912,
+                    "2026-11-14T00:48:00Z",
+                    "Added tests for failed logins; all tests pass.",
+                ),
+            ]
+        }
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"]) for c in claims] == [(910, "open")]
