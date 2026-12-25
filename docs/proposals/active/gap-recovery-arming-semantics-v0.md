@@ -1,6 +1,6 @@
 # Gap-Recovery Arming Semantics — v0
 
-**Status:** Draft / **decision pending — operator call, deliberately not taken here.**
+**Status:** Draft / **parked in place at the operator's 2026-11-23 selection — the decision remains an operator call if resumed, deliberately not taken here.**
 **Scope:** `config.GAP_RECOVERY_ARM_SECONDS`, `config.GAP_RECOVERY_CYCLES`, `config.DT_MAX`, and `_maybe_gap_suppress` in `src/governance_monitor.py`. Server-side only; no schema, no migration.
 **Referent for:** the dangling `See task #7 for semantics decision` comment formerly at `src/governance_monitor.py`, which pointed at a tracker item with no trace in the repo or the issue list.
 
@@ -18,7 +18,7 @@ Arming tested `scaled_dt > DT_MAX`.
 
 But `scaled_dt = elapsed × (DT / DT_EXPECTED_INTERVAL) = elapsed / 150`, so testing `scaled_dt > DT_MAX` is testing `elapsed > 150s`. An integration bound was doing duty as a definition of absence, and the enforcement threshold was the arithmetic residue of two constants picked for an unrelated purpose.
 
-The mechanism was built for MacBook clamshell sleep-wake (`GAP_RECOVERY_CYCLES`, PR #224; the 2026-05-08→12 Lumen/Sentinel/Watcher false high-risk incident; KG discovery `2026-05-15T14:27:26.894282+00:00`). Nothing about that incident implies 150 seconds. A sleep is hours.
+The mechanism was built for MacBook clamshell sleep-wake (`GAP_RECOVERY_CYCLES`, PR #461; the 2026-05-08→12 Lumen/Sentinel/Watcher false high-risk incident; KG discovery `2026-05-15T14:27:26.894282+00:00`). Nothing about that incident implies 150 seconds. A sleep is hours.
 
 ## What the data establishes
 
@@ -101,5 +101,5 @@ Not required before deciding — the operator may set the value arbitrarily — 
 
 - `docs/ontology/eisv-proprioception-contract.md` — rows 24, 35, 40, 41 (the audit; rows 24/41 are the measurement, 35 the coupling)
 - `docs/dev/GOVERNANCE_SENSITIVITY.md` — the sensitivity inventory entry
-- `docs/CHANGELOG.md` — #224 (saturation logging), #1528 (`/v1/enforcement/divergence`)
+- `docs/releases/archive/CHANGELOG-pre-3.0.md` — #224 (saturation logging), #1528 (`/v1/enforcement/divergence`)
 - `tests/test_gap_suppression.py::TestArmingIsIndependentOfIntegrationDt` — the equivalence and independence pins
