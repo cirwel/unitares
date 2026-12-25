@@ -49,7 +49,7 @@ apply. `src/inference_config.py` parses it.
 ```yaml
 version: 1
 hosts:
-  antigravity:host-adapter: { enabled: false }   # switch a CLI host off
+  hf:router: { enabled: false }   # switch a built-in host off
 jobs:
   consult.thorough:   { prefer: [claude:host-adapter, codex:host-adapter] }
   dialectic_reviewer: { prefer: [codex:host-adapter, claude:host-adapter] }
@@ -59,9 +59,10 @@ jobs:
 `codex:host-adapter` and `antigravity:host-adapter`. The file can set a built-in's
 `enabled` and `family`, and list it in jobs. It cannot change how one runs.
 
-- `enabled: false` works for the three CLI hosts only. It does not stop standard
-  `consult` or `call_model` from using `ollama:local` or `hf:router`. To stop the
-  Hugging Face route, unset `HF_TOKEN` and `HUGGINGFACE_TOKEN`.
+- `enabled: false` stops `consult`, `delegate_inference`, `call_model` and the
+  orchestrated reviewer's list from using that host. Internal local callers (the
+  in-process reviewer, check-in coaching, knowledge synthesis) do not read it for
+  `ollama:local`; unset `UNITARES_MODEL_ID` to stop those.
 - `family` affects `consult`. The reviewer ignores it.
 
 **Jobs** are a closed set:
@@ -93,6 +94,7 @@ an unknown or duplicate field, an unknown family or job, a job naming an
 undeclared host, something that looks like a credential) makes every job it would
 configure refuse with the line or field at fault. The server does not fall back
 to the defaults, because that could re-enable a host the operator switched off.
+For the same reason `hf:router` is refused; the local endpoint still answers.
 The doctor's `inference_hosts_file` check prints what loaded.
 
 The file is re-read when it changes. The reviewer's launch profile is an
@@ -134,9 +136,9 @@ object but not approve in the orchestrated reviewer.
 or the list cannot be resolved, the in-process local reviewer does not stand in: a
 review nobody claims waits for facilitation. Setting a list without
 `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1` therefore leaves such reviews waiting,
-and so does a failed dispatch. These rules cover `request_review`;
-`dialectic(reviewer_mode='llm')` is a separate path that always uses the local
-model.
+and so does a failed dispatch. Automatic recovery of a paused agent follows the
+same rule: when no peer is available it asks the local model, which may object,
+but its approval is recorded as withheld and does not release the agent.
 
 **The local model is never a listed host:**
 
@@ -249,8 +251,9 @@ A profile fixes where secrets are sent, so an outdated one is an outdated policy
 - **Renaming a setting:** add the old name to `SETTING_ALIASES` in
   `src/local_inference_env.py` with the release that removes it. A test fails once
   `VERSION` reaches that release. A name that never shipped gets no alias.
-- **`reviewer_mode='llm'` has a 45 s limit,** while one local call has measured 43
-  to 70 s. Do not make that path slower.
+- **The local-model review used by automatic recovery has a 45 s limit**
+  (`llm_assisted_dialectic`), while one local call has measured 43 to 70 s. Do not
+  make that path slower.
 - **Adding a local-model setting:** make sure it reaches every process that reads
   it: Compose, the LaunchAgent template and the reviewer dispatcher. Never forward
   a key's value to a spawned process.

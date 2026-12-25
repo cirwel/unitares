@@ -409,10 +409,6 @@ def describe(result: LoadResult) -> list[str]:
         lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
-    unswitchable = [hid for hid in ("ollama:local", "hf:router") if not config.hosts[hid].enabled]
-    if unswitchable:
-        lines.append(f"note: enabled: false has no effect on {', '.join(unswitchable)}; "
-                     "standard consult and call_model still use them")
     if "pr_review" in config.jobs:
         lines.append("note: nothing reads the pr_review job yet")
     if any(host.kind != "builtin" for host in config.hosts.values()):

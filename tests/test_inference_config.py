@@ -270,10 +270,9 @@ def test_describe_does_not_say_routing_ignores_the_file():
 
 def test_describe_names_settings_that_have_no_effect():
     out = _described(
-        "version: 1\nhosts:\n  hf:router: { enabled: false }\n  codex:host-adapter: { enabled: false }\n"
+        "version: 1\nhosts:\n"
         "  external:acme/x: { kind: openai_http, model: m, family: openai, egress_class: agent_work,"
         " base_url: 'https://acme.example/v1' }\n"
         "jobs:\n  pr_review: { prefer: ['claude:host-adapter'] }\n")
-    assert "enabled: false has no effect on hf:router;" in out
     assert "nothing reads the pr_review job yet" in out
     assert "declared (external:) hosts cannot be called yet" in out
