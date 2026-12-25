@@ -155,9 +155,12 @@ PIN_WINDOW_MIN="${PR_QUEUE_PIN_WINDOW_MIN:-15}"
 # An auth-path diff needs `review` regardless (auth_path, below).
 REQUIRED_CHECKS="${PR_QUEUE_REQUIRED_CHECKS-}"
 # Fast preflight checks (space-separated, whitespace-free check names) that must
-# conclude SUCCESS before the queue adds `review-requested`, preventing
-# shared-host LLM reviews from starting on a head whose fast lint/freshness gate
-# is still pending or about to fail. Unset (default): waits on `smoke` whenever
+# conclude SUCCESS before Step 0 adds `review-requested` to a declared draft
+# that does not already carry the label, preventing the shared review sweep from
+# starting on an unlabelled draft whose fast lint/freshness gate is still
+# pending. (Does not remove an already-present `review-requested` label across
+# later pushes, and does not gate ready/queued PRs, which review_gate.py sweeps
+# without `review-requested`.) Unset (default): waits on `smoke` whenever
 # `smoke` appears in REQUIRED_CHECKS, FLEET_QUEUE_REQUIRED_CHECKS (JSON array),
 # or the PR's check rollup. Set to "" to disable, or to explicit check names
 # (e.g. "smoke validate") to override.
@@ -2036,19 +2039,14 @@ while read -r labelled_at n head last_act; do
     mark_evaluated "$n"
     record_observation "$pr" queued needs_owner parked "skipped: $parked_names reported ACTION_REQUIRED" "$last_act"
     # A missing second model family on a sensitive PR also reports review=ACTION_REQUIRED;
-    # mirror step 0 by requesting shared-host review once unless explicitly held,
-    # the per-PR review runs lookup itself failed this tick, or fast preflight
-    # checks (such as `smoke`) have not yet passed.
+    # mirror step 0 by requesting shared-host review once unless explicitly held
+    # or the per-PR review runs lookup itself failed this tick.
     if [[ "$review_runs_unreadable" != *" $n "* ]] \
        && q -e 'any(parked[]; (.name // .context) == "review")' <<<"$pr" >/dev/null \
        && ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
-      if preflight_unmet=$(unmet_review_preflight_checks "$pr") && [ -n "$preflight_unmet" ]; then
-        log "#$n queued with review=ACTION_REQUIRED; deferring $REVIEW_REQUEST_LABEL until preflight passes ($preflight_unmet)"
-      else
-        log "#$n queued with review=ACTION_REQUIRED; requesting review via $REVIEW_REQUEST_LABEL"
-        act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-          || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
-      fi
+      log "#$n queued with review=ACTION_REQUIRED; requesting review via $REVIEW_REQUEST_LABEL"
+      act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+        || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
     fi
     continue
   fi
@@ -2179,13 +2177,9 @@ while read -r labelled_at n head last_act; do
           *"could not be read"*|*"could not be checked"*) ;;
           *review=NEUTRAL*)
             if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
-              if preflight_unmet=$(unmet_review_preflight_checks "$pr") && [ -n "$preflight_unmet" ]; then
-                log "#$n queued and waiting on review; deferring $REVIEW_REQUEST_LABEL until preflight passes ($preflight_unmet)"
-              else
-                log "#$n queued and waiting on review; requesting review via $REVIEW_REQUEST_LABEL"
-                act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-                  || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
-              fi
+              log "#$n queued and waiting on review; requesting review via $REVIEW_REQUEST_LABEL"
+              act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+                || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
             fi ;;
         esac
         continue ;;

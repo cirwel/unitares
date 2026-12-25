@@ -3847,71 +3847,32 @@ def test_review_preflight_checks_env_override_and_opt_out(tmp_path: Path) -> Non
     assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
 
 
-def test_queued_unreviewed_and_parked_prs_defer_review_request_until_smoke_passes(tmp_path: Path) -> None:
+def test_queued_prs_do_not_defer_review_request_and_cannot_deadlock_recovery(tmp_path: Path) -> None:
+    # Step 4 (queued ready PRs) stays ungated by review preflight: ready PRs
+    # are already swept without `review-requested`, and deferring on a failed
+    # `smoke` in Step 4 would deadlock queued `review=ACTION_REQUIRED` / `BEHIND`
+    # PRs before their rerun/update recovery paths run.
     _review_policy(tmp_path, "src/identity/*")
-    # Queued review=NEUTRAL with smoke pending: defer review-requested.
-    pr_pending_smoke = _pr(
-        1,
-        head="aaa",
-        review="NEUTRAL",
-        checks=[_check("smoke", None, status="IN_PROGRESS")],
-    )
-    calls, out = _run(
-        tmp_path,
-        [pr_pending_smoke],
-        compares={"aaa": AUTH},
-        PR_QUEUE_REQUIRED_CHECKS="",
-    )
-    assert calls == []
-    assert "deferring review-requested until preflight passes (smoke=PENDING)" in out
-
-    # Queued review=ACTION_REQUIRED (parked before failed/unmet checks): defer
-    # review-requested when smoke is PENDING, MISSING (via fleet config), or FAILURE.
-    for checks, expected_state in (
-        ([_check("smoke", None, status="IN_PROGRESS"), _check("review", "ACTION_REQUIRED", run=5)], "smoke=PENDING"),
-        ([_check("review", "ACTION_REQUIRED", run=5)], "smoke=MISSING"),
-        ([_check("smoke", "FAILURE"), _check("review", "ACTION_REQUIRED", run=5)], "smoke=FAILURE"),
+    for checks in (
+        [_check("smoke", "FAILURE"), _check("review", "ACTION_REQUIRED", run=5)],
+        [_check("smoke", "FAILURE"), _check("review", "NEUTRAL", run=5)],
     ):
-        pr_ar = _pr(1, head="aaa", review=None, checks=checks)
-        calls, out = _run(
+        pr_queued = _pr(1, head="aaa", state="BEHIND", review=None, checks=checks)
+        calls, _ = _run(
             tmp_path,
-            [pr_ar],
+            [pr_queued],
             compares={"aaa": AUTH},
             PR_QUEUE_REQUIRED_CHECKS="",
             FLEET_QUEUE_REQUIRED_CHECKS='["smoke", "test (3.12)"]',
         )
-        assert calls == [], expected_state
-        assert f"deferring review-requested until preflight passes ({expected_state})" in out
+        assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
 
-    # Queued BEHIND PR with smoke=FAILURE and review=NEUTRAL: does not request review.
-    pr_behind_fail = _pr(
-        1,
-        head="aaa",
-        state="BEHIND",
+    # A declared draft that ALREADY carries `review-requested` (e.g. from a prior
+    # head) keeps its label untouched while waiting for checks on the new head.
+    already_labelled = _declared(
+        labels=(READY, REQUESTED),
         review="NEUTRAL",
-        checks=[_check("smoke", "FAILURE")],
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
     )
-    calls, out = _run(
-        tmp_path,
-        [pr_behind_fail],
-        compares={"aaa": AUTH},
-        PR_QUEUE_REQUIRED_CHECKS="",
-    )
+    calls, _ = _run(tmp_path, [already_labelled], timelines={1: _declaration()})
     assert calls == []
-    assert "deferring review-requested until preflight passes (smoke=FAILURE)" in out
-
-    # Once smoke passes, both review=NEUTRAL and review=ACTION_REQUIRED request review.
-    for review_state in ("NEUTRAL", "ACTION_REQUIRED"):
-        pr_ready = _pr(
-            1,
-            head="aaa",
-            review=None,
-            checks=[_check("smoke"), _check("test", None, status="IN_PROGRESS"), _check("review", review_state, run=5)],
-        )
-        calls, _ = _run(
-            tmp_path,
-            [pr_ready],
-            compares={"aaa": AUTH},
-            PR_QUEUE_REQUIRED_CHECKS="",
-        )
-        assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"], review_state

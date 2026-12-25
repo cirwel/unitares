@@ -1303,12 +1303,15 @@ else, the script looks at every PR against `master` that carries
   therefore needs a fresh declaration.
 - While the PR has no passing review, it adds `review-requested` if the PR
   has neither that nor `no-auto-review`, since the shared review host takes a
-  draft only on request. On both declared drafts and queued PRs needing review,
-  it defers adding `review-requested` until fast preflight checks (`smoke` when
-  in `PR_QUEUE_REQUIRED_CHECKS`, `FLEET_QUEUE_REQUIRED_CHECKS`, or the PR's
-  check rollup, or explicit whitespace-free check names in
-  `PR_QUEUE_REVIEW_PREFLIGHT_CHECKS`) conclude `SUCCESS`, so shared-host review
-  slots are not spent on heads about to fail lint or freshness checks. A draft
+  draft only on request. When adding `review-requested` to a declared draft
+  that does not already carry it, the queue defers the label until fast
+  preflight checks (`smoke` when in `PR_QUEUE_REQUIRED_CHECKS`,
+  `FLEET_QUEUE_REQUIRED_CHECKS`, or the PR's check rollup, or explicit
+  whitespace-free check names in `PR_QUEUE_REVIEW_PREFLIGHT_CHECKS`) conclude
+  `SUCCESS`, so initial draft reviews are not triggered while lint or
+  freshness checks are still pending. This does not strip an already-present
+  `review-requested` label across later pushes and does not gate ready/queued
+  PRs (which `review_gate.py` sweeps without `review-requested`). A draft
   reviewed before it was declared needs none; one whose review is
   `action_required` for a missing model family gets the request too.
 - It promotes the PR only when GitHub reports it `MERGEABLE`, its `review`
