@@ -562,6 +562,15 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     assert clean_run.returncode == 0, clean_run.stderr + clean_run.stdout
     assert "Running smoke tests" in clean_run.stdout
 
+    # (e) A snapshot beside a valid branch is left out of what preflight sees, and the
+    #     branch is still checked: the push reaches the smoke tests.
+    for stdin in (snapshot + code_stdin, code_stdin + snapshot):
+        mixed_run = subprocess.run(
+            ["bash", str(pp_local)], cwd=repo, env=env, input=stdin, text=True, capture_output=True
+        )
+        assert mixed_run.returncode == 0, mixed_run.stderr + mixed_run.stdout
+        assert "Running smoke tests" in mixed_run.stdout
+
     # 5) Annotated tags (whose <lsha> is a tag object, not a commit object):
     #    (a) annotated tag on HEAD passes both preflight.py --stdin-pre-push and pre-push-local.sh!
     #    (b) annotated tag on an ancestor commit of origin/master (while HEAD is ahead at code_sha)

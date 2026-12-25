@@ -9,9 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- **Pre-push hook:** a push that carries only recovery snapshots (`refs/wip-backup/v2/`) is no longer refused for not being the checked-out commit. Branch and tag pushes are checked as before.
-
 ---
 
 ## [5.2.0] - 2026-12-23

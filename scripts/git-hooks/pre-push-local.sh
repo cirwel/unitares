@@ -28,16 +28,18 @@ ONLY_MERGED_TAGS=true
 BACKUP_REF='^refs/wip-backup/v2/(branches|worktrees)/[0-9a-f]{40,64}$'
 if [[ "$HAD_STDIN" == true ]]; then
     if [[ -n "$STDIN" ]]; then
-        while read -r lref lsha rref _rsha; do
+        KEPT=""
+        while read -r lref lsha rref rsha; do
             [[ -n "${lsha:-}" ]] || continue
-            if [[ "$lsha" =~ ^0+$ ]]; then
-                continue
-            fi
             # A recovery snapshot of unfinished work is by design not the
             # checked-out commit, and its ref is never a branch, tag or PR, so
-            # there is no delivery to validate. A push that also carries any
-            # other ref still goes through every check below.
+            # there is no delivery to validate. It is left out here and out of
+            # what preflight sees; any other ref in the push is still checked.
             if [[ "$rref" =~ $BACKUP_REF ]]; then
+                continue
+            fi
+            KEPT+="$lref $lsha $rref $rsha"$'\n'
+            if [[ "$lsha" =~ ^0+$ ]]; then
                 continue
             fi
             HAS_NON_DELETE_REF=true
@@ -63,6 +65,7 @@ if [[ "$HAD_STDIN" == true ]]; then
                 fi
             fi
         done <<< "$STDIN"
+        STDIN="$KEPT"
     fi
     # Only deletions, recovery snapshots or no refs: nothing to validate.
     if [[ "$HAS_NON_DELETE_REF" == false ]]; then
