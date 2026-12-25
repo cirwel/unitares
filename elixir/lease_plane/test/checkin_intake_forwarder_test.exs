@@ -673,6 +673,43 @@ defmodule UnitaresLeasePlane.CheckinIntake.ForwarderTest do
       end
     end
 
+    test "stored late and compacted away does not hold up the queue", %{journal: journal} do
+      # The real journal: it is held while the settlement call times out,
+      # then stores that settlement and compacts it away.
+      test = self()
+
+      deliver = fn item ->
+        send(test, {:sent, item.id})
+        if item.id == "id-1", do: :sys.suspend(journal)
+        accepted(item.id)
+      end
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        {:ok, _} = Journal.append(journal, item(1))
+        {:ok, _} = Journal.append(journal, item(2))
+
+        {:ok, forwarder} =
+          Forwarder.start_link(
+            journal: journal,
+            deliver: deliver,
+            lookup: fn _ -> :not_found end,
+            settle_timeout_ms: 50,
+            max_backoff_ms: 300
+          )
+
+        assert_receive {:sent, "id-1"}, 2_000
+        Process.sleep(150)
+        :sys.resume(journal)
+        :ok = Journal.compact(journal)
+        assert {:error, :unknown_id} = Journal.settle(journal, "id-1", {:refused, "probe"})
+
+        assert_receive {:sent, "id-2"}, 3_000
+        GenServer.stop(forwarder)
+      end)
+
+      refute_received {:sent, "id-1"}
+    end
+
     test "is tried again by itself; the check-in is not sent to the server a second time" do
       test = self()
       first = item(1) |> Map.merge(%{ordinal: 1, received_at: DateTime.utc_now()})

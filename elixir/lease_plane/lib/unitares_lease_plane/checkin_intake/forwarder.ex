@@ -50,6 +50,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
   # Above the Python handler's own 60 s limit, so that its answer about a
   # slow check-in is heard before the attempt is given up.
   @default_attempt_timeout_ms 90_000
+  @default_settle_timeout_ms 15_000
   @max_detail_bytes 256
 
   # ── Public API ────────────────────────────────────────────────────────
@@ -59,7 +60,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   Required: `:journal`, `:deliver`, `:lookup`. Optional: `:name`,
   `:max_concurrency`, `:base_backoff_ms`, `:max_backoff_ms`,
-  `:max_attempts`, `:attempt_timeout_ms`, and `:observer`, a pid that is sent
+  `:max_attempts`, `:attempt_timeout_ms`, `:settle_timeout_ms`, and `:observer`, a pid that is sent
   `{:checkin_intake_settled, id, outcome}` after each settlement is
   stored.
   """
@@ -92,6 +93,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       max_backoff_ms: Keyword.get(opts, :max_backoff_ms, @default_max_backoff_ms),
       max_attempts: Keyword.get(opts, :max_attempts, @default_max_attempts),
       attempt_timeout_ms: Keyword.get(opts, :attempt_timeout_ms, @default_attempt_timeout_ms),
+      settle_timeout_ms: Keyword.get(opts, :settle_timeout_ms, @default_settle_timeout_ms),
       journal_pid: nil,
       # queue key => :queue of items, arrival order; the head is the item
       # being worked on when the key is busy.
@@ -407,8 +409,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
     item = head(state, key)
     outcome = {tag, bound(detail)}
 
-    case store_settlement(state.journal, item.id, outcome) do
-      result when result in [:ok, {:error, :already_settled}, {:error, :already_parked}] ->
+    case store_settlement(state, item.id, outcome) do
+      # `:unknown_id` for an item this process got from the journal means
+      # that an earlier call timed out, was stored after all, and has been
+      # compacted away since. Only settled items leave the journal.
+      result
+      when result in [
+             :ok,
+             {:error, :already_settled},
+             {:error, :already_parked},
+             {:error, :unknown_id}
+           ] ->
         if state.observer, do: send(state.observer, {:checkin_intake_settled, item.id, outcome})
         {_, queue} = :queue.out(Map.fetch!(state.queues, key))
 
@@ -442,8 +453,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   # A journal that is busy past the call's limit is one more reason the
   # settlement was not stored, not a reason for this process to stop.
-  defp store_settlement(journal, id, outcome) do
-    Journal.settle(journal, id, outcome)
+  defp store_settlement(state, id, outcome) do
+    Journal.settle(state.journal, id, outcome, state.settle_timeout_ms)
   catch
     :exit, {:timeout, _call} -> {:error, :journal_timeout}
   end

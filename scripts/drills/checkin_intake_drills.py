@@ -362,11 +362,13 @@ async def main(names: list[str], parallel: int, base: Path, direct: bool) -> boo
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("drills", nargs="*", default=list(DRILLS), choices=[*DRILLS, []])
+    parser.add_argument("drills", nargs="*", metavar="drill", help=", ".join(DRILLS))
     parser.add_argument("--parallel", type=int, default=3)
     parser.add_argument("--keep", action="store_true", help="keep the logs of a passing run")
     parser.add_argument("--direct", action="store_true", help="control: send once, straight to Python")
     options = parser.parse_args()
+    if unknown := set(options.drills) - set(DRILLS):
+        parser.error(f"unknown drill: {', '.join(sorted(unknown))}")
     if options.direct and set(options.drills) & {"caller_retry", "reply_lost", "intake_killed"}:
         parser.error("caller_retry, reply_lost and intake_killed act on the intake; they have no direct form")
     workdir = Path(tempfile.mkdtemp(prefix="intake-drill-"))
