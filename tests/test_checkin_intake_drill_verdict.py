@@ -6,6 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "drills"))
 import checkin_intake_drills as drills  # noqa: E402
+import checkin_intake_rig as rig  # noqa: E402
 
 
 class _Conn:
@@ -68,3 +69,43 @@ async def test_a_drill_that_stored_nothing_does_not_pass(monkeypatch, sent, expe
     load = drills.Load(rig=None, run="r")
     load.sent = sent
     assert any(expected in problem for problem in (await drills.verdict(load, STATUS))["problems"])
+
+
+def test_an_answer_cut_short_is_no_answer():
+    import socket
+    import threading
+
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def answer(reply):
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(reply)
+        conn.close()
+
+    replies = (
+        b"HTTP/1.1 202 Accepted\r\nContent-Length: 50\r\n\r\n{",
+        b"HTTP/1.1 503 Busy\r\nContent-Length: 50\r\n\r\n{",
+        b"HT",
+    )
+    for reply in replies:
+        thread = threading.Thread(target=answer, args=(reply,))
+        thread.start()
+        with pytest.raises(OSError):
+            rig.call("GET", f"http://127.0.0.1:{server.getsockname()[1]}/", timeout=5)
+        thread.join()
+    server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_degraded_status_is_asked_for_again():
+    full = STATUS | {"journal": {"pending": 0, "parked": 0}}
+    answers = [full | {"forwarder": None}, full]
+
+    class _Rig:
+        def intake(self):
+            return answers.pop(0)
+
+        wait_for = rig.Rig.wait_for
+
+    assert await drills.settled(_Rig(), timeout=5) == full

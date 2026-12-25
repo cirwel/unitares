@@ -17,9 +17,10 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   The Python server must declare `receipt_only` on `process_agent_update`.
   Without it a refusal cannot be checked against an earlier acceptance, so
-  it is retried and then parked, and later reports of that identity wait
-  meanwhile. `status/0` reports `receipt_lookup: "not_supported"` once a
-  lookup has been needed and could not be made.
+  it is retried until its attempts run out and then parked. Later reports
+  of that identity wait during the retries and go ahead once it is parked.
+  `status/0` reports `receipt_lookup: "not_supported"` once a lookup has
+  been needed and could not be made.
 
   ## Starting and stopping
 

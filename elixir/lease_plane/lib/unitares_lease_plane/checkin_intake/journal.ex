@@ -1089,16 +1089,16 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
               "refusing new items. Damaged copy: #{inspect(state.damaged_copy)}"
           )
 
-          {:ok, ensure_base(state, records)}
+          ensure_base(state, records)
 
         state.repaired ->
           # An unclean stop that lost nothing acknowledged: the copy has
           # no further use.
           _ = File.rm(state.damaged_copy)
-          refresh_mark(ensure_base(%{state | damaged_copy: nil}, records))
+          start_healthy(%{state | damaged_copy: nil}, records)
 
         true ->
-          refresh_mark(ensure_base(state, records))
+          start_healthy(state, records)
       end
     end
   end
@@ -1108,19 +1108,25 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   # mark write, and a stale mark would not notice a later loss.
   defp refresh_mark(state), do: write_mark(state, state.next_n - 1)
 
-  defp ensure_base(state, []) do
-    state = write_base(state)
-    :ok = sync_dir(state.dir)
-    state
+  defp start_healthy(state, records) do
+    with {:ok, state} <- ensure_base(state, records), do: refresh_mark(state)
   end
 
-  defp ensure_base(state, _records), do: state
+  defp ensure_base(state, []) do
+    with {:ok, state} <- write_base(state),
+         :ok <- sync_dir(state.dir),
+         do: {:ok, state}
+  end
+
+  defp ensure_base(state, _records), do: {:ok, state}
 
   defp write_base(state) do
     record = {:v1, :base, state.next_n, state.next_ordinal}
-    :ok = :disk_log.log(state.log, record)
-    :ok = :disk_log.sync(state.log)
-    %{state | next_n: state.next_n + 1, bytes: state.bytes + record_bytes(record)}
+
+    with :ok <- :disk_log.log(state.log, record),
+         :ok <- :disk_log.sync(state.log) do
+      {:ok, %{state | next_n: state.next_n + 1, bytes: state.bytes + record_bytes(record)}}
+    end
   end
 
   # Rebuilds memory from the records and checks that record numbers run

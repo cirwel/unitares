@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.client
 import json
 import os
 import secrets
@@ -144,7 +145,7 @@ def fields(body) -> dict:
     return body if isinstance(body, dict) else {}
 
 
-def http(method: str, url: str, body=None, token: str | None = None, timeout: float = 10.0):
+def call(method: str, url: str, body=None, token: str | None = None, timeout: float = 10.0):
     """Returns (status, decoded body); raises OSError when there is no reply."""
     request = urllib.request.Request(url, method=method)
     if token:
@@ -155,13 +156,19 @@ def http(method: str, url: str, body=None, token: str | None = None, timeout: fl
         request.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(request, data=data, timeout=timeout) as reply:
-            return reply.status, json.loads(reply.read() or b"null")
+            status, raw = reply.status, reply.read()
     except urllib.error.HTTPError as error:
-        raw = error.read()
         try:
-            return error.code, json.loads(raw)
-        except ValueError:
-            return error.code, raw.decode(errors="replace")
+            status, raw = error.code, error.read()
+        except http.client.HTTPException as cut_short:
+            raise ConnectionError(repr(cut_short)) from cut_short
+    except http.client.HTTPException as cut_short:
+        # A server killed part-way through its answer has not answered.
+        raise ConnectionError(repr(cut_short)) from cut_short
+    try:
+        return status, json.loads(raw or b"null")
+    except ValueError:
+        return status, raw.decode(errors="replace")
 
 
 class Rig:
@@ -275,24 +282,24 @@ class Rig:
         raise TimeoutError(f"{what} not ready after {timeout:.0f}s (last: {last!r}); logs in {self.dir}")
 
     def python_health(self):
-        status, body = http("GET", f"http://127.0.0.1:{self.python_port}/health", timeout=3)
+        status, body = call("GET", f"http://127.0.0.1:{self.python_port}/health", timeout=3)
         return status == 200 and fields(body).get("database", {}).get("status") == "connected"
 
     def intake(self):
-        _, body = http("GET", f"http://127.0.0.1:{self.lease_port}/v1/health", token=self.lease_token, timeout=5)
+        _, body = call("GET", f"http://127.0.0.1:{self.lease_port}/v1/health", token=self.lease_token, timeout=5)
         if "checkin_intake" not in fields(body):
             raise ValueError(f"no intake state in {body!r:.200}")
         return body["checkin_intake"]
 
     def tool(self, name: str, arguments: dict, timeout: float = 70.0):
-        _, body = http(
+        _, body = call(
             "POST", f"http://127.0.0.1:{self.python_port}/v1/tools/call",
             {"name": name, "arguments": arguments}, token=self.api_token, timeout=timeout,
         )
         return fields(body).get("result")
 
     def submit(self, queue_key: str, arguments: dict, timeout: float = 10.0):
-        return http(
+        return call(
             "POST", f"http://127.0.0.1:{self.lease_port}/v1/checkin-intake/submit",
             {"queue_key": queue_key, "arguments": arguments}, token=self.lease_token, timeout=timeout,
         )

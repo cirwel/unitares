@@ -98,7 +98,7 @@ class Load:
                 status, body = await asyncio.to_thread(self.rig.submit, agent, arguments)
             except OSError:
                 status, body = None, {}
-            if status == 202:
+            if status == 202 and isinstance(body, dict):
                 item.acked, item.ordinal, item.intake_id = True, body["ordinal"], body["intake_id"]
                 self.latencies.append(time.monotonic() - started)
                 return item
@@ -227,7 +227,9 @@ async def settled(rig: Rig, timeout: float = SETTLE_TIMEOUT_S) -> dict:
     def check():
         state = rig.intake()
         journal = state.get("journal")
-        return state if journal and journal["pending"] == 0 else None
+        # "degraded" is a part that did not answer in time: ask again.
+        ready = journal and state.get("forwarder") and journal["pending"] == 0
+        return state if ready else None
 
     return await rig.wait_for("every stored report to settle", check, timeout)
 
