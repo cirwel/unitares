@@ -40,6 +40,15 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   @default_max_arguments_bytes 262_144
   @status_timeout_ms 1_000
 
+  # How a caller proves itself and what reply it asks for. The Python
+  # server leaves these out when it compares a repeated key's content
+  # (`capture_checkpoint_request`), and so does the digest here: the same
+  # report sent again after a rebind is the same report.
+  @not_content ~w(
+    client_session_id continuity_token api_key require_strong_identity
+    response_mode lite include_memory_suggestions
+  )
+
   # Restarts allowed before the intake stops for good. A journal that
   # stops takes the forwarder with it, which can count as two.
   @max_restarts 6
@@ -193,8 +202,8 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   The effective key is the arguments' own `idempotency_key` when there is
   one, and a generated key otherwise. A caller's key is never replaced.
   With a caller's key, sending the same report again is answered as a
-  duplicate of the stored one; the same key with different content is a
-  conflict. Without one, a second send is a new report.
+  duplicate of the stored one, which keeps the arguments it was first sent
+  with; the same key with different content is a conflict. Without one, a second send is a new report.
 
   Returns `{:ok, receipt}` or `{:error, reason}` with `reason` one of
   `{:invalid, detail}`, `:too_large`, `:key_conflict`, `:full`, `:fenced`,
@@ -206,7 +215,8 @@ defmodule UnitaresLeasePlane.CheckinIntake do
          {:ok, arguments} <- arguments(params),
          {:ok, key, origin} <- effective_key(arguments),
          {:ok, canonical} <- canonical(arguments),
-         :ok <- check_size(canonical) do
+         :ok <- check_size(canonical),
+         {:ok, content} <- canonical(Map.drop(arguments, @not_content)) do
       id =
         case origin do
           :caller ->
@@ -220,7 +230,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
         id: id,
         key: key,
         queue_key: queue_key,
-        digest: hex(:crypto.hash(:sha256, canonical)),
+        digest: hex(:crypto.hash(:sha256, content)),
         payload: %{"arguments" => arguments}
       }
 

@@ -262,6 +262,22 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       assert a["intake_id"] != b["intake_id"]
     end
 
+    test "the same report under a new proof or reply format is the stored report" do
+      report = %{"response_text" => "x", "idempotency_key" => "k1"}
+      assert {202, first} = submit("agent-a", Map.put(report, "client_session_id", "s1"))
+
+      for change <- [
+            %{"client_session_id" => "s2"},
+            %{"continuity_token" => "t"},
+            %{"response_mode" => "full", "lite" => true}
+          ] do
+        assert {202, again} = submit("agent-a", Map.merge(report, change))
+        assert again["duplicate"] and again["intake_id"] == first["intake_id"]
+      end
+
+      assert {409, _} = submit("agent-a", Map.put(report, "complexity", 0.9))
+    end
+
     test "malformed requests are refused and nothing is stored" do
       for body <- [
             %{"arguments" => %{}},

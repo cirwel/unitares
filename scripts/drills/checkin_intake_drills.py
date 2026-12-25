@@ -261,6 +261,8 @@ async def verdict(load: Load, status: dict) -> dict:
             problems.append(f"refused at submit: {item.text}: {item.refused}")
         elif not item.acked:
             problems.append(f"never acknowledged: {item.text} after {item.sends} sends")
+    unknown = set(ledger) - {item.text for item in load.sent}
+    problems += [f"never sent: {text}" for text in sorted(unknown)]
     if not load.sent:
         problems.append("nothing was sent")
     ordinal = {item.text: item.ordinal for item in acked}

@@ -32,6 +32,7 @@ STATUS = {"state": "running", "journal": {"parked": 0}, "forwarder": {"settled":
     [
         ([_row(1), _row(2), _row(3)], STATUS, None),
         ([_row(1), _row(3)], STATUS, "lost"),
+        ([_row(1), _row(2), _row(3), _row(4)], STATUS, "never sent"),
         ([_row(1), _row(2), _row(3), _row(3, seq=4)], STATUS, "duplicate"),
         ([_row(1), _row(2, agent="b"), _row(3)], STATUS, "misattributed"),
         ([_row(1, seq=2), _row(2, seq=1), _row(3)], STATUS, "out of order"),
