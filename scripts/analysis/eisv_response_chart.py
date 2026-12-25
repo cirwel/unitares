@@ -7,12 +7,15 @@ instrument moves, by how much, how fast, and whether it returns. It also
 records which axes hold a reading at all for a given kind of reporter.
 
 It measures the code defaults of this checkout (the HU1 + SD1 + SH1 cutover on
-top of SN1; ``config/eisv_instrument_eras.json``), through
+top of SN1; ``config/eisv_instrument_eras.json``) unless
+``UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1=1`` is set in the caller's environment
+(recorded in ``behavioral_sensor_repair_v1`` in the summary and header), through
 ``UNITARESMonitor.process_update`` and ``populate_behavioral_sensor_state``,
 the same two calls the check-in handler makes. ``_prepare`` below mirrors
-``src/mcp_handlers/updates/phases.py::_prepare_behavioral_sensor_inputs``: on a
-warm monitor the sensor reads the previous check-in's continuity metrics, on a
-cold one it is deferred into ``process_update``.
+``src/mcp_handlers/updates/phases.py::_prepare_behavioral_sensor_inputs``: with
+the repair switch off, a warm monitor reads the previous check-in's continuity
+metrics and a cold one defers into ``process_update``; with the repair switch
+on, both warm and cold monitors defer into ``process_update``.
 
 It reuses the hermetic harness of ``tests/eisv_preservation_driver.py``:
 injected clock, empty calibration, audit log and drift telemetry in a temporary
@@ -369,7 +372,11 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
             "beh_confidence": d._round(getattr(beh, "confidence", None)),
         }
 
-    results = {}
+    from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+    results: dict = {
+        "_behavioral_sensor_repair_v1": bool(behavioral_sensor_repair_v1_enabled()),
+    }
     with d.injected_environment():
         for name in names:
             results[name] = [run_stream(name, s) for s in range(seeds)]
@@ -394,8 +401,12 @@ def _win(run, ax, a, b):
 
 def summarize(results: dict) -> dict:
     """Per condition and axis: paired-by-seed-index change against the profile's control."""
-    out = {"move_threshold": MOVE, "retest_identical": results.get("_retest_identical"),
-           "conditions": {}}
+    out = {
+        "behavioral_sensor_repair_v1": bool(results.get("_behavioral_sensor_repair_v1", False)),
+        "move_threshold": MOVE,
+        "retest_identical": results.get("_retest_identical"),
+        "conditions": {},
+    }
     controls = CONTROLS
     for name, (profile, pred) in PREDICTIONS.items():
         runs = results.get(name)
@@ -456,8 +467,12 @@ def summarize(results: dict) -> dict:
 
 def render(summary: dict) -> str:
     sign = {1: "+", -1: "-", 0: "0"}
-    lines = [f"strict retest (identical inputs replayed, every field equal): {summary['retest_identical']}",
-             f"movement threshold: |mean change| >= {summary['move_threshold']} and > 2 se", ""]
+    lines = [
+        f"behavioral_sensor_repair_v1: {bool(summary.get('behavioral_sensor_repair_v1', False))}",
+        f"strict retest (identical inputs replayed, every field equal): {summary['retest_identical']}",
+        f"movement threshold: |mean change| >= {summary['move_threshold']} and > 2 se",
+        "",
+    ]
     hdr = f"{'condition':22s} {'pred EIS':8s} {'obs EIS':8s} ok  " + "  ".join(
         f"{ax + ' d(se)/rec/t½':>26s}" for ax in AXES)
     lines.append(hdr)

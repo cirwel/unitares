@@ -479,11 +479,32 @@ def test_offline_replay_and_freshness_readers_preserve_repair_v1_scoring(
         == "v_held_stale_ge10"
     )
 
-    # 3) eisv_response_chart._worker captures deferred _behavioral_reading under repair-v1.
+    # 3) eisv_response_chart.main forwards UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1 to
+    #    worker subprocesses, captures deferred _behavioral_reading, and labels summary/render.
     monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
-    out_json = tmp_path / "chart_worker.json"
-    chart._worker(str(out_json), 1, ["a_control"])
+    out_json = tmp_path / "chart_streams.json"
+    sum_json = tmp_path / "chart_summary.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "eisv_response_chart.py",
+            "--seeds",
+            "1",
+            "--jobs",
+            "1",
+            "--only",
+            "a_control",
+            "--out",
+            str(out_json),
+            "--summary",
+            str(sum_json),
+        ],
+    )
+    assert chart.main() == 0
     data = json.loads(out_json.read_text(encoding="utf-8"))
+    summary_data = json.loads(sum_json.read_text(encoding="utf-8"))
+    assert summary_data["behavioral_sensor_repair_v1"] is True
+    assert "behavioral_sensor_repair_v1: True" in chart.render(summary_data)
     stream = data["a_control"][0]
     # After SENSOR_MIN_HISTORY (5 steps), authored check-ins populate deferred _behavioral_reading.
     assert any(step["read"] is not None and step["read"]["E"] is True for step in stream[5:15])
