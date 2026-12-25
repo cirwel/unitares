@@ -44,10 +44,14 @@ from agents.github_observer.events import (
     ci_events,
     ci_fingerprint,
     claim_checked_events,
+    claim_fingerprint,
     head_start_times,
+    is_agent_authored_checkin,
+    is_success_claim,
     parse_iso_utc,
     pending_ci_head_shas,
     pr_state_events,
+    pr_summary_for_scoping,
     repo_key,
     review_events,
     run_belongs_to_pr,
@@ -424,7 +428,9 @@ def collect_pr_events(
     checkins: Iterable[Mapping[str, Any]] | None = None,
     prior_claims: Mapping[int, Mapping[str, Any]] | None = None,
     other_agent_prs: Collection[int] = (),
+    agent_prs: Collection[Mapping[str, Any]] = (),
     extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
+    extra_agent_prs: Mapping[str, Collection[Mapping[str, Any]]] | None = None,
     claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
     claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
     correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
@@ -432,23 +438,46 @@ def collect_pr_events(
     """Every event for one signed pull request, oldest first.
 
     ``seen`` keeps the extra reads (an earlier attempt of a re-run, the failed
-    jobs of a failed attempt) to facts not yet written.
+    jobs of a failed attempt) to facts not yet written, while also re-reading
+    earlier attempts needed to pair an unopened agent success claim.
     """
     number = int(pr["number"])
     head = pr.get("head") or {}
     ordered_commits = list(reader.commit_shas(repo, number))
     shas = {*ordered_commits, *filter(None, [head.get("sha")])}
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
+
+    checkin_list = list(checkins) if checkins is not None else None
+    earliest_unopened_claim_ts: datetime | None = None
+    if checkin_list:
+        for item in checkin_list:
+            if not is_agent_authored_checkin(item, agent_uuid):
+                continue
+            c_dt = parse_iso_utc(item.get("ts"))
+            if c_dt is None:
+                continue
+            if not is_success_claim(item.get("report_excerpt"), claim_pattern=claim_pattern):
+                continue
+            if seen(claim_fingerprint(pr, int(item["state_id"]), "open")):
+                continue
+            if earliest_unopened_claim_ts is None or c_dt < earliest_unopened_claim_ts:
+                earliest_unopened_claim_ts = c_dt
+
     runs: list[Mapping[str, Any]] = []
     for run in listed:
         if run.get("id") is None or not run_belongs_to_pr(run, pr, shas):
             continue
         runs.append(run)
+        run_dt = parse_iso_utc(run.get("updated_at"))
+        need_for_unopened_claim = earliest_unopened_claim_ts is not None and (
+            run_dt is None or run_dt >= earliest_unopened_claim_ts
+        )
         # The run list carries only each run's latest attempt. An earlier
         # attempt that failed before a re-run passed is the "caught by CI"
-        # fact, so read each one not yet written.
+        # fact, so read each one not yet written, or still needed to pair an
+        # unopened success claim whose earlier poll could not write it.
         for earlier in range(1, int(run.get("run_attempt") or 1)):
-            if not seen(ci_fingerprint(pr, run["id"], earlier)):
+            if not seen(ci_fingerprint(pr, run["id"], earlier)) or need_for_unopened_claim:
                 runs.append(reader.run_attempt(repo, int(run["id"]), earlier))
     # A run kept on its association alone ran on a head the PR no longer
     # lists; its commit was this PR's, so its earlier attempts count too.
@@ -478,7 +507,7 @@ def collect_pr_events(
     )
     claim_ev: list[dict] = []
     claim_records: dict[str, dict[str, Any]] = {}
-    if checkins is not None or prior_claims:
+    if checkin_list is not None or prior_claims:
         merged_ts = pr.get("merged_at") or next(
             (e.get("observed_at") for e in state_ev if e.get("type") == "github.pr_merged"),
             None,
@@ -491,7 +520,7 @@ def collect_pr_events(
             repo,
             pr,
             ci_ev,
-            checkins or (),
+            checkin_list or (),
             agent_uuid,
             prior_claims=prior_claims,
             pr_commit_shas=ordered_commits,
@@ -499,7 +528,9 @@ def collect_pr_events(
             head_first_seen=starts,
             merged_at=merged_ts,
             other_agent_prs=other_agent_prs,
+            agent_prs=agent_prs,
             extra_checkins_by_agent=extra_checkins_by_agent,
+            extra_agent_prs=extra_agent_prs,
             claim_window=claim_window,
             claim_pattern=claim_pattern,
             correction_pattern=correction_pattern,
@@ -716,29 +747,32 @@ def run_cycle(
         return rows, True
 
     try:
+        repo_pulls: list[tuple[str, list[dict]]] = []
+        prs_by_agent: dict[str, list[dict[str, Any]]] = {}
+        seen_agent_pr_keys: set[tuple[str, str, int]] = set()
         for repo in repos:
             try:
                 pulls = reader.pulls(repo, since)
             except GitHubError:
                 counts["repos_failed"] += 1
                 continue
-
-            # Pre-scan PR numbers per agent in this repository so check-ins
-            # naming another PR of the same agent are scoped accurately.
-            prs_by_agent: dict[str, set[int]] = {}
+            repo_pulls.append((repo, pulls))
+            # Pre-scan trusted signed PRs per agent across ALL polled repositories
+            # so check-ins are never guessed across concurrently active PRs.
             for candidate_pr in pulls:
                 try:
                     cand_uuid = agent_uuid_from_body_html(candidate_pr["body_html"])
-                    cand_num = candidate_pr.get("number")
-                    if (
-                        cand_uuid is not None
-                        and type(cand_num) is int
-                        and trusted_pr_author(candidate_pr, trusted_apps)
-                    ):
-                        prs_by_agent.setdefault(cand_uuid, set()).add(cand_num)
+                    if cand_uuid is None or not trusted_pr_author(candidate_pr, trusted_apps):
+                        continue
+                    summary = pr_summary_for_scoping(repo, candidate_pr)
+                    dedup_key = (cand_uuid, repo.lower(), int(summary["pr"]))
+                    if dedup_key not in seen_agent_pr_keys:
+                        seen_agent_pr_keys.add(dedup_key)
+                        prs_by_agent.setdefault(cand_uuid, []).append(summary)
                 except _PR_ERRORS:
                     continue
 
+        for repo, pulls in repo_pulls:
             for pr in pulls:
                 try:
                     # A missing ``body_html`` (the media type was not honoured) is
@@ -755,6 +789,7 @@ def run_cycle(
                     prior_claims = claims_state.open_claims_for_pr(rid, pr_number)
                     agent_rows, timeline_ok = _agent_checkins(agent_uuid)
                     extra_by_agent: dict[str, list[dict]] = {}
+                    extra_prs_by_agent: dict[str, list[dict[str, Any]]] = {}
                     for saved in prior_claims.values():
                         saved_subj = saved.get("agent_uuid")
                         if isinstance(saved_subj, str) and saved_subj and saved_subj != agent_uuid:
@@ -762,7 +797,13 @@ def run_cycle(
                             timeline_ok = timeline_ok and subj_ok
                             if subj_rows is not None:
                                 extra_by_agent[saved_subj] = subj_rows
-                    other_prs = prs_by_agent.get(agent_uuid, set()) - {pr_number}
+                                extra_prs_by_agent[saved_subj] = prs_by_agent.get(saved_subj, [])
+                    agent_pr_list = prs_by_agent.get(agent_uuid, [])
+                    other_prs = {
+                        int(p["pr"])
+                        for p in agent_pr_list
+                        if not (str(p["repo"]).lower() == repo.lower() and int(p["pr"]) == pr_number)
+                    }
                     events, untrusted, claim_records = collect_pr_events(
                         reader,
                         repo,
@@ -774,7 +815,9 @@ def run_cycle(
                         checkins=agent_rows if timeline_ok else None,
                         prior_claims=prior_claims if (timeline_ok and (timeline_reader is not None or prior_claims)) else None,
                         other_agent_prs=other_prs,
+                        agent_prs=agent_pr_list,
                         extra_checkins_by_agent=extra_by_agent or None,
+                        extra_agent_prs=extra_prs_by_agent or None,
                         claim_window=claim_window,
                         claim_pattern=claim_pattern,
                         correction_pattern=correction_pattern,

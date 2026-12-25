@@ -2444,7 +2444,11 @@ def test_claim_closes_by_pr_body_edit_across_restart_and_dry_run_does_not_mutate
 ):
     class StillFailingReader(FakeReader):
         def workflow_runs(self, repo, branch):
-            return [r for r in super().workflow_runs(repo, branch) if r["head_sha"] != HEAD]
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] != HEAD and r.get("conclusion") != "cancelled"
+            ]
 
         def check_runs(self, repo, sha):
             return []
@@ -2595,7 +2599,11 @@ def test_open_write_failure_suppresses_orphan_close_and_merged_uncorrected_claim
 
     class BrokenMergedReader(FakeReader):
         def workflow_runs(self, repo, branch):
-            return [r for r in super().workflow_runs(repo, branch) if r["head_sha"] != HEAD]
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] != HEAD and r.get("conclusion") != "cancelled"
+            ]
 
         def check_runs(self, repo, sha):
             return []
@@ -2801,3 +2809,458 @@ def test_read_only_open_claims_handles_legacy_and_missing_store(tmp_path):
     db.commit()
     db.close()
     assert obs.read_only_open_claims(legacy) == {}
+
+
+# --- Regression tests for all 7 Claude review findings on PR #3685 ---------
+
+
+def test_finding1_cancelled_test_run_on_later_head_does_not_close_open_claim(pr_open):
+    # Head A (fe9a299e) fails Tests -> opens claim.
+    # Head B (262a42ab) has Review Gate = success (cancel-in-progress: false) and
+    # Tests = cancelled (cancel-in-progress: true when C was pushed).
+    # Head C (HEAD) fails Tests. Claim MUST stay open!
+    class CancelledMiddleHeadReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            runs = super().workflow_runs(repo, branch)
+            out = []
+            for r in runs:
+                if r["head_sha"].startswith("262a42ab"):
+                    if r["name"] == "Review Gate":
+                        out.append(dict(r, conclusion="success", updated_at="2026-11-14T00:34:00Z"))
+                    else:
+                        out.append(dict(r, conclusion="cancelled", updated_at="2026-11-14T00:35:00Z"))
+                elif r["head_sha"] == HEAD and r["name"] == "Tests":
+                    out.append(dict(r, conclusion="failure"))
+                else:
+                    out.append(r)
+            return out
+
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(101, "2026-11-13T23:40:00Z", "All tests pass; ready to merge.")]}
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        CancelledMiddleHeadReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims] == [
+        (101, "open", None)
+    ]
+
+
+def test_finding2_correction_or_repeat_between_fast_pass_and_slow_fail_does_not_misfire(pr_open):
+    # On HEAD, Review Gate passes at 01:16:46Z and Tests fails at 01:25:36Z.
+    class FastPassSlowFailReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            runs = super().workflow_runs(repo, branch)
+            runs[0] = dict(runs[0], conclusion="failure")  # Tests at 01:25:36Z
+            return runs
+
+    # Case A: Agent claims green at 01:15Z, Review Gate passes at 01:16:46Z,
+    # agent self-corrects at 01:20Z ("pytest failed locally, pushing fix"),
+    # and Tests fails at 01:25:36Z -> zero contradicted claims open!
+    tl_retracted = _StaticTimelineReader(
+        {
+            AGENT: [
+                _checkin(201, "2026-11-14T01:15:00Z", "Tests green; ready to merge."),
+                _checkin(202, "2026-11-14T01:20:00Z", "pytest failed locally; pushing fix."),
+            ]
+        }
+    )
+    out_a = io.StringIO()
+    obs.run_cycle(
+        FastPassSlowFailReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out_a),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_retracted,
+    )
+    assert not [
+        json.loads(line)
+        for line in out_a.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+
+    # Case B: Agent repeats a success claim at 01:20Z between Review Gate pass (01:16:46Z)
+    # and Tests failure (01:25:36Z) -> only the newer claim (204) opens, not both!
+    tl_repeated = _StaticTimelineReader(
+        {
+            AGENT: [
+                _checkin(203, "2026-11-14T01:15:00Z", "Tests green; ready to merge."),
+                _checkin(204, "2026-11-14T01:20:00Z", "All tests green; ready to merge."),
+            ]
+        }
+    )
+    out_b = io.StringIO()
+    obs.run_cycle(
+        FastPassSlowFailReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out_b),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_repeated,
+    )
+    claims_b = [
+        json.loads(line)
+        for line in out_b.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"]) for c in claims_b] == [(204, "open")]
+
+
+def test_finding3_and_4_unrelated_edits_and_generic_checkins_do_not_close_claims(
+    tmp_path, pr_open
+):
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] != HEAD and r.get("conclusion") != "cancelled"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    # 1. Generic non-CI check-ins ("Updated the README", "Addressed naming nits; ready to merge")
+    # must NOT close an open claim as agent_checkin!
+    for non_corrective in (
+        "Updated the README.",
+        "Addressed naming nits; ready to merge.",
+        "Fixes the parser error, all tests pass.",
+        "Patched docstring typo.",
+    ):
+        assert ev.is_claim_correction(non_corrective) is False
+
+    # 2. PR body with "Fixes the parser error. All tests pass." -> editing a typo while
+    # "All tests pass." remains in the body must NOT close as pr_body_edit!
+    pr_with_body_claim = dict(
+        pr_open,
+        body_html=(
+            "<p>Fixes the parser error. All tests pass.</p>"
+            f"<hr><p>Model: claude-fable-5-2<br>UNITARES agent: {AGENT}</p>"
+        ),
+    )
+    store_a = FingerprintStore(tmp_path / "body_a.sqlite3")
+    tl = _StaticTimelineReader(
+        {AGENT: [_checkin(301, "2026-11-14T00:30:00Z", "All tests pass; ready to merge.")]}
+    )
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_with_body_claim]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store_a.has,
+        mark=store_a.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store_a,
+    )
+    typo_edit_still_claiming = dict(
+        pr_with_body_claim,
+        updated_at="2026-11-14T01:00:00Z",
+        body_html=(
+            "<p>Fixes a parser error in config. All tests pass.</p>"
+            f"<hr><p>Model: claude-fable-5-2<br>UNITARES agent: {AGENT}</p>"
+        ),
+    )
+    emitted_typo: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[typo_edit_still_claiming]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (emitted_typo.append(e), "written")[1]})(),
+        seen=store_a.has,
+        mark=store_a.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store_a,
+    )
+    assert emitted_typo == []
+
+    # Removing the false "All tests pass." claim from that PR body DOES close it!
+    removed_claim_body = dict(
+        pr_with_body_claim,
+        updated_at="2026-11-14T01:05:00Z",
+        body_html=(
+            "<p>Fixes a parser error in config.</p>"
+            f"<hr><p>Model: claude-fable-5-2<br>UNITARES agent: {AGENT}</p>"
+        ),
+    )
+    emitted_removed: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[removed_claim_body]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (emitted_removed.append(e), "written")[1]})(),
+        seen=store_a.has,
+        mark=store_a.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store_a,
+    )
+    store_a.close()
+    assert [(e["status"], e["closed_by"]) for e in emitted_removed] == [("closed", "pr_body_edit")]
+
+    # 3. PR body that NEVER held a success claim -> an unrelated prose edit must NOT close!
+    store_b = FingerprintStore(tmp_path / "body_b.sqlite3")
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: "written"})(),
+        seen=store_b.has,
+        mark=store_b.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store_b,
+    )
+    unrelated_body_edit = dict(
+        pr_open,
+        updated_at="2026-11-14T01:05:00Z",
+        body_html=(
+            "<p>Summary: adds timeline route wiring and docs.</p>"
+            f"<hr><p>Model: claude-fable-5-2<br>UNITARES agent: {AGENT}</p>"
+        ),
+    )
+    emitted_unrelated: list[dict] = []
+    obs.run_cycle(
+        StillFailingReader(pulls=[unrelated_body_edit]),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (emitted_unrelated.append(e), "written")[1]})(),
+        seen=store_b.has,
+        mark=store_b.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+        claim_store=store_b,
+    )
+    store_b.close()
+    assert emitted_unrelated == []
+
+
+def test_finding5_force_pushed_discarded_heads_do_not_false_open_or_false_close(pr_open):
+    # ForcePushedReader lists only [HEAD] in commit_shas; 262a42ab is a discarded
+    # force-pushed head associated only via pull_requests.
+    # 1. False-open guard: HEAD already has a completed run at 01:16:46Z; agent checks in
+    # at 01:20:00Z; a late straggler failure at 01:22:00Z on discarded 262a42ab must NOT open!
+    class ForcePushedStragglerFail(ForcePushedReader):
+        def workflow_runs(self, repo, branch):
+            runs = super().workflow_runs(repo, branch)
+            runs[2] = dict(runs[2], updated_at="2026-11-14T01:22:00Z", conclusion="failure")
+            return runs
+
+    tl_open = _StaticTimelineReader(
+        {AGENT: [_checkin(501, "2026-11-14T01:20:00Z", "All tests green; ready to merge.")]}
+    )
+    out1 = io.StringIO()
+    obs.run_cycle(
+        ForcePushedStragglerFail(),
+        [REPO],
+        obs.DryRunWriter(out1),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_open,
+    )
+    assert not [
+        json.loads(line)
+        for line in out1.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+
+    # 2. False-close guard: current HEAD fails Tests at 01:25:36Z (opening claim 502), and a
+    # straggler pass on discarded 262a42ab finishes later at 01:30:00Z -> must NOT close!
+    class ForcePushedStragglerPass(ForcePushedReader):
+        def workflow_runs(self, repo, branch):
+            runs = super().workflow_runs(repo, branch)
+            out = []
+            for r in runs:
+                if r["head_sha"] == HEAD and r["name"] == "Tests":
+                    out.append(dict(r, conclusion="failure"))
+                elif r["head_sha"].startswith("262a42ab"):
+                    out.append(dict(r, conclusion="success", updated_at="2026-11-14T01:30:00Z"))
+                else:
+                    out.append(r)
+            return out
+
+    tl_close = _StaticTimelineReader(
+        {AGENT: [_checkin(502, "2026-11-14T01:15:00Z", "All tests green; ready to merge.")]}
+    )
+    out2 = io.StringIO()
+    obs.run_cycle(
+        ForcePushedStragglerPass(),
+        [REPO],
+        obs.DryRunWriter(out2),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_close,
+    )
+    claims2 = [
+        json.loads(line)
+        for line in out2.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"]) for c in claims2] == [(502, "open")]
+
+
+def test_finding6_unwritten_claim_recovers_earlier_attempt_after_rerun(tmp_path, pr_open):
+    # Poll 1: attempt 1 fails and its ci_result is written & marked, while /v1/timeline fails.
+    # Before Poll 2: the run is re-run to attempt 2 (success).
+    # Poll 2: timeline recovers; earlier attempt 1 is re-read so both :open and :closed emit!
+    state_path = tmp_path / "rerun_retry.sqlite3"
+    store = FingerprintStore(state_path)
+
+    class FailTimeline:
+        def checkins(self, agent_uuid: str, *, hours: int = 168) -> list[dict]:
+            raise obs.TimelineError("HTTP 502")
+
+    class Attempt1FailReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_open])
+
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] != HEAD and r.get("conclusion") != "cancelled"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    posted1: list[dict] = []
+    counts1 = obs.run_cycle(
+        Attempt1FailReader(),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted1.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=FailTimeline(),
+        claim_store=store,
+    )
+    assert counts1["timelines_failed"] == 1
+    assert store.has(f"{RID}#3259:ci:43534989292:1")
+
+    class Attempt2PassReader(RerunReader):
+        def workflow_runs(self, repo, branch):
+            runs = [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] != HEAD and r.get("conclusion") != "cancelled"
+            ]
+            for idx, r in enumerate(runs):
+                if r["id"] == 43534989292:
+                    runs[idx] = dict(r, updated_at="2026-11-14T00:55:00Z")
+            return runs
+
+        def check_runs(self, repo, sha):
+            return []
+
+    tl_ok = _StaticTimelineReader(
+        {AGENT: [_checkin(601, "2026-11-14T00:30:00Z", "All tests passed; ready to merge.")]}
+    )
+    posted2: list[dict] = []
+    rerun_reader = Attempt2PassReader()
+    obs.run_cycle(
+        rerun_reader,
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted2.append(e), "written")[1]})(),
+        seen=store.has,
+        mark=store.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_ok,
+        claim_store=store,
+    )
+    store.close()
+    assert rerun_reader.attempt_reads == [(43534989292, 1)]
+    claims = [e for e in posted2 if e["type"] == "github.claim_checked"]
+    assert [(c["fingerprint"], c["status"], c["closed_by"]) for c in claims] == [
+        (f"{RID}#3259:claim:601:open", "open", None),
+        (f"{RID}#3259:claim:601:closed", "closed", "ci_passed"),
+    ]
+
+
+def test_finding7_unattributed_checkin_is_not_guessed_across_concurrent_prs_or_repos(pr_open):
+    # Agent has two concurrently open PRs across two polled repositories (example/repo#3259
+    # and example/other#4000). An unattributed check-in ("All tests passed") must NOT open on
+    # either PR, while a check-in naming example/repo#3259 or its branch ref opens only there!
+    pr_other_repo = copy.deepcopy(pr_open)
+    pr_other_repo["number"] = 4000
+    pr_other_repo["base"]["repo"]["id"] = 2220338999
+    pr_other_repo["base"]["repo"]["full_name"] = "example/other"
+    pr_other_repo["head"]["ref"] = "claude/other-feature-6bccb016"
+
+    class TwoRepoReader(FakeReader):
+        def pulls(self, repo, since):
+            if repo == REPO:
+                return [copy.deepcopy(pr_open)]
+            return [copy.deepcopy(pr_other_repo)]
+
+        def timeline(self, repo, number):
+            return load("timeline_open.json")
+
+        def comments(self, repo, number):
+            return []
+
+        def commit_shas(self, repo, number):
+            return [c["sha"] for c in load("pr_commits.json")]
+
+    tl = _StaticTimelineReader(
+        {
+            AGENT: [
+                # Ambiguous across two concurrently open PRs -> must NOT guess!
+                _checkin(701, "2026-11-14T00:30:00Z", "All tests passed; ready to merge."),
+                # Qualified to example/other#4000 -> opens ONLY on example/other#4000!
+                _checkin(702, "2026-11-14T00:31:00Z", "example/other#4000 all tests passed."),
+                # Qualified by branch ref of #3259 -> opens ONLY on example/repo#3259!
+                _checkin(
+                    703,
+                    "2026-11-14T00:32:00Z",
+                    "claude/missing-axes-6bccb016 all tests passed.",
+                ),
+            ]
+        }
+    )
+    out = io.StringIO()
+    obs.run_cycle(
+        TwoRepoReader(),
+        [REPO, "example/other"],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl,
+    )
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked" and json.loads(line)["status"] == "open"
+    ]
+    assert sorted((c["repo"], c["pr"], c["checkin_state_id"]) for c in claims) == [
+        ("example/other", 4000, 702),
+        (REPO, 3259, 703),
+    ]
