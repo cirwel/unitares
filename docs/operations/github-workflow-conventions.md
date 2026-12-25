@@ -1303,9 +1303,14 @@ else, the script looks at every PR against `master` that carries
   therefore needs a fresh declaration.
 - While the PR has no passing review, it adds `review-requested` if the PR
   has neither that nor `no-auto-review`, since the shared review host takes a
-  draft only on request. A draft reviewed before it was declared needs none;
-  one whose review is `action_required` for a missing model family gets the
-  request too.
+  draft only on request. On both declared drafts and queued PRs needing review,
+  it defers adding `review-requested` until fast preflight checks (`smoke` when
+  in `PR_QUEUE_REQUIRED_CHECKS`, `FLEET_QUEUE_REQUIRED_CHECKS`, or the PR's
+  check rollup, or explicit whitespace-free check names in
+  `PR_QUEUE_REVIEW_PREFLIGHT_CHECKS`) conclude `SUCCESS`, so shared-host review
+  slots are not spent on heads about to fail lint or freshness checks. A draft
+  reviewed before it was declared needs none; one whose review is
+  `action_required` for a missing model family gets the request too.
 - It promotes the PR only when GitHub reports it `MERGEABLE`, its `review`
   check has passed, and its other checks have reported with none failing,
   pending or parked. `review` is required on this route whatever
