@@ -65,7 +65,7 @@ The contract deliberately does **not** imply that a
 client host installs lifecycle hooks, forwards edit or stop events, schedules
 check-ins, or honors a returned policy action outside UNITARES-governed writes.
 Those are host-integration capabilities, documented separately in the
-[client capability matrix](integration/CLIENT_CAPABILITY_MATRIX.md).
+[routes table](integration/MCP_CLIENTS.md#routes).
 
 ### Policy recommendation and actuation
 
