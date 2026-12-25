@@ -363,7 +363,8 @@ _INACTIVE_IDENTITY_STATUSES = frozenset({"archived", "disabled", "deleted", "pau
 _MAX_VETO_AUDIT_LABEL_LEN = 128
 _EFFECT_VETO_AUDIT_TIMEOUT_S = 0.25
 _CREDENTIAL_MARKER_RE = re.compile(
-    r"(?i)(?:(?:^|[^A-Za-z0-9])v1\.[A-Za-z0-9_\-]{6,}|\bgnt\.v1\.|\bbearer\s+|\bsk-[A-Za-z0-9_\-]{8,})"
+    r"(?i)(?:(?:^|[^A-Za-z0-9])v1\.[A-Za-z0-9_\-]{6,}|\bgnt\.v1\.|"
+    r"\bagent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}\b|\bbearer\s+|\bsk-[A-Za-z0-9_\-]{8,})"
 )
 _SAFE_PROPOSER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@\-]{0,127}$")
 
@@ -372,9 +373,10 @@ def _safe_audit_proposer_id(proposer: str) -> str:
     """Return a credential-safe proposer identifier for logs and ``audit.events``.
 
     If a buggy caller misroutes a continuity token (``v1....``), grant
-    (``gnt.v1....``), or bearer header into ``proposer_agent_uuid`` /
-    ``agent_id``, replace it with a non-invertible prefix digest so credentials
-    never reach logs or audit storage (Invariant 7).
+    (``gnt.v1....``), keyed ``client_session_id`` (``agent-<uuid12>-<tag>``),
+    or bearer header into ``proposer_agent_uuid`` / ``agent_id``, replace it
+    with a non-invertible prefix digest so credentials never reach logs or
+    audit storage (Invariant 7).
     """
     cleaned = proposer.strip()
     if (
@@ -383,9 +385,10 @@ def _safe_audit_proposer_id(proposer: str) -> str:
         and _SAFE_PROPOSER_ID_RE.fullmatch(cleaned)
     ):
         try:
-            from src.report_excerpt import REDACTED, scrub_credentials
+            from src.report_excerpt import scrub_credentials_with_counts
 
-            if REDACTED not in scrub_credentials(cleaned):
+            _, counts = scrub_credentials_with_counts(cleaned)
+            if not counts:
                 return cleaned
         except Exception:
             return cleaned
@@ -397,8 +400,8 @@ def _bounded_veto_audit_label(value: object) -> str | None:
     """Sanitize optional surface/effect_type strings for best-effort audit logging.
 
     Refuses oversized strings, control characters, and token/credential-shaped
-    substrings (``v1.``, ``gnt.v1.``, ``Bearer``, or ``scrub_credentials``
-    hits) to uphold Invariant 7.
+    substrings (``v1.``, ``gnt.v1.``, keyed ``agent-*-*`` session IDs,
+    ``Bearer``, or ``scrub_credentials_with_counts`` hits) to uphold Invariant 7.
     """
     if not isinstance(value, str):
         return None
@@ -410,9 +413,10 @@ def _bounded_veto_audit_label(value: object) -> str | None:
     ):
         return None
     try:
-        from src.report_excerpt import REDACTED, scrub_credentials
+        from src.report_excerpt import scrub_credentials_with_counts
 
-        if REDACTED in scrub_credentials(cleaned):
+        _, counts = scrub_credentials_with_counts(cleaned)
+        if counts:
             return None
     except Exception:
         pass

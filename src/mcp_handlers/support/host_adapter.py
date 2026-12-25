@@ -872,20 +872,27 @@ def _raw_spawn_spec(
     return spec
 
 
-_COARSE_FAMILY_ALIASES = frozenset({"opus", "sonnet", "haiku", "default"})
+_COARSE_FAMILY_ALIASES = frozenset({"opus", "sonnet", "haiku", "fable", "default"})
 _DATED_MODEL_SUFFIX_RE = re.compile(r"^(?P<stem>.+)-\d{8}$")
+_BRACKET_SUFFIX_RE = re.compile(r"\[[^\]]+\]$")
+
+
+def _strip_model_context_bracket(token: str) -> str:
+    """Strip optional CLI context-window suffixes such as ``[1m]``."""
+    return _BRACKET_SUFFIX_RE.sub("", token.strip().lower())
 
 
 def _compare_requested_and_served_model(requested: str, served: str) -> str:
     """Classify relationship between a requested model token and one served ID.
 
-    Returns ``"exact"`` (including 8-digit dated release suffix variants of the
-    same model stem), ``"alias_resolved"`` (when a coarse CLI alias such as
-    ``"opus"`` or ``"sonnet"`` resolved to a matching family model, without
-    claiming exact version parity), or ``"mismatch"``.
+    Returns ``"exact"`` (including context-window bracket suffixes like ``[1m]``
+    and 8-digit dated release suffix variants of the same model stem),
+    ``"alias_resolved"`` (when a coarse CLI alias such as ``"opus"``,
+    ``"sonnet"``, ``"haiku"``, or ``"fable"`` resolved to a matching family
+    model, without claiming exact version parity), or ``"mismatch"``.
     """
-    req_low = requested.strip().lower()
-    srv_low = served.strip().lower()
+    req_low = _strip_model_context_bracket(requested)
+    srv_low = _strip_model_context_bracket(served)
     if req_low == srv_low:
         return "exact"
     req_dated = _DATED_MODEL_SUFFIX_RE.match(req_low)
@@ -895,7 +902,12 @@ def _compare_requested_and_served_model(requested: str, served: str) -> str:
     if req_stem == srv_stem:
         return "exact"
     if req_low in _COARSE_FAMILY_ALIASES:
-        if req_low == "default" or f"-{req_low}-" in srv_low or srv_low.endswith(f"-{req_low}") or srv_low.startswith(f"{req_low}-"):
+        if (
+            req_low == "default"
+            or f"-{req_low}-" in srv_low
+            or srv_low.endswith(f"-{req_low}")
+            or srv_low.startswith(f"{req_low}-")
+        ):
             return "alias_resolved"
     return "mismatch"
 

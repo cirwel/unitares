@@ -1270,12 +1270,27 @@ def test_claude_reporting_status_and_model_substitution_classification():
     )
     assert multi["provenance"]["model_substitution_status"] == "multi_model_with_requested"
 
-    # Dated suffix variant & coarse CLI alias ('opus') do not trigger false mismatch warnings
+    # Dated suffix variant, context bracket '[1m]', & coarse CLI aliases ('opus', 'fable')
     assert ha.classify_model_substitution(
         model_requested="claude-opus-5-5",
         model_used="claude-opus-5-5-20261001",
         models_used=["claude-opus-5-5-20261001"],
     ) == ("none_observed", None)
+    assert ha.classify_model_substitution(
+        model_requested="claude-opus-5-6[1m]",
+        model_used="claude-opus-5-6",
+        models_used=["claude-opus-5-6"],
+    ) == ("none_observed", None)
+    assert ha.classify_model_substitution(
+        model_requested="opus[1m]",
+        model_used="claude-opus-5-6-20261101",
+        models_used=["claude-opus-5-6-20261101"],
+    ) == ("alias_resolved", None)
+    assert ha.classify_model_substitution(
+        model_requested="fable",
+        model_used="claude-fable-5-2",
+        models_used=["claude-fable-5-2"],
+    ) == ("alias_resolved", None)
     assert ha.classify_model_substitution(
         model_requested="opus",
         model_used="claude-opus-5-5-20261001",

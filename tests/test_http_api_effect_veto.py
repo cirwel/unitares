@@ -376,7 +376,8 @@ def test_effect_veto_emits_audit_receipt_and_never_logs_continuity_token(monkeyp
     assert "verdict=high-risk" in second["details"]["reason"]
     assert tok not in repr(second) and grant_like not in repr(second)
 
-    # 3. Token misrouted into proposer_agent_uuid + False return + DB error log hygiene
+    # 3. Token / keyed session ID misrouted into proposer_agent_uuid + False return + DB error log hygiene
+    keyed_csid = "agent-0616dbdd-5fe-abcdefghijklmnopqrst"
     monkeypatch.setattr("src.audit_db.append_audit_event_async", AsyncMock(return_value=False))
     caplog.clear()
     r_misrouted = _post(
@@ -386,6 +387,14 @@ def test_effect_veto_emits_audit_receipt_and_never_logs_continuity_token(monkeyp
     assert r_misrouted.status_code == 200 and r_misrouted.json()["vetoed"] is True
     assert tok not in caplog.text
     assert "redacted_invalid_id:" in caplog.text
+
+    caplog.clear()
+    r_csid = _post(
+        row=None,
+        body={"proposer_agent_uuid": keyed_csid, "surface": keyed_csid},
+    )
+    assert r_csid.status_code == 200 and r_csid.json()["vetoed"] is True
+    assert keyed_csid not in caplog.text
 
     caplog.clear()
     r_db_err = _post(

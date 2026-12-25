@@ -109,14 +109,19 @@ async def test_owner_self_edit_severity_downgrade_and_archival_preserves_prior_v
 async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_audit(monkeypatch):
     owner = "00000000-0000-0000-0000-0000000000aa"
     leaked = "sk-ant-api03-secretTokenValue0123456789abcdef"
+    keyed_csid = "agent-0616dbdd-5fe-abcdefghijklmnopqrst"
+    six_kb_evidence = {"deployed": "abc1234", "observed": "Y" * 6000}
     node = DiscoveryNode(
         id="2026-12-25T10:30:00.000000+00:00",
         agent_id=owner,
         type="note",
-        summary=f"Config note with {leaked}",
-        details=f"Accidentally pasted key {leaked} during debug",
+        # Pre-existing [REDACTED] marker must not hide a second live secret
+        summary=f"Previously [REDACTED] note with {leaked}",
+        details=f"Accidentally pasted key {leaked} and session {keyed_csid}",
         severity="medium",
-        status="open",
+        status="resolved",
+        closure_class="fix_verified",
+        closure_evidence=six_kb_evidence,
     )
     graph = _InMemoryGraph(node)
     captured: list[dict[str, Any]] = []
@@ -132,8 +137,9 @@ async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_a
     req = _parse_knowledge_update_request(
         {
             "discovery_id": node.id,
+            "status": "open",
             "summary": "Config note (redacted)",
-            "details": "Removed key from note",
+            "details": "Removed key and csid from note",
             "resolution_notes": "Scrubbed accidental key",
         }
     )
@@ -141,8 +147,16 @@ async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_a
     assert json.loads(result[0].text)["success"] is True
 
     payload = captured[0]["details"]
-    assert leaked not in json.dumps(payload)
+    serialized = json.dumps(payload)
+    assert leaked not in serialized
+    assert keyed_csid not in serialized
+    assert "csid:" in payload["prior_values"]["details"]
     assert payload["prior_text_redacted"] is True
+    # Unsalted raw hashes must be withheld when text was redacted
+    assert payload["digests"]["prior_summary_sha256"] is None
+    assert payload["digests"]["prior_details_sha256"] is None
+    # 6 KiB valid closure_evidence (within 8 KiB write limit) is preserved intact on reopen
+    assert payload["prior_values"]["closure_evidence"] == six_kb_evidence
     assert payload["content_replaced"] is True
     assert payload["notes_appended"] is True
     assert payload["notes_appended_only"] is False

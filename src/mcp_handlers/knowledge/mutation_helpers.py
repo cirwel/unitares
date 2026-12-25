@@ -14,6 +14,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import secrets
 import threading
 
@@ -38,6 +39,7 @@ from src.knowledge_authority import (
     assess_authority,
 )
 from src.mcp_handlers.knowledge.limits import (
+    MAX_CLOSURE_EVIDENCE_BYTES,
     MAX_DETAILS_LEN,
     MAX_SUMMARY_LEN,
     SUMMARY_TRUNCATION_MARKER,
@@ -1364,10 +1366,15 @@ def _build_update_response(
 
 _AUDIT_PRIOR_TEXT_CAP = 16 * 1024
 _AUDIT_PRIOR_SUMMARY_CAP = MAX_SUMMARY_LEN + len(SUMMARY_TRUNCATION_MARKER)
-_AUDIT_CLOSURE_EVIDENCE_CAP = 4 * 1024
+# Allow the full write-validated MAX_CLOSURE_EVIDENCE_BYTES (8 KiB) plus room
+# for [REDACTED] token expansions so valid closure_evidence is not truncated on reopen.
+_AUDIT_CLOSURE_EVIDENCE_CAP = MAX_CLOSURE_EVIDENCE_BYTES + 512
 _KNOWLEDGE_UPDATE_AUDIT_TIMEOUT_S = 0.5
 _AUDIT_SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 _REDUCED_VISIBILITY_STATUSES = frozenset({"archived", "cold", "superseded"})
+_KEYED_SESSION_ID_SPAN_RE = re.compile(
+    r"\bagent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}\b"
+)
 
 
 def _sha256_hex(text: str) -> str:
@@ -1375,44 +1382,67 @@ def _sha256_hex(text: str) -> str:
 
 
 def _scrub_audit_text(text: str, *, cap: int) -> tuple[str, bool]:
-    """Scrub credentials/armor from prior text before audit storage and apply cap.
+    """Scrub credentials, armor, and keyed session IDs from text before audit storage.
 
-    Returns ``(scrubbed_capped_text, was_redacted)``. Ensures an edit intended
-    to remove an accidentally pasted credential does not leave that plaintext
-    credential in ``audit.events``.
+    Returns ``(scrubbed_capped_text, was_redacted)``. Uses
+    ``scrub_credentials_with_counts`` so pre-existing ``[REDACTED]`` markers do
+    not mask newly scrubbed secrets, and digests keyed ``agent-<uuid12>-<tag>``
+    bearer session IDs via ``audit_reference``.
     """
-    sliced = text[:cap]
-    try:
-        from src.report_excerpt import REDACTED, scrub_credentials
+    window = text[: cap + 512]
+    was_redacted = False
 
-        window = text[: cap + 512]
-        scrubbed = scrub_credentials(window)
-        was_redacted = REDACTED in scrubbed and REDACTED not in window
+    def _replace_csid(match: re.Match) -> str:
+        nonlocal was_redacted
+        token = match.group(0)
+        ref = audit_reference(token)
+        if ref != token:
+            was_redacted = True
+            return ref or "[REDACTED]"
+        return token
+
+    window = _KEYED_SESSION_ID_SPAN_RE.sub(_replace_csid, window)
+    try:
+        from src.report_excerpt import scrub_credentials_with_counts
+
+        scrubbed, counts = scrub_credentials_with_counts(window)
+        if counts:
+            was_redacted = True
         return scrubbed[:cap], was_redacted
     except Exception:
-        return sliced, False
+        return window[:cap], was_redacted
 
 
-def _scrub_audit_value(value: Any) -> Any:
+def _scrub_audit_value(value: Any) -> tuple[Any, bool]:
     """Recursively scrub credentials from bounded metadata values (tags, closure_evidence)."""
     if value is None or isinstance(value, (bool, int, float)):
-        return value
+        return value, False
     if isinstance(value, str):
-        scrubbed, _ = _scrub_audit_text(value, cap=_AUDIT_CLOSURE_EVIDENCE_CAP)
-        return scrubbed
+        return _scrub_audit_text(value, cap=_AUDIT_CLOSURE_EVIDENCE_CAP)
     if isinstance(value, list):
-        return [_scrub_audit_value(item) for item in value[:50]]
+        items = []
+        any_redacted = False
+        for item in value[:50]:
+            cleaned, red = _scrub_audit_value(item)
+            items.append(cleaned)
+            any_redacted = any_redacted or red
+        return items, any_redacted
     if isinstance(value, dict):
         out: Dict[str, Any] = {}
+        any_redacted = False
         for k, v in list(value.items())[:32]:
-            key_str, _ = _scrub_audit_text(str(k), cap=128)
-            out[key_str] = _scrub_audit_value(v)
+            key_str, k_red = _scrub_audit_text(str(k), cap=128)
+            val_clean, v_red = _scrub_audit_value(v)
+            out[key_str] = val_clean
+            any_redacted = any_redacted or k_red or v_red
         encoded = json.dumps(out, ensure_ascii=False)
         if len(encoded) > _AUDIT_CLOSURE_EVIDENCE_CAP:
-            return {"_truncated": True, "sha256": _sha256_hex(encoded)}
-        return out
-    text, _ = _scrub_audit_text(str(value), cap=_AUDIT_CLOSURE_EVIDENCE_CAP)
-    return text
+            return {
+                "_truncated": True,
+                "scrubbed_sha256": _sha256_hex(encoded),
+            }, any_redacted
+        return out, any_redacted
+    return _scrub_audit_text(str(value), cap=_AUDIT_CLOSURE_EVIDENCE_CAP)
 
 
 def _build_knowledge_update_audit_payload(
@@ -1431,9 +1461,11 @@ def _build_knowledge_update_audit_payload(
     notices retain only field names for seven days.  Capturing pre-edit values
     from the pre-update read snapshot preserves visibility into owner edits,
     severity downgrades, and archival transitions without duplicating unchanged
-    ``details`` bodies on routine ``resolution_notes`` closures.  Because the
-    snapshot is read prior to storage ``update_discovery``, concurrent writers
-    can race on ``prior_values``.
+    ``details`` bodies on routine ``resolution_notes`` closures.  When prior
+    text contains a redacted credential, the unscrubbed SHA-256 is withheld
+    (``None``) so ``prior_values`` plus an unsalted hash cannot act as an
+    offline guessing oracle.  Because the snapshot is read prior to storage
+    ``update_discovery``, concurrent writers can race on ``prior_values``.
     """
     changed_fields: list[str] = []
     prior_values: Dict[str, Any] = {}
@@ -1456,7 +1488,9 @@ def _build_knowledge_update_audit_payload(
             )
             prior_text_redacted = prior_text_redacted or redacted
             prior_values["summary"] = scrubbed_summary
-            digests["prior_summary_sha256"] = _sha256_hex(old_summary)
+            digests["prior_summary_sha256"] = (
+                None if redacted else _sha256_hex(old_summary)
+            )
             digests["new_summary_sha256"] = _sha256_hex(new_summary)
 
     if "details" in updates:
@@ -1464,7 +1498,12 @@ def _build_knowledge_update_audit_payload(
         new_details = str(updates["details"])
         if old_details != new_details:
             changed_fields.append("details")
-            digests["prior_details_sha256"] = _sha256_hex(old_details)
+            _, full_old_redacted = _scrub_audit_text(
+                old_details, cap=len(old_details)
+            )
+            digests["prior_details_sha256"] = (
+                None if full_old_redacted else _sha256_hex(old_details)
+            )
             digests["prior_details_len"] = len(old_details)
             digests["new_details_sha256"] = _sha256_hex(new_details)
             digests["new_details_len"] = len(new_details)
@@ -1476,11 +1515,15 @@ def _build_knowledge_update_audit_payload(
                 scrubbed_details, redacted = _scrub_audit_text(
                     old_details, cap=_AUDIT_PRIOR_TEXT_CAP
                 )
-                prior_text_redacted = prior_text_redacted or redacted
+                prior_text_redacted = (
+                    prior_text_redacted or redacted or full_old_redacted
+                )
                 prior_values["details"] = scrubbed_details
                 digests["prior_details_truncated"] = (
                     len(old_details) > _AUDIT_PRIOR_TEXT_CAP
                 )
+            elif full_old_redacted:
+                prior_text_redacted = True
 
     if "severity" in updates:
         old_severity = discovery.severity
@@ -1503,8 +1546,11 @@ def _build_knowledge_update_audit_payload(
         new_tags = normalize_tags(updates["tags"])
         if old_tags != new_tags:
             changed_fields.append("tags")
-            prior_values["tags"] = _scrub_audit_value(old_tags)
-            new_values["tags"] = _scrub_audit_value(new_tags)
+            scrubbed_old_tags, old_tags_red = _scrub_audit_value(old_tags)
+            scrubbed_new_tags, _ = _scrub_audit_value(new_tags)
+            prior_text_redacted = prior_text_redacted or old_tags_red
+            prior_values["tags"] = scrubbed_old_tags
+            new_values["tags"] = scrubbed_new_tags
 
     for field_name in (
         "status",
@@ -1518,8 +1564,11 @@ def _build_knowledge_update_audit_payload(
             if old_value != new_value:
                 changed_fields.append(field_name)
                 if field_name == "closure_evidence":
-                    prior_values[field_name] = _scrub_audit_value(old_value)
-                    new_values[field_name] = _scrub_audit_value(new_value)
+                    scrubbed_old_ce, old_ce_red = _scrub_audit_value(old_value)
+                    scrubbed_new_ce, _ = _scrub_audit_value(new_value)
+                    prior_text_redacted = prior_text_redacted or old_ce_red
+                    prior_values[field_name] = scrubbed_old_ce
+                    new_values[field_name] = scrubbed_new_ce
                 else:
                     prior_values[field_name] = old_value
                     new_values[field_name] = new_value
@@ -1594,11 +1643,12 @@ async def _record_knowledge_update_audit(
     editor_agent_id: Optional[str],
     supersession_warning: Optional[str] = None,
 ) -> None:
-    """Best-effort, deadline-bounded append of ``knowledge_update`` to ``audit.events``.
+    """Best-effort append of ``knowledge_update`` to ``audit.events``.
 
-    The entire post-commit build and append runs inside one exception and
-    timeout guard so an audit-side error or stall can never report failure on
-    an already-committed graph mutation.
+    Synchronous payload scrubbing/construction and asynchronous persistence run
+    inside one outer fail-open exception guard, and the database insert itself
+    is bounded by ``_KNOWLEDGE_UPDATE_AUDIT_TIMEOUT_S`` so an audit error or
+    database stall cannot report failure on an already-committed graph mutation.
     """
     try:
         runtime_provenance: Optional[Dict[str, Any]] = None
