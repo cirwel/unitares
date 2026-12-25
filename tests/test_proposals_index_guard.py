@@ -121,6 +121,7 @@ def tree(tmp_path: Path) -> Path:
     for relative in (
         "AGENTS.md", "docs/PRODUCT_DEFINITION.md", "docs/UNIFIED_ARCHITECTURE.md",
         "docs/INTERFACE_CONTRACT.md", "docs/EVIDENCE_AND_LIMITS.md",
+        "docs/operations/lease-plane-reference.md",
         "docs/dev/proposals-layout-2347.md", "docs/dev/proposals-layout-2347.json",
     ):
         target = root / relative
