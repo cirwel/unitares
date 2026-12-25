@@ -52,3 +52,18 @@ async def test_each_kind_of_disagreement_is_reported(monkeypatch, rows, status, 
         assert problems == []
     else:
         assert any(expected in problem for problem in problems), problems
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent, expected", [
+    ([drills.Sent(text="drill r report 1", agent="a", sends=9)], "never acknowledged"),
+    ([], "nothing was sent"),
+])
+async def test_a_drill_that_stored_nothing_does_not_pass(monkeypatch, sent, expected):
+    async def connect(*_args, **_kwargs):
+        return _Conn([])
+
+    monkeypatch.setattr(drills.asyncpg, "connect", connect)
+    load = drills.Load(rig=None, run="r")
+    load.sent = sent
+    assert any(expected in problem for problem in (await drills.verdict(load, STATUS))["problems"])

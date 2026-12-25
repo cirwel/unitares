@@ -39,7 +39,8 @@ import asyncpg  # noqa: E402
 from tests.test_db_utils import TEST_DB_URL, test_db_lock  # noqa: E402
 
 AGENTS = 4
-SETTLE_TIMEOUT_S = 240
+# Test runs elsewhere wait 180 s for the database lock this script holds.
+SETTLE_TIMEOUT_S = 120
 
 
 @dataclass
@@ -258,6 +259,10 @@ async def verdict(load: Load, status: dict) -> dict:
         ]
         if item.refused:
             problems.append(f"refused at submit: {item.text}: {item.refused}")
+        elif not item.acked:
+            problems.append(f"never acknowledged: {item.text} after {item.sends} sends")
+    if not load.sent:
+        problems.append("nothing was sent")
     ordinal = {item.text: item.ordinal for item in acked}
     by_agent = defaultdict(list)
     for row in rows:
