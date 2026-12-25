@@ -79,9 +79,12 @@ async def http_agent_history(request):
         substrate_total = rows[0]["substrate_total"] if rows else 0
         telemetry_total = rows[0]["telemetry_total"] if rows else 0
         from src.eisv_telemetry import summarize_state_eisv_telemetry
+        stated_traces = _reconstruct_stated_confidence_series(rows)
         points = []
         for index, r in enumerate(rows):
             state_json = r["state_json"] if isinstance(r["state_json"], dict) else {}
+            telemetry_summary = summarize_state_eisv_telemetry(state_json)
+            axis_readings = _compact_axis_readings(state_json)
             point = {
                 "t": r["recorded_at"].isoformat(),
                 "E": r["e"], "I": r["i"], "S": r["s_entropy"], "V": r["v"],
@@ -103,7 +106,9 @@ async def http_agent_history(request):
                 "verdict": state_json.get("verdict"),
                 "epistemic_class": r["epistemic_class"],
                 "telemetry_available": bool(r["telemetry_available"]),
-                "telemetry": summarize_state_eisv_telemetry(state_json),
+                "telemetry": telemetry_summary,
+                "axis_readings": axis_readings,
+                "stated_confidence": stated_traces[index],
                 # Response-local source runs over unsampled history. Consumers
                 # must not join equal-source points across different runs.
                 "chart_segments": {
@@ -111,6 +116,9 @@ async def http_agent_history(request):
                     "coherence": r.get("coherence_segment"),
                 },
             }
+            point["inflection"] = _point_inflection(
+                points[-1] if points else None, point
+            )
             envelope_requested = telemetry_mode == "all" or (
                 telemetry_mode == "latest" and index == len(rows) - 1
             )
@@ -144,6 +152,180 @@ async def http_agent_history(request):
         })
     except Exception as exc:  # noqa: BLE001 — read-only panel endpoint, degrade gracefully
         return JSONResponse({"success": False, "error": str(exc)}, status_code=500)
+
+
+def _compact_axis_readings(state_json: dict) -> dict | None:
+    """Compact per-point axis_readings projection without repeating prose notes."""
+    from src.reading_coverage import axis_readings_for_stored_state
+
+    _, readings = axis_readings_for_stored_state(state_json)
+    if not isinstance(readings, dict):
+        return None
+    return {
+        "shown_from": readings.get("shown_from"),
+        "axes": readings.get("axes"),
+    }
+
+
+def _within_statement_window(at_iso: str | None, recorded_at) -> bool:
+    """Whether a stated-confidence timestamp belongs to the given state row."""
+    if not at_iso or recorded_at is None:
+        return True
+    from datetime import datetime
+
+    try:
+        parsed = datetime.fromisoformat(at_iso.replace("Z", "+00:00"))
+        return abs((recorded_at - parsed).total_seconds()) <= 30.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _reconstruct_stated_confidence_series(rows: list) -> list[dict | None]:
+    """Reconstruct sparse per-row stated_confidence traces without interpolating gaps."""
+    from src.stated_confidence import build_trace, clean_history, compact_trace
+
+    traces: list[dict | None] = []
+    prev_tail: tuple | None = None
+    for r in rows:
+        state_json = r["state_json"] if isinstance(r["state_json"], dict) else {}
+        block = state_json.get("stated_confidence")
+        history = clean_history(block.get("history") if isinstance(block, dict) else None)
+        if not history:
+            traces.append(None)
+            continue
+
+        envelope = state_json.get("eisv_telemetry")
+        self_report = (
+            envelope.get("self_report")
+            if isinstance(envelope, dict) and isinstance(envelope.get("self_report"), dict)
+            else None
+        )
+        tail = history[-1]
+        tail_key = (tail.get("at"), tail.get("value"))
+        stated_here = False
+        if self_report is not None and "confidence_reported" in self_report:
+            reported = self_report.get("confidence_reported")
+            if (
+                isinstance(reported, (int, float))
+                and not isinstance(reported, bool)
+                and abs(float(reported) - float(tail["value"])) < 1e-6
+                and tail_key != prev_tail
+                and _within_statement_window(tail.get("at"), r.get("recorded_at"))
+            ):
+                stated_here = True
+        elif tail_key != prev_tail and _within_statement_window(
+            tail.get("at"), r.get("recorded_at")
+        ):
+            stated_here = True
+
+        prev_tail = tail_key
+        raw_trace = (
+            build_trace(history[:-1], tail)
+            if stated_here
+            else build_trace(history, None)
+        )
+        compact = compact_trace(raw_trace)
+        if isinstance(compact, dict):
+            compact.pop("note", None)
+        traces.append(compact)
+    return traces
+
+
+def _recorded_source_name(value) -> bool:
+    return isinstance(value, str) and bool(value) and value not in ("unknown", "unknown_legacy")
+
+
+def _point_inflection(prev_point: dict | None, curr_point: dict) -> dict:
+    """Classify the mechanism behind a history point's movement or stability."""
+    curr_tel = curr_point.get("telemetry") or {}
+    curr_primary = curr_tel.get("primary_source")
+    curr_meas = curr_tel.get("measurement_source")
+    causes: list[str] = []
+    detail: dict = {}
+
+    if prev_point is not None:
+        prev_tel = prev_point.get("telemetry") or {}
+        prev_primary = prev_tel.get("primary_source")
+        prev_meas = prev_tel.get("measurement_source")
+        if (
+            _recorded_source_name(prev_primary)
+            and _recorded_source_name(curr_primary)
+            and (
+                prev_primary != curr_primary
+                or (
+                    _recorded_source_name(prev_meas)
+                    and _recorded_source_name(curr_meas)
+                    and prev_meas != curr_meas
+                )
+            )
+        ):
+            causes.append("source_switch")
+            detail["source_change"] = {
+                "from": f"{prev_primary}/{prev_meas}",
+                "to": f"{curr_primary}/{curr_meas}",
+            }
+
+        curr_seg = (curr_point.get("chart_segments") or {}).get("eisv")
+        prev_seg = (prev_point.get("chart_segments") or {}).get("eisv")
+        same_segment = curr_seg == prev_seg  # None==None in unit tests without SQL segments
+        curr_terms = curr_tel.get("active_terms")
+        prev_terms = prev_tel.get("active_terms")
+        if (
+            curr_primary == "behavioral"
+            and prev_primary == "behavioral"
+            and same_segment
+            and isinstance(curr_terms, dict)
+            and isinstance(prev_terms, dict)
+            and curr_terms != prev_terms
+        ):
+            added: dict[str, list[str]] = {}
+            dropped: dict[str, list[str]] = {}
+            for axis in ("E", "I", "S"):
+                c_set = set(curr_terms.get(axis) or ())
+                p_set = set(prev_terms.get(axis) or ())
+                add_list = [t for t in (curr_terms.get(axis) or ()) if t not in p_set]
+                drop_list = [t for t in (prev_terms.get(axis) or ()) if t not in c_set]
+                if add_list:
+                    added[axis] = add_list
+                if drop_list:
+                    dropped[axis] = drop_list
+            if added or dropped:
+                causes.append("composition_shift")
+                if added:
+                    detail["added_terms"] = added
+                if dropped:
+                    detail["dropped_terms"] = dropped
+
+    readings = curr_point.get("axis_readings")
+    axes = readings.get("axes") if isinstance(readings, dict) else None
+    shown_from = readings.get("shown_from") if isinstance(readings, dict) else curr_primary
+    if shown_from == "ode_fallback":
+        causes.append("ode_prior")
+    elif shown_from == "behavioral" and isinstance(axes, dict):
+        read_axes = [
+            ax for ax in ("E", "I", "S")
+            if isinstance(axes.get(ax), dict) and axes[ax].get("status") == "read"
+        ]
+        held_axes = [
+            ax for ax in ("E", "I", "S", "V")
+            if isinstance(axes.get(ax), dict) and axes[ax].get("status") == "held"
+        ]
+        unscored_axes = [
+            ax for ax in ("E", "I", "S", "V")
+            if isinstance(axes.get(ax), dict)
+            and axes[ax].get("status") in ("never_read", "stale")
+        ]
+        if read_axes:
+            causes.append("new_observation")
+            detail["read_axes"] = read_axes
+        elif held_axes:
+            causes.append("held_carry")
+        if held_axes:
+            detail["held_axes"] = held_axes
+        if unscored_axes:
+            detail["unscored_axes"] = unscored_axes
+
+    return {"causes": causes, **detail}
 
 
 def _history_trajectory_context(stats, *, agent_id, mode, limit, points_returned, total):

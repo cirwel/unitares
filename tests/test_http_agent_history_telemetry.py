@@ -544,3 +544,142 @@ def test_history_projects_behavioral_innovation_without_full_envelope():
     assert legacy_resp.json()["points"][0]["telemetry"]["behavioral_innovation"] == {
         "E": -0.031, "I": None, "S": 0.022, "V": None,
     }
+
+
+def test_history_projects_axis_readings_stated_confidence_and_composition_shifts():
+    from src.behavioral_state import BehavioralEISV
+
+    base_time = datetime(2026, 12, 25, 6, 0, tzinfo=timezone.utc)
+
+    def _derivation(include_outcomes: bool) -> dict:
+        return {
+            "kind": "behavioral_sensor",
+            "missing_inputs": [],
+            "components": {
+                "schema": "behavioral.components.v1",
+                "dimensions": {
+                    "E": {
+                        "components": [
+                            {"name": "complexity_calibration", "observed": True},
+                            {"name": "outcome_success", "observed": include_outcomes},
+                        ],
+                    },
+                    "I": {
+                        "components": [
+                            {"name": "calibration_accuracy", "observed": False},
+                        ],
+                    },
+                    "S": {
+                        "components": [
+                            {"name": "drift_norm", "observed": True},
+                        ],
+                    },
+                },
+            },
+        }
+
+    beh = BehavioralEISV()
+    beh.hold_unread = True
+    stated_history = []
+    rows = []
+
+    specs = [
+        ("ode_fallback", False, 0.80),
+        ("behavioral", True, 0.85),
+        ("behavioral", True, None),
+        ("behavioral", True, 0.80),
+        ("behavioral", False, 0.60),
+    ]
+    for idx, (primary, has_outcomes, stated) in enumerate(specs):
+        ts = base_time + timedelta(minutes=idx * 5)
+        beh.update(0.76 if not has_outcomes else 0.72, None, 0.18)
+        snap = beh.to_dict_for_persistence()
+        snap["obs_source"] = "behavioral_sensor"
+        if stated is not None:
+            stated_history.append({"value": stated, "at": ts.isoformat(), "source": "stated"})
+        env = build_eisv_telemetry_envelope(
+            metrics={
+                "E": beh.E, "I": beh.I, "S": beh.S, "V": beh.V,
+                "primary_eisv_source": primary,
+            },
+            behavioral_snapshot=snap,
+            submitted_sensor=None,
+            submitted_source=None,
+            derivation=_derivation(has_outcomes),
+            policy_evaluation={"action": "proceed", "sub_action": "approve"},
+            enforcement={"requested": False, "applied": False},
+            self_report={
+                "confidence_reported": stated,
+                "confidence_effective": stated,
+                "confidence_dampened": False,
+            },
+            measurement_id=f"m-{idx}",
+        )
+        rows.append({
+            "recorded_at": ts,
+            "e": beh.E,
+            "i": beh.I,
+            "s_entropy": beh.S,
+            "v": beh.V,
+            "coherence": 0.50,
+            "risk_score": 0.10,
+            "state_json": {
+                "E": beh.E,
+                "behavioral_eisv": snap,
+                "eisv_telemetry": env,
+                "stated_confidence": {"history": [dict(x) for x in stated_history]},
+            },
+            "epistemic_class": "agent_report",
+            "telemetry_available": True,
+            "eisv_segment": 1 if primary == "ode_fallback" else 2,
+            "coherence_segment": 1,
+            "total": len(specs),
+            "agent_report_total": len(specs),
+            "substrate_total": 0,
+            "telemetry_total": len(specs),
+        })
+
+    with patch("src.http_routes.access._check_http_auth", return_value=True), \
+         patch("src.db.get_db", return_value=_DB(rows)):
+        resp = _client().get("/v1/agents/agent-1/history")
+
+    assert resp.status_code == 200
+    pts = resp.json()["points"]
+    assert len(pts) == 5
+
+    # Point 0: ODE fallback prior, first stated confidence (no median yet).
+    assert pts[0]["axis_readings"]["shown_from"] == "ode_fallback"
+    assert "ode_prior" in pts[0]["inflection"]["causes"]
+    assert pts[0]["stated_confidence"] == {
+        "value": 0.8,
+        "source": "stated",
+        "reference": None,
+        "deviation": None,
+        "statements": 1,
+    }
+
+    # Point 1: source switch ode_fallback -> behavioral; I and V marked never_read.
+    assert "source_switch" in pts[1]["inflection"]["causes"]
+    assert pts[1]["inflection"]["unscored_axes"] == ["I", "V"]
+    assert pts[1]["axis_readings"]["axes"]["I"]["status"] == "never_read"
+    assert pts[1]["telemetry"]["behavioral_raw_observation"]["E"] == pytest.approx(0.72)
+    assert pts[1]["telemetry"]["active_terms"]["E"] == [
+        "complexity_calibration",
+        "outcome_success",
+    ]
+
+    # Point 2: confidence omitted — must not repeat 0.85 as a stated point.
+    assert pts[2]["stated_confidence"]["value"] is None
+    assert pts[2]["stated_confidence"]["source"] == "not_stated"
+
+    # Point 4: outcome_success aged out -> tagged composition_shift with dropped E term,
+    # and stated confidence 0.60 compared against trailing median 0.80 (n=4).
+    assert "composition_shift" in pts[4]["inflection"]["causes"]
+    assert pts[4]["inflection"]["dropped_terms"] == {"E": ["outcome_success"]}
+    assert pts[4]["stated_confidence"] == {
+        "value": 0.6,
+        "source": "stated",
+        "reference": 0.8,
+        "deviation": -0.2,
+        "statements": 4,
+    }

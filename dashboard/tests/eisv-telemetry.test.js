@@ -644,4 +644,126 @@ describe("EISV telemetry source separation", () => {
     });
     expect(dom.window.document.getElementById("eisv-agent-pick")).toBe(idlePicker);
   });
+
+  it("excludes unscored behavioral placeholders, labels ODE priors, plots sparse stated confidence, and renders the inflection tape", async () => {
+    const rawEvents = [
+      {
+        type: "eisv_update",
+        timestamp: "2026-12-25T06:01:00Z",
+        eisv: { E: 0.78, I: 0.50, S: 0.16, V: 0.00 },
+        coherence: 0.51,
+        risk: 0.10,
+        axis_readings: {
+          shown_from: "behavioral",
+          axes: {
+            E: { status: "read", checkins_since_read: 0 },
+            I: { status: "never_read", checkins_since_read: null },
+            S: { status: "read", checkins_since_read: 0 },
+            V: { status: "never_read", checkins_since_read: null },
+          },
+        },
+        eisv_telemetry: {
+          measurement_source: "behavioral_sensor",
+          primary_source: "behavioral",
+          behavioral_confidence: 0.6,
+          missing_inputs: [],
+        },
+      },
+    ];
+    const points = [
+      {
+        t: "2026-12-25T06:00:00Z", E: 0.72, I: 0.81, S: 0.19, V: -0.02, coherence: 0.50,
+        telemetry: { primary_source: "ode_fallback", measurement_source: "ode_fallback", behavioral_source: "behavioral_sensor", coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback" },
+        axis_readings: { shown_from: "ode_fallback", axes: { E: { status: "prior" }, I: { status: "prior" }, S: { status: "prior" }, V: { status: "prior" } } },
+        stated_confidence: { value: 0.82, source: "stated", reference: null, deviation: null, statements: 1 },
+        inflection: { causes: ["ode_prior"] },
+        chart_segments: { eisv: 1, coherence: 1 },
+      },
+      {
+        t: "2026-12-25T06:05:00Z", E: 0.74, I: 0.50, S: 0.18, V: 0.00, coherence: 0.50,
+        telemetry: {
+          primary_source: "behavioral", measurement_source: "behavioral_sensor", behavioral_source: "behavioral_sensor",
+          coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback",
+          behavioral_raw_observation: { E: 0.76, I: null, S: 0.17 },
+          behavioral_innovation: { E: 0.045, I: null, S: -0.01, V: null },
+        },
+        axis_readings: {
+          shown_from: "behavioral",
+          axes: { E: { status: "read", checkins_since_read: 0 }, I: { status: "never_read", checkins_since_read: null }, S: { status: "read", checkins_since_read: 0 }, V: { status: "never_read", checkins_since_read: null } },
+        },
+        stated_confidence: { value: null, source: "not_stated", reference: null, statements: 1 },
+        inflection: { causes: ["source_switch", "new_observation"], source_change: { from: "ode_fallback/ode_fallback", to: "behavioral/behavioral_sensor" }, unscored_axes: ["I", "V"] },
+        chart_segments: { eisv: 2, coherence: 1 },
+      },
+      {
+        t: "2026-12-25T06:10:00Z", E: 0.77, I: 0.50, S: 0.17, V: 0.00, coherence: 0.50,
+        telemetry: {
+          primary_source: "behavioral", measurement_source: "behavioral_sensor", behavioral_source: "behavioral_sensor",
+          coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback",
+          behavioral_raw_observation: { E: 0.80, I: null, S: 0.16 },
+          behavioral_innovation: { E: 0.028, I: null, S: -0.01, V: null },
+        },
+        axis_readings: {
+          shown_from: "behavioral",
+          axes: { E: { status: "read", checkins_since_read: 0 }, I: { status: "never_read", checkins_since_read: null }, S: { status: "read", checkins_since_read: 0 }, V: { status: "never_read", checkins_since_read: null } },
+        },
+        stated_confidence: { value: 0.62, source: "stated", reference: 0.82, deviation: -0.20, statements: 4 },
+        inflection: { causes: ["composition_shift", "new_observation"], dropped_terms: { E: ["outcome_success"] }, unscored_axes: ["I", "V"] },
+        chart_segments: { eisv: 2, coherence: 1 },
+      },
+    ];
+
+    const { dom, charts } = await section({ source: "live", data: { points } }, rawEvents);
+    // Lane summaries and buckets omit never_read I=0.50 and V=0.00 placeholders.
+    const lanes = dom.window.DATA.summarizeEisvSources(rawEvents);
+    expect(lanes[0].E).toBeCloseTo(0.78);
+    expect(lanes[0].I).toBeNull();
+    expect(lanes[0].V).toBeNull();
+    const buckets = dom.window.DATA.bucketEisv(rawEvents, "behavioral_sensor");
+    expect(buckets[0].I).toBeNull();
+    expect(buckets[0].V).toBeNull();
+
+    // Resident heatmap labels ODE fallback priors explicitly.
+    dom.window.DATA.residents = async () => ({
+      source: "live",
+      data: [{
+        id: "agent-1", name: "Startup Resident",
+        eisv: { E: 0.72, I: 0.81, S: 0.19, V: -0.02 },
+        eisvSource: "ode_fallback",
+        axisReadings: { shown_from: "ode_fallback", axes: { E: { status: "prior" }, I: { status: "prior" }, S: { status: "prior" }, V: { status: "prior" } } },
+      }],
+    });
+    await dom.window.EISV.load();
+    expect(dom.window.document.getElementById("eisv-heatmap").textContent).toContain("ODE prior");
+
+    // Open trajectory: unread behavioral I/V do not plot a solid Behavioral line, stated confidence is sparse, and inflection tape renders causes.
+    await click(dom, '[data-traj-id="agent-1"]');
+    const upper = charts.filter((c) => c.canvas.id === "eisv-traj-upper").at(-1);
+    const lower = charts.filter((c) => c.canvas.id === "eisv-traj-lower").at(-1);
+    const iDatasets = upper.data.datasets.filter((d) => d.label.startsWith("Integrity"));
+    expect(iDatasets.map((d) => d.label)).toEqual(["Integrity · ODE startup"]);
+    expect(iDatasets[0].data).toEqual([0.81, null, null]);
+    const vDatasets = lower.data.datasets.filter((d) => d.label.startsWith("Valence"));
+    expect(vDatasets.map((d) => d.label)).toEqual(["Valence · ODE startup"]);
+
+    const scDs = upper.data.datasets.find((d) => d.label === "Stated confidence (unscored)");
+    expect(scDs.showLine).toBe(false);
+    expect(scDs.spanGaps).toBe(false);
+    expect(scDs.data).toEqual([0.82, null, 0.62]);
+    const scMed = upper.data.datasets.find((d) => d.label === "Stated confidence median");
+    expect(scMed.data).toEqual([null, null, 0.82]);
+
+    const tape = dom.window.document.getElementById("eisv-inflection-tape");
+    expect(tape.textContent).toContain("source switch");
+    expect(tape.textContent).toContain("composition shift");
+    expect(tape.textContent).toContain("expired/dropped E[outcome_success]");
+    expect(tape.textContent).toContain("stated confidence");
+    expect(tape.textContent).toContain("observation impulse");
+
+    const tooltipLines = upper.options.plugins.tooltip.callbacks.afterBody([{ dataIndex: 2 }]).join(" ");
+    expect(tooltipLines).toContain("Raw behavioral obs: E=0.800 · S=0.160");
+    expect(tooltipLines).toContain("I:never_read");
+    expect(tooltipLines).toContain("term composition shift (−E[outcome_success])");
+    expect(tooltipLines).toContain("Stated confidence (unscored): 0.62 (median 0.82, Δ-0.20, n=4)");
+  });
 });
