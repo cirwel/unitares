@@ -344,7 +344,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 3.3.0 (2026-12-20): Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, which only the opt-in core Compose profile sets): sync_state returns the checkpoint receipt with assessor none and no verdict, risk or policy action, check_working_state reports identity and the latest checkpoint, and assessor-only tools answer ASSESSOR_DISABLED; the default eisv assessor and every existing reply are unchanged.
 # 3.4.0 (2026-12-22): Routine tool replies carry a short caller_model_observation (caller UUID, model identifier, exactness, verification, observed_at and scope); identity and check_working_state still return the whole block.
 # 3.5.0 (2026-12-23): consult's short description says its hosts get only the brief, and a consult or council that was answered carries guidance.coverage saying so; the council's standing note no longer says members answered when none did.
-INTERFACE_CONTRACT_VERSION = "3.5.0"
+# 3.6.0 (2026-12-24): consult's text calls the hosts it asks models, not council members; wire names are unchanged
+INTERFACE_CONTRACT_VERSION = "3.6.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (

@@ -2615,6 +2615,12 @@ async def test_council_returns_partial_answers_and_never_fails_over(monkeypatch,
     assert parsed["status"] == "partial"
     assert parsed["answered"] == 1
     assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
+    # The reply must not let a caller take a consult for a council of reviewers.
+    assert parsed["message"] == (
+        "Consult: 1 of 2 models answered from the brief alone, not the code or "
+        "the running system."
+    )
+    assert "not a council" in parsed["guidance"]["council"]
     # A member is pinned: codex's usage limit does not send its brief to claude.
     assert "claude:host-adapter" not in calls
     codex, agy = parsed["members"]

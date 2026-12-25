@@ -1799,7 +1799,7 @@ def _argument_refusal(request: ConsultRequest) -> ConsultationOutcome | None:
             code="INVALID_CONSULT_MODEL",
             category="validation_error",
             recovery_action=(
-                "Omit model for thorough, council or hf:router calls; use it with "
+                "Omit model for thorough, host_ids or hf:router calls; use it with "
                 "effort='standard' (optionally host_id='ollama:local')."
             ),
             failure_details={"reason": "model_outside_local_standard_lane"},
@@ -1819,6 +1819,9 @@ def _argument_refusal(request: ConsultRequest) -> ConsultationOutcome | None:
     return None
 
 
+# "council" in the schema id, field names, error codes and reasons is a legacy
+# wire name for one consult that asks several models. Text an agent reads says
+# "models": a council is a set of reviewers that examine the work itself.
 _COUNCIL_SCHEMA = "unitares.consultation_council.v1"
 _COUNCIL_SIZES = (2, 3)
 
@@ -1832,7 +1835,7 @@ def _council_refusal(
         return (
             "CONSULT_POLICY_UNSATISFIED",
             "host_id and host_ids cannot be combined",
-            "Name every council member in host_ids, or pin one host with host_id.",
+            "Name every host in host_ids, or pin one host with host_id.",
             {"reason": "host_id_with_host_ids"},
         )
     if (
@@ -1851,8 +1854,8 @@ def _council_refusal(
     if unknown:
         return (
             "INFERENCE_HOST_NOT_FOUND",
-            "A council member is not a thorough-lane host",
-            "A council asks CLI hosts only: " + ", ".join(_THOROUGH_HOST_ROUTES),
+            "host_ids names a host that is not a thorough-lane host",
+            "host_ids takes CLI hosts only: " + ", ".join(_THOROUGH_HOST_ROUTES),
             {"reason": "council_host_not_thorough", "valid_host_ids": list(_THOROUGH_HOST_ROUTES)},
         )
     if (
@@ -1862,7 +1865,7 @@ def _council_refusal(
     ):
         return (
             "CONSULT_POLICY_UNSATISFIED",
-            "A council needs effort='thorough', privacy='cloud_allowed' and "
+            "host_ids needs effort='thorough', privacy='cloud_allowed' and "
             "allow_degraded=false",
             "Pass privacy='cloud_allowed'; omit effort and allow_degraded.",
             {"reason": "council_policy_conflict"},
@@ -1881,7 +1884,7 @@ async def _council_member(request: ConsultRequest) -> ConsultationOutcome:
         logger.warning(f"council member {request.host_id} raised: {type(exc).__name__}")
         outcome = _failed(
             request,
-            message="The council member raised unexpectedly",
+            message="The consulted host raised unexpectedly",
             code="INTERNAL_INFERENCE_CONTRACT",
             category="system_error",
             recovery_action="Inspect the server logs before retrying this host.",
@@ -1974,8 +1977,9 @@ async def _handle_council(
                 "Use request_review when you need governed, on-record judgment."
             ),
             "council": (
-                "Each member answers on its own. Nothing combines or ranks the "
-                "answers; agreement between models is not a verdict."
+                "Each model answers on its own. Nothing combines or ranks the "
+                "answers; agreement between models is not a verdict. This is a "
+                "consult, not a council of reviewers that examine the work."
             ),
         },
     }
@@ -2042,7 +2046,10 @@ async def _handle_council(
             _council_member_entry(member, outcome)
             for member, outcome in zip(members, outcomes)
         ],
-        "message": f"{answered} of {len(members)} council members answered.",
+        "message": (
+            f"Consult: {answered} of {len(members)} models answered from the brief "
+            "alone, not the code or the running system."
+        ),
     })
     if answered:
         data["guidance"]["coverage"] = _COVERAGE_GUIDANCE
@@ -2051,14 +2058,14 @@ async def _handle_council(
         # (a host the operator's job excludes or switched off).
         categories = {outcome.failure.category for outcome in outcomes if outcome.failure}
         return [error_response(
-            "No council member answered",
+            "None of the consulted models answered",
             error_code="CONSULT_COUNCIL_FAILED",
             error_category=(
                 "validation_error" if categories == {"validation_error"} else "system_error"
             ),
             details=data,
             recovery={
-                "action": "Read each member's failure and recovery; retry the hosts that can serve.",
+                "action": "Read each host's failure and recovery under members; retry the hosts that can serve.",
                 "related_tools": ["consult", "list_inference_hosts"],
             },
             arguments=arguments,

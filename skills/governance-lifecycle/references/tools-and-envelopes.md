@@ -62,13 +62,13 @@ callable.
 - `agent()` — agent lifecycle router (`list`, `get`, `update`, `archive`,
   `resume`, `delete`).
 - `calibration()` — inspect or update calibration data.
-- `consult(brief=..., purpose="critique")` — advisory model or council critique
+- `consult(brief=..., purpose="critique")` — advisory critique from one or more models
   when choosing between plausible designs, before an irreversible schema or
   contract step, or when a key assumption is unverified (never an on-record
   verdict and never satisfies implementation review; use `request_review` once a
   diff exists). Advertised by default; requires a configured inference host
   (`list_inference_hosts`): `effort="standard"` queries a local host, while
-  `effort="thorough"` or `host_ids=[...]` (parallel 2–3 host council) requires
+  `effort="thorough"` or `host_ids=[...]` (2–3 hosts in parallel) requires
   `privacy="cloud_allowed"` and the opt-in CLI host-adapter extension. Cap at
   one consult per design decision. A host sees only the brief, never your files
   or repository: paste the diff, text and source excerpts in. A failure with

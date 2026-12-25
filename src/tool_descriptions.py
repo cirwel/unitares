@@ -186,9 +186,8 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "Ask 1-3 models about pasted text; they get only the brief, not your "
         "files or live system (no review record; on-record: request_review).\n\n"
         "Send a brief, get back advisory model evidence, never a governed "
-        "verdict. The host is sent only the brief, not your files, repository, "
-        "local paths or running system, so paste the diff, text and any source "
-        "excerpts into it. effort='thorough' asks a strong model (Claude, Codex or "
+        "verdict. Paste the diff, text and any source excerpts into the "
+        "brief. effort='thorough' asks a strong model (Claude, Codex or "
         "Antigravity) from a family other than the caller's, when detectable, "
         "unless host_id explicitly pins an existing host. Automatic selection "
         "follows consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE; "
@@ -204,7 +203,7 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "thorough for CLI); an explicit effort must match. External hosts require "
         "cloud_allowed and pinned calls require "
         "allow_degraded=false. No host fallback or same-family exclusion applies "
-        "to explicit selection. host_ids asks a council of 2 or 3 CLI hosts "
+        "to explicit selection. host_ids asks 2 or 3 CLI hosts "
         "the same brief in parallel: each answers separately under members, "
         "with its own record, and nothing combines the answers. "
         "model picks a local model (standard lane). "
@@ -217,8 +216,8 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
     "request_review": (
         "Request governed, on-record judgment through the dialectic lifecycle. "
         "The response identifies the actual reviewer path and provenance. This "
-        "is categorically different from consult, which returns advisory model "
-        "evidence only. For proxy filing, declare author UUIDs to recuse them."
+        "is neither consult (advisory model evidence only) nor a PR diff "
+        "review. For proxy filing, declare author UUIDs to recuse them."
     ),
     "dialectic": (
         "Open and advance governed, on-record peer review sessions. To OPEN a "
