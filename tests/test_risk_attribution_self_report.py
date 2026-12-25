@@ -9,6 +9,7 @@ of any type, changes the drift vector, and the attribution text states that.
 import uuid
 
 import numpy as np
+import pytest
 
 from src.governance_monitor import UNITARESMonitor
 
@@ -166,11 +167,18 @@ def test_threat_model_states_the_exclusion_as_a_rule():
     assert "a direct Python call to `UNITARESMonitor.process_update()` does not record it" in flat
 
 
-def test_omitted_confidence_and_complexity_defaults_are_disclosed():
+@pytest.mark.parametrize("statement_inert, confidence_text", [
+    ("1", "a fixed 0.6 whether or not this agent states a confidence"),
+    ("0", "a fixed 0.6 when it reports none"),
+])
+def test_omitted_confidence_and_complexity_defaults_are_disclosed(
+    monkeypatch, statement_inert, confidence_text
+):
+    monkeypatch.setenv("UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT", statement_inert)
     # With no confidence, compute_drift_vector substitutes 0.6; with no
     # complexity, the MCP schema fills 0.5 and a direct call gets a fixed 0.2
     # divergence. The description must not present those as agent reports.
     description = _attribution(np.array([0.0, 0.0, 0.0]))["sources"]["phi_drift"]["description"]
-    assert "a fixed 0.6 when it reports none" in description
+    assert confidence_text in description
     assert "omits it is read as 0.5" in description
     assert "fixed divergence of 0.2" in description

@@ -3,7 +3,7 @@
 Guardrails verified here:
 1. `docs/proposals/registered/eisv-s-validation-v1.md` and `eisv-s-prediction-v1.md`
    are registered with the approved §7 margin and sample size;
-2. The seven `RK1_RECONSTRUCTION_FLAGS` reproduce the `d2b3fac3d` (`RK1`)
+2. The eight `RK1_RECONSTRUCTION_FLAGS` reproduce the `d2b3fac3d` (`RK1`)
    instrument-preservation golden bit-for-bit, and `assert_rk1_configuration`
    fails closed if any post-`RK1` switch leaks in;
 3. Seeds `< 10,000` (and unscored `S`/`ΔS` output before registration) fail

@@ -529,8 +529,9 @@ operator approval of §7 and [`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md
 
 ## Amendment 2026-12-24: eighth reconstruction flag (`CI1`)
 
-Status: proposed 2026-12-24, awaiting the operator; effective only when the
-operator merges it. This section amends which flags the harness pins to
+Status: proposed 2026-12-24 by an agent; effective at merge. The operator's words
+were "proceed", given on 2026-12-24 after this amendment was named as the part
+reserved to the operator (UNITARES KG `2026-12-24T11:04:39.928575+00:00`). This section amends which flags the harness pins to
 reconstruct `RK1`. It does not change any arm, condition, prediction,
 threshold, seed, window or the deciding standard in §7, and it does not reopen
 the signed-off v1 result. Nothing earlier in this document is deleted; the

@@ -9,9 +9,11 @@ which differs by σ, check-in for check-in.
 The claim holds while S - σ stays clear of S's floor; the last two tests pin
 where it ends. Left out on purpose: the sensor scenarios, because the spring pulls ODE S toward
 a measured S that the setpoint does not shift (the gap Stage A closes); and the
-derived-confidence formula, which still reads raw S and is not exercised here
-because every sensor-free scenario reports its confidence (contract row 50 says
-why it is left on raw S).
+derived-confidence formula, which still reads raw S (contract row 50 says why it
+is left on raw S). From era ``CI1`` that formula gates lambda1 on every check-in,
+stated confidence or not, so the exact claim is run with
+``UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT=0``, where the scenarios' stated
+confidence is used instead; the shipped default gets its own bounded test.
 """
 import os
 
@@ -19,6 +21,7 @@ import pytest
 
 import tests.eisv_preservation_driver as driver
 from config.governance_config import get_s_setpoint
+from src.confidence import STATED_CONFIDENCE_ESTIMATOR_INERT_ENV
 
 SENSOR_FREE = (
     "warmup_to_self_relative",
@@ -30,24 +33,34 @@ SAME = ("E", "I", "V", "phi", "risk_score", "coherence", "verdict", "sub_action"
         "action", "regime", "status")
 
 
-def _run(monkeypatch, flag):
+def _run(monkeypatch, flag, statement_inert):
     for key in list(os.environ):
         if key.startswith(driver.CONFIG_ENV_PREFIXES):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, statement_inert)
     if flag is not None:
         monkeypatch.setenv("UNITARES_S_SETPOINT", flag)
     return driver.run_all()["trajectories"]
 
 
-@pytest.fixture(scope="module")
-def runs():
+def _on_and_off(statement_inert):
     mp = pytest.MonkeyPatch()
     try:
-        on = _run(mp, None)
-        off = _run(mp, "0")
+        on = _run(mp, None, statement_inert)
+        off = _run(mp, "0", statement_inert)
     finally:
         mp.undo()
     return on, off
+
+
+@pytest.fixture(scope="module")
+def runs():
+    return _on_and_off("0")
+
+
+@pytest.fixture(scope="module")
+def default_runs():
+    return _on_and_off("1")
 
 
 @pytest.mark.parametrize("scenario", SENSOR_FREE)
@@ -73,6 +86,23 @@ def test_setpoint_moves_S_alone(runs, scenario):
         else:
             assert offset == pytest.approx(0.0, abs=1e-9), (scenario, i, offset)
     assert ode_primary >= 1, scenario
+
+
+@pytest.mark.parametrize("scenario", SENSOR_FREE)
+def test_raw_S_in_the_derived_confidence_reaches_only_phi_and_coherence(default_runs, scenario):
+    """With the shipped default the derived confidence gates lambda1 on every
+    check-in, and it reads raw S, so the setpoint can change when lambda1
+    updates. Measured 2026-12-25: at most 0.0032 in phi and 2e-6 in coherence,
+    in one of the four scenarios. Everything else still agrees exactly."""
+    on, off = default_runs
+    bounds = {"phi": 0.005, "coherence": 1e-5}
+    assert len(on[scenario]) == len(off[scenario])
+    for i, (a, b) in enumerate(zip(on[scenario], off[scenario])):
+        for field in SAME:
+            if isinstance(a.get(field), float):
+                assert a[field] == pytest.approx(b[field], abs=bounds.get(field, 1e-9)), (scenario, i, field)
+            else:
+                assert a.get(field) == b.get(field), (scenario, i, field)
 
 
 def test_regime_fallback_detrends_level_but_not_the_S_delta():
