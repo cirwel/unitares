@@ -382,7 +382,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
         settle(state, key, delivered_outcome(checkpoint_id, assessment))
 
       :not_found ->
-        if now_ms() < Map.get(state.open_until, key, now_ms()),
+        if may_still_be_accepted?(state, key),
           do: retry(state, key, "not_found_too_early"),
           else: settle(state, key, refusal_outcome(verdict))
 
@@ -432,6 +432,13 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
   # accept it.
   defp unanswered(state, key),
     do: %{state | open_until: Map.put(state.open_until, key, now_ms() + state.unanswered_ms)}
+
+  defp may_still_be_accepted?(state, key) do
+    case Map.fetch(state.open_until, key) do
+      {:ok, open_until} -> now_ms() < open_until
+      :error -> false
+    end
+  end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
 

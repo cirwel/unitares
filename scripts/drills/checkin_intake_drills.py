@@ -38,6 +38,7 @@ import asyncpg  # noqa: E402
 
 from tests.test_db_utils import TEST_DB_URL, test_db_lock  # noqa: E402
 
+REPO = Path(__file__).resolve().parents[2]
 AGENTS = 4
 # Test runs elsewhere wait 180 s for the database lock this script holds.
 SETTLE_TIMEOUT_S = 120
@@ -249,6 +250,15 @@ DRILLS = {fn.__name__: fn for fn in (
 DIRECT = ["baseline", "db_stall", "db_cut", "python_killed"]
 
 
+def default_drills(schemas: Path = REPO / "src/mcp_handlers/schemas/core.py") -> list[str]:
+    """Every drill the server in this checkout can take: `expired_session`
+    needs the receipt lookup."""
+    if "receipt_only: bool" in schemas.read_text():
+        return list(DRILLS)
+    print("not run: expired_session (this server does not declare receipt_only)", file=sys.stderr)
+    return [name for name in DRILLS if name != "expired_session"]
+
+
 # ── Verdict ──────────────────────────────────────────────────────────────
 
 
@@ -409,7 +419,7 @@ if __name__ == "__main__":
     if options.direct:
         if no_control := set(options.drills) - set(DIRECT):
             parser.error(f"no direct form, because they act on the intake: {', '.join(sorted(no_control))}")
-    names = options.drills or (DIRECT if options.direct else list(DRILLS))
+    names = options.drills or (DIRECT if options.direct else default_drills())
     workdir = Path(tempfile.mkdtemp(prefix="intake-drill-"))
     print(f"logs: {workdir}", flush=True)
     # Held throughout: a test run elsewhere truncates these tables.
