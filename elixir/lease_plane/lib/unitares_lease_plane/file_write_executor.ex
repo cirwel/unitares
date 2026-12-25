@@ -9,9 +9,16 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
 
   Both dispatch and commit flags default off. Commit-off is a validating
   dry-run with no reservation or filesystem mutation.
+
+  The target must also sit under a directory named in
+  `UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`. That list is empty by default,
+  and both the dry-run and the live write refuse a path outside it with
+  `:path_outside_allowed_roots`.
   """
 
   @behaviour UnitaresLeasePlane.EffectExecutor
+
+  require Logger
 
   alias UnitaresLeasePlane.{Canonicalize, Repo}
 
@@ -33,8 +40,11 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
     end
   end
 
-  @doc false
-  def resolved_target_surface(payload, leases) do
+  @doc """
+  The canonical target of a payload, when it names the lease the caller holds.
+  This says the three labels agree; it does not say the path may be written.
+  """
+  def bound_target_surface(payload, leases) do
     with raw when is_binary(raw) <- Map.get(payload, "path") || {:error, :path_required},
          {:ok, canonical} <- Canonicalize.canonicalize("file://" <> raw),
          true <- canonical in lease_surfaces(leases) || {:error, :surface_path_mismatch} do
@@ -42,6 +52,91 @@ defmodule UnitaresLeasePlane.FileWriteExecutor do
     else
       {:error, reason} -> {:error, reason}
       _ -> {:error, :surface_path_mismatch}
+    end
+  end
+
+  @doc false
+  def resolved_target_surface(payload, leases) do
+    with {:ok, canonical} <- bound_target_surface(payload, leases),
+         :ok <- check_allowed_surface(canonical) do
+      {:ok, canonical}
+    end
+  end
+
+  @doc """
+  `:ok` when a canonical `file://` surface sits under a listed root. The
+  dispatch asks this before it admits a new write; a retry of a write that
+  already committed is answered from its stored record without asking.
+  """
+  def check_allowed_surface("file://" <> path), do: check_allowed_root(path)
+  def check_allowed_surface(_), do: {:error, :path_outside_allowed_roots}
+
+  @doc """
+  Turn the operator's root list (`UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`,
+  absolute directories separated by `:`) into the canonical form the path
+  check compares against. A root that is relative, is `/`, or cannot be
+  canonicalized is dropped with a warning, so a bad entry never widens the
+  list. `:` is the separator, so a directory with `:` in its name cannot be
+  listed. Case is folded the way lease surfaces are (one probe of the temp
+  directory), so list roots on a volume with the same case rule.
+  """
+  def parse_roots(nil), do: []
+
+  def parse_roots(raw) when is_binary(raw) do
+    raw
+    |> String.split(":", trim: true)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.flat_map(&canonical_root/1)
+    |> Enum.uniq()
+  end
+
+  defp canonical_root("/" <> _ = dir) do
+    case Canonicalize.canonicalize("file://" <> dir) do
+      {:ok, "file://" <> path} when path not in ["", "/"] ->
+        # A `.` or `..` left in a tail that does not exist yet can never
+        # match: check_allowed_root/1 refuses every path that carries one.
+        # Keeping such a root would also hide the "no usable directory" warning.
+        if dot_segment?(path), do: dropped_root(dir), else: [path]
+
+      _ ->
+        dropped_root(dir)
+    end
+  end
+
+  defp canonical_root(dir), do: dropped_root(dir)
+
+  defp dot_segment?(path) do
+    segments = String.split(path, "/")
+    "." in segments or ".." in segments
+  end
+
+  defp dropped_root(dir) do
+    Logger.warning(
+      "lease_plane file_write: ignoring root #{inspect(dir)} in " <>
+        "UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS (need an absolute directory other than /)"
+    )
+
+    []
+  end
+
+  # A file_write may only land under a directory the operator listed. The list
+  # is empty unless configured, so an unconfigured plane writes nowhere. The
+  # check runs on the canonical path, after links in the existing part of the
+  # path are resolved, and refuses any `.` or `..` segment left in a tail that
+  # does not exist yet.
+  defp check_allowed_root(path) do
+    cond do
+      dot_segment?(path) -> {:error, :path_outside_allowed_roots}
+      Enum.any?(allowed_roots(), &String.starts_with?(path, &1 <> "/")) -> :ok
+      true -> {:error, :path_outside_allowed_roots}
+    end
+  end
+
+  defp allowed_roots do
+    case Application.get_env(:lease_plane, :file_write_allowed_roots, []) do
+      roots when is_list(roots) -> Enum.filter(roots, &is_binary/1)
+      _ -> []
     end
   end
 
