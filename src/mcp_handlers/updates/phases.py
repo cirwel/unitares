@@ -410,6 +410,8 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
         if ctx.identity_assurance.get("tier") != "strong":
             return [error_response(
                 "process_agent_update requires strong identity assurance for this call",
+                error_code="STRONG_IDENTITY_REQUIRED",
+                error_category="auth_error",
                 details={
                     "identity_assurance": ctx.identity_assurance,
                     "hint": (
@@ -472,6 +474,7 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
                 return [error_response(
                     "Agent is paused - check-ins and new shared-memory entries are refused",
                     error_code="AGENT_PAUSED",
+                    error_category="state_error",
                     details={
                         "agent_id": ctx.agent_uuid[:12],
                         "paused_at": meta.paused_at,
@@ -675,6 +678,8 @@ async def handle_onboarding_and_resume(ctx: UpdateContext) -> Optional[Sequence[
             from ..support.pause_ttl import describe_write_gate
             return [error_response(
                 f"Agent '{agent_id}' is archived and cannot be updated.",
+                error_code="AGENT_ARCHIVED",
+                error_category="state_error",
                 recovery={
                     "action": describe_write_gate(meta)["held"],
                     "related_tools": ["start_session"],
@@ -692,6 +697,8 @@ async def handle_onboarding_and_resume(ctx: UpdateContext) -> Optional[Sequence[
             recovery["related_tools"] = ["get_governance_metrics", "self_recovery"]
             return [error_response(
                 f"Agent '{agent_id}' is paused - check-ins and new shared-memory entries are refused.",
+                error_code="AGENT_PAUSED",
+                error_category="state_error",
                 recovery=recovery,
                 context={
                     "agent_id": agent_id,
@@ -703,6 +710,8 @@ async def handle_onboarding_and_resume(ctx: UpdateContext) -> Optional[Sequence[
         elif meta.status == "deleted":
             return [error_response(
                 f"Agent '{agent_id}' is deleted and cannot be used.",
+                error_code="AGENT_DELETED",
+                error_category="state_error",
                 recovery={
                     "action": "Cannot recover deleted agents",
                     "related_tools": ["agent"],

@@ -710,6 +710,40 @@ def _schedule_agent_presence_heartbeat(ctx) -> None:
         logger.debug(f"agent presence lease scheduling skipped: {e}")
 
 
+def _unexpected_failure_code(exc: BaseException) -> str:
+    """The error code for a check-in that failed unexpectedly, by exception type.
+
+    Never by message text: that names whatever the exception happened to
+    mention, so a database fault quoting "invalid" read as a bad parameter.
+    """
+    import errno
+    import socket
+
+    import asyncpg
+
+    # The locked update re-raises what it caught inside a bare Exception.
+    while type(exc) is Exception and exc.__cause__ is not None:
+        exc = exc.__cause__
+
+    if isinstance(exc, TimeoutError):
+        return "TIMEOUT"
+    # Before PostgresError, which these subclass.
+    if isinstance(exc, (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError)):
+        return "CONNECTION_ERROR"
+    if isinstance(exc, OSError):
+        # OSError also covers files: a full disk is not a lost connection.
+        # asyncio reports several failed addresses in one OSError without errno.
+        network = (
+            isinstance(exc, (ConnectionError, socket.gaierror))
+            or (type(exc) is OSError and exc.errno is None)
+            or exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL)
+        )
+        return "CONNECTION_ERROR" if network else "UNEXPECTED_ERROR"
+    if isinstance(exc, (asyncpg.PostgresError, asyncpg.InterfaceError)):
+        return "DATABASE_ERROR"
+    return "UNEXPECTED_ERROR"
+
+
 @mcp_tool("process_agent_update", timeout=60.0)
 async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Share your work and get feedback. Auto-binds identity on first call.
@@ -772,6 +806,8 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
     except PermissionError as e:
         return [error_response(
             f"Authentication failed: {str(e)}",
+            error_code="AUTHENTICATION_FAILED",
+            error_category="auth_error",
             details={"error_type": "authentication_error"},
             recovery={
                 "action": "Bind an identity for this process, then retry",
@@ -785,10 +821,16 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
             }
         )]
     except ValueError as e:
+        from src.agent_loop_detection import (
+            AgentArchivedError, LoopDetectedError, PolicyConfigurationError,
+        )
+
         error_msg = str(e)
-        if "Self-monitoring loop detected" in error_msg:
+        if isinstance(e, LoopDetectedError):
             return [error_response(
                 error_msg,
+                error_code="LOOP_DETECTED",
+                error_category="state_error",
                 details={"error_type": "loop_detected"},
                 recovery={
                     "action": "Wait for cooldown period to expire before retrying",
@@ -796,16 +838,43 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
                     "workflow": "1. Check current agent status 2. Wait for cooldown to expire 3. Retry with different parameters"
                 }
             )]
-        else:
+        if isinstance(e, AgentArchivedError):
             return [error_response(
-                f"Validation error: {error_msg}",
-                details={"error_type": "validation_error"},
+                error_msg,
+                error_code="AGENT_ARCHIVED",
+                error_category="state_error",
+                details={"error_type": "agent_archived"},
                 recovery={
-                    "action": "Check your parameters and try again",
-                    "related_tools": ["health_check"],
-                    "workflow": "1. Verify all parameters are valid 2. Check system health 3. Retry"
+                    "action": (
+                        "Reclaim it with start_session(resume=true) from the same live "
+                        "process, or start over with start_session(force_new=true)"
+                    ),
+                    "related_tools": ["start_session"],
                 }
             )]
+        if isinstance(e, PolicyConfigurationError):
+            logger.error(f"Check-in refused by a server setting: {e}")
+            return [error_response(
+                f"The server is misconfigured: {error_msg}",
+                error_code="SERVER_MISCONFIGURED",
+                error_category="system_error",
+                details={"error_type": "unexpected_error"},
+                recovery={
+                    "action": "Nothing in this call is wrong. The operator must correct the server setting",
+                    "related_tools": ["health_check"],
+                }
+            )]
+        return [error_response(
+            f"Validation error: {error_msg}",
+            error_code="INVALID_PARAM",
+            error_category="validation_error",
+            details={"error_type": "validation_error"},
+            recovery={
+                "action": "Check your parameters and try again",
+                "related_tools": ["health_check"],
+                "workflow": "1. Verify all parameters are valid 2. Check system health 3. Retry"
+            }
+        )]
     except Exception as e:
         # FAIL-OPEN posture (deliberate). When the assessment pipeline itself
         # errors (DB/Redis outage, internal bug), governance returns an error
@@ -821,6 +890,8 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
         logger.error(f"Unexpected error in process_agent_update: {e}", exc_info=True)
         return [error_response(
             f"An unexpected error occurred: {str(e)}",
+            error_code=_unexpected_failure_code(e),
+            error_category="system_error",
             details={"error_type": "unexpected_error"},
             recovery={
                 "action": "Check server logs for details. If this persists, try restarting the MCP server",

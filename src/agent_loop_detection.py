@@ -45,6 +45,18 @@ _background_tasks: set[asyncio.Task] = set()
 _POLICY_ACTUATION_MODES = frozenset({"observe", "enforce"})
 
 
+class AgentArchivedError(ValueError):
+    """A check-in was refused because its agent is archived."""
+
+
+class LoopDetectedError(ValueError):
+    """A check-in was refused by a loop cooldown (enforce posture only)."""
+
+
+class PolicyConfigurationError(ValueError):
+    """The server's own policy setting is not a value it accepts."""
+
+
 def policy_actuation_posture() -> str:
     """Return the operator-owned policy actuation posture.
 
@@ -56,7 +68,7 @@ def policy_actuation_posture() -> str:
     posture = os.getenv("UNITARES_POLICY_ACTUATION", "observe").strip().lower()
     if posture not in _POLICY_ACTUATION_MODES:
         choices = ", ".join(sorted(_POLICY_ACTUATION_MODES))
-        raise ValueError(
+        raise PolicyConfigurationError(
             "UNITARES_POLICY_ACTUATION must be one of "
             f"{choices}; got {posture!r}"
         )
@@ -473,7 +485,7 @@ async def validate_update_admission_async(
     # uniform across all paths.
     meta = agent_metadata.get(agent_id)
     if meta is not None and getattr(meta, "status", None) == "archived":
-        raise ValueError(
+        raise AgentArchivedError(
             f"Agent '{agent_id}' is archived and cannot be updated. "
             f"Reclaim it with start_session(resume=true) from the same live "
             f"process, or start a new identity with start_session(force_new=true)."
@@ -517,12 +529,12 @@ async def validate_update_admission_async(
             match = re.search(r'Wait ([\d.]+)s', loop_reason)
             if match:
                 remaining = float(match.group(1))
-                raise ValueError(
+                raise LoopDetectedError(
                     f"Self-monitoring loop detected: {loop_reason}. "
                     f"Cooldown expires in {remaining:.1f} seconds."
                 )
             else:
-                raise ValueError(f"Self-monitoring loop detected: {loop_reason}")
+                raise LoopDetectedError(f"Self-monitoring loop detected: {loop_reason}")
 
         # Set cooldown period (pattern-specific)
         if "Rapid-fire updates detected" in loop_reason:
@@ -577,7 +589,7 @@ async def validate_update_admission_async(
             "\n💡 self_recovery(action='check') lists your options."
         )
 
-        raise ValueError(
+        raise LoopDetectedError(
             f"Self-monitoring loop detected: {loop_reason}. "
             f"Under the enforce posture check-ins are refused for {cooldown_seconds} seconds. "
             f"Cooldown until: {cooldown_time_str} ({cooldown_seconds}s remaining)"
