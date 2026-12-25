@@ -399,3 +399,91 @@ def test_outcome_e_ceiling_reaches_one_and_matches_outcomes_in_e_account(
     # Share is 0.50 (both cal_e and outcome_success observed, no continuity adjustment):
     # term_range should be [0.5 * 0.30, 0.5 * 1.00] = [0.15, 0.50].
     assert account["term_range"] == [0.15, 0.5]
+
+
+def test_offline_replay_and_freshness_readers_preserve_repair_v1_scoring(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+):
+    """Offline replay helpers (adopt_reading_record, coherence_gate_shadow_read,
+    and eisv_response_chart) must reproduce repair-v1 scoring accurately even when
+    invoked from a flag-off shell or via deferred _behavioral_sensor_context.
+    """
+    import json
+    from scripts.analysis import coherence_gate_shadow_read as shadow_reader
+    from scripts.analysis import eisv_response_chart as chart
+
+    # 1) adopt_reading_record replays a repair-v1 persisted row accurately from a flag-off shell,
+    #    while still honoring post-rollback unscored snapshots.
+    monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
+    live = BehavioralEISV()
+    live.update(0.80, 0.85, 0.15)
+    for _ in range(16):
+        live.update(None, None, None, advance_staleness=False)
+    persisted_repair_on = live.to_dict_for_persistence()
+    assert "I" not in persisted_repair_on["unscored"]
+
+    monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "0")
+    persisted_after_rollback = live.to_dict_for_persistence()
+    assert "I" in persisted_after_rollback["unscored"]
+
+    rebuilt_on = BehavioralEISV(hold_unread=False)
+    rebuilt_on.adopt_reading_record(persisted_repair_on)
+    assert rebuilt_on.is_scored("I") is True
+    assert rebuilt_on.staleness_age("I") == pytest.approx(4.0)
+
+    rebuilt_rolled_back = BehavioralEISV(hold_unread=False)
+    rebuilt_rolled_back.adopt_reading_record(persisted_after_rollback)
+    assert rebuilt_rolled_back.is_scored("I") is False
+    assert rebuilt_rolled_back.staleness_age("I") == pytest.approx(16.0)
+
+    # Synthetic record carrying passive_hold_ticks without an explicit unscored list:
+    synthetic_record = {
+        k: v for k, v in persisted_repair_on.items() if k != "unscored"
+    }
+    rebuilt_synth = BehavioralEISV(hold_unread=False)
+    rebuilt_synth.adopt_reading_record(synthetic_record)
+    assert rebuilt_synth.is_scored("I") is True
+    assert rebuilt_synth.staleness_age("I") == pytest.approx(4.0)
+
+    # 2) coherence_gate_shadow_read.classify_v_freshness classifies held-but-scored V
+    #    under repair-v1 (since_reading=16, unscored=[] / passive_hold_ticks=16) as recent.
+    base_rec = {
+        "agent_id": "a1",
+        "payload": {
+            "statistic_version": shadow_reader.STATISTIC_VERSION,
+            "eligible": True,
+            "v_deviation_magnitude": 0.5,
+            "current_v": 0.0500,
+        },
+        "matched_state": True,
+        "sensor_class": "behavioral",
+        "hold_unread_raw": "true",
+        "v_readings_raw": "5",
+        "v_since_raw": "16",
+        "v_unscored_raw": False,
+        "v_passive_hold_raw": "16",
+        "state_beh_v_raw": "0.0500",
+        "strictly_bracketed": True,
+        "bracketed_state_count": 1,
+        "cur_updates_raw": 21,
+        "prev_updates_raw": 20,
+    }
+    assert (
+        shadow_reader.classify_v_freshness(shadow_reader._row_from_record(base_rec))
+        == "v_held_recent_lt10"
+    )
+    expired_rec = dict(base_rec, v_since_raw="40", v_unscored_raw=True, v_passive_hold_raw="40")
+    assert (
+        shadow_reader.classify_v_freshness(shadow_reader._row_from_record(expired_rec))
+        == "v_held_stale_ge10"
+    )
+
+    # 3) eisv_response_chart._worker captures deferred _behavioral_reading under repair-v1.
+    monkeypatch.setenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "1")
+    out_json = tmp_path / "chart_worker.json"
+    chart._worker(str(out_json), 1, ["a_control"])
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    stream = data["a_control"][0]
+    # After SENSOR_MIN_HISTORY (5 steps), authored check-ins populate deferred _behavioral_reading.
+    assert any(step["read"] is not None and step["read"]["E"] is True for step in stream[5:15])

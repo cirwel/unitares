@@ -354,8 +354,8 @@ def _worker(out_path: str, seeds: int, names: list[str]) -> None:
         if spec.get("epistemic_class"):
             agent_state["epistemic_class"] = spec["epistemic_class"]
         _prepare(monitor, agent_state, supply)
-        reading = agent_state.get("_behavioral_reading")
         result = monitor.process_update(agent_state, confidence=spec["confidence"], task_type="mixed")
+        reading = agent_state.get("_behavioral_reading")
         cap = d._capture(monitor, result)
         beh = monitor._behavioral_state
         return {
@@ -510,6 +510,8 @@ def main() -> int:
         keep = set(args.only) | set(CONTROLS.values())
         names = [n for n in names if n in keep]
     env = strip_config_env(dict(os.environ))
+    if "UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1" in os.environ:
+        env["UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1"] = os.environ["UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1"]
     env["PYTHONPATH"] = str(REPO)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     chunks = [names[k::args.jobs] for k in range(args.jobs)]

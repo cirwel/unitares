@@ -192,6 +192,8 @@ class BehavioralEISV:
     readings: Dict[str, int] = field(default_factory=lambda: dict.fromkeys(DIMENSIONS, 0))
     since_reading: Dict[str, int] = field(default_factory=lambda: dict.fromkeys(DIMENSIONS, 0))
     passive_hold_ticks: Dict[str, int] = field(default_factory=lambda: dict.fromkeys(DIMENSIONS, 0))
+    _adopted_unscored: Optional[set] = field(default=None, init=False, repr=False, compare=False)
+    _adopted_passive_discount: bool = field(default=False, init=False, repr=False, compare=False)
     # Fixed when the state is created or restored, so one state never mixes
     # the two update rules.
     hold_unread: bool = field(default_factory=hold_unread_axes_enabled)
@@ -219,7 +221,7 @@ class BehavioralEISV:
         from config.governance_config import behavioral_sensor_repair_v1_enabled
 
         raw_since = max(0, int(self.since_reading.get(dimension, 0) or 0))
-        if not behavioral_sensor_repair_v1_enabled():
+        if not (behavioral_sensor_repair_v1_enabled() or self._adopted_passive_discount):
             return float(raw_since)
         passive = min(raw_since, max(0, int(self.passive_hold_ticks.get(dimension, 0) or 0)))
         return (raw_since - passive) + PASSIVE_SUBSTRATE_STALENESS_STEP * passive
@@ -233,6 +235,8 @@ class BehavioralEISV:
         """
         if not self.hold_unread:
             return True
+        if self._adopted_unscored is not None:
+            return self.has_reading(dimension) and dimension not in self._adopted_unscored
         return (
             self.has_reading(dimension)
             and self.staleness_age(dimension) < STALE_AFTER_UPDATES - 1e-9
@@ -271,6 +275,8 @@ class BehavioralEISV:
         neither predates the hold and is rebuilt with every check-in counted
         as a reading, as it was scored.
         """
+        self._adopted_unscored = None
+        self._adopted_passive_discount = False
         readings = data.get("readings") if isinstance(data, dict) else None
         if not isinstance(readings, dict) or not _record_tracks_readings(data):
             self.hold_unread = False
@@ -284,6 +290,20 @@ class BehavioralEISV:
         passive = data.get("passive_hold_ticks")
         if isinstance(passive, dict):
             self.passive_hold_ticks = {d: int(passive.get(d, 0) or 0) for d in DIMENSIONS}
+        persisted_unscored = data.get("unscored")
+        has_passive = isinstance(passive, dict) and any(
+            int(v or 0) > 0 for v in passive.values()
+        )
+        if isinstance(persisted_unscored, list):
+            self._adopted_unscored = {str(d) for d in persisted_unscored}
+            self._adopted_passive_discount = has_passive and any(
+                self.readings.get(d, 0) > 0
+                and self.since_reading.get(d, 0) >= STALE_AFTER_UPDATES
+                and d not in self._adopted_unscored
+                for d in DIMENSIONS
+            )
+        elif has_passive:
+            self._adopted_passive_discount = True
         self.read_update_count = int(data.get("read_updates", data.get("updates", 0)) or 0)
 
     def _step(self, dimension: str, observation: float, low: float, high: float) -> None:
@@ -365,6 +385,8 @@ class BehavioralEISV:
         smoothed E-I imbalance of one check-in's observations, so it steps
         only when both E and I were read.
         """
+        self._adopted_unscored = None
+        self._adopted_passive_discount = False
         observations = {"E": E_obs, "I": I_obs, "S": S_obs}
         for dimension, value in observations.items():
             if value is not None:
