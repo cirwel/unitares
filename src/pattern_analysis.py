@@ -245,10 +245,14 @@ def analyze_agent_patterns(
     )
 
     # Current state — behavioral-first EISV
+    from src.reading_coverage import axis_readings_for_monitor
     try:
         pE, pI, pS, pV = monitor.get_primary_eisv()
+        eisv_source, eisv_axis_readings = axis_readings_for_monitor(monitor)
     except (AttributeError, TypeError, ValueError):
         pE, pI, pS, pV = float(state.E), float(state.I), float(state.S), float(state.V)
+        # The raw estimator state: the same numbers the ODE fallback shows.
+        eisv_source, eisv_axis_readings = "ode_fallback", None
     # Match the non-analysis observe projection and the last verdict. The
     # rolling history below is Phi telemetry, not resolved decision risk.
     risk_score = current_metrics.get("risk_score")
@@ -258,6 +262,8 @@ def analyze_agent_patterns(
         "I": pI,
         "S": pS,
         "V": pV,
+        "primary_eisv_source": eisv_source,
+        "axis_readings": eisv_axis_readings,
         "coherence": float(state.coherence),
         "coherence_source": coherence_source,
         "coherence_role": coherence_role,

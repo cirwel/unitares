@@ -38,6 +38,11 @@ class UpdateContext:
     # True when the server clamped the caller's confidence (weak identity), so
     # the value recorded is no longer the caller's own claim.
     confidence_dampened: bool = False
+    # This check-in's confidence as the caller sent it, with where it came
+    # from (src/stated_confidence.py), and the trace built from it. Display
+    # only: nothing that computes state, risk or a verdict reads either.
+    stated_confidence: Optional[Dict[str, Any]] = None
+    stated_confidence_trace: Optional[Dict[str, Any]] = None
     epistemic_class: str = "agent_report"
     ethical_drift: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     task_type: str = "mixed"
