@@ -2046,13 +2046,15 @@ async def _handle_council(
             _council_member_entry(member, outcome)
             for member, outcome in zip(members, outcomes)
         ],
-        "message": (
-            f"Consult: {answered} of {len(members)} models answered. Each was given "
-            "only the brief, not the code or the running system."
-        ),
+        "message": f"Consult: {answered} of {len(members)} models answered.",
     })
     if answered:
         data["guidance"]["coverage"] = _COVERAGE_GUIDANCE
+        # Only of those that answered: a refused host was never sent the brief.
+        data["message"] += (
+            " Those that answered were given only the brief, not the code or the "
+            "running system."
+        )
     if not answered:
         # Caller-correctable only when every member was refused as invalid
         # (a host the operator's job excludes or switched off).

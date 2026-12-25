@@ -2617,8 +2617,8 @@ async def test_council_returns_partial_answers_and_never_fails_over(monkeypatch,
     assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
     # The reply must not let a caller take a consult for a council of reviewers.
     assert parsed["message"] == (
-        "Consult: 1 of 2 models answered. Each was given only the brief, not "
-        "the code or the running system."
+        "Consult: 1 of 2 models answered. Those that answered were given only "
+        "the brief, not the code or the running system."
     )
     assert "not a council" in parsed["guidance"]["council"]
     # A member is pinned: codex's usage limit does not send its brief to claude.
@@ -2645,6 +2645,7 @@ async def test_council_with_no_answer_fails_with_every_member(monkeypatch, audit
     # standing note does not claim that members answered.
     assert "coverage" not in parsed["guidance"]
     assert "answered" not in parsed["guidance"]["council"]
+    assert parsed["message"] == "Consult: 0 of 2 models answered."
     _, pg = await audit_sinks()
     assert len(pg) == 2
 
