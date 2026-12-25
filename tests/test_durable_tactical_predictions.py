@@ -514,6 +514,39 @@ async def test_tool_usage_mixin_sql_methods_and_assessed_and_phase5_durable_mint
         assert any("evidence record failed" in w for w in err_ctx.warnings)
         assert ("agent-assessed", assessed_pid) not in fake_db.bindings
 
+        # Mixed Phase-5 batch (one unbound item succeeds, one explicit prediction_id
+        # hits DB_ERROR) reports `recorded:shadow:partial` and still records
+        # `tool_results_recorded: True` in `build_pending_checkin_observation`:
+        from src.checkin_experiment import build_pending_checkin_observation
+
+        mixed_ctx = UpdateContext(
+            agent_id="agent-assessed",
+            agent_uuid=str(uuid.uuid4()),
+            arguments={
+                "recent_tool_results": [
+                    {"tool": "ruff", "kind": "lint", "exit_code": 0, "summary": "clean"},
+                    {
+                        "tool": "pytest",
+                        "kind": "test",
+                        "exit_code": 0,
+                        "summary": "ok",
+                        "prediction_id": assessed_pid,
+                    },
+                ]
+            },
+        )
+        mixed_ctx.mcp_server = fake_mcp_after_restart
+        mixed_ctx.monitor = post_restart_mon
+        mixed_ctx.confidence = 0.88
+        mixed_ctx.result = {"decision": {"action": "proceed"}}
+        mixed_ctx.recent_tool_results = list(mixed_ctx.arguments["recent_tool_results"])
+        await phases._post_update_phase5_evidence(mixed_ctx)
+        assert mixed_ctx.result["evidence_status"] == "recorded:shadow:partial"
+        assert any("evidence record failed for tool=pytest" in w for w in mixed_ctx.warnings)
+        obs = build_pending_checkin_observation(mixed_ctx)
+        assert obs is not None and obs.tool_results_recorded is True
+        assert ("agent-assessed", assessed_pid) not in fake_db.bindings
+
         transient_err = await record_outcome(
             {
                 "agent_id": "agent-assessed",
