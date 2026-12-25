@@ -787,11 +787,11 @@ def classify_tool_outcome_window(
     1. ``invocation_faults`` (``not_executed``): refused, blocked, or interrupted
        calls that never ran.
     2. ``repeat_failure_thrash`` (``repeated_failures``): executed errors
-       identical to an earlier failing call in the window.
+       identical to an earlier failing call (which may precede this window).
     3. ``first_occurrence_executed_errors`` (``(marked_errors - not_executed) -
-       repeated_failures``): initial executed error occurrences in the window
-       before any identical retries (including single-pass diagnostic probes as
-       well as the first failure of a series that later repeated).
+       repeated_failures``): executed errors not marked as repeats of an
+       earlier failing call (including single-pass diagnostic probes as well
+       as the first failure of a series that later repeated).
 
     Measurement-only: never blended into ``E_base``, risk, or policy actions.
     """

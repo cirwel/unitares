@@ -11,7 +11,6 @@ import pytest
 
 from src import runtime_observations as ro
 from src.agent_behavioral_baseline import (
-    DEFAULT_EWMA_VARIANCE_ALPHA,
     AgentBehavioralBaseline,
     EwmaVarianceShadow,
 )
