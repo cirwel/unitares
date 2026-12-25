@@ -69,7 +69,7 @@ runs.
 <details>
 <summary>Recorded exercise of the review constraint</summary>
 
-The [historical exercise record](CHANGELOG.md) reports 33 non-canary sessions
+The [historical exercise record](releases/archive/CHANGELOG-pre-3.0.md) reports 33 non-canary sessions
 with a submission after a reviewer's rejection. The
 [September 17 review audit](plans/competitive-survival-audit-review-2026-09-17.md)
 reports 81 non-canary verdicts since the 2026-07-02 reviewer-label split,
