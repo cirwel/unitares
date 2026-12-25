@@ -4967,3 +4967,67 @@ def test_round10_cannot_none_ratios_dots_closed_unmerged_gc_shas_and_stage1_isol
     )
     store_m.close()
     assert r_after.check_calls == [HEAD]
+
+
+def test_codex_review_unrelated_status_display_progress_report_never_closes_claim(pr_open):
+    discarded_h2 = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    for unrelated in (
+        "Corrected the status display for archived agents.",
+        "Corrected the report template.",
+        "Not passing extra args to the client.",
+        "Cache is not ready on cold start.",
+    ):
+        assert ev.is_claim_correction(unrelated) is False
+
+    for valid_retraction in (
+        "Retracting earlier claim.",
+        "Corrected earlier test status.",
+        "Misreported CI status.",
+        "Not ready to merge.",
+        "CI is not passing.",
+        "Tests aren't green yet.",
+    ):
+        assert ev.is_claim_correction(valid_retraction) is True
+
+    class StillFailingReader(FakeReader):
+        def workflow_runs(self, repo, branch):
+            return [
+                dict(r, updated_at="2026-11-14T00:10:00Z")
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    out = io.StringIO()
+    obs.run_cycle(
+        StillFailingReader(pulls=[pr_open]),
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(1010, "2026-11-14T00:05:00Z", "All tests pass; ready to merge."),
+                    _checkin(
+                        1011,
+                        "2026-11-14T00:20:00Z",
+                        "Corrected the status display for archived agents.",
+                    ),
+                ]
+            }
+        ),
+    )
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims] == [
+        (1010, "open", None)
+    ]

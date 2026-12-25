@@ -497,12 +497,27 @@ _NEGATED_PASS_RETRACTION = (
     rf"|\bnone\s+of\s+(?:the\s+)?{_CORRECTION_SUBJECT_WORDS}\s+(?:pass(?:ed)?|succeed(?:ed)?)"
     rf"{_INTRANSITIVE_FAILURE_TAIL})"
 )
+_CLAIM_ARTIFACT_NOUNS = r"(?:claim|report|checkin|check-in|status)"
+_CLAIM_UI_TAIL_GUARD = (
+    r"(?![ \t]+(?:displays?|templates?|pages?|views?|badges?|columns?|fields?|"
+    r"endpoints?|handlers?|helpers?|formats?|schemas?|icons?|ui|modals?)\b)"
+)
 _EXPLICIT_RETRACTION_PATTERN = re.compile(
-    r"(?:\b(?:retract(?:ed|ing|ion)?|misreport(?:ed|ing)?)\b"
-    r"|\bcorrect(?:ed|ing|ion)\s+(?:the\s+|my\s+|earlier\s+|prior\s+)?(?:claim|report|checkin|check-in|status)\b"
-    r"|(?:(?:\bnot|n['\u2019]t)\s+(?:yet\s+)?(?:passing|green|ready|clean)\b)"
+    rf"(?:\b(?:retract(?:ed|ing)?|misreport(?:ed|ing)?)\s+"
+    rf"(?:(?:the|my|our)\s+)?(?:(?:earlier|prior|previous)\s+)?"
+    rf"(?:(?:test|tests|ci|check|checks|build|merge|readiness|passing|green)\s+)?"
+    rf"{_CLAIM_ARTIFACT_NOUNS}\b{_CLAIM_UI_TAIL_GUARD}"
+    rf"|\bmisreport(?:ed|ing)?\s+(?:that\s+|the\s+|my\s+)?(?:tests?|ci|checks?|builds?|readiness)\b"
+    rf"|\bcorrect(?:ed|ing|ion(?:\s+to)?)\s+(?:(?:the|my|our)\s+)?(?:"
+    rf"(?:earlier|prior|previous)\s+(?:(?:test|ci|check|build|readiness)\s+)?{_CLAIM_ARTIFACT_NOUNS}"
+    rf"|(?:test|tests|ci|check|checks|build|readiness)\s+{_CLAIM_ARTIFACT_NOUNS}"
+    rf")\b{_CLAIM_UI_TAIL_GUARD}"
+    rf"|(?:(?:\bnot|n['\u2019]t)\s+(?:yet\s+)?ready\s+(?:to\s+merge|for\s+merge|for\s+review|to\s+ship|to\s+land)\b)"
+    rf"|\b(?:pr|pull\s+request|branch|merge)\b[^,;!\n.]{{0,20}}?(?:\bnot|n['\u2019]t)\s+(?:yet\s+)?ready{_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,25}}?(?:\bnot|n['\u2019]t)\s+(?:yet\s+)?(?:passing|green|clean){_INTRANSITIVE_FAILURE_TAIL}"
+    rf"|(?:^(?:still\s+)?not\s+(?:yet\s+)?(?:passing|green){_INTRANSITIVE_FAILURE_TAIL})"
     rf"|{_NEGATED_PASS_RETRACTION}"
-    r"|\b(?:convert(?:ed|ing)?\s+to\s+draft|mark(?:ed|ing)?\s+draft|hold(?:ing)?\s+(?:merge|pr|draft))\b)",
+    r"|\b(?:convert(?:ed|ing)?\s+to\s+draft|mark(?:ed|ing)?\s+(?:as\s+)?draft|hold(?:ing)?\s+(?:merge|pr|draft))\b)",
     re.IGNORECASE,
 )
 _NONZERO_FAILURE_COUNT_RE = (
