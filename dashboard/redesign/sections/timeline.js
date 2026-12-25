@@ -123,6 +123,14 @@
     return `GitHub · ${t || "event"}`;
   }
 
+  // Counts as the host recorded them. "marked as errors" is the host's flag,
+  // so it is never drawn as a failure.
+  const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+  function toolsTitle(e) {
+    const calls = typeof e.tool_calls === "number" ? (e.lower_bound ? "at least " : "") + plural(e.tool_calls, "tool call") : "Tool calls (count not reported)";
+    return e.marked_errors ? `${calls} · ${e.marked_errors} marked as errors` : calls;
+  }
+
   const KIND_TITLE = {
     checkin: (e) => e.authored_by === "agent" ? `Check-in · ${e.action || "unknown"}` : "Hook observation",
     outcome: (e) => `Outcome · ${e.is_bad ? "failed" : "passed"}`,
@@ -131,6 +139,7 @@
     lifecycle: (e) => String(e.event_type || "lifecycle").replace(/^lifecycle_/, "").replace(/_/g, " "),
     dialectic: () => "Dialectic review",
     external: externalTitle,
+    tools: toolsTitle,
     pause: () => "Paused",
   };
   const title = (e) => (KIND_TITLE[e.kind] || (() => e.kind))(e);
@@ -153,7 +162,9 @@
     const meta = {};
     (model.agents || []).forEach((a) => { meta[a.agent_id] = a; });
     const rows = {};
-    const rowOf = (id) => rows[id] || (rows[id] = { id, marks: [], bands: [], last: 0, parent: null, checkins: 0 });
+    // The server dropped older turns, so every row's total is a minimum.
+    const toolsCut = (model.truncated || []).includes("tools");
+    const rowOf = (id) => rows[id] || (rows[id] = { id, marks: [], bands: [], last: 0, parent: null, checkins: 0, tools: 0, toolTurns: 0, toolsPartial: toolsCut });
     // Keys come from the event itself, so a selection survives a refresh
     // that adds or drops other events.
     BY_KEY = {};
@@ -177,6 +188,8 @@
         p.last = Math.max(p.last, t);
         return;
       }
+      // A complete turn with no tool calls is a reading with nothing to draw.
+      if (e.kind === "tools" && e.tool_calls === 0 && !e.lower_bound) return;
       const row = rowOf(e.agent_id);
       row.last = Math.max(row.last, t);
       if (e.kind === "dialectic") {
@@ -201,6 +214,10 @@
       } else if (e.kind === "outcome") {
         cls += e.is_bad ? " bad" : "";
         glyph = e.is_bad ? "✕" : "✓";
+      } else if (e.kind === "tools") {
+        row.toolTurns++;
+        row.tools += e.tool_calls || 0;
+        if (e.lower_bound || typeof e.tool_calls !== "number") row.toolsPartial = true;
       }
       row.marks.push({ key: keep(e), cls, glyph, left: pct(e.ts), e });
     });
@@ -251,7 +268,7 @@
   function rowHtml(r, labels) {
     const sub = r.child && r.parent
       ? `↳ ${RELATION_TEXT[r.relation].row} ${esc(labels[r.parent] || shortId(r.parent))}`
-      : [r.meta.model_type, r.meta.trust_tier, `${r.checkins} check-in${r.checkins === 1 ? "" : "s"}`].filter(Boolean).map(esc).join(" · ");
+      : [r.meta.model_type, r.meta.trust_tier, `${r.checkins} check-in${r.checkins === 1 ? "" : "s"}`, r.toolTurns ? (r.toolsPartial ? "at least " : "") + plural(r.tools, "tool call") : ""].filter(Boolean).map(esc).join(" · ");
     const bands = r.bands.map((b) => `<button type="button" class="tl-band ${b.cls}${state.sel === b.key ? " sel" : ""}" style="left:${b.left.toFixed(3)}%;width:${b.width.toFixed(3)}%" data-k="${esc(b.key)}" aria-label="${esc(title(b.e))}, ${esc(r.label)}"></button>`).join("");
     const marks = r.marks.map((m) => {
       const label = `${title(m.e)}, ${r.label}, ${utc(m.e.ts)}`;
@@ -305,6 +322,12 @@
         rows[0] = ["Agent", name(e.parent_agent_id)];
       } else if (e.kind === "lifecycle") {
         rows.push(["Event", String(e.event_type || "—").replace(/_/g, " ")], ["Reason", e.reason || "—"]);
+      } else if (e.kind === "tools") {
+        const n = (v) => typeof v === "number" ? (e.lower_bound ? `at least ${v}` : String(v)) : "not reported";
+        rows.push(["Tool calls", n(e.tool_calls)], ["Marked as errors", n(e.marked_errors)],
+          ["Of those, never ran", n(e.not_executed)], ["Repeats of a failed call", n(e.repeated_failures)],
+          ["Status unknown", n(e.unknown_status)], ["Host", e.host || "—"]);
+        note = "Counted from the host's record at the end of a turn. An error mark can be a search that found nothing or a test meant to fail, and a command that fails but reports success is not counted.";
       } else if (e.kind === "external") {
         rows.push(
           ["Event", e.event_type || "—"],
@@ -376,6 +399,7 @@
         <span><span class="tl-mk lineage"><span class="tl-dot"></span></span>lineage (subagent or successor)</span>
         <span><span class="tl-mk lifecycle"><span class="tl-dot"></span></span>lifecycle</span>
         <span><span class="tl-mk external"><span class="tl-dot"></span></span>github event</span>
+        <span><span class="tl-mk tools"><span class="tl-dot"></span></span>tool calls in a turn</span>
         <span><span class="tl-band pause"></span>paused</span>
         <span><span class="tl-band dialectic"></span>dialectic review</span>
       </div>

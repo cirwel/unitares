@@ -52,6 +52,8 @@ class TestInitGuard:
         assert backend._pool is None
 
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_conn = AsyncMock()
         mock_conn.fetchval = AsyncMock(return_value=True)
         mock_conn.execute = AsyncMock()
@@ -74,6 +76,8 @@ class TestInitGuard:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_conn = AsyncMock()
         mock_conn.fetchval = AsyncMock(return_value=True)
         mock_conn.execute = AsyncMock()
@@ -102,6 +106,8 @@ class TestPoolRecovery:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         backend._pool = mock_pool
 
         await backend.close()
@@ -116,6 +122,8 @@ class TestPoolRecovery:
         backend._pool = None  # Simulate post-close state
 
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         with patch("asyncpg.create_pool", new_callable=AsyncMock, return_value=mock_pool):
             result = await backend._ensure_pool()
 
@@ -257,6 +265,8 @@ class TestPoolRecovery:
 
         # Mock asyncpg.create_pool so the slow path can recreate without a real DB.
         new_raw_pool = AsyncMock()
+        new_raw_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        new_raw_pool.get_idle_size = MagicMock(return_value=1)
         with caplog.at_level(logging.WARNING, logger="src.db.postgres_backend"):
             with patch("asyncpg.create_pool", new_callable=AsyncMock, return_value=new_raw_pool):
                 # Fire 8 concurrent health-check-failing _ensure_pool calls.
@@ -334,6 +344,8 @@ class TestPoolRecovery:
         pg_mod.POOL_CLOSE_TIMEOUT_SECONDS = 0.5
 
         new_raw_pool = AsyncMock()
+        new_raw_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        new_raw_pool.get_idle_size = MagicMock(return_value=1)
         try:
             with patch(
                 "asyncpg.create_pool",
@@ -418,6 +430,8 @@ class TestPoolRecovery:
         ep_mod.THREAD_JOIN_TIMEOUT_SECONDS = 0.5
 
         new_raw_pool = AsyncMock()
+        new_raw_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        new_raw_pool.get_idle_size = MagicMock(return_value=1)
         try:
             with patch(
                 "asyncpg.create_pool",
@@ -551,6 +565,8 @@ class TestOrphanedConnectionHandling:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_conn = AsyncMock()
         mock_pool.acquire = AsyncMock(return_value=mock_conn)
         mock_pool.release = AsyncMock()
@@ -571,7 +587,11 @@ class TestOrphanedConnectionHandling:
 
         backend = PostgresBackend()
         old_pool = AsyncMock()
+        old_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        old_pool.get_idle_size = MagicMock(return_value=1)
         new_pool = AsyncMock()
+        new_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        new_pool.get_idle_size = MagicMock(return_value=1)
         mock_conn = AsyncMock()
         old_pool.acquire = AsyncMock(return_value=mock_conn)
 
@@ -613,6 +633,8 @@ class TestTransactionContextLeakSafety:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_conn = AsyncMock()
         mock_pool.acquire = AsyncMock(return_value=mock_conn)
         mock_pool.release = AsyncMock()
@@ -640,6 +662,8 @@ class TestTransactionContextLeakSafety:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_conn = AsyncMock()
         mock_pool.acquire = AsyncMock(return_value=mock_conn)
         mock_pool.release = AsyncMock()
@@ -665,6 +689,8 @@ class TestTransactionContextLeakSafety:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_conn = AsyncMock()
         mock_pool.acquire = AsyncMock(return_value=mock_conn)
         mock_pool.release = AsyncMock(side_effect=RuntimeError("release failed"))
@@ -701,6 +727,8 @@ class TestAcquireContextLeakSafety:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_pool.acquire = AsyncMock(side_effect=asyncio.CancelledError())
         mock_pool.release = AsyncMock()
         mock_pool.get_size = MagicMock(return_value=25)
@@ -725,6 +753,8 @@ class TestAcquireContextLeakSafety:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_pool.acquire = AsyncMock(side_effect=RuntimeError("asyncpg internal failure"))
         mock_pool.release = AsyncMock()
         mock_pool.get_size = MagicMock(return_value=25)
@@ -749,6 +779,8 @@ class TestAcquireContextLeakSafety:
 
         backend = PostgresBackend()
         mock_pool = AsyncMock()
+        mock_pool.get_size = MagicMock(return_value=1)  # sync on a real pool
+        mock_pool.get_idle_size = MagicMock(return_value=1)
         mock_pool.acquire = AsyncMock(side_effect=asyncio.TimeoutError())
         mock_pool.release = AsyncMock()
         mock_pool.get_size = MagicMock(return_value=25)

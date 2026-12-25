@@ -45,7 +45,7 @@ UTC = timezone.utc
 
 @pytest.fixture(autouse=True)
 def _clean_experiment_state(monkeypatch):
-    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_ID", raising=False)
+    monkeypatch.setenv("UNITARES_CHECKIN_EXPERIMENT_ID", ce.DEFAULT_EXPERIMENT_ID)
     monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_VARIANTS", raising=False)
     ce.reset_experiment_state_for_tests()
     yield
@@ -55,6 +55,20 @@ def _clean_experiment_state(monkeypatch):
 # ---------------------------------------------------------------------------
 # 1. Variant configuration & deterministic assignment
 # ---------------------------------------------------------------------------
+
+
+def test_experiment_is_off_until_an_id_is_set(monkeypatch):
+    monkeypatch.delenv("UNITARES_CHECKIN_EXPERIMENT_ID", raising=False)
+    assert ce.resolve_experiment_config().enabled is False
+
+    tools = [SimpleNamespace(name="sync_state", description="built-in")]
+    signals = SimpleNamespace(x_session_id="xsid-off", mcp_session_id=None)
+    served = ce.apply_listed_tools_wording(tools, surface="http_tools_list", signals=signals)
+    assert served[0] is tools[0] and served[0].description == "built-in"
+    assert ce.record_surface_listing_exposure("http_tools_list", signals=signals) is None
+
+    # The metrics reader still reports on the step 3 data already recorded.
+    assert ce.DEFAULT_EXPERIMENT_ID == ce.STEP3_EXPERIMENT_ID
 
 
 def test_default_step3_and_explicit_step2_config_variants(monkeypatch):
@@ -360,7 +374,7 @@ async def test_dispatch_sync_state_reply_is_byte_identical_and_stages_once(
     )
     monkeypatch.setattr(
         "src.services.model_observations.attach_model_observation",
-        AsyncMock(side_effect=lambda r: r),
+        AsyncMock(side_effect=lambda r, **_: r),
     )
     monkeypatch.setattr(
         "src.knowledge_notices.attach_notices",
@@ -992,6 +1006,39 @@ def test_compute_checkin_experiment_report_covers_zero_calls_repeats_forecasts_a
     assert cmp_block["directional_flags"]["missed_interventions_up"] is True
     text = format_human_report(report)
     assert "[control]" in text and "[candidate]" in text
+
+
+@pytest.mark.parametrize(
+    "source, change",
+    [
+        ("exposures", {"experiment_varies_wording": True}),
+        ("checkins", {"experiment_varies_wording": True}),
+        ("exposures", {"variant": "other"}),
+        ("checkins", {"variant": "other"}),
+        ("forecasts", {"variant": "other"}),
+    ],
+)
+def test_report_ignores_post_cutoff_events_before_linking_and_variant_checks(source, change):
+    start = datetime(2026, 12, 5, 10, tzinfo=UTC)
+    cutoff = start + timedelta(hours=1)
+    row = {
+        "ts": start,
+        "agent_id": str(uuid.uuid4()),
+        "session_id": "csid:cutoff",
+        "payload": {"experiment_id": "cutoff", "variant": "control", "exposure_surface": "onboard"},
+    }
+    inputs = dict(
+        experiment_id="cutoff", window_start=start, window_end=cutoff, as_of=cutoff,
+        exposures=[row], checkins=[{**row, "ts": cutoff}], forecasts=[],
+    )
+    expected = compute_checkin_experiment_report(**inputs)
+    assert expected["variants"]["control"]["agent_checkins_total"] == 1
+    inputs[source].append({
+        **row,
+        "ts": cutoff + timedelta(microseconds=1),
+        "payload": {**row["payload"], **change},
+    })
+    assert compute_checkin_experiment_report(**inputs) == expected
 
 
 def test_resumed_agent_with_distinct_session_ids_counts_as_separate_sessions():

@@ -164,8 +164,10 @@ def get_monitor_metrics(monitor: Any, include_state: bool = True) -> Dict:
     beh = getattr(monitor, '_behavioral_state', None)
     if beh is not None and beh.confidence >= 0.3:
         pE, pI, pS, pV = float(beh.E), float(beh.I), float(beh.S), float(beh.V)
+        primary_eisv_source = "behavioral"
     else:
         pE, pI, pS, pV = float(state.E), float(state.I), float(state.S), float(state.V)
+        primary_eisv_source = "ode_fallback"
 
     result = {
         'agent_id': monitor.agent_id,
@@ -173,6 +175,8 @@ def get_monitor_metrics(monitor: Any, include_state: bool = True) -> Dict:
         'I': pI,
         'S': pS,
         'V': pV,
+        # Which of the two branches above produced E/I/S/V. Display only.
+        'primary_eisv_source': primary_eisv_source,
         'coherence': None if is_uninitialized else float(state.coherence),
         'coherence_source': LEGACY_COHERENCE_SOURCE,
         'coherence_role': ODE_CONTROL_FEEDBACK_ROLE,
