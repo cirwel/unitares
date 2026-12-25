@@ -182,7 +182,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.ClassifierTest do
     end
 
     for code <-
-          ~w(LOCK_TIMEOUT REGISTRY_UNAVAILABLE CONNECTION_ERROR DATABASE_ERROR RESOURCE_LOCKED) do
+          ~w(LOCK_TIMEOUT REGISTRY_UNAVAILABLE CONNECTION_ERROR DATABASE_ERROR RESOURCE_LOCKED LOOP_DETECTED UNEXPECTED_ERROR) do
       test "#{code}" do
         body = %{"success" => false, "error_code" => unquote(code), "error" => "…"}
         assert Classifier.classify(ok(body)) == {:retry, unquote(code)}

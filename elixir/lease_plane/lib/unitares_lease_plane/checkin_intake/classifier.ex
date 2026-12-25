@@ -47,9 +47,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Classifier do
   # Dependency failures. `TIMEOUT` is the 60 s handler limit or an
   # exception whose text says "timed out"; both are retried with the same
   # key. `CHECKPOINT_UNCONFIRMED` is any failure of the accept step.
+  # `LOOP_DETECTED` is a cooldown of seconds to minutes, under the enforce
+  # posture only.
   @retry_codes ~w(
     CHECKPOINT_UNCONFIRMED LOCK_TIMEOUT REGISTRY_UNAVAILABLE TIMEOUT
-    CONNECTION_ERROR DATABASE_ERROR RESOURCE_LOCKED
+    CONNECTION_ERROR DATABASE_ERROR RESOURCE_LOCKED LOOP_DETECTED UNEXPECTED_ERROR
   )
 
   # Identity refusals that name a server-side fault as their cause.
