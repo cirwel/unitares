@@ -66,7 +66,8 @@ callable.
   when choosing between plausible designs, before an irreversible schema or
   contract step, or when a key assumption is unverified (never an on-record
   verdict and never satisfies implementation review; once a diff exists, get a
-  recorded review of that diff, which `request_review` is not). Advertised by default; requires a configured inference host
+  recorded review of that diff, which `request_review` is not). Advertised by
+  default; requires a configured inference host
   (`list_inference_hosts`): `effort="standard"` queries a local host, while
   `effort="thorough"` or `host_ids=[...]` (2–3 hosts in parallel) requires
   `privacy="cloud_allowed"` and the opt-in CLI host-adapter extension. Cap at
