@@ -65,9 +65,9 @@ record, it recovers each piece of the incident from its typed record:
 
 UNITARES works alongside repository history, pull requests, and session handoff
 notes. A finding can cite a commit, PR, test log, or handoff document, giving
-every connected runtime (Claude Code, Codex, Hermes Agent, or a custom MCP
-client) one shared place to check earlier conclusions, open review objections,
-and what replaced what before acting.
+every connected runtime (Claude Code, Codex, Antigravity, Hermes Agent, or any
+MCP client) one shared place to check earlier conclusions, open review
+objections, and what replaced what before acting.
 
 Every quoted fact, record ID, and link relation on this page is rendered at
 build time from [`tests/accountability_journey/incident-v0.json`]({fixture_blob}),
@@ -77,7 +77,9 @@ For measured deployment results and evaluation scope, see
 
 ## Try it yourself
 
-Want to try it with your own agent? The [install section](https://github.com/cirwel/unitares#install)
-has a one-command trial for Claude Code and Codex, and a full server setup.
-The [captured two-process walkthrough]({walkthrough_blob}) shows
-the exact MCP calls and live server responses across two agent sessions.
+Add `uvx unitares` as a local (stdio) MCP server command in any MCP client, or
+register it from a supported CLI (`agy`, `claude`, or `codex`) — see the
+[install section](https://github.com/cirwel/unitares#install) for one-command
+local setup and Docker deployment. The
+[captured two-process walkthrough]({walkthrough_blob}) shows the exact MCP calls
+and live server responses across two agent sessions.
