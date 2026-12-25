@@ -212,8 +212,37 @@ async def two_sessions(load: Load):
         await load.send(agent, proof=token if n % 2 else None)
 
 
+async def expired_session(load: Load):
+    """A report arrives under a session the server does not know, with good
+    reports of the same agent behind it. It is parked in minutes, not held
+    in front of them, and is recorded once sent again under a good session."""
+    agent = next(iter(load.sessions))
+    stale = await load.send(agent, proof={"client_session_id": f"agent-{load.run}-unknown"})
+    behind = [await load.send(agent) for _ in range(3)]
+    if not (stale.acked and all(item.acked for item in behind)):
+        raise AssertionError("the intake did not store every report")
+
+    def parked():
+        state = load.rig.intake()
+        if state.get("receipt_lookup") == "not_supported":
+            raise AssertionError("this drill needs a server that declares receipt_only")
+        journal = state.get("journal")
+        return journal and journal["parked"] == 1 and journal["pending"] == 0
+
+    await load.rig.wait_for("the report to be parked and the queue to move on", parked, 150)
+    status, body = await asyncio.to_thread(load.rig.submit, agent, {
+        "response_text": stale.text, "complexity": 0.3,
+        "client_session_id": load.sessions[agent][0],
+        "idempotency_key": stale.text.replace(" ", "-"),
+    })
+    if status != 202 or not body.get("resubmitted"):
+        raise AssertionError(f"the parked report was not taken up again: {status} {body}")
+    stale.ordinal = body["ordinal"]
+
+
 DRILLS = {fn.__name__: fn for fn in (
     baseline, db_stall, db_cut, python_killed, intake_killed, reply_lost, caller_retry, two_sessions,
+    expired_session,
 )}
 
 # Drills whose fault also reaches a caller that posts straight to Python.
