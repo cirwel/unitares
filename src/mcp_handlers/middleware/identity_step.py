@@ -763,9 +763,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     if _direct_uuid and name in ("identity", "onboard"):
         # Identity Honesty Part C: require matching continuity_token.
         # Matches the handler-layer gate in identity/handlers.py PATH 0.
-        from ..identity.session import extract_token_agent_uuid_safe
-        _partc_token_aid = extract_token_agent_uuid_safe(
-            arguments.get("continuity_token") if arguments else None
+        from ..identity.session import proven_token_agent_uuid
+        _partc_token_aid = proven_token_agent_uuid(
+            arguments.get("continuity_token") if arguments else None,
+            route="path0_middleware",
         )
         _partc_owned = _partc_token_aid == _direct_uuid
 
@@ -817,6 +818,29 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                 from config.governance_config import identity_strict_mode
                 _partc_mode = identity_strict_mode()
 
+            from ..identity.session import (
+                EXPIRED_TOKEN_REFUSAL_MESSAGE,
+                EXPIRED_TOKEN_REFUSAL_REASON,
+                token_expired_for_agent,
+            )
+            _expired_own_token = token_expired_for_agent(
+                arguments.get("continuity_token") if arguments else None, _direct_uuid,
+            )
+            if not _defer_to_substrate_handler and _partc_mode == "strict" and _expired_own_token:
+                # Same refusal the identity handler gives: the caller holds
+                # this agent's token, which has expired under refuse mode.
+                ctx.strict_reject = True
+                ctx.identity_result = {
+                    "error": EXPIRED_TOKEN_REFUSAL_MESSAGE,
+                    "reason": EXPIRED_TOKEN_REFUSAL_REASON,
+                    "agent_uuid": _direct_uuid,
+                }
+                logger.warning(
+                    "[IDENTITY_STRICT] Middleware rejected PATH 0 passthrough: "
+                    "agent_uuid=%s... presented an expired continuity_token",
+                    _direct_uuid[:8],
+                )
+                return name, arguments, ctx
             if not _defer_to_substrate_handler and _partc_mode == "strict":
                 ctx.strict_reject = True
                 ctx.identity_result = {
@@ -836,6 +860,14 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                 )
                 await _emit_middleware_hijack("strict")
                 return name, arguments, ctx
+            elif not _defer_to_substrate_handler and _partc_mode == "log" and _expired_own_token:
+                # The caller's own token, expired under refuse mode: stale
+                # proof, not a hijack attempt, so no hijack broadcast.
+                logger.warning(
+                    "[IDENTITY_STRICT] Would reject middleware PATH 0 passthrough: "
+                    "agent_uuid=%s... presented an expired continuity_token",
+                    _direct_uuid[:8],
+                )
             elif not _defer_to_substrate_handler and _partc_mode == "log":
                 logger.warning(
                     "[IDENTITY_STRICT] Would reject middleware PATH 0 passthrough: "
@@ -901,9 +933,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         return name, arguments, ctx
 
     # Extract agent UUID from continuity token for PATH 2.8 direct lookup
-    from ..identity.session import extract_token_agent_uuid_safe
-    _token_agent_uuid = extract_token_agent_uuid_safe(
-        arguments.get("continuity_token") if arguments else None
+    from ..identity.session import proven_token_agent_uuid
+    _token_agent_uuid = proven_token_agent_uuid(
+        arguments.get("continuity_token") if arguments else None,
+        route="path2_8_middleware",
     )
 
     # #945 §1: short-circuit identity resolution for pre_onboard READ calls
