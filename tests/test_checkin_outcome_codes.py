@@ -5,13 +5,15 @@ name and the exception's own words, so the same refusal could come back
 under different codes.
 """
 import ast
+import errno
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 
 import asyncpg
 import pytest
 
-from src.agent_loop_detection import AgentArchivedError
+from src.agent_loop_detection import AgentArchivedError, LoopDetectedError
 from tests.helpers import parse_result
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +36,11 @@ async def _reply(monkeypatch, exc):
         # The text of each names a different cause than its type does.
         (TimeoutError("invalid session"), "TIMEOUT", "system_error"),
         (ConnectionRefusedError("must be running"), "CONNECTION_ERROR", "system_error"),
+        (socket.gaierror(8, "database"), "CONNECTION_ERROR", "system_error"),
+        (OSError(errno.EHOSTUNREACH, "invalid"), "CONNECTION_ERROR", "system_error"),
+        (OSError("Multiple exceptions: [Errno 61]"), "CONNECTION_ERROR", "system_error"),
+        (OSError(errno.ENOSPC, "connection"), "UNEXPECTED_ERROR", "system_error"),
+        (FileNotFoundError(errno.ENOENT, "connection"), "UNEXPECTED_ERROR", "system_error"),
         (asyncpg.ConnectionDoesNotExistError("not found"), "CONNECTION_ERROR", "system_error"),
         (asyncpg.CannotConnectNowError("invalid state"), "CONNECTION_ERROR", "system_error"),
         (asyncpg.TooManyConnectionsError("too large"), "DATABASE_ERROR", "system_error"),
@@ -43,8 +50,16 @@ async def _reply(monkeypatch, exc):
         (PermissionError("timeout"), "AUTHENTICATION_FAILED", "auth_error"),
         (ValueError("database session"), "INVALID_PARAM", "validation_error"),
         (
-            ValueError("Self-monitoring loop detected: invalid"),
+            LoopDetectedError("Self-monitoring loop detected: invalid"),
             "LOOP_DETECTED", "state_error",
+        ),
+        (
+            ValueError("quotes 'Self-monitoring loop detected'"),
+            "INVALID_PARAM", "validation_error",
+        ),
+        (
+            AgentArchivedError("Agent 'Self-monitoring loop detected' is archived"),
+            "AGENT_ARCHIVED", "state_error",
         ),
         (
             AgentArchivedError("Agent 'x' is archived. Use start_session(resume=true)."),
@@ -56,6 +71,57 @@ async def test_a_failure_is_coded_by_its_type_not_its_text(monkeypatch, exc, cod
     data = await _reply(monkeypatch, exc)
     assert data["success"] is False
     assert (data["error_code"], data["error_category"]) == (code, category)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cause, code",
+    [
+        (TimeoutError("x"), "TIMEOUT"),
+        (ConnectionRefusedError("x"), "CONNECTION_ERROR"),
+        (asyncpg.TooManyConnectionsError("x"), "DATABASE_ERROR"),
+        (RuntimeError("database"), "UNEXPECTED_ERROR"),
+    ],
+)
+async def test_the_locked_updates_wrapper_does_not_hide_the_cause(monkeypatch, cause, code):
+    """The real wrapper, around an update that fails in the runtime."""
+    from src.mcp_handlers.updates import phases
+
+    tree = ast.parse((ROOT / "src/mcp_handlers/updates/phases.py").read_text())
+    wrapper = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Try) and "process_update_authenticated_async" in ast.unparse(node.body)
+        and len(node.body) == 1
+    )
+    code_object = compile(
+        ast.fix_missing_locations(ast.Module(
+            body=[ast.AsyncFunctionDef(
+                name="wrapped", args=ast.arguments([], [], None, [], [], None, []),
+                body=[wrapper], decorator_list=[], type_params=[],
+            )], type_ignores=[],
+        )), "phases.py", "exec",
+    )
+
+    async def fail(**_kwargs):
+        raise cause
+
+    ctx = SimpleNamespace(agent_id="a", api_key="k", agent_state={}, confidence=None)
+    scope = vars(phases) | {
+        "ctx": ctx, "_accept_checkpoint": None, "_ode_start": 0.0,
+        "mcp_server": SimpleNamespace(process_update_authenticated_async=fail),
+    }
+    exec(code_object, scope)
+    with pytest.raises(Exception) as raised:
+        await scope["wrapped"]()
+    assert raised.value is not cause
+    assert (await _reply(monkeypatch, raised.value))["error_code"] == code
+
+
+@pytest.mark.asyncio
+async def test_an_archived_refusal_points_to_the_way_back(monkeypatch):
+    data = await _reply(monkeypatch, AgentArchivedError("Agent 'x' is archived"))
+    assert data["recovery"]["related_tools"] == ["start_session"]
+    assert "Validation" not in data["error"]
 
 
 @pytest.mark.asyncio

@@ -716,13 +716,27 @@ def _unexpected_failure_code(exc: BaseException) -> str:
     Never by message text: that names whatever the exception happened to
     mention, so a database fault quoting "invalid" read as a bad parameter.
     """
+    import errno
+    import socket
+
     import asyncpg
+
+    # The locked update re-raises what it caught inside a bare Exception.
+    while type(exc) is Exception and exc.__cause__ is not None:
+        exc = exc.__cause__
 
     if isinstance(exc, TimeoutError):
         return "TIMEOUT"
-    # Before OSError and PostgresError: these subclass one or the other.
-    if isinstance(exc, (OSError, asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError)):
+    # Before PostgresError, which these subclass.
+    if isinstance(exc, (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError)):
         return "CONNECTION_ERROR"
+    if isinstance(exc, OSError):
+        # OSError also covers files: a full disk is not a lost connection.
+        # asyncio reports several failed addresses in one OSError without errno.
+        network = isinstance(exc, (ConnectionError, socket.gaierror)) or exc.errno in (
+            None, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL,
+        )
+        return "CONNECTION_ERROR" if network else "UNEXPECTED_ERROR"
     if isinstance(exc, (asyncpg.PostgresError, asyncpg.InterfaceError)):
         return "DATABASE_ERROR"
     return "UNEXPECTED_ERROR"
@@ -802,8 +816,10 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
             }
         )]
     except ValueError as e:
+        from src.agent_loop_detection import AgentArchivedError, LoopDetectedError
+
         error_msg = str(e)
-        if "Self-monitoring loop detected" in error_msg:
+        if isinstance(e, LoopDetectedError):
             return [error_response(
                 error_msg,
                 error_code="LOOP_DETECTED",
@@ -815,21 +831,31 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
                     "workflow": "1. Check current agent status 2. Wait for cooldown to expire 3. Retry with different parameters"
                 }
             )]
-        else:
-            from src.agent_loop_detection import AgentArchivedError
-
-            archived = isinstance(e, AgentArchivedError)
+        if isinstance(e, AgentArchivedError):
             return [error_response(
-                f"Validation error: {error_msg}",
-                error_code="AGENT_ARCHIVED" if archived else "INVALID_PARAM",
-                error_category="state_error" if archived else "validation_error",
-                details={"error_type": "validation_error"},
+                error_msg,
+                error_code="AGENT_ARCHIVED",
+                error_category="state_error",
+                details={"error_type": "agent_archived"},
                 recovery={
-                    "action": "Check your parameters and try again",
-                    "related_tools": ["health_check"],
-                    "workflow": "1. Verify all parameters are valid 2. Check system health 3. Retry"
+                    "action": (
+                        "Reclaim it with start_session(resume=true) from the same live "
+                        "process, or start over with start_session(force_new=true)"
+                    ),
+                    "related_tools": ["start_session"],
                 }
             )]
+        return [error_response(
+            f"Validation error: {error_msg}",
+            error_code="INVALID_PARAM",
+            error_category="validation_error",
+            details={"error_type": "validation_error"},
+            recovery={
+                "action": "Check your parameters and try again",
+                "related_tools": ["health_check"],
+                "workflow": "1. Verify all parameters are valid 2. Check system health 3. Retry"
+            }
+        )]
     except Exception as e:
         # FAIL-OPEN posture (deliberate). When the assessment pipeline itself
         # errors (DB/Redis outage, internal bug), governance returns an error

@@ -562,14 +562,15 @@ class TestProcessAgentUpdate:
 
     @pytest.mark.asyncio
     async def test_value_error_loop_detected(self, mock_server, mock_monitor):
-        """ValueError with 'Self-monitoring loop detected' handled specially."""
+        """A loop cooldown is reported as such, not as a bad parameter."""
+        from src.agent_loop_detection import LoopDetectedError
         agent_uuid = "test-uuid-loop"
         meta = _make_metadata(status="active", total_updates=5)
         mock_server.agent_metadata = {agent_uuid: meta}
         mock_server.get_or_create_monitor.return_value = mock_monitor
         mock_server.monitors = {agent_uuid: mock_monitor}
         mock_server.process_update_authenticated_async = AsyncMock(
-            side_effect=ValueError("Self-monitoring loop detected - cooldown active")
+            side_effect=LoopDetectedError("Self-monitoring loop detected - cooldown active")
         )
 
         p = self._common_patches(mock_server, agent_uuid=agent_uuid)

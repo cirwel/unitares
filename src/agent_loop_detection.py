@@ -49,6 +49,10 @@ class AgentArchivedError(ValueError):
     """A check-in was refused because its agent is archived."""
 
 
+class LoopDetectedError(ValueError):
+    """A check-in was refused by a loop cooldown (enforce posture only)."""
+
+
 def policy_actuation_posture() -> str:
     """Return the operator-owned policy actuation posture.
 
@@ -521,12 +525,12 @@ async def validate_update_admission_async(
             match = re.search(r'Wait ([\d.]+)s', loop_reason)
             if match:
                 remaining = float(match.group(1))
-                raise ValueError(
+                raise LoopDetectedError(
                     f"Self-monitoring loop detected: {loop_reason}. "
                     f"Cooldown expires in {remaining:.1f} seconds."
                 )
             else:
-                raise ValueError(f"Self-monitoring loop detected: {loop_reason}")
+                raise LoopDetectedError(f"Self-monitoring loop detected: {loop_reason}")
 
         # Set cooldown period (pattern-specific)
         if "Rapid-fire updates detected" in loop_reason:
@@ -581,7 +585,7 @@ async def validate_update_admission_async(
             "\n💡 self_recovery(action='check') lists your options."
         )
 
-        raise ValueError(
+        raise LoopDetectedError(
             f"Self-monitoring loop detected: {loop_reason}. "
             f"Under the enforce posture check-ins are refused for {cooldown_seconds} seconds. "
             f"Cooldown until: {cooldown_time_str} ({cooldown_seconds}s remaining)"
