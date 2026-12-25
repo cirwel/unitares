@@ -41,6 +41,12 @@
 #      leaves the retry unspent, up to PR_QUEUE_RERUN_TRIES ticks on one head;
 #      after that the label stays on, since each try adds two label events to
 #      the PR and past a few hundred GitHub stops showing it new ones (#3036).
+#      Positively classified unassigned macOS runner starvation
+#      (scripts/ops/classify_infra_failure.py) is handled in a separate
+#      exponential-backoff lane (up to PR_QUEUE_INFRA_RETRY_MAX unlabelled
+#      attempts per approval/declaration lineage, including recovery when the
+#      retried label is already present) and yields the slot while pending or
+#      backing off.
 #
 # The approval label is the merge decision. The authorized delivery owner applies
 # it when entering the queue, at readiness or after a later verified grant and
@@ -1414,23 +1420,24 @@ while read -r pr; do
         fi
         read -r infra_attempts infra_next_at <<<"$infra_state"
         now_epoch=$(date -u +%s)
-        wait_until="$infra_next_at"
-        if [ "$infra_attempts" -gt 0 ] && [ "$infra_failed_epoch" -gt 0 ]; then
-          cool_until=$(( infra_failed_epoch + $(infra_backoff_seconds "$infra_attempts") ))
-          [ "$cool_until" -gt "$wait_until" ] && wait_until="$cool_until"
-        fi
         if [ "$infra_attempts" -ge "$INFRA_RETRY_MAX" ]; then
           log "#$n declared ready; macOS runner starvation exhausted ($infra_attempts/$INFRA_RETRY_MAX) on run $infra_run; skipped"
-          notify "$n" declared-infra-exhausted "$head" "not promoted: \`macos platform tests\` repeatedly lost its GitHub runner ($infra_attempts retries). Re-run the workflow once runners recover, or remove and re-add \`$READY_LABEL\` to reset retries."
-          record_observation "$pr" declared automation_broken declared-infra-exhausted "not promoted: macos platform tests lost GitHub runner across $infra_attempts retries" "$declared_last_act"
-          continue
-        elif [ "$now_epoch" -lt "$wait_until" ]; then
-          rem_min=$(( (wait_until - now_epoch + 59) / 60 ))
-          log "#$n declared ready; macOS runner starvation on run $infra_run; backoff ${rem_min}m remaining (retry $((infra_attempts + 1)) of $INFRA_RETRY_MAX)"
+          notify "$n" declared-infra-exhausted "$head" "not promoted: \`macos platform tests\` exhausted $infra_attempts automatic macOS runner recovery attempt(s) (repeated runner unavailability or refused re-runs). Re-run the workflow once runners recover, or remove and re-add \`$READY_LABEL\` to reset retries."
+          record_observation "$pr" declared automation_broken declared-infra-exhausted "not promoted: macos platform tests exhausted $infra_attempts automatic recovery attempts" "$declared_last_act"
           continue
         fi
         next_attempts=$((infra_attempts + 1))
-        next_at=$(( now_epoch + $(infra_backoff_seconds "$next_attempts") ))
+        wait_until="$infra_next_at"
+        if [ "$infra_failed_epoch" -gt 0 ]; then
+          cool_until=$(( infra_failed_epoch + $(infra_backoff_seconds "$next_attempts") ))
+          [ "$cool_until" -gt "$wait_until" ] && wait_until="$cool_until"
+        fi
+        if [ "$now_epoch" -lt "$wait_until" ]; then
+          rem_min=$(( (wait_until - now_epoch + 59) / 60 ))
+          log "#$n declared ready; macOS runner starvation on run $infra_run; backoff ${rem_min}m remaining (retry $next_attempts of $INFRA_RETRY_MAX)"
+          continue
+        fi
+        next_at=$(( now_epoch + $(infra_backoff_seconds $((next_attempts + 1))) ))
         # Persist first: if state cannot be recorded, re-running would repeat forever.
         if ! record_infra_retry "$n" "$declared_at" "$next_attempts" "$next_at"; then
           log "#$n declared ready; could not record infra retry state ($INFRA_RETRIES_FILE); not re-running"
@@ -1440,11 +1447,11 @@ while read -r pr; do
         if infra_out=$(act gh run rerun "$infra_run" --failed -R "$REPO" 2>&1); then
           [ -n "$infra_out" ] && echo "$infra_out"
           log "#$n declared ready; macOS runner starvation on run $infra_run; started infra retry $next_attempts of $INFRA_RETRY_MAX"
-        elif grep -qiE "already running|in progress|cannot be rerun|in_progress|queued" <<<"$infra_out"; then
+        elif grep -qiE "already running|already in progress|status is (in_progress|queued|waiting|pending|requested)" <<<"$infra_out"; then
           record_infra_retry "$n" "$declared_at" "$infra_attempts" "$infra_next_at" || true
           log "#$n declared ready; run $infra_run already in progress; waiting without burning infra retry"
         else
-          log "#$n declared ready; infra rerun of $infra_run refused: $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
+          log "#$n declared ready; infra rerun of $infra_run refused (counted as attempt $next_attempts of $INFRA_RETRY_MAX): $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
         fi
         continue
       fi
@@ -2196,25 +2203,26 @@ while read -r labelled_at n head last_act; do
           continue
         fi
         now_epoch=$(date -u +%s)
-        wait_until="$infra_next_at"
-        if [ "$infra_attempts" -gt 0 ] && [ "$infra_failed_epoch" -gt 0 ]; then
-          cool_until=$(( infra_failed_epoch + $(infra_backoff_seconds "$infra_attempts") ))
-          [ "$cool_until" -gt "$wait_until" ] && wait_until="$cool_until"
-        fi
         if [ "$infra_attempts" -ge "$INFRA_RETRY_MAX" ]; then
           log "#$n: macOS runner starvation exhausted ($infra_attempts/$INFRA_RETRY_MAX) on run $infra_run; skipped"
           mark_evaluated "$n"
-          notify "$n" infra-exhausted "$head" "skipped: \`macos platform tests\` repeatedly lost its GitHub runner ($infra_attempts retries). Re-run the workflow once runners recover, or remove and re-add \`$LABEL\` to reset retries."
-          record_observation "$pr" queued automation_broken infra-exhausted "skipped: macos platform tests lost GitHub runner across $infra_attempts retries" "$last_act"
-          continue
-        elif [ "$now_epoch" -lt "$wait_until" ]; then
-          rem_min=$(( (wait_until - now_epoch + 59) / 60 ))
-          log "#$n: macOS runner starvation on run $infra_run; backoff ${rem_min}m remaining (retry $((infra_attempts + 1)) of $INFRA_RETRY_MAX); trying next PR"
-          mark_evaluated "$n"
+          notify "$n" infra-exhausted "$head" "skipped: \`macos platform tests\` exhausted $infra_attempts automatic macOS runner recovery attempt(s) (repeated runner unavailability or refused re-runs). Re-run the workflow once runners recover, or remove and re-add \`$LABEL\` to reset retries."
+          record_observation "$pr" queued automation_broken infra-exhausted "skipped: macos platform tests exhausted $infra_attempts automatic recovery attempts" "$last_act"
           continue
         fi
         next_attempts=$((infra_attempts + 1))
-        next_at=$(( now_epoch + $(infra_backoff_seconds "$next_attempts") ))
+        wait_until="$infra_next_at"
+        if [ "$infra_failed_epoch" -gt 0 ]; then
+          cool_until=$(( infra_failed_epoch + $(infra_backoff_seconds "$next_attempts") ))
+          [ "$cool_until" -gt "$wait_until" ] && wait_until="$cool_until"
+        fi
+        if [ "$now_epoch" -lt "$wait_until" ]; then
+          rem_min=$(( (wait_until - now_epoch + 59) / 60 ))
+          log "#$n: macOS runner starvation on run $infra_run; backoff ${rem_min}m remaining (retry $next_attempts of $INFRA_RETRY_MAX); trying next PR"
+          mark_evaluated "$n"
+          continue
+        fi
+        next_at=$(( now_epoch + $(infra_backoff_seconds $((next_attempts + 1))) ))
         # Persist first: if state cannot be recorded, re-running would repeat forever.
         if ! record_infra_retry "$n" "$labelled_at" "$next_attempts" "$next_at"; then
           log "#$n: could not record infra retry state ($INFRA_RETRIES_FILE); not re-running"
@@ -2224,18 +2232,18 @@ while read -r labelled_at n head last_act; do
         fi
         if [ "$pr_merge_state" = "BEHIND" ]; then
           log "#$n: macOS runner starvation backoff elapsed while BEHIND; updating onto $BASE (infra retry $next_attempts of $INFRA_RETRY_MAX)"
-          act gh pr update-branch "$n" -R "$REPO" || true
+          act gh pr update-branch "$n" -R "$REPO" || log "#$n: infra backoff update-branch failed (counted as attempt $next_attempts of $INFRA_RETRY_MAX)"
           mark_evaluated "$n"
           continue
         fi
         if infra_out=$(act gh run rerun "$infra_run" --failed -R "$REPO" 2>&1); then
           [ -n "$infra_out" ] && echo "$infra_out"
           log "#$n: macOS runner starvation on run $infra_run; started infra retry $next_attempts of $INFRA_RETRY_MAX (without $RETRIED_LABEL); trying next PR"
-        elif grep -qiE "already running|in progress|cannot be rerun|in_progress|queued" <<<"$infra_out"; then
+        elif grep -qiE "already running|already in progress|status is (in_progress|queued|waiting|pending|requested)" <<<"$infra_out"; then
           record_infra_retry "$n" "$labelled_at" "$infra_attempts" "$infra_next_at" || true
           log "#$n: run $infra_run already in progress; trying next PR without burning infra retry"
         else
-          log "#$n: infra rerun of $infra_run refused: $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
+          log "#$n: infra rerun of $infra_run refused (counted as attempt $next_attempts of $INFRA_RETRY_MAX): $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
         fi
         mark_evaluated "$n"
         continue
@@ -2309,11 +2317,20 @@ while read -r labelled_at n head last_act; do
       && { clear_retried_head "$n" || true; } \
       || log "#$n: could not remove $RETRIED_LABEL; retried next tick"
   fi
-  # Clear infra-retry budget only once non-review checks have actually reported SUCCESS
-  # (never on an empty or review-only rollup right after update-branch).
+  # A PR with an active infra retry whose rollup now shows only pending checks
+  # (failed=0, pending>0) yields the slot rather than arming across a scarce
+  # macOS runner wait or replacing its in-flight head with update-branch.
+  if [ "$failed" -eq 0 ] && [ "$infra_attempts" -gt 0 ] && [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
+    log "#$n: infra retry $infra_attempts of $INFRA_RETRY_MAX still pending; trying next PR"
+    mark_evaluated "$n"
+    continue
+  fi
+  # Clear infra-retry budget only once the affected Tests checks actually
+  # concluded cleanly (`test (3.12)` SUCCESS and `macos platform tests` SUCCESS
+  # or SKIPPED) — never on an empty, review-only, or partial rollup.
   if [ "$failed" -eq 0 ] \
      && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ] \
-     && [ "$(q '[rollup[] | select((.name // .context // "") != "review" and ((.conclusion // .state // "") == "SUCCESS"))] | length' <<<"$pr")" -gt 0 ]; then
+     && [ "$(q 'any(rollup[]; (.name // .context // "") == "test (3.12)" and ((.conclusion // .state // "") == "SUCCESS")) and any(rollup[]; (.name // .context // "") == "macos platform tests" and ((.conclusion // .state // "") == "SUCCESS" or (.conclusion // .state // "") == "SKIPPED"))' <<<"$pr")" = "true" ]; then
     clear_infra_retries "$n" || true
   fi
 

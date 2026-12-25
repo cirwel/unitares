@@ -174,10 +174,12 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
     qmod.SCRIPT = script_copy
     try:
         subs = (
-            "t1_retry1", "t2_backoff_behind", "t3_exp_backoff_retry2", "t4_exhausted_behind",
-            "t5_empty_rollup_keeps_budget", "t6_inprog_yields", "t7_real_macos_failure",
-            "t8_retried_recovers_macos", "t9_corrupt_state", "t10_max_zero",
-            "t11_declared_with_review_fail", "t12_dry_run", "t13_clear_on_success", "t14_bad_octal",
+            "t1_initial_backoff", "t1_retry1", "t2_backoff_behind", "t3_exp_backoff_retry2",
+            "t3c_pending_yields", "t3d_pending_behind_yields", "t4_exhausted_behind",
+            "t5_partial_rollup_keeps_budget", "t6_inprog_yields", "t6b_403_refusal_counts",
+            "t7_real_macos_failure", "t8_retried_recovers_macos", "t9_corrupt_state",
+            "t10_max_zero", "t11_declared_with_review_fail", "t12_dry_run",
+            "t13_clear_on_success", "t14_bad_octal",
         )
         for sub in subs:
             (tmp_path / sub).mkdir()
@@ -194,10 +196,23 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
             qmod._check("test (3.12)", "FAILURE", run=77),
         ]
 
-        # Tick 1: unassigned macOS runner -> persists attempt 1 (+20m), reruns WITHOUT merge-retried,
-        # AND yields queue slot so #2 still arms.
+        # Tick 1a (failure completed only 10m ago): initial 20m backoff holds BEFORE retry 1!
         now0 = int(time.time())
         mode_file.write_text(f"0 {now0 - 600}\n")
+        calls, out = qmod._run(
+            tmp_path / "t1_initial_backoff",
+            [qmod._pr(1, state="BLOCKED", checks=macos_cancel), qmod._pr(2)],
+            timelines={1: tl1, 2: tl2},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+            PR_QUEUE_INFRA_RETRY_BACKOFF_MIN="20",
+        )
+        assert calls == [qmod._arm(2)]
+        assert "backoff" in out and "retry 1 of 3" in out
+
+        # Tick 1b (failure >20m ago): persists attempt 1 (+40m fallback for retry 2), reruns WITHOUT merge-retried,
+        # AND yields queue slot so #2 still arms.
+        mode_file.write_text(f"0 {now0 - 1500}\n")
         calls, out = qmod._run(
             tmp_path / "t1_retry1",
             [qmod._pr(1, state="BLOCKED", checks=macos_cancel), qmod._pr(2)],
@@ -211,7 +226,7 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         parts = retries_file.read_text().strip().split()
         assert parts[0] == "1" and parts[1] == labelled_ts and parts[2] == "1"
         next_at_1 = int(parts[3])
-        assert now0 + 1150 <= next_at_1 <= now0 + 1260
+        assert now0 + 2350 <= next_at_1 <= now0 + 2500
 
         # Tick 2 (in backoff AND BEHIND after #2 merged): MUST NOT call update-branch; yields to #2.
         calls, out = qmod._run(
@@ -225,10 +240,10 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         assert calls == [qmod._arm(2)]
         assert "backoff" in out
 
-        # Tick 3 (recorded next_at passed, BUT failure completed only 5m ago -> post-failure cooldown holds;
-        # once failure is >20m old, attempt 2 fires with DOUBLED 40m backoff!).
+        # Tick 3 (recorded next_at passed, BUT failure completed only 25m ago < 40m for retry 2 -> cooldown holds;
+        # once failure is >40m old, attempt 2 fires with 80m fallback for retry 3!).
         retries_file.write_text(f"1 {labelled_ts} 1 {now0 - 60}\n")
-        mode_file.write_text(f"0 {now0 - 300}\n")
+        mode_file.write_text(f"0 {now0 - 1500}\n")
         calls, out = qmod._run(
             tmp_path / "t3_exp_backoff_retry2",
             [qmod._pr(1, state="BLOCKED", checks=macos_cancel), qmod._pr(2)],
@@ -238,9 +253,9 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
             PR_QUEUE_INFRA_RETRY_BACKOFF_MIN="20",
         )
         assert calls == [qmod._arm(2)]
-        assert "backoff" in out
+        assert "backoff" in out and "retry 2 of 3" in out
 
-        mode_file.write_text(f"0 {now0 - 1800}\n")
+        mode_file.write_text(f"0 {now0 - 2700}\n")
         (tmp_path / "t3b").mkdir()
         calls, _ = qmod._run(
             tmp_path / "t3b",
@@ -253,8 +268,34 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         assert calls == ["run rerun 77 --failed -R o/r", qmod._arm(2)]
         parts2 = retries_file.read_text().strip().split()
         assert parts2[2] == "2"
-        # Attempt 2 uses 40m (2400s) exponential doubling backoff!
-        assert now0 + 2350 <= int(parts2[3]) <= now0 + 2500
+        # Next retry (attempt 3) uses 80m (4800s) exponential doubling backoff!
+        assert now0 + 4750 <= int(parts2[3]) <= now0 + 4900
+
+        # Tick 3c/3d (active infra retry now QUEUED with failed=0, pending>0): MUST yield slot instead of
+        # arming (BLOCKED) or overwriting the in-flight head via update-branch (BEHIND)!
+        macos_pending = [
+            qmod._check("smoke", "SUCCESS", run=77),
+            qmod._check("macos platform tests", "", status="QUEUED", run=77),
+        ]
+        calls, out = qmod._run(
+            tmp_path / "t3c_pending_yields",
+            [qmod._pr(1, state="BLOCKED", checks=macos_pending), qmod._pr(2)],
+            timelines={1: tl1, 2: tl2},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+        )
+        assert calls == [qmod._arm(2)]
+        assert "still pending; trying next PR" in out
+
+        calls, out = qmod._run(
+            tmp_path / "t3d_pending_behind_yields",
+            [qmod._pr(1, state="BEHIND", checks=macos_pending), qmod._pr(2)],
+            timelines={1: tl1, 2: tl2},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+        )
+        assert calls == [qmod._arm(2)]
+        assert "still pending; trying next PR" in out
 
         # Tick 4 (exhausted AND BEHIND): MUST NOT call update-branch; posts infra-exhausted + observation!
         retries_file.write_text(f"1 {labelled_ts} 3 0\n")
@@ -274,10 +315,10 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         row = next(o for o in obs if o["pr_number"] == 1)
         assert row["category"] == "automation_broken" and row["reason_key"] == "infra-exhausted"
 
-        # Tick 5 (empty / review-only rollup right after update-branch): MUST NOT wipe .infra-retries!
+        # Tick 5 (partial rollup with smoke=SUCCESS before Tests reports): MUST NOT wipe .infra-retries!
         calls, _ = qmod._run(
-            tmp_path / "t5_empty_rollup_keeps_budget",
-            [qmod._pr(1, state="BLOCKED", checks=[qmod._check("review", "SUCCESS")])],
+            tmp_path / "t5_partial_rollup_keeps_budget",
+            [qmod._pr(1, state="BLOCKED", checks=[qmod._check("smoke", "SUCCESS"), qmod._check("review", "SUCCESS")])],
             timelines={1: tl1},
             PR_QUEUE_STATE_FILE=str(state_file),
         )
@@ -293,6 +334,22 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         )
         assert calls == [qmod._arm(2)]
         assert "already in progress" in out
+
+        # Tick 6b (permanent gh run rerun refusal): counts toward budget instead of rolling back forever!
+        retries_file.write_text("")
+        mode_file.write_text("0 0\n")
+        calls, out = qmod._run(
+            tmp_path / "t6b_403_refusal_counts",
+            [qmod._pr(1, state="BLOCKED", checks=macos_cancel), qmod._pr(2)],
+            timelines={1: tl1, 2: tl2},
+            fail=("run rerun 77",),
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+            PR_QUEUE_INFRA_RETRY_BACKOFF_MIN="20",
+        )
+        assert calls == ["run rerun 77 --failed -R o/r", qmod._arm(2)]
+        assert "counted as attempt 1 of 3" in out
+        assert retries_file.read_text().strip().split()[2] == "1"
 
         # Tick 7 (real macOS test FAILURE, not CANCELLED): never invokes infra lane -> normal merge-retried!
         mode_file.write_text("0 0\n")
