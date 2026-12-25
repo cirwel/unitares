@@ -46,3 +46,90 @@ def test_dated_policy_id_flagged_anywhere_in_text():
 def test_only_first_line_counts_for_length():
     desc = "List hosts.\n" + "y" * 500
     assert checker.check_description("t", desc) == []
+
+
+def test_advertised_catalog_passes_strict_contract(first_party_tool_surface):
+    """Pin check_tool_descriptions.py --strict at 0 violations across all advertised tools."""
+    descriptions = checker.advertised_descriptions()
+    assert descriptions, "advertised catalog must not be empty"
+    findings = {
+        name: problems
+        for name, desc in sorted(descriptions.items())
+        if (problems := checker.check_description(name, desc))
+    }
+    assert findings == {}, f"advertised tool description violations: {findings}"
+    assert checker.main(["--strict"]) == 0
+
+
+def test_summary_detail_split_preserves_policy_history_in_describe_tool(
+    first_party_tool_surface,
+):
+    """Dated policy IDs stay out of wire summaries and remain in describe_tool detail."""
+    import asyncio
+    import json
+
+    from src.mcp_handlers.introspection.tool_introspection import handle_describe_tool
+    from src.tool_descriptions import TOOL_DESCRIPTIONS, TOOL_DETAILS, TOOL_SUMMARIES
+
+    for name, expected_detail_marker in (
+        ("onboard", "2026-05-23"),
+        ("identity", "2026-04-18"),
+        ("call_model", "2026-10-16"),
+    ):
+        assert checker.check_description(name, TOOL_SUMMARIES[name]) == []
+        assert expected_detail_marker in TOOL_DETAILS[name]
+        assert expected_detail_marker in TOOL_DESCRIPTIONS[name]
+
+        payload = json.loads(
+            asyncio.run(handle_describe_tool({"tool_name": name, "lite": False}))[0].text
+        )
+        assert expected_detail_marker in payload["tool"]["description"]
+        assert payload["tool"]["description"].startswith(TOOL_SUMMARIES[name])
+
+
+def test_session_start_orientation_map_matches_live_progressive_surface(
+    first_party_tool_surface,
+):
+    """Orientation map is <= 10 lines, names only live progressive tools, and has no private vocab."""
+    import re
+
+    from src.interface_contract import get_public_tool_definitions
+    from src.tool_descriptions import (
+        SESSION_START_ORIENTATION_MAP,
+        render_session_start_orientation_map,
+    )
+    from src.tool_modes import PROGRESSIVE_MODE_TOOLS
+
+    text = render_session_start_orientation_map()
+    assert text == SESSION_START_ORIENTATION_MAP
+    lines = [line for line in text.splitlines() if line.strip()]
+    assert len(lines) <= 10
+
+    live_progressive = {t.name for t in get_public_tool_definitions("progressive")}
+    live_full = {t.name for t in get_public_tool_definitions("full")}
+    assert live_progressive == PROGRESSIVE_MODE_TOOLS
+
+    # Extract every snake_case or single-word tool token from bullet prefixes.
+    mentioned: set[str] = set()
+    for line in lines[1:]:
+        head = line.lstrip("- ").split("—", 1)[0]
+        for part in head.split("/"):
+            name = part.strip().split("(", 1)[0].strip()
+            if name:
+                mentioned.add(name)
+
+    assert mentioned, "orientation map must name progressive tools"
+    unknown = mentioned - live_full
+    assert not unknown, f"orientation map names non-existent tools: {sorted(unknown)}"
+    non_progressive = mentioned - live_progressive
+    assert not non_progressive, (
+        f"orientation map names tools outside the progressive surface: {sorted(non_progressive)}"
+    )
+    assert mentioned == live_progressive
+
+    # Zero private vocabulary and PR #3677 consult terminology.
+    from tests.test_default_surface_zero_private_vocabulary import PRIVATE_VOCAB_RE
+
+    assert PRIVATE_VOCAB_RE.search(text) is None
+    assert "council" not in text.lower()
+    assert "sees only" not in text.lower()

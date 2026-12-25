@@ -346,7 +346,7 @@ def get_tool_definitions(
     field_description_mode = resolve_field_description_mode(field_descriptions)
     brief_budget = resolve_brief_budget()
 
-    from src.tool_descriptions import TOOL_DESCRIPTIONS
+    from src.tool_descriptions import TOOL_DESCRIPTIONS, TOOL_SUMMARIES
 
     schemas = get_pydantic_schemas()
     _validate_consolidated_tool_order(schemas)
@@ -430,7 +430,7 @@ def get_tool_definitions(
             ),
         )
         if verbosity == "short":
-            t.description = first_line(t.description)
+            t.description = TOOL_SUMMARIES.get(t.name) or first_line(t.description)
         # The machine-readable half of the same statement the description
         # makes in prose (src/tool_annotations.py). Both Tool() sites above
         # funnel through this loop, so stdio, REST and the FastMCP registrar

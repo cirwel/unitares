@@ -1240,12 +1240,12 @@ def checkin_tool_description(
     ``baseline`` returns the shipped catalog prose unchanged so unbound listings
     and ``control`` sessions remain byte-identical to the static catalog.
     """
-    from src.tool_schemas import first_line
+    from src.tool_descriptions import TOOL_SUMMARIES, split_description
 
     is_short = (verbosity or "short").strip().lower() == "short"
     if wording_variant != RECORD_NOT_GRADE_WORDING_VARIANT:
         if fallback is not None:
-            return first_line(fallback) if (is_short and tool_name == "process_agent_update") else fallback
+            return split_description(fallback)[0] if (is_short and tool_name == "process_agent_update") else fallback
         if tool_name == "sync_state":
             from src.mcp_handlers.tool_stability import resolve_tool_alias
 
@@ -1254,8 +1254,9 @@ def checkin_tool_description(
         if tool_name == "process_agent_update":
             from src.tool_descriptions import TOOL_DESCRIPTIONS
 
-            raw = TOOL_DESCRIPTIONS.get("process_agent_update", "")
-            return first_line(raw) if is_short else raw
+            if is_short:
+                return TOOL_SUMMARIES.get("process_agent_update", "")
+            return TOOL_DESCRIPTIONS.get("process_agent_update", "")
         return fallback or ""
 
     if tool_name == "sync_state":

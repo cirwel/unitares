@@ -1148,6 +1148,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
         lite = arguments.get("lite", False)
 
         from ..tool_stability import (
+            alias_full_description,
             expand_description_pointers,
             get_tool_stability,
             resolve_tool_alias,
@@ -1276,7 +1277,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
             # advertised one.
             description = (
                 tool_catalog.TOOL_DESCRIPTION_OVERRIDES.get(requested_tool_name)
-                or expand_description_pointers(alias_info.migration_note)
+                or alias_full_description(alias_info)
                 or description
             )
             if requested_tool_name not in tool_catalog.TOOL_DESCRIPTION_OVERRIDES:
