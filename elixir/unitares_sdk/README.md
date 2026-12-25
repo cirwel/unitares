@@ -8,9 +8,10 @@ reference implementations, not the contract.**
 
 ## Why
 
-Seven hand-rolled HTTP clients across three repos talk to governance from the
-BEAM, and four of them independently decode the same response envelope —
-disagreeing about its shape:
+Before this SDK, seven hand-rolled HTTP clients across three repos talked to
+governance from the BEAM, and four of them independently decoded the same
+response envelope — disagreeing about its shape. The two in this repo now
+classify replies through `UnitaresSdk.Envelope.classify/1`:
 
 | client | repo | envelope it expects |
 |---|---|---|
@@ -23,7 +24,7 @@ The duplication was already acknowledged in their own comments — `anima_broker
 calls the transport "the pattern every BEAM client uses" and credits its retry
 policy to a "(dispatch_beam lesson)".
 
-Copying a lesson by hand is how only **one** of the four guards the strict
+Copying a lesson by hand is how only **one** of the four guarded the strict
 identity refusal. That refusal carries neither `success: false` nor an
 `action`, so the other three read it as a clean result with no verdict — i.e.
 "proceed". After the 2026-06-30 Redis wipe that is exactly how canonical Lumen
@@ -44,6 +45,9 @@ costs an outage:
   (`LeasePlaneEnvelope`) and the agent orchestrator's
   (`OrchestratorEnvelope`). Classifiers only — decoded terms in, typed
   results out; each consumer keeps its own transport and JSON library.
+- lease reclaim: per-resident memory of the holder uuids a process recently
+  put on the wire, so a `held_by_other` naming one of them is recognized as
+  this resident's own stranded lease (`LeaseReclaim`)
 
 **Does not own** — these genuinely differ per consumer and centralising them
 would be false economy:

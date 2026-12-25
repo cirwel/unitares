@@ -6,7 +6,7 @@
 
 **Does not decide:** Whether to commit v7 to (d) vs (b) demotion. That decision follows the validation spike described in §6 below.
 
-**Companion to:** `paper-positioning.md` (v7 animating thesis), `plan.md` row R1 (behavioral-continuity verification unblocks variational identity work). Supersedes the (a) path framing in `paper-positioning.md` §"Where v6 could resist the ontology."
+**Companion to:** `paper-positioning.md` (v7 animating thesis), `plan-2026-06-14.md` row R1 (behavioral-continuity verification unblocks variational identity work). Supersedes the (a) path framing in `paper-positioning.md` §"Where v6 could resist the ontology."
 
 > **Claim status (2026-10-16): research hypothesis, spike halted.** The spike
 > tripped its SC2 sanity gate on 2026-04-23, and path (b) was accepted
@@ -317,7 +317,7 @@ Downward revision from v3 (full-earn $\approx 0.40$) because the narrow spike ha
 
 ### What (d) does *not* determine
 
-R1 (behavioral-continuity verification, per `plan.md`) is independent. Path (d) makes variational identity verification over $q(s_t \mid \text{trajectory})$ a **viable candidate solution** for R1 — the same generative model that grounds $\hat{F}$ can, in principle, evaluate whether a declared-lineage agent's trajectory is consistent with its claimed parent's posterior. That is one candidate R1 solution among several (behavioral signature matching, substrate-earned three-condition check, etc.). **R1 stays open regardless of the spike outcome.** A (d) win in v7 should not precommit R1's shape.
+R1 (behavioral-continuity verification, per `plan-2026-06-14.md`) is independent. Path (d) makes variational identity verification over $q(s_t \mid \text{trajectory})$ a **viable candidate solution** for R1 — the same generative model that grounds $\hat{F}$ can, in principle, evaluate whether a declared-lineage agent's trajectory is consistent with its claimed parent's posterior. That is one candidate R1 solution among several (behavioral signature matching, substrate-earned three-condition check, etc.). **R1 stays open regardless of the spike outcome.** A (d) win in v7 should not precommit R1's shape.
 
 ### Resolved in v3
 
@@ -337,7 +337,7 @@ R1 (behavioral-continuity verification, per `plan.md`) is independent. Path (d) 
 If this spec reads as roughly-right: run the two-session sequence.
 
 - **Session 1**: Execute §2.5 fit protocol. Produce `data/v7-fhat/params.json` committed to git. Artifact: the frozen parameter file + a short report on fit convergence and stability.
-- **Session 2**: Execute §6 horse race. Produce AUC comparison table per §6.3, decision against §6.4 rule. Artifact: `<not-produced>/docs/ontology/v7-fhat-spike-results.md` (planned per this doc; never produced as a separate file — Session 1b results landed inline in §2.6 and the S12 row of `plan.md`, where SC2 tripped and FEP was redirected per spec §5.1(b)).
+- **Session 2**: Execute §6 horse race. Produce AUC comparison table per §6.3, decision against §6.4 rule. Artifact: `<not-produced>/docs/ontology/v7-fhat-spike-results.md` (planned per this doc; never produced as a separate file — Session 1b results landed inline in §2.6 and the S12 row of `plan-2026-06-14.md`, where SC2 tripped and FEP was redirected per spec §5.1(b)).
 
 If the spec needs re-scoping first: redirect on the §7 open questions before Session 1. Particularly the latent-dimensionality choice — that determines the state-space of everything downstream.
 

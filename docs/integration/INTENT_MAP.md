@@ -47,7 +47,7 @@ To authorize a new MCP client, use the dashboard **Connectors** tab (or the
 operator-authenticated `/auth/connectors` REST surface). This is server
 administration, not an agent MCP tool or a model channel. It adds durable OAuth
 client registrations to the existing transport; it does not grant operator
-privileges to an agent identity. See [the setup steps](MCP_CLIENTS.md#add-a-connector-without-restarting).
+privileges to an agent identity. See [the setup steps](REMOTE_CONNECTORS.md#add-a-connector-without-restarting).
 
 ## Model calls
 
@@ -241,7 +241,8 @@ see (f). Raw model and timeout controls remain on hidden `delegate_inference`.
 
 Neither reports current work. `agent` returns registration and lifecycle:
 label, status, a declared `purpose`, update count and last-seen date.
-`observe` returns EISV state and verdict patterns. The server does not keep
+`observe` returns EISV state and verdict patterns, plus `tool_outcomes`:
+unscored tool-call counts from the host, not what the calls were. The server does not keep
 check-in text as history, and `cirs_protocol(protocol="state_announce")`
 carries EISV state and a trajectory signature, not a task description
 (`src/mcp_handlers/cirs/state.py`). The nearest thing to "what are they

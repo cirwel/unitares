@@ -5,7 +5,7 @@ description: "Run policy-bounded autopilot diagnostics before handoff or deliver
 Use this when the operator wants fewer rubber-stamp prompts and more explicit
 policy outcomes. The command bundles the boring loop while preserving the
 existing safety contract: diagnostics are automatic, delivery is explicit, and
-merge/destructive cleanup remains human-gated.
+merging goes through the merge queue and destructive cleanup is never automatic.
 
 Default read-only run:
 
