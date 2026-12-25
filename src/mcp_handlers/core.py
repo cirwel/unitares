@@ -710,6 +710,24 @@ def _schedule_agent_presence_heartbeat(ctx) -> None:
         logger.debug(f"agent presence lease scheduling skipped: {e}")
 
 
+def _unexpected_failure_code(exc: BaseException) -> str:
+    """The error code for a check-in that failed unexpectedly, by exception type.
+
+    Never by message text: that names whatever the exception happened to
+    mention, so a database fault quoting "invalid" read as a bad parameter.
+    """
+    import asyncpg
+
+    if isinstance(exc, TimeoutError):
+        return "TIMEOUT"
+    # Before OSError and PostgresError: these subclass one or the other.
+    if isinstance(exc, (OSError, asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError)):
+        return "CONNECTION_ERROR"
+    if isinstance(exc, (asyncpg.PostgresError, asyncpg.InterfaceError)):
+        return "DATABASE_ERROR"
+    return "UNEXPECTED_ERROR"
+
+
 @mcp_tool("process_agent_update", timeout=60.0)
 async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Share your work and get feedback. Auto-binds identity on first call.
@@ -769,6 +787,8 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
     except PermissionError as e:
         return [error_response(
             f"Authentication failed: {str(e)}",
+            error_code="AUTHENTICATION_FAILED",
+            error_category="auth_error",
             details={"error_type": "authentication_error"},
             recovery={
                 "action": "Bind an identity for this process, then retry",
@@ -786,6 +806,8 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
         if "Self-monitoring loop detected" in error_msg:
             return [error_response(
                 error_msg,
+                error_code="LOOP_DETECTED",
+                error_category="state_error",
                 details={"error_type": "loop_detected"},
                 recovery={
                     "action": "Wait for cooldown period to expire before retrying",
@@ -794,8 +816,13 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
                 }
             )]
         else:
+            from src.agent_loop_detection import AgentArchivedError
+
+            archived = isinstance(e, AgentArchivedError)
             return [error_response(
                 f"Validation error: {error_msg}",
+                error_code="AGENT_ARCHIVED" if archived else "INVALID_PARAM",
+                error_category="state_error" if archived else "validation_error",
                 details={"error_type": "validation_error"},
                 recovery={
                     "action": "Check your parameters and try again",
@@ -818,6 +845,8 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
         logger.error(f"Unexpected error in process_agent_update: {e}", exc_info=True)
         return [error_response(
             f"An unexpected error occurred: {str(e)}",
+            error_code=_unexpected_failure_code(e),
+            error_category="system_error",
             details={"error_type": "unexpected_error"},
             recovery={
                 "action": "Check server logs for details. If this persists, try restarting the MCP server",
