@@ -1,6 +1,6 @@
 # R1 — `score_trajectory_continuity` design spike
 
-**Status:** Design doc, revision pass 3.
+**Status:** Shipped (PRs #306/#309/#314/#320/#321/#324, merged 2026-05-03/04). Design v3.1 as amended by v3.2, v3.3 and v3.4 below.
 **Scope:** Plan row R1 (`docs/ontology/plan.md`). Produces: signature, plausibility model, implementation sketch including the series-reconstruction helper, and test-fixture plan.
 **Revision history:**
 - v1 (2026-04-24 morning) — one-shot draft; five-channel model, `verify_lineage_claim` naming. Dismissed as not implementable and carrying security-gate framing.
@@ -86,7 +86,7 @@ def reconstruct_eisv_series(
     agent_id: str,
     window: timedelta,
     conn,   # asyncpg.Connection, invoked inside run_in_executor via the
-            # sync-asyncpg-in-executor pattern at tests/test_db_utils.py:36-38
+            # sync-asyncpg-in-executor pattern in tests/test_db_utils.py
 ) -> Dict[str, List[float]]:
     """
     Return {'E': [...], 'I': [...], 'S': [...], 'V': [...]} from core.agent_state
@@ -112,7 +112,7 @@ ORDER BY s.recorded_at ASC;
 
 As built, the query selects `s.entropy, s.integrity, s.volatility, s.state_json, s.recorded_at` (no `stability_index`), joins on `i.identity_id = s.identity_id` (see v3.3-I), and also filters `s.synthetic = false`.
 
-Index coverage: `db/postgres/schema.sql:169` provides `idx_agent_state_identity_time ON core.agent_state(identity_id, recorded_at DESC)`. Planner resolves identity first, then range-scans the index. No new index needed.
+Index coverage: `db/postgres/schema.sql` provides `idx_agent_state_identity_time ON core.agent_state(identity_id, recorded_at DESC)`. Planner resolves identity first, then range-scans the index. No new index needed.
 
 **Epoch filter (v3.2 correction).** The 2026-04-25 code-review pass found that every row written by `record_agent_state` (`src/db/mixins/state.py:33`) stamps an `epoch` column, and every existing read query filters on `s.epoch = $N`. Without the filter, the helper returns rows from all epochs (pre-grounding + grounded) on any deployed instance, conflating calibration data across the EISV grounding boundary. Use `GovernanceConfig.CURRENT_EPOCH` as the bound at call time; do not hardcode a literal.
 
@@ -148,7 +148,7 @@ Near-term call-sites and their postures:
 ## Implementation sketch
 
 - **Location:** `<draft>/src/identity/lineage_continuity.py` (new; this section captures the design intent at draft time. As built, the scorer landed at `src/identity/trajectory_continuity.py` and the series reader as a backend method in `src/db/mixins/state.py`). Consumers import `score_trajectory_continuity` directly.
-- **DB pattern:** sync DB read inside `run_in_executor`. The project's `src/agent_loop_detection.py:374` template uses in-memory state and does *not* generalize to DB reads. The correct template already exists at `tests/test_db_utils.py:36-38` — it runs an asyncpg connection on a fresh event loop inside the executor thread via `asyncio.run(...)`. This adds no new dependency (project already has `asyncpg>=0.29.0`; `psycopg2` is not in `pyproject.toml`). Env var is `DB_POSTGRES_URL` (see `src/db/postgres_backend.py:72`), not `DATABASE_URL`. An implementation may promote the `test_db_utils` pattern into a reusable helper, but no new driver is required.
+- **DB pattern:** sync DB read inside `run_in_executor`. The project's `src/agent_loop_detection.py` template uses in-memory state and does *not* generalize to DB reads. The correct template already exists in `tests/test_db_utils.py` — it runs an asyncpg connection on a fresh event loop inside the executor thread via `asyncio.run(...)`. This adds no new dependency (project already has `asyncpg>=0.29.0`; `psycopg2` is not in `pyproject.toml`). Env var is `DB_POSTGRES_URL` (see `src/db/postgres_backend.py`), not `DATABASE_URL`. An implementation may promote the `test_db_utils` pattern into a reusable helper, but no new driver is required.
 - **Exposure:** internal policy consumers only. No MCP tool wrapper in v3.
 - **Observability:** emits a KG discovery of type `trajectory_continuity_score` with `plausibility`, `verdict`, `components` (per-dimension), and `observations`. Provides audit trail.
 
@@ -159,7 +159,7 @@ Near-term call-sites and their postures:
 - `tests/helpers/trajectory_fixtures.py` (new) — `synthetic_trajectory_pair(seed, kind) → (parent_rows, successor_rows)`: returns two lists of dicts shaped like `core.agent_state` rows. `kind ∈ {"genuine", "divergent", "drifted", "early"}`.
 - The `eisv_dtw_score_fixture` pytest fixture (for mocking the DB reader in unit tests) can live as a local fixture in `tests/test_lineage_continuity.py` itself, or be promoted to a helper module later if multiple tests use it.
 
-Test cases in `tests/test_lineage_continuity.py` (new):
+Test cases (as built, in `tests/test_trajectory_continuity.py` and `tests/test_lineage_continuity_helper.py`):
 
 1. **Genuine.** Parent 30 rows high-basin, successor 10 rows continuing same generator. Expect `verdict=plausible`, `plausibility >= 0.70`.
 2. **Divergent.** Parent as above; successor from independent generator. Expect `verdict=unsupported`.
@@ -212,7 +212,7 @@ v1/v2 framed R1 as "the earning mechanism." v3 is narrower: R1 is a single-chann
 - v2 dialectic (`a57d2b9f80ee33ce3`) — C2 hidden composite weighting, 0.5/0.5 as claim not refusal, "paces with v7" conflation, thresholds asserted not earned, earning-mechanism vs telemetry-only framing gap.
 - v2 code review (`a5a418ffb32f569b8`) — C1/C2 both gated on agent-uploaded `TrajectorySignature.attractor`, `run_in_executor` template does not cover DB reads, `tests/fixtures/` convention does not exist.
 - v3 dialectic (`acb058f6cd6f3f4f0`) — dynamics-confound observation (post-coupling EISV may measure dynamics more than agent), seeded-thresholds epistemic-debt tension, inconclusive-flood operational concern. All three judged below forcing threshold given v3's shadow-mode-only ship posture. Dialectic's explicit recommendation: stop iterating, next signal comes from data.
-- v3 code review (`a68d31899e90dea48`) — `core.agent_state` indexes on `identity_id` not `agent_id` (JOIN required); env var is `DB_POSTGRES_URL` not `DATABASE_URL`; psycopg2 is not a project dependency (use sync-asyncpg-in-executor pattern already at `tests/test_db_utils.py:36-38`); `conftest.py` is pure isolation infrastructure, data generators belong in a helper module.
+- v3 code review (`a68d31899e90dea48`) — `core.agent_state` indexes on `identity_id` not `agent_id` (JOIN required); env var is `DB_POSTGRES_URL` not `DATABASE_URL`; psycopg2 is not a project dependency (use sync-asyncpg-in-executor pattern already in `tests/test_db_utils.py`); `conftest.py` is pure isolation infrastructure, data generators belong in a helper module.
 
 v3.1 applies the v3 code-review corrections in-place (SQL JOIN, correct env var, sync-asyncpg pattern, fixture module). No spec-level changes.
 
@@ -280,7 +280,7 @@ The code-review surfaced three additional implementation-row gotchas:
 
 1. **`epoch` column filter** in the SQL (already applied above to `reconstruct_eisv_series`).
 2. **conftest stub registration:** `tests/conftest.py:_isolate_db_backend` is autouse and replaces `_db_instance` with an `AsyncMock`. Any new method the helper adds must be registered as a method stub on `mock_backend` or new tests will get auto-generated `AsyncMock` children returning coroutines instead of lists. Implementation row must add `mock_backend.reconstruct_eisv_series` and `mock_backend.score_trajectory_continuity` to the conftest fixture.
-3. **`asyncio.run()` vs `asyncio.new_event_loop()`:** v3.1's prose described the `tests/test_db_utils.py:36-38` template as using `asyncio.run(...)`. The actual pattern uses `asyncio.new_event_loop() + run_until_complete() + loop.close()`. Implementer should follow the actual code, not the prose description.
+3. **`asyncio.run()` vs `asyncio.new_event_loop()`:** v3.1's prose described the `tests/test_db_utils.py` template as using `asyncio.run(...)`. The actual pattern uses `asyncio.new_event_loop() + run_until_complete() + loop.close()`. Implementer should follow the actual code, not the prose description.
 
 ### v3.2-F. Known limitation — script-driven trajectory pairs
 
@@ -387,7 +387,7 @@ Migration slot: take the next available slot in `db/postgres/migrations/`. No ne
 | KG provenance (S7) | `src/storage/knowledge_graph_postgres.py` + `src/db/mixins/knowledge_graph.py` (provenance-chain query path; identify exact site during impl) | Aggregations of "lineage-attributed activity" exclude `provisional_lineage=true` by default; explicit query opt-in shows them |
 | R3 role baselines | **Deferred — no in-process consumer exists today** (3-agent review 2026-05-04 confirmed: `audit.r1_score_audit` is write-only; no aggregator queries it; live runtime has 2 rows / 0 confirmed lineages). Provisional exclusion is a SQL query-time discipline for operator-side calibration analysis (the `seeded → earned` flip per v3.3-C is operator-driven, not automatic — building a runtime aggregator that fires on the hot path would violate that invariant). When the in-process or operator-tool reader lands, signature should be `get_r1_plausibility_distribution_by_class(exclude_provisional=True, *, window_days=180)` joining `audit.r1_score_audit` against `core.identities` and filtering on `provisional_lineage = FALSE`. | Bind when the reader lands; the spec contract is that `exclude_provisional` defaults to `True` and the reader's caller must opt in to seeing provisional rows. |
 | R2 honest memory | (R2 impl row prereq, not in R1's PR — see v3.3-B sequencing) | Exclude provisional from forward-only chain crediting |
-| Dashboard | `unitares-dashboard/` (specific file TBD during impl) | Show "provisional" badge with `provisional_recorded_at` |
+| Dashboard | `dashboard/` (specific file TBD during impl) | Show "provisional" badge with `provisional_recorded_at` |
 
 Migration + first three consumers shipped in the R1 implementation row (PRs #306/#309/#314/#320/#321/#324). The R3 row was originally framed as a fourth in-PR consumer; review pass 2026-05-04 (architect + reviewer + live verification) found the named consumer site does not exist in code and that constructing one would violate v3.3-C's "calibration is operator-driven, not automatic" invariant. R3 row deferred per the table above; PR 4b folded into this doc-correction edit. Dashboard patch may ship in a follow-up if scoping demands it (note: dashboard panel changes follow file-allowlist conventions). R2 consumer patch lives in R2's own implementation PR.
 
@@ -426,8 +426,8 @@ This is the minimum honest move: future calibration analyses operate on the part
 
 The following are not normative changes to the spec but explicit constraints the implementation row must follow. Naming them here so they are not left to implementor judgment.
 
-1. **C4 — empty-dim handling.** `_dtw_similarity` (at `src/trajectory_identity.py:205`, see v3.3-I for line correction) returns 0.0 on empty input via `_dtw_distance` returning `float("inf")`. The implementation MUST short-circuit at the caller: per-dimension absence (empty list from `reconstruct_eisv_series`) excludes that dimension from the average rather than scoring 0.0. Test plan must include a synthetic case where parent has all four dims, successor has only E (S/I/V missing on successor side) — should average over E only, with S/I/V named in `reasons`.
-2. **C5 — function placement.** `score_trajectory_continuity` is a module-level async function (not a backend method). It internally awaits `loop.run_in_executor(None, _score_sync, ...)` where `_score_sync` calls `reconstruct_eisv_series` (which IS the DB-touching helper, registered as a backend method per the v3.2-E correction). The conftest stub list narrows: only `mock_backend.reconstruct_eisv_series` needs registration in `tests/conftest.py:_isolate_db_backend`. `score_trajectory_continuity` itself is mocked at the module level when tests need to.
+1. **C4 — empty-dim handling.** `_dtw_similarity` (in `src/trajectory_identity.py`) returns 0.0 on empty input via `_dtw_distance` returning `float("inf")`. The implementation MUST short-circuit at the caller: per-dimension absence (empty list from `reconstruct_eisv_series`) excludes that dimension from the average rather than scoring 0.0. Test plan must include a synthetic case where parent has all four dims, successor has only E (S/I/V missing on successor side) — should average over E only, with S/I/V named in `reasons`.
+2. **C5 — function placement.** `score_trajectory_continuity` is a module-level async function (not a backend method). As built, it awaits `reconstruct_eisv_series` directly, with no executor hop (that IS the DB-touching helper, an async backend method registered per the v3.2-E correction). The conftest stub list narrows: only `mock_backend.reconstruct_eisv_series` needs registration in `tests/conftest.py:_isolate_db_backend`. `score_trajectory_continuity` itself is mocked at the module level when tests need to.
 3. **A4 — join key.** Already specified in v3.3-A: `score_id` UUID is the explicit join key between public KG node and audit table row. No additional impl-row work; this constraint is informational.
 4. **A6 — lifecycle scope expansion noted.** v3.2's normative additions (`provisional_lineage`, `calibration_status`) create a 2×2 lifecycle state (provisional × calibration_status) on what v3.1 framed as stateless-per-call. v3.3 acknowledges this explicitly. Test coverage in the impl row must include the four cells, not just happy-path single-call regression: `(provisional=false, status=seeded)`, `(provisional=true, status=seeded)`, `(provisional=false, status=earned)`, and crucially the failure-mode cells where `status=calibration_failed` degrades verdicts to `inconclusive` per v3.3-C.
 
@@ -442,9 +442,9 @@ These are mechanical fixes to v3.1/v3.2 prose — no spec impact. Future readers
 | 90-day retention for `audit_events` | 180-day retention for `audit.events`; 90-day applies to `audit.tool_usage` | `drop_old_events_partitions(p_retention_days INTEGER DEFAULT 180)` |
 | `unitares/config/governance_config.py` | `config/governance_config.py` (live import: `from config.governance_config import GovernanceConfig`) | live import path verified |
 | `governance_core/knowledge_graph.py` (does not exist) | `src/storage/knowledge_graph_postgres.py` + `src/db/mixins/knowledge_graph.py` | repo scan |
-| `_dtw_similarity` at line 198 | line 205 | `src/trajectory_identity.py:205` |
-| `record_agent_state` at line 33 | def at line 17; epoch arg at line 39 | `src/db/mixins/state.py:17,39` |
-| `_write_entry` at lines 431-439 | def at line 515; fire-and-forget docstring at line 541 | `src/audit_log.py:515,541` |
+| `_dtw_similarity` at line 198 | `_dtw_similarity` in `src/trajectory_identity.py` (find by name; lines have moved) | `src/trajectory_identity.py` |
+| `record_agent_state` at line 33 | `record_agent_state` in `src/db/mixins/state.py` (stamps `epoch` in its INSERT; find by name) | `src/db/mixins/state.py` |
+| `_write_entry` at lines 431-439 | `_write_entry` in `src/audit_log.py`, with the fire-and-forget docstring (find by name) | `src/audit_log.py` |
 
 **KG upsert primitive — flag refuted, not folded as forcing.** v3.2-D's dedupe-by-pair claim was challenged by the code-reviewer review pass as requiring a MERGE primitive that "doesn't exist." Live verification ground-truthed this: `kg_add_discovery` (`src/db/mixins/knowledge_graph.py`), the write the `knowledge_graph_postgres` store delegates to, already has `ON CONFLICT (id) DO UPDATE SET`. The dedupe-by-pair pattern is feasible against the existing write path; v3.2-D stands as specified.
 
@@ -460,7 +460,7 @@ These are mechanical fixes to v3.1/v3.2 prose — no spec impact. Future readers
 
 **Four flags converted to explicit impl-row constraints** (A4 join key, A6 lifecycle scope, C4 empty-dim skip, C5 function placement).
 
-**One flag refuted by live verification** (KG MERGE primitive — exists at `src/storage/knowledge_graph_postgres.py:82`).
+**One flag refuted by live verification** (KG upsert primitive — `kg_add_discovery` in `src/db/mixins/knowledge_graph.py` has `ON CONFLICT (id) DO UPDATE`).
 
 **Eight doc-text bugs corrected** (v3.3-I table).
 

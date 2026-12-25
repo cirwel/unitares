@@ -1043,12 +1043,12 @@ def test_a_valid_attestation_with_a_unicode_verifier_is_reviewed_not_carried(car
 
 def test_the_held_check_names_the_waiver_route_when_no_family_is_left():
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
-                                     {"anthropic"}, {"google", "openai"})
+                                     {"anthropic"}, {"google", "openai", "zhipu"})
     assert "no family outside the authors is left" in desc
     assert "waiver with a line allowance" in desc and "none of the gate's own files" in desc
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
                                      {"anthropic"}, {"openai"})
-    assert "eligible to review: google" in desc and "waiver" not in desc
+    assert "eligible to review: google, zhipu" in desc and "waiver" not in desc
 
 
 def test_the_carry_walks_through_several_base_merges(carry_repo):
@@ -5404,6 +5404,7 @@ def test_agy_named_records_and_two_family_names():
     assert rg.record_family(rec("agy")) is None
     assert rg.record_family(rec("antigravity-review", "claude-sonnet-4-6")) == "anthropic"
     assert rg.reviewer_family("claude-then-gpt") is None
+    assert rg.reviewer_family("glm-then-gpt") is None
     assert rg.reviewer_family("ollama:gemma4:latest") == "google"  # lineage for author exclusion
 
 
@@ -7629,9 +7630,9 @@ def test_a_waiver_is_bound_to_the_authorship_it_was_granted_against():
 
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
     held = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"anthropic"},
-                                  {"google", "openai"})
+                                  {"google", "openai", "zhipu"})
     assert held[0] == "action_required"
-    assert "authors: google, openai" in held[1] and "needs an operator decision" in held[1]
+    assert "authors: google, openai, zhipu" in held[1] and "needs an operator decision" in held[1]
     # It says which decision (operator ruling 2026-11-20: two successors on
     # #3222 read "operator decision" as "no route exists"), in words only:
     # nothing here can be pasted and run.
@@ -7709,12 +7710,32 @@ def test_local_suggestions_skip_author_families_under_the_cleared_model_override
     assert "--reviewer antigravity" in out and "--reviewer claude" not in out
 
 
+def test_a_recorded_glm_review_supplies_its_own_family():
+    assert rg.reviewer_family("glm-5.3") == rg.reviewer_family("z-ai/glm-5.3") == "zhipu"
+    assert rg.reviewer_family("GLM-council") == "zhipu"
+    # Whole tokens only, and a name carrying two families still says none.
+    assert rg.reviewer_family("glmnet-review") is None
+    assert rg._review_credit("glm-5.3", "") == "zhipu"
+    assert rg._review_credit("local-glm-5.3", "") is None
+    key = "a" * 64
+    glm = full_record(key, "CLEAN", 0, False, "glm-5.3")
+    assert rg.record_family(glm) == "zhipu"
+    assert rg.passing_families([_comment(glm)], key) == {"zhipu"}
+    assert rg.second_family_check("success", "clean", _PATHS, {"openai", "zhipu"},
+                                  {"anthropic"}) == ("success", "clean")
+    # GLM cannot approve what a GLM model wrote, or stand in for the other family.
+    sig = "Model: z-ai/glm-5.3\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    assert rg.signature_author_families(sig) == {"zhipu"}
+    for families, authors in (({"openai", "zhipu"}, {"zhipu"}), ({"zhipu"}, {"anthropic"})):
+        assert rg.second_family_check("success", "clean", _PATHS, families, authors)[0] == "action_required"
+
+
 def test_independent_and_eligible_families_exclude_authors_and_fail_closed_when_unknown():
     assert rg.independent_families({"anthropic", "openai"}, {"anthropic"}) == {"openai"}
     assert rg.independent_families({"anthropic", "openai", "google"}, {"anthropic", "openai"}) == {"google"}
     assert rg.independent_families({"openai", "google"}, set()) == set()
     assert rg.eligible_families(set(), set()) == []
-    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["google"]
+    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["google", "zhipu"]
 
 
 def test_second_family_check_excludes_author_families_and_fails_closed_on_unknown_authors():
@@ -7722,7 +7743,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert held[0] == "action_required"
     assert "have: openai" in held[1]
     assert "excluded author family: anthropic" in held[1]
-    assert "eligible to review: google" in held[1]
+    assert "eligible to review: google, zhipu" in held[1]
 
     assert rg.second_family_check(
         "success", "clean", _PATHS, {"anthropic", "openai", "google"}, {"anthropic"}
@@ -7738,7 +7759,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert handover[0] == "action_required"
     assert "have: google" in handover[1]
     assert "excluded author family: anthropic" in handover[1]
-    assert "no family outside the authors is left" in handover[1]
+    assert "eligible to review: zhipu" in handover[1]
 
 
 def test_apply_waiver_reports_only_independent_reviewed_families():

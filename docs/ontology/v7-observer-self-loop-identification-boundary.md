@@ -42,7 +42,7 @@ regime label change
   → _regime_instability(regime_history)      src/behavioral_sensor.py
   → 0.35 weight in S                          raw = 0.40·drift + 0.35·regime + 0.25·cd
   → EISV → risk_score → verdict
-  → pause path emits the Y events             src/agent_loop_detection.py (~438)
+  → pause path emits the Y events             src/agent_loop_detection.py (circuit_breaker_trip broadcast)
 ```
 
 X is one input to a nonlinear, thresholded, stateful pipeline that may produce
@@ -90,8 +90,9 @@ trajectory-identity paper's §6.5 pilot). Escaping circularity does not confer
 statistical power. This is the v7.1/v8 empirical seed, not a v7 section.
 
 The repo has already named the general requirement as **Invariant 4** in
-`eisv-stage0-bridge-b-label-routing.md`: every anchor exogenous, never the loop
-validating its own trajectory. The v7 question as registered violates it.
+[`eisv-stage0-bridge-b-label-routing.md`](../proposals/active/eisv-stage0-bridge-b-label-routing.md):
+every anchor exogenous, never the loop validating its own trajectory. The v7
+question as registered violates it.
 
 ## 5. The v7 framing
 
@@ -125,7 +126,7 @@ read that way.
 - Not a negative empirical association. The proposed regression was not run and
   could not serve as external validation; that is `UNIDENTIFIED`, not
   `REFUTED`.
-- Not a reopening of outcome-grounding. The pre-registered 2026-12-01 stop-rule
+- Not a reopening of outcome-grounding. The pre-registered stop-rule
   read (#1425) governs a different question (AUC vs previous-outcome baseline)
   and is untouched by this. No ad-hoc probe reruns.
 - Not "the corpus unblocked v7." More endogenous volume does not repair the
