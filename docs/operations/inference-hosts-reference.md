@@ -94,7 +94,8 @@ an unknown or duplicate field, an unknown family or job, a job naming an
 undeclared host, something that looks like a credential) makes every job it would
 configure refuse with the line or field at fault. The server does not fall back
 to the defaults, because that could re-enable a host the operator switched off.
-For the same reason `hf:router` is refused; the local endpoint still answers.
+For the same reason `hf:router`, and a configured endpoint that is not local, are
+refused; a local endpoint still answers.
 The doctor's `inference_hosts_file` check prints what loaded.
 
 The file is re-read when it changes. The reviewer's launch profile is an
