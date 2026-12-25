@@ -190,6 +190,154 @@ def get_continuity_secret() -> Optional[bytes]:
     return _get_continuity_secret()
 
 
+_SID_KEY_DOMAIN = b"unitares.token.sid.v1"
+_SID_AAD = b"unitares.continuity_token.esid"
+_SID_NONCE_BYTES = 12
+
+
+def _sid_key(secret: bytes) -> bytes:
+    return hmac.new(secret, _SID_KEY_DOMAIN, hashlib.sha256).digest()
+
+
+def _seal_sid(secret: bytes, client_session_id: str) -> str:
+    """Encrypt a session id for a token payload (AES-256-GCM, key from the
+    continuity secret). The token's payload is only base64, so a plaintext
+    ``sid`` let anyone holding a token, expired or not, read the keyed
+    session id out of it and present that id directly, which never expires.
+    Rotating the continuity key rotates this key with it."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce = secrets.token_bytes(_SID_NONCE_BYTES)
+    sealed = AESGCM(_sid_key(secret)).encrypt(nonce, client_session_id.encode(), _SID_AAD)
+    return _b64url_encode(nonce + sealed)
+
+
+def _open_sid(secret: bytes, esid: object) -> Optional[str]:
+    """The session id sealed by ``_seal_sid``, or None if absent or invalid."""
+    if not esid or not isinstance(esid, str):
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        raw = _b64url_decode(esid)
+        nonce, sealed = raw[:_SID_NONCE_BYTES], raw[_SID_NONCE_BYTES:]
+        if len(nonce) != _SID_NONCE_BYTES or not sealed:
+            return None
+        return AESGCM(_sid_key(secret)).decrypt(nonce, sealed, _SID_AAD).decode()
+    except Exception:
+        return None
+
+
+EXPIRED_TOKENS_ENV = "UNITARES_EXPIRED_TOKENS"
+_EXPIRED_TOKEN_MODES = ("log", "refuse")
+_warned_bad_expired_mode = False
+
+
+def expired_token_mode() -> str:
+    """``UNITARES_EXPIRED_TOKENS``: ``log`` (default) or ``refuse``.
+
+    ``log`` keeps today's behaviour for a token whose ``exp`` has passed and
+    logs ``[EXPIRED_TOKEN]`` for each one, so the operator can see who still
+    presents one before switching. ``refuse`` makes an expired token prove
+    nothing at any route that reads an agent from a token
+    (``proven_token_agent_uuid``). Any other value is read as ``refuse``.
+    """
+    global _warned_bad_expired_mode
+    raw = os.environ.get(EXPIRED_TOKENS_ENV, "log").strip().lower() or "log"
+    if raw in _EXPIRED_TOKEN_MODES:
+        return raw
+    if not _warned_bad_expired_mode:
+        _warned_bad_expired_mode = True
+        logger.warning(
+            "[EXPIRED_TOKEN] %s=%r is not log or refuse; treating it as refuse",
+            EXPIRED_TOKENS_ENV, raw,
+        )
+    return "refuse"
+
+
+def token_is_expired(token: object, *, now: Optional[int] = None) -> Optional[bool]:
+    """True/False for a token that verifies; None for one that does not."""
+    if not token or not isinstance(token, str):
+        return None
+    try:
+        payload = _decode_token_payload(token)
+    except Exception:
+        return None
+    if payload is None:
+        return None
+    return _payload_expired(payload, now=now)
+
+
+def _payload_expired(payload: Dict[str, Any], *, now: Optional[int] = None) -> bool:
+    current = int(time.time()) if now is None else int(now)
+    exp = _token_exp_claim(payload, current)
+    return exp is None or exp + _CLOCK_SKEW_TOLERANCE < current
+
+
+EXPIRED_TOKEN_REFUSAL_REASON = "continuity_token_expired"
+EXPIRED_TOKEN_REFUSAL_MESSAGE = (
+    "continuity_token has expired, so it no longer proves this agent_uuid. "
+    "Resume with your saved client_session_id: "
+    "identity(resume=true, client_session_id=<saved id>), without agent_uuid "
+    "or continuity_token. Then store the fresh continuity_token it returns."
+)
+EXPIRED_TOKEN_REFUSAL_HINT = (
+    "Tokens last one hour. Keep the client_session_id from onboard in the "
+    "anchor and resume by it after a gap."
+)
+
+
+def token_expired_for_agent(token: object, agent_uuid: object) -> bool:
+    """True when ``token`` verifies, names ``agent_uuid`` and has expired:
+    the case a PATH 0 refusal should name as ``continuity_token_expired``."""
+    if not token or not agent_uuid:
+        return False
+    try:
+        payload = _decode_token_payload(str(token))
+    except Exception:
+        return False
+    if payload is None or payload.get("aid") != agent_uuid:
+        return False
+    return _payload_expired(payload)
+
+
+def proven_token_agent_uuid(token: object, *, route: str) -> Optional[str]:
+    """The agent a continuity token proves, under the one freshness rule.
+
+    Every route that binds a session or vouches for an agent from a token's
+    ``aid`` reads it through here, so the token's lifetime means the same
+    thing everywhere. A token that does not verify proves nothing. One that
+    verifies but has expired (or has an unreadable ``exp``) proves its agent
+    in ``log`` mode, with an ``[EXPIRED_TOKEN]`` line naming ``route``, and
+    proves nothing in ``refuse`` mode. ``extract_token_agent_uuid`` stays the
+    expiry-blind primitive for telemetry and for callers that check freshness
+    themselves (``recertify_strong_tier``).
+    """
+    if not token:
+        return None
+    # One decode for both the agent and the expiry, so the two cannot
+    # disagree: a second verification that failed would read as "not
+    # expired" and let the token through in refuse mode.
+    try:
+        payload = _decode_token_payload(str(token))
+    except Exception:
+        return None
+    if payload is None:
+        return None
+    aid = payload.get("aid")
+    if not aid or not isinstance(aid, str):
+        return None
+    if not _payload_expired(payload):
+        return aid
+    mode = expired_token_mode()
+    logger.warning(
+        "[EXPIRED_TOKEN] route=%s agent=%s... mode=%s: an expired continuity_token "
+        "named this agent%s",
+        route, aid[:8], mode, "; refused" if mode == "refuse" else "; still accepted",
+    )
+    return None if mode == "refuse" else aid
+
+
 def create_continuity_token(
     agent_uuid: str,
     client_session_id: str,
@@ -212,7 +360,11 @@ def create_continuity_token(
     payload = {
         "v": 1,
         "opv": _OWNERSHIP_PROOF_VERSION,  # S1-a: forward-compat ownership-proof schema version
-        "sid": str(client_session_id),
+        # The session id is sealed, not readable: an expired token must not
+        # hand its holder a session id that outlives the token (see
+        # ``_seal_sid``). Only this server can open it, and only through
+        # ``resolve_continuity_token``, which checks ``exp`` first.
+        "esid": _seal_sid(secret, str(client_session_id)),
         "aid": str(agent_uuid),
         "mf": _normalize_pin_model_type(model_type),
         "ch": _normalize_pin_client_hint(client_hint),
@@ -318,13 +470,11 @@ def continuity_token_freshness(
 ) -> Optional[Dict[str, Any]]:
     """Report a signature-verified token's age and expiry, without enforcing it.
 
-    Observation only. PATH 0 accepts an expired token as ownership proof
-    (``extract_token_agent_uuid``, PR #42), which predates S1's 1h rolling
-    TTL and S1-c's retirement of cross-process resume. Before anyone decides
-    whether PATH 0 should refuse expired tokens, the fleet needs a count of
-    who presents them; this helper feeds that count and tells the caller.
-    It is deliberately separate from ``extract_token_agent_uuid`` (whose
-    contract says not to tighten it) and never changes acceptance.
+    Observation only. Whether PATH 0 accepts an expired token as ownership
+    proof is decided by ``proven_token_agent_uuid`` and
+    ``UNITARES_EXPIRED_TOKENS`` (``log`` accepts and logs it, ``refuse``
+    refuses it). This helper feeds the count of who presents expired tokens
+    and tells the caller; it never changes acceptance.
 
     Returns None when the token does not verify. ``expired`` applies the same
     clock-skew tolerance ``resolve_continuity_token`` uses, and, like it,
@@ -354,24 +504,16 @@ def continuity_token_freshness(
 def extract_token_agent_uuid(token: str) -> Optional[str]:
     """Extract agent UUID from a continuity token after signature verification.
 
-    Unlike resolve_continuity_token, this does NOT check expiry — an expired
-    token still proves identity. Used for direct agent lookup when session
-    bindings have expired but the agent still exists.
-
-    Rationale (PR #42 Part C): a resident whose process has been idle 30+ days
-    should still be able to resume with their stale token, since re-onboarding
-    would fork identity and lose continuity. Signature verification alone is
-    sufficient proof of ownership for this path — freshness is not required.
-
-    If a future caller needs true freshness, add a separate
-    `verify_token_fresh(token)` rather than tightening this function. Callers
-    that rely on resume-after-long-idle will regress silently if `exp` starts
-    being enforced here.
+    This does NOT check expiry: it only reads which agent a verified token
+    names. It is not a proof of ownership on its own. Every route that binds
+    or resumes an agent from a token reads it through
+    ``proven_token_agent_uuid``, which applies the one freshness rule
+    (``UNITARES_EXPIRED_TOKENS``: ``log`` accepts and logs an expired token,
+    ``refuse`` refuses it). The remaining callers check freshness first,
+    with ``resolve_continuity_token``, and use this only to read the ``aid``.
 
     Routes through `_decode_token_payload` (like `extract_token_iat`/`_exp`) so
-    the HMAC/version/decode verify lives in exactly one place — and, per that
-    helper's contract, expiry is NOT checked here (the resume-after-idle
-    invariant above is preserved).
+    the HMAC/version/decode verify lives in exactly one place.
     """
     payload = _decode_token_payload(token)
     if payload is None:
@@ -385,11 +527,10 @@ def extract_token_agent_uuid(token: str) -> Optional[str]:
 def extract_token_agent_uuid_safe(token: object) -> Optional[str]:
     """Best-effort `extract_token_agent_uuid`: None for falsy or invalid input.
 
-    The MCP dispatch middleware (identity_step) and the REST prebind path
-    (http_api._resolve_http_bound_agent) both need "token → agent UUID, or
-    None" without exception handling at the call site. Single-sourced here
-    so the str() coercion and swallow-everything posture cannot drift
-    between transports.
+    Expiry-blind like ``extract_token_agent_uuid``. Binding routes do not use
+    it: they read a token's agent through ``proven_token_agent_uuid``. Its
+    callers check freshness first and need only "token → agent UUID, or
+    None" without exception handling at the call site.
     """
     if not token:
         return None
@@ -434,7 +575,12 @@ def resolve_continuity_token(
         if exp is None or exp + _CLOCK_SKEW_TOLERANCE < current:
             return None
 
-        sid = payload.get("sid")
+        sid = _open_sid(secret, payload.get("esid"))
+        if sid is None:
+            # A token minted before session ids were sealed. It still has to
+            # be unexpired (checked above), so this branch closes by itself
+            # one TTL after deploy.
+            sid = payload.get("sid")
         if not sid or not isinstance(sid, str):
             return None
 
