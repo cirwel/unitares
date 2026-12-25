@@ -848,3 +848,14 @@ def test_windows_is_told_what_to_do(monkeypatch, capsys):
     monkeypatch.setattr(local_install, "fcntl", None)
     assert local_install.cli_main([]) == 1
     assert "WSL" in capsys.readouterr().err
+
+
+def test_help_lists_the_commands_a_user_can_type(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        local_install.cli_main(["--help"])
+
+    assert exit_info.value.code == 0
+    text = capsys.readouterr().out
+    assert "{status,stop}" in text
+    assert "stop the server and keep your data" in " ".join(text.split())
+    assert "serve" not in text.replace(",", " ").replace("{", " ").replace("}", " ").split()

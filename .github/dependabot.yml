@@ -87,6 +87,7 @@ updates:
       - "/elixir/agent_orchestrator"
       - "/elixir/dialectic_live"
       - "/elixir/lease_plane"
+      - "/elixir/portal"
       - "/elixir/sentinel"
       - "/elixir/wave3a_handlers"
     schedule:

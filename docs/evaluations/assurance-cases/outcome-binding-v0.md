@@ -141,7 +141,8 @@ cases.
 
 ## 6. Known limits
 
-- **L1: calibration can be delivered zero times (#2247, open).** When a commit
+- **L1: calibration can be delivered zero times (#2247, open at the
+  frozen revision; closed 2026-11-01 by #3155).** When a commit
   is ambiguous, the outcome can persist while calibration is not delivered. The
   claim is scoped so that this is a disclosed limit and not a counterexample.
   The pinned test above reproduces it; how often it happens in production is
@@ -202,5 +203,5 @@ python -m pytest -ra \
 
 - An independent re-run and review of this case.
 - Measuring L1's frequency before anyone decides whether to fix #2247 or keep
-  it disclosed.
+  it disclosed (decided since: #2247 was fixed by #3155, merged 2026-11-01).
 - A separate case for orchestrator spawn idempotency, if wanted.
