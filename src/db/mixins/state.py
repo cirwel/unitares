@@ -1447,7 +1447,9 @@ async def fetch_agent_history_rows(
                          OR measurement_source IS DISTINCT FROM previous_measurement_source)
                     THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS source_run,
                 sum(CASE WHEN rn > first_requested_rn
-                    AND instrument_id IS DISTINCT FROM previous_instrument_id
+                    AND instrument_id IS NOT NULL
+                    AND previous_instrument_id IS NOT NULL
+                    AND instrument_id <> previous_instrument_id
                     THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS instrument_run,
                 sum(CASE WHEN rn > first_requested_rn
                     AND primary_source = 'behavioral'

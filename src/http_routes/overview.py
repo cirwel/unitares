@@ -432,6 +432,10 @@ def _recorded_source_name(value) -> bool:
     return isinstance(value, str) and bool(value) and value not in ("unknown", "unknown_legacy")
 
 
+def _recorded_instrument_id(value) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
 def _has_recorded_source(point: dict | None) -> bool:
     """True only when ``point`` carries a recorded telemetry envelope source, not a legacy inference."""
     if not isinstance(point, dict):
@@ -539,15 +543,17 @@ def _transition_inflection_between(
             "to": f"{curr_primary}/{curr_meas}",
         }
 
+    prev_inst = prev_point.get("instrument_id")
+    curr_inst = curr_point.get("instrument_id")
     if (
-        "instrument_id" in prev_point
-        and "instrument_id" in curr_point
-        and prev_point.get("instrument_id") != curr_point.get("instrument_id")
+        _recorded_instrument_id(prev_inst)
+        and _recorded_instrument_id(curr_inst)
+        and prev_inst != curr_inst
     ):
         causes.append("instrument_change")
         detail["instrument_change"] = {
-            "from": prev_point.get("instrument_id"),
-            "to": curr_point.get("instrument_id"),
+            "from": prev_inst,
+            "to": curr_inst,
         }
 
     curr_terms = curr_tel.get("active_terms")
@@ -633,6 +639,10 @@ def _resolve_inflection_predecessor(
             gap_causes, gap_detail = _transition_inflection_between(
                 prev_returned_point, obs_prev
             )
+            both_sources_recorded = (
+                _has_recorded_source(prev_returned_point)
+                and _has_recorded_source(obs_prev)
+            )
             prev_src_run = prev_ret_d.get("source_run")
             obs_prev_src_run = curr_d.get("prev_obs_source_run")
             if (
@@ -641,7 +651,11 @@ def _resolve_inflection_predecessor(
                 and isinstance(obs_prev_src_run, int)
                 and obs_prev_src_run > prev_src_run
             ):
-                gap_causes.append("source_excursion")
+                gap_causes.append(
+                    "source_excursion"
+                    if both_sources_recorded
+                    else "unplotted_source_transition"
+                )
                 gap_detail["source_transitions"] = obs_prev_src_run - prev_src_run
 
             prev_inst_run = prev_ret_d.get("instrument_run")
@@ -652,7 +666,15 @@ def _resolve_inflection_predecessor(
                 and isinstance(obs_prev_inst_run, int)
                 and obs_prev_inst_run > prev_inst_run
             ):
-                gap_causes.append("instrument_excursion")
+                both_inst_recorded = (
+                    _recorded_instrument_id(prev_returned_point.get("instrument_id"))
+                    and _recorded_instrument_id(obs_prev.get("instrument_id"))
+                )
+                gap_causes.append(
+                    "instrument_excursion"
+                    if both_inst_recorded
+                    else "unplotted_instrument_transition"
+                )
                 gap_detail["instrument_transitions"] = obs_prev_inst_run - prev_inst_run
 
             prev_comp_run = prev_ret_d.get("composition_run")
@@ -663,7 +685,18 @@ def _resolve_inflection_predecessor(
                 and isinstance(obs_prev_comp_run, int)
                 and obs_prev_comp_run > prev_comp_run
             ):
-                gap_causes.append("composition_excursion")
+                prev_terms = (prev_returned_point.get("telemetry") or {}).get("active_terms")
+                obs_prev_terms = (obs_prev.get("telemetry") or {}).get("active_terms")
+                both_terms_recorded = (
+                    both_sources_recorded
+                    and isinstance(prev_terms, dict)
+                    and isinstance(obs_prev_terms, dict)
+                )
+                gap_causes.append(
+                    "composition_excursion"
+                    if both_terms_recorded
+                    else "unplotted_composition_transition"
+                )
                 gap_detail["composition_transitions"] = obs_prev_comp_run - prev_comp_run
 
             if gap_causes:

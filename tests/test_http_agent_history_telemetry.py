@@ -1168,8 +1168,10 @@ async def test_pending_restore_confidence_unrecorded_legacy_sources_and_plotted_
     r_pts = recent["points"]
     # Bare legacy row 1 has unrecorded source -> NOT tagged ode_prior.
     assert "ode_prior" not in r_pts[0]["inflection"]["causes"]
-    # Legacy row 2 -> enveloped row 3: no false source_switch; row 3 reconstructs pending-restore stated confidence!
+    # Legacy row 2 (unstamped) -> enveloped row 3 (era-v1): no false source_switch AND no
+    # false instrument_change from unstamped None -> era-v1; row 3 reconstructs pending-restore confidence!
     assert "source_switch" not in r_pts[2]["inflection"]["causes"]
+    assert "instrument_change" not in r_pts[2]["inflection"]["causes"]
     assert r_pts[2]["stated_confidence"] == {
         "value": 0.82,
         "source": "stated",
@@ -1183,10 +1185,47 @@ async def test_pending_restore_confidence_unrecorded_legacy_sources_and_plotted_
     assert "composition_shift" in r_pts[3]["inflection"]["causes"]
     assert r_pts[3]["inflection"]["dropped_terms"] == {"E": ["outcome_success"]}
 
-    # 2) Decimated mode='all', limit=2 (plots rns 1, 2, 4; skips enveloped rn=3 after legacy rn=2):
-    dec = await _query_fixture_history(fixtures, mode="all", limit=2)
-    d_pts = dec["points"]
-    assert len(d_pts) == 3  # rns 1, 2, 4
-    gap = d_pts[2].get("sampled_interval_inflection") or {}
-    assert "source_excursion" not in (gap.get("causes") or [])
-    assert "source_switch" not in (gap.get("causes") or [])
+    # 2) Decimated mode='all', limit=2 over 7 rows where rn=3 is legacy un-enveloped and
+    # skipped rows rn=4 (enveloped ode_fallback) and rn=5 (enveloped behavioral) transition
+    # before plotted rn=6: must report unplotted_source_transition, NOT source_excursion!
+    ode_env = build_eisv_telemetry_envelope(
+        metrics={"E": 0.70, "I": 0.80, "S": 0.20, "V": -0.02, "primary_eisv_source": "ode_fallback"},
+        behavioral_snapshot=None,
+        submitted_sensor=None,
+        submitted_source=None,
+        derivation={"kind": "ode_fallback", "missing_inputs": []},
+        policy_evaluation={"action": "proceed", "sub_action": "approve"},
+        enforcement={"requested": False, "applied": False},
+    )
+    seven_mixed = [
+        fixtures[0],  # rn=1 (plotted): legacy
+        fixtures[1],  # rn=2 (skipped): legacy
+        fixtures[1],  # rn=3 (plotted): legacy (unrecorded source & active_terms=None)
+        {             # rn=4 (skipped): enveloped ode_fallback
+            **fixtures[2],
+            "state_id": 4,
+            "recorded_at": (t0 + timedelta(minutes=4)).isoformat(),
+            "state_json": {"E": 0.70, "eisv_telemetry": ode_env},
+        },
+        {             # rn=5 (skipped): enveloped behavioral (source transition rn=4 -> rn=5!)
+            **fixtures[2],
+            "state_id": 5,
+            "recorded_at": (t0 + timedelta(minutes=5)).isoformat(),
+        },
+        {             # rn=6 (plotted): enveloped behavioral
+            **fixtures[3],
+            "state_id": 6,
+            "recorded_at": (t0 + timedelta(minutes=6)).isoformat(),
+        },
+        {             # rn=7 (plotted): enveloped behavioral
+            **fixtures[3],
+            "state_id": 7,
+            "recorded_at": (t0 + timedelta(minutes=7)).isoformat(),
+        },
+    ]
+    dec_mixed = await _query_fixture_history(seven_mixed, mode="all", limit=2)
+    dm_pts = dec_mixed["points"]
+    assert len(dm_pts) == 4  # rns 1, 3, 6, 7
+    gap_mixed = dm_pts[2]["sampled_interval_inflection"]
+    assert "source_excursion" not in gap_mixed["causes"]
+    assert "unplotted_source_transition" in gap_mixed["causes"]
