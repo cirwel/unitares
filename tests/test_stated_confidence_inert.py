@@ -123,6 +123,35 @@ def test_stating_a_confidence_changes_no_estimator_output(monkeypatch, estimator
         assert a == b, f"check-in {i + 1} differs when a confidence is stated ({pattern})"
 
 
+def test_the_comparison_covers_trajectory_validation_and_calibration(monkeypatch, estimator):
+    """The equality above is not vacuous for the retrospective step.
+
+    The driver's injected clock moves `src.monitor_calibration`'s monotonic
+    time, so trajectory validation runs between check-ins. A statement still
+    leaves a row in the self-relative `trajectory` channel of the calibration
+    record. That channel is reporting only: the strategic bins the estimator
+    reads for its calibration penalty, and the aggregate tactical bins the
+    drift fallback reads, get nothing from it.
+    """
+    from src.calibration import calibration_checker
+
+    monkeypatch.setenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, "1")
+    calibration_checker.tactical_bin_stats_by_channel.clear()
+    omitted, _, _ = _run("inert-probe", lambda i: None)
+    assert sum(o["trajectory_validation"] is not None for o in omitted) >= CHECKINS - 2
+    assert not calibration_checker.tactical_bin_stats_by_channel.get("trajectory")
+
+    stated, _, _ = _run("inert-probe", STATED_PATTERNS["0.80_then_0.30"])
+    assert [o["trajectory_validation"] for o in stated] == [
+        o["trajectory_validation"] for o in omitted
+    ]
+    channel = calibration_checker.tactical_bin_stats_by_channel.get("trajectory") or {}
+    assert sum(row["count"] for row in channel.values()) > 0
+    assert not any(row["count"] for row in calibration_checker.bin_stats.values())
+    assert not any(row["count"] for row in calibration_checker.tactical_bin_stats.values())
+    calibration_checker.tactical_bin_stats_by_channel.clear()
+
+
 def test_with_the_switch_off_a_moving_statement_still_lowers_phi(monkeypatch, estimator):
     """Today's behaviour is the default: the switch is what removes it."""
     monkeypatch.delenv(STATED_CONFIDENCE_ESTIMATOR_INERT_ENV, raising=False)
