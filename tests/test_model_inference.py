@@ -2290,6 +2290,7 @@ class TestHostsFileSwitch:
         sock.connect_ex.return_value = 0 if ollama_up else 1
         with patch("src.mcp_handlers.support.model_inference.OPENAI_AVAILABLE", True), \
              patch("src.mcp_handlers.support.model_inference.OpenAI", return_value=client), \
+             patch("src.mcp_handlers.support.inference_registry.served_models", return_value=None), \
              patch("socket.socket", return_value=sock):
             from src.mcp_handlers.support.model_inference import handle_call_model
             result = await handle_call_model({"prompt": "Hello", **arguments})
@@ -2342,6 +2343,20 @@ class TestHostsFileSwitch:
         assert parsed["success"] is True
         assert parsed["routed_via"] == "huggingface"
 
+    def test_a_switched_off_local_host_is_not_contacted(self, hosts_file):
+        """Discovery must not probe it or list its models."""
+        from src.mcp_handlers.support import inference_registry as registry
+
+        hosts_file(self.OFF_LOCAL)
+        with patch.object(registry, "_probe_ollama_socket") as probe, \
+             patch.object(registry, "served_models") as served:
+            host = registry.get_inference_host("ollama:local")
+            registry.list_inference_hosts()
+        probe.assert_not_called()
+        served.assert_not_called()
+        assert host["available"] is False
+        assert host["models"] == []
+
     def test_discovery_shows_a_stopped_host_as_unavailable(self, hosts_file):
         from src.mcp_handlers.support.inference_registry import get_inference_host
 
@@ -2349,3 +2364,17 @@ class TestHostsFileSwitch:
         host = get_inference_host("hf:router")
         assert host["available"] is False
         assert host["notes"].startswith("Not callable: hf:router is switched off")
+
+    @pytest.mark.asyncio
+    async def test_consult_does_not_ask_a_switched_off_host_for_its_models(self, hosts_file):
+        from src.mcp_handlers.support import consultation
+
+        hosts_file(self.OFF_LOCAL)
+        request = consultation.ConsultRequest(
+            brief="b", requester_uuid="11111111-1111-1111-1111-111111111111", model="gemma4:latest")
+        with patch("src.mcp_handlers.support.model_inference.OPENAI_AVAILABLE", True), \
+             patch.object(consultation, "served_models") as served:
+            outcome = await consultation._run_standard(request, "p", force_local=True)
+        served.assert_not_called()
+        assert outcome.failure.code == "INFERENCE_HOST_UNAVAILABLE"
+        assert "hosts file stops this host" in consultation._recovery_for_upstream(outcome.failure, lane="standard")

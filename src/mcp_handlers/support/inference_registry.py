@@ -258,7 +258,9 @@ def _local_models(configured: str) -> list[str]:
 
 def _static_hosts() -> list[InferenceHost]:
     ollama_model = default_local_model()
-    local_models = _local_models(ollama_model)
+    # A switched-off endpoint is not contacted, not even to learn it is up.
+    local_on = inference_config.host_switched_off("ollama:local") is None
+    local_models = _local_models(ollama_model) if local_on else []
     hf_configured = _hf_token_present()
     hf_cooldown = host_availability.cooldown("hf:router")
     # The record describes the configured endpoint, not the loopback default:
@@ -274,7 +276,7 @@ def _static_hosts() -> list[InferenceHost]:
             # named, a call must pass one explicitly; models is then empty and
             # the notes say so.
             configured=True,
-            available=_ollama_available(),
+            available=local_on and _ollama_available(),
             privacy_class="local" if local_route_is_local else "external",
             cost_class="local_free" if local_route_is_local else "unknown",
             accountability_class="tool_evidence",

@@ -793,8 +793,11 @@ async def _run_standard(
 ) -> InferenceOutcome:
     # Under privacy='local' an endpoint that classifies external is not asked
     # for its model list either: run_model_inference refuses it from the URL
-    # alone, before any request.
-    may_ask = not force_local or classify_endpoint().is_local
+    # alone, before any request. Nor is one the hosts file switched off.
+    may_ask = (
+        (not force_local or classify_endpoint().is_local)
+        and inference_config.host_switched_off("ollama:local") is None
+    )
     if request.model is not None and may_ask:
         # The agent's choice is bounded by what the endpoint serves. When the
         # list cannot be read, the call goes ahead and the endpoint answers.
@@ -1157,6 +1160,11 @@ def _recovery_for_upstream(
             "Choose a model the local endpoint serves"
             + (f" ({', '.join(served)})" if served else "")
             + ", or omit model to use the default."
+        )
+    if failure.details.get("reason") == "stopped_by_hosts_file":
+        return (
+            "The operator's inference hosts file stops this host. Name another "
+            "host, or have the operator change the file."
         )
     if failure.code in {
         "INFERENCE_HOST_NOT_FOUND",
