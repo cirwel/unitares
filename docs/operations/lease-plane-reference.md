@@ -476,7 +476,7 @@ There are two storage modes. Over HTTP the server chooses by scheme (table above
 | Client dies | The lease ends after its TTL | **The lease keeps renewing.** It ends only by release, force-release, accepted handoff, or the plane stopping |
 | `heartbeat_required` | true | false, so `last_heartbeat_at` does not move |
 | Graceful plane stop | Unaffected | Released with `down_local` |
-| Plane crash | Unaffected | The surface stays blocked until the TTL runs out and a running plane's reaper closes the row: up to the TTL plus one 30 s tick |
+| Plane crash | Unaffected | The surface stays blocked until the TTL runs out and a running plane's reaper closes the row: normally up to the TTL plus one 30 s tick, longer if more than 100 leases expired together (100 rows per tick) or the database is slow |
 
 The process death the plane detects is its own `LeaseHolder`'s, not the HTTP
 caller's. The holder writes `down_local` from its own `terminate/2`; the
