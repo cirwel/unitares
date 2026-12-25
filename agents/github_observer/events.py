@@ -490,7 +490,7 @@ _TRIAGE_START_RE = re.compile(rf"^{_CORRECTION_TRIAGE_VERBS}\b", re.IGNORECASE)
 _NEGATED_PASS_RETRACTION = (
     rf"\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,25}}?"
     r"(?:\b(?:did|do|does|has|have|had|could|would|will|can)\s+not"
-    r"|(?:\bdid|\bdo|\bdoes|\bhas|\bhave|\bhad|\bcould|\bwould|\bwon|\bcan)n['\u2019]t"
+    r"|(?:\bdid|\bdo|\bdoes|\bhas|\bhave|\bhad|\bcould|\bwould|\bwo|\bca)n['\u2019]t"
     r"|\bnever)\s+(?:yet\s+)?(?:pass(?:ed)?|succeed(?:ed)?|turn(?:ed)?\s+green)"
     rf"{_INTRANSITIVE_FAILURE_TAIL}"
 )
@@ -902,6 +902,7 @@ def checkin_applies_to_pr(
     other_agent_prs: Collection[int],
     claim_window: timedelta,
     peer_prs_complete: bool = True,
+    pr_number_unique: bool | None = None,
     require_explicit_pr: bool = False,
     pr_created_at: str | None = None,
     pr_end_at: str | None = None,
@@ -932,6 +933,8 @@ def checkin_applies_to_pr(
     if repo_pr_refs:
         return (repo_lower, pr_number) in repo_pr_refs
 
+    num_complete = peer_prs_complete if pr_number_unique is None else pr_number_unique
+
     def _unique_or_single_active(matching_peers: list[Mapping[str, Any]]) -> bool:
         if not any(
             str(p.get("repo") or "").lower() == repo_lower and int(p["pr"]) == pr_number
@@ -939,13 +942,13 @@ def checkin_applies_to_pr(
         ):
             return False
         if len(matching_peers) == 1:
-            return peer_prs_complete
+            return num_complete
         if repo_lower in excerpt.lower():
             repo_named = [
                 p for p in matching_peers if str(p.get("repo") or "").lower() in excerpt.lower()
             ]
             return len(repo_named) == 1 and str(repo_named[0].get("repo") or "").lower() == repo_lower
-        if not peer_prs_complete:
+        if not num_complete:
             return False
         active_matches = [p for p in matching_peers if _peer_active_at(p, checkin_ts, claim_window)]
         return (
@@ -1135,6 +1138,7 @@ def claim_checked_events(
     extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
     extra_agent_prs: Mapping[str, Collection[Mapping[str, Any]]] | None = None,
     peer_prs_complete: bool = True,
+    pr_number_unique: bool | None = None,
     claim_window: timedelta = DEFAULT_CLAIM_WINDOW,
     claim_pattern: re.Pattern[str] = DEFAULT_CLAIM_PATTERN,
     correction_pattern: re.Pattern[str] = DEFAULT_CORRECTION_PATTERN,
@@ -1234,6 +1238,7 @@ def claim_checked_events(
                 other_agent_prs=subject_other_nums,
                 claim_window=claim_window,
                 peer_prs_complete=peer_prs_complete,
+                pr_number_unique=pr_number_unique,
                 require_explicit_pr=(subject_uuid != agent_uuid),
                 pr_created_at=current_pr_summary.get("created_at"),
                 pr_end_at=current_pr_summary.get("end_at"),
@@ -1254,19 +1259,26 @@ def claim_checked_events(
     def _head_superseded_at(sha: str | None, at_ts: datetime) -> bool:
         if not sha:
             return False
+        own_ts = earliest_head_ts.get(sha)
         if sha in sha_rank:
             rank = sha_rank[sha]
-            return any(
+            if any(
                 other_rank > rank
                 and earliest_head_ts.get(other_sha) is not None
                 and earliest_head_ts[other_sha] <= at_ts
                 for other_sha, other_rank in sha_rank.items()
+            ):
+                return True
+            # Also superseded if a newer head started CI at or before ``at_ts``
+            # and was later amended/force-pushed out of ``sha_rank``.
+            return own_ts is not None and any(
+                other_sha not in sha_rank and own_ts < other_ts <= at_ts
+                for other_sha, other_ts in earliest_head_ts.items()
             )
         # ``sha`` is not in the PR's current commit list: it belongs to a
         # force-pushed/amended head kept via GitHub's pull_requests association.
         # Only a commit whose CI started *after* ``sha`` (never an older
         # surviving ancestor commit) can supersede ``sha`` at ``at_ts``.
-        own_ts = earliest_head_ts.get(sha)
         if own_ts is None:
             return False
         return any(

@@ -449,6 +449,7 @@ def collect_pr_events(
     extra_checkins_by_agent: Mapping[str, Iterable[Mapping[str, Any]]] | None = None,
     extra_agent_prs: Mapping[str, Collection[Mapping[str, Any]]] | None = None,
     peer_prs_complete: bool = True,
+    pr_number_unique: bool | None = None,
     settled_claim: Callable[[str], bool] = lambda ckey: False,
     settled_out: set[str] | None = None,
     on_claim_read_error: Callable[[], None] = lambda: None,
@@ -493,6 +494,7 @@ def collect_pr_events(
                 other_agent_prs=other_agent_prs,
                 claim_window=claim_window,
                 peer_prs_complete=peer_prs_complete,
+                pr_number_unique=pr_number_unique,
                 require_explicit_pr=False,
                 pr_created_at=current_pr_summary.get("created_at"),
                 pr_end_at=current_pr_summary.get("end_at"),
@@ -602,15 +604,20 @@ def collect_pr_events(
             prelim_rank[cur_sha] = len(prelim_rank)
 
         def _prelim_superseded(sha: str, at_ts: datetime) -> bool:
+            own_ts = prelim_starts.get(sha)
             if sha in prelim_rank:
                 rk = prelim_rank[sha]
-                return any(
+                if any(
                     other_rk > rk
                     and prelim_starts.get(other_sha) is not None
                     and prelim_starts[other_sha] <= at_ts
                     for other_sha, other_rk in prelim_rank.items()
+                ):
+                    return True
+                return own_ts is not None and any(
+                    other_sha not in prelim_rank and own_ts < other_ts <= at_ts
+                    for other_sha, other_ts in prelim_starts.items()
                 )
-            own_ts = prelim_starts.get(sha)
             return own_ts is not None and any(
                 other_sha != sha and own_ts < other_ts <= at_ts
                 for other_sha, other_ts in prelim_starts.items()
@@ -709,6 +716,7 @@ def collect_pr_events(
             extra_checkins_by_agent=extra_checkins_by_agent,
             extra_agent_prs=extra_agent_prs,
             peer_prs_complete=peer_prs_complete,
+            pr_number_unique=pr_number_unique,
             claim_window=claim_window,
             claim_pattern=claim_pattern,
             correction_pattern=correction_pattern,
@@ -931,6 +939,7 @@ def run_cycle(
         repo_pulls: list[tuple[str, list[dict]]] = []
         prs_by_agent: dict[str, list[dict[str, Any]]] = {}
         seen_agent_pr_keys: set[tuple[str, str, int]] = set()
+        malformed_pr_entries: list[tuple[str, int | None]] = []
         for repo in repos:
             try:
                 pulls = reader.pulls(repo, since)
@@ -951,6 +960,13 @@ def run_cycle(
                         seen_agent_pr_keys.add(dedup_key)
                         prs_by_agent.setdefault(cand_uuid, []).append(summary)
                 except _PR_ERRORS:
+                    bad_num = (
+                        candidate_pr.get("number")
+                        if isinstance(candidate_pr, Mapping)
+                        and type(candidate_pr.get("number")) is int
+                        else None
+                    )
+                    malformed_pr_entries.append((repo.lower(), bad_num))
                     continue
 
         for repo, pulls in repo_pulls:
@@ -1004,7 +1020,16 @@ def run_cycle(
                         agent_prs=agent_pr_list,
                         extra_checkins_by_agent=extra_by_agent or None,
                         extra_agent_prs=extra_prs_by_agent or None,
-                        peer_prs_complete=(counts["repos_failed"] == 0),
+                        peer_prs_complete=(
+                            counts["repos_failed"] == 0 and not malformed_pr_entries
+                        ),
+                        pr_number_unique=(
+                            counts["repos_failed"] == 0
+                            and not any(
+                                m_repo != repo.lower() and (m_num is None or m_num == pr_number)
+                                for m_repo, m_num in malformed_pr_entries
+                            )
+                        ),
                         settled_claim=claims_state.has_settled_claim,
                         settled_out=settled_this_pr,
                         on_claim_read_error=_count_claim_read_error,

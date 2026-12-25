@@ -4426,6 +4426,8 @@ def test_round7_http_500_prose_cancelled_head_settlement_expired_claims_and_nega
     assert ev.is_claim_correction("Added handling for HTTP 500 errors; all tests pass.") is False
     assert ev.is_claim_correction("CI did not pass.") is True
     assert ev.is_claim_correction("Tests didn't pass on the smoke job.") is True
+    assert ev.is_claim_correction("CI can't pass on this branch.") is True
+    assert ev.is_claim_correction("Tests won't pass.") is True
     assert ev.is_claim_correction("Build has not succeeded.") is True
 
     # 2. P2: When Review Gate succeeds on Head A while Tests on Head A is cancelled, an
@@ -4630,3 +4632,110 @@ def test_round8_partial_failure_with_fixing_conditional_corrections_and_comma_ne
         (990, "open", None),
         (990, "closed", "agent_checkin"),
     ]
+
+
+def test_round9_ancestor_superseded_by_discarded_head_and_prescan_pr_error(pr_open):
+    ancestor_h1 = "fe9a299e23c8c77d4a98fca08042d2189c3e58a5"
+    discarded_h2 = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. P2: H1 (listed ancestor, CI started 23:40) was superseded by H2 (CI started 00:33);
+    # agent checks in at 00:40 for H2; H1's slow straggler fails at 00:45; H2 is amended to
+    # HEAD (CI started 01:15) so commit_shas is [H1, HEAD]. H1 was already superseded by H2
+    # at 00:40, so H1's late failure at 00:45 must NOT open a claim!
+    class AncestorStragglerAfterDiscardedH2Reader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_open])
+
+        def commit_shas(self, repo, number):
+            return [ancestor_h1, HEAD]
+
+        def workflow_runs(self, repo, branch):
+            out = []
+            for r in super().workflow_runs(repo, branch):
+                if r["head_sha"] == ancestor_h1 and r["name"] == "Tests":
+                    out.append(
+                        dict(
+                            r,
+                            created_at="2026-11-13T23:40:00Z",
+                            conclusion="failure",
+                            updated_at="2026-11-14T00:45:00Z",
+                        )
+                    )
+                elif r["head_sha"] == discarded_h2 and r["name"] == "Tests":
+                    out.append(
+                        dict(
+                            r,
+                            created_at="2026-11-14T00:33:00Z",
+                            conclusion="success",
+                            updated_at="2026-11-14T00:50:00Z",
+                        )
+                    )
+                elif r["head_sha"] == HEAD:
+                    out.append(dict(r, created_at="2026-11-14T01:15:00Z"))
+            return out
+
+    out1 = io.StringIO()
+    obs.run_cycle(
+        AncestorStragglerAfterDiscardedH2Reader(),
+        [REPO],
+        obs.DryRunWriter(out1),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(995, "2026-11-14T00:40:00Z", "All tests pass.")]}
+        ),
+    )
+    assert not [
+        json.loads(line)
+        for line in out1.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+
+    # 2. P2: When another PR in the poll fails the pre-scan (e.g. missing body_html),
+    # peer_prs_complete becomes False so unqualified check-ins are withheld rather than
+    # guessed onto the single readable PR, while explicit PR #3259 qualification still pairs!
+    malformed_pr = copy.deepcopy(pr_open)
+    malformed_pr["number"] = 4999
+    del malformed_pr["body_html"]
+
+    class MalformedSiblingReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr_open, malformed_pr])
+
+        def workflow_runs(self, repo, branch):
+            return [
+                r
+                for r in super().workflow_runs(repo, branch)
+                if r["head_sha"] == discarded_h2 and r["name"] == "Tests"
+            ]
+
+        def check_runs(self, repo, sha):
+            return []
+
+    out2 = io.StringIO()
+    counts2 = obs.run_cycle(
+        MalformedSiblingReader(),
+        [REPO],
+        obs.DryRunWriter(out2),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {
+                AGENT: [
+                    _checkin(996, "2026-11-14T00:30:00Z", "All tests pass."),
+                    _checkin(997, "2026-11-14T00:31:00Z", "PR #3259 all tests pass."),
+                ]
+            }
+        ),
+    )
+    assert counts2["prs_failed"] == 1 and counts2["prs_read"] == 1
+    claims2 = [
+        json.loads(line)
+        for line in out2.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [c["checkin_state_id"] for c in claims2] == [997]
