@@ -333,14 +333,14 @@ def test_effect_veto_emits_audit_receipt_and_never_logs_continuity_token(monkeyp
     monkeypatch.setattr("src.audit_db.append_audit_event_async", AsyncMock(side_effect=_capture))
     monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
 
-    # 1. Allowed proposer with clean state
+    # 1. Allowed proposer with clean state — words ending in 'sk-' (task-notification) are preserved
     r_allow = _post(
         {**_CLEAN, "identity_status": "active", "state_present": True},
         body={
             "proposer_agent_uuid": PROPOSER,
             "proposer_continuity_token": tok,
-            "surface": "lease_plane",
-            "effect_type": "agent_spawn",
+            "surface": "file:///repo/docs/task-notification.md",
+            "effect_type": "file_write",
         },
     )
     assert r_allow.status_code == 200 and r_allow.json()["vetoed"] is False
@@ -350,11 +350,15 @@ def test_effect_veto_emits_audit_receipt_and_never_logs_continuity_token(monkeyp
     assert first["agent_id"] == PROPOSER
     assert first["details"]["vetoed"] is False
     assert first["details"]["proposer_id_redacted"] is False
-    assert first["details"]["surface"] == "lease_plane"
-    assert first["details"]["effect_type"] == "agent_spawn"
+    assert first["details"]["surface"] == "file:///repo/docs/task-notification.md"
+    assert first["details"]["effect_type"] == "file_write"
     assert first["details"]["state_present"] is True
     assert first["details"]["tier"] == "strong"
     assert tok not in repr(first)
+    from src.http_routes.effects import _safe_audit_proposer_id
+
+    assert _safe_audit_proposer_id("task-dispatcher-1") == "task-dispatcher-1"
+    assert _safe_audit_proposer_id("_sk-ant-api03-secretToken0123456789").startswith("redacted_invalid_id:")
 
     # 2. Vetoed proposer under enforce + misrouted Bearer/grant tokens in labels are scrubbed
     r_veto = _post(

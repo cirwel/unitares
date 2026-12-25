@@ -115,6 +115,9 @@ async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_a
         "deployed": "abc1234",
         "commits": sixty_commits,
         "db_password": "hunter2_secret_value",
+        "signing_key": "signing_secret_value",
+        "aws_secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "total_tokens": 48211,
         "observed": "Y" * 4500,
     }
     node = DiscoveryNode(
@@ -157,6 +160,8 @@ async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_a
     assert leaked not in serialized
     assert "agent-0616dbdd-5fe-abcdefghijklmnopqrst" not in serialized
     assert "hunter2_secret_value" not in serialized
+    assert "signing_secret_value" not in serialized
+    assert "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" not in serialized
     assert "csid:" in payload["prior_values"]["details"]
     assert payload["prior_text_redacted"] is True
     # Unsalted raw hashes must be withheld on BOTH prior and new text whenever scrubbable
@@ -164,10 +169,13 @@ async def test_credential_redaction_edit_does_not_preserve_plaintext_secret_in_a
     assert payload["digests"]["prior_details_sha256"] is None
     assert payload["digests"]["new_summary_sha256"] is None
     assert payload["digests"]["new_details_sha256"] is not None
-    # 60-item list and valid closure_evidence kept intact, while secret key value is redacted
+    # 60-item list, numeric token counts, and valid closure_evidence kept intact, while secret key values redact
     prior_ce = payload["prior_values"]["closure_evidence"]
     assert len(prior_ce["commits"]) == 60
+    assert prior_ce["total_tokens"] == 48211
     assert prior_ce["db_password"] == "[REDACTED]"
+    assert prior_ce["signing_key"] == "[REDACTED]"
+    assert prior_ce["aws_secret_access_key"] == "[REDACTED]"
     assert payload["content_replaced"] is True
     assert payload["notes_appended"] is True
     assert payload["notes_appended_only"] is False

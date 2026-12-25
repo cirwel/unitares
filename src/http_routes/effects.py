@@ -363,8 +363,8 @@ _INACTIVE_IDENTITY_STATUSES = frozenset({"archived", "disabled", "deleted", "pau
 _MAX_VETO_AUDIT_LABEL_LEN = 128
 _EFFECT_VETO_AUDIT_TIMEOUT_S = 0.25
 _CREDENTIAL_MARKER_RE = re.compile(
-    r"(?i)(?:(?:^|[^A-Za-z0-9])v1\.[A-Za-z0-9_\-]{6,}|gnt\.v1\.|"
-    r"agent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}|\bbearer\s+|sk-[A-Za-z0-9_\-]{8,})"
+    r"(?i)(?:(?<![A-Za-z0-9])v1\.[A-Za-z0-9_\-]{6,}|(?<![A-Za-z0-9])gnt\.v1\.|"
+    r"agent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}|\bbearer\s+|(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{8,})"
 )
 _SAFE_PROPOSER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@\-]{0,127}$")
 

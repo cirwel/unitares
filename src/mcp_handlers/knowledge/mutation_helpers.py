@@ -1377,8 +1377,13 @@ _REDUCED_VISIBILITY_STATUSES = frozenset({"archived", "cold", "superseded"})
 _KEYED_SESSION_ID_SPAN_RE = re.compile(
     r"agent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}"
 )
+# Match terminal secret key names aligned with src/report_excerpt.py:_SECRET_NAME
+# (singular `token` so `max_tokens`/`total_tokens` stay untouched, plus all six
+# `*_key` prefixes and `session_key`/`session_id`).
 _SECRET_MAPPING_KEY_RE = re.compile(
-    r"(?:password|passwd|secret|token|api[_-]?key|session[_-]?(?:key|id)|credential|private[_-]?key)s?$",
+    r"(?:token|secret|password|passwd|credentials?"
+    r"|(?:api|private|access|secret|client|signing)[_-]?key"
+    r"|session[_-]?(?:key|id))$",
     re.IGNORECASE,
 )
 
@@ -1447,7 +1452,9 @@ def _scrub_audit_value(value: Any) -> tuple[Any, bool]:
         for k, v in value.items():
             raw_key = str(k)
             key_str, k_red = _scrub_audit_text(raw_key, cap=128)
-            if _SECRET_MAPPING_KEY_RE.search(raw_key.strip()):
+            if not isinstance(v, (bool, int, float)) and _SECRET_MAPPING_KEY_RE.search(
+                raw_key.strip()
+            ):
                 val_clean = "[REDACTED]"
                 v_red = v not in (None, "", "[REDACTED]")
             else:
