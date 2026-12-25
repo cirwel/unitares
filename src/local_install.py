@@ -560,11 +560,12 @@ def _check_pgdata_path(home: Path) -> Path:
     if size > _MAX_PGDATA_BYTES:
         # A longer path does not fit a socket address, and the package would
         # then put the socket in a shared temporary directory.
-        setting = (
-            "UNITARES_LOCAL_HOME"
-            if _HOME_WAS_SET in os.environ or os.environ.get("UNITARES_LOCAL_HOME", "").strip()
-            else "XDG_DATA_HOME"
-        )
+        chosen = os.environ.get(_HOME_WAS_SET)
+        if chosen is not None:
+            user_set_local_home = chosen == "1"
+        else:
+            user_set_local_home = bool(os.environ.get("UNITARES_LOCAL_HOME", "").strip())
+        setting = "UNITARES_LOCAL_HOME" if user_set_local_home else "XDG_DATA_HOME"
         raise LocalInstallError(
             f"the path {pgdata} is too long; set {setting} to a shorter one "
             f"({size} bytes; PostgreSQL sockets allow at most {_MAX_PGDATA_BYTES})"
@@ -683,8 +684,7 @@ def _spawn(home: Path) -> subprocess.Popen[bytes]:
     _refuse_root_where_others_have_accounts()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = {**os.environ, "UNITARES_LOCAL_HOME": str(home)}
-    if os.environ.get("UNITARES_LOCAL_HOME", "").strip():
-        env[_HOME_WAS_SET] = "1"
+    env[_HOME_WAS_SET] = "1" if os.environ.get("UNITARES_LOCAL_HOME", "").strip() else "0"
     # In an installed package `src` is found only from here. Named on the path,
     # since PYTHONSAFEPATH keeps the working directory off it.
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PACKAGE_ROOT), os.environ.get("PYTHONPATH", ""))))
@@ -722,7 +722,9 @@ def ensure_running(*, announce: bool = False) -> int:
                 started = _spawn(home)
         if announce and not announced:
             announced = True
-            if not (home / "database").exists():
+            if port is not None:
+                print("Waiting for UNITARES to be ready...", file=sys.stderr, flush=True)
+            elif not (home / "database").exists():
                 print("Starting UNITARES (creating database on first run)...", file=sys.stderr, flush=True)
             else:
                 print("Starting UNITARES...", file=sys.stderr, flush=True)

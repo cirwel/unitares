@@ -877,6 +877,15 @@ def test_interactive_startup_announces_once_and_non_tty_stays_quiet(monkeypatch,
     monkeypatch.setattr(local_install, "_spawn", lambda home: _Started(None))
     monkeypatch.setattr(local_install.time, "sleep", lambda seconds: None)
 
+    # Waiting on an already-starting server (e.g. Docker/Homebrew warming up) does not claim DB creation.
+    world = iter([WARMING, UP])
+    assert local_install.ensure_running(announce=True) == 7
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "Waiting for UNITARES to be ready...\n"
+
+    # First run (no database dir yet): announces database creation once to stderr, nothing to stdout.
+    world = iter([NOBODY, WARMING, UP])
     assert local_install.ensure_running(announce=True) == 7
     out, err = capsys.readouterr()
     assert out == ""
@@ -902,11 +911,30 @@ def test_interactive_startup_announces_once_and_non_tty_stays_quiet(monkeypatch,
 
 
 def test_long_pgdata_path_error_names_the_byte_limit(monkeypatch, tmp_path):
-    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(tmp_path))
     long_home = tmp_path / ("a" * 80)
+    expected_bytes = f"{len(os.fsencode(long_home / 'database'))} bytes"
+
+    # Spawned server where the person set UNITARES_LOCAL_HOME (_HOME_WAS_SET="1").
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(long_home))
+    monkeypatch.setenv(local_install._HOME_WAS_SET, "1")
     with pytest.raises(local_install.LocalInstallError) as caught:
         local_install._check_pgdata_path(long_home)
-    message = str(caught.value)
-    assert "is too long; set UNITARES_LOCAL_HOME to a shorter one" in message
-    assert "80" in message
-    assert f"{len(os.fsencode(long_home / 'database'))} bytes" in message
+    assert "is too long; set UNITARES_LOCAL_HOME to a shorter one" in str(caught.value)
+    assert expected_bytes in str(caught.value) and "80" in str(caught.value)
+
+    # Spawned server where _spawn() injected UNITARES_LOCAL_HOME for a long XDG_DATA_HOME (_HOME_WAS_SET="0").
+    monkeypatch.setenv(local_install._HOME_WAS_SET, "0")
+    with pytest.raises(local_install.LocalInstallError) as caught:
+        local_install._check_pgdata_path(long_home)
+    assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)
+    assert expected_bytes in str(caught.value)
+
+    # Hand-typed `serve` with no launcher marker falls back to whether UNITARES_LOCAL_HOME is set.
+    monkeypatch.delenv(local_install._HOME_WAS_SET)
+    with pytest.raises(local_install.LocalInstallError) as caught:
+        local_install._check_pgdata_path(long_home)
+    assert "is too long; set UNITARES_LOCAL_HOME to a shorter one" in str(caught.value)
+    monkeypatch.delenv("UNITARES_LOCAL_HOME")
+    with pytest.raises(local_install.LocalInstallError) as caught:
+        local_install._check_pgdata_path(long_home)
+    assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)

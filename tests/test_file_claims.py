@@ -301,3 +301,35 @@ async def test_disabled_port_warnings_name_the_specific_cause(monkeypatch, caplo
         async with file_claims.answering(main_port=port):
             pass
     assert f"port {port} is used by the main server" in caplog.text
+
+    caplog.clear()
+    import errno as _errno
+
+    class _DeniedSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def settimeout(self, timeout):
+            pass
+
+        def connect_ex(self, addr):
+            return _errno.ECONNREFUSED
+
+        def setsockopt(self, *args):
+            pass
+
+        def bind(self, addr):
+            raise PermissionError(_errno.EACCES, "Permission denied")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(file_claims.socket, "socket", _DeniedSocket)
+    with caplog.at_level("WARNING", logger=file_claims.logger.name):
+        async with file_claims.answering():
+            pass
+    assert f"could not bind port {port} (Permission denied)" in caplog.text
+    assert "already in use" not in caplog.text
