@@ -257,7 +257,7 @@ class ToolUsageMixin:
                     prediction_id,
                     exc,
                 )
-                return False
+                raise
 
     async def record_bound_outcome_event(
         self,

@@ -142,8 +142,20 @@ async def test_postgres_durable_tactical_predictions_fk_restart_and_retention_cl
         assert after is not None and after["consumed"] is True
         assert after["consumed_outcome_id"] == res["outcome_id"]
 
-        # 3) Scheduled SQL cleanup (`audit.cleanup_outcome_prediction_bindings`) prunes
-        #    aged unconsumed rows AND retires consumed rows once their binding ledger row is gone:
+        # 3a) Periodic server sweep (`prune_expired_tactical_predictions`) deletes aged
+        #     unconsumed rows (>7d) while preserving consumed rows linked to outcomes:
+        pruned_count = await backend.prune_expired_tactical_predictions(retention_hours=168.0)
+        assert pruned_count >= 1
+        assert await backend.lookup_tactical_prediction(
+            agent_id=agent_id, prediction_id=stale_unconsumed_id
+        ) is None
+        assert await backend.lookup_tactical_prediction(
+            agent_id=agent_id, prediction_id=pred_id
+        ) is not None
+
+        # 3b) Manual operator retention (`audit.cleanup_outcome_prediction_bindings`,
+        #     invoked by `audit.drop_old_outcome_partitions`) retires consumed rows
+        #     once their `audit.outcome_prediction_bindings` ledger row ages out:
         async with backend.acquire() as conn:
             await conn.execute(
                 "DELETE FROM audit.outcome_calibration_deliveries WHERE agent_id = $1",

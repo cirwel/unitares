@@ -777,6 +777,16 @@ async def main():
             logger.warning(f"Could not start the substrate claims refresh: {e}", exc_info=True)
 
         try:
+            from src.background_tasks import create_tracked_task, tactical_prediction_cleanup_task
+
+            create_tracked_task(
+                tactical_prediction_cleanup_task(interval_hours=6.0),
+                name="tactical_prediction_cleanup",
+            )
+        except Exception as e:
+            logger.warning(f"Could not start tactical prediction cleanup: {e}", exc_info=True)
+
+        try:
             await load_metadata_async()
         except Exception as e:
             logger.warning(f"Could not load metadata in background: {e}", exc_info=True)

@@ -104,6 +104,21 @@ class _InMemoryTacticalPredictionDB:
             return True
         return False
 
+    async def prune_expired_tactical_predictions(
+        self, *, retention_hours: float = 168.0
+    ) -> int:
+        cutoff = datetime.now(timezone.utc) - timedelta(
+            seconds=max(0.0, float(retention_hours)) * 3600.0
+        )
+        doomed = [
+            pid
+            for pid, row in self.predictions.items()
+            if row["consumed_at"] is None and row["expires_at"] < cutoff
+        ]
+        for pid in doomed:
+            self.predictions.pop(pid, None)
+        return len(doomed)
+
     async def get_latest_agent_state(self, _agent_id: str):
         return None
 
@@ -156,7 +171,7 @@ class _InMemoryTacticalPredictionDB:
 
 
 @pytest.mark.asyncio
-async def test_no_assessor_and_assessed_predictions_survive_process_restart_and_enforce_ownership_and_ttl(
+async def test_no_assessor_predictions_survive_process_restart_and_enforce_ownership_and_ttl(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from src.mcp_handlers.updates import phases
@@ -451,3 +466,90 @@ async def test_tool_usage_mixin_sql_methods_and_assessed_and_phase5_durable_mint
     assert len(ev_rows) == 1
     assert ev_rows[0]["evidence_row_index"] == 0
     assert ev_rows[0]["consumed_at"] is not None
+
+    # 3) Assessed server restart where monitor exists in memory without the prior
+    #    prediction snapshot: durable lookup must recover assessed_pid cleanly,
+    #    and a transient lookup failure must return retryable DB_ERROR without
+    #    claiming the prediction_id in audit.outcome_prediction_bindings!
+    mp._AGENT_PREDICTIONS.clear()
+    mp._NEUTRAL_PREDICTIONS.clear()
+    post_restart_mon = UNITARESMonitor("agent-assessed", load_state=False)
+    fake_mcp_after_restart = SimpleNamespace(
+        monitors={"agent-assessed": post_restart_mon},
+        agent_metadata={},
+    )
+
+    orig_lookup = fake_db.lookup_tactical_prediction
+
+    async def _flaky_lookup(**kwargs):
+        raise RuntimeError("simulated transient connection drop")
+
+    fake_db.lookup_tactical_prediction = _flaky_lookup
+    with (
+        patch("src.db.get_db", return_value=fake_db),
+        patch("src.outcomes.get_mcp_server", return_value=fake_mcp_after_restart, create=True),
+        patch("src.mcp_handlers.shared.get_mcp_server", return_value=fake_mcp_after_restart),
+    ):
+        transient_err = await record_outcome(
+            {
+                "agent_id": "agent-assessed",
+                "outcome_type": "test_passed",
+                "is_bad": False,
+                "prediction_id": assessed_pid,
+                "verification_source": "external_signal",
+                _TRUSTED_INGESTION_KEY: True,
+            }
+        )
+        assert transient_err["error_code"] == "DB_ERROR"
+        assert ("agent-assessed", assessed_pid) not in fake_db.bindings
+        assert fake_db.predictions[assessed_pid]["consumed_at"] is None
+
+        # Restore DB lookup and retry: the valid forecast now binds cleanly!
+        fake_db.lookup_tactical_prediction = orig_lookup
+        recovered = await record_outcome(
+            {
+                "agent_id": "agent-assessed",
+                "outcome_type": "test_passed",
+                "is_bad": False,
+                "prediction_id": assessed_pid,
+                "verification_source": "external_signal",
+                _TRUSTED_INGESTION_KEY: True,
+            }
+        )
+        assert recovered["prediction_binding"] == "registry"
+        assert recovered["prediction_source"] == "registry"
+        assert recovered["calibration_excluded"] is False
+        assessed_detail = fake_db.bindings[("agent-assessed", assessed_pid)]["detail"]
+        assert assessed_detail["reported_confidence"] == pytest.approx(0.88)
+        assert assessed_detail["checkpoint_id"] == cp_uuid
+
+    # 4) Periodic tactical prediction cleanup pass runs and is registered in
+    #    start_all_background_tasks on both assessed and no-assessor servers:
+    from src import background_tasks as bg_tasks
+
+    expired_unconsumed = str(uuid.uuid4())
+    await fake_db.record_tactical_prediction(
+        prediction_id=expired_unconsumed,
+        agent_id="agent-assessed",
+        confidence=0.61,
+        checkpoint_id=cp_uuid,
+        ttl_seconds=10.0,
+        created_at_epoch=(datetime.now(timezone.utc) - timedelta(days=9)).timestamp(),
+    )
+    with patch("src.db.get_db", return_value=fake_db):
+        pruned = await bg_tasks._tactical_prediction_cleanup_pass(retention_hours=168.0)
+    assert pruned == 1
+    assert expired_unconsumed not in fake_db.predictions
+
+    for mode in ("eisv", "none"):
+        monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", mode)
+        registered: list[str] = []
+
+        def _capture(coro, name=None):
+            registered.append(name)
+            coro.close()
+            return MagicMock()
+
+        with patch.object(bg_tasks, "_supervised_create_task", _capture):
+            bg_tasks.start_all_background_tasks(set_ready=lambda: None)
+        assert "tactical_prediction_cleanup" in registered

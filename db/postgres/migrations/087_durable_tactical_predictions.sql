@@ -1,7 +1,11 @@
 -- Durable tactical forecast registry so check-in predictions survive server
 -- restarts on both assessed and no-assessor (UNITARES_CHECKIN_ASSESSOR=none)
--- servers, linked to core.checkpoints when accepted and retired in lockstep
--- with audit.outcome_prediction_bindings during scheduled partition maintenance.
+-- servers, linked to core.checkpoints when accepted. Expired unconsumed rows
+-- older than 7 days are pruned periodically by tactical_prediction_cleanup_task
+-- (prune_expired_tactical_predictions); consumed rows remain while their
+-- audit.outcome_prediction_bindings ledger row exists and are retired with it
+-- when manual operator retention (audit.cleanup_outcome_prediction_bindings via
+-- audit.drop_old_outcome_partitions) runs.
 BEGIN;
 
 CREATE TABLE IF NOT EXISTS core.tactical_predictions (

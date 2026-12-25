@@ -435,7 +435,9 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
         # Durable PostgreSQL fallback across restarts (both assessed and
         # UNITARES_CHECKIN_ASSESSOR=none servers where _monitors / _AGENT_PREDICTIONS
-        # started empty after a restart).
+        # started empty after a restart). Distinguish transient database errors
+        # from an absent row so a failed lookup never permanently claims the
+        # prediction_id in audit.outcome_prediction_bindings without its forecast.
         if prediction_record is None and prediction_binding != "ttl_expired_fallback":
             lookup_durable = getattr(db, "lookup_tactical_prediction", None)
             if callable(lookup_durable):
@@ -482,9 +484,18 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
                             prediction_binding = "registry"
                     elif prediction_binding == "no_binding":
                         prediction_binding = "missing_prediction"
-                except Exception:
-                    if prediction_binding == "no_binding":
-                        prediction_binding = "missing_prediction"
+                except Exception as exc:
+                    logger.warning(
+                        "Durable tactical prediction resolution failed for agent=%s prediction=%s: %s",
+                        agent_id,
+                        prediction_id,
+                        exc,
+                    )
+                    return {
+                        "error": "Failed to resolve tactical prediction (database error)",
+                        "error_code": "DB_ERROR",
+                        "error_category": "system_error",
+                    }
 
     if _confidence is None:
         _raw_conf = arguments.get("confidence")

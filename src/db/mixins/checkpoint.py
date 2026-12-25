@@ -335,7 +335,9 @@ class CheckpointMixin:
         """Look up a durable tactical prediction owned by ``agent_id``.
 
         Returns None when unknown or owned by a different agent so another
-        identity cannot probe or bind foreign prediction IDs.
+        identity cannot probe or bind foreign prediction IDs. Database errors
+        are logged and raised so callers never mistake a transient query failure
+        for a missing prediction.
         """
         if not agent_id or not prediction_id:
             return None
@@ -359,7 +361,7 @@ class CheckpointMixin:
                     prediction_id,
                     exc,
                 )
-                return None
+                raise
         if row is None or str(row["agent_id"]) != str(agent_id):
             return None
         created_at = row["created_at"]
