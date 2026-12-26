@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from unitares_sdk.models import CheckinReplay, CheckinResult
+from unitares_sdk.models import CheckinRecorded, CheckinReplay, CheckinResult
 
 SYNC_RECEIPT_SCHEMA = "sync_state.receipt.v1"
 
@@ -131,8 +131,9 @@ def resolve_checkin_fields(raw: dict) -> dict[str, Any]:
     }
 
 
-def parse_checkin_result(raw: dict) -> CheckinResult | CheckinReplay:
-    """Map a successful server reply into either an assessment or its replay acknowledgement."""
+def parse_checkin_result(raw: dict) -> CheckinResult | CheckinReplay | CheckinRecorded:
+    """Map a successful server reply to an assessment, a replay acknowledgement,
+    or a record that was not assessed. Only an assessment carries a verdict."""
     checkpoint = _dict(raw.get("checkpoint"))
     if (
         raw.get("success") is True
@@ -140,6 +141,10 @@ def parse_checkin_result(raw: dict) -> CheckinResult | CheckinReplay:
         and checkpoint.get("idempotent_replay") is True
     ):
         return CheckinReplay.model_validate(raw)
+    # Before the historical "proceed" fallback below, which would turn the
+    # absence of an assessment into an affirmative verdict.
+    if raw.get("success") is True and raw.get("assessor") == "none":
+        return CheckinRecorded.model_validate(raw)
 
     fields = resolve_checkin_fields(raw)
     result = dict(raw, verdict=fields["verdict"], metrics=fields["metrics"])

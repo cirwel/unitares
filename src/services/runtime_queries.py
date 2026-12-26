@@ -84,6 +84,7 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
 
     behavioral_eisv = None
     behavioral_confidence = 0.0
+    behavioral_state_dict = None
     try:
         beh = getattr(monitor, "_behavioral_state", None)
         confidence_value = getattr(beh, "confidence", 0.0) if beh is not None else 0.0
@@ -93,6 +94,8 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
             try:
                 beh_dict = beh.to_dict()
                 warmup = beh_dict.get("warmup")
+                if isinstance(beh_dict, dict):
+                    behavioral_state_dict = beh_dict
             except Exception:
                 pass
             behavioral_eisv = {
@@ -102,6 +105,10 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
                 "V": float(getattr(beh, "V")),
                 "confidence": behavioral_confidence,
                 "warmup": warmup,
+                # Axes with no reading on record (placeholders), and axes the
+                # assessment does not score (never read, or stale).
+                "unread": (behavioral_state_dict or {}).get("unread"),
+                "unscored": (behavioral_state_dict or {}).get("unscored"),
                 "observation_source": getattr(
                     monitor, "_behavioral_obs_source", None
                 ),
@@ -151,6 +158,12 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
     primary_source = "behavioral" if behavioral_confidence >= 0.3 else "ode_fallback"
     from src.governance_glossary import explain_eisv_source
     primary_source_meta = explain_eisv_source(primary_source)
+    # Per-axis provenance of the primary vector; display only.
+    try:
+        from src.reading_coverage import axis_readings as _axis_readings
+        axis_readings_view = _axis_readings(behavioral_state_dict, primary_source)
+    except Exception:
+        axis_readings_view = None
     ode_diagnostics = {
         "phi": metrics.get("phi"),
         "verdict": metrics.get("verdict"),
@@ -166,6 +179,7 @@ def _build_eisv_semantics(metrics: Dict[str, Any], monitor: Any) -> Dict[str, An
         "eisv_labels": get_eisv_glossary(),
         "primary_eisv_source": primary_source,
         "primary_eisv_source_meta": primary_source_meta,
+        "axis_readings": axis_readings_view,
         "behavioral_eisv": behavioral_eisv,
         "ode_eisv": ode_eisv,
         "ode_diagnostics": ode_diagnostics,
@@ -342,9 +356,108 @@ async def _read_observation_summary(agent_id: str, monitor: Any) -> dict:
     return result
 
 
+async def _latest_checkpoint(agent_id: str) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The agent's newest neutral checkpoint, read from the record, or an error name."""
+    from src.db import get_db
+
+    try:
+        db = get_db()
+        identity = await db.get_identity(agent_id)
+        if identity is None:
+            return None, None
+        rows = await db.list_identity_checkpoints(identity.identity_id, limit=1)
+    except Exception as exc:  # noqa: BLE001 - reported in the read
+        return None, type(exc).__name__
+    if not rows:
+        return None, None
+    row = rows[0]
+    recorded_at = row.get("recorded_at")
+    if isinstance(recorded_at, datetime):
+        recorded_at = recorded_at.astimezone(timezone.utc).isoformat()
+    return {
+        "checkpoint_id": row.get("checkpoint_id"),
+        # seq is the per-identity order: the count of accepted checkpoints.
+        "seq": row.get("seq"),
+        "recorded_at": recorded_at,
+    }, None
+
+
+async def _no_assessor_metrics_data(agent_id: str, server) -> Dict[str, Any]:
+    """check_working_state on a server with no assessor (UNITARES_CHECKIN_ASSESSOR=none).
+
+    Identity, lifecycle and the latest checkpoint, read from the record. No
+    monitor is created or hydrated, and no E/I/S/V, coherence, risk, verdict
+    or margin is reported, because none is computed here.
+    """
+    meta = server.agent_metadata.get(agent_id)
+    public_agent_id, unique_handle, display_name = _resolve_agent_identity_view(
+        agent_id, meta
+    )
+    from src.mcp_handlers.support.pause_ttl import describe_write_gate
+
+    data: Dict[str, Any] = {
+        "agent_id": public_agent_id,
+        "agent_uuid": agent_id,
+        "structured_agent_id": public_agent_id,
+        "assessor": "none",
+    }
+    if unique_handle != public_agent_id:
+        data["public_handle"] = unique_handle
+    if display_name:
+        data["display_name"] = display_name
+    if meta is not None:
+        if getattr(meta, "status", None):
+            data["status"] = meta.status
+        if getattr(meta, "purpose", None):
+            data["purpose"] = meta.purpose
+    data["write_gate"] = describe_write_gate(meta)
+    last_checkpoint, read_error = await _latest_checkpoint(agent_id)
+    data["last_checkpoint"] = last_checkpoint
+    if read_error:
+        data["last_checkpoint_error"] = read_error
+    try:
+        from src.mcp_handlers.context import get_session_resolution_source
+        data["session_continuity"] = {
+            "resolution_source": get_session_resolution_source(),
+        }
+    except Exception:
+        pass
+    # A failed read leaves the history unknown; only a read that succeeded
+    # and found nothing may say no checkpoint was recorded.
+    if last_checkpoint:
+        checkpoint_line = (
+            f"Latest checkpoint: seq {last_checkpoint['seq']} at {last_checkpoint['recorded_at']}."
+        )
+    elif read_error:
+        checkpoint_line = (
+            f"The latest checkpoint could not be read ({read_error}); "
+            "this does not mean none was recorded."
+        )
+    else:
+        checkpoint_line = "No checkpoint has been recorded yet."
+    data["summary"] = (
+        "This server runs without a check-in assessor, so there is no state "
+        "estimate, risk or verdict to report. " + checkpoint_line
+    )
+    # The raw payload carries the gate as write_gate; check_working_state's
+    # envelope lifts it into action_summary, as on the default server. Both
+    # carry writes_held.
+    data["next_action"] = (
+        "Record work with sync_state and outcomes with record_result; "
+        "writes_held says whether a lifecycle hold applies."
+    )
+    if read_error:
+        data["next_action"] += " The checkpoint read failed; retry this read to see the latest checkpoint."
+    return data
+
+
 async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], server=None) -> Dict[str, Any]:
     """Build plain governance metrics data for an agent."""
     server = server or mcp_server
+    from src.checkin_assessor import assessor_enabled
+
+    if not assessor_enabled():
+        return await _no_assessor_metrics_data(agent_id, server)
     from src.mcp_handlers.support.param_normalization import resolve_metrics_verbosity
 
     verbosity = resolve_metrics_verbosity(arguments)
@@ -356,6 +469,17 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
     # has history, the monitor would otherwise report "uninitialized" forever.
     from src.agent_monitor_state import hydrate_from_db_if_fresh
     await hydrate_from_db_if_fresh(monitor, agent_id)
+    # The agent's own stated-confidence trace (src/stated_confidence.py): a
+    # display readout beside E/I/S/V. Absent when it has never stated one.
+    stated_confidence_view = None
+    try:
+        from src.agent_monitor_state import hydrate_stated_confidence_if_missing
+        from src.stated_confidence import trace_for_monitor
+
+        await hydrate_stated_confidence_if_missing(monitor, agent_id)
+        stated_confidence_view = trace_for_monitor(monitor)
+    except Exception:
+        stated_confidence_view = None
     # include_state is retained for compatibility only and has no effect. The
     # monitor's raw state dict is never requested: on success interpret_state
     # replaced it before any tier was built, but when interpretation raised it
@@ -594,6 +718,7 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
             "primary_eisv_source_meta": explain_eisv_source(
                 standardized_metrics.get("primary_eisv_source")
             ),
+            "axis_readings": standardized_metrics.get("axis_readings"),
             "summary": standardized_metrics.get("summary"),
             "guidance": (
                 "Submit one check-in to activate governance."
@@ -613,6 +738,8 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
             standard_metrics["agent_uuid"] = agent_id
         if reflection:
             standard_metrics["reflection"] = reflection
+        if stated_confidence_view:
+            standard_metrics["stated_confidence"] = stated_confidence_view
         # Not "minimal for a quick check": on this canonical tool minimal is the
         # annotated default (per-field EISV notes, thresholds, eisv_contract)
         # and is larger than this tier, while check_working_state's minimal
@@ -703,6 +830,7 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
             "purpose": getattr(meta, "purpose", None),
             "summary": standardized_metrics.get("summary", "unknown"),
             "primary_eisv_source": standardized_metrics.get("primary_eisv_source"),
+            "axis_readings": standardized_metrics.get("axis_readings"),
             "E": _lite_eisv_value("E", metrics.get("E")),
             "I": _lite_eisv_value("I", metrics.get("I")),
             "S": _lite_eisv_value("S", metrics.get("S")),
@@ -723,6 +851,8 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
         })
         if public_agent_id != agent_id:
             lite_metrics["agent_uuid"] = agent_id
+        if stated_confidence_view:
+            lite_metrics["stated_confidence"] = stated_confidence_view
         # Wrap mode / basin with glossary entries (#428). Bare values are
         # opaque to a cold agent; the explain_* helpers attach `meaning`
         # at point-of-use.
@@ -780,6 +910,8 @@ async def get_governance_metrics_data(agent_id: str, arguments: Dict[str, Any], 
     # verdict value, which a guided "high-risk" would otherwise alias to pause.
     if last_decision_action is not None:
         standardized_metrics["last_decision_action"] = last_decision_action
+    if stated_confidence_view:
+        standardized_metrics["stated_confidence"] = stated_confidence_view
 
     # Circuit breaker telemetry (full verbosity only)
     try:
@@ -838,12 +970,6 @@ async def _probe_lease_plane_boundary(loop) -> Dict[str, Any]:
     import os
 
     try:
-        from src.lease_plane import (
-            HealthOk,
-            LeasePlaneClient,
-            LeasePlaneClientConfig,
-        )
-
         base_url = os.getenv("LEASE_PLANE_BASE_URL", "http://127.0.0.1:8788")
         bearer = os.getenv("LEASE_PLANE_BEARER_TOKEN", "") or ""
 
@@ -859,6 +985,14 @@ async def _probe_lease_plane_boundary(loop) -> Dict[str, Any]:
                 "url": base_url,
                 "reason": "LEASE_PLANE_BEARER_TOKEN not configured",
             }
+
+        # After the check above: the client comes from the SDK, which a server
+        # without file claims need not have installed.
+        from src.lease_plane import (
+            HealthOk,
+            LeasePlaneClient,
+            LeasePlaneClientConfig,
+        )
 
         config = LeasePlaneClientConfig(
             base_url=base_url,

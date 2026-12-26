@@ -774,6 +774,22 @@ def transform_inputs(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
         raw_epistemic_class = "agent_report"
     ctx.epistemic_class = raw_epistemic_class
 
+    from src.confidence import confidence_statement_inert_enabled
+    from src.stated_confidence import DEFAULTED_SOURCES
+
+    _relay_marker = ctx.arguments.get("confidence_source")
+    ctx.confidence_defaulted = (
+        ctx.confidence is not None
+        and isinstance(_relay_marker, str)
+        and _relay_marker in DEFAULTED_SOURCES
+    )
+    # Under the stated-confidence switch a relay default is an omission. It is
+    # cleared here, before anything reads it, so no path (the monitor, the
+    # checkpoint-only prediction, evidence recording, the cap below) treats the
+    # stand-in as the caller's claim. The trace still names it as defaulted.
+    if ctx.confidence_defaulted and confidence_statement_inert_enabled():
+        ctx.confidence = None
+
     # Low-assurance identity should not drive high-confidence updates.
     if ctx.identity_assurance.get("tier") == "weak" and ctx.confidence is not None:
         original_confidence = ctx.confidence
@@ -784,6 +800,22 @@ def transform_inputs(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
                 f"Identity assurance is weak ({ctx.identity_assurance.get('session_source')}); "
                 f"confidence dampened from {original_confidence:.2f} to {ctx.confidence:.2f}."
             )
+
+    # The caller's own statement, kept for the stated-confidence trace. Built
+    # from the value before the cap; read only by the display path.
+    try:
+        from datetime import datetime, timezone
+        from src.stated_confidence import classify_statement
+
+        ctx.stated_confidence = classify_statement(
+            reported_confidence,
+            ctx.confidence,
+            capped=ctx.confidence_dampened,
+            confidence_source=ctx.arguments.get("confidence_source"),
+            at=datetime.now(timezone.utc).isoformat(),
+        )
+    except Exception as e:
+        logger.debug(f"Stated confidence not classified: {e}")
 
     # Ethical Drift
     ctx.ethical_drift = ctx.arguments.get("ethical_drift", [0.0, 0.0, 0.0])
@@ -815,6 +847,7 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
         neutralize_sensor_self_loops_enabled,
         populate_behavioral_sensor_state,
     )
+    from src.runtime_observations import ensure_host_execution_sibling_trace_async
 
     if actor_work_tool_stats_enabled():
         from src.audit_db import ensure_actor_work_tool_stats_async
@@ -823,6 +856,7 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
 
     if "sensor_eisv" in ctx.agent_state:
         return
+    await ensure_host_execution_sibling_trace_async(ctx.agent_id, ctx.agent_state)
     try:
         from src.dual_log.continuity import should_exclude_template_divergence
         from src.mcp_handlers.updates.context import get_mean_calibration_error
@@ -895,9 +929,12 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
         if outcome_hist is not None:
             ctx.agent_state["_outcome_history"] = outcome_hist
 
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
         monitor = mcp_server.monitors.get(ctx.agent_id)
         monitor_warm = (
-            monitor is not None
+            not behavioral_sensor_repair_v1_enabled()
+            and monitor is not None
             and getattr(monitor, "_needs_hydration", False) is not True
             and (
                 getattr(monitor, "_last_drift_vector", None) is not None
@@ -983,6 +1020,8 @@ async def prepare_unlocked_inputs(ctx: UpdateContext) -> None:
         "complexity": ctx.complexity,
         "epistemic_class": ctx.epistemic_class,
         "confidence_dampened": ctx.confidence_dampened,
+        # A relay's stand-in (the gateway's 0.7) is not the caller's statement.
+        "confidence_defaulted": ctx.confidence_defaulted,
     }
     ctx.submitted_afferents = None
     try:
@@ -1097,13 +1136,13 @@ async def prepare_unlocked_inputs(ctx: UpdateContext) -> None:
 
 
 
-async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
-    """Ensure agent exists, run agent-state mutations, call ODE update.
+async def _ensure_registered_agent(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
+    """Resolve the agent's metadata and stored credential under the agent lock.
 
-    Must be called inside the agent lock context manager.
-    Caller must have already invoked prepare_unlocked_inputs(ctx) so
-    ctx.agent_state and ctx.policy_warnings are populated.
-    Returns an early-exit error response, or None to continue.
+    Shared by the assessed and the no-assessor check-in. Under strict identity
+    an unregistered agent is refused here; otherwise it is created. Returns an
+    early-exit response, or None to continue with ``ctx.meta`` and
+    ``ctx.api_key`` set.
     """
     mcp_server = ctx.mcp_server
 
@@ -1213,32 +1252,17 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
         except Exception:
             ctx.meta = mcp_server.agent_metadata.get(ctx.agent_id)
             ctx.api_key = ctx.meta.api_key if ctx.meta else None
+    return None
 
-    # Capture previous void state for CIRS
-    ctx.previous_void_active = False
-    try:
-        monitor = mcp_server.monitors.get(ctx.agent_id)
-        if monitor and hasattr(monitor.state, 'void_active'):
-            ctx.previous_void_active = bool(monitor.state.void_active)
-    except Exception:
-        pass
 
-    # Preload agent baseline from PostgreSQL (if not already cached in-memory)
-    try:
-        from governance_core import get_baseline_or_none, set_agent_baseline, AgentBaseline
-        if get_baseline_or_none(ctx.agent_id) is None:
-            from src.db import get_db
-            db = get_db()
-            baseline_data = await db.load_agent_baseline(ctx.agent_id)
-            if baseline_data:
-                set_agent_baseline(ctx.agent_id, AgentBaseline.from_dict(baseline_data))
-                logger.debug(f"Loaded baseline from PostgreSQL for {ctx.agent_id[:12]}...")
-    except Exception as e:
-        logger.debug(f"Baseline preload skipped: {e}")
+async def _update_thread_identity(ctx: UpdateContext) -> None:
+    """Track the thread/session node for this check-in and persist a change.
 
-    # Track Thread Identity across sessions. See `_track_thread_identity` for
-    # the #424 fix: no random-UUID mint mid-update; hydrate from PG, then fall
-    # back to deterministic derivation from session_key (matches onboard).
+    Shared by the assessed and the no-assessor check-in. See
+    ``_track_thread_identity`` for the #424 fix: no random-UUID mint
+    mid-update; hydrate from PG, then fall back to deterministic derivation
+    from session_key (matches onboard).
+    """
     session_changed = await _track_thread_identity(ctx)
 
     if session_changed:
@@ -1271,6 +1295,190 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
             pass
         except Exception as e:
             logger.debug(f"Could not schedule thread identity persist: {e}")
+
+
+def _checkin_metadata(ctx: UpdateContext):
+    meta = getattr(ctx, "meta", None)
+    if meta is None:
+        meta = ctx.mcp_server.agent_metadata.get(ctx.agent_id)
+    return meta
+
+
+def _latest_loop_incident(ctx: UpdateContext):
+    try:
+        incidents = getattr(_checkin_metadata(ctx), "loop_incidents", None) or []
+        return incidents[-1] if incidents else None
+    except Exception:
+        return None
+
+
+def _disclose_loop_advice(ctx: UpdateContext, latest_before) -> None:
+    """Return a loop pattern admission recorded as advice on this check-in.
+
+    The assessed path returns it through its warnings enrichment, which does
+    not run here. Admission requires the observe posture on this path, so a
+    detected pattern is always advice: recorded, never refused. An incident
+    is new when the newest entry is not the one present before admission
+    (the list is capped, so its length need not grow).
+    """
+    try:
+        last = _latest_loop_incident(ctx)
+        if last is None or last is latest_before:
+            return
+        if isinstance(last, dict) and last.get("advisory"):
+            warning = (
+                f"Loop pattern noticed: {last.get('reason')}. Under the observe "
+                "posture this is advice; nothing was refused."
+            )
+            if warning not in ctx.warnings:
+                ctx.warnings.append(warning)
+    except Exception as exc:  # noqa: BLE001 - advice only; the checkpoint is committed
+        logger.debug("Loop advice disclosure skipped: %s", exc)
+
+
+async def _record_checkpoint_activity(ctx: UpdateContext) -> None:
+    """Advance check-in accounting after a no-assessor acceptance.
+
+    The assessed path does this after assessment
+    (``agent_loop_detection.execute_admitted_update_async``): ``last_update``,
+    the recent update history that loop detection reads, ``total_updates``
+    and ``core.identities.last_activity_at``. Readers that judge whether an
+    agent is active (reviewer selection, stuck and silence checks, list and
+    archive sweeps) read these. The history records ``CHECKIN_RECORDED``
+    where the assessed path records a policy action. The checkpoint is
+    already committed, so a failure here is logged, never returned.
+    """
+    from datetime import datetime, timezone
+
+    from src.checkin_assessor import CHECKIN_RECORDED
+
+    try:
+        meta = _checkin_metadata(ctx)
+        if meta is None:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        meta.last_update = now
+        meta.add_recent_update(now, CHECKIN_RECORDED)
+        new_count = None
+        try:
+            from src.db import get_db
+
+            new_count = await get_db().increment_update_count(ctx.agent_id, extra_metadata={
+                "recent_update_timestamps": meta.recent_update_timestamps,
+                "recent_decisions": meta.recent_decisions,
+            })
+        except Exception as exc:  # noqa: BLE001 - mirrors the assessed path
+            logger.warning(
+                "Failed to record check-in activity for %s...: %s", ctx.agent_id[:8], exc,
+            )
+        if isinstance(new_count, int) and not isinstance(new_count, bool):
+            meta.total_updates = new_count
+        else:
+            meta.total_updates = int(getattr(meta, "total_updates", 0) or 0) + 1
+    except Exception as exc:  # noqa: BLE001 - the checkpoint is committed
+        logger.warning("Check-in accounting skipped for %s...: %s", ctx.agent_id[:8], exc)
+
+
+async def execute_locked_checkpoint_only(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
+    """Admit and record a check-in when the server runs no assessor.
+
+    Must be called inside the agent lock. Runs the same agent resolution,
+    thread tracking and authenticated admission (ownership, deployment
+    posture, archive gate, loop detection) as the assessed path, then
+    commits the neutral checkpoint, its sequence and its outbox event in one
+    transaction. It claims no assessment and creates, reads and saves no
+    EISV monitor, baseline or state row. After acceptance it advances the
+    same check-in accounting the assessed path does (last_update, the recent
+    update history loop detection reads, total_updates and last_activity_at).
+    When the caller states a confidence, it mints a process-local prediction
+    id linked to the checkpoint, so record_result can bind an outcome to this
+    check-in.
+    """
+    early_exit = await _ensure_registered_agent(ctx)
+    if early_exit:
+        return early_exit
+    await _update_thread_identity(ctx)
+
+    from src.agent_loop_detection import validate_update_admission_async
+    from src.checkin_assessor import require_observe_posture
+    from src.services.checkpoint_service import accept_checkpoint_only
+
+    latest_incident_before = _latest_loop_incident(ctx)
+    admission = await validate_update_admission_async(
+        ctx.agent_id, ctx.api_key, session_bound=True,
+    )
+    require_observe_posture(admission.posture)
+    await accept_checkpoint_only(ctx)
+    # Only a fresh acceptance gets here: a keyed replay, conflict or refusal
+    # stopped in accept_checkpoint_only, so a retry is not counted twice.
+    await _record_checkpoint_activity(ctx)
+    _disclose_loop_advice(ctx, latest_incident_before)
+
+    if ctx.recent_tool_results:
+        # The assessed path scores these as Phase-5 evidence (when enabled);
+        # say plainly that nothing here did.
+        warning = (
+            f"recent_tool_results ({len(ctx.recent_tool_results)} item(s)) was not "
+            "scored or recorded as outcomes: this server runs without a check-in "
+            "assessor. Use record_result to record an outcome."
+        )
+        if warning not in ctx.warnings:
+            ctx.warnings.append(warning)
+
+    if ctx.confidence is not None:
+        try:
+            from src.monitor_prediction import register_agent_prediction
+
+            ctx.checkpoint_prediction_id = register_agent_prediction(
+                ctx.agent_id,
+                float(ctx.confidence),
+                checkpoint_id=ctx.checkpoint_receipt.checkpoint_id,
+            )
+        except Exception as exc:
+            # The checkpoint is committed; an outcome can still be recorded
+            # unbound.
+            logger.debug("Checkpoint prediction id mint skipped: %s", exc)
+    return None
+
+
+async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
+    """Ensure agent exists, run agent-state mutations, call ODE update.
+
+    Must be called inside the agent lock context manager.
+    Caller must have already invoked prepare_unlocked_inputs(ctx) so
+    ctx.agent_state and ctx.policy_warnings are populated.
+    Returns an early-exit error response, or None to continue.
+    """
+    mcp_server = ctx.mcp_server
+
+    early_exit = await _ensure_registered_agent(ctx)
+    if early_exit:
+        return early_exit
+
+    # Capture previous void state for CIRS
+    ctx.previous_void_active = False
+    try:
+        monitor = mcp_server.monitors.get(ctx.agent_id)
+        if monitor and hasattr(monitor.state, 'void_active'):
+            ctx.previous_void_active = bool(monitor.state.void_active)
+    except Exception:
+        pass
+
+    # Preload agent baseline from PostgreSQL (if not already cached in-memory)
+    try:
+        from governance_core import get_baseline_or_none, set_agent_baseline, AgentBaseline
+        if get_baseline_or_none(ctx.agent_id) is None:
+            from src.db import get_db
+            db = get_db()
+            baseline_data = await db.load_agent_baseline(ctx.agent_id)
+            if baseline_data:
+                set_agent_baseline(ctx.agent_id, AgentBaseline.from_dict(baseline_data))
+                logger.debug(f"Loaded baseline from PostgreSQL for {ctx.agent_id[:12]}...")
+    except Exception as e:
+        logger.debug(f"Baseline preload skipped: {e}")
+
+    # Track Thread Identity across sessions (shared with the no-assessor path).
+    await _update_thread_identity(ctx)
 
     # Per-agent anomaly detection: add entropy if current signals deviate from baseline
     try:
@@ -1531,6 +1739,7 @@ async def _persist_agent_state_row(
             eisv_telemetry=eisv_telemetry,
             coherence_form=getattr(ctx, "coherence_form", None),
             eisv_instrument=_eisv_instrument_stamp(monitor),
+            stated_confidence=_stated_confidence_snapshot(monitor),
             report_excerpt=report_excerpt,
         )
         ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
@@ -1570,6 +1779,7 @@ async def _persist_agent_state_row(
                 eisv_telemetry=eisv_telemetry,
                 coherence_form=getattr(ctx, "coherence_form", None),
                 eisv_instrument=_eisv_instrument_stamp(monitor),
+                stated_confidence=_stated_confidence_snapshot(monitor),
                 report_excerpt=report_excerpt,
             )
             ctx.state_persistence = StatePersistenceReceipt.from_acknowledgement(state_id)
@@ -1667,10 +1877,11 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
                 if evidence_mode == "shadow":
                     detail["shadow_write"] = True
                 await record_outcome({
-                    # In-process emitter: vouched, but its ceiling still comes
-                    # from the provenance below, so these agent-attested rows
-                    # stay capped exactly as the public path's do.
-                    "_trusted_ingestion": True,
+                    # Deliberately NOT vouched (no _trusted_ingestion). The
+                    # items are the agent's own recent_tool_results, the same
+                    # agent-written shapes the public path caps, so they take
+                    # the same SELF_ATTESTED_CEILING and never train
+                    # calibration, whatever UNITARES_PHASE5_EVIDENCE_WRITE says.
                     "outcome_type": outcome_type,
                     "is_bad": is_bad,
                     "prediction_id": _prediction_id_for_phase5_evidence(ctx, evidence),
@@ -1707,8 +1918,42 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
             ctx.warnings.append(warning)
 
 
+async def _record_stated_confidence(ctx: UpdateContext) -> None:
+    """Build this check-in's stated-confidence trace and add it to the history.
+
+    Runs before the state row is written so the row carries the statement.
+    Display only: the history lives on a private monitor attribute that no
+    state, risk or verdict computation reads.
+    """
+    try:
+        from src.stated_confidence import build_trace, history_of, record_statement
+
+        monitor = ctx.monitor
+        if monitor is None:
+            return
+        # First check-in after a restart: bring the history back from the
+        # latest stored row before adding to it (single-shot, no-op after).
+        from src.agent_monitor_state import hydrate_stated_confidence_if_missing
+
+        await hydrate_stated_confidence_if_missing(monitor, ctx.agent_id)
+        ctx.stated_confidence_trace = build_trace(history_of(monitor), ctx.stated_confidence)
+        record_statement(monitor, ctx.stated_confidence)
+    except Exception as e:
+        logger.debug(f"Stated confidence not recorded: {e}")
+
+
+def _stated_confidence_snapshot(monitor: Any) -> Optional[dict]:
+    try:
+        from src.stated_confidence import snapshot_for_persistence
+
+        return snapshot_for_persistence(monitor)
+    except Exception:
+        return None
+
+
 async def execute_post_update_effects(ctx: UpdateContext) -> None:
     """Run post-update effects in their established fail-soft order."""
+    await _record_stated_confidence(ctx)
     await _post_update_health_and_baselines(ctx)
     await _post_update_cirs_and_drift(ctx)
     if not await _post_update_record_state(ctx):

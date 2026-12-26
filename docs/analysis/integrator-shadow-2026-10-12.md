@@ -105,7 +105,8 @@ The parent uses Git to export source and writes only the requested report.
 
 The instrument-preservation rule in
 [the core-boundary proposal](../proposals/active/eisv-core-boundary-v0.md#9-scientific-validation)
-remains in force. PR #2757 stays draft pending release of that preservation hold
-or an explicit operator waiver. This offline report does not waive it, add a
+was in force when this report was written, and PR #2757 stayed draft under it.
+That proposal's 2026-10-15 amendment ended the hold on live-path changes, and
+PR #2757 merged 2026-10-16. This offline report does not waive the rule, add a
 live shadow, refresh the golden fixture, establish agent outcome quality, or
 show how often these boundary states occur in production.

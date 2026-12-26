@@ -741,6 +741,14 @@ async def main():
                 "UNITARES_ALLOW_NO_CONTINUITY_SECRET allows. Continuity tokens and effect "
                 "grants are disabled, and session ids are derivable from agent UUIDs.", exc,
             )
+        # Local handlers run check-ins here too, so the same assessor
+        # configuration the HTTP server refuses is refused here.
+        from src.checkin_assessor import assessor_startup_refusal
+
+        _assessor_refusal = assessor_startup_refusal()
+        if _assessor_refusal:
+            logger.error(_assessor_refusal)
+            raise SystemExit(1)
     if not _proxied:
         continuity_status = await probe_identity_continuity_status()
         continuity_message = format_identity_continuity_startup_message(continuity_status)
@@ -779,15 +787,21 @@ async def main():
         # wanted.
 
         try:
-            from src.auto_ground_truth import collect_ground_truth_automatically, auto_ground_truth_collector_task
-            result = await collect_ground_truth_automatically(min_age_hours=2.0, max_decisions=50, dry_run=False)
-            if result.get('updated', 0) > 0:
-                logger.info(f"Auto-collected ground truth: {result['updated']} decisions updated")
-            from src.background_tasks import create_tracked_task
-            create_tracked_task(
-                auto_ground_truth_collector_task(interval_hours=6.0),
-                name="auto_ground_truth_collector",
-            )
+            # The collector grades the assessor's logged decisions; a server
+            # with no assessor (UNITARES_CHECKIN_ASSESSOR=none) has none, so
+            # it does not start, as in background_tasks.start_all_background_tasks.
+            from src.checkin_assessor import assessor_enabled
+
+            if assessor_enabled():
+                from src.auto_ground_truth import collect_ground_truth_automatically, auto_ground_truth_collector_task
+                result = await collect_ground_truth_automatically(min_age_hours=2.0, max_decisions=50, dry_run=False)
+                if result.get('updated', 0) > 0:
+                    logger.info(f"Auto-collected ground truth: {result['updated']} decisions updated")
+                from src.background_tasks import create_tracked_task
+                create_tracked_task(
+                    auto_ground_truth_collector_task(interval_hours=6.0),
+                    name="auto_ground_truth_collector",
+                )
         except Exception as e:
             logger.warning(f"Could not auto-collect ground truth: {e}", exc_info=True)
 

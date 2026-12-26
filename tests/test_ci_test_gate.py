@@ -85,14 +85,21 @@ def test_github_full_test_jobs_cover_every_test_file() -> None:
     _assert_shard_partition(yaml.safe_load(workflow), PROJECT_ROOT)
 
     assert "name: test (3.12)" in workflow
-    assert "needs: [test_shard, macos-platform, native-bootstrap]" in workflow
-    assert "needs.native-bootstrap.result != 'success'" in workflow
+    assert "needs: [test_shard, macos-scope, macos-platform, native-bootstrap]" in workflow
+    assert (
+        "needs.native-bootstrap.result != 'success' && !(needs.macos-scope.outputs.python_sidecars == 'false'"
+        " && needs.native-bootstrap.result == 'skipped')"
+    ) in workflow
     assert "uses: ./.github/workflows/native-bootstrap.yml" in workflow
     assert "needs: resolve-native-bootstrap-image" in workflow
     assert "version=\"$(tr -d '[:space:]' < PUBLISHED_VERSION)\"" in workflow
     assert "postgres-image: ${{ needs.resolve-native-bootstrap-image.outputs.postgres-image }}" in workflow
     assert "needs.test_shard.result != 'success'" in workflow
-    assert "needs.macos-platform.result != 'success'" in workflow
+    assert (
+        "needs.macos-platform.result != 'success' && !(needs.macos-scope.outputs.required == 'false'"
+        " && needs.macos-platform.result == 'skipped')"
+    ) in workflow
+    assert "needs.macos-scope.result != 'success'" in workflow
     assert "python -m coverage combine coverage-data" in workflow
     assert "cancel-in-progress: true" in workflow
     assert _coverage_floor(workflow) >= MIN_COVERAGE_FLOOR

@@ -292,6 +292,9 @@ async def test_ambiguous_commit_leaves_durable_delivery_for_recovery(
         "outcome_type": "test_passed",
         "prediction_id": prediction_id,
         "verification_source": "external_signal",
+        # The harness route vouches; an unvouched caller caps below the
+        # calibration floor and would queue no delivery.
+        "_trusted_ingestion": True,
         "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
     }
 
@@ -470,6 +473,9 @@ async def test_non_exact_score_is_canonical_across_response_row_replay_and_calib
         "outcome_score": 0.123456789,
         "prediction_id": prediction_id,
         "verification_source": "external_signal",
+        # The harness route vouches; an unvouched caller caps below the
+        # calibration floor and would queue no delivery.
+        "_trusted_ingestion": True,
         "detail": {"kind": "test", "tool": "pytest", "exit_code": 0},
     }
 

@@ -250,6 +250,7 @@ themeBtn.onclick = () => {
   syncThemeLabel();
   if (window.EISV && window.EISV.retheme) window.EISV.retheme();
   if (window.Risk && window.Risk.retheme) window.Risk.retheme();
+  if (window.Agents && window.Agents.retheme) window.Agents.retheme();
   Object.values(EXT).forEach((x) => { if (typeof x.mod.retheme === "function") x.mod.retheme(); });
 };
 
@@ -342,13 +343,14 @@ function refreshActive() {
 // Polling fallback — only fires when the stream is NOT connected.
 function refreshTick() { if (wsStatus !== "open") refreshActive(); }
 setInterval(refreshTick, REFRESH_MS);
-// Host observations are audit-only and intentionally do not masquerade as
-// agent runtime or EISV websocket updates. Keep that evidence clock fresh at
-// a gentler cadence when the socket is open; disconnected mode already uses
-// the normal 10-second polling fallback above.
+// Host observations (Activity, and the timeline's tool-call turns) are
+// audit-only and intentionally do not masquerade as agent runtime or EISV
+// websocket updates. Keep that evidence clock fresh at a gentler cadence when
+// the socket is open; disconnected mode already uses the normal 10-second
+// polling fallback above.
 setInterval(() => {
-  if (wsStatus !== "open" || document.hidden || isTyping() || activeSection !== "activity") return;
-  if (window.Activity) window.Activity.load();
+  if (wsStatus !== "open" || document.hidden || isTyping()) return;
+  if (activeSection === "activity" || activeSection === "timeline") refreshActive();
 }, RUNTIME_REFRESH_MS);
 // Heavier headline batch on a gentler cadence, only while watching the Overview.
 setInterval(() => {

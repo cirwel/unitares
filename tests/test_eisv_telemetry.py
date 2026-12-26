@@ -592,10 +592,18 @@ def test_self_report_record_keeps_reported_and_dampened_confidence_apart():
 
     dampened = SimpleNamespace(arguments={"confidence": "0.8"}, confidence=0.55, confidence_dampened=True)
     assert _self_report_record(dampened) == {
-        "confidence_reported": 0.8, "confidence_effective": 0.55, "confidence_dampened": True}
+        "confidence_reported": 0.8,
+        "confidence_effective": 0.55,
+        "confidence_dampened": True,
+        "confidence_statement_source": "capped",
+    }
     silent = SimpleNamespace(arguments={}, confidence=None, confidence_dampened=False)
     assert _self_report_record(silent) == {
-        "confidence_reported": None, "confidence_effective": None, "confidence_dampened": False}
+        "confidence_reported": None,
+        "confidence_effective": None,
+        "confidence_dampened": False,
+        "confidence_statement_source": "not_stated",
+    }
     garbage = SimpleNamespace(arguments={"confidence": "high"}, confidence=None)
     assert _self_report_record(garbage)["confidence_reported"] is None
 
@@ -668,3 +676,40 @@ def test_behavioral_innovation_flows_into_telemetry_envelope():
         "S": 0.65,
         "V": -0.2,
     }
+    assert summarize_eisv_telemetry(seed_env)["behavioral_innovation"] == {
+        "E": None,
+        "I": None,
+        "S": None,
+        "V": None,
+    }
+    assert summarize_eisv_telemetry(shock_env)["behavioral_innovation"] == {
+        "E": -0.5,
+        "I": -0.3,
+        "S": 0.65,
+        "V": -0.2,
+    }
+
+
+def test_legacy_state_summary_sanitizes_behavioral_innovation():
+    from src.eisv_telemetry import summarize_state_eisv_telemetry
+
+    summary = summarize_state_eisv_telemetry({
+        "behavioral_eisv": {
+            "obs_source": "behavioral_sensor",
+            "confidence": 0.6,
+            "innovation": {
+                "E": -0.048,
+                "I": "not-a-float",
+                "S": True,
+                "V": float("-inf"),
+            },
+        },
+    })
+    assert summary["behavioral_innovation"] == {
+        "E": -0.048,
+        "I": None,
+        "S": None,
+        "V": None,
+    }
+    assert summarize_state_eisv_telemetry({"behavioral_eisv": {}})["behavioral_innovation"] is None
+    assert summarize_eisv_telemetry({"derivation": {}})["behavioral_innovation"] is None

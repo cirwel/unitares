@@ -1,19 +1,22 @@
 name: Promote Release
 
-# Step 8 of docs/operations/RELEASE_PROCESS.md as one approval. `verify` reads
-# the already-published artifacts and records their evidence; `promote` waits for
-# a required reviewer on the release-promotion environment, then moves GHCR
-# latest to the verified server digest without rebuilding; `pin` pushes a branch
-# that advances PUBLISHED_VERSION. The releasing agent opens that branch's PR
-# and queues it (GITHUB_TOKEN cannot open pull requests in this repository by
-# setting); the environment approval is the one human act.
+# Steps 7-8 of docs/operations/RELEASE_PROCESS.md. `verify` reads the
+# already-published artifacts and records their evidence; once it and the
+# native-bootstrap acceptance pass, `promote` re-reads that evidence and moves
+# GHCR latest to the verified server digest without rebuilding; `pin` pushes a
+# branch that advances PUBLISHED_VERSION. The releasing agent opens that
+# branch's PR and queues it (GITHUB_TOKEN cannot open pull requests in this
+# repository by setting). No person approves the promotion: until 2026-12-22 a
+# required reviewer on a `release-promotion` environment did, after these same
+# checks had passed, and saw nothing they had not (operator, 2026-12-22,
+# KG 2026-12-22T08:41:36.525445+00:00).
 #
 # The lease-plane and database images are verified but never tagged `latest`.
 # The tagged docker-compose.yml already names them by the release tag
 # (version_manager.py moves those pins with VERSION when the release is
 # prepared), so the install pins that `pin` advances are what direct users to
 # them. Compose names an exact release, the doctor fails a floating tag, and a
-# second mutable pointer would need its own guard across the approval wait.
+# second mutable pointer would need its own guard between verify and promote.
 #
 # What gets verified follows the tagged Compose file, because that file is what
 # a release checkout pulls. The lease plane is always required. The server and
@@ -41,14 +44,12 @@ env:
   IMAGE_NAME: ${{ github.repository }}
   LEASE_PLANE_IMAGE_NAME: ${{ github.repository }}-lease-plane
   POSTGRES_IMAGE_NAME: ${{ github.repository }}-postgres
-  PROMOTION_ENVIRONMENT: release-promotion
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: read
       attestations: read
       packages: read
     outputs:
@@ -74,23 +75,6 @@ jobs:
           fi
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-
-      - name: Refuse an ungated promotion environment
-        # GitHub creates a missing environment on first use with no protection,
-        # which would turn the approval into a formality. Fail closed instead.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # gh prints a 404 body to stdout, so a failed call must not be parsed.
-          if ! reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/$PROMOTION_ENVIRONMENT" \
-            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]? | select((.type == "User" or .type == "Team") and ((.reviewer.id? | type) == "number") and (.reviewer.id > 0))] | length' 2>/dev/null); then
-            reviewers=0
-          fi
-          case "$reviewers" in ''|*[!0-9]*) reviewers=0 ;; esac
-          if [ "$reviewers" -lt 1 ]; then
-            echo "Environment '$PROMOTION_ENVIRONMENT' must exist with a required reviewer before promotion." >&2
-            exit 1
-          fi
 
       - name: Check out master with release tags
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -217,7 +201,7 @@ jobs:
           prior_latest=$(docker buildx imagetools inspect "$REGISTRY/$IMAGE_NAME:latest" --format '{{json .Manifest}}' \
             | jq -r .digest)
           [[ "$prior_latest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-            echo "Could not resolve the pre-approval latest digest." >&2; exit 1; }
+            echo "Could not resolve the latest digest before promotion." >&2; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
           echo "prior_latest=$prior_latest" >> "$GITHUB_OUTPUT"
@@ -228,7 +212,7 @@ jobs:
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           # This job never logs in, so an image that anonymous pulls cannot read
-          # (a new GHCR package starts private) fails here, before any approval.
+          # (a new GHCR package starts private) fails here, before anything moves.
           image="$REGISTRY/$LEASE_PLANE_IMAGE_NAME:$RELEASE_TAG"
           digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "No index digest for $image" >&2; exit 1; }
@@ -370,7 +354,7 @@ jobs:
             fi
             echo "| Release page | published |"
             echo
-            echo "Promotion waits for approval on the \`$PROMOTION_ENVIRONMENT\` environment."
+            echo "Promotion follows once native-bootstrap acceptance passes."
           } >> "$GITHUB_STEP_SUMMARY"
 
   native-bootstrap:
@@ -384,9 +368,7 @@ jobs:
   promote:
     needs: [verify, native-bootstrap]
     runs-on: ubuntu-latest
-    environment: release-promotion
     permissions:
-      actions: read
       contents: read
       attestations: read
       packages: write
@@ -401,7 +383,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4
 
-      - name: Revalidate release evidence after approval
+      - name: Revalidate release evidence before moving latest
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
@@ -414,15 +396,6 @@ jobs:
         run: |
           # A job-specific re-run can reuse verify outputs for 30 days. Re-read
           # every mutable pointer immediately before touching latest.
-          if ! reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/$PROMOTION_ENVIRONMENT" \
-            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]? | select((.type == "User" or .type == "Team") and ((.reviewer.id? | type) == "number") and (.reviewer.id > 0))] | length' 2>/dev/null); then
-            reviewers=0
-          fi
-          case "$reviewers" in ''|*[!0-9]*) reviewers=0 ;; esac
-          if [ "$reviewers" -lt 1 ]; then
-            echo "Environment '$PROMOTION_ENVIRONMENT' no longer has a required reviewer." >&2
-            exit 1
-          fi
           scripts/ci/release_promotion_freshness.sh promote
           draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
           if [ "$draft" != "false" ]; then

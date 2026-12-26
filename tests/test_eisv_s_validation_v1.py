@@ -578,7 +578,9 @@ def test_plumbing_check_cli_end_to_end_rejects_all_mutants_and_prints_no_s(tmp_p
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        timeout=240,
+        # A hang guard, not a speed target. CI usually takes 140-175s; a slow
+        # runner passed 240s on 2026-12-21 and turned master red.
+        timeout=480,
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert proc.stderr.strip() == ""

@@ -903,3 +903,127 @@ def test_non_proposal_archive_docs_checked_for_relative_links_only(
 
 
 
+
+
+# --- check_moved_refs: references to files that were moved or deleted ---
+
+
+def test_moved_ref_flags_path_git_recorded_as_gone(stub_repo, doc_health):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text("Uses `src/lease_plane/models.py` and `src/audit_log.py`.\n")
+    warnings = doc_health.check_moved_refs([md], {"src/lease_plane/models.py"})
+    assert len(warnings) == 1
+    assert "src/lease_plane/models.py" in warnings[0]
+    assert "design.md:1" in warnings[0]
+
+
+def test_moved_ref_ignores_planned_path_never_tracked(stub_repo, doc_health):
+    md = stub_repo / "design.md"
+    md.write_text("Will add `src/not_built_yet.py`.\n")
+    assert doc_health.check_moved_refs([md], {"src/other.py"}) == []
+
+
+def test_moved_ref_ignores_path_that_exists_again(stub_repo, doc_health):
+    md = stub_repo / "design.md"
+    md.write_text("See `src/audit_log.py:12`.\n")
+    assert doc_health.check_moved_refs([md], {"src/audit_log.py"}) == []
+
+
+def test_moved_ref_strips_line_locator(stub_repo, doc_health):
+    md = stub_repo / "design.md"
+    md.write_text("See `tests/test_old.py:36-38`.\n")
+    warnings = doc_health.check_moved_refs([md], {"tests/test_old.py"})
+    assert len(warnings) == 1
+
+
+def test_moved_ref_leaves_dated_records_alone(stub_repo, doc_health):
+    for name in ("audit-2026-10-12.md", "survey-2026-09.md"):
+        md = stub_repo / name
+        md.write_text("At the time: `src/gone.py`.\n")
+        assert doc_health.check_moved_refs([md], {"src/gone.py"}) == []
+
+
+def test_moved_ref_baseline_suppresses_only_its_own_pair(stub_repo, doc_health):
+    md = stub_repo / "design.md"
+    md.write_text("`src/gone.py` and `src/also_gone.py`.\n")
+    warnings = doc_health.check_moved_refs(
+        [md], {"src/gone.py", "src/also_gone.py"}, {("design.md", "src/gone.py")}
+    )
+    assert len(warnings) == 1
+    assert "src/also_gone.py" in warnings[0]
+
+
+def test_committed_moved_ref_baseline_holds_on_this_tree(doc_health):
+    once_tracked = doc_health._paths_once_tracked()
+    if once_tracked is None:
+        pytest.skip("git history unavailable (shallow clone)")
+    warnings = doc_health.check_moved_refs(
+        doc_health.collect_md_files(), once_tracked, doc_health._load_moved_ref_baseline()
+    )
+    assert warnings == []
+
+
+def test_moved_ref_has_no_prose_escape(stub_repo, doc_health):
+    """Words on the line never excuse a path; the fix is to drop or correct it."""
+    md = stub_repo / "design.md"
+    md.write_text("`src/gone.py` was removed and is no longer needed.\n")
+    assert len(doc_health.check_moved_refs([md], {"src/gone.py"})) == 1
+
+
+def test_moved_ref_flags_markdown_link_to_moved_file(stub_repo, doc_health):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text(
+        "[client](../../../src/lease_plane/client.py) and "
+        "[log](../../../src/audit_log.py) and [site](https://example.org/x.py)\n"
+    )
+    warnings = doc_health.check_moved_refs([md], {"src/lease_plane/client.py"})
+    assert len(warnings) == 1
+    assert "src/lease_plane/client.py" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "[client](src/lease_plane/client.py)",
+        '[client](../../../src/lease_plane/client.py "Client")',
+        "[client](../../../src/lease_plane/client.py#L10 'Client')",
+        "[client](<../../../src/lease_plane/client.py>)",
+        "[client](../../../src/lease_plane/client.py:73)",
+        "[client](../../../src/lease_plane/client.py:Client)",
+    ],
+)
+def test_moved_ref_link_forms(stub_repo, doc_health, link):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text(f"See {link}.\n")
+    warnings = doc_health.check_moved_refs([md], {"src/lease_plane/client.py"})
+    assert len(warnings) == 1
+
+
+def test_moved_ref_link_that_resolves_beside_the_document_is_fine(stub_repo, doc_health):
+    md = stub_repo / "docs" / "design.md"
+    md.parent.mkdir(parents=True)
+    (md.parent / "client.py").touch()
+    md.write_text("See [client](client.py).\n")
+    assert doc_health.check_moved_refs([md], {"client.py"}) == []
+
+
+@pytest.mark.parametrize(
+    "link",
+    ['[old](../../../docs/old.md "Old design")', "[old](<../../../docs/old.md>)"],
+)
+def test_moved_ref_covers_titled_links_to_moved_documents(stub_repo, doc_health, link):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text(f"See {link}.\n")
+    assert len(doc_health.check_moved_refs([md], {"docs/old.md"})) == 1
+
+
+def test_moved_ref_link_that_resolves_from_repo_root_is_fine(stub_repo, doc_health):
+    md = stub_repo / "docs" / "proposals" / "active" / "design.md"
+    md.parent.mkdir(parents=True)
+    md.write_text("See [log](src/audit_log.py).\n")
+    gone = {"docs/proposals/active/src/audit_log.py"}
+    assert doc_health.check_moved_refs([md], gone) == []

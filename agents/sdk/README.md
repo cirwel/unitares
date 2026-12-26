@@ -19,10 +19,10 @@ To install the SDK as it shipped with a specific server release, use the Git
 URL instead:
 
 ```bash
-pip install "unitares-sdk @ git+https://github.com/cirwel/unitares@v4.1.0#subdirectory=agents/sdk"
+pip install "unitares-sdk @ git+https://github.com/cirwel/unitares@v5.2.0#subdirectory=agents/sdk"
 ```
 
-Replace `@v4.1.0` with another server release tag only after checking the
+Replace `@v5.2.0` with another server release tag only after checking the
 [compatibility map](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md).
 Pin a commit SHA when reproducing a specific development build.
 
@@ -142,7 +142,7 @@ Override these to extend behavior:
 | Hook | When | Signature | Return |
 |---|---|---|---|
 | `run_cycle(client)` | Each iteration. The only required override. | `(client) -> CycleResult \| None` | `CycleResult` or `None` |
-| `on_after_checkin(client, checkin_result, cycle_result)` | After each check-in, even on pause/reject. Use for receipt or metric logging, state writes, and custom telemetry that needs the server response. | All three args typed via `unitares_sdk.models`. | `None` |
+| `on_after_checkin(client, checkin_result, cycle_result)` | After each assessed check-in, even on pause/reject. Not for a replay (`CheckinReplay`) or a check-in the server recorded without assessing (`CheckinRecorded`): neither carries a verdict. Use for receipt or metric logging, state writes, and custom telemetry that needs the server response. | All three args typed via `unitares_sdk.models`. | `None` |
 | `on_verdict_pause(client, checkin_result, cycle_result)` | When the server returns a `pause` policy action (`verdict`). Use for self-recovery. | Same arg signature as `on_after_checkin` for consistency. | `True` to retry the check-in once; `False` to let `VerdictError` propagate. |
 
 Hook exceptions are logged and swallowed — a broken hook cannot take

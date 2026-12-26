@@ -64,8 +64,9 @@ def full_record(*args, **kwargs):
 
 
 @pytest.fixture(autouse=True)
-def no_cloud_reads(monkeypatch):
+def no_cloud_reads(monkeypatch, tmp_path):
     """Unit commands must not contact GitHub; native fixtures opt in explicitly."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.delenv("UNITARES_REVIEWER", raising=False)
     monkeypatch.setattr(rg, "_CARRY_BASES", {})
     monkeypatch.setattr(rg, "read_native", lambda *args: rg.NativeReview([]))
@@ -1042,12 +1043,12 @@ def test_a_valid_attestation_with_a_unicode_verifier_is_reviewed_not_carried(car
 
 def test_the_held_check_names_the_waiver_route_when_no_family_is_left():
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
-                                     {"anthropic"}, {"google", "openai"})
+                                     {"anthropic"}, {"google", "openai", "zhipu"})
     assert "no family outside the authors is left" in desc
     assert "waiver with a line allowance" in desc and "none of the gate's own files" in desc
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
                                      {"anthropic"}, {"openai"})
-    assert "eligible to review: google" in desc and "waiver" not in desc
+    assert "eligible to review: google, zhipu" in desc and "waiver" not in desc
 
 
 def test_the_carry_walks_through_several_base_merges(carry_repo):
@@ -1120,8 +1121,16 @@ def test_parse_verdict(text, expected):
 
 
 def _comment(rec, association="OWNER", url="u", text="1. fixed in abc\n2. rebutted: x"):
-    return {"author_association": association, "html_url": url,
-            "body": rg.render_marker(rec) + "\n" + text}
+    """A record comment with what `render_body` gives the kind of record it is:
+    a review ends in its verdict line, and a joined native receipt names the
+    native review it joined."""
+    body = rg.render_marker(rec) + "\n" + text
+    if not rec.disposed and rec.verdict == "CLEAN" and rec.reviewer == "codex-native":
+        body = (rg.render_marker(rec) + "\n### Review record — CLEAN — native review joined: "
+                + (url or "u") + f"\n\nDiff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n" + text)
+    elif not rec.disposed and rec.verdict in {"CLEAN", "FINDINGS"} and rg.parse_verdict(text) is None:
+        body += "\nVERDICT: " + ("CLEAN" if rec.verdict == "CLEAN" else f"FINDINGS({rec.findings})")
+    return {"author_association": association, "html_url": url, "body": body}
 
 
 def test_marker_roundtrip():
@@ -1386,6 +1395,38 @@ def test_sweep_uses_only_callers_ordered_choices(monkeypatch, tmp_path, choices,
         assert not calls
 
 
+@pytest.mark.parametrize("state,expected", [
+    ("expired", "claude"), ("unavailable", "claude"), ("completed", "claude"),
+    ("followup", "claude"),
+    ("recent", "codex"), ("running", None), ("other-key", "codex"), ("untrusted", "codex"),
+])
+def test_sweep_does_not_starve_next_reviewer_while_codex_cli_cools(monkeypatch, tmp_path, state, expected):
+    key = "old" if state == "other-key" else "k"
+    comment = {"author_association": "NONE" if state == "untrusted" else "OWNER",
+               "created_at": rg.datetime.now().isoformat() if state == "recent" else "2026-01-01T00:00:00Z",
+               "body": f"<!-- {rg.NATIVE_REQUEST} head=h key={key} -->"}
+    native = rg.NativeReview([], running=state == "running", completed=state == "completed",
+                             unavailable_reason="outage" if state == "unavailable" else "")
+    comments = [] if state in ("unavailable", "completed", "running", "followup") else [comment]
+    monkeypatch.setattr(rg, "followup_candidate", lambda *a: object() if state == "followup" else None)
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [_pr(3)])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    monkeypatch.setattr(rg, "read_native", lambda *a: native)
+    monkeypatch.setattr(rg, "native_enabled", lambda: True)
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    rg.remember_unavailable("codex", "ERROR: You’ve hit your usage limit.", "exit 1")
+    calls = []
+    monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: calls.append(kw["env"]["UNITARES_REVIEWER"])
+                        or SimpleNamespace(returncode=0))
+    args = SimpleNamespace(reviewer=["codex", "claude"], quiet_minutes=0, dry_run=False,
+                           worktree=str(tmp_path / "wt"))
+    assert rg.cmd_sweep(args) == 0
+    assert calls == ([expected] if expected else [])
+
+
 @pytest.mark.parametrize("branch,family", [
     ("codex/neutrality-1019", "openai"),
     ("claude/sweep-author-family", "anthropic"),
@@ -1497,13 +1538,14 @@ def test_signature_author_families(body, families):
 
 @pytest.mark.parametrize("branch,body,families", [
     ("agy/x", _signed("claude-opus-5-5"), {"anthropic"}),    # Claude in agy is Anthropic
-    ("claude/x", _signed("gemini-4-argon"), {"google"}),     # the signature outranks the prefix
-    ("claude/x", "", {"anthropic"}),                         # no signature: prefix fallback
-    ("claude/x", _signed("hermes-4-70b"), {"anthropic"}),    # unclassified signature: prefix fallback
+    ("claude/x", _signed("gemini-4-argon"), {"anthropic", "google"}),  # both sources count
+    ("claude/x", _signed("claude-opus-5-5"), {"anthropic"}),
+    ("claude/x", "", {"anthropic"}),                         # no signature: the prefix alone
+    ("claude/x", _signed("hermes-4-70b"), {"anthropic"}),    # unclassified signature: the prefix alone
     ("agy/x", "", set()),
     ("hermes/x", _signed("unavailable"), set()),
 ])
-def test_pr_author_families_reads_the_signature_before_the_prefix(branch, body, families):
+def test_pr_author_families_joins_the_signatures_and_the_prefix(branch, body, families):
     assert rg.pr_author_families({"headRefName": branch, "body": body}) == families
 
 
@@ -2014,7 +2056,7 @@ def test_foreground_joins_running_review_and_returns_its_result(repo, monkeypatc
         assert background.held
 
         def finish_review(seconds):
-            comments.append(_comment(full_record(key, verdict, 1, False, "claude")))
+            comments.append(_comment(full_record(key, verdict, int(verdict != "CLEAN"), False, "claude")))
             background.__exit__()
 
         monkeypatch.setattr(rg.time, "sleep", finish_review)
@@ -2044,7 +2086,7 @@ def test_review_returns_findings_text_to_the_working_agent(tmp_path, monkeypatch
     assert records[0][1].verdict == "FINDINGS"
 
 
-def test_failed_reviewer_exposes_cause_and_an_alternative(tmp_path, monkeypatch, capsys):
+def test_failed_reviewer_keeps_diagnostics_local_and_offers_an_alternative(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(rg, "diff_key", lambda *args: "k")
     monkeypatch.setattr(rg, "diff_text", lambda *args: "diff")
@@ -2054,7 +2096,9 @@ def test_failed_reviewer_exposes_cause_and_an_alternative(tmp_path, monkeypatch,
     monkeypatch.setattr(rg, "post_record", lambda *args: records.append(args))
     assert rg._review_locked(SimpleNamespace(base="master", budget=10), 1, "k", "claude") == rg.UNREVIEWED
     output = capsys.readouterr().out
-    assert "Weekly limit reached" in output and "record <file>" in output
+    assert "Weekly limit reached" not in output and "record <file>" in output
+    assert "provider unavailable" in output
+    assert "Weekly limit reached" in (rg.review_out_dir("k", "claude") / "review.txt").read_text()
     assert records[0][1].verdict == "FAILED"
 
 
@@ -2175,11 +2219,18 @@ def test_findings_stop_fallback(repo, monkeypatch):
     assert calls == ["claude"]
 
 
+def _interrupted_reviewer(answer, note):
+    def run(reviewer, prompt, out, *args):
+        (out / "last-message.txt").write_text(answer)
+        return answer, note
+    return run
+
+
 @pytest.mark.parametrize("output", ["[P1] Unsafe access path found before failure",
     "Unsafe access path found before failure.\nVERDICT: FINDINGS(1)"])
 def test_partial_findings_during_provider_failure_are_not_an_advisory_outage(repo, monkeypatch, output):
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (output, "exit 1"))
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(output, "exit 1"))
     records = []
     monkeypatch.setattr(rg, "post_record", lambda *a: records.append(a[1]))
     args = SimpleNamespace(base="master", budget=30, reviewer="codex")
@@ -2239,6 +2290,360 @@ def test_explicit_provider_retry_recovers_and_clears_cooldown(repo, monkeypatch)
     args = SimpleNamespace(base="master", budget=30, reviewer="codex")
     assert rg.review_with_fallback(args, 1, "k", "codex") == 0
     assert calls == ["codex"] and rg.provider_cooldown("codex") is None
+
+
+def test_subscription_outage_is_shared_private_and_resumes_on_the_same_diff(repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    clock = [1000]
+    monkeypatch.setattr(rg.time, "time", lambda: clock[0])
+    diagnostic = "Claude Code can't use your Claude subscription, please visit example.invalid/private"
+    answers = iter([(diagnostic, "exit 1")] * 4 + [("Reviewed the callers.\nVERDICT: CLEAN", "exit 0")])
+    comments = []
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: next(answers))
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, heading, text: comments.append({
+        "body": rg.render_body(rec, heading, text), "author_association": "OWNER"}))
+    args = SimpleNamespace(base="master", budget=30, reviewer=None, _prior_comments=comments)
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    for _ in range(4):
+        assert rg.review_with_fallback(args, 1, "k", "claude") == rg.UNREVIEWED
+        assert rg.parse_record(comments[-1]["body"]).verdict == "FAILED"
+        assert rg.failed_runs(comments, "k", "claude") == 0
+        assert rg.latest_matching(comments, "k").status()[0] == "pending"
+        assert not rg.passing_families(comments, "k")
+        with monkeypatch.context() as mp:
+            mp.chdir(other)
+            clock[0] += rg.ACCESS_COOLDOWN_S - 1
+            assert rg.provider_cooldown("claude") == "subscription"
+            assert rg.review_with_fallback(args, 2, "other", "claude") == rg.UNREVIEWED
+            assert rg.provider_cooldown("codex") is None
+        clock[0] += 1
+    path = rg.provider_state_path("claude")
+    private = rg.review_out_dir("k", "claude") / "review.txt"
+    assert diagnostic in private.read_text()
+    assert path.stat().st_mode & 0o077 == private.stat().st_mode & 0o077 == 0
+    assert "example.invalid" not in path.read_text() + str(comments) + capsys.readouterr().out
+    assert rg.review_with_fallback(args, 1, "k", "claude") == 0
+    # Four failed probes produce only one outage notice and the final review.
+    assert len(comments) == 2 and rg.latest_matching(comments, "k").status()[0] == "success"
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("failure", ["startup", "invalid_model"])
+def test_broken_installations_and_retired_models_keep_retry_limit(repo, monkeypatch, failure):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-retired")
+    provider = "claude" if failure == "startup" else "antigravity"
+    def run(provider, prompt, out, *args):
+        if failure == "startup":
+            return "private details", "could not start claude: PermissionError"
+        (out / "agy-invalid-model.txt").write_text("1")
+        return "private details", "exit 1"
+    comments = []
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: comments.append({
+        "body": rg.render_body(*a), "author_association": "OWNER"}))
+    now = 100
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    args = SimpleNamespace(base="master", budget=30, reviewer=None, _prior_comments=comments)
+    for _ in range(rg.SWEEP_MAX_FAILED):
+        assert rg.review_with_fallback(args, 1, "k", provider) == rg.UNREVIEWED
+        assert rg.provider_cooldown(provider) == failure
+        now += rg.PROVIDER_COOLDOWN_S
+    assert rg.failed_runs(comments, "k", provider) == rg.SWEEP_MAX_FAILED
+    assert provider not in rg.second_family_candidates("b", set(), comments, "k")
+    assert "private details" not in str(comments)
+
+
+def test_outage_deduplication_requires_same_trusted_diff_provider_and_model():
+    rec = full_record("k", "FAILED", 0, False, "antigravity", model="gemini-a", provider_outage=True)
+    assert rg._already_reported([_comment(rec)], rec)
+    assert not rg._already_reported([_comment(rec, association="NONE")], rec)
+    for changes in ({"key": "other"}, {"reviewer": "claude"}, {"model": "gemini-b"}):
+        assert not rg._already_reported([_comment(rg.dc_replace(rec, **changes))], rec)
+    completed = rg.dc_replace(rec, verdict="CLEAN", provider_outage=False)
+    assert not rg._already_reported([_comment(rec), _comment(completed)], rec)
+
+
+@pytest.mark.parametrize("provider", ["claude", "antigravity"])
+def test_failed_review_keeps_unlabelled_findings_separate_from_diagnostics(repo, monkeypatch, provider):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    findings = "1. a.py:3 loses the original value.\n2. b.py:10 updates twice.\nVERDICT: FINDINGS(2)"
+    def run(provider, prompt, out, *args):
+        msg = ("Claude Code can't use your Claude subscription, private details\n" + findings
+               if provider == "claude" else json.dumps({"status": "ERROR", "response": findings,
+                                                        "error": "Individual quota reached. private details"}))
+        (out / "last-message.txt").write_text(msg)
+        return msg, "exit 1"
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 2 and rec.scope == "full-required"
+    assert "a.py:3 loses" in posted[0] and "b.py:10 updates" in posted[0]
+    assert "private details" not in posted[0] and "VERDICT:" not in posted[0]
+    assert ("were withheld" in posted[0]) == (provider == "claude")
+
+
+def test_interrupted_review_warns_when_all_finding_text_looks_like_diagnostics(repo, monkeypatch):
+    answer = ("Error: the retry loop never exits (a.py:10)\n"
+              "Unauthorized: the admin handler skips the check\n"
+              "Quota: the counter never resets\nVERDICT: FINDINGS(3)")
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(answer, "exit 1"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 3 and rec.scope == "full-required"
+    assert posted[0].count("were withheld") == 1 and ".review-cache" in posted[0]
+    assert all(line not in posted[0] for line in answer.splitlines())
+    assert (rg.review_out_dir("k", "claude") / "last-message.txt").read_text() == answer
+
+
+@pytest.mark.parametrize("status,prefix", [("ERROR", ""), ("RESOURCE_EXHAUSTED", ""),
+                                          ("RESOURCE_EXHAUSTED", "AGY_ERROR: ")])
+@pytest.mark.parametrize("duration,seconds", [
+    ("19h29m25s", 70165), ("2d 1h 5m", 176700), ("49s", 49),
+    ("0s", 3600), ("123456d", 3600), ("eventually", 3600),
+])
+def test_agy_reset_honored_only_for_affected_model(monkeypatch, duration, seconds, status, prefix):
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    payload = prefix + json.dumps({"status": status, "response": "Resets in 2s.",
+                                   "error": f"Individual quota reached. Resets in {duration}."})
+    with rg._agy_model("gemini-a"):
+        assert rg.remember_unavailable("antigravity", payload, "exit 3")
+    with rg._agy_model("gemini-b"):
+        assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("gemini-a"):
+        now += seconds - 1
+        assert rg.provider_cooldown("antigravity") == "quota"
+        now += 1
+        assert rg.provider_cooldown("antigravity") is None
+
+
+def test_claude_limit_without_usage_qualifier_honors_local_reset(monkeypatch):
+    now = rg.datetime(2026, 12, 19, 12, 30, tzinfo=rg.ZoneInfo("America/Denver")).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    assert rg.remember_unavailable("claude", "You've hit your limit · resets 2pm (America/Denver)", "exit 1")
+    assert rg._provider_hold("claude")["retry_after"] == now + 5400
+
+
+@pytest.mark.parametrize("message,seconds", [
+    ("Claude AI usage limit reached|{epoch}", 7200),
+    ("Claude AI usage limit reached|1234567890", 3600),
+    ("Claude AI usage limit reached|9999999999", 3600),
+    ("Claude Opus weekly limit reached ∙ resets 1am (America/Denver)", 9000),
+    ("You've hit your Fable limit · resets Jan 2 at 4pm (America/Denver)", 149400),
+    ("You’ve hit your Sonnet limit · resets 1am (America/Denver)", 9000),
+    ("You've hit your weekly limit · resets Jan 2 at 4pm (America/Denver)", 149400),
+    ("You’ve hit your weekly limit · resets Jan 2, 4pm (America/Denver)", 149400),
+    ("You've hit your weekly limit · resets Jan 15 at 4pm (America/Denver)", 3600),
+    ("You've hit your weekly limit · resets Feb 31 at 4pm (America/Denver)", 3600),
+    ("You've hit your session limit · resets 11pm (America/Denver)", 1800),
+])
+def test_claude_legacy_and_weekly_resets(monkeypatch, message, seconds):
+    now = rg.datetime(2026, 12, 31, 22, 30, tzinfo=rg.ZoneInfo("America/Denver")).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    output = message.format(epoch=int(now + 7200))
+    assert rg.remember_unavailable("claude", output, "exit 1")
+    assert rg.provider_cooldown("claude") == "quota"
+    assert rg._provider_hold("claude")["retry_after"] == now + seconds
+
+
+def test_claude_five_hour_reset_uses_local_clock_when_zone_omitted(monkeypatch):
+    now = rg.datetime(2026, 12, 19, 19, 30).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    assert rg.remember_unavailable("claude", "You've hit your 5-hour limit · resets 8:50pm", "exit 1")
+    assert rg._provider_hold("claude")["retry_after"] == now + 4800
+
+
+def test_provider_clock_reset_formats():
+    local = rg.datetime(2026, 12, 19, 22, 30).timestamp()
+    assert rg._reset_delay("try again at Dec 20th, 2026 2:30 AM.", local) == 4 * 3600
+    denver = rg.datetime(2026, 12, 19, 22, 30, tzinfo=rg.ZoneInfo("America/Denver")).timestamp()
+    assert rg._reset_delay("resets 2pm (America/Denver)", denver) == 15.5 * 3600
+    assert rg._reset_delay("resets 11:15pm (America/Denver)", denver) == 2700
+    assert rg._reset_delay("resets 3pm (Unknown/Zone)", local) == rg.PROVIDER_COOLDOWN_S
+    assert rg._reset_delay("Retry-After: 125", local) == 125
+    assert rg._reset_delay("try again at Dec 11th, 2026 2:30 AM.", local) == rg.PROVIDER_COOLDOWN_S
+
+
+@pytest.mark.parametrize("reviewer,output,note", [
+    ("antigravity", '{"status":"SUCCESS","response":"Individual quota reached."}', "exit 1"),
+    ("antigravity", '{"status":"ERROR","error":"EOF","response":"weekly limit"}', "exit 1"),
+    ("codex", "Checked the rate limit and quota handler", "exit 1"),
+    ("codex", "Rate limit code is misleading, see a.py:3.", "exit 1"),
+    ("claude", "Authentication required only on this route.", "exit 1"),
+    ("codex", "checkout path", "could not start codex: checkout path contains glob characters"),
+    ("claude", "Authentication required only on this route.\nVERDICT: CLEAN", "exit 1"),
+    ("claude", "You've hit your weekly limit", "exit 0"),
+    ("claude", "Limit reached for the number of retries in a.py.", "exit 1"),
+    ("claude", "The Claude AI usage limit reached|1751385600 message is handled.", "exit 1"),
+    ("claude", "Claude Opus weekly limit check fails at a.py:12", "exit 1"),
+    ("claude", "You've hit your Fable limit in the retry loop at a.py:12.", "exit 1"),
+    ("claude", "You've hit your compile limit · resets 1am (America/Denver)", "exit 1"),
+    ("claude", "Claude AI usage limit reached|1751385600", "exit 0"),
+    ("claude", "Reviewed subscription renewal.", "killed at the time budget"),
+])
+def test_model_prose_is_not_evidence_of_an_outage(reviewer, output, note):
+    assert not rg.remember_unavailable(reviewer, output, note)
+    assert rg.provider_cooldown(reviewer) is None
+
+
+def test_missing_family_resumes_after_reset_without_approving_outages(monkeypatch):
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: ["antigravity"])
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    with rg._agy_model("gemini-test"):
+        comments = [_comment(full_record("k", "CLEAN", 0, False, "claude"))]
+        failure = full_record("k", "FAILED", 0, False, "antigravity", model="gemini-test", provider_outage=True)
+        comments += [_comment(failure)] * rg.SWEEP_MAX_FAILED
+        rg.remember_unavailable("antigravity", "Individual quota reached. Resets in 3h.", "exit 3")
+        families = rg.passing_families(comments, "k")
+        assert families == {"anthropic"}
+        assert rg.second_family_candidates("b", families, comments, "k") == []
+        now += 3 * 3600
+        assert rg.second_family_candidates("b", families, comments, "k") == ["antigravity"]
+        assert rg.second_family_check("success", "clean", ["scripts/dev/review_gate.py"],
+                                      rg.passing_families(comments, "k"), {"openai"})[0] == "action_required"
+        comments.append(_comment(full_record("k", "CLEAN", 0, False, "antigravity", model="gemini-test")))
+        assert rg.second_family_check("success", "clean", ["scripts/dev/review_gate.py"],
+                                      rg.passing_families(comments, "k"), {"openai"})[0] == "success"
+
+
+def test_stale_success_cannot_clear_a_newer_failure(monkeypatch):
+    monkeypatch.setattr(rg.time, "time", lambda: 50)
+    with rg._agy_model("gemini-a"):
+        rg.remember_unavailable("antigravity", "Individual quota reached. Resets in 5h.", "exit 1")
+        monkeypatch.setattr(rg.time, "time", lambda: 200)
+        rg.remember_unavailable("antigravity", "quota", "exit 1")
+        rg.clear_provider_cooldown("antigravity", 100)
+        monkeypatch.setattr(rg.time, "time", lambda: 200 + 4 * 3600)
+        assert rg.provider_cooldown("antigravity") == "quota"
+        rg.clear_provider_cooldown("antigravity", 300)
+        assert rg.provider_cooldown("antigravity") is None
+
+
+@pytest.mark.parametrize("output,note", [
+    ("private path", "could not start claude: private path"),
+    ("Claude Code can't use your Claude subscription, private path", "exit 1"),
+    ("You’ve hit your usage limit. private path", "exit 1"),
+])
+def test_unwritable_cache_keeps_the_diff_limit_and_sanitizes_errors(repo, monkeypatch, capsys, output, note):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (output, note))
+    path = rg.provider_state_path("claude")
+    path.parent.mkdir(parents=True)
+    path.mkdir()
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == rg.UNREVIEWED
+    captured = capsys.readouterr()
+    assert "cannot update claude cooldown" in captured.err
+    assert "private path" not in posted[0] + captured.out + captured.err
+    comment = {"author_association": "OWNER", "body": posted[0]}
+    assert rg.failed_runs([comment], "k", "claude") == 1
+
+
+def test_outages_never_hide_incomplete_findings(repo, monkeypatch):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    payload = json.dumps({"status": "ERROR", "error": "Individual quota reached. Private details.",
+                          "response": "[P1] Race at a.py:3\nMore context."})
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(payload, "exit 3"))
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "antigravity") == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.scope == "full-required" and not rec.provider_outage
+    assert "[P1] Race at a.py:3" in posted[0] and "Private details" not in posted[0]
+    assert rg.provider_cooldown("antigravity") == "quota"
+
+
+@pytest.mark.parametrize("provider,message", [
+    ("claude", "Review provider unavailable. No review completed.\n\nEdit attribution for diagnostic redaction only"),
+    ("claude", "Claude Code can't use your Claude subscription, see example.invalid"),
+    ("claude", "You've hit your Fable limit · resets Jan 2 at 4pm (America/Denver)"),
+    ("claude", "Claude AI usage limit reached|1751385600"),
+    ("codex", "previous log\nERROR: You’ve hit your usage limit."),
+    ("antigravity", '{"status":"ERROR","response":"","error":"Individual quota reached."}'),
+])
+def test_recover_stranded_legacy_receipts_only_in_expected_format(provider, message):
+    rec = full_record("k", "FAILED", 0, False, provider)
+    def legacy(text):
+        return {"author_association": "OWNER", "body": rg.render_body(rec, "FAILED (exit 1) · 0.1 min", text)}
+    outages = [legacy(message)] * rg.SWEEP_MAX_FAILED
+    failures = [legacy("unexpected output")] * rg.SWEEP_MAX_FAILED
+    assert rg.failed_runs(outages, "k", provider) == 0
+    assert rg.failed_runs(outages + failures, "k", provider) == rg.SWEEP_MAX_FAILED
+    assert rg.failed_runs([_comment(rec, text=message)], "k", provider) == 1
+    assert rg.failed_runs([legacy("[P1] broken at a.py:1\n" + message)], "k", provider) == 1
+    carried, _ = rg.carry_records(outages + failures, "new", [("k", rec.head)])
+    assert rg.failed_runs(carried, "new", provider) == rg.SWEEP_MAX_FAILED
+    retry = rg.dc_replace(rec, key="new", provider_outage=True)
+    assert rg._already_reported(carried[:rg.SWEEP_MAX_FAILED], retry)
+    assert not rg._already_reported(carried, retry)
+    assert rg.provider_cooldown(provider) is None
+
+
+@pytest.mark.parametrize("provider,message", [
+    ("claude", "You've hit your Fable limit · resets Jan 2 at 4pm (America/Denver)"),
+    ("claude", "Claude AI usage limit reached|1751385600"),
+    ("codex", "previous log\nERROR: You’ve hit your usage limit."),
+    ("antigravity", '{"status":"ERROR","response":"","error":"Individual quota reached."}'),
+    ("claude", "Review provider unavailable. No review completed.\n\nEdit attribution for diagnostic redaction only"),
+])
+def test_legacy_followup_outage_retries_without_granting_coverage(provider, message):
+    rec = full_record("k", "FAILED", 0, False, provider, scope="fix",
+                      from_head="c" * 40, from_key="d" * 64)
+    heading = f"FAILED (exit 1) · follow-up from {rec.from_head[:10]} · 0.2 min"
+    comment = _app_comment(rec)
+    comment["body"] = rg.render_body(rec, heading, message)
+    carried, _ = rg.carry_records([comment], "new", [("k", rec.head)])
+    for key, records in (("k", [comment]), ("new", carried)):
+        assert rg.failed_runs(records * rg.SWEEP_MAX_FAILED, key, provider) == 0
+        assert rg._already_reported(records, rg.dc_replace(rec, key=key, provider_outage=True))
+        assert rg.passing_families(records, key) == set()
+        assert rg.latest_matching(records, key).verdict == "FAILED"
+    assert rg.provider_cooldown(provider) is None
+
+
+@pytest.mark.parametrize("fields,heading,message", [
+    ({"scope": "full"}, "exit 1", "quota"),
+    ({"scope": "full-required"}, "exit 1", "quota"),
+    ({"from_head": "b" * 40}, "exit 1", "quota"),
+    ({"from_head": "c" * 10}, "exit 1", "quota"),
+    ({"from_key": ""}, "exit 1", "quota"),
+    ({"from_key": "z" * 64}, "exit 1", "quota"),
+    ({}, "exit 0", "quota"),
+    ({}, "exit 1", "unexpected output"),
+    ({}, "exit 1", "[P1] Missing guard\nERROR: Quota reached."),
+])
+def test_legacy_followup_fails_closed_on_invalid_evidence(fields, heading, message):
+    rec = rg.dc_replace(full_record("k", "FAILED", 0, False, "codex", scope="fix",
+                                    from_head="c" * 40, from_key="d" * 64), **fields)
+    title = f"FAILED ({heading}) · follow-up from cccccccccc · 0.2 min"
+    comment = _comment(rec)
+    comment["body"] = rg.render_body(rec, title, message)
+    assert rg.failed_runs([comment], "k") == 1
+    assert not rg._already_reported([comment], rec)
+
+
+@pytest.mark.parametrize("suffix", [
+    "", " · follow-up from ccccccccc", " · follow-up from ccccccccccc",
+    " · follow-up from cccccccccc · other",
+])
+def test_legacy_followup_needs_the_exact_source_in_its_heading(suffix):
+    rec = full_record("k", "FAILED", 0, False, "claude", scope="fix",
+                      from_head="c" * 40, from_key="d" * 64)
+    title = f"FAILED (exit 1){suffix} · 0.2 min"
+    body = rg.render_body(rec, title, "Review provider unavailable. No review completed.")
+    assert not rg._outage_record(rec, body)
 
 
 def test_provider_cooldown_expires(repo, monkeypatch):
@@ -2596,6 +3001,124 @@ def test_published_review_evidence_cannot_dispatch_incidental_bot_commands(monke
     assert "Reviewed commit: abc1234" in posted[0]
     assert "Example: Codex review or Codex address that feedback." in posted[0]
     assert rg.parse_record(posted[0]).verdict == "CLEAN"
+
+
+def test_published_review_uses_relative_workspace_references(monkeypatch):
+    posted = []
+    monkeypatch.setattr(rg, "post_comment", lambda pr, body: posted.append(body))
+    rec = full_record("k", "FINDINGS", 1, False, "antigravity", review_id="r1")
+    root = "file:///private/var/folders/xy/abc_12/T/review-agy-t2rw5sl_/workspace/"
+    evidence = (f"[P2] [check]({root}files/src/my%20file.py#L12-L17) in [diff]({root}diff.patch#L3)\n"
+                "VERDICT: FINDINGS")
+    rg.post_record(1, rec, "FINDINGS", evidence)
+    assert posted == [rg.render_body(rec, "FINDINGS", evidence)] == [rec.text]
+    assert posted[0].splitlines()[0] == rg.render_marker(rec)
+    assert "Local paths shortened" in posted[0]
+    assert posted[0].endswith("[P2] [check] (./src/my%20file.py#L12-L17) in [diff] (…/workspace/diff.patch#L3)\n"
+                              "VERDICT: FINDINGS\n")
+    assert rg.parse_record(posted[0]).review_id == "r1"
+
+
+@pytest.mark.parametrize("badge", ["[P0]", "[P1]", "![P0 Badge]", "![P1 Badge]"])
+def test_review_workspace_severity_link_still_blocks_targeted_followup(reviewed_followup, badge):
+    comments, fix = reviewed_followup
+    rec = full_record(fix.from_key, "FINDINGS", 2, False, "claude", head=fix.from_head, base=fix.base)
+    text = (f"{badge}(file:///tmp/review-agy-abcdefgh/workspace/files/a.txt#L1) blocker\n"
+            "[P2] minor, related to [P3] cleanup\nVERDICT: FINDINGS(2)")
+    body = rg.render_body(rec, "FINDINGS(2)", text)
+    comments[1] = dict(_comment(rec), body=body)
+    assert rg.SEVERITY_LABEL_RE.findall(body) == [badge, "[P2]", "[P3]"]
+    assert rg.SEVERE_BADGE_RE.search(body)
+    assert not rg.fix_coverage_valid(fix, comments)
+    assert rg.followup_candidate(fix.base, fix.head, fix.key, comments) is None
+
+
+def test_copied_workspace_examples_explain_shorthand_without_claiming_a_repo_file():
+    rec = full_record("k", "CLEAN", 0, False, "claude")
+    example = "file:///tmp/review-agy-abcdefgh/workspace/files/AGENTS.md.review-copy"
+    body = rg.render_body(rec, "CLEAN", f"Example from the test: `{example}`")
+    assert "including in quotes" in body and "`workspace/files/`" in body
+    assert "marks reviewed files" not in body
+    assert body.endswith("Example from the test: `./AGENTS.md.review-copy`\n")
+
+
+def test_workspace_file_labels_do_not_become_broken_links():
+    root = "file:///tmp/review-agy-abcdefgh/workspace/"
+    evidence = f"[tool.py]({root}files/src/tool.py#L8), [diff.patch]({root}diff.patch), [details](https://example.org)"
+    assert rg._public_review_text(evidence) == (
+        "[tool.py] (./src/tool.py#L8), [diff.patch] (…/workspace/diff.patch), [details](https://example.org)")
+
+
+def test_workspace_links_quoted_as_code_keep_one_code_span():
+    root = "file:///tmp/review-agy-abcdefgh/workspace/"
+    text = f"**`[x.py]({root}files/app/x.py)`** and `see [source]({root}files/app/x.py#L8) here`"
+    assert rg._public_review_text(text) == "**`[x.py] (./app/x.py)`** and `see [source] (./app/x.py#L8) here`"
+    assert rg._public_review_text(f"``[`x.py`]({root}files/app/x.py)``") == "``[`x.py`] (./app/x.py)``"
+
+
+def test_review_workspace_reference_definitions_and_html_stay_inert():
+    url = "file:///tmp/review-agy-abcdefgh/workspace/files/a.py#L8"
+    text = (f"See [a][1].\n\n[1]: <{url}>\n[2]: {url}\n"
+            f'<a HREF = "{url}">a</a> <img src={url}> <a href="https://example.org">more</a>')
+    assert rg._public_review_text(text) == (
+        "See [a][1].\n\n[1] : <./a.py#L8>\n[2] : ./a.py#L8\n"
+        '<a data-review-path = "./a.py#L8">a</a> <img data-review-path=./a.py#L8> '
+        '<a href="https://example.org">more</a>')
+
+
+def test_review_workspace_plain_paths_labels_and_sibling_directories():
+    root = "/tmp/review-agy-abcdefgh"
+    path = f"{root}/workspace/files/src/tool.py"
+    text = (f"`{path}:8`, [{path}](file://{path}#L8), [diff]({root}/workspace/diff.patch), "
+            f"{root}/home/config, [tool](file://{root}/no-browser-bin/tool), file://{root}")
+    result = rg._public_review_text(text)
+    assert result == ("`./src/tool.py:8`, [./src/tool.py] (./src/tool.py#L8), [diff] (…/workspace/diff.patch), "
+                      "…/home/config, [tool] (…/no-browser-bin/tool), …")
+    assert rg._public_review_text(result) == result
+
+
+def test_workspace_link_with_unusual_markdown_stays_inert():
+    root = "file:///tmp/review-agy-abcdefgh/workspace/files/"
+    text = f"[source]({root}x(1).py#L5) and [see [also]](<{root}y.py>)"
+    assert rg._public_review_text(text) == "[source] (./x(1).py#L5) and [see [also]] (<./y.py>)"
+
+
+def test_review_workspace_links_are_shortened_before_truncation(monkeypatch):
+    rec = full_record("k", "CLEAN", 0, False, "claude")
+    monkeypatch.setattr(rg, "COMMENT_LIMIT", 30)
+    monkeypatch.setattr(rg.tempfile, "gettempdir", lambda: "/other root")
+    for prefix in ("file:///tmp/", "file://localhost/other%20root/"):
+        ref = f"{prefix}review-agy-abcdefgh/workspace/files/x.py#L1"
+        assert rg.render_body(rec, "CLEAN", ref + "\nVERDICT: CLEAN").endswith("./x.py#L1\nVERDICT: CLEAN\n")
+
+
+def test_review_workspace_matches_exact_temp_parent_and_preserves_neighbors(monkeypatch):
+    monkeypatch.setattr(rg.tempfile, "gettempdir", lambda: "/build/Team One")
+    for prefix in ("/tmp", "file:/tmp", "/build/Team One", "file:///build/Team%20One"):
+        path = f"{prefix}/review-agy-abcdefgh/workspace/files/x.py"
+        for template in ('{{"a":"/etc/foo","b":"{}"}}', 'PATH=/usr/bin:{}:/bin', '"/safe","{}"',
+                         '<a href="/safe"title="{}">x</a>', '**{}**', 'at:{}', '{{{}}}'):
+            assert rg._public_review_text(template.format(path)) == template.format("./x.py")
+
+
+def test_review_workspace_nested_html_and_reference_spacing():
+    path = "/tmp/review-agy-abcdefgh/workspace/files/x.py"
+    text = (f'[<img src="file://{path}">](file://{path}) [label](< {path}>)\n'
+            f'[1]:{path}\n[2]: < file://{path}>')
+    assert rg._public_review_text(text) == (
+        '[<img data-review-path="./x.py">] (./x.py) [label] (< ./x.py>)\n'
+        '[1] :./x.py\n[2] : < ./x.py>')
+
+
+def test_review_workspace_rewrite_leaves_unrelated_evidence_intact():
+    rec = full_record("k", "CLEAN", 0, False, "antigravity")
+    evidence = ("[local](file:///tmp/project/workspace/files/a) [example](file:///tmp/review-agy-abcdefgh-extra/b) "
+                "/tmp/review-agy-abcd/workspace/files/a and src/review-agy-abcdefgh/workspace/files/b "
+                "[web](https://example.org/review-agy-abcdefgh/workspace/files/a) "
+                "[remote](file://example.org/tmp/review-agy-abcdefgh/workspace/files/a)")
+    rendered = rg.render_body(rec, "CLEAN", evidence)
+    assert "Local paths shortened" not in rendered
+    assert rendered.endswith(evidence + "\n")
 
 
 def test_native_receipt_write_racing_a_push_cannot_complete_an_old_diff(monkeypatch):
@@ -4105,6 +4628,73 @@ def test_record_refuses_a_bare_verdict(monkeypatch, tmp_path):
 
 
 
+@pytest.mark.parametrize("diagnostic", ["VERDICT: CLEAN", "VERDICT: FINDINGS(2)", "[P1] From the prompt",
+                                        '{"status":"ERROR","response":"[P2] From a transcript"}'])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_diagnostic_log_alone_cannot_publish_a_verdict_or_account_details(repo, monkeypatch, capsys,
+                                                                        diagnostic, exit_code):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "diff_text", lambda *a: "diff")
+    monkeypatch.setattr(rg, "git", lambda *a: "abcd")
+    secret = "account details visible only to the host"
+    def popen(cmd, stdout=None, stderr=None, **kw):
+        stderr.write(f"{secret}\n{diagnostic}\n")
+        return SimpleNamespace(wait=lambda **kw: exit_code)
+    monkeypatch.setattr(rg.subprocess, "Popen", popen)
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == rg.UNREVIEWED
+    assert rg.parse_record(posted[0]).verdict == "FAILED"
+    assert secret not in posted[0] + capsys.readouterr().out
+    out = rg.review_out_dir("k", "claude")
+    assert secret in (out / "reviewer.log").read_text()
+    for name in ("reviewer.log", "last-message.txt", "review.txt"):
+        assert (out / name).stat().st_mode & 0o077 == 0
+
+
+def test_codex_log_cannot_decline_followup_or_invent_findings_before_quota(repo, reviewed_followup, monkeypatch):
+    _, fix = reviewed_followup
+    original = rg.run_reviewer
+    def popen(cmd, stdout=None, stderr=None, **kw):
+        assert stderr == rg.subprocess.STDOUT
+        stdout.write("[P1] Quoted from prior review\nSCOPE: FULL_REQUIRED\nERROR: You’ve hit your usage limit.\n")
+        return SimpleNamespace(wait=lambda **kw: 1)
+
+    def run(*args):
+        # Keep Git real when computing the follow-up. Only fake the CLI.
+        with monkeypatch.context() as launch:
+            launch.setattr(rg.subprocess, "Popen", popen)
+            return original(*args)
+
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews="Prior review")
+    assert rg._review_locked(args, 1, fix.key, "codex") == rg.UNREVIEWED
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FAILED" and rec.scope == "fix" and rec.provider_outage
+    assert rg.provider_cooldown("codex") == "quota"
+    assert rg.failed_runs([{"author_association": "OWNER", "body": posted[0]}], fix.key) == 0
+    assert "Quoted from prior review" not in posted[0]
+
+
+def test_incomplete_agy_success_cannot_report_quota_through_quoted_error(monkeypatch, tmp_path):
+    payload = json.dumps({"status": "SUCCESS", "response": 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}'})
+    _fake_agy(monkeypatch, [payload])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert not rg.remember_unavailable("antigravity", text, note)
+    assert rg.provider_cooldown("antigravity") is None
+
+
+def test_lost_agy_connection_preserves_streamed_findings(monkeypatch, tmp_path):
+    payload = json.dumps({"status": "ERROR", "response": "[P2] Unchecked result at a.py:3",
+                          "error": "Exceeded output token limit"})
+    _fake_agy(monkeypatch, [payload])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert note.startswith("output limit not recovered")
+    assert rg.partial_finding_count(text) == 1
+
+
 def test_claude_diagnostics_never_count_as_review_reasoning(monkeypatch, tmp_path):
     """PR #2500 (native Codex, P2): claude's stderr was merged into the text,
     so 120+ characters of CLI warnings could carry a bare verdict past the floor."""
@@ -4198,7 +4788,8 @@ def test_a_sensitive_diff_needs_two_families_before_the_check_passes():
                                   set(), {"openai"}) == ("action_required", "findings")
 
 
-def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys):
+@pytest.mark.parametrize("local", [None, "ollama:gpt-oss:20b"])
+def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys, local):
     monkeypatch.setattr(rg, "gh_json", lambda *a: {"state": "open", "head": {"sha": "h", "ref": "b"},
                                                     "base": {"ref": "master"}, "body": _SIGNED_BODY})
     monkeypatch.setattr(rg, "git", lambda *a, **k: "")
@@ -4206,6 +4797,8 @@ def test_ci_holds_a_single_family_pass_on_a_sensitive_diff(monkeypatch, capsys):
     monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["src/oauth_provider.py"])
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     comments = [_comment(full_record("k", "CLEAN", 0, False, "antigravity", model="gemini-3.1-pro-high"))]
+    if local:
+        comments.append(_comment(full_record("k", "CLEAN", 0, False, local)))
     monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
     monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
     posted = []
@@ -4430,6 +5023,76 @@ def test_the_notice_says_when_no_provider_is_eligible(monkeypatch, capsys):
     assert "no other provider is eligible now" in out.lower() and "record --independent" in out
 
 
+def test_supplemental_agy_default_leaves_the_hosted_lane_available(monkeypatch, capsys):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"openai"},
+                       candidates=("antigravity",), authors=("anthropic",))
+    assert rg._skips_author_family("antigravity", {"google"})
+    assert rg.second_family_candidates("b", {"openai"}, [], "k") == []
+    args = SimpleNamespace(base="origin/master", branch="claude/x", budget=30)
+    assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
+    assert "--agy-model " + rg.AGY_FAMILY_MODELS["google"] in capsys.readouterr().out
+    monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "google", "gemma4:latest")
+    assert rg.agy_family_lanes("b", {"openai"}, {"anthropic"}, [], "k") == []
+
+
+@pytest.mark.parametrize("joining", [False, True])
+@pytest.mark.parametrize("verdict,expected", [("CLEAN", 0), ("FINDINGS", 1)])
+def test_supplemental_agy_reuses_its_result_without_rerolling(repo, monkeypatch, joining, verdict, expected):
+    key = "k" * 64
+    model = "gemma4:latest"
+    monkeypatch.setenv("REVIEW_AGY_MODEL", model)
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    rec = full_record(key, verdict, expected, False, "antigravity", model=model)
+    reads = iter([[], [_comment(rec)]] if joining else [[_comment(rec)]])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, [_comment(rec)]))
+    if joining:
+        # The peer finishes between the initial read and lock acquisition.
+        monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("duplicated a supplemental review"))
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == expected
+
+
+@pytest.mark.parametrize("already_posted", [False, True])
+@pytest.mark.parametrize("verdict", ["CLEAN", "FAILED"])
+def test_supplemental_join_cannot_take_a_hosted_result(repo, monkeypatch, already_posted, verdict):
+    key = "k" * 64
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    hosted = [_comment(full_record(key, verdict, 0, False, "antigravity", model="gemini-4-neon-high"))]
+    reads = iter([hosted if already_posted else [], hosted])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, hosted))
+    # The supplemental peer exits without a result before we acquire its lock.
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: ran.append(rg.agy_model_name()) or 0)
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == 0
+    assert ran == ["gemma4:latest"]
+
+
+@pytest.mark.parametrize("selected, other", [
+    ("gemma4:latest", "gemini-4-neon-high"), ("gemini-4-neon-high", "gemma4:latest"),
+])
+def test_joined_agy_clean_keeps_the_other_models_findings_open(repo, monkeypatch, selected, other):
+    key = "k" * 64
+    monkeypatch.setenv("REVIEW_AGY_MODEL", selected)
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    peer = {"reviewer": "antigravity", "family": rg._provider_credit("antigravity")}
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [peer])
+    comments = [_comment(full_record(key, "FINDINGS", 1, False, "antigravity", model=other)),
+                _comment(full_record(key, "CLEAN", 0, False, "antigravity", model=selected))]
+    reads = iter([[], comments])
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, comments))
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("duplicated a completed run"))
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
+    assert rg.cmd_review(args) == 1
+
+
 def test_the_notice_offers_agy_running_the_missing_familys_model(monkeypatch, capsys):
     """Codex out (no openai provider left): agy running GPT-OSS still reads as openai."""
     monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
@@ -4466,8 +5129,13 @@ def test_agy_family_models_each_count_as_their_family():
         assert rg.model_family(model) == family
 
 
-def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(monkeypatch, tmp_path):
-    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+@pytest.mark.parametrize("configured,covered,lane", [
+    ("", "google", "gpt-oss-120b-medium"),
+    ("gemma4:latest", "openai", rg.AGY_FAMILY_MODELS["google"]),
+])
+def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(
+        monkeypatch, tmp_path, configured, covered, lane):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", configured)
     monkeypatch.setitem(rg.AGY_FAMILY_MODELS, "openai", "gpt-oss-120b-medium")
     pr = _pr(3)
     pr["headRefName"] = "claude/x"
@@ -4484,7 +5152,7 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
     monkeypatch.setattr(rg, "current_record", lambda *a: clean)
     monkeypatch.setattr(rg, "changed_paths", lambda *a: ["scripts/dev/review_gate.py"])
     monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["scripts/dev/review_gate.py"])
-    monkeypatch.setattr(rg, "passing_families", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "passing_families", lambda *a: {covered})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
@@ -4502,7 +5170,7 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(mo
     cmd, kw = calls[0]
     assert kw["env"]["UNITARES_REVIEWER"] == "antigravity"
     # The sweep chose the lane, so a cooldown that lands after selection still stops it.
-    assert cmd[-6:] == ["--reviewer", "antigravity", "--fresh", "--agy-model", "gpt-oss-120b-medium",
+    assert cmd[-6:] == ["--reviewer", "antigravity", "--fresh", "--agy-model", lane,
                         "--respect-provider-cooldown"]
 
 
@@ -4574,6 +5242,8 @@ def test_a_just_passed_fix_verification_does_not_complete_two_families(monkeypat
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0,
                                  passed_by="fix-verify:codex") == rg.NEEDS_SECOND_FAMILY
     assert "have: google)" in capsys.readouterr().out
+    assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0,
+                                 passed_by="ollama:gpt-oss:20b") == rg.NEEDS_SECOND_FAMILY
     # ...whereas a real full review by that family completes the rule.
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0, passed_by="codex") == 0
 
@@ -4627,6 +5297,27 @@ def test_the_codex_receipt_posts_even_when_another_family_is_clean(monkeypatch):
     rec = full_record(k, "CLEAN", 0, False, "codex-native", "url", "clean")
     rg.finish_record("o/r", 1, k, "h", rec, comments)
     assert posted and posted[0][1].reviewer == "codex-native"
+
+
+@pytest.mark.parametrize("held,posts", [(True, False), (False, True)])
+def test_a_codex_receipt_that_holds_no_review_does_not_stand_in_for_one(monkeypatch, held, posts):
+    """Google on #3652: `finish_record` read the earlier receipt by its marker
+    alone, so a comment claiming a joined native CLEAN without holding it kept
+    the real receipt from posting, though the gate reads that comment as FAILED."""
+    k = "k" * 64
+    earlier = full_record(k, "CLEAN", 0, False, "codex-native")
+    comment = _comment(earlier)
+    if not held:
+        comment["body"] = rg.render_marker(earlier) + "\nlooks fine"
+    assert (rg.comment_record(comment).verdict == "CLEAN") is held
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda *a: posted.append(a))
+    monkeypatch.setattr(rg, "completed_review_exit", lambda repo, pr, key, head, r: r)
+    rec = full_record(k, "CLEAN", 0, False, "codex-native", "url", "clean")
+    assert rg.finish_record("o/r", 1, k, "h", rec, [comment]) == 0
+    assert bool(posted) is posts
+    if posts:
+        assert posted[0][1].reviewer == "codex-native" and posted[0][1].head == rec.head
 
 
 def test_the_sweep_does_not_report_a_left_to_author_pr_as_a_failure(monkeypatch, tmp_path):
@@ -4687,6 +5378,8 @@ def test_an_antigravity_review_counts_by_the_model_it_ran():
     assert fam("gemini-3.1-pro-high") == {"google"}
     assert fam("claude-sonnet-4-6") == {"anthropic"}
     assert fam("gpt-oss-120b-medium") == {"openai"}
+    assert fam("ollama:gpt-oss:20b") == set()
+    assert fam("gemma4:latest") == set()
     assert fam("default") == {"google"}
     assert fam("") == set()  # a record without its model counts as none
     rec = rg.parse_record(rg.render_marker(
@@ -4741,7 +5434,40 @@ def test_agy_named_records_and_two_family_names():
     assert rg.record_family(rec("agy")) is None
     assert rg.record_family(rec("antigravity-review", "claude-sonnet-4-6")) == "anthropic"
     assert rg.reviewer_family("claude-then-gpt") is None
-    assert rg.reviewer_family("ollama:gemma4:latest") == "google"  # a free local family
+    assert rg.reviewer_family("glm-then-gpt") is None
+    assert rg.reviewer_family("ollama:gemma4:latest") == "google"  # lineage for author exclusion
+
+
+@pytest.mark.parametrize("reviewer, lineage", [
+    ("ollama:gemma4:latest", "google"), ("Gemma4", "google"),
+    ("OLLAMA:openai/gpt-oss:20b", "openai"), ("gpt-oss-20b", "openai"),
+    ("local-gpt_oss", "openai"), ("ollama:gemini", "google"),
+    ("ollama:gptoss", "openai"),
+])
+def test_local_full_reviews_are_supplemental(reviewer, lineage):
+    # Authorship still excludes the lab. A hosted reviewer from that lab
+    # remains available when the independent reviewer ran locally.
+    assert rg.reviewer_family(reviewer) == lineage
+    comments = [_comment(full_record("k", "CLEAN", 0, False, reviewer))]
+    assert rg.latest_matching(comments, "k").status()[0] == "success"
+    assert rg.passing_families(comments, "k") == set()
+    assert rg.key_review_coverage(comments, "k", sensitive=True) == (set(), set(), {reviewer})
+
+    comments.append(_comment(full_record("k", "FINDINGS", 1, False, reviewer)))
+    assert rg.latest_matching(comments, "k").status()[0] == "pending"
+    assert rg.key_review_coverage(comments, "k", sensitive=True) == (set(), set(), {reviewer})
+    comments.append(_comment(full_record("k", "FINDINGS", 1, True, reviewer), text="1. fixed in abc"))
+    assert rg.latest_matching(comments, "k").status()[0] == "success"
+    assert rg.passing_families(comments, "k") == set()
+
+
+def test_followup_cannot_turn_a_local_source_into_a_second_family(reviewed_followup):
+    comments, fix = reviewed_followup
+    comments[0] = _comment(full_record(fix.from_key, "CLEAN", 0, False, "ollama:gpt-oss:20b",
+                                       head=fix.from_head, base=fix.base))
+    comments.append(_comment(fix))
+    assert rg.passing_families(comments, fix.key) == {"anthropic"}
+    assert rg.key_review_coverage(comments, fix.key, sensitive=True)[0] == {"anthropic"}
 
 
 def test_cmd_review_exits_3_on_a_sensitive_diff_with_one_family(monkeypatch, capsys):
@@ -4777,6 +5503,9 @@ def test_a_malformed_agy_model_is_never_written_into_a_marker(monkeypatch):
     assert rg.marker_model("gemini-3.1-pro-high") == "gemini-3.1-pro-high"
     assert rg.marker_model("x reviewer=codex") == ""
     assert rg.marker_model("a>b") == ""
+    with rg._agy_model("gemini extra"):
+        assert rg._provider_credit("antigravity") is None
+        assert not rg._agy_can_fallback(rg.agy_model_name())
     rec = full_record("k" * 64, "CLEAN", 0, False, "antigravity",
                     model=rg.marker_model("x reviewer=codex"))
     back = rg.parse_record(rg.render_marker(rec))
@@ -4807,13 +5536,16 @@ def test_record_on_a_sensitive_diff_reports_the_missing_family(monkeypatch, tmp_
     assert "have: anthropic" in capsys.readouterr().out  # counted before it is readable
 
 
-def test_record_completing_the_second_family_exits_0(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reviewer, result", [
+    ("gemini-council", 0), ("ollama:gemma4:latest", rg.NEEDS_SECOND_FAMILY),
+])
+def test_record_completing_the_second_family_exits_0(monkeypatch, tmp_path, reviewer, result):
     _sensitive_manual(monkeypatch, comments=[_comment(full_record("k", "CLEAN", 0, False, "codex"))])
     review = tmp_path / "review.txt"
     review.write_text("Examined the OAuth token exchange end to end.\nVERDICT: CLEAN\n")
     args = SimpleNamespace(independent=True, emit=False, file=str(review),
-                           reviewer_name="gemini-council", base="origin/master")
-    assert rg.cmd_record(args) == 0
+                           reviewer_name=reviewer, base="origin/master")
+    assert rg.cmd_record(args) == result
 
 
 def test_dispose_on_a_sensitive_diff_reports_the_missing_family(monkeypatch, tmp_path, capsys):
@@ -4840,7 +5572,7 @@ def test_the_large_mixed_files_are_deliberately_off_the_list():
 # --- operator waiver of the second family -----------------------------------
 
 def _full_clean(key, reviewer="codex"):
-    return rg.Record(key, "CLEAN", 0, False, reviewer, head="h", base="b", scope="full")
+    return rg.Record(key, "CLEAN", 0, False, reviewer, head="a" * 40, base="b" * 40, scope="full")
 
 
 _HELD = ("action_required", "security-sensitive path src/agent_identity_auth.py: needs a second family")
@@ -5143,7 +5875,7 @@ def test_requested_sweep_continues_required_family_without_bypassing_findings(
     else:
         assert waiver_calls == []
     if expected:
-        assert calls[0][-3:] == ["--reviewer", "antigravity", "--fresh"]
+        assert calls[0][-4:] == ["--reviewer", "antigravity", "--fresh", "--respect-provider-cooldown"]
 
 
 def test_required_family_skips_the_authors_family(monkeypatch, tmp_path):
@@ -5170,7 +5902,7 @@ def test_required_family_skips_the_authors_family(monkeypatch, tmp_path):
     monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
     assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
                                         dry_run=False, worktree=str(tmp_path / "wt"))) == 0
-    assert len(calls) == 1 and calls[0][-3:] == ["--reviewer", "antigravity", "--fresh"]
+    assert len(calls) == 1 and calls[0][-4:] == ["--reviewer", "antigravity", "--fresh", "--respect-provider-cooldown"]
 
 
 def test_shared_request_never_claims_a_completed_review_or_clears_findings():
@@ -5735,6 +6467,24 @@ def test_declined_followup_cannot_report_provider_outage(repo, reviewed_followup
     assert rg._review_locked(args, 1, fix.key, 'codex') == rg.UNREVIEWED
 
 
+def test_declined_agy_followup_keeps_titles_from_unwrapped_answer(repo, reviewed_followup, monkeypatch):
+    _, fix = reviewed_followup
+    def run(provider, prompt, out, *args):
+        response = "[P1] Missing check in a.py:42\nSCOPE: FULL_REQUIRED\nVERDICT: CLEAN"
+        raw = json.dumps({"status": "SUCCESS", "response": response, "conversationId": "private details"})
+        (out / "last-message.txt").write_text(raw)
+        return rg._antigravity_text(raw), "exit 0"
+    monkeypatch.setattr(rg, "run_reviewer", run)
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews="Original review")
+    assert rg._review_locked(args, 1, fix.key, "antigravity") == 1
+    rec = rg.parse_record(posted[0])
+    assert rec.verdict == "FINDINGS" and rec.findings == 1 and rec.scope == "full-required"
+    assert "[P1] Missing check in a.py:42" in posted[0] and "private details" not in posted[0]
+
+
 def test_repeated_followups_recheck_cumulative_delta(repo, reviewed_followup):
     comments, fix = reviewed_followup
     comments.append(_comment(fix))
@@ -6128,6 +6878,27 @@ def test_changed_work_or_unknown_family_cannot_share_a_cycle(change):
         between = [_comment(full_record('other', 'CLEAN', 0, False, 'codex', head='c' * 40))]
     rounds = rg.codex_rounds([_comment(a), *between, _app_comment(b)], [], [])
     assert rounds.count == (3 if between else 2)
+
+
+@pytest.mark.parametrize("reviewer, model", [
+    ("gemma-local", "custom-alias"),
+    ("antigravity", "gemma4"),
+    ("ollama:gemma4:latest", ""),
+])
+def test_supplemental_lineage_shares_budget_only(reviewer, model):
+    comments = [_comment(full_record("k", "CLEAN", 0, False, who, model=name))
+                for who, name in [("codex", ""), (reviewer, model)]]
+    rounds = rg.codex_rounds(comments, [], [])
+    assert rounds.count == 1
+    assert rounds.cycles[0].families == {"openai", "google"}
+    assert rounds.attempted_families == {"openai"}
+    assert rg.passing_families(comments, "k") == {"openai"}
+
+
+@pytest.mark.parametrize("model, attempted", [("", {"openai"}), ("ollama:gpt-oss:20b", set())])
+def test_native_receipt_uses_the_same_eligibility_as_other_full_records(model, attempted):
+    receipt = _app_comment(full_record("k", "CLEAN", 0, False, "codex-native", model=model))
+    assert rg.codex_rounds([receipt], [], []).attempted_families == attempted
 
 
 def test_native_and_local_second_family_share_a_review_cycle():
@@ -6539,7 +7310,7 @@ def test_disposed_partial_findings_recover_through_explicit_full_review(repo, mo
 def test_interrupted_followup_scope_refusal_is_persisted_not_an_outage(repo, reviewed_followup, monkeypatch, output):
     _, fix = reviewed_followup
     posted = []
-    monkeypatch.setattr(rg, 'run_reviewer', lambda *a: (output, 'killed at the time budget'))
+    monkeypatch.setattr(rg, 'run_reviewer', _interrupted_reviewer(output, 'killed at the time budget'))
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, *a: posted.append(rec))
     args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews='Prior context')
     assert rg._review_locked(args, 1, fix.key, 'codex') == rg.UNREVIEWED
@@ -6607,7 +7378,7 @@ def test_failed_agy_json_findings_are_visible_without_completed_coverage(repo, m
                           'error': 'The stream was interrupted'})
     assert rg.partial_finding_count(payload) == 1
     monkeypatch.setattr(rg, 'diff_key', lambda *a: 'k')
-    monkeypatch.setattr(rg, 'run_reviewer', lambda *a: (payload, exit_note))
+    monkeypatch.setattr(rg, 'run_reviewer', _interrupted_reviewer(payload, exit_note))
     posted = []
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, heading, text: posted.append((rec, text)))
     args = SimpleNamespace(base='master', budget=30)
@@ -6631,6 +7402,46 @@ def test_authorize_full_review_works_under_app_credentials_without_operator_acco
     monkeypatch.setattr(rg, 'second_family_pass', lambda *a: 0)
     assert rg.cmd_review(args) == 0
     assert ran
+
+
+@pytest.mark.parametrize("source", ["posted", "cached", "running"])
+@pytest.mark.parametrize("prior", ["none", "hosted", "native"])
+def test_supplemental_spending_does_not_use_the_missing_family_exception(repo, monkeypatch, source, prior):
+    head, base = _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "master")
+    key = rg.diff_key(base, head)
+    comments = [_comment(full_record(k, "CLEAN", 0, False, "claude", head=h, base=base))
+                for k, h in [("old1", "1" * 40), ("old2", "2" * 40), (key, head)]]
+    if prior == "hosted":
+        comments.insert(0, _app_comment(full_record("old0", "FINDINGS", 1, False, "codex",
+                                                   head="3" * 40), text="[P2] Older finding"))
+    elif prior == "native":
+        comments.insert(0, _native_comment("3" * 40, when="2026-09-23T03:00:00Z"))
+    if source == "posted":
+        comments.append(_comment(full_record(key, "CLEAN", 0, False, "ollama:gpt-oss:20b", head=head, base=base)))
+    elif source == "cached":
+        run = repo / ".git/local-reviews/pr-1-local"
+        run.mkdir(parents=True)
+        (run / "manifest.json").write_text(json.dumps({
+            "pr": 1, "status": "CLEAN", "head": head, "base": base,
+            "architecture": "gptoss", "started_at": 100, "review_id": "local"}))
+    else:
+        monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{
+            "key": key, "head": head, "scope": "full", "family": None,
+            "reviewer": "openai-local", "budget_family": "openai", "run_id": "local"}])
+    rounds = rg.codex_rounds(comments, [], [])
+    assert rg.passing_families(comments, key) == {"anthropic"}
+    monkeypatch.setattr(rg, "_resolve", lambda a: (1, "o/r", key, "gemini/x"))
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    monkeypatch.setattr(rg, "pr_rounds", lambda *a: rounds)
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    ran = []
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: ran.append(a[3]) or 0)
+    monkeypatch.setattr(rg, "second_family_pass", lambda *a: 0)
+    args = SimpleNamespace(base=base, budget=30, fresh=True, reviewer="codex", budget_hold_exit=True)
+    assert rg.cmd_review(args) == (0 if prior == "none" else rg.BUDGET_HELD)
+    assert ran == (["codex"] if prior == "none" else [])
 
 
 def test_missing_second_family_on_sensitive_path_is_not_blocked_by_round_cap(repo, reviewed_followup, monkeypatch):
@@ -6664,6 +7475,7 @@ def test_missing_second_family_on_sensitive_path_is_not_blocked_by_round_cap(rep
     # non-joining full cycle by anthropic does not get another free exemption.
     rounds_with_anthropic = rg.CodexRounds(
         4,
+        attempted_families={'openai', 'anthropic'},
         cycles=[
             rg.ReviewCycle('1' * 40, 'old1', {'openai'}),
             rg.ReviewCycle('2' * 40, 'old2', {'openai'}),
@@ -6712,13 +7524,27 @@ def test_agy_failed_runs_are_counted_per_model(monkeypatch):
     assert rg.failed_runs(comments, k, "antigravity") == 0
 
 
+def test_fallback_checks_cooldown_of_requested_model_before_launch(monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-a")
+    with rg._agy_model("gemini-b"):
+        assert rg.remember_unavailable("antigravity", "Quota reached.", "exit 3")
+    launched = []
+    monkeypatch.setattr(rg, "_review_locked", lambda *args: launched.append(rg.agy_model_name()) or 0)
+    args = SimpleNamespace(budget=30, reviewer="antigravity", agy_model="gemini-b", respect_provider_cooldown=True)
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
+    assert not launched and rg.agy_model_name() == "gemini-a"
+    args.agy_model = "gemini-c"
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+    assert launched == ["gemini-c"] and rg.agy_model_name() == "gemini-a"
+
+
 def test_agy_model_cli_flag_overrides_env_and_records_anthropic_family(repo, monkeypatch):
     monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-4-argon-high")
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "require_open", lambda pr: None)
     seen_models, records = [], []
 
-    def fake_run(reviewer, prompt, out_dir, budget, materials=None):
+    def fake_run(reviewer, prompt, out_dir, budget, materials=None, *, retry_agy_default=False):
         seen_models.append((rg.agy_model_name(), rg.provider_family("antigravity")))
         return "Examined all changed lines and verified callers.\nVERDICT: CLEAN", "exit 0"
 
@@ -6834,9 +7660,9 @@ def test_a_waiver_is_bound_to_the_authorship_it_was_granted_against():
 
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
     held = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"anthropic"},
-                                  {"google", "openai"})
+                                  {"google", "openai", "zhipu"})
     assert held[0] == "action_required"
-    assert "authors: google, openai" in held[1] and "needs an operator decision" in held[1]
+    assert "authors: google, openai, zhipu" in held[1] and "needs an operator decision" in held[1]
     # It says which decision (operator ruling 2026-11-20: two successors on
     # #3222 read "operator decision" as "no route exists"), in words only:
     # nothing here can be pasted and run.
@@ -6914,12 +7740,32 @@ def test_local_suggestions_skip_author_families_under_the_cleared_model_override
     assert "--reviewer antigravity" in out and "--reviewer claude" not in out
 
 
+def test_a_recorded_glm_review_supplies_its_own_family():
+    assert rg.reviewer_family("glm-5.3") == rg.reviewer_family("z-ai/glm-5.3") == "zhipu"
+    assert rg.reviewer_family("GLM-council") == "zhipu"
+    # Whole tokens only, and a name carrying two families still says none.
+    assert rg.reviewer_family("glmnet-review") is None
+    assert rg._review_credit("glm-5.3", "") == "zhipu"
+    assert rg._review_credit("local-glm-5.3", "") is None
+    key = "a" * 64
+    glm = full_record(key, "CLEAN", 0, False, "glm-5.3")
+    assert rg.record_family(glm) == "zhipu"
+    assert rg.passing_families([_comment(glm)], key) == {"zhipu"}
+    assert rg.second_family_check("success", "clean", _PATHS, {"openai", "zhipu"},
+                                  {"anthropic"}) == ("success", "clean")
+    # GLM cannot approve what a GLM model wrote, or stand in for the other family.
+    sig = "Model: z-ai/glm-5.3\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    assert rg.signature_author_families(sig) == {"zhipu"}
+    for families, authors in (({"openai", "zhipu"}, {"zhipu"}), ({"zhipu"}, {"anthropic"})):
+        assert rg.second_family_check("success", "clean", _PATHS, families, authors)[0] == "action_required"
+
+
 def test_independent_and_eligible_families_exclude_authors_and_fail_closed_when_unknown():
     assert rg.independent_families({"anthropic", "openai"}, {"anthropic"}) == {"openai"}
     assert rg.independent_families({"anthropic", "openai", "google"}, {"anthropic", "openai"}) == {"google"}
     assert rg.independent_families({"openai", "google"}, set()) == set()
     assert rg.eligible_families(set(), set()) == []
-    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["google"]
+    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["google", "zhipu"]
 
 
 def test_second_family_check_excludes_author_families_and_fails_closed_on_unknown_authors():
@@ -6927,7 +7773,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert held[0] == "action_required"
     assert "have: openai" in held[1]
     assert "excluded author family: anthropic" in held[1]
-    assert "eligible to review: google" in held[1]
+    assert "eligible to review: google, zhipu" in held[1]
 
     assert rg.second_family_check(
         "success", "clean", _PATHS, {"anthropic", "openai", "google"}, {"anthropic"}
@@ -6943,7 +7789,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert handover[0] == "action_required"
     assert "have: google" in handover[1]
     assert "excluded author family: anthropic" in handover[1]
-    assert "no family outside the authors is left" in handover[1]
+    assert "eligible to review: zhipu" in handover[1]
 
 
 def test_apply_waiver_reports_only_independent_reviewed_families():
@@ -7109,7 +7955,7 @@ def test_cmd_sweep_keeps_dispatching_when_only_one_independent_family_passed(mon
     monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
     assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
                                         dry_run=False, worktree=str(tmp_path / "wt"))) == 0
-    assert len(calls) == 1 and calls[0][-3:] == ["--reviewer", "antigravity", "--fresh"]
+    assert len(calls) == 1 and calls[0][-4:] == ["--reviewer", "antigravity", "--fresh", "--respect-provider-cooldown"]
 
     # Unknown authorship on sensitive PRs must NOT dispatch endlessly in sweep (matches cmd_review/CI),
     # even when passing_families currently has 1 passing family.
@@ -7218,14 +8064,15 @@ def test_agy_google_invalid_model_falls_back_to_default_and_records_default(monk
     assert rg.record_family(rec) == "google"
 
 
-def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_model(monkeypatch, tmp_path):
-    monkeypatch.setenv("REVIEW_AGY_MODEL", "claude-opus-5-5-high")
+@pytest.mark.parametrize("pin", ["claude-opus-5-5-high", "gemma4:latest", "ollama:gemini"])
+def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_model(monkeypatch, tmp_path, pin):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
     monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
     invalid_json = json.dumps({
         "conversation_id": "",
         "status": "ERROR",
         "response": "",
-        "error": 'invalid model selection (--model "claude-opus-5-5-high" --effort ""): model claude-opus-5-5-high is not recognized as a known model',
+        "error": f'invalid model selection (--model "{pin}" --effort ""): model {pin} is not recognized as a known model',
     }) + "\n"
     calls = []
 
@@ -7237,7 +8084,7 @@ def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_
     def popen(cmd, stdout=None, stderr=None, cwd=None, **kw):
         calls.append(cmd)
         stdout.write(invalid_json)
-        stderr.write('error: invalid model selection (--model "claude-opus-5-5-high")\n')
+        stderr.write(f'error: invalid model selection (--model "{pin}")\n')
         return Proc()
 
     monkeypatch.setattr(rg.subprocess, "Popen", popen)
@@ -7322,6 +8169,15 @@ def test_failed_runs_counts_default_fallback_failures_against_google_agy_only(mo
     assert rg.failed_runs(comments, "k", "antigravity") == 1
     with rg._agy_model("claude-opus-5-5-high"):
         assert rg.failed_runs(comments, "k", "antigravity") == 0
+    with rg._agy_model("gemma4:latest"):
+        assert rg.failed_runs(comments, "k", "antigravity") == 0
+
+
+def test_rejected_supplemental_pin_backs_off_even_without_time_for_fallback(monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
+    rg.remember_unavailable("antigravity", "", "exit 1", invalid_model=True)
+    assert rg.provider_cooldown("antigravity") == "invalid_model"
+    assert rg._agy_default_cooldown() is None
 
 
 def test_agy_fallback_quota_cools_down_default_and_skips_further_default_fallback(tmp_path, monkeypatch):
@@ -7351,9 +8207,86 @@ def test_agy_fallback_quota_cools_down_default_and_skips_further_default_fallbac
     out2 = tmp_path / "run2"
     out2.mkdir()
     calls2 = _fake_agy(monkeypatch, [("", invalid_err)])
-    text2, _ = rg.run_reviewer("antigravity", "PROMPT", out2, 30)
+    text2, note2 = rg.run_reviewer("antigravity", "PROMPT", out2, 30)
     assert len(calls2) == 1
     assert "skipping default fallback (quota cooldown)" in text2
+    assert rg.remember_unavailable("antigravity", text2, note2)
+    pin = rg._provider_hold("antigravity")
+    assert pin["reason"] == "invalid_model"
+    with rg._agy_model("default"):
+        assert pin["retry_after"] == rg._provider_hold("antigravity")["retry_after"]
+        rg.clear_provider_cooldown("antigravity")
+    assert rg.provider_cooldown("antigravity") is None
+
+
+@pytest.mark.parametrize("error", ["Individual quota reached. Resets in 5d.", "Authentication required."])
+def test_explicit_agy_retry_can_recover_default_after_pin_rejection(tmp_path, monkeypatch, error):
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "diff_text", lambda *a: "diff --git a/x b/x\n+x\n")
+    monkeypatch.setattr(rg, "git", lambda *a: "abcd")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    records = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: records.append(rec))
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", error, "exit 3")
+    assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    invalid = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
+    complete = json.dumps({"status": "SUCCESS", "response": "Checked the changed lines and callers.\nVERDICT: CLEAN"})
+    calls = _fake_agy(monkeypatch, [("", invalid), complete])
+    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity", respect_provider_cooldown=True)
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
+    assert not calls
+    args.respect_provider_cooldown = False
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+    assert len(calls) == 2 and "--model" not in calls[1]["cmd"]
+    assert records[0].model == "default" and records[0].verdict == "CLEAN"
+    assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("default"):
+        assert rg.provider_cooldown("antigravity") is None
+
+
+def test_releasing_default_preserves_independent_model_limits(monkeypatch):
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 7d.", "exit 3")
+    for pin in ("gemini-a", "gemini-b"):
+        with rg._agy_model(pin):
+            assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    now += 10
+    with rg._agy_model("gemini-b"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 1h.", "exit 3")
+    with rg._agy_model("default"):
+        rg.clear_provider_cooldown("antigravity", 900)
+    with rg._agy_model("gemini-a"):
+        assert rg.provider_cooldown("antigravity") == "invalid_model"
+    with rg._agy_model("default"):
+        rg.clear_provider_cooldown("antigravity", now)
+    with rg._agy_model("gemini-a"):
+        assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("gemini-b"):
+        assert rg.provider_cooldown("antigravity") == "quota"
+
+
+def test_recovered_pin_can_run_while_default_quota_is_still_held(monkeypatch):
+    now = 1000
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    with rg._agy_model("DEFAULT"):
+        assert rg.remember_unavailable("antigravity", "Quota reached.", "exit 3")
+    with rg._agy_model("gemini-a"):
+        assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
+    now += 10
+    with rg._agy_model("default"):
+        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 2h.", "exit 3")
+    with rg._agy_model("gemini-a"):
+        rg.clear_provider_cooldown("antigravity", 900)
+        assert rg._provider_hold("antigravity")["retry_after"] == now + 7200
+        rg.clear_provider_cooldown("antigravity", now)
+        assert rg.provider_cooldown("antigravity") is None
+    with rg._agy_model("default"):
+        assert rg.provider_cooldown("antigravity") == "quota"
 
 
 def test_agy_low_budget_invalid_google_pin_does_not_cool_down(monkeypatch, tmp_path):
@@ -7406,3 +8339,434 @@ def test_agy_success_envelope_nonzero_exit_quoting_invalid_model_does_not_cool_d
     monkeypatch.setattr(rg.subprocess, "Popen", popen)
     rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "antigravity")
     assert rg.provider_cooldown("antigravity") is None
+
+
+# --- what a comment must hold to count as a review record --------------------
+#
+# Each test states what the gate read before (`_read_before`: an unanchored
+# marker search, then `Record.full()` and the marker's verdict) and what it
+# requires now.
+
+_EXAMINED = ("Read the diff and the callers of the changed function. The new branch "
+             "returns before the lock is taken, the error path still reports failure, "
+             "and the added test fails without the change.")
+
+
+def _read_before(body):
+    """The record the gate read from a comment before the marker was anchored."""
+    m = rg.RECORD_RE.search(body)
+    return rg.parse_record(body[m.start():]) if m else None
+
+
+def _owner(body, **extra):
+    return {"author_association": "OWNER", "html_url": "u", "body": body, **extra}
+
+
+def _gate_written(key, verdict="CLEAN", findings=0, reviewer="codex", **kwargs):
+    rec = full_record(key, verdict, findings, False, reviewer, **kwargs)
+    line = "VERDICT: CLEAN" if verdict == "CLEAN" else f"VERDICT: FINDINGS({findings})"
+    return rec, rg.render_body(rec, verdict, f"{_EXAMINED}\n\n{line}")
+
+
+@pytest.fixture
+def real_floor(monkeypatch):
+    monkeypatch.setattr(rg, "REVIEW_MIN_REASONING_CHARS", _REAL_FLOOR)
+
+
+def test_a_gate_written_record_still_counts(real_floor):
+    k = "k" * 64
+    rec, body = _gate_written(k)
+    assert body.startswith(rg.render_marker(rec))
+    got = rg.latest_matching([_owner(body)], k)
+    assert rg.review_check(got) == ("success", "clean (codex)")
+    assert rg.passing_families([_owner(body)], k) == {"openai"}
+    # Leading whitespace is tolerated, as it is for a waiver.
+    assert rg.parse_record("\n  " + body).key == k
+
+
+@pytest.mark.parametrize("footer,counts", [
+    # What posting clients append to an emitted record (seen on merged PRs).
+    ("\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n", True),
+    ("\n---\n_Generated by [Claude Code](https://claude.ai/code)_", True),
+    # The allowance is those two forms, whole and last; nothing rides along.
+    ("\n---\nModel: gpt-6.2-sol\nProvenance: UNITARES (https://github.com/cirwel/unitares)\n"
+     "UNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n", False),
+    ("\n---\n_Generated by [a session that found the retry path untested](https://claude.ai/code)_", False),
+    ("\n---\nModel: gpt-6.2-sol\nModel: retry-path-untested\n"
+     "UNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n", False),
+    ("\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n"
+     "The retry path is untested.\n", False),
+    ("\n---\nThe retry path is untested.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_", False),
+    ("\n---\nModel: gpt-6.2-sol\n", False),
+    # Anything else after the verdict means the verdict is not the last word.
+    ("\n---\nOne more thing: the retry path is untested.\n", False),
+    ("\n---\nModel: gpt-6.2-sol, though the retry path is untested\n", False),
+    ("\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n", False),
+])
+def test_a_posting_clients_signature_after_the_verdict_is_not_review_text(real_floor, footer, counts):
+    k = "k" * 64
+    rec, body = _gate_written(k)
+    assert rg.record_reviewed(rec, body + footer) is counts
+    expected = "success" if counts else "neutral"
+    assert rg.review_check(rg.latest_matching([_owner(body + footer)], k))[0] == expected
+
+
+@pytest.mark.parametrize("after", [
+    "### Review record withdrawn: the retry path is untested",
+    "Diff key `kkkkkkkkkkkk` · reviewer `codex` missed the retry path",
+])
+def test_a_header_shaped_line_after_the_verdict_is_review_text(real_floor, after):
+    k = "k" * 64
+    rec, body = _gate_written(k)
+    late = body + "\n" + after + "\n"
+    # Before, any line starting like a header line was dropped wherever it stood,
+    # so the verdict still read as the last line.
+    kept = [ln for ln in late.splitlines()[1:] if not ln.startswith(("### Review record", "Diff key `"))]
+    assert rg.parse_verdict("\n".join(kept)) == ("CLEAN", 0)
+    assert not rg.record_reviewed(rec, late)
+    assert rg.review_check(rg.latest_matching([_owner(late)], k))[0] == "neutral"
+    assert rg.passing_families([_owner(late)], k) == set()
+    assert rg.record_reviewed(rec, body)  # the header where render_body puts it
+
+
+@pytest.mark.parametrize("missing", [{"base": ""}, {"head": ""}, {"head": "", "base": "", "scope": "legacy"}])
+def test_a_completed_record_names_both_commits(real_floor, missing):
+    k = "k" * 64
+    rec, body = _gate_written(k, **missing)
+    before = _read_before(body)
+    assert before.verdict == "CLEAN" and rg.parse_verdict(body) == ("CLEAN", 0)  # passed before
+    assert not rg.record_reviewed(rec, body)
+    assert rg.review_check(rg.latest_matching([_owner(body)], k))[0] == "neutral"
+    assert rg.passing_families([_owner(body)], k) == set()
+    whole, good = _gate_written(k)
+    assert rg.record_reviewed(whole, good)
+
+
+def test_a_marker_quoted_inside_a_comment_is_not_a_record(real_floor):
+    k = "k" * 64
+    _, body = _gate_written(k)
+    quoted = "The reviewer would post this:\n\n" + body
+    assert _read_before(quoted).verdict == "CLEAN"  # read as a record before
+    assert rg.parse_record(quoted) is None
+    assert rg.latest_matching([_owner(quoted)], k) is None
+    assert rg.passing_families([_owner(quoted)], k) == set()
+    fenced = "```\n" + body + "```\n"
+    assert _read_before(fenced) is not None and rg.parse_record(fenced) is None
+
+
+@pytest.mark.parametrize("text", [
+    "",                                             # the marker alone
+    "VERDICT: CLEAN",                               # a verdict with no reasoning
+    _EXAMINED,                                      # reasoning with no verdict
+    _EXAMINED + "\n\nVERDICT: FINDINGS(2)",         # a verdict the marker does not carry
+    _EXAMINED + "\n\nVERDICT: CLEAN\n\nOne more thing.",  # the verdict is not the last line
+])
+def test_a_clean_marker_without_its_review_is_not_a_review(real_floor, text):
+    k = "k" * 64
+    rec = full_record(k, "CLEAN", 0, False, "codex")
+    body = rg.render_body(rec, "CLEAN", text) if text else rg.render_marker(rec)
+    before = _read_before(body)
+    assert before.verdict == "CLEAN" and before.full()  # all the gate asked before
+    got = rg.latest_matching([_owner(body)], k)
+    # Not a pass: UNREVIEWED, or open findings when the text itself declares some.
+    assert rg.review_check(got)[0] == ("action_required" if "FINDINGS(2)" in text else "neutral")
+    assert rg.passing_families([_owner(body)], k) == set()
+    # A complete record beside it still decides, unless this text declared findings.
+    _, good = _gate_written(k, reviewer="claude")
+    beside = rg.review_check(rg.latest_matching([_owner(good), _owner(body)], k))[0]
+    assert beside == ("action_required" if "FINDINGS(2)" in text else "success")
+
+
+_CHECKED = _EXAMINED + "\n\n- [P2] foo.py:12 is verified fixed"
+_SIGNED = "\n\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699"
+
+
+@pytest.mark.parametrize("text,opens", [
+    (_CHECKED + "\n\nVERDICT: CLEAN", False),
+    (_CHECKED + "\n\nVERDICT: CLEAN" + _SIGNED, False),
+    ((_CHECKED + "\n\nVERDICT: CLEAN" + _SIGNED).replace("\n", "\r\n"), False),
+    (_CHECKED, True),                                                # no conclusion
+    (_EXAMINED + "\n\nVERDICT: CLEAN\n\n- [P1] bar.py:3 is open", True),  # raised after it
+    (_CHECKED + "\n\n```\nVERDICT: CLEAN\n```", True),               # quoted, not concluded
+    (_EXAMINED + "\n\nVERDICT: FINDINGS(2)" + _SIGNED, True),        # declared, then signed
+])
+def test_a_refused_clean_record_opens_findings_unless_it_ends_clean(real_floor, text, opens):
+    k = "k" * 64
+    rec = full_record(k, "CLEAN", 0, False, "gemini-reviewer")
+    rec.base = ""  # refused whatever its text says: it does not name the base it read
+    bad = _owner(rg.render_body(rec, "CLEAN", text))
+    assert not rg.record_reviewed(rg.parse_record(bad["body"]), bad["body"])
+    assert rg.review_check(rg.latest_matching([bad], k))[0] == (
+        "action_required" if opens else "neutral")
+    assert rg.passing_families([bad], k) == set()  # never a pass either way
+    _, good = _gate_written(k, reviewer="claude")
+    beside = rg.review_check(rg.latest_matching([_owner(good), bad], k))[0]
+    assert beside == ("action_required" if opens else "success")
+    assert ("google" in rg.key_review_coverage([bad], k)[1]) is opens
+
+
+def test_findings_without_their_review_stay_open_and_give_no_coverage(real_floor):
+    k = "k" * 64
+    bare = full_record(k, "FINDINGS", 1, False, "gemini-reviewer")
+    answer = full_record(k, "FINDINGS", 1, True, "gemini-reviewer")
+    comments = [_owner(rg.render_marker(bare), html_url="bare"),
+                _owner(rg.render_body(answer, "dispositions for FINDINGS(1) — bare", "1. fixed in abc"),
+                       html_url="answer")]
+    before = [_read_before(c["body"]) for c in comments]
+    assert before[0].full() and before[1].full() and before[1].disposed  # passed before
+    assert rg.review_check(rg.latest_matching(comments[:1], k))[0] == "action_required"
+    assert rg.review_check(rg.latest_matching(comments, k))[0] == "neutral"
+    assert rg.passing_families(comments, k) == set()
+    # The same pair with the review text present is a disposed review, as before.
+    rec, body = _gate_written(k, "FINDINGS", 1, reviewer="gemini-reviewer")
+    comments[0] = _owner(body, html_url="bare")
+    assert rg.review_check(rg.latest_matching(comments, k))[0] == "success"
+    assert rg.passing_families(comments, k) == {"google"}
+
+
+def test_records_that_claim_no_completed_review_are_read_as_before(real_floor):
+    k = "k" * 64
+    failed = full_record(k, "FAILED", 0, False, "codex")
+    incomplete = full_record(k, "FINDINGS", 2, False, "codex", scope="full-required")
+    disposition = full_record(k, "FINDINGS", 2, True, "codex")
+    for rec in (failed, incomplete, disposition):
+        assert rg.record_reviewed(rec, rg.render_marker(rec))
+        assert rg.comment_record(_owner(rg.render_marker(rec))) == rg.parse_record(rg.render_marker(rec))
+
+
+def test_a_joined_native_receipt_names_the_review_it_joined(real_floor):
+    k = "k" * 64
+    rec = rg.Record(k, "CLEAN", 0, False, "codex-native", scope="full", head="a" * 40)
+    posted = rg.render_body(rec, "CLEAN — native review joined: https://github.com/o/r/pull/1#issuecomment-9",
+                            "Codex Review: Didn't find any major issues.")
+    assert rg.review_check(rg.latest_matching([_owner(posted)], k))[0] == "success"
+    bare = rg.render_marker(rec)
+    assert _read_before(bare).verdict == "CLEAN"
+    assert rg.review_check(rg.latest_matching([_owner(bare)], k))[0] == "neutral"
+    # The heading counts where the gate writes it, directly under the marker.
+    # A fenced or quoted copy of an older receipt further down certifies nothing.
+    heading = posted.splitlines()[1]
+    assert heading.startswith("### Review record — CLEAN — native review joined: https://")
+    for copy in (f"\n\nAs the earlier receipt said:\n\n```\n{heading}\n```\n",
+                 f"\n\n> {heading}\n", f"\nSee below.\n{heading}\n\nDiff key `{k[:12]}` · reviewer `codex-native`\n"):
+        quoted = bare + copy
+        assert heading in quoted
+        assert not rg.record_reviewed(rec, quoted)
+        assert rg.review_check(rg.latest_matching([_owner(quoted)], k))[0] == "neutral"
+    # A receipt names the native head it joined.
+    headless = rg.Record(k, "CLEAN", 0, False, "codex-native", scope="full")
+    assert not rg.record_reviewed(headless, posted)
+
+
+def test_a_long_review_keeps_its_verdict_line_when_truncated(real_floor):
+    k = "k" * 64
+    rec = full_record(k, "FINDINGS", 1, False, "codex")
+    body = rg.render_body(rec, "FINDINGS(1)", "[P2] a.txt:1 " + "x" * (rg.COMMENT_LIMIT + 10)
+                          + "\n\nVERDICT: FINDINGS(1)")
+    assert "(truncated; full text in the local .review-cache)" in body
+    assert body.rstrip().endswith("VERDICT: FINDINGS(1)") and len(body) < 65536
+    assert rg.record_reviewed(rec, body)
+
+
+def test_a_records_head_and_base_must_produce_its_key(repo, real_floor):
+    (repo / "c.txt").write_text("c\n")
+    _git(repo, "add", "c.txt")
+    _git(repo, "commit", "-qm", "the PR")
+    head, base = _git(repo, "rev-parse", "HEAD"), _git(repo, "rev-parse", "master")
+    key = rg.diff_key("master", "HEAD")
+    _, good = _gate_written(key, head=head, base=base)
+    assert rg.review_check(rg.latest_matching([_owner(good)], key))[0] == "success"
+    # The same review text under a head whose diff is not this key.
+    for wrong in ({"head": base, "base": base}, {"head": "HEAD", "base": "master"}):
+        rec, body = _gate_written(key, **wrong)
+        assert _read_before(body).full()  # non-empty head and base were enough before
+        assert not rg.record_reviewed(rec, body)
+        assert rg.review_check(rg.latest_matching([_owner(body)], key))[0] == "neutral"
+        assert rg.passing_families([_owner(body)], key) == set()
+    # Commits this clone does not hold cannot be recomputed; the record stands.
+    rec, body = _gate_written(key, head="a" * 40, base="b" * 40)
+    assert rg.record_reviewed(rec, body)
+
+
+def test_a_carried_record_is_checked_against_the_key_it_was_written_for(carry_repo, monkeypatch, real_floor):
+    head, base = _git(carry_repo, "rev-parse", "HEAD"), _git(carry_repo, "rev-parse", "master")
+    reviewed_key = rg.diff_key("master", "HEAD")
+    _, body = _gate_written(reviewed_key, head=head, base=base)
+    _master_edits_next_to_the_pr(carry_repo)
+    _git(carry_repo, "merge", "-q", "--no-edit", "master")
+    assert rg.diff_key("master", "HEAD") != reviewed_key
+    got, carried = _decide([_owner(body, html_url="reviewed")])
+    assert rg.review_check(got)[0] == "success" and carried == {"reviewed": head}
+
+
+# --- author families: every source adds, none replaces ----------------------
+
+def test_ci_excludes_the_branch_family_and_the_signed_family_together(monkeypatch):
+    key = "c" * 64
+    info = {"state": "open", "head": {"sha": "h", "ref": "claude/fix"}, "base": {"ref": "master"},
+            "body": _SIGNED_BODY.replace("claude-opus-5-5", "gemini-4-argon")}
+    # What the gate read before: the signature alone, when it names a family.
+    assert rg.signature_author_families(info["body"]) == {"google"}
+    assert rg.pr_author_families(info) == {"anthropic", "google"}
+    monkeypatch.setattr(rg, "gh_json", lambda *a: info)
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+    monkeypatch.setattr(rg, "commit_author_families", lambda *a, **k: set())
+    comments = [_comment(_full_clean(key, reviewer="claude")), _comment(_full_clean(key, reviewer="codex"))]
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    posted = []
+    monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    # anthropic and openai passed; anthropic is the branch's family, so one
+    # independent family is left where the signature alone left two.
+    assert rg.independent_families({"anthropic", "openai"}, {"google"}) == {"anthropic", "openai"}
+    assert posted[0][3] == "action_required"
+    assert "authors: anthropic, google" in posted[0][4] and "excluded author family: anthropic" in posted[0][4]
+    # With a branch that names no family the same reviews pass, as before.
+    info["head"]["ref"] = "agy/fix"
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    assert posted[1][3] == "success"
+
+
+def test_commit_attribution_adds_to_the_opening_families(monkeypatch):
+    info = {"body": "", "head": {"ref": "claude/fix", "sha": "h"}, "base": {"ref": "master"}}
+    monkeypatch.setattr(rg, "gh_json", lambda *a: info)
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "commit_author_families", lambda *a, **k: {"openai"})
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"anthropic", "openai"}
+    info["body"] = _signed("gemini-4-argon")
+    assert rg.pr_authors_or_unknown("o/r", 1) == {"anthropic", "google", "openai"}
+
+
+# --- the CI job runs the gate isolated ---------------------------------------
+
+_REPO_ROOT = SCRIPT.parents[2]
+
+
+def test_the_ci_job_runs_the_gate_in_isolated_mode():
+    workflow = (_REPO_ROOT / ".github/workflows/review-gate.yml").read_text()
+    runs = [line.strip() for line in workflow.splitlines() if "review_gate.py" in line and "run:" in line]
+    assert runs and all(line.startswith("run: python3 -I scripts/dev/review_gate.py ") for line in runs)
+
+
+def test_the_gate_imports_only_the_standard_library():
+    import ast
+
+    tree = ast.parse(SCRIPT.read_text())
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "a relative import cannot resolve under python3 -I"
+            names.add(node.module.split(".")[0])
+    assert names <= set(sys.stdlib_module_names), names - set(sys.stdlib_module_names)
+
+
+def test_isolated_mode_does_not_import_a_file_beside_the_script(tmp_path):
+    shutil.copy(SCRIPT, tmp_path / "review_gate.py")
+    (tmp_path / "argparse.py").write_text("raise SystemExit(97)\n")
+    run = lambda *flags: subprocess.run(  # noqa: E731
+        [sys.executable, *flags, str(tmp_path / "review_gate.py"), "--help"],
+        capture_output=True, text=True, cwd=tmp_path).returncode
+    assert run() == 97      # the script's directory leads the import path
+    assert run("-I") == 0   # isolated: the standard library's module is imported
+
+
+# --- the provider switch is a gate file --------------------------------------
+
+def test_the_provider_switch_needs_two_families_and_cannot_be_waived():
+    path = "scripts/dev/review_providers.json"
+    assert path == str(rg.PROVIDERS_FILE.relative_to(_REPO_ROOT))
+    assert rg.sensitive_paths([path], rg.second_family_paths()) == [path]
+    assert path in rg.WAIVER_NEVER
+    held = rg.second_family_check("success", "clean (codex)", [path], {"openai"}, {"anthropic"})
+    assert held[0] == "action_required"
+    refusal = rg.waiver_refusal([path], [path], {"openai"}, 1, rg.waiver_policy(), {"anthropic"})
+    assert refusal == f"{path} is part of the review gate and cannot be waived"
+
+
+# GitHub returns CRLF for a comment written or edited in the web UI or by a
+# CRLF client; the record is the same record.
+_LINE_ENDINGS = [pytest.param("\r\n", id="crlf"), pytest.param("\r", id="cr")]
+
+
+@pytest.mark.parametrize("newline", _LINE_ENDINGS)
+@pytest.mark.parametrize("verdict,findings,check", [("CLEAN", 0, "success"), ("FINDINGS", 2, "action_required")])
+@pytest.mark.parametrize("footer", [
+    "",
+    "\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n",
+    "\n---\n_Generated by [Claude Code](https://claude.ai/code)_",
+])
+def test_a_record_reads_the_same_with_other_line_endings(real_floor, newline, verdict, findings, check, footer):
+    k = "k" * 64
+    rec, body = _gate_written(k, verdict, findings)
+    body += footer
+    assert rg.record_reviewed(rec, body)
+    other = body.replace("\n", newline)
+    assert "\n" not in other.replace("\r\n", "")
+    assert rg.record_reviewed(rec, other)
+    got = rg.comment_record(_owner(other))
+    assert (got.verdict, got.scope) == (verdict, "full")
+    assert rg.review_check(rg.latest_matching([_owner(other)], k))[0] == check
+    if verdict == "CLEAN":
+        assert rg.passing_families([_owner(other)], k) == {"openai"}
+
+
+@pytest.mark.parametrize("newline", _LINE_ENDINGS)
+def test_a_joined_native_receipt_reads_the_same_with_other_line_endings(real_floor, newline):
+    k = "k" * 64
+    rec = rg.Record(k, "CLEAN", 0, False, "codex-native", scope="full", head="a" * 40)
+    posted = rg.render_body(rec, "CLEAN — native review joined: https://github.com/o/r/pull/1#issuecomment-9",
+                            "Codex Review: Didn't find any major issues.").replace("\n", newline)
+    assert rg.record_reviewed(rec, posted)
+    assert rg.review_check(rg.latest_matching([_owner(posted)], k))[0] == "success"
+    # The heading still counts only directly under the marker.
+    heading = posted.replace("\r\n", "\n").replace("\r", "\n").splitlines()[1]
+    late = (rg.render_marker(rec) + f"\nSee below.\n{heading}\n\nDiff key `{k[:12]}` · reviewer `codex-native`\n")
+    assert not rg.record_reviewed(rec, late.replace("\n", newline))
+
+
+@pytest.mark.parametrize("newline", [pytest.param("\n", id="lf"), *_LINE_ENDINGS])
+@pytest.mark.parametrize("heading", [
+    "CLEAN",
+    # As long as the headings the gate writes, and longer than the floor.
+    "CLEAN (targeted fix verification) · 12.4 min · second pass after the earlier outage was "
+    "reported and the provider cooldown renewed for this diff",
+])
+@pytest.mark.parametrize("text,verdict,findings", [
+    ("VERDICT: CLEAN", "CLEAN", 0), ("VERDICT: FINDINGS(1)", "FINDINGS", 1)])
+def test_the_generated_header_is_never_reasoning(real_floor, newline, heading, text, verdict, findings):
+    k = "k" * 64
+    rec = full_record(k, verdict, findings, False, "codex")
+    body = rg.render_body(rec, heading, text).replace("\n", newline)
+    assert not rg.record_reviewed(rec, body)
+    got = rg.latest_matching([_owner(body)], k)
+    assert rg.review_check(got)[0] == ("neutral" if verdict == "CLEAN" else "action_required")
+    assert rg.passing_families([_owner(body)], k) == set()
+
+
+@pytest.mark.parametrize("newline", _LINE_ENDINGS)
+def test_text_after_the_verdict_is_review_text_with_other_line_endings(real_floor, newline):
+    k = "k" * 64
+    rec, body = _gate_written(k)
+    for after in ("\n---\nOne more thing: the retry path is untested.\n",
+                  "\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699\n"
+                  "The retry path is untested.\n",
+                  "\nOne more thing.\n"):
+        late = (body + after).replace("\n", newline)
+        assert not rg.record_reviewed(rec, late)
+        assert rg.review_check(rg.latest_matching([_owner(late)], k))[0] == "neutral"
+
+
+@pytest.mark.parametrize("newline", [pytest.param("\n", id="lf"), *_LINE_ENDINGS])
+def test_a_long_review_keeps_its_verdict_line_with_other_line_endings(real_floor, newline):
+    k = "k" * 64
+    rec = full_record(k, "FINDINGS", 1, False, "codex")
+    text = ("[P2] a.txt:1 " + "x" * (rg.COMMENT_LIMIT + 10) + "\n\nVERDICT: FINDINGS(1)").replace("\n", newline)
+    body = rg.render_body(rec, "FINDINGS(1)", text)
+    assert "(truncated; full text in the local .review-cache)" in body
+    assert body.rstrip().endswith("VERDICT: FINDINGS(1)") and len(body) < 65536
+    assert rg.record_reviewed(rec, body)

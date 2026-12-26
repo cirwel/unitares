@@ -1344,6 +1344,7 @@ def test_model_no_docker_needs_no_stack(tmp_path):
 def test_psql_shim_runs_inside_the_database_container(tmp_path):
     # Build the shim the way `update` does and check what it hands to docker.
     env, log = _fake_bin(tmp_path, launchd=False, compose=True)
+    env.pop("PGPASSWORD", None)   # a set PGPASSWORD adds `-e PGPASSWORD` (the export path)
     shim_dir = tmp_path / "shim"
     shim_dir.mkdir()
     script = f'''
@@ -1952,3 +1953,27 @@ def test_deep_health_fails_cleanly_when_unreachable(tmp_path):
     assert result.returncode == 1
     assert f"could not reach http://localhost:{port}/health/deep" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("homebrew, args, expected", [
+    (True, ["--psql", "/x/psql", "--agent", "a"], ["--homebrew", "--psql", "/x/psql", "--agent", "a"]),
+    (True, ["--psql=/x/psql"], ["--homebrew", "--psql=/x/psql"]),
+    (True, ["--dsn", "postgresql://h/db"], ["--dsn", "postgresql://h/db"]),
+    (True, ["--agent", "a"], ["--homebrew", "--agent", "a"]),
+    (False, ["--psql", "/x/psql"], ["--psql", "/x/psql"]),
+    (False, ["--dsn=postgresql://h/db", "--psql", "/x/psql"], ["--dsn=postgresql://h/db", "--psql", "/x/psql"]),
+])
+def test_export_keeps_homebrew_when_only_the_client_is_overridden(tmp_path, homebrew, args, expected):
+    """--psql swaps the client only; on Homebrew the DSN still comes from native.env."""
+    record = tmp_path / "argv.json"
+    script = f'''
+eval "$(sed -n '/^cmd_export()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo /repo; }}
+_is_homebrew_package() {{ {"true" if homebrew else "false"}; }}
+python3() {{ command python3 -c 'import json,sys; json.dump(sys.argv[2:], open(sys.argv[1], "w"))' "{record}" "$@"; }}
+cmd_export "$@"
+'''
+    subprocess.run(["bash", "-c", script, "bash", *args], check=True, timeout=30)
+    argv = json.loads(record.read_text())
+    assert argv[0] == "/repo/scripts/ops/export_record.py"
+    assert argv[1:] == expected

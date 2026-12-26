@@ -7,7 +7,7 @@ _Companion to `eisv-maths-roadmap-v0.md` (§6.3 falsifiability gate, §7 anchor 
 
 ## Finding: half (b) is partially built, not absent
 
-`agents/watcher/agent.py:343` (`build_resolution_outcome_args`) already maps a Watcher finding resolution to an `external_signal` outcome attributed to **Watcher's own UUID** — confirmed = good outcome, false-positive dismissal = bad. With PR #1210 the handler now auto-snapshots Watcher's EISV onto that row. So for Watcher, the pipe exists. The disjointness in Appendix B (0 joinable rows, recon 2026-06-25) predates this wiring landing at volume. The remaining work is to make the join actually populate, with the right semantics, across more than one resident.
+The Watcher resident's `build_resolution_outcome_args` (the resident now lives outside this repository; the in-repo shared builder is `agents/common/resolution_outcome.py`) already maps a Watcher finding resolution to an `external_signal` outcome attributed to **Watcher's own UUID** — confirmed = good outcome, false-positive dismissal = bad. With PR #1210 the handler now auto-snapshots Watcher's EISV onto that row. So for Watcher, the pipe exists. The disjointness in Appendix B (0 joinable rows, recon 2026-06-25) predates this wiring landing at volume. The remaining work is to make the join actually populate, with the right semantics, across more than one resident.
 
 ## Live floor (2026-06-28) — the disjointness is thawing
 
@@ -29,8 +29,8 @@ The 17 joinable rows are *exactly* the `watcher_finding_*` outcomes (16 dismisse
 2. **Temporal binding (correctness).** Today the outcome snapshots EISV at *adjudication* time (operator resolves hours/days later). The falsifiability hypothesis is "the residual **when the work was produced** predicts whether it was good" — so the snapshot should bind to EISV at **finding-emission**, not resolution. Reuse the existing two-phase prediction registry (`register_tactical_prediction` / `consume_prediction`, `src/monitor_prediction.py`): register a prediction carrying EISV+confidence **when the finding is emitted**; the resolve/dismiss **consumes** that prediction, so the outcome row binds the emission-time residual. Without this, half (a)'s resolve-time snapshot tests the wrong moment.
 
 3. **Breadth across residents (power).** Watcher alone is low-volume. Wire the analogous exogenous channels, each attributed to the baselined resident's UUID, tiered per §7:
-   - **Sentinel** finding adjudication (findings already durable in `audit.events`) — `external_signal`.
-   - **Dialectic verdicts** — schema already lists these as exogenous (`schemas/core.py:415`); attribute the resolution outcome to the participating resident.
+   - **Sentinel** finding adjudication (findings already durable in `audit.events`) — `external_signal`; wired in #1214 (merged 2026-06-28, `agents/sentinel/agent.py`).
+   - **Dialectic verdicts** — schema already lists these as exogenous (the `verification_source` description in `src/mcp_handlers/schemas/core.py`); attribute the resolution outcome to the participating resident.
    - **Operator corrections** — `gold` tier (highest informativeness), when the operator overrides a resident's output.
    Invariant 4 holds throughout: every anchor is exogenous; never the loop validating its own trajectory (`server_observation` stays excluded).
 

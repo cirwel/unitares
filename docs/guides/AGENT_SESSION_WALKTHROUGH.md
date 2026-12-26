@@ -65,7 +65,7 @@ search_shared_memory {"query": "flaky upload retry test", "limit": 5}
 
 `search_degraded: true` is the quickstart default, not a fault: with no
 embedder installed, search uses Postgres full-text search. The
-[full stack profile](../manual/02-install.md#24-quickstart-defaults-and-a-full-setup)
+[full stack profile](../manual/03-running-the-server.md#38-parts-you-can-switch-on-or-off)
 adds semantic search.
 
 ### 2. Start a fresh identity

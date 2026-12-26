@@ -224,6 +224,26 @@ class TestHandleObserveAgent:
         server.load_metadata_async.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_tool_outcomes_sit_beside_the_observation(self, fails):
+        """Host tool counts are returned unscored; a failed read drops only them."""
+        uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        server = _build_mock_server(agent_ids=[uuid])
+        reading = {"turns_recorded": 2, "tool_calls": 7, "marked_errors": 1}
+        read = AsyncMock(side_effect=RuntimeError("db down") if fails else None, return_value=reading)
+
+        with patch(_PATCH_SERVER, server), \
+             patch(_PATCH_CTX, return_value=uuid), \
+             patch("src.runtime_observations.read_tool_outcomes", read):
+            from src.mcp_handlers.observability.handlers import handle_observe_agent
+            data = parse_result(await handle_observe_agent({}))
+
+        assert data["success"] is True
+        read.assert_awaited_once_with(uuid)
+        assert "tool_outcomes" not in data["observation"]
+        assert data.get("tool_outcomes") == (None if fails else reading)
+
+    @pytest.mark.asyncio
     async def test_resolves_the_handle_the_listing_prints(self):
         """The id agent(action='list') shows a non-operator caller must observe.
 
@@ -3017,6 +3037,54 @@ class TestHandleOutcomeEvidence:
         # Server-controlled provenance still verifies the same claims.
         assert set(by_id["verified-pr"]["claim_fields"]["verified"]) == {"commit", "pr"}
         assert by_id["verified-pr"]["claim_fields"]["unverified"] == []
+
+    @pytest.mark.asyncio
+    async def test_audit_keeps_the_ceiling_the_write_path_applied(self):
+        """A public tool-shaped report is stored at self_report_with_refs; the
+        audit must not re-grade it to tool_observed with the provenance
+        ceiling. A vouched row keeps the grade it was awarded."""
+        rows = [
+            self._row(
+                outcome_id="public-tool-shaped",
+                outcome_type="test_passed",
+                detail={
+                    "kind": "test", "tool": "pytest", "exit_code": 0,
+                    "corroboration_grade": "self_report_with_refs",
+                    "evidence_weight": 0.35,
+                },
+            ),
+            self._row(
+                outcome_id="vouched-server",
+                outcome_type="test_passed",
+                verification_source="server_observation",
+                detail={
+                    "kind": "test", "tool": "pytest", "exit_code": 0,
+                    "corroboration_grade": "substrate_observed",
+                    "evidence_weight": 0.85,
+                },
+            ),
+            self._row(
+                outcome_id="legacy-ungraded",
+                outcome_type="test_passed",
+                detail={"kind": "test", "tool": "pytest", "exit_code": 0},
+            ),
+        ]
+        db = _FakeOutcomeEvidenceDB(rows)
+
+        with patch("src.db.get_db", return_value=db):
+            from src.mcp_handlers.observability.handlers import handle_outcome_evidence
+            result = await handle_outcome_evidence({
+                "diagnostic": "field_verification",
+                "since": "7d",
+            })
+
+        data = parse_result(result)
+        by_id = {event["outcome_id"]: event for event in data["events"]}
+        assert by_id["public-tool-shaped"]["corroboration_grade"] == "self_report_with_refs"
+        assert by_id["vouched-server"]["corroboration_grade"] == "substrate_observed"
+        # No stored grade (pre-grader row): the provenance ceiling is unchanged.
+        assert by_id["legacy-ungraded"]["corroboration_grade"] == "tool_observed"
+        assert data["by_grade"].get("tool_observed") == 1
 
     @pytest.mark.asyncio
     async def test_agent_summary_flags_high_completion_low_corroboration(self):

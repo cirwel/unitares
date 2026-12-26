@@ -5,3 +5,7 @@ services:
   postgres-age:
     volumes:
       - ${NOAGE_INITDB:?set NOAGE_INITDB}:/docker-entrypoint-initdb.d/01-unitares-init.sh:ro
+  # Without AGE, findings go to the PostgreSQL store, as the docs say to set it.
+  governance-mcp:
+    environment:
+      UNITARES_KNOWLEDGE_BACKEND: postgres

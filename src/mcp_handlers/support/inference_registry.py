@@ -54,10 +54,10 @@ from src.local_inference_env import (
 from . import host_availability
 from .host_adapter import (
     HOST_ADAPTER_EXTENSION,
-    HOST_ADAPTER_EXTENSION_NOTE,
     host_adapter_available,
     host_adapter_ids,
     host_adapter_lane_configured,
+    host_adapter_note,
 )
 
 
@@ -258,7 +258,9 @@ def _local_models(configured: str) -> list[str]:
 
 def _static_hosts() -> list[InferenceHost]:
     ollama_model = default_local_model()
-    local_models = _local_models(ollama_model)
+    # A switched-off endpoint is not contacted, not even to learn it is up.
+    local_on = inference_config.host_switched_off("ollama:local") is None
+    local_models = _local_models(ollama_model) if local_on else []
     hf_configured = _hf_token_present()
     hf_cooldown = host_availability.cooldown("hf:router")
     # The record describes the configured endpoint, not the loopback default:
@@ -274,7 +276,7 @@ def _static_hosts() -> list[InferenceHost]:
             # named, a call must pass one explicitly; models is then empty and
             # the notes say so.
             configured=True,
-            available=_ollama_available(),
+            available=local_on and _ollama_available(),
             privacy_class="local" if local_route_is_local else "external",
             cost_class="local_free" if local_route_is_local else "unknown",
             accountability_class="tool_evidence",
@@ -352,12 +354,13 @@ def _static_hosts() -> list[InferenceHost]:
             accepts_host_id_from=["delegate_inference", "consult"],
             notes=(
                 "Agent-callable through consult or delegate_inference. Subscription-backed "
-                "Codex served ASYNC via the agent-orchestrator, not the sync "
+                "Codex served ASYNC via the agent-orchestrator (or, under the `unitares` "
+                "command, by this server itself), not the sync "
                 "call_model path. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, a codex CLI (PATH, "
                 "~/.local/bin/codex, or UNITARES_CODEX_CLI) authenticated "
                 "against the operator's ChatGPT subscription, and "
-                "AGENT_ORCHESTRATOR_BEARER_TOKEN. The model-aware app-server "
+                "AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it. The model-aware app-server "
                 "transport reports the selected/effective model, provider, "
                 "service tier, per-turn usage, and explicit reroutes. Set "
                 "UNITARES_CODEX_APP_SERVER_INSTRUMENTATION=0 to use the older "
@@ -387,11 +390,12 @@ def _static_hosts() -> list[InferenceHost]:
             notes=(
                 "Agent-callable through consult or delegate_inference. Subscription-backed "
                 "Claude (`claude -p`) runs with safe mode, no tools, and no "
-                "session persistence via the agent-orchestrator; it is not on "
+                "session persistence via the agent-orchestrator (or, under the "
+                "`unitares` command, by this server itself); it is not on "
                 "the synchronous call_model path. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, an authenticated Claude CLI "
                 "(PATH, ~/.local/bin/claude, or UNITARES_CLAUDE_CLI), and "
-                "AGENT_ORCHESTRATOR_BEARER_TOKEN. Exact provider-reported model "
+                "AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it. Exact provider-reported model "
                 "IDs, usage, cost, hashes, and latency are returned as evidence."
             ),
         ),
@@ -415,12 +419,13 @@ def _static_hosts() -> list[InferenceHost]:
                 "Agent-callable through consult or delegate_inference. Subscription-backed "
                 "Antigravity (`agy -p`, Google) runs in plan mode and its "
                 "sandbox, from an empty temporary workspace with an "
-                "allowlisted environment, via the agent-orchestrator. A turn "
+                "allowlisted environment, via the agent-orchestrator (or, under the "
+                "`unitares` command, by this server itself). A turn "
                 "that stalls on a denied command is resumed up to twice, and "
                 "one cut off at the output limit once. Requires "
                 "UNITARES_HOST_ADAPTER_ENABLED=1, an authenticated agy CLI "
                 "(PATH, ~/.local/bin/agy, or UNITARES_ANTIGRAVITY_CLI), and "
-                "AGENT_ORCHESTRATOR_BEARER_TOKEN. The CLI reports usage but no "
+                "AGENT_ORCHESTRATOR_BEARER_TOKEN where the orchestrator runs it. The CLI reports usage but no "
                 "exact model identifier."
             ),
         ),
@@ -429,9 +434,20 @@ def _static_hosts() -> list[InferenceHost]:
 
 
 def _base_hosts() -> list[InferenceHost]:
-    """The registry's hosts, each with its family from the shared vocabulary."""
-    return [replace(host, family=inference_config.host_family(host.host_id))
-            for host in _static_hosts()]
+    """The registry's hosts, each with its family from the shared vocabulary.
+
+    The two HTTP hosts read as unavailable while the operator's hosts file
+    stops them; the CLI hosts' callers check the file themselves.
+    """
+    hosts = []
+    for host in _static_hosts():
+        host = replace(host, family=inference_config.host_family(host.host_id))
+        if host.provider_kind in ("ollama", "hf"):
+            off = inference_config.host_switched_off(host.host_id)
+            if off is not None:
+                host = replace(host, available=False, notes=f"Not callable: {off}. {host.notes}")
+        hosts.append(host)
+    return hosts
 
 
 def inference_extensions() -> dict[str, Any]:
@@ -446,7 +462,7 @@ def inference_extensions() -> dict[str, Any]:
             "configured": host_adapter_lane_configured(),
             "host_ids": list(host_adapter_ids()),
             "serves": ["delegate_inference", "consult(effort='thorough')"],
-            "note": HOST_ADAPTER_EXTENSION_NOTE,
+            "note": host_adapter_note(),
         },
     }
 

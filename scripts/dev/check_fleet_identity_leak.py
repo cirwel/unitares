@@ -75,7 +75,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # pure-Python core every deployment imports. It passes, but it was not being
 # checked. agents/sdk/src ships separately as the unitares-sdk PyPI package.
 DEFAULT_PATHS = ("src", "governance_core", "config", "agents/sdk/src",
-                 "agents/common", "agents/dialectic_reviewer")
+                 "agents/common", "agents/dialectic_reviewer",
+                 # Shipped beside the server for the `unitares` command.
+                 "db", "dashboard", "skills", "unitares")
 
 # The operator fleet identities that must not appear in shipped source. This
 # list is the guard's own configuration — it is the single sanctioned mention.
@@ -711,7 +713,7 @@ def main() -> int:
             continue
         for path in sorted(root.rglob("*.py")):
             rel_path = path.relative_to(REPO_ROOT)
-            if "tests" in rel_path.parts or path.name.startswith("test_"):
+            if {"tests", "node_modules"} & set(rel_path.parts) or path.name.startswith("test_"):
                 continue  # Synthetic fixtures are not shipped runtime defaults.
             rel = rel_path.as_posix()
             scanned += 1

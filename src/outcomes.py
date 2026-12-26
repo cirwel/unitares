@@ -26,6 +26,7 @@ from src.grounding.outcome_anchors import (
 )
 from src.outcome_corroboration import (
     GRADE_WEIGHTS,
+    SELF_ATTESTED_CEILING,
     TOOL_OBSERVED,
     ceiling_for_verification_source,
     corroboration_upgrade_hint,
@@ -109,7 +110,11 @@ _HARD_EXOGENOUS_DETAIL_KEYS = (
 # Both this constant and the gate inside record_outcome must stay in
 # sync; the classifier below is driven from _HARD_EXOGENOUS_TYPE_TO_CHANNEL,
 # and the recording gate uses HARD_EXOGENOUS_TYPES directly.
-from src.calibration_delivery import HARD_EXOGENOUS_CHANNELS
+from src.calibration_delivery import (
+    HARD_EXOGENOUS_CHANNELS,
+    NOT_ADMITTED_NOT_QUEUED,
+    calibration_admission_refusals,
+)
 HARD_EXOGENOUS_TYPES = frozenset(HARD_EXOGENOUS_CHANNELS)
 
 _CONTROLLED_FIXTURE_FLAGS = frozenset(
@@ -238,6 +243,10 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     from src.db import get_db
     from src.mcp_handlers.context import get_context_client_session_id
 
+    # Work on a copy: the trust key is popped below, and popping it from the
+    # caller's dict made a retry or replay with the same dict run unvouched,
+    # capped at SELF_ATTESTED_CEILING and silently refused by calibration.
+    arguments = dict(arguments)
     outcome_type = arguments["outcome_type"]
     agent_id = arguments["agent_id"]
     mcp_server = _get_monitor_runtime()
@@ -247,9 +256,16 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     # monitor snapshot, which is read only when the monitor loads. Load it
     # before anything below reads the monitor, and only when a prediction_id
     # is supplied, so the prediction can bind with the agent's own state.
+    # A server with no assessor (UNITARES_CHECKIN_ASSESSOR=none) creates no
+    # monitor here and attaches no EISV snapshot; a prediction minted by its
+    # check-in lives in the neutral registry, which needs no monitor.
+    from src.checkin_assessor import assessor_enabled
+
+    no_assessor = not assessor_enabled()
     _loaded_monitors = getattr(mcp_server, "monitors", None)
     if (
-        arguments.get("prediction_id")
+        not no_assessor
+        and arguments.get("prediction_id")
         and isinstance(_loaded_monitors, dict)
         and agent_id not in _loaded_monitors
         and hasattr(mcp_server, "get_or_create_monitor")
@@ -279,7 +295,7 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     # Fetch latest EISV snapshot for this agent (ODE state from DB)
     db = get_db()
-    eisv = await db.get_latest_eisv_by_agent_id(agent_id)
+    eisv = None if no_assessor else await db.get_latest_eisv_by_agent_id(agent_id)
 
     eisv_e = eisv["E"] if eisv else None
     eisv_i = eisv["I"] if eisv else None
@@ -291,9 +307,12 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     eisv_regime = eisv["regime"] if eisv else None
 
     # Embed behavioral EISV (observation-first, per-agent) alongside ODE snapshot
+    # With no assessor, a monitor left in memory (one loaded before the
+    # operator switched the assessor off) is not read: this outcome attaches
+    # no EISV, as the contract says.
     monitor = None
     try:
-        monitors = getattr(mcp_server, "monitors", None)
+        monitors = None if no_assessor else getattr(mcp_server, "monitors", None)
         if isinstance(monitors, dict):
             monitor = monitors.get(agent_id)
         if monitor:
@@ -377,7 +396,9 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     prediction_source = None
     prediction_record = None
     prediction_binding: str = "no_binding"
-    _monitors = getattr(mcp_server, "monitors", None) or {}
+    # With no assessor the prediction lives in the neutral registry; a
+    # monitor left in memory is not consulted for it or for its TTL.
+    _monitors = {} if no_assessor else (getattr(mcp_server, "monitors", None) or {})
     _monitor_for_ttl = _monitors.get(agent_id) if isinstance(_monitors, dict) else None
     ttl_seconds = float(getattr(_monitor_for_ttl, "_prediction_ttl_seconds", 3600.0))
 
@@ -419,7 +440,9 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
             if prediction_binding == "no_binding":
                 prediction_binding = "argument_fallback"
 
-    if _confidence is None:
+    # Step 3 reads the monitor's last seen confidence, which a server with no
+    # assessor does not keep; it goes straight to the audit trail.
+    if _confidence is None and not no_assessor:
         try:
             _mon = mcp_server.monitors.get(agent_id)
             prev_confidence = getattr(_mon, "_prev_confidence", None) if _mon else None
@@ -457,23 +480,27 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
     verification_source = arguments.get("verification_source") or "agent_reported_tool_result"
     # TRUST IS OPT-IN, CAPPING IS THE DEFAULT.
     #
-    # An unvouched caller is capped at TOOL_OBSERVED whatever it claims -- not
-    # merely when it claims to be an agent. That is deliberate: deriving the cap
+    # An unvouched caller is capped at SELF_ATTESTED_CEILING (0.35, below the
+    # 0.65 calibration admission weight) whatever it claims -- not merely when
+    # it claims to be an agent. The cap sat at TOOL_OBSERVED until 2026-12, and
+    # TOOL_OBSERVED's triggers (`source: tool_result`, `kind` plus `exit_code`,
+    # `captured_output`, ...) are all caller-written, so a self-report shaped
+    # like a tool result trained calibration. That is deliberate: deriving the cap
     # from `verification_source` alone would re-expose the grader the moment a
     # future public handler forgot the source downgrade, since the schema lets a
     # caller ASK for external_signal.
     #
     # A vouched in-process or operator-gated caller still does not get a blanket
     # pass: its ceiling comes from the provenance it recorded, so a trusted site
-    # that emits agent-attested rows (the Phase-5 evidence loop does) keeps those
-    # rows capped while its server-observed rows are held to what
+    # that emits agent-attested rows keeps those rows capped while its
+    # server-observed rows are held to what
     # `server_observation` itself asserts -- substrate_observed, not the top of
     # the scale. Vouching the transport is not vouching the text it carries.
     trusted_ingestion = bool(arguments.pop(_TRUSTED_INGESTION_KEY, False))
     corroboration_ceiling = (
         ceiling_for_verification_source(verification_source)
         if trusted_ingestion
-        else TOOL_OBSERVED
+        else SELF_ATTESTED_CEILING
     )
     detail = enrich_detail_with_corroboration(
         detail,
@@ -657,13 +684,43 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     # Record calibration from outcome event (never for self-declared synthetic
     # fixtures — they persist above but do not train the calibration channels).
+    # One admission rule for both paths (calibration_delivery), read off the
+    # canonical detail, so the reply below reports the gate's own decision.
+    admission_refusals = calibration_admission_refusals(detail)
+    admission_reasons = list(admission_refusals)
+    if prediction_id:
+        # Bound: the store reports whether the outbox holds a delivery row
+        # for this outcome, written in the first write's own transaction.
+        # A store that does not report it falls back to the same rule over
+        # the same stored detail.
+        queued = persistence.get("calibration_queued")
+        if queued is None:
+            queued = not admission_refusals
+        if queued:
+            calibration_admission_state = "queued"
+            admission_reasons = []
+        else:
+            calibration_admission_state = "not_admitted"
+            # A first write names the conditions that failed. A replay knows
+            # only that nothing was queued: today's rule may differ from the
+            # one that decided, so it attributes no reason.
+            admission_reasons = (
+                admission_refusals
+                if persistence_status == "created" and admission_refusals
+                else [NOT_ADMITTED_NOT_QUEUED]
+            )
+    elif admission_refusals:
+        calibration_admission_state = "not_admitted"
+    else:
+        # Admitted but not yet written; the block below decides.
+        calibration_admission_state = None
     if (
         not prediction_id  # Bound outcomes use the durable outbox, including replay.
         and persistence_status == "created"
-        and _confidence is not None
-        and evidence_weight >= _MIN_TACTICAL_EVIDENCE_WEIGHT
-        and not calibration_excluded
+        and not admission_refusals
     ):
+        # "recorded" only once every in-process write returns.
+        calibration_admission_state = "failed"
         try:
             from src.calibration import calibration_checker
             calibration_checker.record_prediction(
@@ -684,7 +741,11 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
                     signal_source=_HARD_EXOGENOUS_TYPE_TO_CHANNEL[outcome_type],
                     agent_id=agent_id,
                 )
+            calibration_admission_state = "recorded"
         except Exception as e_cal:
+            # Stays "failed": one of the writes above raised, possibly after
+            # another succeeded, so the reply says the write did not
+            # complete rather than that calibration did not change.
             logger.debug(f"Calibration from outcome_event skipped: {e_cal}")
 
         if eprocess_eligible:
@@ -717,6 +778,10 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
                     prediction_id=prediction_id,
                 )
             except Exception as e_seq:
+                # The sequential tracker is an in-process calibration write
+                # too: if it raises, the write did not complete, whatever the
+                # writes above did.
+                calibration_admission_state = "failed"
                 logger.debug(f"Sequential calibration tracking skipped: {e_seq}")
 
     # P2 (#604 dogfood 2026-06-24): record_result/outcome_event returned the full
@@ -757,6 +822,17 @@ async def record_outcome(arguments: Dict[str, Any]) -> Dict[str, Any]:
         # it (with the source of the confidence) at every recording surface.
         "calibration_excluded": calibration_excluded,
         "prediction_source": prediction_source,
+        # What calibration did with this outcome: "queued" (bound; written to
+        # the delivery outbox in the outcome's transaction, applied later),
+        # "recorded" (unbound; applied in-process), "not_admitted" (reasons
+        # in calibration_admission_reasons), or "failed" (admitted, but an
+        # in-process write raised, possibly after another one succeeded).
+        # calibration_excluded alone could not say this: a claim_only row is
+        # not excluded and is still not admitted.
+        "calibration_admission": calibration_admission_state or "not_admitted",
+        "calibration_admission_reasons": (
+            admission_reasons if calibration_admission_state else [NOT_ADMITTED_NOT_QUEUED]
+        ),
     }
     if prediction_id:
         response["idempotent_replay"] = persistence_status == "existing"
