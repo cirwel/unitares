@@ -66,7 +66,10 @@ FORECAST_SCHEMA = "checkin_experiment.forecast_minted.v1"
 STEP2_EXPERIMENT_ID = "checkin-record-not-grade-3460-step2"
 STEP2_VARIANT_SPEC = "control:50,candidate:50"
 
-STEP3_EXPERIMENT_ID = "checkin-record-not-grade-3460-step3"
+# Scoped to step3b after the tool-surface legibility v0 summary/detail split
+# changed baseline sync_state / process_agent_update layout, preventing pre- and
+# post-split control exposures from pooling under one experiment_id.
+STEP3_EXPERIMENT_ID = "checkin-record-not-grade-3460-step3b"
 STEP3_VARIANT_SPEC = "control:50,record_not_grade_wording:50"
 
 DEFAULT_EXPERIMENT_ID = STEP3_EXPERIMENT_ID
@@ -94,16 +97,23 @@ WORDING_EXPOSURE_SURFACES = frozenset(
 )
 WORDING_EXPOSURE_PREFIXES = ("describe_tool:",)
 
-_RECORD_NOT_GRADE_SYNC_STATE_DESCRIPTION = (
-    "Record a milestone note for your session log: save a checkpoint and an "
-    "observational state estimate, not a grade. Routine check-ins return a "
-    "receipt (a missing next_action means keep your cadence); non-routine "
-    "advice is observational unless an operator actuator or admission gate "
-    "applies. Pass confidence only for a genuine forecast to mint a "
-    "prediction_id closed later with outcome evidence via record_result. "
-    "Under strict identity, bind first with start_session and pass "
-    "client_session_id (non-strict auto-binds). Neither no-write path is a "
-    "parameter of this tool: to preview a check-in without advancing state, "
+_RECORD_NOT_GRADE_SYNC_STATE_SUMMARY = (
+    "Record a milestone note in your session log with an observational state "
+    "estimate, not a grade; to read use check_working_state.\n"
+    "UNITARES_CHECKIN_ASSESSOR=none returns a checkpoint receipt only. Pass "
+    "confidence only for genuine forecasts closed via record_result; to "
+    "preview without advancing state, call the separate simulate_update tool."
+)
+
+_RECORD_NOT_GRADE_SYNC_STATE_DETAIL = (
+    "Saves a checkpoint and an observational state estimate, not a grade. "
+    "Routine check-ins return a receipt (a missing next_action means keep "
+    "your cadence); non-routine advice is observational unless an operator "
+    "actuator or admission gate applies. Pass confidence only for a genuine "
+    "forecast to mint a prediction_id closed later with outcome evidence via "
+    "record_result. Under strict identity, bind first with start_session and "
+    "pass client_session_id (non-strict auto-binds). Neither no-write path is "
+    "a parameter of this tool: to preview a check-in without advancing state, "
     "call the separate simulate_update tool (it still appends an audit "
     "event); to read recorded state without writing, call "
     "check_working_state. process_agent_update is the canonical twin; "
@@ -111,27 +121,34 @@ _RECORD_NOT_GRADE_SYNC_STATE_DESCRIPTION = (
     "the raw payload under raw_governance."
 )
 
-_RECORD_NOT_GRADE_PAU_LEAD = (
-    "Record a milestone work note in your session log, saving a durable "
-    "checkpoint and an observational state estimate rather than a grade. "
-    "After admission, a fresh checkpoint is accepted before synchronous "
-    "EISV state estimation; checkpoint acceptance and state persistence "
-    "carry separate receipts, and a keyed replay returns the original "
-    "checkpoint without repeating estimation. On an assessment-bearing "
-    "response, policy_evaluation records the observational recommendation, "
-    "decision carries the effective action, and enforcement reports "
-    "posture and any applied lifecycle gate. Default observe posture "
-    "leaves inferred pauses advisory while existing lifecycle holds "
-    "still apply. Supply confidence only for a genuine forecast to mint "
-    "a single-use prediction_id that outcome_event (alias record_result) "
-    "can close with outcome evidence. Pass start_session's "
-    "client_session_id under strict identity (non-strict auto-binds on "
-    "first call). Neither no-write path is a parameter of this tool: "
-    "get_governance_metrics reads recorded state without writing, and "
-    "the separate simulate_update tool previews one without advancing "
-    "state, though it still appends an audit event. sync_state reaches "
-    "this same handler and returns a compact receipt by default; this "
-    "canonical name returns the raw payload unchanged."
+_RECORD_NOT_GRADE_PAU_SUMMARY = (
+    "Record a milestone work note with an observational state estimate "
+    "rather than a grade; prefer sync_state for the receipt.\n"
+    "UNITARES_CHECKIN_ASSESSOR=none returns a checkpoint receipt with no "
+    "decision or verdict; use get_governance_metrics to read or call the "
+    "separate simulate_update tool to preview."
+)
+
+_RECORD_NOT_GRADE_PAU_DETAIL = (
+    "Saves a durable checkpoint and an observational state estimate rather "
+    "than a grade. After admission, a fresh checkpoint is accepted before "
+    "synchronous EISV state estimation; checkpoint acceptance and state "
+    "persistence carry separate receipts, and a keyed replay returns the "
+    "original checkpoint without repeating estimation. On an "
+    "assessment-bearing response, policy_evaluation records the observational "
+    "recommendation, decision carries the effective action, and enforcement "
+    "reports posture and any applied lifecycle gate. Default observe posture "
+    "leaves inferred pauses advisory while existing lifecycle holds still "
+    "apply. Supply confidence only for a genuine forecast to mint a "
+    "single-use prediction_id that outcome_event (alias record_result) can "
+    "close with outcome evidence. Pass start_session's client_session_id "
+    "under strict identity (non-strict auto-binds on first call). Neither "
+    "no-write path is a parameter of this tool: get_governance_metrics reads "
+    "recorded state without writing, and the separate simulate_update tool "
+    "previews one without advancing state, though it still appends an audit "
+    "event. sync_state reaches this same handler and returns a compact "
+    "receipt by default; this canonical name returns the raw payload "
+    "unchanged."
 )
 
 _RECOVERY_RISK_CEILING = 0.40
@@ -1240,36 +1257,55 @@ def checkin_tool_description(
     ``baseline`` returns the shipped catalog prose unchanged so unbound listings
     and ``control`` sessions remain byte-identical to the static catalog.
     """
-    from src.tool_schemas import first_line
+    from src.tool_descriptions import TOOL_SUMMARIES, split_description
 
-    is_short = (verbosity or "short").strip().lower() == "short"
+    is_short = (verbosity if verbosity is not None else "short").strip().lower() == "short"
     if wording_variant != RECORD_NOT_GRADE_WORDING_VARIANT:
         if fallback is not None:
-            return first_line(fallback) if (is_short and tool_name == "process_agent_update") else fallback
+            return split_description(fallback)[0] if (is_short and tool_name == "process_agent_update") else fallback
         if tool_name == "sync_state":
-            from src.mcp_handlers.tool_stability import resolve_tool_alias
+            from src.mcp_handlers.tool_stability import (
+                alias_full_description,
+                resolve_tool_alias,
+            )
 
             _, alias_info = resolve_tool_alias("sync_state")
-            return (alias_info.migration_note if alias_info else "") or ""
+            if alias_info is None:
+                return ""
+            return (alias_info.migration_note or "") if is_short else alias_full_description(alias_info)
         if tool_name == "process_agent_update":
             from src.tool_descriptions import TOOL_DESCRIPTIONS
 
-            raw = TOOL_DESCRIPTIONS.get("process_agent_update", "")
-            return first_line(raw) if is_short else raw
+            if is_short:
+                return TOOL_SUMMARIES.get("process_agent_update", "")
+            return TOOL_DESCRIPTIONS.get("process_agent_update", "")
         return fallback or ""
 
     if tool_name == "sync_state":
-        return _RECORD_NOT_GRADE_SYNC_STATE_DESCRIPTION
+        if is_short:
+            return _RECORD_NOT_GRADE_SYNC_STATE_SUMMARY
+        return (
+            f"{_RECORD_NOT_GRADE_SYNC_STATE_SUMMARY}\n\n"
+            f"{_RECORD_NOT_GRADE_SYNC_STATE_DETAIL}"
+        )
 
     if tool_name == "process_agent_update":
         from src.governance_glossary import EISV_INLINE_SUMMARY
         from src.tool_descriptions import TOOL_DESCRIPTIONS
 
-        lead_with_summary = f"{_RECORD_NOT_GRADE_PAU_LEAD} {EISV_INLINE_SUMMARY}"
+        summary_with_eisv = f"{_RECORD_NOT_GRADE_PAU_SUMMARY}\n{EISV_INLINE_SUMMARY}"
         if is_short:
-            return lead_with_summary
+            return summary_with_eisv
         base_full = fallback or TOOL_DESCRIPTIONS.get("process_agent_update", "")
-        _old_first, sep, remainder = base_full.partition("\n")
+        # Drop both the baseline summary paragraph and the baseline lead prose
+        # paragraph so the treatment arm never leaks baseline grading wording or
+        # a second copy of EISV_INLINE_SUMMARY.
+        marker = "\n\nWHAT IT DOES:\n"
+        if marker in base_full:
+            remainder = "WHAT IT DOES:\n" + base_full.split(marker, 1)[1]
+        else:
+            parts = base_full.split("\n\n", 2)
+            remainder = parts[2] if len(parts) == 3 else (parts[1] if len(parts) == 2 else "")
         rewritten_body = (
             remainder.replace(
                 "Check current state WITHOUT logging work (read-only)",
@@ -1284,7 +1320,8 @@ def checkin_tool_description(
                 "Record a milestone checkpoint and state estimate",
             )
         )
-        return f"{lead_with_summary}{sep}{rewritten_body}" if sep else lead_with_summary
+        lead_block = f"{summary_with_eisv}\n\n{_RECORD_NOT_GRADE_PAU_DETAIL}"
+        return f"{lead_block}\n\n{rewritten_body}" if rewritten_body else lead_block
 
     return fallback or ""
 
@@ -1738,14 +1775,18 @@ def apply_list_tools_full_wording(
 
         served_wording = assignment.wording_variant
         if served_wording != BASELINE_WORDING_VARIANT:
+            from src.tool_schemas import first_line
+
             for item in tools_list:
                 tname = item.get("name")
                 if _is_checkin_wording_tool(tname):
-                    item["description"] = checkin_tool_description(
-                        tname,
-                        wording_variant=served_wording,
-                        verbosity="short",
-                        fallback=item.get("description"),
+                    item["description"] = first_line(
+                        checkin_tool_description(
+                            tname,
+                            wording_variant=served_wording,
+                            verbosity="short",
+                            fallback=item.get("description"),
+                        )
                     )
 
         event = prepare_exposure_event(

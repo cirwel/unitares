@@ -611,7 +611,10 @@ def test_the_only_readers_of_the_history_are_the_trace_module_and_its_callers():
         "src/mcp_handlers/middleware/envelope_step.py",
         "src/mcp_handlers/middleware/envelope_helpers.py",
         "src/mcp_handlers/observability/handlers.py",
+        "src/mcp_handlers/updates/post_update_helpers.py",
         "src/services/runtime_queries.py",
+        "src/db/mixins/state.py",
+        "src/http_routes/overview.py",
     }
     found = set()
     for root in ("src", "governance_core"):

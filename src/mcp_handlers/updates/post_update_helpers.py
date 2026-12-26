@@ -205,10 +205,25 @@ def _self_report_record(ctx) -> dict:
         reported = float(raw) if raw is not None else None
     except (TypeError, ValueError):
         reported = None
+    stated_cls = getattr(ctx, "stated_confidence", None)
+    if isinstance(stated_cls, dict) and isinstance(stated_cls.get("source"), str):
+        statement_source = stated_cls["source"]
+    elif reported is None:
+        statement_source = "not_stated"
+    else:
+        from src.stated_confidence import DEFAULTED_SOURCES
+
+        raw_source = (ctx.arguments or {}).get("confidence_source")
+        statement_source = (
+            "defaulted"
+            if isinstance(raw_source, str) and raw_source in DEFAULTED_SOURCES
+            else ("capped" if getattr(ctx, "confidence_dampened", False) else "stated")
+        )
     return {
         "confidence_reported": reported,
         "confidence_effective": ctx.confidence,
         "confidence_dampened": bool(getattr(ctx, "confidence_dampened", False)),
+        "confidence_statement_source": statement_source,
     }
 
 async def _track_thread_identity(ctx: "UpdateContext") -> bool:

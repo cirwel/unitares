@@ -1,10 +1,73 @@
-"""Tool descriptions for MCP tool definitions. Loaded from JSON."""
+"""Tool descriptions for MCP tool definitions. Loaded from JSON.
+
+Each tool description is structured into two layers (docs/proposals/active/tool-surface-legibility-v0.md):
+- ``summary`` (first paragraph, before ``\\n\\n``): advertised on the MCP wire.
+  Line 1 is a <= 140-char routing line starting with an imperative verb;
+  optional following lines in the same paragraph carry compact action/parameter
+  cues with zero dated policy IDs.
+- ``detail`` (remaining paragraphs, after ``\\n\\n``): served on demand by
+  ``describe_tool(tool_name=..., include_full_description=True)`` and generated
+  reference docs. Carries policy history, dated decisions, anti-pattern
+  advisories, return schemas, and examples.
+"""
 import json
 from pathlib import Path
+from typing import Any
 
 from src.governance_glossary import EISV_INLINE_SUMMARY, render_eisv_glossary
 
 _DESCRIPTIONS_FILE = Path(__file__).parent / "tool_descriptions.json"
+
+# Canonical <= 10-line capability orientation map for session-start hooks
+# (docs/proposals/active/tool-surface-legibility-v0.md §3). Names only tools on
+# the live progressive surface and uses zero private estimator vocabulary.
+SESSION_START_ORIENTATION_MAP = (
+    "UNITARES governance tools (progressive surface):\n"
+    "- start_session(force_new=true) — bind once per process; keep client_session_id\n"
+    "- identity(client_session_id=...) — inspect binding or set cosmetic display name\n"
+    "- sync_state — record a milestone check-in; pass confidence only for graded forecasts\n"
+    "- check_working_state — read current governance state without writing\n"
+    "- record_result — grade a prior prediction_id or record an external outcome\n"
+    "- search_shared_memory / store_finding — search shared memory before writing a finding\n"
+    "- consult — ask 1-3 models about pasted text (advisory only, supplied only the brief)\n"
+    "- request_review / self_recovery — open a governed, on-record review, or recover if paused\n"
+    "- list_tools / describe_tool / use_tool — discover, inspect, and invoke the rest"
+)
+
+
+def render_session_start_orientation_map() -> str:
+    """Return the canonical session-start capability map for host plugins."""
+    return SESSION_START_ORIENTATION_MAP
+
+
+def split_description(description: str | None) -> tuple[str, str]:
+    """Split a full description into ``(summary, detail)`` on the first blank line."""
+    if not description:
+        return "", ""
+    text = description.strip()
+    summary, sep, detail = text.partition("\n\n")
+    if not sep:
+        return summary.strip(), ""
+    return summary.strip(), detail.strip()
+
+
+def combine_description(summary: str, detail: str = "") -> str:
+    """Join ``summary`` and optional ``detail`` into one full description."""
+    s = (summary or "").strip()
+    d = (detail or "").strip()
+    if s and d:
+        return f"{s}\n\n{d}"
+    return s or d
+
+
+def _coerce_description_entry(value: Any) -> str:
+    """Normalize a JSON/plugin entry (string or ``{summary, detail}`` mapping)."""
+    if isinstance(value, dict):
+        return combine_description(
+            str(value.get("summary") or ""),
+            str(value.get("detail") or ""),
+        )
+    return str(value or "")
 
 _EISV_CLIENT_TOOLS = frozenset({
     "process_agent_update",
@@ -22,17 +85,21 @@ _EISV_CLIENT_TOOLS = frozenset({
 
 _IDENTITY_DESCRIPTION_OVERRIDES = {
     "onboard": (
-        "Mint this process-instance's governance identity and return the "
-        "client_session_id to pass on later calls. A fresh process is a fresh "
-        "agent: pass force_new=true; a continuity_token without it is "
-        "refused, since a token is not a cross-process resume credential. "
-        "Declare parent_agent_id only for a real causal event: if the named "
-        "parent is still live the call succeeds but the declaration is "
-        "silently cleared, unless the child is a dispatched subagent or a "
-        "compaction continuation. To attach this session to an identity "
-        "minted elsewhere use bind_session. start_session reaches this same "
-        "handler and wraps the result in the digest envelope; this canonical "
-        "name returns the handler's raw payload unchanged.\n\nIdentity posture (S1-c, "
+        "Mint a fresh process-instance governance identity and return "
+        "client_session_id; prefer start_session for the digest envelope.\n"
+        "Pass force_new=true for a fresh process; declare parent_agent_id only "
+        "for an exited predecessor or dispatched child/compaction. Use "
+        "bind_session to attach to an existing identity.\n\n"
+        "A fresh process is a fresh agent: pass force_new=true; a "
+        "continuity_token without it is refused, since a token is not a "
+        "cross-process resume credential. Declare parent_agent_id only for a "
+        "real causal event: if the named parent is still live the call "
+        "succeeds but the declaration is silently cleared, unless the child "
+        "is a dispatched subagent or a compaction continuation. To attach "
+        "this session to an identity minted elsewhere use bind_session. "
+        "start_session reaches this same handler and wraps the result in the "
+        "digest envelope; this canonical name returns the handler's raw "
+        "payload unchanged.\n\nIdentity posture (S1-c, "
         "2026-05-23): co-location in a workspace is not lineage, so the "
         "default is to onboard fresh. Declare parent_agent_id only for a real "
         "causal event — a dispatched subagent (spawn_reason='subagent') or a "
@@ -63,8 +130,12 @@ _IDENTITY_DESCRIPTION_OVERRIDES = {
         "for this process, not a claim that future processes own it."
     ),
     "identity": (
-        "Resolve which agent this MCP session is bound to, or set a cosmetic "
-        "display name. Not a plain read: a call carrying no proof argument "
+        "Resolve which agent this session is bound to or set a cosmetic "
+        "display name; pass client_session_id (a bare call mints fresh).\n"
+        "Use identity(client_session_id='...') to read or add name='...' to "
+        "label; for a fresh process call onboard(force_new=true) or "
+        "start_session(force_new=true).\n\n"
+        "Not a plain read: a call carrying no proof argument "
         "at all is gated to a fresh mint, so it persists a new agent and "
         "reports on that one, marked caller_proven=false. A call carrying "
         "only a cosmetic name= — with no session or ownership signal and no "
@@ -134,8 +205,12 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "host nor proves its credentials work."
     ),
     "call_model": (
+        "Run a deprecated raw completion on a local or HF HTTP host; use "
+        "consult(effort='standard') instead.\n"
+        "Deprecated legacy lane returning advisory tool evidence, never a "
+        "governed review; provider='hf' requires privacy='cloud' or 'auto'.\n\n"
         "Deprecated since 2026-10-16: use consult(effort='standard'), which "
-        "reaches the same local host.\n\n"
+        "reaches the same local host. "
         "Still callable until its removal, no earlier than 2026-12-02. Its "
         "model, temperature and max_tokens controls for HTTP hosts go with "
         "it (consult does not take them, by design; delegate_inference keeps "
@@ -159,7 +234,7 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "prompt to an operator-authorized subscription CLI "
         "(Claude, Codex or Antigravity), spawned as an isolated child with no "
         "tools, a read-only sandbox, or plan mode in an empty workspace: it "
-        "answers, it cannot change anything. It sees only the prompt, not "
+        "answers, it cannot change anything. It is supplied only the prompt, not "
         "the caller's files or repository, so put the material in the prompt. "
         "It requires a "
         "bound identity and fails closed until the operator sets "
@@ -183,10 +258,10 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "governance update."
     ),
     "consult": (
-        "Ask a model or council to critique a design or assumption (no review "
-        "record; thorough/council is opt-in; on-record: request_review).\n\n"
+        "Ask 1-3 models about pasted text; supplied only the brief, not your "
+        "files or live system (advisory; on-record: request_review).\n\n"
         "Send a brief, get back advisory model evidence, never a governed "
-        "verdict. The host sees only the brief: it cannot open your files, "
+        "verdict. The host is supplied only the brief: it cannot open your files, "
         "repository or local paths, or run your commands, so paste the diff, "
         "text and any source excerpts into it. effort='thorough' asks a strong model (Claude, Codex or "
         "Antigravity) from a family other than the caller's, when detectable, "
@@ -204,7 +279,7 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "thorough for CLI); an explicit effort must match. External hosts require "
         "cloud_allowed and pinned calls require "
         "allow_degraded=false. No host fallback or same-family exclusion applies "
-        "to explicit selection. host_ids asks a council of 2 or 3 CLI hosts "
+        "to explicit selection. host_ids asks 2 or 3 CLI hosts "
         "the same brief in parallel: each answers separately under members, "
         "with its own record, and nothing combines the answers. "
         "model picks a local model (standard lane). "
@@ -215,15 +290,23 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "aggregate usage, not answer length or comparable billed cost."
     ),
     "request_review": (
-        "Request governed, on-record judgment through the dialectic lifecycle. "
-        "The response identifies the actual reviewer path and provenance. This "
-        "is categorically different from consult, which returns advisory model "
-        "evidence only. For proxy filing, declare author UUIDs to recuse them."
+        "Request a governed, on-record review with reviewer provenance "
+        "(neither a consult nor a PR diff review; for advice use consult).\n\n"
+        "Opens a governed review through the dialectic lifecycle. The response "
+        "identifies the actual reviewer path and provenance. This is "
+        "categorically different from consult, which returns advisory model "
+        "evidence from pasted text only. For proxy filing, declare author "
+        "UUIDs to recuse them."
     ),
     "dialectic": (
-        "Open and advance governed, on-record peer review sessions. To OPEN a "
-        "review, use request_review; this lane can change governance state. "
-        "For advice outside a governed-review session, use consult; consultation audit metadata still applies. get and "
+        "Open and advance governed, on-record peer review sessions; to open "
+        "one prefer request_review, for advice use consult.\n"
+        "Actions: get, list (unbound); quick, request, thesis, antithesis, "
+        "synthesis, consult, reassign, reconcile_effect (bound; "
+        "reconcile_effect is operator-only).\n\n"
+        "To OPEN a review, use request_review; this lane can change governance "
+        "state. For advice outside a governed-review session, use consult; "
+        "consultation audit metadata still applies. get and "
         "list serve unbound callers; every other action needs a bound "
         "identity, quick fails without issue_description, and thesis, "
         "antithesis, synthesis, consult, reassign and reconcile_effect each "
@@ -320,18 +403,21 @@ _DESCRIPTION_APPENDICES = {
 
 
 def _with_eisv_contract(description: str) -> str:
-    """Put the field contract in both short and full MCP descriptions."""
+    """Put the field contract in both summary (Block 2) and full MCP descriptions."""
     if EISV_INLINE_SUMMARY in description:
         return description
-    first_line, separator, remainder = description.partition("\n")
-    first_line = f"{first_line.rstrip()} {EISV_INLINE_SUMMARY}"
-    description = f"{first_line}{separator}{remainder}" if separator else first_line
-    return f"{description}\n\n{render_eisv_glossary()}"
+    summary, detail = split_description(description)
+    summary = f"{summary.rstrip()}\n{EISV_INLINE_SUMMARY}"
+    combined = combine_description(summary, detail)
+    return f"{combined}\n\n{render_eisv_glossary()}"
 
 
-def _load_descriptions() -> dict:
+def _load_descriptions() -> dict[str, str]:
     with open(_DESCRIPTIONS_FILE, encoding="utf-8") as f:
-        descriptions = json.load(f)
+        raw = json.load(f)
+    descriptions: dict[str, str] = {
+        name: _coerce_description_entry(value) for name, value in raw.items()
+    }
     # Keep the large legacy JSON stable while overriding fast-moving identity
     # teaching text close to the S1-a implementation.
     descriptions.update(_IDENTITY_DESCRIPTION_OVERRIDES)
@@ -362,7 +448,33 @@ def _load_descriptions() -> dict:
     return descriptions
 
 
-TOOL_DESCRIPTIONS = _load_descriptions()
+TOOL_DESCRIPTIONS: dict[str, str] = _load_descriptions()
+TOOL_SUMMARIES: dict[str, str] = {
+    name: split_description(desc)[0] for name, desc in TOOL_DESCRIPTIONS.items()
+}
+TOOL_DETAILS: dict[str, str] = {
+    name: split_description(desc)[1] for name, desc in TOOL_DESCRIPTIONS.items()
+}
+
+
+def get_tool_summary(tool_name: str, fallback: str | None = None) -> str:
+    """Return the advertised summary (routing line + compact Block 2) for ``tool_name``."""
+    summary = TOOL_SUMMARIES.get(tool_name)
+    if summary:
+        return summary
+    if fallback:
+        return split_description(fallback)[0]
+    return ""
+
+
+def get_tool_detail(tool_name: str, fallback: str | None = None) -> str:
+    """Return the detail payload (served by ``describe_tool``) for ``tool_name``."""
+    detail = TOOL_DETAILS.get(tool_name)
+    if detail:
+        return detail
+    if fallback:
+        return split_description(fallback)[1]
+    return ""
 
 
 def register_extra_descriptions(descriptions: dict) -> None:
@@ -371,5 +483,11 @@ def register_extra_descriptions(descriptions: dict) -> None:
     Called by ``governance_mcp.plugins`` entry-point plugins during
     ``plugin_loader.load_plugins()``. Existing keys are overwritten
     silently — the last loader wins, same precedence as the JSON file.
+    Accepts either plain strings or ``{"summary": ..., "detail": ...}`` dicts.
     """
-    TOOL_DESCRIPTIONS.update(descriptions)
+    for name, value in descriptions.items():
+        combined = _coerce_description_entry(value)
+        TOOL_DESCRIPTIONS[name] = combined
+        summary, detail = split_description(combined)
+        TOOL_SUMMARIES[name] = summary
+        TOOL_DETAILS[name] = detail
