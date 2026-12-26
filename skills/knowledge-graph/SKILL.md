@@ -32,6 +32,7 @@ source_files:
   - unitares/src/storage/knowledge_graph_age.py
   - unitares/src/storage/knowledge_graph_age_search.py
   - unitares/src/storage/knowledge_graph_postgres.py
+  - unitares/src/storage/knowledge_graph_local_search.py
   - unitares/src/db/mixins/knowledge_graph.py
   - unitares/skills/knowledge-graph/references/authority-and-synthesis.md
   - unitares/skills/knowledge-graph/references/search-and-notices.md
@@ -44,7 +45,7 @@ source_files:
 Shared institutional memory across all agents, backed by PostgreSQL (canonical
 rows) with Apache AGE (graph edges under `UNITARES_KNOWLEDGE_BACKEND=age`,
 required by the server either way except under the `unitares` command; native installs default to `postgres`
-full-text search). Discoveries persist across sessions for every agent.
+full-text search, and the `unitares` command also searches by meaning, without AGE). Discoveries persist across sessions for every agent.
 
 ## Search Before Creating
 

@@ -1515,14 +1515,14 @@ class ConsultParams(AgentIdentityMixin):
     host_ids: Optional[List[str]] = Field(
         None,
         description=(
-            "Council: ask 2 or 3 distinct CLI hosts (claude:host-adapter, "
+            "Ask 2 or 3 distinct CLI hosts (claude:host-adapter, "
             "codex:host-adapter, antigravity:host-adapter) the same brief in "
             "parallel; each answer comes back separately under members, with "
             "its own audit record. Needs cloud_allowed; effort is thorough, "
             "allow_degraded false, and host_id unset. Nothing combines the "
             "answers. No fallback or same-family exclusion: you choose the hosts."
         ),
-        json_schema_extra={"brief": "Council of 2-3 CLI hosts; needs cloud_allowed."},
+        json_schema_extra={"brief": "Ask 2-3 CLI hosts at once; needs cloud_allowed."},
     )
 
     brief: str = Field(
@@ -1530,9 +1530,9 @@ class ConsultParams(AgentIdentityMixin):
         min_length=1,
         max_length=32_000,
         description=(
-            "Question and all material for advisory model help. The host sees "
-            "only this text, not your files or local paths: paste the relevant "
-            "file contents or diff."
+            "Question and all material for advisory model help. The host is "
+            "sent only this text, not your files or local paths: paste the "
+            "relevant file contents or diff."
         ),
     )
     model: Optional[str] = Field(
