@@ -73,6 +73,7 @@ def compute_agent_signature(
             get_context_client_hint,
             get_session_proof_origin,
             get_session_resolution_source,
+            is_agent_id_middleware_injected,
         )
         from ..shared import get_mcp_server
         from src.services.identity_payloads import build_identity_signature_payload
@@ -80,10 +81,18 @@ def compute_agent_signature(
 
         context_bound_id = get_context_agent_id()
         proof_origin = get_session_proof_origin()
+        raw_arg_agent_id = (arguments or {}).get("agent_id")
+        caller_supplied_agent_id = (
+            bool(raw_arg_agent_id)
+            and not is_agent_id_middleware_injected()
+            and (
+                not context_bound_id
+                or str(raw_arg_agent_id) == str(context_bound_id)
+            )
+        )
         has_explicit_identity = bool(
             agent_id
-            or (arguments or {}).get("agent_id")
-            or (arguments or {}).get("_agent_uuid")
+            or caller_supplied_agent_id
         )
         if proof_origin == "server_inferred" and not has_explicit_identity:
             return {"uuid": None}
@@ -295,12 +304,13 @@ def require_agent_id(arguments: Dict[str, Any]) -> Tuple[str, Optional[TextConte
     # FALLBACK 1: Check session-bound identity
     if not agent_id:
         try:
-            from ..context import get_context_agent_id
+            from ..context import get_context_agent_id, mark_agent_id_middleware_injected
             bound_id = get_context_agent_id()
             if bound_id:
                 agent_id = bound_id
                 logger.debug("Using session-bound identity UUID")
                 arguments["agent_id"] = agent_id
+                mark_agent_id_middleware_injected(True)
         except Exception as e:
             logger.debug(
                 "Could not retrieve session-bound identity: %s",
