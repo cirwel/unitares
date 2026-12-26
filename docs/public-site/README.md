@@ -109,8 +109,9 @@ verbatim copy from `README.md`.
 To change one, change its owner first, then this landing page, then cirwel.org,
 which pins the same strings through its claims register
 (`cirwel-site/src/data/claims.json`) and states the rule in its `EDITORIAL.md`.
-The tagline constant in `scripts/dev/brand/render_social_preview.py` follows the
-README too. `tests/test_build_public_site.py` checks that the landing page
+The GitHub social preview card (`scripts/dev/brand/render_social_preview.py`)
+carries the site display headline "Many agents, one record."
+`tests/test_build_public_site.py` checks that the landing page
 carries the tagline and that the definition appears in both files.
 
 The page is set in the CIRWEL house register (cream and oxblood, bistre and
