@@ -183,9 +183,10 @@ id = "mcp-registry"
 kind = "hosted-listing"
 title = "Official MCP Registry entry io.github.cirwel/unitares"
 where = "https://registry.modelcontextprotocol.io/v0/servers/io.github.cirwel%2Funitares/versions/latest"
-source = "server.json (metadata only, no package: the GHCR server image needs the Compose Postgres and Redis to start)"
-paths = ["server.json", ".github/workflows/publish-mcp-registry.yml"]
-refresh = "publish-mcp-registry.yml runs on every master push that touches PUBLISHED_VERSION or server.json, stamps the version from PUBLISHED_VERSION, and skips a version the registry already holds. workflow_dispatch republishes by hand."
+source = "server.json (metadata only until a PyPI release carries the `mcp-name` ownership marker in unitares/README.md)"
+paths = ["server.json", "unitares/README.md", ".github/workflows/publish-mcp-registry.yml"]
+refresh = "publish-mcp-registry.yml runs on every master push that touches PUBLISHED_VERSION or server.json, stamps the version from PUBLISHED_VERSION, and skips a version the registry already holds. workflow_dispatch republishes by hand. Adding a `pypi` `packages` block to server.json requires the published PyPI release to carry `<!-- mcp-name: io.github.cirwel/unitares -->` first."
+covered_by = ["tests/test_readme_evidence_contract.py"]
 probe = { type = "http-ok", url = "https://registry.modelcontextprotocol.io/v0/servers/io.github.cirwel%2Funitares/versions/latest" }
 
 [[surface]]
