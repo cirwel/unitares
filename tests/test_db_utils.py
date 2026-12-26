@@ -354,6 +354,7 @@ async def ensure_test_database_schema() -> None:
 TRUNCATE_TABLES = [
     "assessment.checkpoint_deliveries",
     "core.checkpoint_outbox",
+    "core.tactical_predictions",
     "core.checkpoints",
     "core.checkpoint_streams",
     "core.calibration_writer_receipts",

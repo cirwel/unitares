@@ -1328,3 +1328,59 @@ async def test_live_postgres_get_latest_agent_list_summaries_sql_parity(
     expected = _persisted_state_metrics(full_by_id[agent_id])
     assert _persisted_state_metrics(scoped_by_id[agent_id]) == expected
     assert _persisted_state_metrics(unscoped_by_id[agent_id]) == expected
+
+    # Verify SH1 row carrying behavioral_eisv (never-read I=0.50) and
+    # eisv_telemetry.measurement.{primary,ode} + heavy derivation preserves
+    # exact _persisted_state_metrics parity while stripping derivation bloat.
+    from src.behavioral_state import BehavioralEISV
+
+    sh1_agent_id = f"summary-sh1-{uuid.uuid4()}"
+    await live_postgres_backend.upsert_agent(sh1_agent_id, api_key="test-key")
+    sh1_identity_id = await live_postgres_backend.upsert_identity(
+        sh1_agent_id, api_key_hash="test-hash-sh1"
+    )
+    beh = BehavioralEISV()
+    beh.hold_unread = True
+    for _ in range(6):
+        beh.update(0.80, None, 0.16)
+    sh1_state_json = {
+        "E": beh.E,
+        "risk_score": 0.12,
+        "risk_score_source": "resolved",
+        "health_status": "healthy",
+        "void_active": False,
+        "coherence_source": "legacy_tanh_v",
+        "coherence_role": "ode_control_feedback",
+        "phi": 0.30,
+        "verdict": "safe",
+        "lambda1": 0.15,
+        "behavioral_eisv": beh.to_dict_for_persistence(),
+        "eisv_telemetry": {
+            "measurement": {
+                "primary": {"source": "behavioral", "values": {"E": beh.E, "I": beh.I, "S": beh.S, "V": beh.V}},
+                "ode": {"source": "ode_diagnostic", "values": {"E": 0.76, "I": 0.81, "S": 0.15, "V": -0.02}},
+            },
+            "derivation": {"inputs": {"big_window": list(range(1000))}},
+        },
+    }
+    await live_postgres_backend.record_agent_state(
+        identity_id=sh1_identity_id,
+        entropy=beh.S,
+        integrity=beh.I,
+        void=beh.V,
+        regime="STABLE",
+        coherence=0.52,
+        state_json=sh1_state_json,
+        risk_score=0.12,
+        epistemic_class="agent_report",
+    )
+
+    sh1_full = {s.agent_id: s for s in await live_postgres_backend.get_all_latest_agent_states()}[sh1_agent_id]
+    sh1_scoped = (await live_postgres_backend.get_latest_agent_list_summaries([sh1_agent_id]))[0]
+    assert "derivation" in sh1_full.state_json["eisv_telemetry"]
+    assert "derivation" not in sh1_scoped.state_json["eisv_telemetry"]
+    sh1_expected = _persisted_state_metrics(sh1_full)
+    assert _persisted_state_metrics(sh1_scoped) == sh1_expected
+    assert sh1_expected[1]["eisv_source"] == "behavioral"
+    assert sh1_expected[1]["basin"] == "high"
+    assert sh1_expected[1]["axis_readings"]["axes"]["I"]["status"] == "never_read"
