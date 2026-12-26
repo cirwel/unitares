@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.4.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.5.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1633,3 +1633,15 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 - **Compatibility:** a minor release. The block is an optional diagnostic field outside the lifecycle guarantees and nothing is renamed. A client that reads one of the dropped entries takes it from one of the calls above.
 - **Schema digests:** none move; no tool, argument or input schema changes.
 - **Client action:** none unless a client reads a dropped entry from a routine reply.
+
+## 3.5.0 (2026-12-23)
+
+A consult or council that was answered carries guidance.coverage saying its hosts were supplied only the brief; the council's standing note no longer says members answered when none did.
+
+- **Description:** the full description of `consult` says what its host is sent ("sent only the brief, not your files, repository, local paths or running system") rather than that it "cannot" open files or run commands, which the server does not observe. The short first line already says the same and is unchanged.
+- **Output:** `guidance.coverage` is added to a single consultation that was answered (completed or degraded) and to a council in which at least one member answered. It says each host was supplied only the brief and that what it says about code or live state the brief did not show should be checked before it is relied on. It states what was supplied because the server does not observe what a host did. A refusal, a failure and a council nobody answered do not carry it.
+- **Output:** `guidance.council` is reworded to the present tense ("Each member answers on its own...") because it is also returned when no member answered.
+- **Unchanged:** the schema names, `council_id`, the error codes, member entries (they never carried `guidance`) and everything recorded.
+- **Compatibility:** a minor release. One optional key is added inside `guidance` and one guidance string changes.
+- **Schema digests:** none move; no tool, argument or input schema changes.
+- **Client action:** none.
