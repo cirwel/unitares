@@ -1561,6 +1561,27 @@ def grounding_shadow_enabled() -> bool:
     return os.getenv("UNITARES_GROUNDING_SHADOW", "").strip().lower() in {"1", "true", "on", "yes"}
 
 
+BEHAVIORAL_SENSOR_REPAIR_V1_MODE: str = "behavioral_sensor_repair_v1"
+
+
+def behavioral_sensor_repair_v1_enabled() -> bool:
+    """Whether the v1 behavioral sensor defect repairs are active (UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1). Default off.
+
+    When enabled, coordinates four primary-source behavioral sensor repairs:
+    1. Warm check-ins defer behavioral sensor evaluation into UNITARESMonitor.process_update
+       so check-in t consumes its own continuity_metrics and drift_vector instead of t - 1.
+    2. All automatic/rollup check-ins exclude complexity_divergence regardless of response
+       punctuation, code fences, list items, or mentioned tool names.
+    3. Non-authored substrate ticks (substrate_interpretation / substrate_observation)
+       still increment BehavioralEISV.since_reading by 1 (marking held axes immediately)
+       while advancing effective staleness age at 0.25 per passive tick (expiring after
+       40 passive ticks instead of 10).
+    4. outcome_success maps [0, 1] non-adverse outcome share onto [0.30, 1.00] (span 0.70)
+       so a 100% passing outcome window reaches 1.00 instead of capping at 0.90 < cal_e.
+    """
+    return os.getenv("UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1", "0").strip().lower() in {"1", "true", "on", "yes"}
+
+
 def grounding_apply_enabled() -> bool:
     """Whether grounded E/I/S/coherence actually replace the ODE/heuristic values
     in the canonical metrics (UNITARES_GROUNDING_APPLY). Default off.

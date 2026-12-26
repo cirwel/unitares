@@ -21,6 +21,8 @@ concurrency:
 
 jobs:
   resolve-native-bootstrap-image:
+    needs: macos-scope
+    if: ${{ needs.macos-scope.outputs.python_sidecars == 'true' }}
     runs-on: ubuntu-latest
     outputs:
       postgres-image: ${{ steps.resolve.outputs.postgres-image }}
@@ -374,10 +376,10 @@ jobs:
     # open PR whose last run reported the old name then needs a fresh run.
     name: test (3.12)
     if: ${{ always() }}
-    # macos-platform rides on this context so its identity-proof tests block
-    # a merge without a second protected check; it finishes well inside the
-    # slowest shard, so the gate waits no longer. macos-scope says when a pull
-    # request may skip it: only one that changes docs, Markdown or skills.
+    # macos-platform and native-bootstrap ride on this context so their checks
+    # block merges without extra protected contexts; macos-scope says when a
+    # pull request changes only provably isolated non-Python surfaces and may
+    # skip them (failing closed on push, merge_group, or incomplete lists).
     needs: [test_shard, macos-scope, macos-platform, native-bootstrap]
     runs-on: ubuntu-latest
     permissions:
@@ -399,7 +401,8 @@ jobs:
 
     steps:
     - name: Require native bootstrap and recovery acceptance to pass
-      if: ${{ needs.native-bootstrap.result != 'success' }}
+      # A skip passes only where macos-scope said the PR touches only isolated non-Python surfaces.
+      if: ${{ needs.native-bootstrap.result != 'success' && !(needs.macos-scope.outputs.python_sidecars == 'false' && needs.native-bootstrap.result == 'skipped') }}
       run: |
         echo "native bootstrap/recovery acceptance failed or was cancelled" >&2
         exit 1
@@ -542,9 +545,27 @@ jobs:
 
 
   dashboard:
+    # Required check on master (must conclude SUCCESS or FAILURE, never
+    # SKIPPED). Fail closed if macos-scope fails or omits dashboard_tests; skip
+    # checkout and npm ci/lint/test only when macos-scope explicitly emits
+    # dashboard_tests=false on a pull request.
+    needs: macos-scope
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
+    - name: Require scope decision for dashboard checks
+      if: ${{ needs.macos-scope.result != 'success' || (needs.macos-scope.outputs.dashboard_tests != 'true' && needs.macos-scope.outputs.dashboard_tests != 'false') }}
+      run: |
+        echo "scope decision failed, was cancelled, or omitted dashboard_tests" >&2
+        exit 1
+
+    - name: Report skipped dashboard checks on non-dashboard PR
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'false' }}
+      run: |
+        echo "dashboard checks: skipped (pull request does not change dashboard/, check_dependency_regression.py, or tests.yml)." >> "$GITHUB_STEP_SUMMARY"
+
     - name: Checkout code
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         persist-credentials: false
@@ -558,6 +579,7 @@ jobs:
     # it. See scripts/dev/check_dependency_regression.py.
     - name: Determine diff base
       id: dep_base
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       run: |
         if [ "${{ github.event_name }}" = "pull_request" ]; then
           echo "ref=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
@@ -566,11 +588,13 @@ jobs:
         fi
 
     - name: Dependency regression guard
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       run: |
         python3 scripts/dev/check_dependency_regression.py \
           --base "${{ steps.dep_base.outputs.ref }}"
 
     - name: Set up Node.js
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: '22'
@@ -578,6 +602,7 @@ jobs:
         cache-dependency-path: dashboard/package-lock.json
 
     - name: Install dashboard deps
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       working-directory: dashboard
       run: npm ci
 
@@ -590,10 +615,12 @@ jobs:
     # changed and only lint was enforced. Lint cannot catch a section that
     # renders the wrong value; these tests can.
     - name: Lint
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       working-directory: dashboard
       run: npm run lint
 
     - name: Test
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       working-directory: dashboard
       run: npm test
 
@@ -609,6 +636,8 @@ jobs:
     # standalone smoke's import list below is therefore deliberately config-bound
     # (every entry but src.monitor_result reaches `config` at import time):
     # a package that builds but cannot import its own server is not packaged.
+    needs: macos-scope
+    if: ${{ !cancelled() && (needs.macos-scope.result != 'success' || needs.macos-scope.outputs.server_package != 'false') }}
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
@@ -859,6 +888,8 @@ jobs:
     # not editable, not on sys.path) and runs its suite against that install,
     # so a packaging regression fails a PR instead of surfacing the first time
     # someone outside this repo tries to depend on it.
+    needs: macos-scope
+    if: ${{ !cancelled() && (needs.macos-scope.result != 'success' || needs.macos-scope.outputs.python_sidecars != 'false') }}
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
@@ -922,6 +953,8 @@ jobs:
     # package admits this resolution, red blocks merges; green is also the
     # precondition for bumping constraints.txt.
     name: mcp-newest (supported)
+    needs: macos-scope
+    if: ${{ !cancelled() && (needs.macos-scope.result != 'success' || needs.macos-scope.outputs.python_sidecars != 'false') }}
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
@@ -959,16 +992,17 @@ jobs:
         -q
 
   macos-scope:
-    # Decides whether this run needs the macOS platform tests. GitHub has gone
-    # hours without a free macOS runner (2026-12-02, 2026-12-21, 2026-12-22),
-    # and the required check then failed every pull request, including ones
-    # that change only documentation. Those tests load src/substrate, the
-    # Unix-socket listener, src/lease_plane/canonicalize and scripts/unitares;
-    # a pull request that changes nothing but docs/, skills/ or Markdown
-    # cannot change what they exercise, so it skips the job. Every other pull
-    # request, every push and every merge group runs it. A renamed file counts
-    # under both names, and a file list GitHub cannot give in full counts as
-    # code.
+    # Decides which runner-heavy jobs this pull request actually needs.
+    # GitHub has gone hours without a free macOS runner (2026-12-02, 2026-12-21,
+    # 2026-12-22, 2026-12-25), and fan-out on docs/dashboard/Elixir PRs also
+    # competes for the account's 20-job concurrency cap.
+    # Every output defaults to `true` (fail closed) on push, merge_group,
+    # incomplete/unreadable PR file lists, renames out of code, or unrecognized
+    # paths. `elixir/lease_plane/*` stays required because
+    # tests/test_lease_plane_canonicalize.py reads its canonicalize.ex directly,
+    # and `unitares/*` stays required because pyproject.toml packages
+    # `unitares/README.md`. `tests/test_macos_scope.py` enforces import-closure
+    # disjointness against the 4 macOS test targets + tests/conftest.py.
     name: macos scope
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -977,6 +1011,9 @@ jobs:
       pull-requests: read
     outputs:
       required: ${{ steps.scope.outputs.required }}
+      python_sidecars: ${{ steps.scope.outputs.python_sidecars }}
+      server_package: ${{ steps.scope.outputs.server_package }}
+      dashboard_tests: ${{ steps.scope.outputs.dashboard_tests }}
     steps:
     - name: Decide whether the macOS platform tests must run
       id: scope
@@ -988,32 +1025,69 @@ jobs:
       run: |
         set -euo pipefail
         required=true
+        python_sidecars=true
+        server_package=true
+        dashboard_tests=true
         if [ "$EVENT_NAME" = pull_request ]; then
           listing="$RUNNER_TEMP/changed-files"
           if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
               --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' > "$listing"; then
             listed=$(wc -l < "$listing" | tr -d ' ')
             if [ "$listed" -gt 0 ] && [ "$listed" = "$REPORTED_FILES" ]; then
-              only_docs=true
+              macos_isolated=true
+              server_pkg_isolated=true
+              touches_dashboard=false
               while IFS=$'\t' read -r name previous; do
                 for path in "$name" "$previous"; do
                   [ -n "$path" ] || continue
                   case "$path" in
-                    docs/*|skills/*|*.md) ;;
-                    *) only_docs=false ;;
+                    skills/*|dashboard/*)
+                      server_pkg_isolated=false
+                      ;;
+                    docs/*|formal/*|commands/*|elixir/agent_orchestrator/*|elixir/dialectic_live/*|elixir/portal/*|elixir/sentinel/*|elixir/wave3a_handlers/*|elixir/unitares_sdk/*)
+                      ;;
+                    */*)
+                      macos_isolated=false
+                      server_pkg_isolated=false
+                      ;;
+                    *.md)
+                      ;;
+                    *)
+                      macos_isolated=false
+                      server_pkg_isolated=false
+                      ;;
+                  esac
+                  case "$path" in
+                    dashboard/*|scripts/dev/check_dependency_regression.py|.github/workflows/tests.yml)
+                      touches_dashboard=true
+                      ;;
                   esac
                 done
               done < "$listing"
-              if [ "$only_docs" = true ]; then required=false; fi
+              if [ "$macos_isolated" = true ]; then
+                required=false
+                python_sidecars=false
+              fi
+              if [ "$server_pkg_isolated" = true ]; then
+                server_package=false
+              fi
+              if [ "$touches_dashboard" = false ]; then
+                dashboard_tests=false
+              fi
             fi
           fi
         fi
         echo "required=$required" >> "$GITHUB_OUTPUT"
-        if [ "$required" = true ]; then
-          echo "macOS platform tests: required." >> "$GITHUB_STEP_SUMMARY"
-        else
-          echo "macOS platform tests: not needed; this pull request changes only docs, Markdown or skills." >> "$GITHUB_STEP_SUMMARY"
-        fi
+        echo "python_sidecars=$python_sidecars" >> "$GITHUB_OUTPUT"
+        echo "server_package=$server_package" >> "$GITHUB_OUTPUT"
+        echo "dashboard_tests=$dashboard_tests" >> "$GITHUB_OUTPUT"
+        {
+          echo "PR CI scope decisions:"
+          echo "- macOS platform tests: $required"
+          echo "- Python sidecar jobs (native-bootstrap, sdk-package, mcp-newest): $python_sidecars"
+          echo "- server-package wheel smoke: $server_package"
+          echo "- dashboard lint/test/dep-regression steps: $dashboard_tests"
+        } >> "$GITHUB_STEP_SUMMARY"
 
   macos-platform:
     # The test shards run on Linux, where these files skip themselves: the
