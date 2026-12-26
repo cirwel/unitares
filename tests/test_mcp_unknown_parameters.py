@@ -372,7 +372,10 @@ def test_registered_review_read_runs_the_read_handler_and_returns_its_payload(ac
             "action": action, **({"session_id": "example"} if action == "get" else {"limit": 2}),
         })
     read.assert_awaited_once()
-    assert _payload(result)["sessions"] == ["example"]
+    payload = _payload(result)
+    assert payload["sessions"] == ["example"]
+    assert "use_brief_as_thesis" not in payload.get("normalized_parameters", {})
+    assert read.await_args.args[0].get("use_brief_as_thesis") is None
 
 
 @pytest.mark.asyncio

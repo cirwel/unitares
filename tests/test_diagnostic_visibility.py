@@ -9,6 +9,7 @@ import pytest
 
 from src.mcp_handlers import context
 from src.mcp_handlers.admin.handlers import handle_get_server_info, handle_health_check
+from tests.no_live_redis import no_live_redis  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -194,3 +195,116 @@ async def test_rest_probe_excludes_only_transport_metadata(monkeypatch, name, qu
         await service.execute_http_tool(name, args)
     probe.assert_awaited_once_with(tool_name=name, beam_url="stub", kwargs=query)
     assert args["client_session_id"] == "synthetic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("proof", ["token", "csid", "bare", "invalid", "expired", "other", "sticky", "inferred"])
+async def test_rest_explicit_diagnostic_proof(monkeypatch, nested, proof):
+    from mcp.types import TextContent
+    from src.mcp_handlers.identity import session
+    from src.mcp_handlers.lifecycle import stuck
+    from tests.helpers import read_transport as rt
+
+    monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "test-secret")
+    monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
+    args = {"agent_id": rt.AGENT_UUID}
+    owner = rt.OTHER_UUID if proof == "other" else rt.AGENT_UUID
+    sticky = {}
+    if proof in ("token", "expired", "other"):
+        if proof == "expired":
+            with patch.object(session.time, "time", return_value=session.time.time() - 86400):
+                args["continuity_token"] = session.create_continuity_token(owner, "test-session")
+            assert session.token_expired_for_agent(args["continuity_token"], owner)
+        else:
+            args["continuity_token"] = session.create_continuity_token(owner, "test-session")
+    elif proof == "invalid":
+        args["continuity_token"] = "invalid"
+    elif proof == "csid":
+        args["client_session_id"] = "test-session"
+    elif proof == "sticky":
+        args["client_session_id"] = ""
+        sticky[f"sticky:{rt.REST_FINGERPRINT}"] = rt.sticky_binding()
+    elif proof == "inferred":
+        args.pop("agent_id")
+
+    name = "detect_stuck_agents"
+    if nested:
+        name, args = "use_tool", {"tool_name": name, "arguments": args}
+
+    async def sweep(arguments, *, auto_recover):
+        payload = {
+            "success": True,
+            "caller": context.get_context_resolved_agent_id(),
+            "origin": context.get_session_proof_origin(),
+        }
+        return [TextContent(type="text", text=json.dumps(payload))]
+
+    with patch.object(stuck, "run_stuck_agent_sweep", AsyncMock(side_effect=sweep)) as scan:
+        result, _, _ = await rt.rest_call(
+            monkeypatch, name, args, sticky=sticky, resolve_result=rt.hit(owner), strict=True,
+        )
+    if proof in ("token", "csid"):
+        scan.assert_awaited_once()
+        assert result["caller"] == rt.AGENT_UUID
+        assert result["origin"] == "caller_asserted"
+    else:
+        scan.assert_not_awaited()
+        assert result["error_code"] == "DIAGNOSTICS_RESTRICTED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("proof", ["csid", "token", "mcp_session_id"])
+async def test_mcp_gateway_diagnostic_probe(monkeypatch, proof):
+    from src import wave3a_beam_proxy as proxy
+    from src.mcp_handlers.identity.session import create_continuity_token
+    from tests.helpers import read_transport as rt
+
+    monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "test-secret")
+    args = {}
+    signals = rt.signals()
+    if proof == "csid":
+        args["kwargs"] = {"client_session_id": "test-session"}
+    elif proof == "token":
+        token = create_continuity_token(rt.AGENT_UUID, "test-session")
+        args["kwargs"] = json.dumps({"continuity_token": token})
+    else:
+        signals = rt.signals(mcp_session_id=rt.CONNECTION)
+    snapshot = {"status": "healthy", "checks": {"db": {"status": "healthy"}}}
+    body = dict(snapshot, ok=True, protocol_version=proxy.PROTOCOL_VERSION)
+    with patch.object(proxy, "_call_beam", AsyncMock(return_value=body)) as probe, \
+         patch.object(proxy, "_spawn_success_measurement"), \
+         patch("src.services.health_snapshot.get_snapshot", return_value=(snapshot, 1, None)):
+        seen = await rt.mcp_call(
+            monkeypatch, "use_tool", "health_check", signals, target_arguments=args, beam_url="stub",
+        )
+    if proof == "mcp_session_id":
+        probe.assert_awaited_once()
+        assert seen["result"]["status"] == "healthy"
+        assert "checks" not in seen["result"]
+    else:
+        probe.assert_not_awaited()
+        assert seen["result"]["checks"] == snapshot["checks"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+async def test_diagnose_health_call_can_read_operator_summary(monkeypatch):
+    import re
+    from pathlib import Path
+    from tests.helpers import read_transport as rt
+
+    command = (Path(__file__).resolve().parents[1] / "commands/diagnose.md").read_text()
+    call = re.search(r"`health_check\((.*?)\)`", command)
+    args = {}
+    assert call is not None
+    if call[1]:
+        assert call[1] == "client_session_id=<your client_session_id>"
+        args["client_session_id"] = rt.AGENT_SESSION
+    summary = {"degraded_checks": ["db"], "first_action": "check db"}
+    snapshot = {"status": "degraded", "operator_summary": summary}
+    with patch("src.services.health_snapshot.get_snapshot", return_value=(snapshot, 1, None)):
+        seen = await rt.mcp_call(monkeypatch, "direct", "health_check", rt.signals(), target_arguments=args)
+    assert seen["result"]["operator_summary"] == summary

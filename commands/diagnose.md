@@ -36,7 +36,7 @@ This reads and interprets the available state; it does not advance EISV through
 a new check-in. Use `verbosity="standard"` or `verbosity="full"` when the source
 or lifecycle details needed for the diagnosis are absent from the compact view.
 
-Call `health_check()` only when system health, not agent state, may be part of the issue.
+If system health may be part of the issue, call `health_check(client_session_id=<your client_session_id>)`. Without your own session, report only the public summary and mark component details unavailable.
 
 Display:
 
@@ -71,7 +71,7 @@ Interpret these as defined state indices and policy classifications. The
 [computation reference](https://github.com/cirwel/unitares/blob/master/docs/EISV_COMPUTATION.md)
 owns their inputs, intended interpretations, and evidence limits.
 
-If `health_check()` is used, also show:
+When the health response includes `operator_summary`, also show
 
 - overall system status
 - degraded checks

@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse
 
 
 from src.logging_utils import get_logger
+from src.tool_call_sets import call_set
 from src.trusted_networks import (  # noqa: F401  (extra_trusted_networks is re-exported)
     BUILTIN_TRUSTED_NETWORKS,
     extra_trusted_networks,
@@ -823,9 +824,10 @@ async def _bind_explicit_http_agent(arguments: dict) -> str | None:
         # identity_required refusal.
         return None
 
-    from src.mcp_handlers.context import update_context_agent_id
+    from src.mcp_handlers.context import set_session_proof_origin, update_context_agent_id
 
     update_context_agent_id(explicit_agent_id)
+    set_session_proof_origin("caller_asserted")
     return explicit_agent_id
 
 
@@ -1030,6 +1032,15 @@ async def _resolve_http_session_binding(
     token_agent_uuid = proven_token_agent_uuid(
         arguments.get("continuity_token"), route="path2_8_http"
     )
+    # A valid token for a different UUID can identify the caller on a
+    # cross-agent read, but cannot corroborate an explicit diagnostic claim.
+    claimed = arguments.get("agent_id")
+    if (
+        token_agent_uuid and _looks_like_uuid(claimed) and claimed != token_agent_uuid
+        and tool_name != "use_tool"  # Nested targets run their own prebind.
+        and _is_http_diagnostic_call(tool_name, arguments)
+    ):
+        return None
     proof_read = False
     if not token_agent_uuid:
         if _requires_http_read_proof(tool_name, arguments):
@@ -1151,6 +1162,17 @@ def _http_dispatch_views(arguments: dict):
     from src.mcp_handlers.middleware.params_step import unwrapped_views
 
     return unwrapped_views(arguments, _DISPATCH_UNWRAP_DEPTH) if "kwargs" in arguments else (arguments,)
+
+
+_DIAGNOSTIC_CALLS = call_set(
+    "rest.diagnostic_credentials",
+    tools={"health_check", "detect_stuck_agents", "use_tool"},
+    actions={("admin", "server_info")},
+)
+
+
+def _is_http_diagnostic_call(tool_name: str, arguments: dict) -> bool:
+    return any(_DIAGNOSTIC_CALLS.matches(tool_name, view) for view in _http_dispatch_views(arguments))
 
 
 def _requires_http_read_proof(tool_name: str, arguments: dict) -> bool:

@@ -29,18 +29,11 @@ from src.interface_contract import (
     get_public_tool_definitions,
 )
 from src.tool_annotations import annotation_payload
-from src.tool_call_sets import call_set
 
 from src import http_agent_tokens
 from src.http_routes import access
 
 logger = get_logger(__name__)
-
-_DIAGNOSTIC_CALLS = call_set(
-    "rest.diagnostic_credentials",
-    tools={"health_check", "detect_stuck_agents", "use_tool"},
-    actions={("admin", "server_info")},
-)
 
 
 def _serialize_mcp_content_item(item):
@@ -259,9 +252,7 @@ async def _execute_http_tool_in_context(
     )
 
     signals = access._build_http_session_signals(request)
-    if agent_scope is None and any(
-        _DIAGNOSTIC_CALLS.matches(tool_name, view) for view in access._http_dispatch_views(arguments)
-    ):
+    if agent_scope is None and access._is_http_diagnostic_call(tool_name, arguments):
         from dataclasses import replace
 
         # A dashboard session or configured bearer can read diagnostics.

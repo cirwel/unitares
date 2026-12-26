@@ -131,6 +131,7 @@ async def mcp_call(
     target_arguments: dict | None = None,
     sticky: dict | None = None,
     pinned: str | None = None,
+    beam_url: str | None = None,
     resolve_result=None,
     strict: bool = False,
 ) -> dict:
@@ -177,7 +178,7 @@ async def mcp_call(
 
     monkeypatch.setattr(registration, "dispatch_tool", dispatch)
     monkeypatch.setattr(registration, "record_tool_usage", lambda **_: None)
-    monkeypatch.setattr(registration, "_wave3a_get_route", lambda _name: None)
+    monkeypatch.setattr(registration, "_wave3a_get_route", lambda name: beam_url if name == target else None)
     monkeypatch.setitem(handlers.TOOL_HANDLERS, "process_agent_update", write_handler)
     monkeypatch.setattr(identity_step, "_transport_identity_cache", dict(sticky or {}))
     if strict:

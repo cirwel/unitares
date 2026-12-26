@@ -1657,7 +1657,11 @@ before scanning. These limits also apply to BEAM shortcuts.
 
 A resolved identity from caller proof, a validated REST bearer or dashboard
 session, or a valid operator token grants diagnostic access after transport
-admission. An inferred session or local network admission alone does not.
+admission. On REST, an explicit agent UUID can be corroborated by a matching
+continuity token or client session, including inside `use_tool`. A different
+agent's token cannot prove that UUID. On MCP, proof inside `kwargs` goes
+through identity resolution before diagnostic reads. A shared `Mcp-Session-Id`,
+an inferred session or local network admission alone grants no access.
 Direct REST `health_check` calls with access run live checks. MCP reads the
 cached snapshot. Stuck-agent recovery still requires `X-Unitares-Operator`.
 
@@ -1673,8 +1677,10 @@ The proxy replaces the probe's masked server time with the UTC response time.
 
 `request_review` still advertises opening a review and defaults to
 `action='request'`. Explicit `list` and `get` actions keep their filters and
-return the session result directly. Leave `check_timeout` off for a read-only
-`get`. A bound caller who enables it can change session state. Unsupported
-actions, including explicit null, cannot open a review. Schema-driven clients can call
+return the session result directly. Only `request` defaults `use_brief_as_thesis`
+to true. Reads omit that default from `normalized_parameters`.
+Leave `check_timeout` off for a read-only `get`. A bound caller who enables it
+can change session state. Unsupported actions, including explicit null,
+cannot open a review. Schema-driven clients can call
 `use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
 `{'action':'get','session_id':'…'}` to the same tool.

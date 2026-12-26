@@ -354,7 +354,9 @@ async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:
             # validate_params rebuilds it from ctx as trusted context.
             ctx.alias_response_mode = alias_info.default_response_mode
 
-        if alias_info.inject_defaults:
+        if alias_info.inject_defaults and (
+            not alias_info.inject_action or arguments.get("action") == alias_info.inject_action
+        ):
             from copy import deepcopy
 
             injected_records = {}

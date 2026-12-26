@@ -373,11 +373,13 @@ async def proxy_to_beam(
     # supplying proof needs normal dispatch to receive the bound view.
     if tool_name == "health_check" or tool_name == "get_server_info":
         from src.mcp_handlers.context import get_session_signals
+        from src.mcp_handlers.middleware.params_step import unwrapped_views
 
         signals = get_session_signals()
-        if (
-            kwargs.get("client_session_id") or kwargs.get("continuity_token")
-            or (signals and signals.x_session_id)
+        # MCP unwraps one kwargs layer. Keep either layer's proof off the probe.
+        views = unwrapped_views(kwargs, depth=1) if "kwargs" in kwargs else (kwargs,)
+        if (signals and signals.x_session_id) or any(
+            view.get("client_session_id") or view.get("continuity_token") for view in views
         ):
             return ProxyResult(ok=False, fallback_reason="resolve_session")
     start = time.monotonic()
