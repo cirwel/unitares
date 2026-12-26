@@ -316,22 +316,27 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
     return name, arguments, ctx
 
 
-def review_action_error(name: str, arguments: dict):
+def review_action_error(name: str, arguments: dict, *, dropped=()):
     """Apply the same shortcut contract on typed MCP and shared dispatch."""
+    if name != "request_review":
+        return None
     # The alias injects request before the router reads action or op.
     # Never silently override a different operation, even another read.
     action = arguments.get("action", "request")
-    if name == "request_review" and (
-        action not in ("request", "list", "get") or arguments.get("op", action) != action
-    ):
-        return error_response(
-            "No review was opened. For other actions, inspect "
-            "describe_tool(tool_name='dialectic') and call "
-            "use_tool(tool_name='dialectic', arguments={...}).",
-            error_code="USE_DIALECTIC",
-            error_category="validation_error",
+    if "kwargs" in dropped:
+        message = "For request_review, pass the parameters directly without kwargs."
+    elif action not in ("request", "list", "get") or arguments.get("op", action) != action:
+        message = (
+            "For other actions, inspect describe_tool(tool_name='dialectic') and call "
+            "use_tool(tool_name='dialectic', arguments={...})."
         )
-    return None
+    else:
+        return None
+    return error_response(
+        "No review was opened. " + message,
+        error_code="USE_DIALECTIC",
+        error_category="validation_error",
+    )
 
 
 async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:

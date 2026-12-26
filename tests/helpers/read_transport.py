@@ -134,6 +134,7 @@ async def mcp_call(
     beam_url: str | None = None,
     resolve_result=None,
     strict: bool = False,
+    record_usage=lambda **_: None,
 ) -> dict:
     """One call through the registered FastMCP tool for ``route``
     ("direct" names the target, "use_tool" wraps it)."""
@@ -177,7 +178,7 @@ async def mcp_call(
         return result
 
     monkeypatch.setattr(registration, "dispatch_tool", dispatch)
-    monkeypatch.setattr(registration, "record_tool_usage", lambda **_: None)
+    monkeypatch.setattr(registration, "record_tool_usage", record_usage)
     monkeypatch.setattr(registration, "_wave3a_get_route", lambda name: beam_url if name == target else None)
     monkeypatch.setitem(handlers.TOOL_HANDLERS, "process_agent_update", write_handler)
     monkeypatch.setattr(identity_step, "_transport_identity_cache", dict(sticky or {}))
@@ -260,6 +261,7 @@ async def rest_call(
     sticky: dict | None = None,
     resolve_result=None,
     strict: bool = False,
+    record_usage=lambda **_: None,
 ):
     """``(payload, metrics_mock, resolve_mock)`` for one REST call."""
     import src.mcp_handlers.core as core_mod
@@ -299,7 +301,7 @@ async def rest_call(
             AsyncMock(return_value=None),
         ))
         stack.enter_context(patch("src.db.get_db", MagicMock(return_value=db)))
-        stack.enter_context(patch.object(hts, "record_tool_usage", lambda **_: None))
+        stack.enter_context(patch.object(hts, "record_tool_usage", record_usage))
         stack.enter_context(patch.object(hts, "wave3a_get_route", lambda _name: None))
         stack.enter_context(patch.object(hts, "get_governance_metrics_data", metrics))
         stack.enter_context(patch(

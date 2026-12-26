@@ -1658,10 +1658,12 @@ before scanning. These limits also apply to BEAM shortcuts.
 A resolved identity from caller proof, a validated REST bearer or dashboard
 session, or a valid operator token grants diagnostic access after transport
 admission. On REST, an explicit agent UUID can be corroborated by a matching
-continuity token or client session, including inside `use_tool`. A different
-agent's token cannot prove that UUID. On MCP, proof inside `kwargs` goes
-through identity resolution before diagnostic reads. A shared `Mcp-Session-Id`,
-an inferred session or local network admission alone grants no access.
+continuity token or client session, including inside `use_tool`. Neither
+proof can corroborate a different UUID. REST resolves proof before unpacking
+`kwargs`. On MCP, `use_tool` resolves proof inside the target's `kwargs`.
+Direct typed diagnostic calls drop `kwargs` and report it in `unknown_parameters`.
+A shared `Mcp-Session-Id`, an inferred session or local network admission
+alone grants no access.
 In the dashboard's Agents pane, sign in or add an operator token in Security
 to see stuck reasons, even on loopback. Refresh the pane after adding a token.
 Direct REST `health_check` calls with access run live checks. MCP reads the
@@ -1685,6 +1687,8 @@ Leave `check_timeout` off for a read-only `get`. A bound caller who enables it
 can change session state. Unsupported actions, including explicit null,
 cannot open a review. If supplied, the router synonym `op` must match
 `action` (default `request`). A conflict returns `USE_DIALECTIC` before
-dispatch. Schema-driven clients can call
+the review handler runs. On typed `/mcp/`, pass parameters directly.
+A `request_review` call carrying `kwargs` returns `USE_DIALECTIC` without
+opening a review. Schema-driven clients can call
 `use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
 `{'action':'get','session_id':'…'}` to the same tool.

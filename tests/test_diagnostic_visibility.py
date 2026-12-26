@@ -199,9 +199,13 @@ async def test_rest_probe_excludes_only_transport_metadata(monkeypatch, name, qu
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_live_redis")
-@pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("proof", ["token", "csid", "bare", "invalid", "expired", "other", "sticky", "inferred"])
-async def test_rest_explicit_diagnostic_proof(monkeypatch, nested, proof):
+@pytest.mark.parametrize("target", ["detect_stuck_agents", "health_check"])
+@pytest.mark.parametrize("route", ["direct", "wrapped", "nested"])
+@pytest.mark.parametrize("proof", [
+    "none", "bare", "csid", "token", "other_csid", "other_token", "inferred", "sticky",
+    "invalid", "expired",
+])
+async def test_rest_explicit_diagnostic_proof(monkeypatch, target, route, proof):
     from mcp.types import TextContent
     from src.mcp_handlers.identity import session
     from src.mcp_handlers.lifecycle import stuck
@@ -210,9 +214,9 @@ async def test_rest_explicit_diagnostic_proof(monkeypatch, nested, proof):
     monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "test-secret")
     monkeypatch.setenv("UNITARES_EXPIRED_TOKENS", "refuse")
     args = {"agent_id": rt.AGENT_UUID}
-    owner = rt.OTHER_UUID if proof == "other" else rt.AGENT_UUID
+    owner = rt.OTHER_UUID if proof.startswith("other_") else rt.AGENT_UUID
     sticky = {}
-    if proof in ("token", "expired", "other"):
+    if proof in ("token", "expired", "other_token"):
         if proof == "expired":
             with patch.object(session.time, "time", return_value=session.time.time() - 86400):
                 args["continuity_token"] = session.create_continuity_token(owner, "test-session")
@@ -221,19 +225,21 @@ async def test_rest_explicit_diagnostic_proof(monkeypatch, nested, proof):
             args["continuity_token"] = session.create_continuity_token(owner, "test-session")
     elif proof == "invalid":
         args["continuity_token"] = "invalid"
-    elif proof == "csid":
+    elif proof in ("csid", "other_csid"):
         args["client_session_id"] = "test-session"
     elif proof == "sticky":
         args["client_session_id"] = ""
         sticky[f"sticky:{rt.REST_FINGERPRINT}"] = rt.sticky_binding()
-    elif proof == "inferred":
+    elif proof in ("none", "inferred"):
         args.pop("agent_id")
 
-    name = "detect_stuck_agents"
-    if nested:
+    name = target
+    if route == "wrapped":
+        args = {"kwargs": args}
+    elif route == "nested":
         name, args = "use_tool", {"tool_name": name, "arguments": args}
 
-    async def sweep(arguments, *, auto_recover):
+    async def private_result(arguments, *, auto_recover=False):
         payload = {
             "success": True,
             "caller": context.get_context_resolved_agent_id(),
@@ -241,23 +247,33 @@ async def test_rest_explicit_diagnostic_proof(monkeypatch, nested, proof):
         }
         return [TextContent(type="text", text=json.dumps(payload))]
 
-    with patch.object(stuck, "run_stuck_agent_sweep", AsyncMock(side_effect=sweep)) as scan:
+    probe = AsyncMock(side_effect=private_result)
+    monkeypatch.setattr(stuck, "run_stuck_agent_sweep", probe)
+    monkeypatch.setattr("src.services.http_tool_service.get_health_check_data", probe)
+    snapshot = {"status": "healthy", "checks": {"db": "private"}}
+    with patch("src.services.health_snapshot.get_snapshot", return_value=(snapshot, 1, None)):
         result, _, _ = await rt.rest_call(
-            monkeypatch, name, args, sticky=sticky, resolve_result=rt.hit(owner), strict=True,
+            monkeypatch, name, args, sticky=sticky, strict=True,
+            resolve_result={} if proof == "none" else rt.hit(owner),
         )
-    if proof in ("token", "csid"):
-        scan.assert_awaited_once()
+    # REST prebind reads proof before kwargs is unpacked.
+    if route != "wrapped" and proof in ("token", "csid"):
+        probe.assert_awaited_once()
         assert result["caller"] == rt.AGENT_UUID
         assert result["origin"] == "caller_asserted"
     else:
-        scan.assert_not_awaited()
-        assert result["error_code"] == "DIAGNOSTICS_RESTRICTED"
+        probe.assert_not_awaited()
+        if target == "health_check":
+            assert result["status"] == "healthy" and "checks" not in result
+        else:
+            assert result["error_code"] == "DIAGNOSTICS_RESTRICTED"
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("route", ["direct", "use_tool"])
 @pytest.mark.parametrize("proof", ["csid", "token", "mcp_session_id"])
-async def test_mcp_gateway_diagnostic_probe(monkeypatch, proof):
+async def test_mcp_gateway_diagnostic_probe(monkeypatch, route, proof):
     from src import wave3a_beam_proxy as proxy
     from src.mcp_handlers.identity.session import create_continuity_token
     from tests.helpers import read_transport as rt
@@ -278,9 +294,11 @@ async def test_mcp_gateway_diagnostic_probe(monkeypatch, proof):
          patch.object(proxy, "_spawn_success_measurement"), \
          patch("src.services.health_snapshot.get_snapshot", return_value=(snapshot, 1, None)):
         seen = await rt.mcp_call(
-            monkeypatch, "use_tool", "health_check", signals, target_arguments=args, beam_url="stub",
+            monkeypatch, route, "health_check", signals, target_arguments=args, beam_url="stub",
         )
-    if proof == "mcp_session_id":
+    if route == "direct" or proof == "mcp_session_id":
+        if "kwargs" in args:
+            assert seen["result"]["unknown_parameters"]["names"] == ["kwargs"]
         probe.assert_awaited_once()
         assert seen["result"]["status"] == "healthy"
         assert "checks" not in seen["result"]

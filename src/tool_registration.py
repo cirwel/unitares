@@ -57,7 +57,8 @@ from src.alias_schema import (
 )
 from src.tool_annotations import tool_annotations
 from src.tool_call_sets import call_set
-from src.mcp_handlers.middleware.params_step import remove_reserved_dispatch_keys
+from src.mcp_handlers.middleware.params_step import remove_reserved_dispatch_keys, review_action_error
+from src.mcp_handlers.support.wrapper_generator import DROPPED_ARGUMENTS_KEY
 
 from src.logging_utils import get_logger
 from src.metrics_registry import TOOL_CALLS_TOTAL, TOOL_CALL_DURATION
@@ -359,6 +360,13 @@ def get_tool_wrapper(tool_name: str):
                 # sanitizer and the dispatch pipeline.
                 remove_reserved_dispatch_keys(kwargs)
                 dispatch_metadata_sanitized = True
+                # Only typed calls carry the argument model's dropped names.
+                # use_tool validates after unwrapping in the dispatch pipeline.
+                error = None
+                if tool_name == "request_review":
+                    dropped = kwargs.pop(DROPPED_ARGUMENTS_KEY, None)
+                    if isinstance(dropped, list):
+                        error = review_action_error(tool_name, kwargs, dropped=dropped)
                 usage_payload = build_tool_usage_payload(tool_name, kwargs)
                 session_id = kwargs.get("client_session_id")
 
@@ -419,7 +427,7 @@ def get_tool_wrapper(tool_name: str):
 
                 invoker_token = set_nested_tool_invoker(_nested_invoker)
                 try:
-                    result = await dispatch_tool(tool_name, kwargs)
+                    result = [error] if error is not None else await dispatch_tool(tool_name, kwargs)
                 finally:
                     reset_nested_tool_invoker(invoker_token)
 
@@ -526,11 +534,6 @@ def _mcp_wire_handlers(get_handler):
         handler = get_handler(tool_name)
 
         async def wire_handler(**kwargs):
-            from src.mcp_handlers.middleware.params_step import review_action_error
-
-            error = review_action_error(tool_name, kwargs)
-            if error is not None:
-                return error
             return _mcp_wire_result(await handler(**kwargs))
 
         return wire_handler

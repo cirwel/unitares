@@ -1032,15 +1032,6 @@ async def _resolve_http_session_binding(
     token_agent_uuid = proven_token_agent_uuid(
         arguments.get("continuity_token"), route="path2_8_http"
     )
-    # A valid token for a different UUID can identify the caller on a
-    # cross-agent read, but cannot corroborate an explicit diagnostic claim.
-    claimed = arguments.get("agent_id")
-    if (
-        token_agent_uuid and _looks_like_uuid(claimed) and claimed != token_agent_uuid
-        and tool_name != "use_tool"  # Nested targets run their own prebind.
-        and _is_http_diagnostic_call(tool_name, arguments)
-    ):
-        return None
     proof_read = False
     if not token_agent_uuid:
         if _requires_http_read_proof(tool_name, arguments):
@@ -1134,6 +1125,15 @@ async def _resolve_http_session_binding(
         )
         return None
 
+    # Proof for a different UUID can identify the caller on a
+    # cross-agent read, but cannot corroborate an explicit diagnostic claim.
+    claimed = arguments.get("agent_id")
+    if (
+        _looks_like_uuid(claimed) and claimed != agent_uuid
+        and tool_name != "use_tool"  # Nested targets run their own prebind.
+        and _is_http_diagnostic_call(tool_name, arguments)
+    ):
+        return None
     update_context_agent_id(agent_uuid)
     if proof_read:
         # A proof-bearing pre_onboard read learns WHO is calling (the context
