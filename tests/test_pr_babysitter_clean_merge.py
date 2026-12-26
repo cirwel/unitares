@@ -551,6 +551,7 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
             PR_QUEUE_STATE_FILE=str(state_file),
         )
         (tmp_path / "slow_pairs").write_text("aaa bbb\n")
+        budget_obs = tmp_path / "t2_budget_defer" / "obs.jsonl"
         before_inv = len(invocations_file.read_text().splitlines())
         calls, out = qmod._run(
             tmp_path / "t2_budget_defer",
@@ -558,6 +559,7 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
             timelines={1: tl_github, 2: tl_p2},
             compares={"bbb": qmod.CHANGE_B, "p2b": qmod.CHANGE_B},
             PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_OBSERVATIONS_FILE=str(budget_obs),
             PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC="2",
             PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC="2",
         )
@@ -566,6 +568,8 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         assert "#2 clean base merge verification deferred: per-tick proof budget (2s) exhausted" in out
         unr_text = (state_file.parent / "approvals.unreadable").read_text()
         assert "queue-merge-proof-1" in unr_text and "queue-merge-proof-2" not in unr_text
+        _tick, obs_rows = qmod._read_obs(budget_obs)
+        assert any(r["pr_number"] == 2 and r["category"] == "automation_broken" and r["reason_key"] == "diff-unreadable" for r in obs_rows)
         (tmp_path / "slow_pairs").unlink()
         (state_file.parent / "approvals.unreadable").unlink(missing_ok=True)
 

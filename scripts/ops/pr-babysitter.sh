@@ -769,6 +769,7 @@ pin() {  # <pr> <sha> <labelled-at> <fingerprint> [provenance]
 }
 MERGE_PROOF_NEG_FILE="$STATE_FILE.merge-proof-neg"
 merge_proof_spent_sec=0
+merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
 merge_proof_skip_strike=""  # "", "budget", or "policy"
 # Prove that <head-sha> is reachable from <pinned-sha> by 1..CLEAN_MERGE_MAX_HOPS
 # clean two-parent merges with BASE (zero manual edits or conflict resolutions,
@@ -789,8 +790,8 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
     return 1
   fi
   required_sec="$MERGE_PROOF_TIMEOUT_SEC"
-  [ "$MERGE_PROOF_TICK_BUDGET_SEC" -lt "$required_sec" ] && required_sec="$MERGE_PROOF_TICK_BUDGET_SEC"
-  rem=$(( MERGE_PROOF_TICK_BUDGET_SEC - merge_proof_spent_sec ))
+  [ "$merge_proof_budget_cap" -lt "$required_sec" ] && required_sec="$merge_proof_budget_cap"
+  rem=$(( merge_proof_budget_cap - merge_proof_spent_sec ))
   if [ "$rem" -lt "$required_sec" ]; then
     merge_proof_skip_strike="budget"
     return 2
@@ -840,7 +841,8 @@ merge_proof_locked_out() {  # <slot> <pr-json> <stage> <n> <head> <pinned-sha> <
 handle_unreadable_merge_proof() {  # <slot> <pr-json> <stage> <n> <head> <pinned-sha> <label> <reason-key> <last-act>
   local slot="$1" pr_json="$2" stage="$3" pr_n="$4" pr_head="$5" pin_sha="$6" lbl="$7" rkey="$8" lact="$9" tries
   if [ "$merge_proof_skip_strike" = "budget" ]; then
-    log "#$pr_n clean base merge verification deferred: per-tick proof budget (${MERGE_PROOF_TICK_BUDGET_SEC}s) exhausted"
+    log "#$pr_n clean base merge verification deferred: per-tick proof budget (${merge_proof_budget_cap}s) exhausted"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification deferred: per-tick proof budget exhausted" "$lact"
     return 0
   fi
   if [ "$merge_proof_skip_strike" = "policy" ]; then
@@ -1280,6 +1282,10 @@ declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declare
 declared_deferred=0
 declared_worked=0
 turn_open=""  # "<pr> <head>" of the draft being worked, closed when the step moves on
+# Cap Step 0's own proof budget so slow drafts can never starve Step 1/Step 2.
+merge_proof_spent_sec=0
+merge_proof_budget_cap="$MERGE_PROOF_TIMEOUT_SEC"
+[ "$MERGE_PROOF_TICK_BUDGET_SEC" -lt "$merge_proof_budget_cap" ] && merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
 while read -r pr; do
   [ -n "$pr" ] || continue
   [ -z "$turn_open" ] || { record_turn $turn_open; turn_open=""; }
@@ -1409,7 +1415,7 @@ while read -r pr; do
       if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
         stale_ok=1
       elif [ "$pinned_sha" != "$head" ]; then
-        if merge_proof_locked_out "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-unreadable "$declared_last_act"; then
+        if merge_proof_locked_out "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"; then
           continue
         fi
         proof_rc=0
@@ -1419,7 +1425,7 @@ while read -r pr; do
           stale_ok=1
           verified_clean_merge=1
         elif [ "$proof_rc" -eq 2 ]; then
-          handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-unreadable "$declared_last_act"
+          handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"
           continue
         fi
       fi
@@ -1452,7 +1458,7 @@ while read -r pr; do
         if [ "$verified_clean_merge" -eq 1 ]; then
           log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
         else
-          if merge_proof_locked_out "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-unreadable "$declared_last_act"; then
+          if merge_proof_locked_out "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"; then
             continue
           fi
           proof_rc=0
@@ -1462,7 +1468,7 @@ while read -r pr; do
             verified_clean_merge=1
             log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
           elif [ "$proof_rc" -eq 2 ]; then
-            handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-unreadable "$declared_last_act"
+            handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"
             continue
           else
             log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
@@ -1605,6 +1611,10 @@ done <<<"$declared"
 [ -z "$turn_open" ] || record_turn $turn_open
 [ "$declared_deferred" -eq 0 ] \
   || log "$declared_deferred declared draft(s) left for the next tick: ${SECONDS}s in, past PR_QUEUE_DECLARED_DEADLINE_SEC=$DECLARED_DEADLINE_SEC, so the approved PRs keep their time"
+
+# Reset proof budget for approved/armed PRs in Steps 1 and 2.
+merge_proof_spent_sec=0
+merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
 
 # --- 1. tidy the slot -----------------------------------------------------------
 # Arms this script made: "<pr> <armed-at> <subject-key>" per line. An armed PR
