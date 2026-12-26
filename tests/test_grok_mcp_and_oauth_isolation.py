@@ -2137,12 +2137,18 @@ async def test_admin_connections_reports_unchecked_for_shared_headers_and_bound_
 async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserves_owner(
     monkeypatch,
 ):
-    """Under STRICT_IDENTITY_REQUIRED=false with UNITARES_SESSION_MIRROR_SHADOW
-    OFF and UNITARES_SESSION_FINGERPRINT_CHECK=log, PATH 2 reads bind_ip_ua from
-    core.sessions.client_info, fails closed with resume_rejected_hijack_guard on
-    cross-UA mismatch without warming Redis, and the non-strict dispatch_auto_mint
-    retry caches under the new agent's own stable key instead of overwriting
-    Claude's bare oauth:* slot."""
+    """End-to-end non-strict OAuth PATH 2 fingerprint lifecycle (mirror OFF,
+    UNITARES_SESSION_FINGERPRINT_CHECK=log):
+    1. Minting a bare oauth:* session via resolve_session_identity(persist=True)
+       records bind_ip_ua in core.sessions.client_info via attach_oauth_bind_ip_ua.
+    2. After Redis eviction, a cross-UA Grok request fails closed on PATH 2 with
+       resume_rejected_hijack_guard without warming Redis.
+    3. Grok's lazy retry (dispatch_auto_mint) caches under its own stable key
+       both when PG returns Claude's active row AND when PG lookup raises.
+    4. When Claude upgrades UA (v1 -> v2) and proves ownership via PATH 2.8
+       continuity_token rebind, refresh_session_bind_fingerprint updates
+       client_info.bind_ip_ua so a subsequent PATH 2 resume after Redis eviction
+       succeeds instead of rejecting the owner."""
     monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
     monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "log")
 
@@ -2150,27 +2156,106 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
     from src.mcp_handlers.identity import resolution
     from src.mcp_handlers.identity.shared import _session_identities
 
-    fake_db = MagicMock()
-    fake_db.init = AsyncMock()
-    fake_db.get_session = AsyncMock(
-        return_value=SimpleNamespace(
-            agent_id=OTHER_UUID,
+    sessions: dict[str, SimpleNamespace] = {}
+    identities: dict[str, SimpleNamespace] = {}
+    agents: dict[str, SimpleNamespace] = {}
+
+    async def _upsert_agent(agent_id, **kw):
+        agents[agent_id] = SimpleNamespace(
+            id=agent_id, status="active", label=kw.get("label")
+        )
+
+    async def _upsert_identity(agent_id, **kw):
+        identities[agent_id] = SimpleNamespace(
+            identity_id=len(identities) + 1,
+            agent_id=agent_id,
+            metadata=kw.get("metadata") or {},
+        )
+
+    async def _get_identity(agent_id):
+        return identities.get(agent_id)
+
+    async def _get_agent(agent_id):
+        return agents.get(agent_id)
+
+    async def _create_session(session_id, identity_id, expires_at, client_type=None, client_info=None):
+        existing = sessions.get(session_id)
+        if existing and existing.is_active and existing.expires_at > datetime.now(timezone.utc):
+            return False
+        agent_uuid = next(
+            (aid for aid, rec in identities.items() if rec.identity_id == identity_id),
+            None,
+        )
+        sessions[session_id] = SimpleNamespace(
+            session_id=session_id,
+            identity_id=identity_id,
+            agent_id=agent_uuid,
             is_active=True,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-            client_info={"agent_uuid": OTHER_UUID, "bind_ip_ua": "160.79.106.117:aaaaaa"},
+            client_info=dict(client_info or {}),
+        )
+        return True
+
+    async def _refresh_fp(session_id, identity_id, bind_ip_ua):
+        row = sessions.get(session_id)
+        if row and row.identity_id == identity_id and row.is_active:
+            row.client_info["bind_ip_ua"] = bind_ip_ua
+            return True
+        return False
+
+    async def _get_session(session_id):
+        return sessions.get(session_id)
+
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock()
+    fake_db.upsert_agent = AsyncMock(side_effect=_upsert_agent)
+    fake_db.upsert_identity = AsyncMock(side_effect=_upsert_identity)
+    fake_db.get_identity = AsyncMock(side_effect=_get_identity)
+    fake_db.get_agent = AsyncMock(side_effect=_get_agent)
+    fake_db.create_session = AsyncMock(side_effect=_create_session)
+    fake_db.refresh_session_bind_fingerprint = AsyncMock(side_effect=_refresh_fp)
+    fake_db.get_session = AsyncMock(side_effect=_get_session)
+    fake_db.get_session_binding = AsyncMock(return_value=None)  # mirror OFF
+    fake_db.update_session_activity = AsyncMock(return_value=True)
+
+    mock_cache_session = AsyncMock()
+    _session_identities.pop("oauth:shared-static", None)
+
+    # 1. Mint Claude v1 under bare oauth:shared-static -> writes bind_ip_ua into client_info.
+    sig_claude_v1 = set_session_signals(
+        _oauth_signals(
+            oauth_client_id="oauth:shared-static",
+            ip_ua_fingerprint="160.79.106.117:aaaaaa",
+            user_agent="claude-web/1.0",
         )
     )
-    # Mirror disabled / returns None — guard must still fire from client_info.
-    fake_db.get_session_binding = AsyncMock(return_value=None)
-    mock_cache_session = AsyncMock()
-    sig_tok = set_session_signals(
+    try:
+        with (
+            patch.object(resolution, "_get_redis", return_value=None),
+            patch.object(resolution, "get_db", return_value=fake_db),
+            patch.object(resolution, "_cache_session", mock_cache_session),
+            patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
+        ):
+            minted = await resolution.resolve_session_identity(
+                "oauth:shared-static", force_new=True, persist=True
+            )
+        claude_uuid = minted["agent_uuid"]
+        assert "oauth:shared-static" in sessions
+        assert sessions["oauth:shared-static"].client_info["bind_ip_ua"] == "160.79.106.117:aaaaaa"
+    finally:
+        reset_session_signals(sig_claude_v1)
+
+    mock_cache_session.reset_mock()
+    _session_identities.pop("oauth:shared-static", None)
+
+    # 2. Redis evicted, mirror OFF: Grok UA hits PATH 2 -> rejected without warming Redis.
+    sig_grok = set_session_signals(
         _oauth_signals(
             oauth_client_id="oauth:shared-static",
             ip_ua_fingerprint="34.86.22.146:bbbbbb",
             user_agent="grok-connectors-manager/0.1.0",
         )
     )
-    _session_identities.pop("oauth:shared-static", None)
     try:
         with (
             patch.object(resolution, "_get_redis", return_value=None),
@@ -2186,9 +2271,7 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
             assert res["reason"] == "fingerprint_mismatch"
             mock_cache_session.assert_not_awaited()
 
-            # Non-strict middleware retry (force_new=True, persist=False,
-            # spawn_reason="dispatch_auto_mint") must NOT cache under bare
-            # oauth:shared-static even when Redis and memory are empty.
+            # 3a. Non-strict lazy retry with PG active owner -> caches under agent-*, not oauth:*.
             retry_res = await resolution.resolve_session_identity(
                 "oauth:shared-static",
                 force_new=True,
@@ -2196,14 +2279,70 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
                 spawn_reason="dispatch_auto_mint",
             )
             assert retry_res["created"] is True
-            mock_cache_session.assert_awaited_once()
-            cached_key = mock_cache_session.await_args.args[0]
-            assert cached_key != "oauth:shared-static"
-            assert cached_key.startswith("agent-")
+            assert mock_cache_session.await_args.args[0].startswith("agent-")
+            assert "oauth:shared-static" not in _session_identities
+
+            # 3b. Non-strict lazy retry when PG get_session raises -> fails closed to agent-*.
+            mock_cache_session.reset_mock()
+            fake_db.get_session = AsyncMock(side_effect=RuntimeError("pg down"))
+            retry_err = await resolution.resolve_session_identity(
+                "oauth:shared-static",
+                force_new=True,
+                persist=False,
+                spawn_reason="dispatch_auto_mint",
+            )
+            assert retry_err["created"] is True
+            assert mock_cache_session.await_args.args[0].startswith("agent-")
             assert "oauth:shared-static" not in _session_identities
     finally:
+        fake_db.get_session = AsyncMock(side_effect=_get_session)
+        reset_session_signals(sig_grok)
+
+    # 4. Claude upgrades to UA v2, proves ownership via PATH 2.8 token rebind ->
+    #    refresh_session_bind_fingerprint updates client_info.bind_ip_ua so later
+    #    PATH 2 resume after Redis eviction succeeds.
+    mock_cache_session.reset_mock()
+    sig_claude_v2 = set_session_signals(
+        _oauth_signals(
+            oauth_client_id="oauth:shared-static",
+            ip_ua_fingerprint="160.79.106.117:cccccc",
+            user_agent="claude-web/2.0",
+        )
+    )
+    try:
+        with (
+            patch.object(resolution, "_get_redis", return_value=None),
+            patch.object(resolution, "get_db", return_value=fake_db),
+            patch("src.mcp_handlers.identity.persistence.get_db", return_value=fake_db),
+            patch.object(resolution, "_cache_session", mock_cache_session),
+            patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
+            patch.object(resolution, "_get_agent_label", AsyncMock(return_value="ClaudeV2")),
+            patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")),
+            patch.object(
+                resolution,
+                "_soft_verify_trajectory",
+                AsyncMock(return_value={"checked": False}),
+            ),
+        ):
+            rebound = await resolution.resolve_session_identity(
+                "oauth:shared-static",
+                resume=True,
+                persist=False,
+                token_agent_uuid=claude_uuid,
+            )
+            assert rebound.get("resume_failed") is not True
+            assert rebound["agent_uuid"] == claude_uuid
+            assert sessions["oauth:shared-static"].client_info["bind_ip_ua"] == "160.79.106.117:cccccc"
+
+            # Subsequent PATH 2 resume (no token, Redis empty) under UA v2 now succeeds.
+            resumed_v2 = await resolution.resolve_session_identity(
+                "oauth:shared-static", resume=True, persist=False
+            )
+            assert resumed_v2.get("resume_failed") is not True
+            assert resumed_v2["agent_uuid"] == claude_uuid
+    finally:
         _session_identities.pop("oauth:shared-static", None)
-        reset_session_signals(sig_tok)
+        reset_session_signals(sig_claude_v2)
 
 
 @pytest.mark.asyncio

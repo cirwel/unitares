@@ -55,6 +55,32 @@ class SessionMixin:
             except Exception:
                 return False
 
+    async def refresh_session_bind_fingerprint(
+        self,
+        session_id: str,
+        identity_id: int,
+        bind_ip_ua: str,
+    ) -> bool:
+        """Refresh ``client_info.bind_ip_ua`` on an active same-identity session row."""
+        async with self.acquire() as conn:
+            try:
+                result = await conn.execute(
+                    """
+                    UPDATE core.sessions
+                    SET client_info = COALESCE(client_info, '{}'::jsonb)
+                        || jsonb_build_object('bind_ip_ua', $3::text)
+                    WHERE session_id = $1
+                      AND identity_id = $2
+                      AND is_active = TRUE
+                    """,
+                    session_id,
+                    identity_id,
+                    bind_ip_ua,
+                )
+                return "UPDATE 1" in result
+            except Exception:
+                return False
+
     async def get_session(self, session_id: str) -> Optional[SessionRecord]:
         async with self.acquire() as conn:
             row = await conn.fetchrow(

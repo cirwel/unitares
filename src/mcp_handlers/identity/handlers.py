@@ -1920,20 +1920,24 @@ async def _perform_session_bind(
             await db.init()
         identity_record = await db.get_identity(agent_uuid)
         if identity_record:
-            from .session import attach_oauth_bind_ip_ua
+            from .session import attach_oauth_bind_ip_ua, maybe_refresh_oauth_bind_ip_ua
             client_info = attach_oauth_bind_ip_ua(
                 session_key, {"agent_uuid": agent_uuid, "bound_via": source}
             )
             if display_agent_id and display_agent_id != agent_uuid:
                 client_info["public_agent_id"] = display_agent_id
                 client_info["agent_id"] = display_agent_id
-            await db.create_session(
+            _bind_created = await db.create_session(
                 session_id=session_key,
                 identity_id=identity_record.identity_id,
                 expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                 client_type="mcp",
                 client_info=client_info,
             )
+            if not _bind_created:
+                await maybe_refresh_oauth_bind_ip_ua(
+                    db, session_key, identity_record.identity_id, client_info
+                )
             bound_info["postgres"] = True
     except Exception as e:
         logger.debug(f"[{source}] PostgreSQL session binding failed (non-fatal): {e}")

@@ -825,11 +825,15 @@ def attach_oauth_bind_ip_ua(
     client_info: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Record the caller's IP:UA fingerprint inside ``core.sessions.client_info``
-    when persisting a bare ``oauth:<client_id>`` row (non-strict deployments).
+    when persisting or rebinding a bare ``oauth:<client_id>`` row (non-strict
+    deployments).
 
-    PATH 2 reads this directly off ``SessionRecord.client_info`` so cross-UA
-    OAuth hijack rejection works even when Redis is evicted and
-    ``UNITARES_SESSION_MIRROR_SHADOW`` is disabled.
+    PATH 2 reads this directly off ``SessionRecord.client_info`` (when the
+    fresher ``core.session_bindings`` mirror has no matching entry), so
+    cross-UA OAuth hijack rejection works for newly persisted and proven-rebound
+    rows even when Redis is evicted and ``UNITARES_SESSION_MIRROR_SHADOW`` is
+    disabled. Pre-existing rows created before this change carry no
+    ``bind_ip_ua`` until rebound or rotated.
     """
     if isinstance(session_id, str) and session_id.startswith("oauth:"):
         try:
@@ -841,6 +845,31 @@ def attach_oauth_bind_ip_ua(
         except Exception:
             pass
     return client_info
+
+
+async def maybe_refresh_oauth_bind_ip_ua(
+    db: Any,
+    session_id: Optional[str],
+    identity_id: Any,
+    client_info: Dict[str, Any],
+) -> None:
+    """Refresh ``client_info.bind_ip_ua`` on an active same-identity bare
+    ``oauth:*`` row after a proven rebind (e.g. UA upgrade via continuity_token),
+    since ``create_session`` leaves active unexpired rows unchanged."""
+    bind_fp = client_info.get("bind_ip_ua") if isinstance(client_info, dict) else None
+    if not (isinstance(session_id, str) and session_id.startswith("oauth:") and bind_fp):
+        return
+    refresh = getattr(db, "refresh_session_bind_fingerprint", None)
+    if not callable(refresh):
+        return
+    try:
+        import inspect
+
+        res = refresh(session_id, identity_id, bind_fp)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as e:
+        logger.debug(f"[OAUTH_BIND_FP] refresh skipped: {e}")
 
 
 def bind_destination_refusal(

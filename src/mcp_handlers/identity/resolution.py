@@ -640,7 +640,11 @@ async def _keyed_bind_fingerprint(session_key: str, agent_uuid: str) -> Optional
     return None
 
 
-from .session import attach_oauth_bind_ip_ua, oauth_bare_key_disallowed
+from .session import (
+    attach_oauth_bind_ip_ua,
+    maybe_refresh_oauth_bind_ip_ua,
+    oauth_bare_key_disallowed,
+)
 
 
 def _pg_session_is_resumable(session: Any) -> bool:
@@ -888,19 +892,24 @@ async def _adopt_recovered_identity(
         db = get_db()
         identity = await db.get_identity(agent_uuid)
         if identity:
-            await db.create_session(
+            _rebind_info = attach_oauth_bind_ip_ua(
+                _rebind_key,
+                {
+                    "agent_uuid": agent_uuid,
+                    "rebound_from_recovery": recovery_via,
+                },
+            )
+            _rebind_created = await db.create_session(
                 session_id=_rebind_key,
                 identity_id=identity.identity_id,
                 expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                 client_type="mcp",
-                client_info=attach_oauth_bind_ip_ua(
-                    _rebind_key,
-                    {
-                        "agent_uuid": agent_uuid,
-                        "rebound_from_recovery": recovery_via,
-                    },
-                ),
+                client_info=_rebind_info,
             )
+            if not _rebind_created:
+                await maybe_refresh_oauth_bind_ip_ua(
+                    db, _rebind_key, identity.identity_id, _rebind_info
+                )
     except Exception as e:
         logger.debug(f"[IDENTITY_RECOVERY] PG session rebind failed (non-fatal): {e}")
 
@@ -1683,19 +1692,20 @@ async def resolve_session_identity(
                     return _sub_reject
 
                 if session_key.startswith("oauth:"):
-                    _session_info = getattr(session, "client_info", None)
-                    _pg_bind_fp = (
-                        _session_info.get("bind_ip_ua")
-                        if isinstance(_session_info, dict)
-                        else None
-                    )
+                    _pg_bind_fp = None
+                    try:
+                        _pg_binding = await db.get_session_binding(session_key)
+                        if _pg_binding and str(_pg_binding.get("agent_uuid")) == agent_uuid:
+                            _pg_bind_fp = _pg_binding.get("bind_ip_ua")
+                    except Exception as _mb_err:
+                        logger.debug(f"[PATH2_PG_BINDING] mirror lookup skipped: {_mb_err}")
                     if not _pg_bind_fp:
-                        try:
-                            _pg_binding = await db.get_session_binding(session_key)
-                            if _pg_binding and str(_pg_binding.get("agent_uuid")) == agent_uuid:
-                                _pg_bind_fp = _pg_binding.get("bind_ip_ua")
-                        except Exception as _mb_err:
-                            logger.debug(f"[PATH2_PG_BINDING] mirror lookup skipped: {_mb_err}")
+                        _session_info = getattr(session, "client_info", None)
+                        _pg_bind_fp = (
+                            _session_info.get("bind_ip_ua")
+                            if isinstance(_session_info, dict)
+                            else None
+                        )
                     if _pg_bind_fp and await _fingerprint_hijack_check(
                         session_key, _pg_bind_fp, agent_uuid,
                         path_label="path2_pg_session",
@@ -1879,16 +1889,21 @@ async def resolve_session_identity(
                         db = get_db()
                         identity = await db.get_identity(token_agent_uuid) if _bind_key else None
                         if identity:
-                            await db.create_session(
+                            _tok_info = attach_oauth_bind_ip_ua(
+                                session_key,
+                                {"agent_uuid": token_agent_uuid, "rebound_from_token": True},
+                            )
+                            _tok_created = await db.create_session(
                                 session_id=session_key,
                                 identity_id=identity.identity_id,
                                 expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                                 client_type="mcp",
-                                client_info=attach_oauth_bind_ip_ua(
-                                    session_key,
-                                    {"agent_uuid": token_agent_uuid, "rebound_from_token": True},
-                                ),
+                                client_info=_tok_info,
                             )
+                            if not _tok_created:
+                                await maybe_refresh_oauth_bind_ip_ua(
+                                    db, session_key, identity.identity_id, _tok_info
+                                )
                     except Exception as e:
                         logger.debug(f"[TOKEN_REBIND] PG session rebind failed (non-fatal): {e}")
 
@@ -2268,7 +2283,10 @@ async def resolve_session_identity(
             if _existing_pg_owner and _existing_pg_owner != agent_uuid:
                 _pg_lazy_conflict = True
         except Exception:
-            pass
+            # Fail closed when PostgreSQL ownership cannot be verified so a
+            # lazy retry cannot claim a shared bare oauth:* slot over an
+            # unseen PG owner after Redis eviction.
+            _pg_lazy_conflict = True
     _lazy_cache_key = (
         _own_lazy_key
         if (
