@@ -180,12 +180,12 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
     try:
         subs = (
             "t1_initial_backoff", "t1_initial_backoff_behind", "t1_initial_backoff_behind_pending",
-            "t1_retry1", "t2_backoff_behind", "t3_exp_backoff_retry2", "t3c_pending_yields",
-            "t3d_pending_behind_yields", "t4_exhausted_behind", "t4b_exhausted_behind_transient_err",
-            "t5_partial_rollup_keeps_budget", "t6_inprog_yields", "t6b_403_refusal_counts",
-            "t6c_already_in_progress_rollback", "t7_real_macos_failure", "t8_retried_recovers_macos",
-            "t9_corrupt_state", "t10_max_zero", "t11_declared_with_review_fail", "t12_dry_run",
-            "t13_clear_on_success", "t14_bad_octal",
+            "t1_retry1", "t2_backoff_behind", "t3_exp_backoff_retry2", "t3_behind_elapsed_serial",
+            "t3c_pending_yields", "t3d_pending_behind_yields", "t4_exhausted_behind",
+            "t4b_exhausted_behind_transient_err", "t5_partial_rollup_keeps_budget", "t6_inprog_yields",
+            "t6b_403_refusal_counts", "t6c_already_in_progress_rollback", "t7_real_macos_failure",
+            "t8_retried_recovers_macos", "t9_corrupt_state", "t10_max_zero",
+            "t11_declared_with_review_fail", "t12_dry_run", "t13_clear_on_success", "t14_bad_octal",
         )
         for sub in subs:
             (tmp_path / sub).mkdir()
@@ -299,6 +299,23 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         assert parts2[2] == "2"
         # Next retry (attempt 3) uses 80m (4800s) exponential doubling backoff!
         assert now0 + 4750 <= int(parts2[3]) <= now0 + 4900
+
+        # Tick 3b-serial (TWO BEHIND PRs with elapsed infra backoff): serializes update-branch to ONE per tick!
+        tl3 = qmod._timeline(labelled_min_ago=6, pushed_min_ago=20)
+        retries_file.write_text(f"1 {labelled_ts} 1 {now0 - 60}\n")
+        calls, _ = qmod._run(
+            tmp_path / "t3_behind_elapsed_serial",
+            [
+                qmod._pr(1, state="BEHIND", checks=macos_cancel),
+                qmod._pr(2, state="BEHIND", checks=macos_cancel),
+                qmod._pr(3),
+            ],
+            timelines={1: tl1, 2: tl2, 3: tl3},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+            PR_QUEUE_INFRA_RETRY_BACKOFF_MIN="20",
+        )
+        assert calls == ["pr update-branch 1 -R o/r"]
 
         # Tick 3c/3d (active infra retry now QUEUED with failed=0, pending>0): MUST yield slot instead of
         # arming (BLOCKED) or overwriting the in-flight head via update-branch (BEHIND)!

@@ -2248,7 +2248,7 @@ while read -r labelled_at n head last_act; do
           log "#$n: macOS runner starvation backoff elapsed while BEHIND; updating onto $BASE (infra retry $next_attempts of $INFRA_RETRY_MAX)"
           act gh pr update-branch "$n" -R "$REPO" || log "#$n: infra backoff update-branch failed (counted as attempt $next_attempts of $INFRA_RETRY_MAX)"
           mark_evaluated "$n"
-          continue
+          exit 0
         fi
         if infra_out=$(act gh run rerun "$infra_run" --failed -R "$REPO" 2>&1); then
           [ -n "$infra_out" ] && echo "$infra_out"
