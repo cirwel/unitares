@@ -2314,6 +2314,18 @@ async def test_no_hint_unless_the_host_finished_without_an_answer(monkeypatch, o
                    for t in co._HINT_RECOVERY.values())
 
 
+@pytest.mark.parametrize("code", ["MODEL_NOT_CONFIGURED", "MISSING_CONFIG"])
+@pytest.mark.parametrize("outside_models", [True, False])
+def test_the_one_command_install_says_what_to_do_without_a_model(monkeypatch, code, outside_models):
+    """It has no `unitares model` command and no operator to read its logs."""
+    monkeypatch.setattr(co.direct_runner, "runs_directly", lambda: True)
+    monkeypatch.setattr(co, "host_adapter_lane_configured", lambda: outside_models)
+    failure = co.InferenceFailure(message="m", code=code, category="system_error", recovery={})
+    action = co._recovery_for_upstream(failure, lane="standard")
+    assert "pass model" in action and "unitares model" not in action and "logs" not in action
+    assert ("effort='thorough'" in action and "privacy='cloud_allowed'" in action) is outside_models
+
+
 @pytest.mark.asyncio
 async def test_council_member_failure_carries_its_hint(monkeypatch, audit_sinks):
     _thorough_as(monkeypatch, caller=SessionSignals(), available=_ALL_HOSTS, results={

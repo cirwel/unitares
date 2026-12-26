@@ -29,8 +29,15 @@ when you need the compact version. Exact schemas come from `list_tools()` and
 ## Making the calls yourself
 
 Each step below is written as `tool_name {arguments}`. Any MCP client pointed
-at `http://localhost:8767/mcp/` can make them. From a terminal in the
-checkout, the bundled CLI takes the same two parts over REST:
+at `http://localhost:8767/mcp/` can make them. With the one-command install
+(`uvx unitares`) there is no checkout, so send the two parts yourself:
+
+```bash
+curl -s http://localhost:8767/v1/tools/call -H 'Content-Type: application/json' \
+  -d '{"name": "search_shared_memory", "arguments": {"query": "flaky upload retry test", "limit": 5}}'
+```
+
+From a terminal in a checkout, the bundled CLI takes the same two parts over REST:
 
 ```bash
 ./scripts/unitares call search_shared_memory '{"query": "flaky upload retry test", "limit": 5}'

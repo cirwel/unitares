@@ -11,16 +11,24 @@ Any MCP client: add `uvx unitares` as a local (stdio) server command, or
 register it directly from a supported CLI:
 
 ```bash
-agy mcp add unitares -- uvx unitares      # Antigravity CLI
-claude mcp add unitares -- uvx unitares   # Claude Code
-codex mcp add unitares -- uvx unitares    # Codex
+agy mcp add unitares -- uvx unitares                   # Antigravity CLI
+claude mcp add --scope user unitares -- uvx unitares   # Claude Code, in every folder
+codex mcp add unitares -- uvx unitares                 # Codex
 ```
 
-The first
-agent starts the server and later ones share it. If UNITARES already runs on
-this machine on port 8767, however it was installed, agents join that one. If it
-runs on another port, set `UNITARES_LOCAL_PORT` to that port in each agent's
-entry; otherwise they start a second server with its own data.
+Without `--scope user`, Claude Code connects only in the folder where you typed
+the command.
+
+The first start downloads about 100 MB and creates the database. An agent may
+stop waiting for it (Claude Code does after 30 seconds), so on a slow connection
+type `uvx unitares` in a terminal once first.
+
+The first agent starts the server and later ones share it. If UNITARES already
+runs on this machine on port 8767, however it was installed, agents join that
+one. On Linux, one that another person runs under their own account is left
+alone and you get your own. If it runs on another port, set
+`UNITARES_LOCAL_PORT` to that port in each agent's entry; otherwise they start a
+second server with its own data.
 
 | In a terminal | |
 |---|---|
@@ -34,6 +42,16 @@ counts from the next start. This install has no semantic search and no graph lin
 findings; Docker has the links, and [can add the search](03-running-the-server.md#38-parts-you-can-switch-on-or-off).
 
 To update, run `uvx unitares stop`, then `uvx --refresh unitares`.
+
+To remove it, note the folder that `uvx unitares status` calls "Your data", then:
+
+```bash
+claude mcp remove unitares   # and codex mcp remove unitares; otherwise the next agent starts it again
+uvx unitares stop
+uv cache clean unitares
+```
+
+Your findings are still in that folder. Delete it too if you do not want them.
 
 ## On a server
 

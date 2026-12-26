@@ -27,7 +27,7 @@ Nothing binds an identity or checks in for it.
 
 | Route | Use it for | Set up |
 |---|---|---|
-| One-command install (stdio) | Any client that runs a local stdio server (Antigravity CLI, Claude Code, Codex, and others) | `uvx unitares` as the server command, or `agy mcp add unitares -- uvx unitares`, `claude mcp add unitares -- uvx unitares`, or `codex mcp add unitares -- uvx unitares`. The first agent starts the server and later ones join it ([Installation](../manual/02-install.md#on-your-own-machine)) |
+| One-command install (stdio) | Any client that runs a local stdio server (Antigravity CLI, Claude Code, Codex, and others) | `uvx unitares` as the server command, or `agy mcp add unitares -- uvx unitares`, `claude mcp add --scope user unitares -- uvx unitares`, or `codex mcp add unitares -- uvx unitares`. The first agent starts the server and later ones join it ([Installation](../manual/02-install.md#on-your-own-machine)) |
 | Direct MCP | Any Streamable HTTP MCP client, with a server already running | [Config below](#direct-mcp-configuration) |
 | Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
 | REST | Scripts, CLIs, non-MCP clients | `POST /v1/tools/call` ([call shape](../manual/03-running-the-server.md#33-transports--three-ways-to-call-it)) |

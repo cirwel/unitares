@@ -155,11 +155,31 @@ def _own_port(home: Path) -> int | None:
     return None
 
 
+def _belongs_to_someone_else(port: int) -> bool:
+    """Whether another person's account runs the server on this port.
+
+    Only Linux says who owns a listener. A server run by root (Docker) or by a
+    system account is this machine's own, and root is not kept out of anything.
+    """
+    me = os.getuid()
+    if me == 0:
+        return False
+    owners = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            for line in Path(table).read_text(encoding="ascii").splitlines()[1:]:
+                field = line.split()
+                if field[3] == "0A" and int(field[1].rsplit(":", 1)[1], 16) == port:  # 0A: listening
+                    owners.add(int(field[7]))
+    return bool(owners) and all(uid != me and _FIRST_PERSON_UID <= uid < 60000 for uid in owners)
+
+
 def running_port(home: Path) -> int | None:
     """Port of the server to join: this install's, else one already answering.
 
-    There is one store per machine unless the person asks otherwise, so a server
-    installed another way is joined rather than started beside.
+    There is one store per person on a machine unless they ask otherwise, so a
+    server installed another way is joined rather than started beside. Another
+    person's is joined only when its port is named.
     """
     own = _own_port(home)
     wanted = _wanted_port()
@@ -171,7 +191,9 @@ def running_port(home: Path) -> int | None:
             )
         return own
     port = wanted or DEFAULT_PORT
-    return port if _health(port) is not None else None
+    if _health(port) is None or (wanted is None and _belongs_to_someone_else(port)):
+        return None
+    return port
 
 
 # --- starting the server ------------------------------------------------------
@@ -573,6 +595,31 @@ def _check_pgdata_path(home: Path) -> Path:
     return pgdata
 
 
+def _start_database(package: Any, pgdata: Path) -> Any:
+    """Start the database, or take over one that a crash left running.
+
+    The package stops it only when the last process on its list lets go. The
+    caller holds this home's lock, so any process still listed was killed, and
+    would keep the database running after every later stop.
+    """
+    (pgdata / ".handle_pids.json").unlink(missing_ok=True)
+    return package.get_server(pgdata)
+
+
+def _database_package(home: Path) -> Any:
+    """The database package, with its lock file in this home.
+
+    On Linux the package keeps one lock for the whole machine in the shared
+    temporary directory. The file belongs to whoever started a database first,
+    and nobody else may open it, so theirs would never start.
+    """
+    import pixeltable_pgserver
+
+    shared = pixeltable_pgserver.PostgresServer
+    shared._lock = type(shared._lock)(home / "database.lock")
+    return pixeltable_pgserver
+
+
 def serve() -> int:
     """Run the database and the server until told to stop."""
     _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
@@ -597,15 +644,14 @@ def serve() -> int:
         # PGPORT, PGSSLMODE and the like are for the person's own databases.
         for name in [name for name in os.environ if name.startswith("PG")]:
             del os.environ[name]
-        import pixeltable_pgserver
-
+        pixeltable_pgserver = _database_package(home)
         home.chmod(0o700)
         pgdata = _check_pgdata_path(home)
         settings = read_settings(home)  # Before anything is started for a file that cannot be read.
         program = install_program(home)
         if stopping:
             return 0
-        database = pixeltable_pgserver.get_server(pgdata)
+        database = _start_database(pixeltable_pgserver, pgdata)
         try:
             if not stopping:
                 # A stop that arrives during this waits for it: half a migration
