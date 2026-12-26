@@ -109,7 +109,7 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 |---|---|
 | `DB_POSTGRES_URL` | PostgreSQL DSN (PostgreSQL is the only database backend) |
 | `DB_AGE_GRAPH` | AGE graph name (e.g. `governance_graph`) |
-| `UNITARES_KNOWLEDGE_BACKEND` | `age` (the compose and `.env.example` default: adds graph edges, semantic search and `superseded_by`; see below) or `postgres` (findings and full-text search only); unset, a native install resolves to `postgres` |
+| `UNITARES_KNOWLEDGE_BACKEND` | `age` (the compose and `.env.example` default: adds graph edges, semantic search and `superseded_by`; see below) or `postgres` (findings and full-text search; under the `unitares` command also search by meaning); unset, a native install resolves to `postgres` |
 | `UNITARES_BIND_ALL_INTERFACES` / `UNITARES_MCP_HOST` | Bind beyond loopback |
 | `UNITARES_MCP_ALLOWED_HOSTS` / `UNITARES_MCP_ALLOWED_ORIGINS` | Host/Origin allowlists |
 | `UNITARES_MCP_BEARER_TOKENS` | Bearer auth (comma-separated, so old and new tokens can overlap during a rotation) |
@@ -127,6 +127,9 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 | `UNITARES_MODEL_BASE_URL` / `UNITARES_MODEL_ID` | OpenAI-compatible base URL (`/v1` included) and model id for `consult` and the local reviewer; the older `UNITARES_OLLAMA_BASE`, `UNITARES_OLLAMA_BASE_URL` and `UNITARES_LLM_MODEL` were removed in v3.3.0 and are ignored, so rename them ([Choose a model](02-install.md#choose-a-model-optional)) |
 
 ### Search and retrieval flags
+
+The `uvx unitares` install searches by meaning and by words together, with its own small
+model ([its settings](02-install.md)). Everything below is about the other installs.
 
 Shared-memory search is full-text on the `postgres` backend and on the default
 Compose `age` image (which omits `sentence-transformers`), and semantic on
