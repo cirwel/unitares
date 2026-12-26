@@ -166,6 +166,33 @@ def test_a_named_port_joins_the_server_there_instead_of_starting_a_second_store(
     assert local_install.running_port(tmp_path) == port
 
 
+@pytest.mark.parametrize("uid, joins", [
+    (1000, True),   # Mine.
+    (1001, False),  # Another person's: their findings are not mine to read or add to.
+    (0, True),      # Docker publishes its port as root.
+    (999, True),    # A system account.
+])
+def test_another_persons_server_is_joined_only_when_its_port_is_named(
+    tmp_path, monkeypatch, answering_server, uid, joins
+):
+    port = answering_server(READY)
+    table = (
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+        f"   0: 0100007F:{port:04X} 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1002 0 1\n"
+        f"   1: 0100007F:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  {uid} 0 1\n"
+    )
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (
+        table if str(self) == "/proc/net/tcp" else "" if str(self) == "/proc/net/tcp6" else real(self, *a, **k)
+    ))
+    monkeypatch.setattr(local_install, "_FIRST_PERSON_UID", 1000)
+    monkeypatch.setattr(local_install.os, "getuid", lambda: 1000)
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    assert local_install.running_port(tmp_path) == (port if joins else None)
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", str(port))
+    assert local_install.running_port(tmp_path) == port
+
+
 def test_a_named_port_is_used_or_refused_never_swapped(tmp_path, monkeypatch, answering_server):
     stranger = answering_server({"status": "ok"})
     monkeypatch.setenv("UNITARES_LOCAL_PORT", str(stranger))

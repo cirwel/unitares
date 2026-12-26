@@ -155,11 +155,31 @@ def _own_port(home: Path) -> int | None:
     return None
 
 
+def _belongs_to_someone_else(port: int) -> bool:
+    """Whether another person's account runs the server on this port.
+
+    Only Linux says who owns a listener. A server run by root (Docker) or by a
+    system account is this machine's own, and root is not kept out of anything.
+    """
+    me = os.getuid()
+    if me == 0:
+        return False
+    owners = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            for line in Path(table).read_text(encoding="ascii").splitlines()[1:]:
+                field = line.split()
+                if field[3] == "0A" and int(field[1].rsplit(":", 1)[1], 16) == port:  # 0A: listening
+                    owners.add(int(field[7]))
+    return bool(owners) and all(uid != me and _FIRST_PERSON_UID <= uid < 60000 for uid in owners)
+
+
 def running_port(home: Path) -> int | None:
     """Port of the server to join: this install's, else one already answering.
 
-    There is one store per machine unless the person asks otherwise, so a server
-    installed another way is joined rather than started beside.
+    There is one store per person on a machine unless they ask otherwise, so a
+    server installed another way is joined rather than started beside. Another
+    person's is joined only when its port is named.
     """
     own = _own_port(home)
     wanted = _wanted_port()
@@ -171,7 +191,9 @@ def running_port(home: Path) -> int | None:
             )
         return own
     port = wanted or DEFAULT_PORT
-    return port if _health(port) is not None else None
+    if _health(port) is None or (wanted is None and _belongs_to_someone_else(port)):
+        return None
+    return port
 
 
 # --- starting the server ------------------------------------------------------
