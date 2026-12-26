@@ -846,9 +846,10 @@ def test_without_the_refusal_exit_a_wrapper_refusal_is_an_ordinary_failed_arm(tm
     assert _arm_refusals(tmp_path) == []
 
 
-# A required check can be absent from a head altogether: CodeQL default setup
-# does not start `Analyze (...)` on a head Dependabot pushed itself. The fleet
-# runner passes the branch's required checks as FLEET_QUEUE_REQUIRED_CHECKS.
+# A required check can be absent from a head altogether — for example,
+# `Analyze (...)` when a branch predates the repository's CodeQL workflow or
+# its `pull_request` trigger did not run. The fleet runner passes the branch's
+# required checks as FLEET_QUEUE_REQUIRED_CHECKS.
 REQUIRED = json.dumps(["test", "Analyze (actions)", "Analyze (python)", "license/cla"])
 GENERIC_REFUSAL = (
     "not armed: the queue's pre-arm checks have refused this head 12 times, so the PRs behind it are no"
@@ -886,7 +887,8 @@ def test_a_required_check_that_never_started_is_named_at_the_grace_tick(tmp_path
     assert "<!-- pr-queue-notice required-check-absent sha1 -->" in notices[0]
     assert "required checks `Analyze (actions)`, `Analyze (python)` never started on this head" in notices[0]
     assert "`test`" not in notices[0] and "license/cla" not in notices[0]
-    assert "CodeQL default setup does not start its analysis" in notices[0]
+    assert "CodeQL analysis starts on this head" in notices[0]
+    assert "CodeQL default setup" not in notices[0]
     assert "`gh pr update-branch`" in notices[0]
     assert "remove and re-add `approved-to-merge` once checks pass" in notices[0]
     _, obs = _read_obs(obs_file)

@@ -9,7 +9,7 @@ cosmetic label, not an identity key.
 from __future__ import annotations
 
 from typing import Optional, Dict, Any
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import uuid
 import re
 import time
@@ -640,6 +640,65 @@ async def _keyed_bind_fingerprint(session_key: str, agent_uuid: str) -> Optional
     return None
 
 
+from .session import (
+    attach_oauth_bind_ip_ua,
+    maybe_refresh_oauth_bind_ip_ua,
+    oauth_bare_key_disallowed,
+)
+
+
+def _parse_utc_timestamp(value: Any) -> Optional[datetime]:
+    """Normalize a datetime or ISO-8601 string to timezone-aware UTC, or None."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+    return None
+
+
+def _select_freshest_oauth_bind_fp(
+    session_fp: Optional[str],
+    session_ts: Any,
+    mirror_fp: Optional[str],
+    mirror_ts: Any,
+) -> Optional[str]:
+    """Pick the fresher durable OAuth bind fingerprint between
+    ``core.sessions.client_info`` and the ``core.session_bindings`` mirror."""
+    if not session_fp:
+        return mirror_fp
+    if not mirror_fp or mirror_fp == session_fp:
+        return session_fp
+    s_dt = _parse_utc_timestamp(session_ts)
+    m_dt = _parse_utc_timestamp(mirror_ts)
+    if m_dt is not None and s_dt is not None:
+        return mirror_fp if m_dt > s_dt else session_fp
+    if m_dt is not None and s_dt is None:
+        return mirror_fp
+    return session_fp
+
+
+def _pg_session_is_resumable(session: Any) -> bool:
+    """True iff a PostgreSQL SessionRecord is active and not expired."""
+    if not session or not getattr(session, "agent_id", None):
+        return False
+    if getattr(session, "is_active", True) is False:
+        return False
+    expires_at = getattr(session, "expires_at", None)
+    if isinstance(expires_at, datetime):
+        now = (
+            datetime.now(expires_at.tzinfo)
+            if getattr(expires_at, "tzinfo", None) is not None
+            else datetime.now()
+        )
+        if expires_at <= now:
+            return False
+    return True
+
+
 async def _fingerprint_hijack_check(
     session_key: str,
     bound_bind_ip_ua: Optional[str],
@@ -721,14 +780,13 @@ async def _fingerprint_hijack_check(
     if not _violation:
         return False
 
-    # session_key prefix rides the structured payload, not this clear-text
-    # warning (its name trips CodeQL's clear-text-logging heuristic); agent_uuid
-    # already identifies the subject.
+    # session_key and fingerprint prefixes ride the structured broadcast event,
+    # not this clear-text warning (DB-sourced fields from session/binding rows
+    # trip CodeQL py/clear-text-logging-sensitive-data); agent_uuid already
+    # identifies the subject.
     logger.warning(
-        "[PATH1_FINGERPRINT_MISMATCH] bound_fp=%s current_fp=%s reason=%s "
+        "[PATH1_FINGERPRINT_MISMATCH] reason=%s "
         "— suspected hijack of agent=%s... (mode=%s)",
-        (cached_bind_fp or "<none>")[:16],
-        (current_fp or "<none>")[:16],
         _violation,
         agent_uuid[:8],
         _fp_mode,
@@ -771,6 +829,21 @@ async def _fingerprint_hijack_check(
         # User-Agent from overwriting the stored baseline.
         from .persistence import schedule_attested_bind_fingerprint_refresh
         schedule_attested_bind_fingerprint_refresh(session_key, agent_uuid)
+
+    if (
+        session_key.startswith("oauth:")
+        and _violation == "fingerprint_mismatch"
+        and cached_bind_fp
+        and current_fp
+        and not _same_ua_hash(cached_bind_fp, current_fp)
+    ):
+        # Cross-User-Agent mismatch on a shared OAuth client (e.g. Claude.ai vs
+        # Grok authenticating through one legacy static client) fails closed
+        # even in log mode whenever a stored bind fingerprint is available
+        # (Redis hit, core.sessions.client_info, or PG session_binding mirror);
+        # same-UA cloud egress IP rotation still follows _fp_mode in non-strict
+        # deployments.
+        return True
 
     return _fp_mode == "strict"
 
@@ -836,24 +909,40 @@ async def _adopt_recovered_identity(
     # Rebind so subsequent calls resume normally. Not a mint site — this is a
     # corrective write from a verified source, so mint_guard stays False
     # (same posture as PATH 2 warm-back and PATH 2.8 token rebind).
+    # Under strict identity, never attach a recovered identity to bare
+    # oauth:<client_id>; bind the agent's own stable key instead.
+    from .shared import make_client_session_id
+    _rebind_key = (
+        make_client_session_id(agent_uuid)
+        if oauth_bare_key_disallowed(session_key)
+        else session_key
+    )
     try:
-        await _cache_session(session_key, agent_uuid, display_agent_id=agent_id)
+        await _cache_session(_rebind_key, agent_uuid, display_agent_id=agent_id)
     except Exception as e:
         logger.debug(f"[IDENTITY_RECOVERY] Redis rebind failed (non-fatal): {e}")
     try:
         db = get_db()
         identity = await db.get_identity(agent_uuid)
         if identity:
-            await db.create_session(
-                session_id=session_key,
-                identity_id=identity.identity_id,
-                expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
-                client_type="mcp",
-                client_info={
+            _rebind_info = attach_oauth_bind_ip_ua(
+                _rebind_key,
+                {
                     "agent_uuid": agent_uuid,
                     "rebound_from_recovery": recovery_via,
                 },
             )
+            _rebind_created = await db.create_session(
+                session_id=_rebind_key,
+                identity_id=identity.identity_id,
+                expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
+                client_type="mcp",
+                client_info=_rebind_info,
+            )
+            if not _rebind_created:
+                await maybe_refresh_oauth_bind_ip_ua(
+                    db, _rebind_key, identity.identity_id, _rebind_info
+                )
     except Exception as e:
         logger.debug(f"[IDENTITY_RECOVERY] PG session rebind failed (non-fatal): {e}")
 
@@ -1385,7 +1474,40 @@ async def resolve_session_identity(
 
     # If force_new is requested, skip lookup paths and go straight to creation
 
-    if not force_new:
+    _skip_path12_for_oauth = oauth_bare_key_disallowed(session_key)
+    if not force_new and _skip_path12_for_oauth and resume and not token_agent_uuid:
+        # Bare oauth:<client_id> identifies an application/connector, never a
+        # per-chat session. Under strict identity, refuse resuming any legacy
+        # bare oauth:* Redis/PG row without touching its TTL.
+        logger.info(
+            "[OAUTH_RESUME_REFUSED] refusing bare oauth:<client_id> resume "
+            "under strict identity"
+        )
+        _audit_session_resolve_miss(
+            session_key=session_key,
+            reason="oauth_shared_principal_non_resumable",
+            resume=resume,
+            force_new=force_new,
+            token_agent_uuid=token_agent_uuid,
+            client_hint=client_hint,
+            model_type=model_type,
+        )
+        return {
+            "resume_failed": True,
+            "error": "session_resolve_miss",
+            "reason": "oauth_shared_principal_non_resumable",
+            "session_key": session_key,
+            "message": (
+                "OAuth client credentials identify a shared connector, not a "
+                "resumable session. Pass your client_session_id or call "
+                "start_session(force_new=true)."
+            ),
+        }
+
+    # Even when token_agent_uuid is present (e.g. an expired token in log mode),
+    # never enter PATH 1 or PATH 2 on a disallowed bare oauth:<client_id> key;
+    # fall straight through to PATH 2.8 token rebind.
+    if not force_new and not _skip_path12_for_oauth:
 
         # PATH 1: Redis cache (fast path)
 
@@ -1546,10 +1668,11 @@ async def resolve_session_identity(
 
 
             session = await db.get_session(session_key)
+            _session_resumable = _pg_session_is_resumable(session)
 
             # PATH 2 fail-closed (S21-a, 2026-04-27): when caller asked to
-            # resume but PG has no session row, return MISS instead of
-            # falling through to PATH 3 and silently minting a ghost. Per
+            # resume but PG has no active, unexpired session row, return MISS
+            # instead of falling through to PATH 3 and silently minting a ghost. Per
             # identity.md design principle (KG 2026-04-06T02:34:27.323998):
             # "resolve to existing identity or fail explicitly, never
             # silently create a fork." Without this guard, every explicit-
@@ -1561,9 +1684,9 @@ async def resolve_session_identity(
             # to PATH 2.8's token-rebind / substrate-anchored gate below.
             # Failing closed here would short-circuit substrate UDS-only
             # rejection and the legitimate token-rebind recovery path.
-            if resume and not (session and session.agent_id) and not token_agent_uuid:
+            if resume and not _session_resumable and not token_agent_uuid:
                 logger.info(
-                    "[PATH2_RESUME_MISS] no PG session row; refusing silent "
+                    "[PATH2_RESUME_MISS] no active unexpired PG session row; refusing silent "
                     "PATH 3 fall-through (S21-a)",
                 )
                 _audit_session_resolve_miss(
@@ -1587,7 +1710,7 @@ async def resolve_session_identity(
                     ),
                 }
 
-            if session and session.agent_id and resume:
+            if _session_resumable and resume:
 
                 agent_uuid, agent_id = await _decode_stored_identity(session.agent_id)
 
@@ -1601,49 +1724,81 @@ async def resolve_session_identity(
                 if _sub_reject is not None:
                     return _sub_reject
 
-                label = await _get_agent_label(agent_uuid)
+                if session_key.startswith("oauth:"):
+                    _session_info = getattr(session, "client_info", None)
+                    _session_fp = (
+                        _session_info.get("bind_ip_ua")
+                        if isinstance(_session_info, dict)
+                        else None
+                    )
+                    _session_ts = (
+                        _session_info.get("bind_ip_ua_at")
+                        if isinstance(_session_info, dict)
+                        else None
+                    ) or getattr(session, "created_at", None)
+                    _mirror_fp = None
+                    _mirror_ts = None
+                    try:
+                        _pg_binding = await db.get_session_binding(session_key)
+                        if _pg_binding and str(_pg_binding.get("agent_uuid")) == agent_uuid:
+                            _mirror_fp = _pg_binding.get("bind_ip_ua")
+                            _mirror_ts = _pg_binding.get("bound_at")
+                    except Exception as _mb_err:
+                        logger.debug(f"[PATH2_PG_BINDING] mirror lookup skipped: {_mb_err}")
+                    _pg_bind_fp = _select_freshest_oauth_bind_fp(
+                        _session_fp, _session_ts, _mirror_fp, _mirror_ts
+                    )
+                    if _pg_bind_fp and await _fingerprint_hijack_check(
+                        session_key, _pg_bind_fp, agent_uuid,
+                        path_label="path2_pg_session",
+                    ):
+                        resume = False
+                        resume_rejected_reason = "fingerprint_mismatch"
 
-                # Check archived status
-                agent_status = await _get_agent_status(agent_uuid)
-                is_archived = agent_status == "archived"
+                if resume:
+                    label = await _get_agent_label(agent_uuid)
 
-                # Soft trajectory verification (v2.8)
-                traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "postgres")
+                    # Check archived status
+                    agent_status = await _get_agent_status(agent_uuid)
+                    is_archived = agent_status == "archived"
 
-                # Warm Redis cache for next time (cache UUID + display agent_id)
+                    # Soft trajectory verification (v2.8)
+                    traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "postgres")
 
-                # This also resets the TTL to 24h (sliding window)
+                    # Warm Redis cache for next time (cache UUID + display agent_id)
 
-                await _cache_session(
-                    session_key, agent_uuid, display_agent_id=agent_id,
-                    trajectory_required=traj_result.get("checked", False),
-                )
+                    # This also resets the TTL to 24h (sliding window)
 
-
-
-                # Update DB last_active (non-blocking best effort)
-
-                try:
-
-                    await db.update_session_activity(session_key)
-
-                except Exception:
-
-                    pass
+                    await _cache_session(
+                        session_key, agent_uuid, display_agent_id=agent_id,
+                        trajectory_required=traj_result.get("checked", False),
+                    )
 
 
 
-                return _resumed_identity_result(
-                    agent_id=agent_id,
-                    agent_uuid=agent_uuid,
-                    label=label,
-                    persisted=True,  # Found in PostgreSQL = persisted
-                    is_archived=is_archived,
-                    agent_status=agent_status,
-                    source="postgres",
-                    traj_result=traj_result,
-                    session_key=session_key,
-                )
+                    # Update DB last_active (non-blocking best effort)
+
+                    try:
+
+                        await db.update_session_activity(session_key)
+
+                    except Exception:
+
+                        pass
+
+
+
+                    return _resumed_identity_result(
+                        agent_id=agent_id,
+                        agent_uuid=agent_uuid,
+                        label=label,
+                        persisted=True,  # Found in PostgreSQL = persisted
+                        is_archived=is_archived,
+                        agent_status=agent_status,
+                        source="postgres",
+                        traj_result=traj_result,
+                        session_key=session_key,
+                    )
 
         except Exception as e:
 
@@ -1764,8 +1919,11 @@ async def resolve_session_identity(
                     from .stable_session import verifies_for as _csid_verifies
 
                     _bind_key = not (
-                        _csid_kind(session_key) == "keyed"
-                        and not _csid_verifies(session_key, token_agent_uuid)
+                        (
+                            _csid_kind(session_key) == "keyed"
+                            and not _csid_verifies(session_key, token_agent_uuid)
+                        )
+                        or oauth_bare_key_disallowed(session_key)
                     )
                     if _bind_key:
                         await _cache_session(session_key, token_agent_uuid, display_agent_id=agent_id)
@@ -1773,13 +1931,21 @@ async def resolve_session_identity(
                         db = get_db()
                         identity = await db.get_identity(token_agent_uuid) if _bind_key else None
                         if identity:
-                            await db.create_session(
+                            _tok_info = attach_oauth_bind_ip_ua(
+                                session_key,
+                                {"agent_uuid": token_agent_uuid, "rebound_from_token": True},
+                            )
+                            _tok_created = await db.create_session(
                                 session_id=session_key,
                                 identity_id=identity.identity_id,
                                 expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                                 client_type="mcp",
-                                client_info={"agent_uuid": token_agent_uuid, "rebound_from_token": True},
+                                client_info=_tok_info,
                             )
+                            if not _tok_created:
+                                await maybe_refresh_oauth_bind_ip_ua(
+                                    db, session_key, identity.identity_id, _tok_info
+                                )
                     except Exception as e:
                         logger.debug(f"[TOKEN_REBIND] PG session rebind failed (non-fatal): {e}")
 
@@ -2032,13 +2198,14 @@ async def resolve_session_identity(
                     _existing_pg_sess = await db.get_session(session_key)
                     _existing_pg_owner = (
                         getattr(_existing_pg_sess, "agent_id", None)
-                        if _existing_pg_sess
+                        if _pg_session_is_resumable(_existing_pg_sess)
                         else None
                     )
                     if _existing_pg_owner and _existing_pg_owner != agent_uuid:
                         _pg_mint_conflict = True
                 except Exception:
-                    pass
+                    if isinstance(session_key, str) and session_key.startswith("oauth:"):
+                        _pg_mint_conflict = True
             from ..context import (
                 get_csid_injected_source,
                 get_csid_transport_injected,
@@ -2056,7 +2223,12 @@ async def resolve_session_identity(
                 _res_source == "pinned_onboard_session"
                 and bool(getattr(_res_signals, "oauth_client_id", None))
             )
-            _bind_mint_key = not (_foreign_stable_mint or _pg_mint_conflict or _mem_mint_conflict)
+            _bind_mint_key = not (
+                _foreign_stable_mint
+                or _pg_mint_conflict
+                or _mem_mint_conflict
+                or oauth_bare_key_disallowed(session_key)
+            )
             _persist_mint_key = (
                 session_key
                 if _bind_mint_key
@@ -2073,7 +2245,10 @@ async def resolve_session_identity(
                     identity_id=identity.identity_id,
                     expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                     client_type="mcp",
-                    client_info={"agent_uuid": agent_uuid, "agent_id": agent_id}
+                    client_info=attach_oauth_bind_ip_ua(
+                        _persist_mint_key,
+                        {"agent_uuid": agent_uuid, "agent_id": agent_id},
+                    ),
                 )
 
             # Cache in Redis (session -> UUID + display agent_id).
@@ -2116,9 +2291,12 @@ async def resolve_session_identity(
     # Lazy creation: just cache in Redis, don't write to PostgreSQL.
     # mint_guard=True: PATH 3 lazy mint must not silently overwrite an
     # existing live binding for the same session_key (S21-a). When session_key
-    # is another agent's stable id or already owned by another agent in PG/cache,
-    # cache under the new agent's own stable id through _cache_session (recording
-    # the bind fingerprint) so ensure_agent_persisted finds it (#2707).
+    # is another agent's stable id, a disallowed bare oauth:* key, a bare
+    # oauth:* key already owned by another agent in PG (so a non-strict retry
+    # after Redis eviction cannot overwrite the PG owner's shared key), or
+    # already owned in memory/Redis, cache under the new agent's own stable id
+    # through _cache_session (recording the bind fingerprint) so
+    # ensure_agent_persisted finds it (#2707).
     from .stable_session import classify as _csid_kind
     from .stable_session import verifies_for as _csid_verifies
     from .shared import make_client_session_id, _session_identities
@@ -2131,7 +2309,36 @@ async def resolve_session_identity(
             and session_key != f"agent-{str(agent_uuid).lower()[:12]}"
         )
     )
-    _lazy_cache_key = _own_lazy_key if _foreign_stable_session else session_key
+    _pg_lazy_conflict = False
+    if (
+        not _foreign_stable_session
+        and not oauth_bare_key_disallowed(session_key)
+        and isinstance(session_key, str)
+        and session_key.startswith("oauth:")
+    ):
+        try:
+            _existing_pg_sess = await get_db().get_session(session_key)
+            _existing_pg_owner = (
+                getattr(_existing_pg_sess, "agent_id", None)
+                if _pg_session_is_resumable(_existing_pg_sess)
+                else None
+            )
+            if _existing_pg_owner and _existing_pg_owner != agent_uuid:
+                _pg_lazy_conflict = True
+        except Exception:
+            # Fail closed when PostgreSQL ownership cannot be verified so a
+            # lazy retry cannot claim a shared bare oauth:* slot over an
+            # unseen PG owner after Redis eviction.
+            _pg_lazy_conflict = True
+    _lazy_cache_key = (
+        _own_lazy_key
+        if (
+            _foreign_stable_session
+            or oauth_bare_key_disallowed(session_key)
+            or _pg_lazy_conflict
+        )
+        else session_key
+    )
     await _cache_session(
         _lazy_cache_key, agent_uuid, display_agent_id=agent_id, label=label,
         spawn_reason=spawn_reason,

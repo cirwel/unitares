@@ -73,8 +73,8 @@ search_shared_memory(query="description of what you're looking for", tags=["rele
   or `created_after`/`created_before` (ISO 8601) for newest-first reads, or
   `recency_half_life_days` to weight relevance by age.
 - **Verify before relying**: before treating a finding as an operating rule,
-  open its full `details`, inspect `superseded_by` and `resolution_notes`, and
-  check canonical evidence. A summary or recent timestamp is not verification.
+  open its full `details`, inspect `superseded_by`, `corrected_by` (open
+  that newer entry too) and `resolution_notes`, and check canonical evidence. A summary or recent timestamp is not verification.
 
 When a search returns `more_results`, `archived_cold_fallback`, `imported_omitted`,
 `resolution_notes` offsets, or `staleness_warning`, read

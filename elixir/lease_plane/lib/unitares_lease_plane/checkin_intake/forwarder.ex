@@ -20,6 +20,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       is followed by a receipt lookup. If the check-in turns out to have
       been accepted, it is recorded as delivered. If the lookup cannot be
       made, the item is retried, not refused.
+    * **The same refusal for both** (an expired session, for one) is
+      tried `:max_refusals` times, not `:max_attempts`: a wrong proof reads
+      the same as a short outage of the session store, so it gets about a
+      minute, and then the item is parked under that reason and the queue
+      moves on. Sending the report again rescues it (`Journal.append/3`).
+    * **"Not found" can come too early.** After an attempt that got no
+      answer or one that is retried, and after a restart, the server may
+      still be working on the check-in. Until `:unanswered_ms` has passed,
+      "not found" is retried.
     * **Assessment is tracked apart from acceptance.** An accepted
       check-in whose assessment is not known to have finished is settled
       as `:accepted_unassessed`.
@@ -47,6 +56,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
   @default_base_backoff_ms 500
   @default_max_backoff_ms 60_000
   @default_max_attempts 20
+  @default_max_refusals 8
+  # The Python handler's 60 s limit and a margin.
+  @default_unanswered_ms 70_000
   # Above the Python handler's own 60 s limit, so that its answer about a
   # slow check-in is heard before the attempt is given up.
   @default_attempt_timeout_ms 90_000
@@ -60,7 +72,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   Required: `:journal`, `:deliver`, `:lookup`. Optional: `:name`,
   `:max_concurrency`, `:base_backoff_ms`, `:max_backoff_ms`,
-  `:max_attempts`, `:attempt_timeout_ms`, `:settle_timeout_ms`, and `:observer`, a pid that is sent
+  `:max_attempts`, `:max_refusals`, `:unanswered_ms`, `:attempt_timeout_ms`,
+  `:settle_timeout_ms`, and `:observer`, a pid that is sent
   `{:checkin_intake_settled, id, outcome}` after each settlement is
   stored.
   """
@@ -92,6 +105,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       base_backoff_ms: Keyword.get(opts, :base_backoff_ms, @default_base_backoff_ms),
       max_backoff_ms: Keyword.get(opts, :max_backoff_ms, @default_max_backoff_ms),
       max_attempts: Keyword.get(opts, :max_attempts, @default_max_attempts),
+      max_refusals: Keyword.get(opts, :max_refusals, @default_max_refusals),
+      unanswered_ms: Keyword.get(opts, :unanswered_ms, @default_unanswered_ms),
       attempt_timeout_ms: Keyword.get(opts, :attempt_timeout_ms, @default_attempt_timeout_ms),
       settle_timeout_ms: Keyword.get(opts, :settle_timeout_ms, @default_settle_timeout_ms),
       journal_pid: nil,
@@ -108,6 +123,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
       waiting: MapSet.new(),
       # queue key => attempts made on its head item
       attempts: %{},
+      # queue key => times its head item and the lookup for it were refused alike
+      refusals: %{},
+      # queue key => time until which an unanswered attempt on its head item
+      # may still be accepted
+      open_until: %{},
       # attempt pid => %{timer:, key:, phase:, verdict:}
       in_flight: %{},
       # queue key => an outcome the journal has not yet stored
@@ -125,7 +145,10 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
          true <- Process.link(pid),
          {:ok, held} <- subscribe(journal) do
       state = %{state | journal_pid: pid}
-      {:ok, held |> Enum.reduce(state, &enqueue(&2, &1)) |> schedule()}
+      state = Enum.reduce(held, state, &enqueue(&2, &1))
+      # An earlier forwarder may have been delivering any of the heads.
+      state = state.queues |> Map.keys() |> Enum.reduce(state, &unsettled(&2, &1))
+      {:ok, schedule(state)}
     else
       nil ->
         {:stop, {:journal_unavailable, :not_running}}
@@ -343,7 +366,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
         settle(state, key, delivered_outcome(checkpoint_id, assessment))
 
       {:retry, reason} ->
-        retry(state, key, reason)
+        state |> unsettled(key) |> retry(key, reason)
 
       {tag, _detail} = verdict when tag in [:final, :park] ->
         # Not the last word: the check-in may have been accepted on an
@@ -358,7 +381,9 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
         settle(state, key, delivered_outcome(checkpoint_id, assessment))
 
       :not_found ->
-        settle(state, key, refusal_outcome(verdict))
+        if may_still_be_accepted?(state, key),
+          do: retry(state, key, "not_found_too_early"),
+          else: settle(state, key, refusal_outcome(verdict))
 
       :conflict ->
         settle(state, key, {:refused, "CHECKPOINT_KEY_CONFLICT"})
@@ -369,6 +394,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
         # item is kept, since an earlier acceptance is not ruled out.
         {_tag, reason} = verdict
         settle(state, key, {:parked, reason})
+
+      {:error, {:lookup_refused_first, reason}} when verdict == {:park, reason} ->
+        refusals = Map.get(state.refusals, key, 0) + 1
+
+        # Parked, not refused: an earlier acceptance is not ruled out.
+        if refusals >= state.max_refusals,
+          do: settle(state, key, {:parked, reason}),
+          else: retry(%{state | refusals: Map.put(state.refusals, key, refusals)}, key, reason)
 
       other ->
         # The lookup could not be made, so nothing is known. Try the
@@ -393,6 +426,23 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
 
   defp refusal_outcome({:final, code}), do: {:refused, code}
   defp refusal_outcome({:park, reason}), do: {:parked, reason}
+
+  # The head item's last attempt did not say what became of it, so the
+  # server may yet accept it. That is no answer at all, and also every
+  # answer that is retried: a timeout the server reports ends its wait, not
+  # the write behind it. Some of those do rule a write out; counting them
+  # too only makes a later refusal wait.
+  defp unsettled(state, key),
+    do: %{state | open_until: Map.put(state.open_until, key, now_ms() + state.unanswered_ms)}
+
+  defp may_still_be_accepted?(state, key) do
+    case Map.fetch(state.open_until, key) do
+      {:ok, open_until} -> now_ms() < open_until
+      :error -> false
+    end
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
   defp retry(state, key, reason) do
     attempts = Map.get(state.attempts, key, 0) + 1
@@ -451,6 +501,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Forwarder do
           | known: MapSet.delete(state.known, item.ordinal),
             busy: MapSet.delete(state.busy, key),
             attempts: Map.delete(state.attempts, key),
+            refusals: Map.delete(state.refusals, key),
+            open_until: Map.delete(state.open_until, key),
             unsettled: Map.delete(state.unsettled, key),
             settled: Map.update(state.settled, tag, 1, &(&1 + 1))
         }

@@ -26,11 +26,11 @@ class SessionMixin:
         client_info: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """
-        Create a new session row.
+        Create a new session row (or reclaim an ended/expired row for the same session_id).
 
-        Returns True only when a new session is inserted. If the session_id
-        already exists, this method returns False and does not mutate existing
-        session state.
+        Returns True when a row is inserted or an inactive/expired row is
+        reclaimed. If an active, unexpired row for ``session_id`` already
+        exists, returns False without mutating it.
         """
         async with self.acquire() as conn:
             try:
@@ -38,11 +38,50 @@ class SessionMixin:
                     """
                     INSERT INTO core.sessions (session_id, identity_id, expires_at, client_type, client_info)
                     VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT (session_id) DO NOTHING
+                    ON CONFLICT (session_id) DO UPDATE
+                    SET identity_id = EXCLUDED.identity_id,
+                        created_at = now(),
+                        last_active = now(),
+                        expires_at = EXCLUDED.expires_at,
+                        client_type = EXCLUDED.client_type,
+                        client_info = EXCLUDED.client_info,
+                        is_active = TRUE
+                    WHERE core.sessions.is_active = FALSE
+                       OR core.sessions.expires_at <= now()
                     """,
                     session_id, identity_id, expires_at, client_type, json.dumps(client_info or {}),
                 )
                 return "INSERT 0 1" in result
+            except Exception:
+                return False
+
+    async def refresh_session_bind_fingerprint(
+        self,
+        session_id: str,
+        identity_id: int,
+        bind_ip_ua: str,
+    ) -> bool:
+        """Refresh ``client_info.bind_ip_ua`` (and its UTC timestamp) on an
+        active same-identity session row."""
+        async with self.acquire() as conn:
+            try:
+                result = await conn.execute(
+                    """
+                    UPDATE core.sessions
+                    SET client_info = COALESCE(client_info, '{}'::jsonb)
+                        || jsonb_build_object(
+                            'bind_ip_ua', $3::text,
+                            'bind_ip_ua_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"')
+                        )
+                    WHERE session_id = $1
+                      AND identity_id = $2
+                      AND is_active = TRUE
+                    """,
+                    session_id,
+                    identity_id,
+                    bind_ip_ua,
+                )
+                return "UPDATE 1" in result
             except Exception:
                 return False
 
@@ -209,6 +248,7 @@ class SessionMixin:
                 api_key_hash        = EXCLUDED.api_key_hash,
                 spawn_reason        = COALESCE(EXCLUDED.spawn_reason, core.session_bindings.spawn_reason),
                 bind_ip_ua          = COALESCE(EXCLUDED.bind_ip_ua, core.session_bindings.bind_ip_ua),
+                bound_at            = CASE WHEN EXCLUDED.bind_ip_ua IS NOT NULL THEN now() ELSE core.session_bindings.bound_at END,
                 trajectory_required = EXCLUDED.trajectory_required,
                 bind_count          = core.session_bindings.bind_count + 1,
                 expires_at          = EXCLUDED.expires_at
@@ -261,7 +301,8 @@ class SessionMixin:
             result = await conn.execute(
                 """
                 UPDATE core.session_bindings
-                SET bind_ip_ua = $3
+                SET bind_ip_ua = $3,
+                    bound_at = now()
                 WHERE session_key = $1 AND agent_uuid = $2
                   AND bind_ip_ua IS DISTINCT FROM $3
                 """,
