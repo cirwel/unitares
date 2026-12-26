@@ -216,8 +216,8 @@ def make_wrappers(mcp_tools: dict, identity: "IdentityConfig", session: "Session
 
     @tool
     def check_health() -> str:
-        """Check UNITARES governance system health, database, and uptime."""
-        return mcp_tools["health_check"](lite="true")
+        """Read public health status. After registration, include database and other component checks."""
+        return mcp_tools["health_check"](**session.bind(lite="true"))
 
     @tool
     def register_agent(name: str) -> str:

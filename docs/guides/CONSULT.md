@@ -49,7 +49,7 @@ have the agent make the call:
 
 What to expect:
 
-- **The other model sees only what you paste.** It cannot open your files, so
+- **The other model is given only what you paste.** It is not given your files, so
   put the diff or the text in `brief` (up to 32,000 characters).
 - **Your text stays on local models unless the call says otherwise.** An outside
   model is used only with `privacy="cloud_allowed"`.

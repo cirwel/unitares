@@ -1141,10 +1141,8 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
         # The schema default (DescribeToolParams.lite=False, the advertised
         # contract) decides on every validated Python route; this matches it
         # for in-process callers, which pass lite explicitly for the short
-        # form. Exception: with WAVE_3A_DESCRIBE_TOOL_ON_BEAM on, the wrappers
-        # hand raw arguments to BEAM, whose Wave 3a probe passes lite=True, so
-        # an unqualified call is served short there (pre-existing; the
-        # probe's pinned parity bytes depend on it).
+        # form. Only explicit, unfiltered lite reads can use the Wave 3a
+        # probe. The default and action-specific views run here.
         lite = arguments.get("lite", False)
 
         from ..tool_stability import (

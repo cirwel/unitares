@@ -256,6 +256,43 @@ class TestSearchKnowledgeGraph:
         mock_graph.get_superseded_by.assert_not_awaited()  # no superseded ids -> no AGE read
 
     @pytest.mark.asyncio
+    async def test_open_row_names_the_entries_that_correct_it(self, patch_common):
+        """A partly corrected entry stays open, so only corrected_by tells a
+        reader that part of it changed. A failed lookup never breaks search."""
+        mock_mcp_server, mock_graph = patch_common
+        from src.mcp_handlers.knowledge.handlers import (
+            handle_get_discovery_details,
+            handle_search_knowledge_graph,
+        )
+
+        rows = [make_discovery(id="part-1", summary="ruling"),
+                make_discovery(id="ok-1", summary="ruling two"),
+                make_discovery(id="old-1", summary="ruling three", status="superseded")]
+        mock_graph.full_text_search = AsyncMock(return_value=rows)
+        if hasattr(mock_graph, "semantic_search"):
+            del mock_graph.semantic_search
+        mock_graph.get_superseded_by = AsyncMock(return_value={"old-1": ["new-1"]})
+        mock_graph.get_corrected_by = AsyncMock(return_value={"part-1": ["fix-2", "fix-1"]})
+
+        data = parse_result(await handle_search_knowledge_graph({"query": "ruling"}))
+        found = {d["id"]: d for d in data["discoveries"]}
+        assert found["part-1"]["corrected_by"] == ["fix-2", "fix-1"]
+        assert "corrected_by" not in found["ok-1"]
+        assert "corrected_by" not in found["old-1"]
+        assert "old-1" not in mock_graph.get_corrected_by.await_args.args[0]
+
+        mock_graph.get_discovery = AsyncMock(return_value=rows[0])
+        for mode in ("full", "lean"):
+            data = parse_result(await handle_get_discovery_details(
+                {"discovery_id": "part-1", "response_mode": mode}))
+            assert data["discovery"]["corrected_by"] == ["fix-2", "fix-1"], mode
+
+        mock_graph.get_corrected_by = AsyncMock(side_effect=RuntimeError("db down"))
+        data = parse_result(await handle_search_knowledge_graph({"query": "ruling"}))
+        assert data["success"] is True
+        assert all("corrected_by" not in d for d in data["discoveries"])
+
+    @pytest.mark.asyncio
     async def test_details_names_the_successor_of_a_superseded_discovery(self, patch_common):
         """details is the digest's open_one route, so a superseded record has
         to say what replaced it there too, not only in a full-mode search."""
@@ -1314,6 +1351,23 @@ class TestFriendlySearchDigest:
         assert "superseded_warning" not in old  # status + successor say it
         assert _wire_bytes(env) <= 3_000
         _assert_attribution_whole(env, rows)
+
+    @pytest.mark.asyncio
+    async def test_corrected_rows_name_the_newest_correction(self, patch_common):
+        """In the digests and in the one-line rows after them."""
+        mock_mcp_server, mock_graph = patch_common
+        rows = [_live_row(i) for i in range(5)]
+        newest = "2026-12-22T21:56:00.000001+00:00"
+        mock_graph.get_corrected_by = AsyncMock(
+            return_value={rows[0].id: [newest, "older"], rows[4].id: [newest]})
+
+        env = await _friendly_search(mock_graph, rows)
+
+        shown = {d["discovery_id"]: d for d in env["memory_suggestions"] + env["more_results"]}
+        assert {i for i, d in shown.items() if "corrected_by" in d} == {rows[0].id, rows[4].id}
+        assert shown[rows[0].id]["corrected_by"] == newest
+        assert shown[rows[4].id]["corrected_by"] == newest
+        _assert_attribution_whole(env, rows[:3])
 
     @pytest.mark.asyncio
     async def test_stale_rows_carry_last_activity_days_and_one_note(self, patch_common):

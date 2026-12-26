@@ -526,3 +526,41 @@ the mildest dose clears `δ = 0.01` in `onset 30–34`, selected the isolated
 per minute`), and updated §7's Arm (a) forecast rationale under §6 CRN to
 Criterion 5 Bland–Altman reliability. At that time the protocol remained in draft pending
 operator approval of §7 and [`eisv-s-prediction-v1.md`](eisv-s-prediction-v1.md).
+
+## Amendment 2026-12-24: eighth reconstruction flag (`CI1`)
+
+Status: proposed 2026-12-24 by an agent; effective at merge. The operator's words
+were "proceed", given on 2026-12-24 after this amendment was named as the part
+reserved to the operator (UNITARES KG `2026-12-24T11:04:39.928575+00:00`). This section amends which flags the harness pins to
+reconstruct `RK1`. It does not change any arm, condition, prediction,
+threshold, seed, window or the deciding standard in §7, and it does not reopen
+the signed-off v1 result. Nothing earlier in this document is deleted; the
+sections above stand as the record of what was registered and when.
+
+**Why.** §3 pins the seven switches that were default-on after `d2b3fac3d`
+when this protocol was registered. Era `CI1` adds an eighth,
+`UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT` (default `1`), which keeps a
+caller-stated confidence out of the estimator. Left unpinned, the harness no
+longer reconstructs `RK1`: the comparable digest of the preservation
+trajectories reads `88441509d99fcd00...` in place of the pinned
+`7ee365b8922bfada...`, and the harness refuses to run.
+
+**What changes.** Wherever §3, §7 and §11 say "seven" flags, read "eight": the
+seven listed in §3 and this one.
+
+| Flag | Era | Arm (a) | Arm (b) |
+|---|---|---|---|
+| `UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT` | `CI1` | `0` | `0` |
+
+`RK1_RECONSTRUCTION_FLAGS` in `scripts/analysis/eisv_s_validation_v1.py`
+carries the eighth pin, and `assert_rk1_configuration` stops before any stream
+if it evaluates enabled. `src/confidence.py` joins the files the registration
+gate compares with the approved commit, which only makes that gate stricter.
+The flag is read in `src/confidence.py` and applied in
+`src/governance_monitor.py`, not in the S-path source files, so the S-path
+env-flag inventory is unchanged.
+
+**Check.** With the eight pins, the comparable digest is again
+`7ee365b8922bfadafd276b410ec8badb842ef92b5ac4f115c1430e49a0e11375`
+(`tests/test_eisv_s_validation_v1.py`). The pinned commit, the golden digest
+`a3049d60caa89731...` and both registered prediction sets are unchanged.

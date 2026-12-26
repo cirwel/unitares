@@ -113,10 +113,11 @@ unauthenticated Redis, or a missing MCP bearer.
 ### Health information
 
 `/health`, `/health/live`, and `/health/ready` are intentionally shallow and
-public. The `health_check` tool and `/health/deep` include component diagnostics
-and the `insecure_defaults` check; `/health/deep` is gated by the normal REST
-policy, which may admit trusted-network callers without an explicit credential
-in local posture.
+public. The `health_check` tool requires diagnostic access for component
+details, including the `insecure_defaults` check. Pass your own
+`client_session_id`. The `/health/deep` route uses the normal REST policy,
+which may admit trusted-network callers without an explicit credential in
+local posture.
 
 ## Before exposing the stack beyond loopback
 
@@ -230,10 +231,11 @@ docker inspect --format '{{json .HostConfig.SecurityOpt}} {{json .HostConfig.Cap
   unitares-governance-mcp unitares-lease-plane unitares-postgres-age unitares-redis
 ```
 
-Read the `health_check` tool or gated `/health/deep` response for component
-status and `insecure_defaults`. The shallow public health routes do not expose
-those diagnostics. A host-side doctor probe of `localhost:5432` or
-`localhost:6379` can report a healthy base Compose deployment as unavailable;
+Read `health_check(client_session_id=<your client_session_id>, lite=false)`
+or the gated `/health/deep` response for component status and
+`insecure_defaults`. The shallow public health routes omit those diagnostics.
+A host-side doctor probe of `localhost:5432` or `localhost:6379` can report
+a healthy base Compose deployment as unavailable. To check the containers,
 use `docker compose ps`, or enable the admin overlay only when direct host
 database access is actually required.
 
