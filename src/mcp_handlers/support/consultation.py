@@ -1155,6 +1155,19 @@ def _recovery_for_upstream(
             "have the operator reclassify the endpoint (UNITARES_TRUSTED_NETWORKS, "
             "UNITARES_MODEL_LOCAL_HOSTS or UNITARES_MODEL_PRIVACY)."
         )
+    if failure.code in {MODEL_NOT_CONFIGURED, "MISSING_CONFIG"} and direct_runner.runs_directly():
+        # The one-command install: it has no `unitares model` command.
+        return (
+            "UNITARES ships no model and none is set up here. With one running on "
+            "this machine (Ollama on its usual port), pass model with a name that "
+            "list_inference_hosts reports for ollama:local."
+            + (
+                " To ask Claude, Codex or Antigravity instead, if the person allows an "
+                "outside model, use effort='thorough' and privacy='cloud_allowed' with a "
+                "host_id from list_inference_hosts."
+                if host_adapter_lane_configured() else ""
+            )
+        )
     if failure.code == MODEL_NOT_CONFIGURED:
         return (
             "No local model is chosen. Pass model with one that "
