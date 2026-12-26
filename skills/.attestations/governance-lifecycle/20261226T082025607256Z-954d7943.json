@@ -1,0 +1,50 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "governance-lifecycle",
+  "verified_at": "2026-12-26T08:20:25Z",
+  "verified_date": "2026-12-26",
+  "verifier": "Gemini Carbon (High) (re-checked governance-lifecycle and checkpoints-and-envelopes.md prediction_id and phase-5 evidence claims against src/mcp_handlers/updates/phases.py)",
+  "source_digests": {
+    "unitares/commands/closeout.md": "0055db80330890ec",
+    "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "3fa7fe00b64234c8",
+    "unitares/skills/governance-lifecycle/references/identity-and-recovery.md": "9048526ae6e46393",
+    "unitares/skills/governance-lifecycle/references/tools-and-envelopes.md": "34ae91433f2c51e3",
+    "unitares/src/agent_loop_detection.py": "c913e5c9071dad0a",
+    "unitares/src/agent_storage.py": "ee61e50ca043ca4e",
+    "unitares/src/checkpoints.py": "b2e7e31b7c3ee48b",
+    "unitares/src/db/mixins/checkpoint.py": "d6522fc963ebe5ad",
+    "unitares/src/db/mixins/identity.py": "7cbdbbcdde69f729",
+    "unitares/src/dialectic_reviewed_work.py": "0c670806a8acabce",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/governance_monitor.py": "9800ca744b881769",
+    "unitares/src/interface_contract.py": "32a65daa448ea3f1",
+    "unitares/src/mcp_handlers/admin/handlers.py": "7f25c489f503ad22",
+    "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
+    "unitares/src/mcp_handlers/dialectic/handlers.py": "ea9e105273100b0f",
+    "unitares/src/mcp_handlers/identity/handlers.py": "7b68eb0f7f04ba1e",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "79356bb30d072c8b",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/lifecycle/self_recovery.py": "651e0542974372ec",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "4a081dee9188c2e6",
+    "unitares/src/mcp_handlers/support/agent_auth.py": "0e05c6f5d89fc7b3",
+    "unitares/src/mcp_handlers/support/pause_ttl.py": "0b985c1dc11abdc4",
+    "unitares/src/mcp_handlers/tool_stability.py": "75119fe183b94386",
+    "unitares/src/mcp_handlers/updates/enrichments.py": "44e45d6ba2bc8f17",
+    "unitares/src/mcp_handlers/updates/phases.py": "7ccf17194f9fbcf8",
+    "unitares/src/monitor_calibration.py": "5fc4932dd6e3f598",
+    "unitares/src/outcomes.py": "7b8539bcf4527687",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/services/checkpoint_service.py": "ae38d2b0974bc7f7",
+    "unitares/src/services/update_response_service.py": "0e6c7afa3c754257",
+    "unitares/src/state_persistence.py": "2d035b23c2d48c8b",
+    "unitares/src/tool_mode_listing.py": "064c316908899aac",
+    "unitares/src/tool_modes.py": "8aece85a97377355"
+  },
+  "skill_digest": "feb9890011489767",
+  "superseded_digests": {
+    "unitares/src/mcp_handlers/updates/phases.py": [
+      "ef214750f0775536"
+    ]
+  }
+}

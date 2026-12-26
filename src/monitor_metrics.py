@@ -231,17 +231,32 @@ def get_monitor_metrics(monitor: Any, include_state: bool = True) -> Dict:
         }
     }
 
-    # Basin classification — unified across all profiles via classify_basin()
+    # Basin classification and convergence distance — unified across profiles
+    # via classify_basin(). When primary_eisv_source is behavioral, fall back
+    # per axis (E, I, S) to ODE state for never-read or stale dimensions so
+    # placeholder defaults (e.g. I=0.50) neither fabricate a "boundary" basin
+    # breach nor inflate equilibrium_distance. V stays state.V (paired with
+    # ODE coherence against BASIN_LOW_V_ABS_FLOOR).
     from config.governance_config import classify_basin
 
     profile = get_params_profile_name()
-    I = pI  # Use behavioral-preferred I for basin analysis
+
+    def _scored_or_ode(axis: str, primary_val: float, ode_val: float) -> float:
+        if primary_eisv_source == "behavioral" and beh is not None:
+            is_scored = getattr(beh, "is_scored", None)
+            if callable(is_scored) and not is_scored(axis):
+                return float(ode_val)
+        return float(primary_val)
+
+    bE = _scored_or_ode("E", pE, state.E)
+    I = _scored_or_ode("I", pI, state.I)
+    S = _scored_or_ode("S", pS, state.S)
 
     # Use risk from the metrics we just built, falling back to history
     _risk_for_basin = result.get("risk_score")
     if _risk_for_basin is None:
         _risk_for_basin = state.risk_history[-1] if state.risk_history else 0.0
-    basin = classify_basin(E=pE, I=I, S=pS, V=state.V,
+    basin = classify_basin(E=bE, I=I, S=S, V=state.V,
                            coherence=state.coherence, risk_score=_risk_for_basin)
 
     basin_warning = None
@@ -250,7 +265,6 @@ def get_monitor_metrics(monitor: Any, include_state: bool = True) -> Dict:
     elif basin == "boundary":
         basin_warning = "Near basin boundary: small shocks can shift operating regime"
 
-    S = pS  # Use behavioral-preferred S for convergence tracking
     if profile == "v41":
         I_target = 0.91
         S_target = 0.001

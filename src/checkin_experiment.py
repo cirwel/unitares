@@ -2133,7 +2133,9 @@ def build_pending_checkin_observation(ctx: Any) -> Optional[PendingCheckinObserv
     result_dict = getattr(ctx, "result", None) or {}
     evidence_status = str(result_dict.get("evidence_status") or "")
     tool_results_recorded = bool(
-        submitted_tool_results and evidence_status in {"recorded", "recorded:shadow"}
+        submitted_tool_results
+        and evidence_status
+        in {"recorded", "recorded:shadow", "recorded:partial", "recorded:shadow:partial"}
     )
     response_data = getattr(ctx, "response_data", None) or {}
     (

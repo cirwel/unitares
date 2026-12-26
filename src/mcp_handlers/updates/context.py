@@ -90,8 +90,9 @@ class UpdateContext:
     # Operator selection (UNITARES_CHECKIN_ASSESSOR), captured once per
     # check-in by the workflow; never read from the request.
     checkin_assessor: str = "eisv"
-    # Process-local prediction id the no-assessor path mints for a stated
-    # confidence, linked to the accepted checkpoint.
+    # Tactical prediction id the no-assessor path mints for a stated
+    # confidence, persisted to core.tactical_predictions and linked to the
+    # accepted checkpoint.
     checkpoint_prediction_id: str | None = None
 
     # ── Response accumulator (Phase 6) ─────────────────────────────
