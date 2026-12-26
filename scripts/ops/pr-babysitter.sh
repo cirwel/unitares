@@ -460,6 +460,7 @@ esac
 case "$MERGE_PROOF_TICK_BUDGET_SEC" in
   ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
 esac
+[ "$MERGE_PROOF_TIMEOUT_SEC" -gt "$MERGE_PROOF_TICK_BUDGET_SEC" ] && MERGE_PROOF_TIMEOUT_SEC="$MERGE_PROOF_TICK_BUDGET_SEC"
 # At most six digits (about 694 days), so the shell's integer comparison
 # below can never overflow into an error that reads as "no window", and no
 # leading zero, which jq --argjson rejects when it computes the window's end.
@@ -778,7 +779,7 @@ merge_proof_skip_strike=""  # "", "budget", or "policy"
 # 2=transient API/timeout/budget/unexpected error (never cached; Steps 0/2 defer
 # and escalate after UNREADABLE_TICKS, Step 1 disarms fail-closed while holding the slot).
 clean_base_merge_proof() {  # <pinned-sha> <head-sha>
-  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag rem call_timeout shortened=0 t0
+  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag rem call_timeout shortened=0 t0 elapsed
   local -a args
   merge_proof_skip_strike=""
   [ -f "$verifier" ] || return 1
@@ -810,12 +811,13 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
   fi
   t0=$SECONDS
   python3 "$verifier" "${args[@]}" >/dev/null || rc=$?
-  merge_proof_spent_sec=$(( merge_proof_spent_sec + SECONDS - t0 ))
+  elapsed=$(( SECONDS - t0 ))
+  merge_proof_spent_sec=$(( merge_proof_spent_sec + elapsed ))
   case "$rc" in
     0|1) ;;
     *) rc=2 ;;
   esac
-  if [ "$rc" -eq 2 ] && [ "$shortened" -eq 1 ]; then
+  if [ "$rc" -eq 2 ] && [ "$shortened" -eq 1 ] && [ "$elapsed" -ge "$call_timeout" ]; then
     merge_proof_skip_strike="budget"
     return 2
   fi
