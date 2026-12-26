@@ -7,6 +7,10 @@ observer keeps its own set, in one SQLite file, and checks it before writing.
 With ``--record-outcomes`` the same file also holds the outcome queue
 (``pending_outcomes``): graded outcomes waiting on their event's answer or on
 their own delivery. See ``outcomes.py``.
+
+Stage 2 (``github.claim_checked``) stores currently-open contradicted claims in
+``open_claims`` so closure via a later agent check-in, PR-body edit, or passing
+CI run survives observer restarts and ``/v1/timeline`` lookback rotation.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 
 class FingerprintStore:
@@ -32,6 +37,15 @@ class FingerprintStore:
             "CREATE TABLE IF NOT EXISTS pending_outcomes ("
             "key TEXT PRIMARY KEY, payload TEXT NOT NULL, accepted INTEGER NOT NULL, "
             "created_at TEXT NOT NULL)"
+        )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS open_claims ("
+            "claim_key TEXT PRIMARY KEY, repo_id TEXT NOT NULL, pr INTEGER NOT NULL, "
+            "checkin_state_id INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL)"
+        )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS settled_claims ("
+            "claim_key TEXT PRIMARY KEY, recorded_at TEXT NOT NULL)"
         )
         self._db.commit()
 
@@ -88,6 +102,54 @@ class FingerprintStore:
         ).fetchall()
         return [(key, json.loads(payload)) for key, payload in rows]
 
+    def open_claims_for_pr(self, repo_id: str, pr: int) -> dict[int, dict[str, Any]]:
+        rows = self._db.execute(
+            "SELECT checkin_state_id, payload FROM open_claims "
+            "WHERE repo_id = ? AND pr = ? ORDER BY checkin_state_id",
+            (str(repo_id), int(pr)),
+        ).fetchall()
+        return {int(state_id): json.loads(payload) for state_id, payload in rows}
+
+    def put_open_claim(
+        self,
+        claim_key: str,
+        repo_id: str,
+        pr: int,
+        checkin_state_id: int,
+        payload: dict[str, Any],
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO open_claims (claim_key, repo_id, pr, checkin_state_id, payload, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(claim_key) DO UPDATE SET payload = excluded.payload",
+            (
+                claim_key,
+                str(repo_id),
+                int(pr),
+                int(checkin_state_id),
+                json.dumps(payload, sort_keys=True),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        self._db.commit()
+
+    def drop_open_claim(self, claim_key: str) -> None:
+        self._db.execute("DELETE FROM open_claims WHERE claim_key = ?", (claim_key,))
+        self._db.commit()
+
+    def has_settled_claim(self, claim_key: str) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM settled_claims WHERE claim_key = ?", (claim_key,)
+        ).fetchone()
+        return row is not None
+
+    def put_settled_claim(self, claim_key: str) -> None:
+        self._db.execute(
+            "INSERT OR IGNORE INTO settled_claims (claim_key, recorded_at) VALUES (?, ?)",
+            (claim_key, datetime.now(timezone.utc).isoformat()),
+        )
+        self._db.commit()
+
     def count(self) -> int:
         return int(self._db.execute("SELECT COUNT(*) FROM emitted").fetchone()[0])
 
@@ -132,5 +194,51 @@ def read_only_pending(path: str | Path) -> list[tuple[str, dict, bool]]:
             "SELECT key, payload, accepted FROM pending_outcomes ORDER BY key"
         ).fetchall()
         return [(key, json.loads(payload), bool(accepted)) for key, payload, accepted in rows]
+    finally:
+        db.close()
+
+
+def read_only_open_claims(path: str | Path) -> dict[tuple[str, int], dict[int, dict[str, Any]]]:
+    """Currently-open ``claim_checked`` records in an existing store, read-only.
+
+    Returns ``{(repo_id, pr): {checkin_state_id: payload}}``; empty for a
+    missing file or a store created before Stage 2 added ``open_claims``.
+    Raises ``sqlite3.Error`` when the file is not a SQLite store.
+    """
+    path = Path(path)
+    if not path.exists():
+        return {}
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'open_claims'"
+        ).fetchone()
+        if has_table is None:
+            return {}
+        rows = db.execute(
+            "SELECT repo_id, pr, checkin_state_id, payload FROM open_claims "
+            "ORDER BY repo_id, pr, checkin_state_id"
+        ).fetchall()
+        grouped: dict[tuple[str, int], dict[int, dict[str, Any]]] = {}
+        for repo_id, pr, state_id, payload in rows:
+            grouped.setdefault((str(repo_id), int(pr)), {})[int(state_id)] = json.loads(payload)
+        return grouped
+    finally:
+        db.close()
+
+
+def read_only_settled_claims(path: str | Path) -> frozenset[str]:
+    """Settled agreeing claim keys in an existing store, read-only."""
+    path = Path(path)
+    if not path.exists():
+        return frozenset()
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settled_claims'"
+        ).fetchone()
+        if has_table is None:
+            return frozenset()
+        return frozenset(row[0] for row in db.execute("SELECT claim_key FROM settled_claims"))
     finally:
         db.close()

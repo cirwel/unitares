@@ -285,6 +285,65 @@ describe("Timeline tab", () => {
     expect(detail).toContain("100#42:ci:700:1");
   });
 
+  it("renders github.claim_checked open and closed marks neutrally without alarm classes", async () => {
+    const r = fixture(2);
+    r.events.push(
+      {
+        kind: "external",
+        ts: iso(2),
+        agent_id: uid(0),
+        event_id: "claim-open",
+        event_type: "github.claim_checked",
+        fingerprint: "100#42:claim:11:open",
+        repo: "example/repo",
+        pr: 42,
+        head_sha: "abc1234",
+        checkin_state_id: 11,
+        excerpt: "Ready to merge; tests green.",
+        ci_conclusion: "failure",
+        workflow: "Tests",
+        status: "open",
+        closed_by: null,
+        producer: "github_observer",
+      },
+      {
+        kind: "external",
+        ts: iso(1),
+        agent_id: uid(0),
+        event_id: "claim-closed",
+        event_type: "github.claim_checked",
+        fingerprint: "100#42:claim:11:closed",
+        repo: "example/repo",
+        pr: 42,
+        head_sha: "def5678",
+        checkin_state_id: 11,
+        excerpt: "Ready to merge; tests green.",
+        ci_conclusion: "failure",
+        workflow: "Tests",
+        status: "closed",
+        closed_by: "agent_checkin",
+        closing_checkin_state_id: 14,
+        producer: "github_observer",
+      }
+    );
+    const t = await mount(r);
+    const marks = [...t.rows()[0].querySelectorAll(".tl-mk.external")];
+    expect(marks).toHaveLength(2);
+    for (const m of marks) {
+      expect(m.classList.contains("bad")).toBe(false);
+      expect(m.classList.contains("pause")).toBe(false);
+      expect(m.classList.contains("guide")).toBe(false);
+    }
+    expect(marks[0].title).toContain("Claim check · PR #42 · open");
+    expect(marks[1].title).toContain("Claim check · PR #42 · closed (agent checkin)");
+    marks[1].click();
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    expect(detail).toContain("Claim check · PR #42 · closed (agent checkin)");
+    expect(detail).toContain("Ready to merge; tests green.");
+    expect(detail).toContain("agent checkin");
+    expect(detail).toContain("14");
+  });
+
   it("draws one mark per commit for its CI results and lists every one", async () => {
     const r = fixture(2);
     const ci = (i, extra) => ({
@@ -356,6 +415,7 @@ describe("Timeline tab", () => {
       for (const n of [1, 2]) r.events.push({ ...base, event_id: `f-${field}-${n}`, [field]: bad });
     }
     r.events.push({ ...base, event_id: "rev", event_type: "github.review_record", reviewer: bad, key: bad, verdict: bad, findings: bad });
+    r.events.push({ ...base, event_id: "clm", event_type: "github.claim_checked", status: bad, closed_by: bad, checkin_state_id: bad, excerpt: bad, ci_conclusion: bad });
     const t = await mount(r);
     const count = t.rows()[0].querySelectorAll(".tl-mk.external").length;
     expect(count).toBeGreaterThan(5);
