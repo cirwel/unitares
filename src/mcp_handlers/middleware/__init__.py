@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 from mcp.types import TextContent
 
 # Re-export all step functions
-from .identity_step import resolve_identity
+from .identity_step import enforce_caller_proven_identity, resolve_identity
 from .trajectory_step import verify_trajectory
 from .params_step import (
     _format_pydantic_error,
@@ -58,6 +58,7 @@ PRE_DISPATCH_STEPS = [
     unwrap_kwargs,
     strip_untrusted_dispatch_metadata,
     resolve_identity,
+    enforce_caller_proven_identity,
     verify_trajectory,
     resolve_alias,
     inject_identity,

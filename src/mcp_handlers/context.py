@@ -187,6 +187,19 @@ def update_context_agent_id(agent_id: str) -> None:
     _session_context.set({**ctx, 'agent_id': agent_id, 'agent_id_resolved': True})
 
 
+def clear_context_agent_id() -> None:
+    """Clear any resolved agent_id from the current session context.
+
+    Used when a pre-dispatch gate refuses an inferred binding so response
+    signing and audit telemetry never attribute the refusal to the inferred
+    agent.
+    """
+    ctx = _session_context.get()
+    if ctx is None:
+        return
+    _session_context.set({**ctx, 'agent_id': None, 'agent_id_resolved': False})
+
+
 def get_context_resolved_agent_id() -> Optional[str]:
     """Return the context agent_id ONLY when identity resolution wrote it.
 
@@ -287,9 +300,14 @@ def get_session_resolution_source() -> Optional[str]:
 _session_proof_origin: ContextVar[Optional[str]] = ContextVar('session_proof_origin', default=None)
 
 
-def set_session_proof_origin(origin: str) -> object:
-    """Set proof origin ('caller_asserted' | 'server_inferred') for this request."""
+def set_session_proof_origin(origin: Optional[str]) -> object:
+    """Set proof origin ('caller_asserted' | 'server_inferred' | None) for this request."""
     return _session_proof_origin.set(origin)
+
+
+def reset_session_proof_origin(token: object) -> None:
+    """Reset proof origin using token from set_session_proof_origin."""
+    _session_proof_origin.reset(token)
 
 
 def get_session_proof_origin() -> Optional[str]:
@@ -307,6 +325,11 @@ _credential_proof_uuid: ContextVar[Optional[str]] = ContextVar('credential_proof
 
 def set_credential_proof_uuid(agent_uuid: Optional[str]) -> object:
     return _credential_proof_uuid.set(agent_uuid)
+
+
+def reset_credential_proof_uuid(token: object) -> None:
+    """Reset credential proof UUID using token from set_credential_proof_uuid."""
+    _credential_proof_uuid.reset(token)
 
 
 def get_credential_proof_uuid() -> Optional[str]:
@@ -333,6 +356,11 @@ def mark_continuity_token_invalid() -> object:
 def clear_continuity_token_invalid() -> object:
     """Clear the invalid-token flag (call at request entry)."""
     return _continuity_token_invalid.set(False)
+
+
+def reset_continuity_token_invalid(token: object) -> None:
+    """Restore the invalid-token flag using token from mark/clear."""
+    _continuity_token_invalid.reset(token)
 
 
 def get_continuity_token_invalid() -> bool:
@@ -415,6 +443,11 @@ _unbound_resolution: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
 def set_unbound_resolution(result: Optional[Dict[str, Any]]) -> object:
     """Record why this call's identity resolution bound nothing (None: none ran)."""
     return _unbound_resolution.set(result)
+
+
+def reset_unbound_resolution(token: object) -> None:
+    """Restore the previous unbound-resolution record."""
+    _unbound_resolution.reset(token)
 
 
 def get_unbound_resolution() -> Optional[Dict[str, Any]]:

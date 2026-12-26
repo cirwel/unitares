@@ -1787,10 +1787,19 @@ async def resolve_session_identity(
                         f"[TOKEN_REBIND] Rebound {token_agent_uuid[:8]}... via direct agent lookup "
                         f"(session binding had expired)"
                     )
-                    # A verified token named this agent: proof for credential issuance.
+                    # A verified token named this agent: proof for credential
+                    # issuance and for caller-proven write gates on both MCP
+                    # and REST (the underlying session key may have been
+                    # server-inferred before PATH 2.8 token_rebind took over).
                     try:
-                        from ..context import set_credential_proof_uuid
+                        from ..context import (
+                            set_credential_proof_uuid,
+                            set_session_proof_origin,
+                            set_session_resolution_source,
+                        )
                         set_credential_proof_uuid(token_agent_uuid)
+                        set_session_proof_origin("caller_asserted")
+                        set_session_resolution_source("continuity_token")
                     except Exception:
                         pass
                     return {

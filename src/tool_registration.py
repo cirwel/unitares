@@ -322,13 +322,21 @@ def get_tool_wrapper(tool_name: str):
                     # If sanitation itself unexpectedly failed, the raw kwargs
                     # are not safe for attribution.  Still emit an anonymous
                     # error row rather than trusting a forged handoff.
-                    agent_id = (
-                        resolve_dispatch_bound_agent_id(kwargs)
-                        if dispatch_metadata_sanitized
-                        else None
-                    )
-                    if result is not None:
-                        agent_id = resolve_minted_agent_id(tool_name, agent_id, result)
+                    from src.mcp_handlers.context import get_session_proof_origin
+
+                    if (
+                        error_type == "identity_required"
+                        and get_session_proof_origin() == "server_inferred"
+                    ):
+                        agent_id = None
+                    else:
+                        agent_id = (
+                            resolve_dispatch_bound_agent_id(kwargs)
+                            if dispatch_metadata_sanitized
+                            else None
+                        )
+                        if result is not None:
+                            agent_id = resolve_minted_agent_id(tool_name, agent_id, result)
                     record_tool_usage(
                         tool_name=tool_name,
                         agent_id=agent_id,

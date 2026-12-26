@@ -202,13 +202,14 @@ STOP_PATHS: tuple[StopPath, ...] = (
     StopPath(
         name="Strict identity",
         trigger=(
-            "A write whose identity the server inferred (transport "
-            "fingerprint, pin, injected session id) instead of the caller "
-            "proving it; an auto-mint path; or, on a check-in, an unreadable "
-            "agent registry. On by default; `STRICT_IDENTITY_REQUIRED` set to "
-            "0, false, no or off turns it off."
+            "A required tool call whose identity the server inferred "
+            "(transport fingerprint, pin, injected session id) instead of the "
+            "caller proving it; an auto-mint path; or, on a check-in, an "
+            "unreadable agent registry. On by default; "
+            "`STRICT_IDENTITY_REQUIRED` set to 0, false, no or off turns it "
+            "off."
         ),
-        stops="That write, or the auto-mint. Reads are not affected.",
+        stops="That call, or the auto-mint. Pre-onboard reads are not affected.",
         under_observe="Enforced.",
         under_enforce="Enforced.",
         way_out=(
@@ -218,7 +219,10 @@ STOP_PATHS: tuple[StopPath, ...] = (
         symbols=(
             "src.mcp_handlers.identity_bootstrap:is_strict_identity_required",
             "src.mcp_handlers.identity_bootstrap:inferred_binding_refusal_payload",
+            "src.mcp_handlers.identity_bootstrap:inferred_binding_gate_refusal",
             "src.mcp_handlers.identity_bootstrap:is_exempt_from_caller_proof",
+            "src.mcp_handlers.middleware.identity_step:enforce_caller_proven_identity",
+            "src.services.http_tool_service:_inferred_binding_refusal_or_none",
         ),
     ),
     StopPath(

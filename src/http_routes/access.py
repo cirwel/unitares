@@ -821,9 +821,23 @@ async def _bind_explicit_http_agent(arguments: dict) -> str | None:
         # identity_required refusal.
         return None
 
-    from src.mcp_handlers.context import update_context_agent_id
+    from src.mcp_handlers.context import (
+        get_csid_injected_source,
+        set_credential_proof_uuid,
+        set_session_proof_origin,
+        set_session_resolution_source,
+        update_context_agent_id,
+    )
 
     update_context_agent_id(explicit_agent_id)
+    set_session_proof_origin("caller_asserted")
+    if corroboration == "token":
+        set_session_resolution_source("continuity_token")
+        set_credential_proof_uuid(explicit_agent_id)
+    else:
+        set_session_resolution_source(
+            get_csid_injected_source() or "explicit_client_session_id"
+        )
     return explicit_agent_id
 
 
@@ -1137,8 +1151,17 @@ async def _resolve_http_session_binding(
     # Third and last prebind path, same rule (see _preserve_explicit_target):
     # a resumed session binding identifies the caller, not the target.
     _preserve_explicit_target(arguments, agent_uuid)
-    _cache_http_resolution(consult, resolved, agent_uuid, session_key)
-    await _touch_http_session_activity(session_key, agent_uuid)
+    # Do not extend sticky cache or PG session TTL on a strict server-inferred
+    # binding that is about to face the centralized caller-proof gate.
+    from src.mcp_handlers.context import get_session_proof_origin
+    from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
+
+    if not (
+        is_strict_identity_required()
+        and get_session_proof_origin() == "server_inferred"
+    ):
+        _cache_http_resolution(consult, resolved, agent_uuid, session_key)
+        await _touch_http_session_activity(session_key, agent_uuid)
     return agent_uuid
 
 

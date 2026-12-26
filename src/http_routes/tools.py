@@ -213,11 +213,15 @@ async def _inject_http_client_session(request, arguments: dict) -> str | None:
         get_session_resolution_source,
         set_csid_injected_source,
         set_csid_transport_injected,
+        set_session_proof_origin,
+        set_session_resolution_source,
     )
 
     set_csid_transport_injected(False)
     set_csid_injected_source(None)
     if "client_session_id" in arguments:
+        set_session_proof_origin(None)
+        set_session_resolution_source(None)
         return arguments.get("client_session_id")
 
     client_session_id, is_caller_asserted = await access._extract_client_session_id(request)
@@ -245,14 +249,33 @@ async def _execute_http_tool_in_context(
     agent_scope: str | None = None,
 ):
     from src.mcp_handlers.context import (
+        clear_continuity_token_invalid,
+        get_session_proof_origin,
+        get_session_resolution_source,
+        reset_continuity_token_invalid,
+        reset_credential_proof_uuid,
         reset_session_context,
+        reset_session_proof_origin,
+        reset_session_resolution_source,
         reset_session_signals,
+        reset_unbound_resolution,
+        set_credential_proof_uuid,
         set_session_context,
+        set_session_proof_origin,
+        set_session_resolution_source,
         set_session_signals,
+        set_unbound_resolution,
     )
 
     signals = access._build_http_session_signals(request)
     signals_token = set_session_signals(signals)
+    proof_token = set_session_proof_origin(get_session_proof_origin())
+    resolution_source_token = set_session_resolution_source(
+        get_session_resolution_source()
+    )
+    credential_proof_token = set_credential_proof_uuid(None)
+    token_invalid_token = clear_continuity_token_invalid()
+    unbound_res_token = set_unbound_resolution(None)
     # Start the identity context unbound. ``X-Agent-Id`` remains available in
     # SessionSignals as a compatibility/recovery hint, but it is caller input —
     # never a binding. Only access._resolve_http_bound_agent may stamp the context via
@@ -297,6 +320,11 @@ async def _execute_http_tool_in_context(
         return await execute_http_tool(tool_name, arguments)
     finally:
         reset_session_context(context_token)
+        reset_unbound_resolution(unbound_res_token)
+        reset_continuity_token_invalid(token_invalid_token)
+        reset_credential_proof_uuid(credential_proof_token)
+        reset_session_resolution_source(resolution_source_token)
+        reset_session_proof_origin(proof_token)
         reset_session_signals(signals_token)
 
 
@@ -422,16 +450,49 @@ async def http_call_tool(request):
                 "[HTTP] Auto-detected model_type=%s from headers", detected_model
             )
 
-        client_session_id = await _inject_http_client_session(
-            request, parsed.arguments
+        from src.mcp_handlers.context import (
+            clear_continuity_token_invalid,
+            reset_continuity_token_invalid,
+            reset_credential_proof_uuid,
+            reset_csid_injected_source,
+            reset_csid_transport_injected,
+            reset_session_proof_origin,
+            reset_session_resolution_source,
+            reset_unbound_resolution,
+            set_credential_proof_uuid,
+            set_csid_injected_source,
+            set_csid_transport_injected,
+            set_session_proof_origin,
+            set_session_resolution_source,
+            set_unbound_resolution,
         )
-        result = await _execute_http_tool_in_context(
-            request,
-            parsed.tool_name,
-            parsed.arguments,
-            client_session_id,
-            agent_scope,
-        )
+
+        proof_token = set_session_proof_origin(None)
+        resolution_source_token = set_session_resolution_source(None)
+        credential_proof_token = set_credential_proof_uuid(None)
+        token_invalid_token = clear_continuity_token_invalid()
+        unbound_res_token = set_unbound_resolution(None)
+        csid_injected_token = set_csid_transport_injected(False)
+        csid_source_token = set_csid_injected_source(None)
+        try:
+            client_session_id = await _inject_http_client_session(
+                request, parsed.arguments
+            )
+            result = await _execute_http_tool_in_context(
+                request,
+                parsed.tool_name,
+                parsed.arguments,
+                client_session_id,
+                agent_scope,
+            )
+        finally:
+            reset_csid_injected_source(csid_source_token)
+            reset_csid_transport_injected(csid_injected_token)
+            reset_unbound_resolution(unbound_res_token)
+            reset_continuity_token_invalid(token_invalid_token)
+            reset_credential_proof_uuid(credential_proof_token)
+            reset_session_resolution_source(resolution_source_token)
+            reset_session_proof_origin(proof_token)
         return JSONResponse(
             _build_http_tool_response(parsed.tool_name, result)
         )
