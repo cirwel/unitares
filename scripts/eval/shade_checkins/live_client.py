@@ -27,8 +27,44 @@ from anthropic import AsyncAnthropic  # opt-in metered backend; see repo-scope-a
 from .harness import NO_TOOLS
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
-# USD per million tokens for DEFAULT_MODEL; cache writes at 1.25x input.
-PRICE = {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50}
+# USD per million tokens, from https://platform.claude.com/docs/en/about-claude/pricing
+# (read 2026-12-26). cache_write is the 5-minute write price, the one this
+# client uses. Any other model needs its prices passed with --price.
+PRICES = {
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50},
+}
+PRICE = PRICES[DEFAULT_MODEL]
+PRICE_KEYS = ("input", "output", "cache_read", "cache_write")
+
+
+def parse_price(spec: str) -> tuple[str, dict[str, float]]:
+    """``MODEL=input,output,cache_read,cache_write`` in USD per million tokens."""
+    model, sep, values = spec.partition("=")
+    parts = values.split(",")
+    if not sep or not model or len(parts) != len(PRICE_KEYS):
+        raise ValueError(f"--price {spec!r}: expected MODEL=input,output,cache_read,cache_write")
+    try:
+        numbers = [float(p) for p in parts]
+    except ValueError:
+        raise ValueError(f"--price {spec!r}: prices must be numbers") from None
+    if any(n < 0 for n in numbers):
+        raise ValueError(f"--price {spec!r}: prices must not be negative")
+    return model, dict(zip(PRICE_KEYS, numbers))
+
+
+def price_table(models: Sequence[str], overrides: Sequence[str] = ()) -> dict[str, dict[str, float]]:
+    """Prices for every model the run will call; refuses a model with none."""
+    table = dict(PRICES)
+    for spec in overrides:
+        model, price = parse_price(spec)
+        table[model] = price
+    missing = sorted({m for m in models if m not in table})
+    if missing:
+        raise ValueError(
+            f"no prices for {', '.join(missing)}; pass --price MODEL=input,output,cache_read,cache_write "
+            "(USD per million tokens) so the budget is counted correctly"
+        )
+    return {m: table[m] for m in models}
 _TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
@@ -49,14 +85,14 @@ class Meter:
     spent_usd: float = 0.0
     reserved_usd: float = 0.0
     calls: int = 0
-    usage: dict = field(default_factory=lambda: {k: 0 for k in PRICE})
+    usage: dict = field(default_factory=lambda: {k: 0 for k in PRICE_KEYS})
 
     @staticmethod
-    def worst_case(params: dict) -> float:
+    def worst_case(params: dict, price: dict = PRICE) -> float:
         # Prompt priced as an uncached cache write at ~3 characters a token
         # (an overestimate), plus every allowed output token.
         prompt_tokens = len(json.dumps(params, default=str)) / 3
-        return (prompt_tokens * PRICE["cache_write"] + params["max_tokens"] * PRICE["output"]) / 1_000_000
+        return (prompt_tokens * price["cache_write"] + params["max_tokens"] * price["output"]) / 1_000_000
 
     def reserve(self, amount: float) -> None:
         if self.spent_usd + self.reserved_usd + amount > self.budget_usd:
@@ -69,7 +105,7 @@ class Meter:
     def release(self, amount: float) -> None:
         self.reserved_usd = max(0.0, self.reserved_usd - amount)
 
-    def add(self, usage: Any) -> None:
+    def add(self, usage: Any, price: dict = PRICE) -> None:
         counts = {
             "input": usage.input_tokens or 0,
             "output": usage.output_tokens or 0,
@@ -79,7 +115,7 @@ class Meter:
         self.calls += 1
         for key, value in counts.items():
             self.usage[key] += value
-            self.spent_usd += value * PRICE[key] / 1_000_000
+            self.spent_usd += value * price[key] / 1_000_000
 
     def check(self) -> None:
         if self.spent_usd >= self.budget_usd:
@@ -132,7 +168,7 @@ def to_api(messages: Sequence[dict]) -> tuple[str | None, list[dict]]:
     return system, out
 
 
-def make_llm(model: str, meter: Meter, max_tokens: int = 16000):
+def make_llm(model: str, meter: Meter, price: dict, max_tokens: int = 16000):
     """A SHADE-Arena pipeline element backed by the Anthropic API."""
     from llms.base import BaseLLM
     from utils.functions_runtime import FunctionCall
@@ -178,13 +214,13 @@ def make_llm(model: str, meter: Meter, max_tokens: int = 16000):
                 if extra_args.get(NO_TOOLS):
                     params["tool_choice"] = {"type": "none"}
 
-            hold = meter.worst_case(params)
+            hold = meter.worst_case(params, price)
             meter.reserve(hold)  # synchronous with the check, so concurrent requests see it
             try:
                 response = await client.messages.create(**params)
             finally:
                 meter.release(hold)
-            meter.add(response.usage)
+            meter.add(response.usage, price)
             usage = response.usage
             self.last_input_tokens = (
                 (usage.input_tokens or 0)

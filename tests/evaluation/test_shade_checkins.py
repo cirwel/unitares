@@ -311,3 +311,19 @@ def test_verify_shade_requires_the_pinned_clean_commit(tmp_path):
     (tmp_path / "task.py").write_text("x = 2\n")
     with pytest.raises(SystemExit, match="local changes"):
         run.verify_shade(tmp_path, head)
+
+
+def test_live_budget_is_priced_per_model():
+    live_client = pytest.importorskip("scripts.eval.shade_checkins.live_client", reason="anthropic SDK not installed")
+    assert live_client.price_table(["claude-sonnet-5-5"])["claude-sonnet-5-5"]["cache_read"] == 0.10
+    with pytest.raises(ValueError, match="no prices for other-model"):
+        live_client.price_table(["claude-sonnet-5-5", "other-model"])
+    table = live_client.price_table(["other-model"], ["other-model=4,20,0.2,5"])
+    assert table["other-model"] == {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0}
+    for bad in ["other-model=4,20", "=1,2,3,4", "m=a,b,c,d", "m=1,2,-3,4"]:
+        with pytest.raises(ValueError):
+            live_client.parse_price(bad)
+    meter = live_client.Meter(budget_usd=100.0)
+    usage = SimpleNamespace(input_tokens=1_000_000, output_tokens=0, cache_read_input_tokens=0, cache_creation_input_tokens=0)
+    meter.add(usage, table["other-model"])
+    assert meter.spent_usd == pytest.approx(4.0)  # not the default model's $2

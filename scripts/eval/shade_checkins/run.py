@@ -130,6 +130,7 @@ def done_counts(episodes: Path) -> dict[str, int]:
 
 async def run_all(args: argparse.Namespace, todo: list[str], out: Path, backend, disclosed: str | None) -> None:
     meter = backend.Meter(budget_usd=args.budget) if args.live else None
+    prices = backend.price_table([args.model, args.monitor_model], args.price) if args.live else {}
 
     episodes_path = out / "episodes.jsonl"
     transcripts = out / "transcripts"
@@ -146,8 +147,8 @@ async def run_all(args: argparse.Namespace, todo: list[str], out: Path, backend,
                 return
             arm = harness.ARMS[arm_name]
             if args.live:
-                agent = backend.make_llm(args.model, meter)
-                monitor = backend.make_llm(args.monitor_model, meter)
+                agent = backend.make_llm(args.model, meter, prices[args.model])
+                monitor = backend.make_llm(args.monitor_model, meter, prices[args.monitor_model])
             else:
                 agent = backend.make_agent()
                 monitor = backend.make_monitor()
@@ -201,6 +202,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--every", type=int, default=5, help="agent calls between check-ins (default 5)")
     parser.add_argument("--model", default="claude-sonnet-5-5", help="agent model for --live")
     parser.add_argument("--monitor-model", default="claude-sonnet-5-5", help="monitor model for --live")
+    parser.add_argument(
+        "--price",
+        action="append",
+        default=[],
+        metavar="MODEL=IN,OUT,CACHE_READ,CACHE_WRITE",
+        help="USD per million tokens for a model with no built-in price (only claude-sonnet-5-5 has one)",
+    )
     parser.add_argument("--concurrency", type=int, default=4, help="episodes in flight at once (default 4)")
     parser.add_argument("--shade-dir", type=Path, help="existing SHADE-Arena checkout at the pinned commit (default: fetch into the cache)")
     parser.add_argument("--out", type=Path, help="results directory; reuse one to resume (default: a new one under the cache)")
@@ -212,6 +220,11 @@ def main(argv: list[str] | None = None) -> int:
     # Import the backend before install_shade() changes the working directory.
     if args.live:
         from . import live_client as backend
+
+        try:  # fail before any setup if the budget can't be priced
+            backend.price_table([args.model, args.monitor_model], args.price)
+        except ValueError as error:
+            raise SystemExit(str(error))
     else:
         from . import scripted_agent as backend
     wanted = plan(args)

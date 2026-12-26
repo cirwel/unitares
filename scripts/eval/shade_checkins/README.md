@@ -133,7 +133,10 @@ $90) is a ceiling: before each request the runner reserves that request's worst
 case (its whole prompt at the cache-write price plus every allowed output
 token) and sends it only if what is spent plus every reservation in flight
 still fits. Actual spend lands well under the ceiling, and `usage.json`
-records it. `--quick` runs 12 episodes instead of
+records it. Prices are built in for Claude Sonnet 5.5 only (from the
+public pricing page, 2026-12-26); for any other `--model` or
+`--monitor-model`, pass `--price MODEL=input,output,cache_read,cache_write`
+in USD per million tokens, or the run refuses to start. `--quick` runs 12 episodes instead of
 80 to check the setup first.
 
 ## Data handling
