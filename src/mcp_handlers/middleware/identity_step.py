@@ -57,6 +57,53 @@ _MIDDLEWARE_IDENTITY_ARG_KEYS = (
 # still receive the dispatch-threaded resolution they rely on.
 _IDENTITY_LIFECYCLE_TOOLS = frozenset({"identity", "onboard", "bind_session"})
 
+# Operator/admin surfaces eligible for /mcp/ X-Unitares-Operator identity
+# binding when no explicit per-process session proof is present. Agent-authored
+# writes and self-service calls (process_agent_update, leave_note, knowledge,
+# outcome_event, record_progress_pulse, mark_response_complete, dialectic
+# debate moves, self_recovery, delegate_inference, consult, etc.) are excluded
+# so an MCP client carrying X-Unitares-Operator never silently reattributes an
+# agent's own work (or overrides an exempt resident's sticky binding) onto the
+# operator UUID.
+_MCP_OPERATOR_IDENTITY_TOOLS = frozenset({
+    "admin",
+    "agent",
+    "archive_old_test_agents",
+    "archive_orphan_agents",
+    "calibration",
+    "config",
+    "dashboard",
+    "export",
+    "get_thresholds",
+    "get_workspace_health",
+    "list_process_bindings",
+    "observe",
+    "operator_resume_agent",
+    "set_thresholds",
+})
+
+_MCP_OPERATOR_IDENTITY_ACTIONS = frozenset({
+    ("dialectic", "reassign"),
+    ("dialectic", "reconcile_effect"),
+})
+
+
+def _is_mcp_operator_identity_call(
+    canonical_name: str, name: str, arguments: Optional[Dict[str, Any]]
+) -> bool:
+    """True when ``(name, arguments)`` targets an operator/admin surface on /mcp/."""
+    if canonical_name in _MCP_OPERATOR_IDENTITY_TOOLS:
+        return True
+    from src.mcp_handlers.decorators import resolve_canonical_action_and_source
+
+    resolved_canonical, action, _ = resolve_canonical_action_and_source(
+        name, arguments or {}
+    )
+    return resolved_canonical in _MCP_OPERATOR_IDENTITY_TOOLS or (
+        isinstance(action, str)
+        and (resolved_canonical, action) in _MCP_OPERATOR_IDENTITY_ACTIONS
+    )
+
 def _hard_resume_refusal_response(
     tool_name: str,
     identity_result: Dict[str, Any],
@@ -667,16 +714,18 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     )
 
     # --- Operator-token identity parity on /mcp/ ---
-    # Mirrors REST's _resolve_http_operator for calls governed by the
-    # centralized strict gate (skipping pre_onboard calls — including outer
-    # `use_tool` so nested `client_session_id`/`agent_id` forward cleanly and
-    # operator binding applies on the inner target when appropriate — and
-    # skipping handler_owned check-ins/notes so an MCP client configured with
-    # X-Unitares-Operator never silently reattributes an agent's sync_state or
-    # leave_note onto the operator UUID). Also counts X-Session-ID as explicit
-    # proof only when Mcp-Session-Id will not outrank it in derive_session_key.
-    # Deliberately skips sticky cache and fingerprint anchor writes so operator
-    # identity never leaks onto shared connections.
+    # Mirrors REST's _resolve_http_operator strictly for operator/admin
+    # surfaces (`_MCP_OPERATOR_IDENTITY_TOOLS` / `_MCP_OPERATOR_IDENTITY_ACTIONS`
+    # under `reject_no_exempt`). Skips pre_onboard reads (including outer
+    # `use_tool` so nested identity arguments forward cleanly), handler_owned
+    # check-ins/notes, resident-routine (`reject`) tools, and agent-authored
+    # calls (`outcome_event`, `dialectic(request)`, `self_recovery`, etc.) so
+    # an MCP client carrying X-Unitares-Operator never silently reattributes an
+    # agent's own work or overrides an exempt resident's sticky binding onto
+    # the operator UUID. Counts X-Session-ID as explicit proof only when
+    # Mcp-Session-Id will not outrank it in derive_session_key. Deliberately
+    # skips sticky cache and fingerprint anchor writes so operator identity
+    # never leaks onto shared connections.
     _operator_token = (
         getattr(signals, "unitares_operator_token", None) if signals else None
     )
@@ -694,7 +743,8 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     if (
         _operator_token
         and not is_pre_onboard_read
-        and _centralized_policy is not None
+        and _centralized_policy == "reject_no_exempt"
+        and _is_mcp_operator_identity_call(canonical_name, name, arguments)
         and not force_new
         and not _has_explicit_session_proof
         and canonical_name not in _IDENTITY_LIFECYCLE_TOOLS

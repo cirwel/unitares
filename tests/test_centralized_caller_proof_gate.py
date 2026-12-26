@@ -430,19 +430,34 @@ async def test_substrate_exemption_applies_only_to_resident_allowlist(
 
 
 @pytest.mark.asyncio
-async def test_is_exempt_from_caller_proof_fails_closed_on_timeout(monkeypatch):
-    async def _hang(_agent_uuid):
-        await asyncio.sleep(5)
+async def test_resolve_caller_proof_exemption_fails_closed_and_logs_on_timeout(
+    monkeypatch, clean_proof_context, caplog
+):
+    """The 0.5s lookup budget applies inside resolve_caller_proof_exemption
+    (centralized gate only), logs a warning, and fails closed without changing
+    is_exempt_from_caller_proof's existing behavior for handler-owned paths."""
+    import logging
+    from src.mcp_handlers.identity_bootstrap import resolve_caller_proof_exemption
+
+    async def _slow_true(_agent_uuid):
+        await asyncio.sleep(0.05)
         return True
 
     fake_db = MagicMock()
-    fake_db.is_substrate_earned = AsyncMock(side_effect=_hang)
+    fake_db.is_substrate_earned = AsyncMock(side_effect=_slow_true)
     monkeypatch.setattr(
         "src.mcp_handlers.identity_bootstrap._EXEMPTION_LOOKUP_TIMEOUT_SECONDS",
-        0.02,
+        0.01,
     )
-    with patch("src.db.get_db", return_value=fake_db):
-        assert await is_exempt_from_caller_proof(SIBLING_UUID) is False
+    with (
+        caplog.at_level(logging.WARNING, logger="src.mcp_handlers.identity_bootstrap"),
+        patch("src.db.get_db", return_value=fake_db),
+    ):
+        assert await resolve_caller_proof_exemption(SIBLING_UUID) is False
+        # Handler-owned direct predicate is NOT capped by the centralized-gate timeout
+        assert await is_exempt_from_caller_proof(SIBLING_UUID) is True
+
+    assert any("timed out" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -913,12 +928,16 @@ async def test_mcp_operator_token_earns_caller_asserted_without_sticky_pollution
     assert both_resp["ok"] is True
     assert spy_handler.await_count == 2
 
-    # use_tool gateway with X-Unitares-Operator:
+    # use_tool gateway & agent-authored tools with X-Unitares-Operator:
     # 1) outer use_tool stays unbound so a caller with outer agent_id + nested
     #    client_session_id resolves the inner target as that agent without
     #    triggering params_step's identity_mismatch against OPERATOR_UUID.
-    # 2) without nested proof, the inner centralized-gate target still binds
-    #    to OPERATOR_UUID.
+    # 2) an agent-authored call (outcome_event) WITHOUT client_session_id MUST
+    #    NOT be silently reattributed to OPERATOR_UUID — it falls through to
+    #    normal resolution and refuses proofless callers as identity_required,
+    #    while an exempt resident with a warm sticky binding keeps its own UUID.
+    # 3) an operator/admin call (config(action='set')) via use_tool without
+    #    nested proof STILL binds the inner call to OPERATOR_UUID.
     outcome_seen = []
 
     async def _capture_outcome(arguments):
@@ -949,8 +968,13 @@ async def test_mcp_operator_token_earns_caller_asserted_without_sticky_pollution
                     }
                 ),
             ),
+            patch(
+                "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
+                AsyncMock(return_value=False),
+            ),
             patch("src.tool_registration.record_tool_usage"),
         ):
+            # 1) Nested explicit proof on agent-authored tool -> resolves as SIBLING_UUID
             nested_agent_resp = await get_tool_wrapper("use_tool")(
                 tool_name="outcome_event",
                 agent_id=SIBLING_UUID,
@@ -959,16 +983,66 @@ async def test_mcp_operator_token_earns_caller_asserted_without_sticky_pollution
                     "client_session_id": "sibling-nested-csid",
                 },
             )
-            nested_op_resp = await get_tool_wrapper("use_tool")(
+            # 2a) Proofless agent-authored call on operator connection -> refused, NEVER reattributed
+            proofless_outcome_resp = await get_tool_wrapper("outcome_event")(
+                outcome_type="task_completed",
+            )
+            proofless_nested_outcome_resp = await get_tool_wrapper("use_tool")(
                 tool_name="outcome_event",
                 arguments={"outcome_type": "task_completed"},
+            )
+            # 3) Operator/admin call via use_tool without nested proof -> binds to OPERATOR_UUID
+            nested_op_config_resp = await get_tool_wrapper("use_tool")(
+                tool_name="config",
+                arguments={"action": "set", "thresholds": {}},
             )
     finally:
         reset_session_signals(sig_tok5)
 
     assert nested_agent_resp["ok"] is True
-    assert nested_op_resp["ok"] is True
-    assert outcome_seen == [SIBLING_UUID, OPERATOR_UUID]
+    assert proofless_outcome_resp["status"] == "identity_required"
+    assert proofless_nested_outcome_resp["status"] == "identity_required"
+    assert nested_op_config_resp["ok"] is True
+    assert spy_handler.await_count == 3
+    assert outcome_seen == [SIBLING_UUID]
+
+    # 2b) Exempt resident with warm sticky binding on an operator-header
+    # connection keeps its own resident UUID (never overridden by OPERATOR_UUID).
+    identity_step.update_transport_binding(
+        identity_step.transport_cache_key(signals),
+        SIBLING_UUID,
+        "mcp:conn-op-1",
+        "redis",
+        original_session_source="mcp_session_id",
+    )
+    sig_tok6 = set_session_signals(signals)
+    try:
+        with (
+            patch(
+                "src.mcp_handlers.identity.operator.resolve_operator_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": OPERATOR_UUID,
+                        "session_key": "operator:abc123",
+                        "source": "operator_token",
+                    }
+                ),
+            ),
+            patch(
+                "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
+                AsyncMock(return_value=True),
+            ),
+            patch("src.tool_registration.record_tool_usage"),
+        ):
+            resident_resp = await get_tool_wrapper("outcome_event")(
+                outcome_type="task_completed",
+            )
+    finally:
+        reset_session_signals(sig_tok6)
+        identity_step._transport_identity_cache.clear()
+
+    assert resident_resp["ok"] is True
+    assert outcome_seen == [SIBLING_UUID, SIBLING_UUID]
 
 
 @pytest.mark.asyncio

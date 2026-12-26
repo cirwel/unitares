@@ -9,7 +9,10 @@ and the rollout becomes a per-path negotiation instead of a single switch.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -718,12 +721,12 @@ _EXEMPTION_LOOKUP_TIMEOUT_SECONDS = 0.5
 
 async def is_exempt_from_caller_proof(agent_uuid: str | None) -> bool:
     """True when the resolved agent is a substrate-earned resident eligible for
-    narrow inferred-binding exemption.
+    inferred-binding exemption.
 
     Substrate-earned residents legitimately re-resolve a stable identity
     across restarts by fingerprint or sticky binding, so their binding can be
-    server-inferred by design. The centralized gate restricts this exemption
-    strictly to the narrow ``_INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS``
+    server-inferred by design. On the centralized strict gate, this exemption is
+    restricted strictly to the narrow ``_INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS``
     allowlist — never to operator, admin, config, calibration, lifecycle,
     dialectic, export, or external-egress tools — while ``core.substrate_claims``
     residents are additionally rejected over HTTP by ``substrate_http_reject``.
@@ -736,13 +739,14 @@ async def is_exempt_from_caller_proof(agent_uuid: str | None) -> bool:
     R4 ``earned`` so a freshly restarted resident that has not yet met the
     tenure bar is still exempt.
 
-    Fails closed: no agent, timeout (>0.5s), or any error from either
-    predicate is not exempt.
+    Fails closed: no agent or any error from either predicate is not exempt.
+    The centralized gate applies its bounded lookup timeout inside
+    ``resolve_caller_proof_exemption`` so handler-owned check-ins and knowledge
+    writes keep their existing contract unchanged.
     """
     if not agent_uuid:
         return False
-
-    async def _check() -> bool:
+    try:
         from src.db import get_db
 
         if await get_db().is_substrate_earned(agent_uuid):
@@ -751,23 +755,21 @@ async def is_exempt_from_caller_proof(agent_uuid: str | None) -> bool:
 
         result = await verify_substrate_earned(agent_uuid)
         return bool((result.get("conditions") or {}).get("dedicated_substrate"))
-
-    try:
-        return await asyncio.wait_for(
-            _check(), timeout=_EXEMPTION_LOOKUP_TIMEOUT_SECONDS
-        )
     except Exception:
         return False
 
 
 async def resolve_caller_proof_exemption(agent_uuid: str | None) -> bool:
     """Evaluate ``is_exempt_from_caller_proof`` at most once per request for a
-    given ``agent_uuid``.
+    given ``agent_uuid`` on the centralized strict gate, bounded by
+    ``_EXEMPTION_LOOKUP_TIMEOUT_SECONDS``.
 
     Both the admission-gated renewal branch (``identity_step.py`` /
     ``http_routes/access.py``) and the final centralized gate
     (``inferred_binding_gate_refusal``) read this helper so renewal and
     enforcement can never diverge if a second lookup times out or errors.
+    Timeouts and lookup errors are logged before failing closed so operators
+    can distinguish slow DB lookups from non-exempt callers.
     """
     if not agent_uuid:
         return False
@@ -779,7 +781,27 @@ async def resolve_caller_proof_exemption(agent_uuid: str | None) -> bool:
     cached = get_caller_proof_exemption()
     if cached is not None and cached[0] == agent_uuid:
         return cached[1]
-    exempt = await is_exempt_from_caller_proof(agent_uuid)
+    try:
+        exempt = await asyncio.wait_for(
+            is_exempt_from_caller_proof(agent_uuid),
+            timeout=_EXEMPTION_LOOKUP_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[IDENTITY_GATE] caller-proof exemption lookup timed out after %.2fs "
+            "for agent %s...; failing closed (not exempt)",
+            _EXEMPTION_LOOKUP_TIMEOUT_SECONDS,
+            agent_uuid[:12],
+        )
+        exempt = False
+    except Exception as exc:
+        logger.warning(
+            "[IDENTITY_GATE] caller-proof exemption lookup failed for agent %s...: "
+            "%s; failing closed (not exempt)",
+            agent_uuid[:12],
+            exc,
+        )
+        exempt = False
     set_caller_proof_exemption((agent_uuid, exempt))
     return exempt
 
@@ -966,7 +988,7 @@ def inferred_binding_policy_class(
     """
     if canonical_name in _INFERRED_BINDING_HANDLER_OWNED_TOOLS:
         return "handler_owned"
-    if action is not None and (canonical_name, action) in _INFERRED_BINDING_HANDLER_OWNED_ACTIONS:
+    if isinstance(action, str) and (canonical_name, action) in _INFERRED_BINDING_HANDLER_OWNED_ACTIONS:
         return "handler_owned"
     if canonical_name in _INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS:
         return "reject"

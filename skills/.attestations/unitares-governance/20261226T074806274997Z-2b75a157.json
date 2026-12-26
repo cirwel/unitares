@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-12-26T07:41:57Z",
+  "verified_at": "2026-12-26T07:48:06Z",
   "verified_date": "2026-12-26",
   "verifier": "gemini-4-neon-xhigh (Antigravity_20261225)",
   "source_digests": {
@@ -21,7 +21,7 @@
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "79356bb30d072c8b",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
-    "unitares/src/mcp_handlers/middleware/identity_step.py": "09530e4ba60c64b7",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "2642963f2813aa10",
     "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
     "unitares/src/mcp_handlers/tool_stability.py": "75119fe183b94386",
     "unitares/src/monitor_metrics.py": "2f76ac1a4ac2f300",
