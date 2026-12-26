@@ -9,15 +9,21 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import re
 import secrets
 import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from src.checkpoints import (
     CheckpointAssessmentClaim, CheckpointConflict, CheckpointProvenance,
     CheckpointReceipt, checkpoint_digests, checkpoint_request_bytes,
 )
+from src.logging_utils import get_logger
 from src.report_excerpt import make_report_excerpt
+
+logger = get_logger(__name__)
 
 
 def checkpoint_receipt(row, *, replayed: bool, retry_safe: bool) -> CheckpointReceipt:
@@ -222,3 +228,219 @@ class CheckpointMixin:
                 identity_id, limit,
             )
         return [dict(r) for r in rows]
+
+    async def record_tactical_prediction(
+        self,
+        *,
+        prediction_id: str,
+        agent_id: str,
+        confidence: float,
+        decision_action: str | None = None,
+        checkpoint_id: str | None = None,
+        ttl_seconds: float = 3600.0,
+        created_at_epoch: float | None = None,
+        prediction_role: str = "advertised",
+        evidence_row_index: int | None = None,
+    ) -> bool:
+        """Persist a newly minted tactical prediction so it survives process restarts.
+
+        Links ``checkpoint_id`` to ``core.checkpoints`` when that row exists and
+        leaves it NULL otherwise so synthetic/unconfirmed callers never fail the
+        check-in on a missing checkpoint foreign key.
+        """
+        if not prediction_id or not agent_id:
+            return False
+        conf_val = float(confidence)
+        if not (math.isfinite(conf_val) and 0.0 <= conf_val <= 1.0):
+            return False
+        ttl_val = float(ttl_seconds)
+        if not (math.isfinite(ttl_val) and ttl_val > 0.0):
+            ttl_val = 3600.0
+        role = prediction_role if prediction_role in ("advertised", "evidence_row") else "advertised"
+        row_idx = (
+            int(evidence_row_index)
+            if role == "evidence_row"
+            and isinstance(evidence_row_index, int)
+            and not isinstance(evidence_row_index, bool)
+            and evidence_row_index >= 0
+            else None
+        )
+        created_dt = (
+            datetime.fromtimestamp(float(created_at_epoch), tz=timezone.utc)
+            if isinstance(created_at_epoch, (int, float))
+            and not isinstance(created_at_epoch, bool)
+            and math.isfinite(float(created_at_epoch))
+            else datetime.now(timezone.utc)
+        )
+        expires_dt = created_dt + timedelta(seconds=ttl_val)
+        cp_uuid: uuid.UUID | None = None
+        if checkpoint_id:
+            try:
+                cp_uuid = uuid.UUID(str(checkpoint_id))
+            except (TypeError, ValueError):
+                cp_uuid = None
+        action_val = (
+            str(decision_action)[:64]
+            if isinstance(decision_action, str) and decision_action.strip()
+            else None
+        )
+        try:
+            async with self.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO core.tactical_predictions (
+                        prediction_id, agent_id, checkpoint_id, prediction_role,
+                        evidence_row_index, confidence, decision_action,
+                        created_at, expires_at
+                    )
+                    VALUES (
+                        $1,
+                        $2,
+                        (SELECT c.checkpoint_id FROM core.checkpoints c WHERE c.checkpoint_id = $3),
+                        $4,
+                        $5,
+                        $6,
+                        $7,
+                        $8,
+                        $9
+                    )
+                    ON CONFLICT (prediction_id) DO NOTHING
+                    """,
+                    str(prediction_id)[:128],
+                    str(agent_id)[:255],
+                    cp_uuid,
+                    role,
+                    row_idx,
+                    conf_val,
+                    action_val,
+                    created_dt,
+                    expires_dt,
+                )
+                return True
+        except Exception as exc:
+            logger.warning(
+                "record_tactical_prediction failed for agent=%s prediction=%s: %s",
+                agent_id,
+                prediction_id,
+                exc,
+            )
+            return False
+
+    async def lookup_tactical_prediction(
+        self,
+        *,
+        agent_id: str,
+        prediction_id: str,
+    ) -> dict[str, Any] | None:
+        """Look up a durable tactical prediction owned by ``agent_id``.
+
+        Returns None when unknown or owned by a different agent so another
+        identity cannot probe or bind foreign prediction IDs. Database errors
+        are logged and raised so callers never mistake a transient query failure
+        for a missing prediction.
+        """
+        if not agent_id or not prediction_id:
+            return None
+        async with self.acquire() as conn:
+            try:
+                row = await conn.fetchrow(
+                    """
+                    SELECT prediction_id, agent_id, checkpoint_id, prediction_role,
+                           evidence_row_index, confidence, decision_action,
+                           created_at, expires_at, consumed_at, consumed_outcome_id,
+                           (clock_timestamp() > expires_at) AS is_expired
+                    FROM core.tactical_predictions
+                    WHERE prediction_id = $1
+                    """,
+                    str(prediction_id),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "lookup_tactical_prediction failed for agent=%s prediction=%s: %s",
+                    agent_id,
+                    prediction_id,
+                    exc,
+                )
+                raise
+        if row is None or str(row["agent_id"]) != str(agent_id):
+            return None
+        created_at = row["created_at"]
+        expires_at = row["expires_at"]
+        return {
+            "prediction_id": str(row["prediction_id"]),
+            "agent_id": str(row["agent_id"]),
+            "checkpoint_id": str(row["checkpoint_id"]) if row["checkpoint_id"] is not None else None,
+            "prediction_role": str(row["prediction_role"]),
+            "evidence_row_index": row["evidence_row_index"],
+            "confidence": float(row["confidence"]),
+            "decision_action": row["decision_action"],
+            "created_at_epoch": created_at.timestamp() if hasattr(created_at, "timestamp") else None,
+            "created_at_iso": created_at.isoformat() if hasattr(created_at, "isoformat") else None,
+            "expires_at_epoch": expires_at.timestamp() if hasattr(expires_at, "timestamp") else None,
+            "consumed": row["consumed_at"] is not None,
+            "consumed_outcome_id": (
+                str(row["consumed_outcome_id"])
+                if row["consumed_outcome_id"] is not None
+                else None
+            ),
+            "expired": bool(row["is_expired"]),
+        }
+
+    async def mark_tactical_prediction_consumed(
+        self,
+        *,
+        agent_id: str,
+        prediction_id: str,
+        outcome_id: str,
+    ) -> bool:
+        """Record durable consumption metadata after ``outcome_prediction_bindings`` commits."""
+        if not agent_id or not prediction_id or not outcome_id:
+            return False
+        try:
+            outcome_uuid = uuid.UUID(str(outcome_id))
+        except (TypeError, ValueError):
+            return False
+        try:
+            async with self.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE core.tactical_predictions
+                    SET consumed_at = COALESCE(consumed_at, clock_timestamp()),
+                        consumed_outcome_id = COALESCE(consumed_outcome_id, $3)
+                    WHERE agent_id = $1 AND prediction_id = $2
+                    """,
+                    str(agent_id),
+                    str(prediction_id),
+                    outcome_uuid,
+                )
+                return True
+        except Exception as exc:
+            logger.warning(
+                "mark_tactical_prediction_consumed failed for %s/%s: %s",
+                agent_id,
+                prediction_id,
+                exc,
+            )
+            return False
+
+    async def prune_expired_tactical_predictions(
+        self,
+        *,
+        retention_hours: float = 168.0,
+    ) -> int:
+        """Delete unconsumed expired tactical predictions older than ``retention_hours``."""
+        seconds = max(0.0, float(retention_hours)) * 3600.0
+        async with self.acquire() as conn:
+            deleted = await conn.fetchval(
+                """
+                WITH pruned AS (
+                    DELETE FROM core.tactical_predictions
+                    WHERE consumed_at IS NULL
+                      AND expires_at < clock_timestamp() - make_interval(secs => $1)
+                    RETURNING 1
+                )
+                SELECT count(*) FROM pruned
+                """,
+                seconds,
+            )
+            return int(deleted or 0)

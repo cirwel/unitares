@@ -713,9 +713,10 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
             )
 
         if not get_csid_transport_injected() and not is_canonical_prefix_form:
+            from src.mcp_handlers.identity.credential_issuance import is_inferred_session_key
             from src.mcp_handlers.identity.handlers import resolve_session_identity
 
-            if normalized:
+            if normalized and not is_inferred_session_key(normalized):
                 try:
                     resolved = await asyncio.wait_for(
                         resolve_session_identity(normalized, persist=False, resume=True),
@@ -843,6 +844,8 @@ def _preserve_explicit_target(arguments: dict, resolved_uuid: str) -> None:
     """
     if not arguments.get("agent_id"):
         arguments["agent_id"] = resolved_uuid
+        from src.mcp_handlers.context import mark_agent_id_middleware_injected
+        mark_agent_id_middleware_injected(True)
 
 
 async def _resolve_http_operator(arguments: dict, signals) -> str | None:
@@ -940,6 +943,9 @@ async def _touch_http_session_activity(
     session_key: str,
     agent_uuid: str,
 ) -> None:
+    from src.mcp_handlers.identity.session import oauth_bare_key_disallowed
+    if oauth_bare_key_disallowed(session_key):
+        return
     for attempt in range(2):
         try:
             from src.db import get_db
@@ -1224,6 +1230,8 @@ async def _resolve_http_bound_agent(
             return await _resolve_http_bound_caller(arguments, signals, tool_name)
         finally:
             arguments.pop("agent_id", None)
+            from src.mcp_handlers.context import mark_agent_id_middleware_injected
+            mark_agent_id_middleware_injected(False)
     return await _resolve_http_bound_caller(arguments, signals, tool_name)
 
 

@@ -223,6 +223,8 @@ async def test_standard_local_forces_ollama_and_preserves_resolved_identity(monk
     assert parsed["success"] is True
     assert parsed["schema"] == "unitares.consultation.v1"
     assert parsed["status"] == "completed"
+    # An answer says what the host was sent, so it is not read as checked.
+    assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
     assert "requester_uuid" not in parsed
     assert parsed["authority"] == {
         "class": "tool_evidence",
@@ -2572,6 +2574,7 @@ async def test_council_asks_each_host_once_and_records_each(monkeypatch, audit_s
     assert parsed["schema"] == "unitares.consultation_council.v1"
     assert parsed["status"] == "completed"
     assert (parsed["answered"], parsed["asked"]) == (2, 2)
+    assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
     assert sorted(calls) == ["antigravity:host-adapter", "codex:host-adapter"]
     members = parsed["members"]
     assert [m["host_id"] for m in members] == ["codex:host-adapter", "antigravity:host-adapter"]
@@ -2621,6 +2624,13 @@ async def test_council_returns_partial_answers_and_never_fails_over(monkeypatch,
     assert parsed["success"] is True
     assert parsed["status"] == "partial"
     assert parsed["answered"] == 1
+    assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
+    # The reply must not let a caller take a consult for a council of reviewers.
+    assert parsed["message"] == (
+        "Consult: 1 of 2 models answered. Those that answered were given only "
+        "the brief, not the code or the running system."
+    )
+    assert "not a council" in parsed["guidance"]["council"]
     # A member is pinned: codex's usage limit does not send its brief to claude.
     assert "claude:host-adapter" not in calls
     codex, agy = parsed["members"]
@@ -2641,6 +2651,11 @@ async def test_council_with_no_answer_fails_with_every_member(monkeypatch, audit
     assert parsed["success"] is False
     assert parsed["error_code"] == "CONSULT_COUNCIL_FAILED"
     assert len(parsed["members"]) == 2
+    # Nobody answered, so nothing is said about what an answer covered, and the
+    # standing note does not claim that members answered.
+    assert "coverage" not in parsed["guidance"]
+    assert "answered" not in parsed["guidance"]["council"]
+    assert parsed["message"] == "Consult: 0 of 2 models answered."
     _, pg = await audit_sinks()
     assert len(pg) == 2
 
@@ -2668,6 +2683,7 @@ async def test_council_refusals_contact_no_host_and_leave_no_record(
     parsed = _payload(await co.handle_consult(_council_args(**overrides)))
     assert parsed["success"] is False
     assert parsed["error_code"] == code
+    assert "coverage" not in parsed.get("guidance", {})
     standard.assert_not_awaited()
     thorough.assert_not_awaited()
     _, pg = await audit_sinks()
@@ -3075,3 +3091,13 @@ def test_failover_attempt_budget_boundaries(monkeypatch, remaining_s, expected_p
 
     assert peer == expected_peer
     assert [item["host_id"] for item in passed] == expected_skips
+
+
+def test_request_review_says_it_is_not_a_diff_review_where_agents_read_it():
+    """tools/list serves the alias note, not TOOL_DESCRIPTIONS."""
+    from src.mcp_handlers.tool_stability import resolve_tool_alias
+    from src.tool_descriptions import TOOL_DESCRIPTIONS
+
+    _, alias = resolve_tool_alias("request_review")
+    assert "nor a PR diff review" in alias.migration_note
+    assert "nor a PR diff review" in TOOL_DESCRIPTIONS["request_review"]

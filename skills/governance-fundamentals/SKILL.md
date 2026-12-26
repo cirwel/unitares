@@ -131,7 +131,7 @@ When `policy_basin` disagrees with `basin`, `risk_score_source` differs from
 `coherence` is an overloaded compatibility field, not one universal instrument.
 Interpret it only with the accompanying `coherence_source` and `coherence_role`.
 The deployed `legacy_tanh_v` value is ODE control feedback: it feeds the
-omitted-confidence estimator and the compatibility backstops (its direct sensor self-loops into E and I are neutralized by default under `UNITARES_NEUTRALIZE_SENSOR_SELF_LOOPS=1`), and it is not behavioral health evidence. The
+derived-confidence estimator and the compatibility backstops (its direct sensor self-loops into E and I are neutralized by default under `UNITARES_NEUTRALIZE_SENSOR_SELF_LOOPS=1`), and it is not behavioral health evidence. The
 dynamical-systems (ODE) model still feeds final
 structural checks. Behavioral assessment owns the main risk/verdict path once behavioral confidence reaches 0.3 (after the cold-start prior window); this does not remove the ODE's influence on the final action. For live interpretation read the behavioral assessment and policy
 provenance.
@@ -164,8 +164,9 @@ provenance.
   `self_report_with_refs` (evidence weight 0.35), below the 0.65 calibration
   admission floor, however the detail is phrased; server/external observations
   grade higher (0.85 / 1.00). Overconfidence lowers Integrity / raises uncertainty.
-- When an agent omits confidence, the deployed compatibility estimator still
-  gives legacy `C(V_ODE)` 55% of its base weight, exposed as
+- On every check-in, whether or not the agent states a confidence, the estimator
+  uses a derived confidence (a stated one is only recorded). It still gives
+  legacy `C(V_ODE)` 55% of its base weight, exposed as
   `confidence_reliability.coherence_dependency=ode_control_feedback` — known
   causal debt, not independent confidence evidence. Omitted confidence does not
   mint a tactical prediction.

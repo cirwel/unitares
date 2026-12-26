@@ -407,10 +407,11 @@ class StateMixin:
         """Get latest measured state summaries without transferring full state_json blobs.
 
         Unpacks ``s.state_json`` at most once per row in PostgreSQL via
-        ``jsonb_each`` and projects only the 10 scalar keys read by
-        ``_persisted_state_metrics`` / ``_row_to_agent_state``, avoiding repeated
-        per-key TOAST reads as well as multi-megabyte ``state_json`` history-array
-        wire transfer and full-blob ``json.loads`` decoding in Python.
+        ``jsonb_each`` and projects the 10 scalar keys, lean ``behavioral_eisv``
+        reading counters, and ``eisv_telemetry.measurement.{primary,ode}``
+        headers read by ``_persisted_state_metrics`` / ``_row_to_agent_state``,
+        avoiding repeated per-key TOAST reads as well as multi-megabyte
+        ``state_json`` history-array and derivation wire transfer.
         """
         if agent_ids is not None:
             ids = list(dict.fromkeys(str(aid) for aid in agent_ids if aid))
@@ -426,13 +427,32 @@ class StateMixin:
                 WHEN jsonb_typeof(s.state_json) = 'object' THEN
                     COALESCE(
                         (
-                            SELECT jsonb_object_agg(e.key, e.value)
+                            SELECT jsonb_object_agg(
+                                e.key,
+                                CASE
+                                    WHEN e.key = 'eisv_telemetry' THEN
+                                        jsonb_build_object(
+                                            'measurement',
+                                            jsonb_strip_nulls(
+                                                jsonb_build_object(
+                                                    'primary', e.value#>'{measurement,primary}',
+                                                    'ode', e.value#>'{measurement,ode}'
+                                                )
+                                            )
+                                        )
+                                    ELSE e.value
+                                END
+                            )
                             FROM jsonb_each(s.state_json) AS e(key, value)
                             WHERE e.key = ANY(ARRAY[
                                 'E', 'risk_score', 'risk_score_source', 'health_status',
                                 'void_active', 'coherence_source', 'coherence_role',
-                                'phi', 'verdict', 'lambda1'
+                                'phi', 'verdict', 'lambda1', 'behavioral_eisv', 'eisv_telemetry'
                             ]::text[])
+                              AND (
+                                  e.key <> 'eisv_telemetry'
+                                  OR jsonb_typeof(e.value->'measurement') = 'object'
+                              )
                         ),
                         '{}'::jsonb
                     )
