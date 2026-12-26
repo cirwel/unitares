@@ -368,3 +368,250 @@ def test_source_tracking_enrichment_runs_on_minimal_check_ins():
 
     entry = next(e for e in _ENRICHMENTS if e.name == "enrich_axis_readings")
     assert entry.lite_safe is False
+
+
+def test_receipt_check_in_does_not_consume_source_changed_notice():
+    """sync_state receipt replies omit E/I/S/V and defer source_changed; direct process_agent_update keeps it."""
+    from src.mcp_handlers.response_formatter import format_response
+    from src.mcp_handlers.support.param_normalization import (
+        ALIAS_RESPONSE_MODE_KEY,
+        SYNC_STATE_ALIAS_KEY,
+    )
+
+    monitor = SimpleNamespace()
+    # Check-in 1: compact check-in shows ode_fallback.
+    enrich_axis_readings(
+        SimpleNamespace(
+            response_data=_response(_state(0, 2), "ode_fallback"),
+            monitor=monitor,
+            arguments={"response_mode": "compact"},
+            meta=None,
+        )
+    )
+    assert monitor._axis_readings_shown_from == "ode_fallback"
+
+    # Check-in 5: sync_state receipt (default or explicit response_mode='receipt') crosses to behavioral without showing E/I/S/V.
+    for receipt_args in (
+        {ALIAS_RESPONSE_MODE_KEY: "receipt", SYNC_STATE_ALIAS_KEY: True},
+        {"response_mode": "receipt", SYNC_STATE_ALIAS_KEY: True},
+    ):
+        receipt_ctx = SimpleNamespace(
+            response_data=_response(_state(0, 6), "behavioral"),
+            monitor=monitor,
+            arguments=receipt_args,
+            meta=None,
+        )
+        enrich_axis_readings(receipt_ctx)
+        assert receipt_ctx.response_data["axis_readings"]["shown_from"] == "behavioral"
+        assert "source_changed" not in receipt_ctx.response_data["axis_readings"]
+        assert monitor._axis_readings_shown_from == "ode_fallback"
+
+    # Check-in 6: mirror check-in shows behavioral E/I/S/V, marks after_receipt, and says "when last shown".
+    shown_ctx = SimpleNamespace(
+        response_data=_response(_state(0, 7), "behavioral"),
+        monitor=monitor,
+        arguments={"response_mode": "mirror"},
+        meta=None,
+    )
+    enrich_axis_readings(shown_ctx)
+    formatted_mirror = format_response(shown_ctx.response_data, {"response_mode": "mirror"})
+    assert formatted_mirror["axis_readings"]["source_changed"] == {
+        "from": "ode_fallback",
+        "to": "behavioral",
+        "after_receipt": True,
+    }
+    assert any(
+        "when last shown they came from the legacy estimator (ODE fallback)" in line
+        for line in formatted_mirror["mirror"]
+    )
+    assert not any("last check-in they came from" in line for line in formatted_mirror["mirror"])
+    assert monitor._axis_readings_shown_from == "behavioral"
+
+    # Check-in 7: subsequent shown check-in does not repeat source_changed.
+    next_ctx = SimpleNamespace(
+        response_data=_response(_state(0, 8), "behavioral"),
+        monitor=monitor,
+        arguments={"response_mode": "compact"},
+        meta=None,
+    )
+    enrich_axis_readings(next_ctx)
+    assert "source_changed" not in next_ctx.response_data["axis_readings"]
+
+    # Direct canonical process_agent_update(response_mode="receipt") publishes compact E/I/S/V and emits source_changed immediately.
+    direct_monitor = SimpleNamespace()
+    enrich_axis_readings(
+        SimpleNamespace(
+            response_data=_response(_state(0, 2), "ode_fallback"),
+            monitor=direct_monitor,
+            arguments={"response_mode": "receipt"},
+            meta=None,
+        )
+    )
+    direct_switch = SimpleNamespace(
+        response_data=_response(_state(0, 6), "behavioral"),
+        monitor=direct_monitor,
+        arguments={"response_mode": "receipt"},
+        meta=None,
+    )
+    enrich_axis_readings(direct_switch)
+    direct_formatted = format_response(direct_switch.response_data, {"response_mode": "receipt"})
+    assert direct_formatted["_mode"] == "receipt"
+    assert direct_formatted["metrics"]["E"] is not None
+    assert direct_formatted["axis_readings"]["source_changed"] == {
+        "from": "ode_fallback",
+        "to": "behavioral",
+    }
+    assert direct_monitor._axis_readings_shown_from == "behavioral"
+
+
+@pytest.mark.asyncio
+async def test_middleware_stamps_sync_state_alias_key_for_explicit_receipt_and_not_direct_update():
+    """resolve_alias + validate_params stamp SYNC_STATE_ALIAS_KEY on sync_state(response_mode='receipt') only."""
+    from src.mcp_handlers.middleware import DispatchContext
+    from src.mcp_handlers.middleware.params_step import resolve_alias, validate_params
+    from src.mcp_handlers.support.param_normalization import SYNC_STATE_ALIAS_KEY
+
+    sync_args = {"response_text": "step", "complexity": 0.5, "response_mode": "receipt"}
+    name, sync_args, ctx = await resolve_alias("sync_state", sync_args, DispatchContext())
+    name, sync_args, ctx = await validate_params(name, sync_args, ctx)
+    assert name == "process_agent_update"
+    assert sync_args.get(SYNC_STATE_ALIAS_KEY) is True
+
+    direct_args = {"response_text": "step", "complexity": 0.5, "response_mode": "receipt", SYNC_STATE_ALIAS_KEY: True}
+    name2, direct_args, ctx2 = await resolve_alias("process_agent_update", direct_args, DispatchContext())
+    name2, direct_args, ctx2 = await validate_params(name2, direct_args, ctx2)
+    assert SYNC_STATE_ALIAS_KEY not in direct_args
+
+
+def test_full_mode_carries_held_axes_parity():
+    from src.mcp_handlers.response_formatter import format_response
+
+    beh_full = format_response(_response(_state(0, 4), "behavioral"), {"response_mode": "full"})
+    assert beh_full["held_axes"] == {"I": None, "V": None}
+
+    ode_full = format_response(_response(_state(0, 4), "ode_fallback"), {"response_mode": "full"})
+    assert "held_axes" not in ode_full
+
+
+def test_unscored_behavioral_axes_do_not_fabricate_boundary_basin():
+    from datetime import datetime, timezone
+    from src.db.base import AgentStateRecord
+    from src.governance_monitor import UNITARESMonitor
+    from src.mcp_handlers.lifecycle.query import _persisted_state_metrics
+
+    # 1. Live monitor.get_metrics(): behavioral E/S read and healthy, I/V never read (I=0.50).
+    monitor = UNITARESMonitor("unscored-basin-test", load_state=False)
+    monitor.state.update_count = 8
+    monitor._last_resolved_risk = 0.12
+    beh = BehavioralEISV()
+    beh.hold_unread = True
+    for _ in range(8):
+        beh.update(0.80, None, 0.16)
+    assert beh.confidence >= 0.3
+    assert not beh.is_scored("I")
+    monitor._behavioral_state = beh
+
+    metrics = monitor.get_metrics(include_state=False)
+    assert metrics["primary_eisv_source"] == "behavioral"
+    assert metrics["I"] == pytest.approx(0.50)
+    assert metrics["unitares_v41"]["basin"] == "high"
+    # Convergence distance uses ODE fallback I rather than unread I=0.50 placeholder.
+    eq = metrics["unitares_v41"]["equilibrium"]
+    expected_eq_dist = ((eq["I_target"] - float(monitor.state.I)) ** 2 + (float(beh.S) - eq["S_target"]) ** 2) ** 0.5
+    assert metrics["unitares_v41"]["convergence"]["equilibrium_distance"] == pytest.approx(expected_eq_dist, rel=1e-4)
+
+    # Scored behavioral |V| > 0.30 does not override ODE V=state.V in get_monitor_metrics.
+    beh_high_v = BehavioralEISV()
+    beh_high_v.hold_unread = True
+    for _ in range(8):
+        beh_high_v.update(0.95, 0.72, 0.16)
+    beh_high_v.V = 0.35
+    monitor._behavioral_state = beh_high_v
+    assert abs(monitor.state.V) <= 0.15
+    assert monitor.get_metrics(include_state=False)["unitares_v41"]["basin"] == "high"
+    monitor._behavioral_state = beh
+
+    # 2. _format_standard: state.basin uses ODE fallback for never-read I while metrics.I stays 0.50.
+    resp = _response(beh, "behavioral")
+    resp["metrics"]["ode"] = {"E": 0.76, "I": 0.81, "S": 0.15, "V": -0.02}
+    standard = _format_standard(resp, "mixed", None)
+    assert standard["metrics"]["I"] == pytest.approx(0.50)
+    assert standard["state"]["basin"] == "high"
+
+    # 3. _persisted_state_metrics: evicted durable row keeps I=0.50, reports eisv_source + axis_readings,
+    # and classifies basin on scored axes + ODE fallback rather than unread I=0.50.
+    persisted_record = AgentStateRecord(
+        state_id=1,
+        identity_id=7,
+        agent_id="evicted-agent",
+        recorded_at=datetime.now(timezone.utc),
+        energy=beh.E,
+        integrity=beh.I,
+        entropy=beh.S,
+        void=beh.V,
+        regime="STABLE",
+        coherence=0.52,
+        epistemic_class="agent_report",
+        state_json={
+            "E": beh.E,
+            "risk_score": 0.12,
+            "risk_score_source": "resolved",
+            "health_status": "healthy",
+            "verdict": "safe",
+            "behavioral_eisv": beh.to_dict_for_persistence(),
+            "eisv_telemetry": {
+                "measurement": {
+                    "primary": {"source": "behavioral"},
+                    "ode": {"values": {"E": 0.76, "I": 0.81, "S": 0.15, "V": -0.02}},
+                }
+            },
+        },
+    )
+    _, projected = _persisted_state_metrics(persisted_record)
+    assert projected["I"] == pytest.approx(0.50)
+    assert projected["eisv_source"] == "behavioral"
+    assert projected["axis_readings"]["axes"]["I"]["status"] == "never_read"
+    assert projected["basin"] == "high"
+
+    # Control: when I IS actually read at 0.55 (< 0.70), basin truthfully reports "boundary".
+    beh_read_low_i = BehavioralEISV()
+    beh_read_low_i.hold_unread = True
+    for _ in range(8):
+        beh_read_low_i.update(0.80, 0.55, 0.16)
+    assert beh_read_low_i.is_scored("I")
+    monitor._behavioral_state = beh_read_low_i
+    assert monitor.get_metrics(include_state=False)["unitares_v41"]["basin"] == "boundary"
+
+
+@pytest.mark.asyncio
+async def test_convergence_guidance_suppresses_ode_fallback_and_skips_unscored_axes():
+    from src.mcp_handlers.updates.enrichments import enrich_convergence_guidance
+
+    meta = SimpleNamespace(total_updates=5)
+    mcp_server = SimpleNamespace(agent_metadata={"a1": meta})
+
+    # 1. Under ode_fallback, behavioral threshold guidance is suppressed honestly.
+    ode_ctx = SimpleNamespace(
+        agent_id="a1",
+        mcp_server=mcp_server,
+        response_data=_response(_state(0, 2), "ode_fallback"),
+    )
+    await enrich_convergence_guidance(ode_ctx)
+    assert ode_ctx.response_data["convergence_guidance"]["suppressed"] is True
+    assert ode_ctx.response_data["convergence_guidance"]["primary_eisv_source"] == "ode_fallback"
+
+    # 2. Under behavioral source, unread I/V placeholders never trigger false I or V coaching,
+    # while scored S > 0.3 still surfaces.
+    beh = _state(0, 6)
+    beh.I = 0.30  # unscored placeholder even if below 0.4
+    beh.V = -0.35  # unscored because I was never read
+    beh.S = 0.42  # scored and above 0.3
+    beh_ctx = SimpleNamespace(
+        agent_id="a1",
+        mcp_server=mcp_server,
+        response_data=_response(beh, "behavioral"),
+    )
+    await enrich_convergence_guidance(beh_ctx)
+    items = beh_ctx.response_data["convergence_guidance"]["guidance"]
+    metrics_coached = [item["metric"] for item in items]
+    assert metrics_coached == ["S (Entropy)"]
