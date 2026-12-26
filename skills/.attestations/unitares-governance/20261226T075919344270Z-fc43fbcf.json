@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-12-26T07:53:19Z",
+  "verified_at": "2026-12-26T07:59:19Z",
   "verified_date": "2026-12-26",
   "verifier": "gemini-4-neon-xhigh (Antigravity_20261225)",
   "source_digests": {
@@ -18,10 +18,10 @@
     "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
     "unitares/src/mcp_handlers/identity/handlers.py": "7b68eb0f7f04ba1e",
     "unitares/src/mcp_handlers/identity/session.py": "6beba60f093c5372",
-    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "79356bb30d072c8b",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "0661ca350921e043",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
-    "unitares/src/mcp_handlers/middleware/identity_step.py": "4c07d4cdc3cb16df",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "9906bf1e0c804666",
     "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
     "unitares/src/mcp_handlers/tool_stability.py": "75119fe183b94386",
     "unitares/src/monitor_metrics.py": "2f76ac1a4ac2f300",
@@ -32,6 +32,9 @@
   "superseded_digests": {
     "unitares/src/mcp_handlers/identity/session.py": [
       "7e4f44db4432df88"
+    ],
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": [
+      "f78d2b5d913701f5"
     ],
     "unitares/src/mcp_handlers/middleware/identity_step.py": [
       "4a081dee9188c2e6"

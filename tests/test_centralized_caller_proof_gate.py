@@ -2157,3 +2157,130 @@ async def test_starlette_http_call_tool_end_to_end_isolation_and_operator_parity
             assert body5["refused"] is True
             assert outcome_spy.await_count == 2
             assert recorded[-1]["agent_id"] is None and recorded[-1]["actor_verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_stdio_and_local_use_tool_neutralize_handler_owned_inferred_refusal_audit(
+    clean_proof_context,
+):
+    """Both stdio (_call_local_tool) and no-invoker handle_use_tool must record
+    neutral audit attribution on handler-owned server_inferred strict refusals."""
+    from src import mcp_server_std
+    from src.mcp_handlers.identity_bootstrap import inferred_binding_refusal_payload
+    from src.mcp_handlers.introspection.tool_introspection import handle_use_tool
+    from src.mcp_handlers.response_base import success_response
+
+    refusal_text = success_response(
+        inferred_binding_refusal_payload(
+            "process_agent_update",
+            retry_call="sync_state",
+            retry_label="sync_state",
+            identity_assurance={"tier": "weak", "proof_origin": "server_inferred"},
+            surface_context={"transport_surface": "process_agent_update"},
+        )
+    )
+
+    async def _fake_dispatch(_name, arguments):
+        arguments["_middleware_identity_result"] = {"agent_uuid": SIBLING_UUID}
+        return refusal_text
+
+    set_session_proof_origin("server_inferred")
+    set_session_resolution_source("stdio_fallback")
+    ctx_tok = set_session_context(session_key="stdio:999", agent_id=SIBLING_UUID)
+    update_context_agent_id(SIBLING_UUID)
+    stdio_rows = []
+    use_tool_rows = []
+    try:
+        with (
+            patch("src.mcp_handlers.dispatch_tool", side_effect=_fake_dispatch),
+            patch(
+                "src.mcp_server_std.record_tool_usage",
+                side_effect=lambda **kw: stdio_rows.append(kw),
+            ),
+            patch(
+                "src.services.tool_usage_recorder.record_tool_usage",
+                side_effect=lambda **kw: use_tool_rows.append(kw),
+            ),
+        ):
+            await mcp_server_std._call_local_tool("sync_state", {"response_text": "hi"})
+            await handle_use_tool(
+                {"tool_name": "sync_state", "arguments": {"response_text": "hi"}}
+            )
+    finally:
+        reset_session_context(ctx_tok)
+
+    assert len(stdio_rows) == 1
+    assert stdio_rows[0]["error_type"] == "identity_required"
+    assert stdio_rows[0]["agent_id"] is None
+    assert stdio_rows[0]["audit_agent_id"] is None
+    assert stdio_rows[0]["actor_verified"] is False
+
+    assert len(use_tool_rows) == 1
+    assert use_tool_rows[0]["error_type"] == "identity_required"
+    assert use_tool_rows[0]["agent_id"] is None
+    assert use_tool_rows[0]["audit_agent_id"] is None
+    assert use_tool_rows[0]["actor_verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_deferred_postgres_session_renewal_preserves_trajectory_required(
+    clean_proof_context,
+):
+    """PATH 2 Postgres resolution with refresh_activity=False exposes
+    trajectory_checked so deferred refresh_resolved_session_activity preserves
+    trajectory_required when re-warming Redis."""
+    from src.mcp_handlers.identity import resolution
+
+    fake_redis = MagicMock()
+    fake_redis.get = AsyncMock(return_value=None)
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock()
+    fake_db.get_session = AsyncMock(
+        return_value=SimpleNamespace(agent_id=SIBLING_UUID)
+    )
+    fake_db.update_session_activity = AsyncMock()
+    cache_spy = AsyncMock()
+
+    with (
+        patch.object(resolution, "_get_redis", return_value=fake_redis),
+        patch.object(resolution, "get_db", return_value=fake_db),
+        patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
+        patch.object(
+            resolution,
+            "_decode_stored_identity",
+            AsyncMock(return_value=(SIBLING_UUID, "Resident")),
+        ),
+        patch.object(resolution, "_get_agent_label", AsyncMock(return_value="Resident")),
+        patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")),
+        patch.object(
+            resolution,
+            "_soft_verify_trajectory",
+            AsyncMock(return_value={"verified": True, "checked": True, "warning": None}),
+        ),
+        patch.object(resolution, "_cache_session", cache_spy),
+    ):
+        res = await resolution.resolve_session_identity(
+            "pg-traj-sid",
+            resume=True,
+            trajectory_signature={"version": 1},
+            refresh_activity=False,
+        )
+        assert res["source"] == "postgres"
+        assert res["trajectory_checked"] is True
+        assert cache_spy.await_count == 0
+
+        await resolution.refresh_resolved_session_activity(
+            "pg-traj-sid",
+            agent_uuid=SIBLING_UUID,
+            display_agent_id=res["agent_id"],
+            from_postgres=True,
+            trajectory_required=bool(res.get("trajectory_checked", False)),
+        )
+
+    cache_spy.assert_awaited_once_with(
+        "pg-traj-sid",
+        SIBLING_UUID,
+        display_agent_id="Resident",
+        trajectory_required=True,
+    )
+    fake_db.update_session_activity.assert_awaited_once_with("pg-traj-sid")

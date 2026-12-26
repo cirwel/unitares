@@ -40,6 +40,7 @@ from src.services.runtime_queries import get_governance_metrics_data, get_health
 from src.services.tool_usage_recorder import (
     build_tool_usage_payload,
     classify_tool_result,
+    is_inferred_identity_refusal,
     record_tool_usage,
     resolve_audit_agent_id,
     resolve_minted_agent_id,
@@ -614,12 +615,7 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
             latency_ms = int((time.monotonic() - t0) * 1000)
             success, error_type = classify_tool_result(result)
             if not nested_delegated:
-                from src.mcp_handlers.context import get_session_proof_origin
-
-                if (
-                    error_type == "identity_required"
-                    and get_session_proof_origin() == "server_inferred"
-                ):
+                if is_inferred_identity_refusal(error_type):
                     caller_id = None
                     recorded_agent_id = None
                 else:
@@ -644,12 +640,7 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         latency_ms = int((time.monotonic() - t0) * 1000)
         success, error_type = classify_tool_result(result)
         if not nested_delegated:
-            from src.mcp_handlers.context import get_session_proof_origin
-
-            if (
-                error_type == "identity_required"
-                and get_session_proof_origin() == "server_inferred"
-            ):
+            if is_inferred_identity_refusal(error_type):
                 caller_id = None
                 recorded_agent_id = None
             else:

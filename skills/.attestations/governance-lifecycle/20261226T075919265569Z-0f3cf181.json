@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-26T07:53:19Z",
+  "verified_at": "2026-12-26T07:59:19Z",
   "verified_date": "2026-12-26",
   "verifier": "gemini-4-neon-xhigh (Antigravity_20261225)",
   "source_digests": {
@@ -22,11 +22,11 @@
     "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
     "unitares/src/mcp_handlers/dialectic/handlers.py": "ea9e105273100b0f",
     "unitares/src/mcp_handlers/identity/handlers.py": "7b68eb0f7f04ba1e",
-    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "79356bb30d072c8b",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "0661ca350921e043",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/lifecycle/self_recovery.py": "651e0542974372ec",
     "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
-    "unitares/src/mcp_handlers/middleware/identity_step.py": "4c07d4cdc3cb16df",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "9906bf1e0c804666",
     "unitares/src/mcp_handlers/support/agent_auth.py": "0e05c6f5d89fc7b3",
     "unitares/src/mcp_handlers/support/pause_ttl.py": "0b985c1dc11abdc4",
     "unitares/src/mcp_handlers/tool_stability.py": "75119fe183b94386",
@@ -43,6 +43,9 @@
   },
   "skill_digest": "feb9890011489767",
   "superseded_digests": {
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": [
+      "f78d2b5d913701f5"
+    ],
     "unitares/src/mcp_handlers/middleware/identity_step.py": [
       "4a081dee9188c2e6"
     ]

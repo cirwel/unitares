@@ -1054,6 +1054,7 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     from src.services.tool_usage_recorder import (
         build_tool_usage_payload,
         classify_tool_result,
+        is_inferred_identity_refusal,
         record_tool_usage,
         resolve_audit_agent_id,
         resolve_dispatch_bound_agent_id,
@@ -1100,8 +1101,12 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         )]
 
     success, error_type = classify_tool_result(result)
-    actor = resolve_minted_agent_id(target, nested.get("agent_id"), result)
-    final_caller = resolve_minted_agent_id(target, caller_id, result)
+    if is_inferred_identity_refusal(error_type):
+        actor = None
+        final_caller = None
+    else:
+        actor = resolve_minted_agent_id(target, nested.get("agent_id"), result)
+        final_caller = resolve_minted_agent_id(target, caller_id, result)
     record_tool_usage(
         tool_name=target,
         agent_id=actor,

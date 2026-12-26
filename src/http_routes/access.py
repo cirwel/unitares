@@ -1214,6 +1214,9 @@ async def _resolve_http_session_binding(
                     agent_uuid=agent_uuid,
                     display_agent_id=resolved.get("agent_id"),
                     from_postgres=(resolved.get("source") == "postgres"),
+                    trajectory_required=bool(
+                        resolved.get("trajectory_checked", False)
+                    ),
                 )
         elif _centralized_policy == "reject_no_exempt":
             _skip_inferred_renewal = True
@@ -1235,6 +1238,9 @@ async def _resolve_http_session_binding(
                         agent_uuid=agent_uuid,
                         display_agent_id=resolved.get("agent_id"),
                         from_postgres=(resolved.get("source") == "postgres"),
+                        trajectory_required=bool(
+                            resolved.get("trajectory_checked", False)
+                        ),
                     )
             else:
                 _skip_inferred_renewal = True

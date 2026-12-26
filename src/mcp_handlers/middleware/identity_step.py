@@ -1466,6 +1466,9 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                         agent_uuid=bound_agent_id,
                         display_agent_id=identity_result.get("agent_id"),
                         from_postgres=(identity_result.get("source") == "postgres"),
+                        trajectory_required=bool(
+                            identity_result.get("trajectory_checked", False)
+                        ),
                     )
             elif _centralized_policy == "reject_no_exempt":
                 _skip_inferred_persistence = True
@@ -1485,6 +1488,9 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                             agent_uuid=bound_agent_id,
                             display_agent_id=identity_result.get("agent_id"),
                             from_postgres=(identity_result.get("source") == "postgres"),
+                            trajectory_required=bool(
+                                identity_result.get("trajectory_checked", False)
+                            ),
                         )
                 else:
                     _skip_inferred_persistence = True

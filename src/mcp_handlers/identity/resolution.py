@@ -1072,6 +1072,7 @@ async def refresh_resolved_session_activity(
     agent_uuid: str,
     display_agent_id: Optional[str] = None,
     from_postgres: bool = False,
+    trajectory_required: bool = False,
 ) -> None:
     """Apply deferred resolver-level Redis/PG renewal once an exempt call is admitted.
 
@@ -1085,6 +1086,7 @@ async def refresh_resolved_session_activity(
                 session_key,
                 agent_uuid,
                 display_agent_id=display_agent_id,
+                trajectory_required=trajectory_required,
             )
         else:
             await _refresh_session_ttl(session_key)
@@ -1183,6 +1185,7 @@ def _resumed_identity_result(
         "identity_resolution_outcome": "resumed",
 
         "trajectory_verified": traj_result.get("verified"),
+        "trajectory_checked": bool(traj_result.get("checked", False)),
 
         "trajectory_warning": traj_result.get("warning"),
 
