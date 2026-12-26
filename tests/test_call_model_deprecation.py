@@ -22,7 +22,7 @@ from src.mcp_handlers.decorators import (
 from src.mcp_handlers.introspection.tool_catalog import (
     describe_tool_deprecation_block,
 )
-from src.tool_descriptions import TOOL_DESCRIPTIONS
+from src.tool_descriptions import TOOL_DESCRIPTIONS, TOOL_SUMMARIES
 
 
 def test_call_model_is_deprecated_but_still_registered():
@@ -51,7 +51,9 @@ def test_consult_is_not_deprecated():
 
 def test_no_description_still_recommends_call_model():
     """Descriptions may name call_model only as deprecated, never as advice."""
-    assert TOOL_DESCRIPTIONS["call_model"].startswith("Deprecated since 2026-10-16")
+    assert "deprecated" in TOOL_SUMMARIES["call_model"].lower()
+    assert "consult(effort='standard')" in TOOL_SUMMARIES["call_model"]
+    assert "Deprecated since 2026-10-16" in TOOL_DESCRIPTIONS["call_model"]
     assert "for a raw completion use call_model" not in TOOL_DESCRIPTIONS["delegate_inference"]
     assert "Use call_model or delegate_inference" not in TOOL_DESCRIPTIONS["consult"]
     assert "call_model or delegate_inference" not in TOOL_DESCRIPTIONS["describe_inference_host"]

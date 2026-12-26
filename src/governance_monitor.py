@@ -1417,7 +1417,11 @@ class UNITARESMonitor:
                         agent_calibration_channel=upstream_sensor_ctx.get(
                             "agent_calibration_channel"
                         ),
-                        outcome_history=call_outcome_history,
+                        outcome_history=(
+                            upstream_sensor_ctx.get("outcome_history")
+                            if "outcome_history" in upstream_sensor_ctx
+                            else call_outcome_history
+                        ),
                         tool_error_rate=upstream_sensor_ctx.get("tool_error_rate"),
                         tool_call_velocity=upstream_sensor_ctx.get("tool_call_velocity"),
                         unique_tools_ratio=upstream_sensor_ctx.get("unique_tools_ratio"),
@@ -1529,7 +1533,19 @@ class UNITARESMonitor:
         # Consumed by _save_state / the state_json writer; nothing computes on it.
         self._behavioral_obs_source = beh_obs_source
 
-        self._behavioral_state.update(beh_E_obs, beh_I_obs, beh_S_obs)
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+        advance_staleness = True
+        if behavioral_sensor_repair_v1_enabled():
+            ep_cls = str(agent_state.get("epistemic_class") or "").strip()
+            if ep_cls in ("substrate_interpretation", "substrate_observation"):
+                advance_staleness = False
+        if advance_staleness:
+            self._behavioral_state.update(beh_E_obs, beh_I_obs, beh_S_obs)
+        else:
+            self._behavioral_state.update(
+                beh_E_obs, beh_I_obs, beh_S_obs, advance_staleness=False
+            )
 
         # ── ODE Dynamics (Diagnostic) ──
         # The ODE engine runs in parallel but does NOT drive verdicts when
