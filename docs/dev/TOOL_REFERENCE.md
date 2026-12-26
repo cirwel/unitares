@@ -27,10 +27,11 @@ The default progressive `tools/list` starts with 13 of them; `list_tools`,
 - **Timeouts** are the limits each tool's `@mcp_tool` wrapper enforces, at the
   shipped defaults. On a running server these variables change some of them:
   `UNITARES_DIALECTIC_REVIEW_BUDGET`, `UNITARES_CALL_MODEL_TIMEOUT`.
-  REST `/v1/tools/call` answers a call by the exact name
-  `get_governance_metrics` or `health_check` through a direct handler that can skip the wrapper.
-  Live diagnostic checks skip it. The Python path for the public health summary
-  uses the wrapped cache reader. The same tool called by another name keeps its limit.
+  The direct REST handler for `get_governance_metrics` always skips the wrapper.
+  The direct REST handler for `health_check` skips the wrapper for live checks
+  and uses the wrapped cache reader for the public health summary.
+  REST `/v1/tools/call` selects these handlers by exact name.
+  The same tool called by another name keeps its limit.
   `use_tool` sets no limit of its own: the call it forwards
   goes back through the same transport as a call to its target,
   with the limit a direct call to that tool has.
@@ -332,7 +333,7 @@ EISV FIELD CONTRACT:
 
 - **Tier** common · **operation** read · **stability** stable
 - **Identity:** `pre_onboard`
-- **Timeout:** 10s · REST can skip this limit for this exact name (see Timeouts above)
+- **Timeout:** 10s · The direct REST handler always skips this limit (see Timeouts above)
 - **Workflow alias:** `check_working_state`
 - **Related:** `process_agent_update`, `observe(action='agent')`, `export(action='history')`
 
@@ -1560,7 +1561,7 @@ System administration, health checks, and diagnostics
 
 - **Tier** essential · **operation** read · **stability** stable
 - **Identity:** `pre_onboard`
-- **Timeout:** 5s · REST can skip this limit for this exact name (see Timeouts above)
+- **Timeout:** 5s · The direct REST handler sometimes skips this limit (see Timeouts above)
 - **Related:** `admin(action='server_info')`, `admin(action='telemetry')`
 
 Read server health. Without diagnostic access you see only cached status, version, timestamp and cache freshness.

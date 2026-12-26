@@ -370,11 +370,15 @@ def test_rest_direct_handlers_that_skip_the_wrapper_are_named(reference, markdow
 
     registry = get_tool_registry()
     bypass = {n for n, h in _DIRECT_HTTP_TOOL_HANDLERS.items() if registry.get(n) is not h}
-    assert set(reference.rest_unbounded) == bypass
-    assert "public health summary" in _intro(markdown)
-    for name in bypass:
-        assert f"`{name}`" in _intro(markdown)
-        assert "REST can skip this limit for this exact name" in _field(
+    assert {t.name for t in _entries(reference).values() if t.rest_bypass} == bypass
+    bullet = " ".join(_timeouts_bullet(markdown).split())
+    assert "`get_governance_metrics` always skips the wrapper" in bullet
+    assert (
+        "`health_check` skips the wrapper for live checks "
+        "and uses the wrapped cache reader for the public health summary."
+    ) in bullet
+    for name, frequency in (("get_governance_metrics", "always"), ("health_check", "sometimes")):
+        assert f"direct REST handler {frequency} skips this limit" in _field(
             _block(markdown, name), "Timeout"
         )
 
@@ -387,8 +391,9 @@ def test_only_the_exact_name_skips_the_limit_on_rest(reference, markdown):
 
     entries = _entries(reference)
     others = []
-    for name in reference.rest_unbounded:
-        tool = entries[name]
+    for tool in entries.values():
+        if not tool.rest_bypass:
+            continue
         others += [alias for alias, _action in tool.workflow_aliases] + tool.older_names
         others += [old for action in tool.actions for old in action.older_names]
     assert others, "no other name to check; the test would pass vacuously"

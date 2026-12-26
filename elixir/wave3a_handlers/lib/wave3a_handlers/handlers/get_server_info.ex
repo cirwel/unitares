@@ -5,7 +5,10 @@ defmodule Wave3aHandlers.Handlers.GetServerInfo do
   Same topology as `Wave3aHandlers.Handlers.HealthCheck` (PR #5), gated on
   `WAVE_3A_GET_SERVER_INFO_ON_BEAM` in the Python routing table
   (`src/wave3a_routing.py`). The BEAM side calls the Python probe at
-  `GET /v1/probe/server_info` and passes the payload through verbatim.
+  `GET /v1/probe/server_info` and returns its data to the Python proxy.
+  The proxy applies `visible_diagnostics` in `src/diagnostic_visibility.py`.
+  Unbound callers without diagnostic access see only public server fields
+  (version, transport, tool count and health).
 
   ## Q2 / FIND-R3 — PID and transport semantics
 
@@ -18,7 +21,7 @@ defmodule Wave3aHandlers.Handlers.GetServerInfo do
   of the governance MCP server", and that server remains the Python
   process. The probe envelope's `meta.probe_process: true` annotation is a
   probe-surface concern and is dropped here so the payload matches the
-  Python handler's `success_response` payload key-for-key (§2.6 parity).
+  Python handler's full diagnostic payload key-for-key (§2.6 parity).
 
   ## Handler contract
 

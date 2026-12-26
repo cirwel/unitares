@@ -399,7 +399,14 @@ async def test_shared_dispatch_rejects_wrapped_non_review_action(action):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_live_redis")
-@pytest.mark.parametrize("transport", ["typed", "use_tool", "rest", "nested_rest", "stdio"])
+@pytest.mark.parametrize("transport,bound", [
+    ("typed", True),
+    *[
+        pytest.param(transport, bound, id=f"{transport}-{'bound' if bound else 'unbound'}")
+        for transport in ("use_tool", "rest", "nested_rest", "stdio")
+        for bound in (True, False)
+    ],
+])
 @pytest.mark.parametrize("wrapped", [False, True], ids=["flat", "kwargs"])
 @pytest.mark.parametrize("op", ["absent", "agreeing", "conflicting"])
 @pytest.mark.parametrize("action,expected", [
@@ -407,7 +414,7 @@ async def test_shared_dispatch_rejects_wrapped_non_review_action(action):
     ("thesis", "USE_DIALECTIC"), (None, "USE_DIALECTIC"),
 ])
 async def test_review_shortcut_selectors_on_each_transport(
-    monkeypatch, transport, wrapped, op, action, expected,
+    monkeypatch, transport, bound, wrapped, op, action, expected,
 ):
     from src import mcp_handlers, mcp_server_std
     from tests.helpers import read_transport as rt
@@ -425,7 +432,13 @@ async def test_review_shortcut_selectors_on_each_transport(
         expected = "USE_DIALECTIC"
     if wrapped:
         args = {"kwargs": args}
-    if wrapped and transport == "typed":
+    resolution = rt.hit() if bound else {}
+    if not bound:
+        # REST also checks the outer alias (default request) before unwrapping.
+        # Explicit null suppresses alias injection and the router defaults to list.
+        if action not in ("list", "get", None) or (wrapped and transport in ("rest", "nested_rest")):
+            expected = "identity_required"
+    elif wrapped and transport == "typed":
         args["kwargs"]["client_session_id"] = rt.AGENT_SESSION
         expected = "USE_DIALECTIC"
     else:
@@ -434,19 +447,26 @@ async def test_review_shortcut_selectors_on_each_transport(
     if transport in ("rest", "nested_rest"):
         if transport == "nested_rest":
             name, args = "use_tool", {"tool_name": name, "arguments": args}
-        result, _, _ = await rt.rest_call(monkeypatch, name, args, strict=True, record_usage=record)
+        result, _, _ = await rt.rest_call(
+            monkeypatch, name, args, strict=True, resolve_result=resolution, record_usage=record,
+        )
     elif transport in ("typed", "use_tool"):
         seen = await rt.mcp_call(
             monkeypatch, "direct" if transport == "typed" else "use_tool", name, rt.signals(),
-            target_arguments=args, strict=True, record_usage=record,
+            target_arguments=args, strict=True, resolve_result=resolution, record_usage=record,
         )
         result = seen["result"]
     else:
         monkeypatch.setattr(mcp_server_std, "record_tool_usage", record)
-        with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", AsyncMock(return_value=rt.hit())), \
+        monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+        with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", AsyncMock(return_value=resolution)), \
              patch("src.mcp_handlers.middleware.identity_step._lookup_core_agent_row_status", AsyncMock(return_value="active")):
             result = await mcp_server_std._call_local_tool(name, args)
-    if expected == "USE_DIALECTIC":
+    if expected == "identity_required":
+        review.assert_not_awaited()
+        answer = _payload(result)
+        assert answer["refused"] is True and answer["status"] == expected
+    elif expected == "USE_DIALECTIC":
         review.assert_not_awaited()
         answer = _payload(result)
         assert answer["success"] is False and answer["error_code"] == expected
@@ -461,3 +481,5 @@ async def test_review_shortcut_selectors_on_each_transport(
     else:
         review.assert_awaited_once()
         assert review.await_args.args[0]["action"] == expected
+        if not bound:
+            assert expected in ("list", "get")

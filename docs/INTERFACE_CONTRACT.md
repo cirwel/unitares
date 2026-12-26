@@ -1643,7 +1643,6 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 This is a major release because the same unbound calls that returned
 diagnostics in 3.x now return summaries or a refusal. The document shape
 is unchanged, so the schema stays `unitares.interface-contract.v1`.
-Contract 3.5.0 belongs to #3648, which merges first.
 
 - **Compatibility:** Without diagnostic access, an unbound client loses
   `checks`, `operator_summary`, `redis_present`, `identity_continuity_mode`,
@@ -1651,10 +1650,12 @@ Contract 3.5.0 belongs to #3648, which merges first.
   `admin(action='server_info')` and its alias `get_server_info` omit the
   build date, detailed tool counts, PIDs, uptime, process list, process
   limit and PID file details. `detect_stuck_agents({})` returns
-  `DIAGNOSTICS_RESTRICTED` before scanning the fleet. For any caller,
-  `request_review` returns `USE_DIALECTIC` for unsupported actions
-  (including explicit null), a conflicting `op` or
-  a typed MCP call with `kwargs`. No review opens on refusal.
+  `DIAGNOSTICS_RESTRICTED` before scanning the fleet.
+  Where identity is required, unbound `request_review` calls over REST,
+  `use_tool` or stdio return `identity_required` before selector validation.
+  When validation runs, unsupported actions (including explicit null),
+  a conflicting `op` or a typed MCP call with `kwargs` return
+  `USE_DIALECTIC`. No review opens on either refusal.
 - **Client action:** Pass the `client_session_id` from `start_session` on
   diagnostic reads that need details or a fleet sweep. Pass `request_review`
   parameters directly and use `action='request'`, `'list'` or `'get'`.

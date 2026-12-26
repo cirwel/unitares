@@ -65,6 +65,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
@@ -126,7 +127,7 @@ class ToolEntry:
     older_names: list[str] = field(default_factory=list)
     actions: list[ActionEntry] = field(default_factory=list)
     routed: bool = False
-    rest_unbounded: bool = False
+    rest_bypass: Literal["always", "sometimes"] | None = None
 
 
 @dataclass
@@ -143,7 +144,6 @@ class Reference:
     progressive: int
     workflow_alias_count: int
     unplaced_aliases: list[tuple[str, str]]
-    rest_unbounded: list[str]
 
 
 def _alias_call(alias) -> str:
@@ -218,18 +218,15 @@ def _action_entries(
     return entries, bool(action_map)
 
 
-def _rest_unbounded(definitions: dict) -> set[str]:
-    """Tools REST can answer outside the timeout wrapper.
+def _rest_bypass(definitions: dict) -> dict[str, Literal["always", "sometimes"]]:
+    """Classify direct REST handlers that differ from the registered wrapper."""
+    from src.services.http_tool_service import _DIRECT_HTTP_TOOL_HANDLERS, _execute_http_health_check
 
-    ``/v1/tools/call`` short-circuits dispatch for the tools in
-    ``_DIRECT_HTTP_TOOL_HANDLERS``. Where the mapped handler is the registered
-    ``@mcp_tool`` wrapper the limit still applies; where it is a separate
-    function it can still delegate to the wrapped handler for some calls.
-    """
-    from src.services.http_tool_service import _DIRECT_HTTP_TOOL_HANDLERS
-
+    # The registry identifies shortcuts, but only the health handler delegates
+    # public reads back to the registered wrapper.
     return {
-        name for name, handler in _DIRECT_HTTP_TOOL_HANDLERS.items()
+        name: "sometimes" if handler is _execute_http_health_check else "always"
+        for name, handler in _DIRECT_HTTP_TOOL_HANDLERS.items()
         if name in definitions and handler is not definitions[name].handler
     }
 
@@ -270,7 +267,7 @@ def collect() -> Reference:
 
     wire_position = {name: index for index, name in enumerate(WIRE_ORDER)}
     workflow = set(AGENT_WORKFLOW_ALIASES)
-    rest_unbounded = _rest_unbounded(definitions)
+    rest_bypass = _rest_bypass(definitions)
 
     tools: list[ToolEntry] = []
     for name, definition in definitions.items():
@@ -304,7 +301,7 @@ def collect() -> Reference:
                 ),
                 actions=actions,
                 routed=routed,
-                rest_unbounded=name in rest_unbounded,
+                rest_bypass=rest_bypass.get(name),
             )
         )
 
@@ -359,7 +356,6 @@ def collect() -> Reference:
         unplaced_aliases=sorted(
             (old, _alias_call(alias)) for old, alias in aliases.items() if old not in placed
         ),
-        rest_unbounded=sorted(rest_unbounded),
     )
 
 
@@ -457,8 +453,8 @@ def _timeout_line(tool: ToolEntry) -> str:
     text = seconds(tool.timeout)
     if tool.routed and any(a.timeout != tool.timeout for a in tool.actions):
         text += " for the router; some actions stop sooner (table below)"
-    if tool.rest_unbounded:
-        text += " · REST can skip this limit for this exact name (see Timeouts above)"
+    if tool.rest_bypass:
+        text += f" · The direct REST handler {tool.rest_bypass} skips this limit (see Timeouts above)"
     return text
 
 
@@ -555,14 +551,18 @@ def render(reference: Reference) -> str:
         " of them; `list_tools`,\n`describe_tool` and `use_tool` reach the rest."
     )
     rest = ""
-    if reference.rest_unbounded:
-        names = [f"`{name}`" for name in reference.rest_unbounded]
-        either = names[-1] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
-        rest = (
-            f"\n  REST `/v1/tools/call` answers a call by the exact name"
-            f"\n  {either} through a direct handler that can skip the wrapper."
-            "\n  Live diagnostic checks skip it. The Python path for the public health summary"
-            "\n  uses the wrapped cache reader. The same tool called by another name keeps its limit."
+    for tool in sorted(tools, key=lambda t: t.name):
+        if tool.rest_bypass == "always":
+            rest += f"\n  The direct REST handler for `{tool.name}` always skips the wrapper."
+        elif tool.rest_bypass == "sometimes":
+            rest += (
+                f"\n  The direct REST handler for `{tool.name}` skips the wrapper for live checks"
+                "\n  and uses the wrapped cache reader for the public health summary."
+            )
+    if rest:
+        rest += (
+            "\n  REST `/v1/tools/call` selects these handlers by exact name."
+            "\n  The same tool called by another name keeps its limit."
         )
     no_limit = sorted(t.name for t in tools if t.timeout is None)
     forwarding = ""
