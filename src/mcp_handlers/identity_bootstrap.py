@@ -760,6 +760,30 @@ async def is_exempt_from_caller_proof(agent_uuid: str | None) -> bool:
         return False
 
 
+async def resolve_caller_proof_exemption(agent_uuid: str | None) -> bool:
+    """Evaluate ``is_exempt_from_caller_proof`` at most once per request for a
+    given ``agent_uuid``.
+
+    Both the admission-gated renewal branch (``identity_step.py`` /
+    ``http_routes/access.py``) and the final centralized gate
+    (``inferred_binding_gate_refusal``) read this helper so renewal and
+    enforcement can never diverge if a second lookup times out or errors.
+    """
+    if not agent_uuid:
+        return False
+    from src.mcp_handlers.context import (
+        get_caller_proof_exemption,
+        set_caller_proof_exemption,
+    )
+
+    cached = get_caller_proof_exemption()
+    if cached is not None and cached[0] == agent_uuid:
+        return cached[1]
+    exempt = await is_exempt_from_caller_proof(agent_uuid)
+    set_caller_proof_exemption((agent_uuid, exempt))
+    return exempt
+
+
 def _format_retry_call(
     retry_call: str,
     *,
@@ -1025,8 +1049,10 @@ def is_unproven_for_centralized_gate() -> bool:
     Covers both ``proof_origin == "server_inferred"`` (fingerprint, pin,
     injected CSID, sticky cache, bare OAuth client) AND connection-scoped
     ``session_resolution_source == "mcp_session_id"`` (shared across subagents
-    on one MCP connection) so admission is consistent across cold and warm
-    sticky-cache states.
+    on one MCP connection) so centralized-gate admission is consistent across
+    cold and warm sticky-cache states. ``handler_owned`` check-in/knowledge
+    paths retain their existing ``proof_origin == "server_inferred"`` rules
+    for stateful ``Mcp-Session-Id`` callers.
     """
     from src.mcp_handlers.context import (
         get_session_proof_origin,
@@ -1129,7 +1155,7 @@ async def inferred_binding_gate_refusal(
     if policy_class == "handler_owned":
         return None
 
-    if policy_class == "reject" and await is_exempt_from_caller_proof(bound_agent_id):
+    if policy_class == "reject" and await resolve_caller_proof_exemption(bound_agent_id):
         return None
 
     from src.mcp_handlers.decorators import resolve_call_operation

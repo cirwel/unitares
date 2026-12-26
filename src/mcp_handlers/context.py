@@ -501,6 +501,30 @@ def get_deferred_pin_refresh_candidate() -> Optional[str]:
     return _deferred_pin_refresh_candidate.get()
 
 
+# Request-scoped memo of ``(agent_uuid, is_exempt)`` from
+# ``identity_bootstrap.resolve_caller_proof_exemption`` so pre-dispatch renewal
+# and the final centralized gate always act on ONE exemption decision instead
+# of querying the DB twice and risking disagreeing outcomes.
+_caller_proof_exemption: ContextVar[Optional[tuple[str, bool]]] = ContextVar(
+    'caller_proof_exemption', default=None
+)
+
+
+def set_caller_proof_exemption(decision: Optional[tuple[str, bool]]) -> object:
+    """Record the request-scoped caller-proof exemption decision."""
+    return _caller_proof_exemption.set(decision)
+
+
+def reset_caller_proof_exemption(token: object) -> None:
+    """Restore the request-scoped caller-proof exemption decision."""
+    _caller_proof_exemption.reset(token)
+
+
+def get_caller_proof_exemption() -> Optional[tuple[str, bool]]:
+    """Return the cached ``(agent_uuid, is_exempt)`` decision for this request."""
+    return _caller_proof_exemption.get()
+
+
 # Shadow pin lookup observation. Set by derive_session_key after-hook when a
 # non-pin path won despite an IP/UA fingerprint signal being present — answers
 # "would the pin have hit if we'd looked it up?" without changing resolution

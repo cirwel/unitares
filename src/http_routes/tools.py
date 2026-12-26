@@ -275,6 +275,7 @@ async def _execute_http_tool_in_context(
         get_deferred_pin_refresh_candidate,
         get_session_proof_origin,
         get_session_resolution_source,
+        reset_caller_proof_exemption,
         reset_continuity_token_invalid,
         reset_credential_proof_uuid,
         reset_deferred_pin_refresh_candidate,
@@ -283,6 +284,7 @@ async def _execute_http_tool_in_context(
         reset_session_resolution_source,
         reset_session_signals,
         reset_unbound_resolution,
+        set_caller_proof_exemption,
         set_credential_proof_uuid,
         set_deferred_pin_refresh_candidate,
         set_session_context,
@@ -302,6 +304,7 @@ async def _execute_http_tool_in_context(
     deferred_pin_token = set_deferred_pin_refresh_candidate(
         get_deferred_pin_refresh_candidate()
     )
+    exemption_token = set_caller_proof_exemption(None)
     token_invalid_token = clear_continuity_token_invalid()
     unbound_res_token = set_unbound_resolution(None)
     # Start the identity context unbound. ``X-Agent-Id`` remains available in
@@ -350,6 +353,7 @@ async def _execute_http_tool_in_context(
         reset_session_context(context_token)
         reset_unbound_resolution(unbound_res_token)
         reset_continuity_token_invalid(token_invalid_token)
+        reset_caller_proof_exemption(exemption_token)
         reset_deferred_pin_refresh_candidate(deferred_pin_token)
         reset_credential_proof_uuid(credential_proof_token)
         reset_session_resolution_source(resolution_source_token)
@@ -481,6 +485,7 @@ async def http_call_tool(request):
 
         from src.mcp_handlers.context import (
             clear_continuity_token_invalid,
+            reset_caller_proof_exemption,
             reset_continuity_token_invalid,
             reset_credential_proof_uuid,
             reset_csid_injected_source,
@@ -489,6 +494,7 @@ async def http_call_tool(request):
             reset_session_proof_origin,
             reset_session_resolution_source,
             reset_unbound_resolution,
+            set_caller_proof_exemption,
             set_credential_proof_uuid,
             set_csid_injected_source,
             set_csid_transport_injected,
@@ -502,6 +508,7 @@ async def http_call_tool(request):
         resolution_source_token = set_session_resolution_source(None)
         credential_proof_token = set_credential_proof_uuid(None)
         deferred_pin_token = set_deferred_pin_refresh_candidate(None)
+        exemption_token = set_caller_proof_exemption(None)
         token_invalid_token = clear_continuity_token_invalid()
         unbound_res_token = set_unbound_resolution(None)
         csid_injected_token = set_csid_transport_injected(False)
@@ -522,6 +529,7 @@ async def http_call_tool(request):
             reset_csid_transport_injected(csid_injected_token)
             reset_unbound_resolution(unbound_res_token)
             reset_continuity_token_invalid(token_invalid_token)
+            reset_caller_proof_exemption(exemption_token)
             reset_deferred_pin_refresh_candidate(deferred_pin_token)
             reset_credential_proof_uuid(credential_proof_token)
             reset_session_resolution_source(resolution_source_token)

@@ -109,6 +109,7 @@ async def execute_nested_http_tool(
         get_session_proof_origin,
         get_session_resolution_source,
         get_session_signals,
+        reset_caller_proof_exemption,
         reset_continuity_token_invalid,
         reset_credential_proof_uuid,
         reset_csid_injected_source,
@@ -118,6 +119,7 @@ async def execute_nested_http_tool(
         reset_session_proof_origin,
         reset_session_resolution_source,
         reset_unbound_resolution,
+        set_caller_proof_exemption,
         set_credential_proof_uuid,
         set_csid_injected_source,
         set_csid_transport_injected,
@@ -157,6 +159,7 @@ async def execute_nested_http_tool(
     deferred_pin_token = set_deferred_pin_refresh_candidate(
         None if explicit_session else get_deferred_pin_refresh_candidate()
     )
+    exemption_token = set_caller_proof_exemption(None)
     credential_proof_token = set_credential_proof_uuid(None)
     token_invalid_token = clear_continuity_token_invalid()
     unbound_res_token = set_unbound_resolution(None)
@@ -226,6 +229,7 @@ async def execute_nested_http_tool(
         reset_session_context(context_token)
         reset_unbound_resolution(unbound_res_token)
         reset_continuity_token_invalid(token_invalid_token)
+        reset_caller_proof_exemption(exemption_token)
         reset_deferred_pin_refresh_candidate(deferred_pin_token)
         reset_credential_proof_uuid(credential_proof_token)
         reset_session_resolution_source(resolution_source_token)

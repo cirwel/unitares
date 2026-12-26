@@ -1014,6 +1014,24 @@ def _validate_session_key(session_key: str) -> str:
     return session_key
 
 
+def _stamp_verified_token_proof(token_agent_uuid: str) -> None:
+    """Upgrade request provenance when a verified continuity token matches the
+    resolved agent UUID (whether via keyed/PATH 1/PATH 2 hit or PATH 2.8
+    token_rebind).
+    """
+    try:
+        from ..context import (
+            set_credential_proof_uuid,
+            set_session_proof_origin,
+            set_session_resolution_source,
+        )
+        set_credential_proof_uuid(token_agent_uuid)
+        set_session_proof_origin("caller_asserted")
+        set_session_resolution_source("continuity_token")
+    except Exception:
+        pass
+
+
 async def _refresh_session_ttl(session_key: str) -> None:
     """SLIDING TTL: refresh the Redis session expiry on every cache hit (v2.5.5).
 
@@ -1402,6 +1420,8 @@ async def resolve_session_identity(
         if _kind == "keyed" and resume and _keyed_uuid:
             # Sliding TTL, as on a PATH 1 hit: the binding keeps its recorded
             # fingerprint, which the strict check above compares against.
+            if token_agent_uuid and token_agent_uuid == _keyed_uuid:
+                _stamp_verified_token_proof(token_agent_uuid)
             if refresh_activity:
                 await _refresh_session_ttl(session_key)
             _keyed_status = await _get_agent_status(_keyed_uuid)
@@ -1542,6 +1562,9 @@ async def resolve_session_identity(
                             # Soft trajectory verification (v2.8)
                             traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "redis")
 
+                            if token_agent_uuid and token_agent_uuid == agent_uuid:
+                                _stamp_verified_token_proof(token_agent_uuid)
+
                             # SLIDING TTL: Refresh Redis expiry on every hit (v2.5.5)
                             if refresh_activity:
                                 await _refresh_session_ttl(session_key)
@@ -1647,6 +1670,9 @@ async def resolve_session_identity(
 
                 # Soft trajectory verification (v2.8)
                 traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "postgres")
+
+                if token_agent_uuid and token_agent_uuid == agent_uuid:
+                    _stamp_verified_token_proof(token_agent_uuid)
 
                 if refresh_activity:
                     # Warm Redis cache for next time (cache UUID + display agent_id)
@@ -1822,17 +1848,7 @@ async def resolve_session_identity(
                     # issuance and for caller-proven write gates on both MCP
                     # and REST (the underlying session key may have been
                     # server-inferred before PATH 2.8 token_rebind took over).
-                    try:
-                        from ..context import (
-                            set_credential_proof_uuid,
-                            set_session_proof_origin,
-                            set_session_resolution_source,
-                        )
-                        set_credential_proof_uuid(token_agent_uuid)
-                        set_session_proof_origin("caller_asserted")
-                        set_session_resolution_source("continuity_token")
-                    except Exception:
-                        pass
+                    _stamp_verified_token_proof(token_agent_uuid)
                     return {
                         "agent_id": agent_id,
                         "public_agent_id": agent_id,

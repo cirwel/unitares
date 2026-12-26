@@ -613,6 +613,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # proof of an agent into a later call that only infers it. The proof
     # origin is cleared with it; this request's derivation stamps it again.
     from ..context import (
+        set_caller_proof_exemption,
         set_credential_proof_uuid,
         set_deferred_pin_refresh_candidate,
         set_session_proof_origin,
@@ -620,6 +621,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     set_credential_proof_uuid(None)
     set_session_proof_origin(None)
     set_deferred_pin_refresh_candidate(None)
+    set_caller_proof_exemption(None)
 
     # Unified session key derivation via SessionSignals + derive_session_key()
     from ..context import get_session_signals
@@ -650,30 +652,46 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         and canonical_name not in _IDENTITY_LIFECYCLE_TOOLS
     )
 
+    from src.mcp_handlers.identity_bootstrap import (
+        centralized_inferred_gate_policy,
+        is_strict_identity_required,
+        is_unproven_for_centralized_gate,
+        resolve_caller_proof_exemption,
+    )
+    _centralized_policy = (
+        centralized_inferred_gate_policy(name, arguments)
+        if is_strict_identity_required()
+        else None
+    )
+
     # --- Operator-token identity parity on /mcp/ ---
-    # Mirrors REST's _resolve_http_operator: when the caller carries a valid
-    # X-Unitares-Operator header and did not supply explicit per-session proof
-    # (client_session_id, continuity_token, agent_uuid, X-Session-ID), earn the
-    # operator token's own stable persisted identity with proof_origin =
-    # "caller_asserted" instead of falling through to a shared sticky/pin
-    # binding (which would either mis-attribute to a sibling or fail the
-    # centralized server_inferred gate). Deliberately skips sticky cache and
-    # fingerprint anchor writes so operator identity never leaks onto shared
-    # connections.
+    # Mirrors REST's _resolve_http_operator for calls governed by the
+    # centralized strict gate (skipping pre_onboard reads so operator target
+    # reads stay unbound, and skipping handler_owned check-ins/notes so an
+    # MCP client configured with X-Unitares-Operator never silently reattributes
+    # an agent's sync_state or leave_note onto the operator UUID). Also counts
+    # X-Session-ID as explicit proof only when Mcp-Session-Id will not outrank
+    # it in derive_session_key. Deliberately skips sticky cache and fingerprint
+    # anchor writes so operator identity never leaks onto shared connections.
     _operator_token = (
         getattr(signals, "unitares_operator_token", None) if signals else None
+    )
+    _x_session_id_wins = bool(
+        signals
+        and getattr(signals, "x_session_id", None)
+        and not getattr(signals, "mcp_session_id", None)
     )
     _has_explicit_session_proof = bool(
         client_session_id
         or continuity_token
         or (arguments and arguments.get("agent_uuid"))
-        or (signals and getattr(signals, "x_session_id", None))
+        or _x_session_id_wins
     )
     if (
         _operator_token
+        and _centralized_policy is not None
         and not force_new
         and not _has_explicit_session_proof
-        and not is_pre_onboard_read
         and canonical_name not in _IDENTITY_LIFECYCLE_TOOLS
     ):
         from ..identity.operator import resolve_operator_identity
@@ -816,17 +834,6 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     if force_new and transport_key:
         invalidate_transport_binding(transport_key)
 
-    from src.mcp_handlers.identity_bootstrap import (
-        centralized_inferred_gate_policy,
-        is_exempt_from_caller_proof,
-        is_strict_identity_required,
-        is_unproven_for_centralized_gate,
-    )
-    _centralized_policy = (
-        centralized_inferred_gate_policy(name, arguments)
-        if is_strict_identity_required()
-        else None
-    )
     if _centralized_policy is not None:
         session_key = await derive_session_key(
             signals, arguments, refresh_pin_ttl=False
@@ -1134,12 +1141,11 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         # creating new identities, we are looking up the existing one.
         # On strict centralized-gate calls (both reject and reject_no_exempt)
         # with an unproven binding, defer resolver-level Redis/PG TTL refreshes
-        # until admission is known so refused calls never prolong inferred
-        # sessions while admitted exempt residents renew cleanly below.
+        # until admission is known (even if a continuity_token was supplied,
+        # since a mismatched/rejected token must not prolong an inferred row).
         _suppress_resolver_refresh = (
             _centralized_policy is not None
             and is_unproven_for_centralized_gate()
-            and not _token_agent_uuid
         )
         if _suppress_resolver_refresh:
             identity_result = await resolve_session_identity(
@@ -1371,19 +1377,28 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
             logger.info(f"[DISPATCH] Ephemeral identity created (not persisted): {bound_agent_id[:8]}...")
 
         # Admission-gated renewal for strict centralized-gate calls:
-        # - reject_no_exempt + unproven: never renew (refusal guaranteed)
-        # - reject + unproven: renew pin, resolver TTL, PG activity, anchor,
-        #   and sticky cache ONLY if the resolved agent is substrate-exempt.
+        # - if PATH 1/2/2.75/2.8 upgraded the binding to caller-proven, apply
+        #   deferred resolver session renewal and proceed normally;
+        # - reject_no_exempt + unproven: never renew (refusal guaranteed);
+        # - reject + unproven: evaluate the ONE request-scoped exemption
+        #   decision and renew pin, resolver TTL, PG activity, anchor, and
+        #   sticky cache ONLY if admitted.
         _skip_inferred_persistence = False
-        if (
-            bound_agent_id
-            and _centralized_policy is not None
-            and is_unproven_for_centralized_gate()
-        ):
-            if _centralized_policy == "reject_no_exempt":
+        if bound_agent_id and _centralized_policy is not None:
+            if not is_unproven_for_centralized_gate():
+                if _suppress_resolver_refresh and identity_result:
+                    from ..identity.resolution import refresh_resolved_session_activity
+
+                    await refresh_resolved_session_activity(
+                        session_key,
+                        agent_uuid=bound_agent_id,
+                        display_agent_id=identity_result.get("agent_id"),
+                        from_postgres=(identity_result.get("source") == "postgres"),
+                    )
+            elif _centralized_policy == "reject_no_exempt":
                 _skip_inferred_persistence = True
             else:
-                _exempt_admitted = await is_exempt_from_caller_proof(bound_agent_id)
+                _exempt_admitted = await resolve_caller_proof_exemption(bound_agent_id)
                 if _exempt_admitted:
                     from ..context import get_deferred_pin_refresh_candidate
                     from ..identity.resolution import refresh_resolved_session_activity

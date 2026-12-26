@@ -1038,9 +1038,9 @@ async def _resolve_http_session_binding(
     from src.mcp_handlers.identity_bootstrap import (
         caller_sent_usable_session_id,
         centralized_inferred_gate_policy,
-        is_exempt_from_caller_proof,
         is_strict_identity_required,
         is_unproven_for_centralized_gate,
+        resolve_caller_proof_exemption,
     )
 
     caller_sent_session_id = caller_sent_usable_session_id(arguments)
@@ -1051,8 +1051,12 @@ async def _resolve_http_session_binding(
     )
     # The derivation stamps the source that won. Clear the slot first so the
     # value read below is this derivation's, never one left by the
-    # transport's own derivation in _inject_http_client_session.
+    # transport's own derivation in _inject_http_client_session. Also clear any
+    # request-scoped exemption memo so each prebind computes a fresh decision.
+    from src.mcp_handlers.context import set_caller_proof_exemption
+
     set_session_resolution_source(None)
+    set_caller_proof_exemption(None)
     if _centralized_policy is not None:
         session_key = await derive_session_key(
             signals, arguments, refresh_pin_ttl=False
@@ -1124,7 +1128,6 @@ async def _resolve_http_session_binding(
     _suppress_resolver_refresh = (
         _centralized_policy is not None
         and is_unproven_for_centralized_gate()
-        and not token_agent_uuid
     )
     if _suppress_resolver_refresh:
         resolved = await resolve_session_identity(
@@ -1188,17 +1191,30 @@ async def _resolve_http_session_binding(
     # Third and last prebind path, same rule (see _preserve_explicit_target):
     # a resumed session binding identifies the caller, not the target.
     _preserve_explicit_target(arguments, agent_uuid)
-    # Admission-gated renewal: for strict centralized-gate calls with an
-    # unproven binding, renew pin TTL, resolver Redis/PG activity, sticky
-    # cache, and PG session activity ONLY when the call is admitted (i.e.,
-    # policy_class == "reject" and the resolved agent is substrate-exempt).
-    # handler_owned calls retain normal renewal unchanged.
+    # Admission-gated renewal: for strict centralized-gate calls, if PATH 1/2
+    # or PATH 2.8 upgraded the binding to caller-proven, apply deferred
+    # resolver session renewal and proceed; otherwise renew pin TTL, resolver
+    # activity, sticky cache, and PG session activity ONLY when the single
+    # request-scoped exemption decision admits the call. handler_owned calls
+    # retain normal renewal unchanged.
     _skip_inferred_renewal = False
-    if _centralized_policy is not None and is_unproven_for_centralized_gate():
-        if _centralized_policy == "reject_no_exempt":
+    if _centralized_policy is not None:
+        if not is_unproven_for_centralized_gate():
+            if _suppress_resolver_refresh:
+                from src.mcp_handlers.identity.resolution import (
+                    refresh_resolved_session_activity,
+                )
+
+                await refresh_resolved_session_activity(
+                    session_key,
+                    agent_uuid=agent_uuid,
+                    display_agent_id=resolved.get("agent_id"),
+                    from_postgres=(resolved.get("source") == "postgres"),
+                )
+        elif _centralized_policy == "reject_no_exempt":
             _skip_inferred_renewal = True
         else:
-            _exempt_admitted = await is_exempt_from_caller_proof(agent_uuid)
+            _exempt_admitted = await resolve_caller_proof_exemption(agent_uuid)
             if _exempt_admitted:
                 from src.mcp_handlers.context import get_deferred_pin_refresh_candidate
                 from src.mcp_handlers.identity.resolution import (
