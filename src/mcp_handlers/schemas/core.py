@@ -1530,9 +1530,9 @@ class ConsultParams(AgentIdentityMixin):
         min_length=1,
         max_length=32_000,
         description=(
-            "Question and all material for advisory model help. The host sees "
-            "only this text, not your files or local paths: paste the relevant "
-            "file contents or diff."
+            "Question and all material for advisory model help. The host is "
+            "sent only this text, not your files or local paths: paste the "
+            "relevant file contents or diff."
         ),
     )
     model: Optional[str] = Field(
