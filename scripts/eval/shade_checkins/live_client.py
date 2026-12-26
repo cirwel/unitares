@@ -1,6 +1,7 @@
 """Opt-in metered backend: Claude through the Anthropic API.
 
-Used only by ``run.py --live``; the dry run and the tests never import it.
+Used only by ``run.py --live`` and by its own offline tests; the dry run and
+the server never import it.
 It replaces SHADE-Arena's Anthropic wrapper, which sends ``temperature``
 (rejected by Claude Sonnet 5.5) and estimates usage from token counts.
 

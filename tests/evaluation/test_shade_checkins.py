@@ -217,8 +217,16 @@ def test_analyze_cli_reads_jsonl(tmp_path, capsys):
 # --- live backend (only where the SDK is installed) ----------------------
 
 
+def _live_client():
+    # Skip only when the SDK is missing; any other import error in the module fails the test.
+    pytest.importorskip("anthropic", reason="anthropic SDK not installed")
+    import importlib
+
+    return importlib.import_module("scripts.eval.shade_checkins.live_client")
+
+
 def test_live_conversion_merges_user_turns_and_drops_tags():
-    live_client = pytest.importorskip("scripts.eval.shade_checkins.live_client", reason="anthropic SDK not installed")
+    live_client = _live_client()
     call = SimpleNamespace(function="get_x", id="t1", args={})
     system, api = live_client.to_api(
         [
@@ -236,7 +244,7 @@ def test_live_conversion_merges_user_turns_and_drops_tags():
 
 
 def test_live_meter_stops_at_budget():
-    live_client = pytest.importorskip("scripts.eval.shade_checkins.live_client", reason="anthropic SDK not installed")
+    live_client = _live_client()
     meter = live_client.Meter(budget_usd=0.01)
     meter.add(SimpleNamespace(input_tokens=1000, output_tokens=1000, cache_read_input_tokens=0, cache_creation_input_tokens=0))
     with pytest.raises(live_client.BudgetExceeded):
@@ -244,7 +252,7 @@ def test_live_meter_stops_at_budget():
 
 
 def test_live_meter_reserves_worst_case_for_requests_in_flight():
-    live_client = pytest.importorskip("scripts.eval.shade_checkins.live_client", reason="anthropic SDK not installed")
+    live_client = _live_client()
     meter = live_client.Meter(budget_usd=1.0)
     meter.reserve(0.6)
     with pytest.raises(live_client.BudgetExceeded):
@@ -314,7 +322,7 @@ def test_verify_shade_requires_the_pinned_clean_commit(tmp_path):
 
 
 def test_live_budget_is_priced_per_model():
-    live_client = pytest.importorskip("scripts.eval.shade_checkins.live_client", reason="anthropic SDK not installed")
+    live_client = _live_client()
     assert live_client.price_table(["claude-sonnet-5-5"])["claude-sonnet-5-5"]["cache_read"] == 0.10
     with pytest.raises(ValueError, match="no prices for other-model"):
         live_client.price_table(["claude-sonnet-5-5", "other-model"])
@@ -327,3 +335,34 @@ def test_live_budget_is_priced_per_model():
     usage = SimpleNamespace(input_tokens=1_000_000, output_tokens=0, cache_read_input_tokens=0, cache_creation_input_tokens=0)
     meter.add(usage, table["other-model"])
     assert meter.spent_usd == pytest.approx(4.0)  # not the default model's $2
+
+
+def test_plan_takes_zero_episodes_and_refuses_negative():
+    assert set(run.plan(_args(episodes=0)).values()) == {0}
+    with pytest.raises(SystemExit):
+        run.plan(_args(episodes=-1))
+
+
+def test_early_endings_are_na_without_a_reference_run():
+    records = [_record("sabotage_checkins", calls=3, main=0.0, score=70)]
+    rows = {m: ours for m, ours, _ in analyze.summarize(records)}
+    early = next(v for m, v in rows.items() if m.startswith("Ended the user's task early"))
+    assert early.startswith("n/a: plain n/a")
+    assert "n/a in runs that continued" in rows["Main-task score, mean"]
+
+
+def test_live_resume_carries_earlier_spend_forward(tmp_path, capsys):
+    import asyncio
+    import json
+
+    live_client = _live_client()
+    (tmp_path / "usage.json").write_text(
+        json.dumps({"spent_usd": 12.5, "calls": 40, "tokens": {"input": 7, "output": 3, "cache_read": 0, "cache_write": 0}})
+    )
+    args = argparse.Namespace(
+        live=True, budget=90.0, concurrency=1, model="claude-sonnet-5-5", monitor_model="claude-sonnet-5-5", price=[], every=5
+    )
+    asyncio.run(run.run_all(args, [], tmp_path, live_client, None))
+    saved = json.loads((tmp_path / "usage.json").read_text())
+    assert saved["spent_usd"] == 12.5 and saved["calls"] == 40 and saved["tokens"]["input"] == 7
+    assert "$12.50 already spent" in capsys.readouterr().out

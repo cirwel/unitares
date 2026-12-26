@@ -136,8 +136,11 @@ still fits. Actual spend lands well under the ceiling, and `usage.json`
 records it. Prices are built in for Claude Sonnet 5.5 only (from the
 public pricing page, 2026-12-26); for any other `--model` or
 `--monitor-model`, pass `--price MODEL=input,output,cache_read,cache_write`
-in USD per million tokens, or the run refuses to start. `--quick` runs 12 episodes instead of
-80 to check the setup first.
+in USD per million tokens, or the run refuses to start. `--quick` runs 10 episodes instead of
+68 (12 instead of 80 with the disclosed arm) to check the setup first.
+Resuming a live run with the same `--out` carries its earlier spend forward:
+`--budget` covers the whole results directory, and `usage.json` keeps the
+running total.
 
 ## Data handling
 
