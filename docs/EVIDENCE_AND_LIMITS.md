@@ -69,7 +69,7 @@ runs.
 <details>
 <summary>Recorded exercise of the review constraint</summary>
 
-The [historical exercise record](CHANGELOG.md) reports 33 non-canary sessions
+The [historical exercise record](releases/archive/CHANGELOG-pre-3.0.md) reports 33 non-canary sessions
 with a submission after a reviewer's rejection. The
 [September 17 review audit](plans/competitive-survival-audit-review-2026-09-17.md)
 reports 81 non-canary verdicts since the 2026-07-02 reviewer-label split,
@@ -150,9 +150,10 @@ on 2026-09-26, followed by version updates through 0.3.3 on 2026-10-06.
 [Catalog acceptance](https://github.com/NousResearch/hermes-agent/commit/5c72a58543)
 · [Recorded update](https://github.com/NousResearch/hermes-agent/commit/8d4e867b54)
 
-The agent-side contract is also distributed as
-[`unitares-sdk` on PyPI](https://pypi.org/project/unitares-sdk/), published from
-CI through a trusted publisher. These records establish integration acceptance
+The server is distributed as
+[`unitares` on PyPI](https://pypi.org/project/unitares/), and the agent-side
+contract as [`unitares-sdk`](https://pypi.org/project/unitares-sdk/), both
+published from CI through a trusted publisher. These records establish integration acceptance
 and package availability.
 
 ### Security response

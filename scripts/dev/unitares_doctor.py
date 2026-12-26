@@ -2707,12 +2707,22 @@ def check_immortal_lease(db_url: str) -> CheckResult:
     genuinely stranded ``resident:/ship_sh_claude/adjudication-evidence`` and
     ``resident:/sentinel_cycle`` leases carry NULL, live steward carried a
     seconds-old timestamp.
+
+    ``remote_heartbeat`` holders are excluded outright: that path has no
+    plane-side renew timer, only a TTL row the client must heartbeat before
+    ``expires_at`` or the Reaper ends it (``reaped_remote_ttl``), so it cannot
+    produce this orphan. Their span grows past 35 minutes only while a live
+    client keeps renewing, and ``agent:/`` presence renews carry no substrate
+    observation, so without the exclusion every long-running agent presence
+    lease warned (2026-12-19: Sentinel's ``agent:/f92dcea8-…``, renewed by its
+    client every ~300 s, flagged on every doctor run).
     """
     name, mode = "immortal_lease", "operator"
     row = _psql_row(db_url, (
         "SELECT count(*), coalesce(string_agg(DISTINCT surface_id, ', '), '') "
         "FROM lease_plane.surface_leases "
         "WHERE released_at IS NULL AND expires_at > now() "
+        "AND holder_kind IS DISTINCT FROM 'remote_heartbeat' "
         "AND (expires_at - acquired_at) > interval '35 minutes' "
         "AND (substrate_state_observed_at IS NULL "
         "     OR substrate_state_observed_at < now() - interval '35 minutes')"
@@ -3916,6 +3926,9 @@ def _local_inference_env(repo_root: Path):
 #: The agent orchestrator's control surface (elixir/agent_orchestrator).
 ORCHESTRATOR_URL_ENV = "AGENT_ORCHESTRATOR_URL"
 ORCHESTRATOR_TOKEN_ENV = "AGENT_ORCHESTRATOR_BEARER_TOKEN"
+#: The optional second bearer a write-capable profile asks for (http_auth.ex).
+#: Only its name is used here: the orchestrator reports whether it is set.
+ORCHESTRATOR_WRITE_TOKEN_ENV = "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN"
 DEFAULT_ORCHESTRATOR_URL = "http://127.0.0.1:8789"
 #: What scripts/ops/orchestrator-profiles.py records beside each file it
 #: writes (INPUTS_SUFFIX there).
@@ -4046,8 +4059,10 @@ def check_orchestrator_profiles(*, fetch=_orchestrator_health, run=_run_replay,
     the inputs recorded beside it. It fails while the orchestrator, which
     regenerates a file the generator owns, cannot (it then refuses profile
     spawns), and warns while an explicit AGENT_ORCHESTRATOR_RAW_SPAWN=allow
-    stands beside a profiles file, and on profiles whose bound secret is
-    unset. A reading the next reload may
+    stands beside a profiles file, on profiles whose bound secret is
+    unset, and while a profile marked write-capable is loaded with no write
+    token configured, so the shared bearer starts it. A reading the next
+    reload may
     change is taken again once, a reload interval later, before it counts."""
     name, mode = "orchestrator_profiles", "operator"
     token = _orchestrator_bearer()
@@ -4059,14 +4074,16 @@ def check_orchestrator_profiles(*, fetch=_orchestrator_health, run=_run_replay,
 
     def read_profiles():
         health = fetch(f"{base}/v1/health", token)
-        return health.get("profiles") if isinstance(health, dict) else None
+        if not isinstance(health, dict):
+            return None, None
+        return health.get("profiles"), health.get("write_token")
 
     try:
-        profiles = read_profiles()
+        profiles, write_token = read_profiles()
         if isinstance(profiles, dict) and profiles.get("state") != "off" \
                 and _profiles_unsettled(profiles):
             sleep(PROFILES_RELOAD_WAIT_S)
-            profiles = read_profiles()
+            profiles, write_token = read_profiles()
     except urllib.error.HTTPError as e:
         return CheckResult(name, mode, Status.WARN,
                            f"the orchestrator at {base} answered {e.code}; is the bearer current?")
@@ -4099,6 +4116,12 @@ def check_orchestrator_profiles(*, fetch=_orchestrator_health, run=_run_replay,
     if unconfigured:
         findings.append((Status.WARN, "unconfigured, so refusing their spawns (a bound secret "
                                       f"is unset in the orchestrator): {', '.join(unconfigured)}"))
+    # By the attribute the orchestrator reports, never by a profile's name.
+    write_capable = [n for n in profiles.get("write_capable") or [] if isinstance(n, str)]
+    if write_capable and write_token != "set":
+        findings.append((Status.WARN, f"write-capable, and startable with the shared bearer "
+                                      f"({ORCHESTRATOR_WRITE_TOKEN_ENV} is not set in the "
+                                      f"orchestrator): {', '.join(write_capable)}"))
     file, digest = profiles.get("file"), profiles.get("digest")
     if state != "invalid" and isinstance(digest, str):
         if isinstance(file, str) and file:
@@ -4113,6 +4136,8 @@ def check_orchestrator_profiles(*, fetch=_orchestrator_health, run=_run_replay,
     managed = isinstance(generation, dict) and generation.get("managed")
     detail = "\n".join([f"loaded: {loaded}", f"file: {file}", f"digest: {digest}",
                         f"raw spawns: {profiles.get('raw_spawn')}",
+                        f"write-capable: {', '.join(write_capable) or 'none'}"
+                        f" (write token {'set' if write_token == 'set' else 'not set'})",
                         "regenerated by the orchestrator, staleness enforced" if managed
                         else "not regenerated by the orchestrator: staleness is reported only"])
     if worst is Status.PASS:

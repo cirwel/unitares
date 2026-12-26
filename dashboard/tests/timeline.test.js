@@ -216,6 +216,44 @@ describe("Timeline tab", () => {
     expect(t.names()[0]).toContain("<img");
   });
 
+  it("draws tool-call turns neutrally, totals them, and skips empty turns", async () => {
+    const f = fixture(2);
+    const tools = (min, n, extra) => ({ kind: "tools", ts: iso(min), agent_id: uid(0), event_id: `t-${min}`, tool_calls: n, marked_errors: 0, not_executed: 0, repeated_failures: 0, unknown_status: null, lower_bound: false, host: "claude", ...extra });
+    f.events.push(tools(2, 9, { marked_errors: 2, lower_bound: true }), tools(1, 4), tools(0.5, 0));
+    const t = await mount(f);
+    const marks = [...t.rows()[0].querySelectorAll(".tl-mk.tools")];
+    expect(marks).toHaveLength(2);
+    expect(marks.some((m) => m.classList.contains("bad"))).toBe(false);
+    expect(t.rows()[0].querySelector(".tl-sub").textContent).toContain("at least 13 tool calls");
+    expect(t.rows()[1].querySelector(".tl-sub").textContent).not.toContain("tool call");
+    marks[0].click();
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    expect(detail).toContain("9 tool calls · 2 marked as errors");
+    expect(detail).toContain("at least 9");
+    expect(detail).toContain("not reported");
+  });
+
+  it("states an exact tool-call total only when every turn is complete", async () => {
+    const turn = (min, n, lower) => ({ kind: "tools", ts: iso(min), agent_id: uid(0), event_id: `t-${min}`, tool_calls: n, marked_errors: 0, lower_bound: lower });
+    const sub = async (...turns) => {
+      const f = fixture(2);
+      f.events.push(...turns);
+      const t = await mount(f);
+      return { text: t.rows()[0].querySelector(".tl-sub").textContent, marks: t.rows()[0].querySelectorAll(".tl-mk.tools").length };
+    };
+    const whole = await sub(turn(2, 9, false), turn(1, 4, false));
+    expect(whole.text).toContain("13 tool calls");
+    expect(whole.text).not.toContain("at least");
+    expect((await sub(turn(2, 9, false), turn(1, null, false))).text).toContain("at least 9 tool calls");
+    const dropped = fixture(2);
+    dropped.events.push(turn(1, 4, false));
+    dropped.truncated = ["tools"];
+    expect((await mount(dropped)).rows()[0].querySelector(".tl-sub").textContent).toContain("at least 4 tool calls");
+    const cut = await sub(turn(1, 0, true));
+    expect(cut.text).toContain("at least 0 tool calls");
+    expect(cut.marks).toBe(1);
+  });
+
   it("renders external GitHub events neutrally without alarm classes and shows details", async () => {
     const r = fixture(2);
     r.events.push({
@@ -246,16 +284,111 @@ describe("Timeline tab", () => {
     expect(detail).toContain("smoke");
     expect(detail).toContain("100#42:ci:700:1");
   });
+
+  it("draws one mark per commit for its CI results and lists every one", async () => {
+    const r = fixture(2);
+    const ci = (i, extra) => ({
+      kind: "external", ts: iso(20 - i), agent_id: uid(0), event_id: `ci-${i}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: `wf-${i}`, conclusion: "success", ...extra,
+    });
+    r.events.push(
+      ci(0), ci(1), ci(2, { conclusion: "skipped" }), ci(3, { workflow: "Tests", conclusion: "failure", failed_jobs: ["shard 2"] }),
+      ci(4, { workflow: "Tests", attempt: 2 }),
+      ci(5, { head_sha: "def5678" }), ci(6, { head_sha: null }), ci(7, { head_sha: null }),
+      { ...ci(8), event_type: "github.pr_merged" },
+    );
+    const before = JSON.stringify(r.events);
+    const t = await mount(r);
+    const marks = [...t.rows()[0].querySelectorAll(".tl-mk.external")];
+    // One for abc1234, one for def5678, two with no commit, one merge.
+    expect(marks).toHaveLength(5);
+    const fold = marks.find((m) => m.title.includes("passed"));
+    expect(fold.title).toContain("CI · PR #42 · 1 failed, 3 passed, 1 skipped");
+    expect(fold.title).toContain("17:44:00 UTC");
+    expect(fold.classList.contains("bad")).toBe(false);
+    fold.click();
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    expect(detail).toContain("Tests (shard 2)");
+    expect(detail).toContain("wf-0; wf-1; Tests, attempt 2");
+    expect(detail).toContain("wf-2");
+    expect(detail).toContain("abc1234");
+    // Folding is a view: the response is not changed.
+    expect(JSON.stringify(r.events)).toBe(before);
+  });
+
+  it("keeps a commit's mark selected when its next CI result arrives", async () => {
+    const ci = (n, extra) => ({ kind: "external", ts: iso(5 - n), agent_id: uid(0), event_id: `s-${n}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: `wf-${n}`, conclusion: "success", ...extra });
+    const r = fixture(2);
+    r.events.push(ci(1));
+    const t = await mount(r);
+    t.rows()[0].querySelector(".tl-mk.external").click();
+    r.events.push(ci(2, { conclusion: "failure", failed_jobs: [null] }));
+    await t.dom.window.Timeline.load();
+    expect(t.rows()[0].querySelector(".tl-mk.external").classList.contains("sel")).toBe(true);
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    expect(detail).toContain("1 failed, 1 passed");
+    expect(detail).not.toContain("()");
+  });
+
+  it("lists failures of every kind first and keeps each result's record", async () => {
+    const ci = (n, conclusion) => ({ kind: "external", ts: iso(9 - n), agent_id: uid(0), event_id: `r-${n}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: `wf-${n}`, conclusion, fingerprint: `fp-${n}`, producer: "github_observer" });
+    const r = fixture(2);
+    r.events.push(ci(1, "success"), ci(2, "success"), ci(3, "success"), ci(4, " Failure "), ci(5, "failure"), ci(6, "timed_out"));
+    const t = await mount(r);
+    const mark = t.rows()[0].querySelector(".tl-mk.external");
+    expect(mark.title).toContain("CI · PR #42 · 2 failed, 1 timed out, 3 passed");
+    mark.click();
+    const detail = t.doc.getElementById("tl-detail").textContent;
+    for (const n of [1, 2, 3, 4, 5, 6]) expect(detail).toContain(`fp-${n}`);
+    expect(detail.split("github_observer")).toHaveLength(2);
+  });
+
+  it("still draws when GitHub events carry malformed values", async () => {
+    const r = fixture(2);
+    const bad = { toString: null, valueOf: null };
+    const odd = [1, true, null, "", "__proto__", "timed_out", {}, [], [bad], bad];
+    const base = { kind: "external", ts: iso(1), agent_id: uid(0), event_type: "github.ci_result", repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: "CI", conclusion: "success" };
+    // Folded together, every field odd in turn, and on each other event type.
+    odd.forEach((v, i) => r.events.push({ ...base, event_id: `c-${i}`, conclusion: v, workflow: v, failed_jobs: [v], attempt: v }));
+    for (const field of ["repo", "pr", "head_sha", "event_id", "event_type", "fingerprint", "producer", "failed_jobs"]) {
+      for (const n of [1, 2]) r.events.push({ ...base, event_id: `f-${field}-${n}`, [field]: bad });
+    }
+    r.events.push({ ...base, event_id: "rev", event_type: "github.review_record", reviewer: bad, key: bad, verdict: bad, findings: bad });
+    const t = await mount(r);
+    const count = t.rows()[0].querySelectorAll(".tl-mk.external").length;
+    expect(count).toBeGreaterThan(5);
+    for (let i = 0; i < count; i++) {
+      t.rows()[0].querySelectorAll(".tl-mk.external")[i].click();
+      expect(t.doc.getElementById("tl-detail").textContent).toContain("Repository");
+    }
+    expect(t.doc.getElementById("tl-mount").innerHTML).toContain("1 timed out");
+  });
+
+  it("keeps two agents' results on one commit apart", async () => {
+    const r = fixture(2);
+    for (const agent of [0, 1]) for (const n of [1, 2]) r.events.push({
+      kind: "external", ts: iso(n), agent_id: uid(agent), event_id: `x-${agent}-${n}`, event_type: "github.ci_result",
+      repo: "example/repo", pr: 42, head_sha: "abc1234", workflow: `wf-${n}`, conclusion: "success",
+    });
+    const t = await mount(r);
+    // The fixture's third row is a subagent with no CI.
+    expect(t.rows().map((row) => row.querySelectorAll(".tl-mk.external").length).sort()).toEqual([0, 1, 1]);
+  });
 });
 
+const AGENT_KINDS = "&kinds=checkin,outcome,lifecycle,knowledge,lineage,dialectic,external";
+const KINDS = AGENT_KINDS + ",tools";
+
 describe("DATA.timeline", () => {
-  it("asks for the window and the substrate choice", async () => {
+  it("asks for the window, and for no hook-recorded kind when hook observations are off", async () => {
     const dom = new JSDOM("<div></div>", { runScripts: "outside-only", url: "https://gov.example/dashboard" });
     const urls = [];
     dom.window.fetch = async (url) => { urls.push(url); return { ok: true, status: 200, json: async () => ({ success: true, events: [], agents: [], truncated: [], counts: {} }) }; };
     dom.window.eval(dataSource);
     const r = await dom.window.DATA.timeline({ hours: 24, includeSubstrate: false });
-    expect(urls[0]).toBe("/v1/timeline?hours=24&include_substrate=0&limit=2000");
+    expect(urls[0]).toBe("/v1/timeline?hours=24&include_substrate=0&limit=2000" + AGENT_KINDS);
     expect(r.source).toBe("live");
     expect(r.data.events).toEqual([]);
   });
@@ -267,7 +400,7 @@ describe("DATA.timeline", () => {
     dom.window.eval(dataSource);
     await dom.window.DATA.timeline({ hours: 1 });
     await dom.window.DATA.timeline({ hours: 6 });
-    expect(urls).toEqual(["/v1/timeline?hours=1&include_substrate=1&limit=2000", "/v1/timeline?hours=6&include_substrate=1&limit=2000"]);
+    expect(urls).toEqual(["/v1/timeline?hours=1&include_substrate=1&limit=2000" + KINDS, "/v1/timeline?hours=6&include_substrate=1&limit=2000" + KINDS]);
   });
 });
 

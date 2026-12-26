@@ -46,6 +46,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -461,6 +462,25 @@ def probe_http_ok(sid: str, probe: dict, net: Net, _root: Path) -> list[Result]:
     return [_http_result(sid, probe["url"], net)]
 
 
+class _RetiredDescriptions(HTMLParser):
+    """Locate stale previews even when the visible overview has been refreshed."""
+
+    def __init__(self, retired: list[str]):
+        super().__init__()
+        self.phrases = [phrase.casefold() for phrase in retired]
+        self.fields: set[str] = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "meta":
+            return
+        values = dict(attrs)
+        field = (values.get("name") or values.get("property") or "").casefold()
+        if field in {"description", "og:description", "twitter:description"}:
+            content = (values.get("content") or "").casefold()
+            if any(phrase in content for phrase in self.phrases):
+                self.fields.add(field)
+
+
 def probe_page_contains(
     sid: str, probe: dict, net: Net, root: Path, today: dt.date | None = None
 ) -> list[Result]:
@@ -483,7 +503,17 @@ def probe_page_contains(
             if missing:
                 results.append(Result("DRIFT", sid, f"{url} no longer mentions {', '.join(repr(n) for n in missing)}"))
             if retired:
-                results.append(Result("DRIFT", sid, f"{url} still shows retired wording {', '.join(repr(n) for n in retired)}"))
+                message = f"{url} still shows retired wording {', '.join(repr(n) for n in retired)}"
+                # The raw page match decides drift even if the markup is broken.
+                previews = _RetiredDescriptions(retired)
+                try:
+                    previews.feed(text)
+                    previews.close()
+                except (AssertionError, ValueError):
+                    pass
+                if previews.fields:
+                    message += " (found in " + ", ".join(sorted(previews.fields)) + ")"
+                results.append(Result("DRIFT", sid, message))
             if not missing and not retired:
                 results.append(Result("OK", sid, f"{url} mentions every needle and no retired wording"))
     if "last_verified" in probe and "max_age_days" in probe:

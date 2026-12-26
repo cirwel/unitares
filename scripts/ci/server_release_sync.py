@@ -41,6 +41,10 @@ RELEASE_BY_TAG = f"https://api.github.com/repos/{REPOSITORY}/releases/tags/{{tag
 RELEASE_LATEST = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 GHCR_TOKEN = f"https://ghcr.io/token?scope=repository:{REPOSITORY}:pull&service=ghcr.io"
 GHCR_MANIFEST = f"https://ghcr.io/v2/{REPOSITORY}/manifests/{{ref}}"
+PYPI_PROJECT = "https://pypi.org/pypi/unitares/json"
+# The first release that publish-server-pypi.yml publishes. Earlier ones were
+# distributed as governance-mcp and never reached PyPI.
+FIRST_ON_PYPI = "5.1.0"
 # RELEASE_PROCESS.md step 5 tags the merged release commit immediately. A
 # VERSION that has led every tag for longer than this is a release prepared on
 # master and never tagged, not one still being cut (v4.0.0 sat that way from
@@ -142,6 +146,18 @@ def released_versions(versions: set[str]) -> set[str]:
     return released
 
 
+def pypi_versions() -> set[str]:
+    """The versions PyPI holds for `unitares`; none before its first upload."""
+    request = urllib.request.Request(PYPI_PROJECT, headers={"User-Agent": "unitares-server-release-sync/1"})
+    try:
+        with urllib.request.urlopen(request, timeout=30, context=_ssl_context()) as response:
+            return set(json.load(response).get("releases", {}))
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        return set()
+
+
 def latest_release_tag() -> str | None:
     """Tag of the release GitHub badges "Latest"; None when there is none.
 
@@ -203,6 +219,7 @@ def assess(
     source_commit: str | None = None,
     latest_release: str | None = None,
     latest_release_read: bool = False,
+    on_pypi: set[str] | None = None,
 ) -> dict[str, Any]:
     """Return every disagreement; never collapse an unread surface to clean.
 
@@ -274,6 +291,19 @@ def assess(
                 "detail": (
                     f"PUBLISHED_VERSION is {published}, but ghcr.io/{REPOSITORY}:v{published} is absent "
                     f"(next: `{next_cmd}`)"
+                ),
+                "next_command": next_cmd,
+            }
+        )
+
+    if on_pypi is not None and _key(published) >= _key(FIRST_ON_PYPI) and published not in on_pypi:
+        next_cmd = "unitares-github -- gh workflow run publish-server-pypi.yml --ref master"
+        issues.append(
+            {
+                "code": "published_pypi_missing",
+                "detail": (
+                    f"PUBLISHED_VERSION is {published}, but PyPI has no unitares {published}, "
+                    f"so `uvx unitares` serves an older one (next: `{next_cmd}`)"
                 ),
                 "next_command": next_cmd,
             }
@@ -405,6 +435,7 @@ def collect(root: Path = REPO_ROOT) -> dict[str, Any]:
         released = released_versions({published, *newest})
         digests = image_digests(sorted(refs))
         latest_release = latest_release_tag()
+        on_pypi = pypi_versions()
     except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
         return {
             "status": "indeterminate",
@@ -416,7 +447,7 @@ def collect(root: Path = REPO_ROOT) -> dict[str, Any]:
             "issues": [
                 {
                     "code": "registry_unreadable",
-                    "detail": f"release pages or GHCR could not be read: {type(exc).__name__}: {exc}",
+                    "detail": f"release pages, GHCR or PyPI could not be read: {type(exc).__name__}: {exc}",
                 }
             ],
         }
@@ -432,6 +463,7 @@ def collect(root: Path = REPO_ROOT) -> dict[str, Any]:
         source_commit=source_commit,
         latest_release=latest_release,
         latest_release_read=True,
+        on_pypi=on_pypi,
     )
 
 

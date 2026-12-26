@@ -15,30 +15,40 @@ and tests keep working unchanged, including attribute monkeypatching (e.g.
 internals).
 
 New code should import from ``unitares_sdk.lease_plane`` directly.
+
+The server's own package does not carry the SDK. There the client names are
+absent, and the server-local ``queries`` and ``file_claims`` still work.
 """
 
 import sys
 
-import unitares_sdk.lease_plane as _canonical
-from unitares_sdk.lease_plane import advisory, canonicalize, client, models
-
-# Load server-local SQL query helpers before self-replacement swaps
+# Load the server-local helpers before self-replacement swaps
 # ``sys.modules[__name__]`` to ``unitares_sdk.lease_plane`` (whose ``__path__``
-# does not include ``src/lease_plane``). Attach it onto ``_canonical`` as well
-# so attribute access (``import src.lease_plane.queries; src.lease_plane.queries``)
-# resolves to the same module object as ``from src.lease_plane.queries import ...``.
-from . import queries as _queries
+# does not include ``src/lease_plane``). They are attached onto ``_canonical`` as
+# well so attribute access (``import src.lease_plane.queries;
+# src.lease_plane.queries``) resolves to the same module object as
+# ``from src.lease_plane.queries import ...``.
+from . import file_claims as _file_claims, queries as _queries
 
-setattr(_canonical, "queries", _queries)
+try:
+    import unitares_sdk.lease_plane as _canonical
+    from unitares_sdk.lease_plane import advisory, canonicalize, client, models
+except ModuleNotFoundError as _missing:
+    if _missing.name != "unitares_sdk":
+        raise
+else:
+    setattr(_canonical, "queries", _queries)
+    setattr(_canonical, "file_claims", _file_claims)
 
-for _name, _mod in (
-    ("client", client),
-    ("models", models),
-    ("advisory", advisory),
-    ("canonicalize", canonicalize),
-    ("queries", _queries),
-):
-    sys.modules[f"{__name__}.{_name}"] = _mod
+    for _name, _mod in (
+        ("client", client),
+        ("models", models),
+        ("advisory", advisory),
+        ("canonicalize", canonicalize),
+        ("queries", _queries),
+        ("file_claims", _file_claims),
+    ):
+        sys.modules[f"{__name__}.{_name}"] = _mod
 
-# Self-replacement: ``src.lease_plane`` *is* the canonical package object.
-sys.modules[__name__] = _canonical
+    # Self-replacement: ``src.lease_plane`` *is* the canonical package object.
+    sys.modules[__name__] = _canonical

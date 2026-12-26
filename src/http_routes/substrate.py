@@ -435,6 +435,11 @@ async def http_harness_outcome(request):
             "corroboration_grade": payload.get("corroboration_grade"),
             "evidence_weight": payload.get("evidence_weight"),
             "agent_state_found": payload.get("eisv_snapshot") is not None,
+            # What calibration did with the row; see record_outcome.
+            "calibration_admission": payload.get("calibration_admission"),
+            "calibration_admission_reasons": payload.get(
+                "calibration_admission_reasons"
+            ) or [],
         }
         # #1790: recording succeeds either way, but a calibration_excluded row
         # is invisible to the validation inventory (the fixture classifiers

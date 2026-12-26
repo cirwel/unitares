@@ -222,6 +222,38 @@ class TestValidationVisibility:
         assert "validation_visibility" not in body
 
 
+class TestCalibrationAdmission:
+    """3.2.0: the reply says what calibration did with the row, beside the
+    #1790 exclusion warning."""
+
+    def test_admission_state_and_reasons_are_forwarded(self, client):
+        payload = dict(
+            RECORDER_OK,
+            calibration_excluded=True,
+            prediction_source="audit_trail_fallback",
+            calibration_admission="not_admitted",
+            calibration_admission_reasons=["calibration_excluded"],
+        )
+        with _recorder(payload):
+            r = client.post("/v1/harness/outcome", json=_body(), headers=_op_headers())
+        body = r.json()
+        assert body["calibration_admission"] == "not_admitted"
+        assert body["calibration_admission_reasons"] == ["calibration_excluded"]
+
+    def test_an_admitted_row_reports_recorded_with_no_reasons(self, client):
+        payload = dict(
+            RECORDER_OK,
+            calibration_excluded=False,
+            calibration_admission="recorded",
+            calibration_admission_reasons=[],
+        )
+        with _recorder(payload):
+            r = client.post("/v1/harness/outcome", json=_body(confidence=0.7), headers=_op_headers())
+        body = r.json()
+        assert body["calibration_admission"] == "recorded"
+        assert body["calibration_admission_reasons"] == []
+
+
 class TestPredictionIdIsNotForwarded:
     """2026-09-02: the endpoint takes an operator-asserted agent_uuid with no
     work correlation, so a forwarded prediction_id could bind any open

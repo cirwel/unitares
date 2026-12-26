@@ -27,7 +27,6 @@ from scripts.eval.cross_review_study.core import (
     KEY_ROLE_FAMILY,
     LADDER_THREE,
     LADDER_TWO,
-    SpecGap,
     StudyError,
     is_int,
     load_input_jsonl,
@@ -172,12 +171,6 @@ def meter_capacity(readings: Sequence[Mapping[str, Any]]) -> MeterCapacity:
                         "capacity_unknown", None)
     if {r["family"] for r in readings} != {last["family"]} or {r["unit"] for r in readings} != {last["unit"]}:
         raise StudyError(f"meter {last['meter']} changes family or unit")
-    if last["exhausted"] and not last["binding"]:
-        raise SpecGap("Section 3, capacity: exhaustion on a nonbinding meter",
-                      f"the latest reading of meter {last['meter']} ({last['time']}) records explicit "
-                      "exhaustion and binding=false; the text decides binding from the latest reading "
-                      "and gives zero capacity for explicit exhaustion, but does not say which governs "
-                      "when one reading records both")
     if last["exhausted"]:
         cap.status, cap.usable_calls = "exhausted", 0
         return cap
@@ -376,27 +369,7 @@ def _reservation(m: int) -> dict[str, dict[str, int]]:
 
 def key_reservation_ok(accepted: Mapping[str, Sequence[str]], caps: Mapping[str, FamilyCapacity],
                        allowances: Mapping[str, Any]) -> tuple[bool, int]:
-    """Reserve one call on each key lane plus the scored demand of the largest already
-    supportable cohort, or the three-artifact demand if none yet qualifies.
-
-    "Supportable" has two readings: supported by accepted supply alone, or
-    feasible under supply and capacity. The runner refuses when they lead to
-    different stop decisions.
-    """
-    found = ladder(accepted)
-    supply_m = feasible_m = None
-    if found is not None:
-        rungs, supplied = found
-        supply_m = next((m for m in rungs if supply_ok(m, accepted, supplied)), None)
-        feasible_m = next((m for m in rungs if supply_ok(m, accepted, supplied)
-                           and cohort_fits(m, caps, allowances)), None)
-    readings = {}
-    for name, m in (("supply", supply_m), ("feasible", feasible_m)):
-        m = 3 if m is None else m
-        readings[name] = (demand_fits(_reservation(m), caps, allowances), m)
-    if readings["supply"][0] != readings["feasible"][0]:
-        raise SpecGap("Section 3, key-pair reservation",
-                      f"the largest cohort supported by supply (m={readings['supply'][1]}) and the "
-                      f"largest feasible under capacity (m={readings['feasible'][1]}) give different "
-                      "stop decisions; the text does not define 'already supportable'")
-    return readings["supply"]
+    """Reserve the largest currently feasible rung before adding one key pair."""
+    cohort = choose_cohort(accepted, caps, allowances, time_ok=True)
+    m = cohort["m"] if cohort else 3
+    return demand_fits(_reservation(m), caps, allowances), m

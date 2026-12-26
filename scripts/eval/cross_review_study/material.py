@@ -118,6 +118,7 @@ class Dossier:
     test_excerpt_truncated: bool
     #: Per T row: the test path, side, line numbers and blobs (private join).
     test_locators: list[dict[str, Any]] = field(default_factory=list)
+    empty_base: bool = False
 
     def section_refs(self) -> dict[str, dict[str, str]]:
         """Resolvable references per section, each mapped to its excerpt text."""
@@ -125,6 +126,8 @@ class Dossier:
         o_refs = {k: v for k, v in material.items() if k.startswith("O")}
         if self.new_file:
             o_refs["O0"] = O0_TEXT
+        elif self.empty_base:
+            o_refs["O0"] = "file empty in base"
         return {
             "O": o_refs,
             "N": {k: v for k, v in material.items() if k.startswith("N")},
@@ -135,11 +138,13 @@ class Dossier:
         }
 
 
-def mapped_section(mapped_new_lines: Sequence[int], new_file: bool) -> tuple[list[str], str]:
+def mapped_section(mapped_new_lines: Sequence[int], new_file: bool, empty_base: bool = False) -> tuple[list[str], str]:
     anchors = [f"N{n}" for n in sorted(set(mapped_new_lines))]
     text = J(anchors)
     if new_file:
         text += "\n" + O0_LINE
+    elif empty_base:
+        text += "\nO0 | file empty in base"
     return anchors, text
 
 
@@ -197,12 +202,12 @@ def drafter_bytes(dossier: str) -> int:
 
 def build_dossier(material: Rendered, mapped_new_lines: Sequence[int], new_file: bool,
                   repair: Rendered, description_lines: Sequence[str],
-                  test_hunks: Sequence[TestHunk]) -> Dossier | None:
+                  test_hunks: Sequence[TestHunk], *, empty_base: bool = False) -> Dossier | None:
     """Append whole test hunks until the next would exceed the checker input cap.
 
     Returns None when the mandatory dossier (no tests) alone fails a key cap.
     """
-    mapped, mapped_text = mapped_section(mapped_new_lines, new_file)
+    mapped, mapped_text = mapped_section(mapped_new_lines, new_file, empty_base)
     mandatory = assemble_dossier(material.text, mapped_text, repair.text, description_lines, "")
     if checker_reserved_bytes(mandatory) > KEY_MESSAGE_CAP or drafter_bytes(mandatory) > KEY_MESSAGE_CAP:
         return None
@@ -218,7 +223,7 @@ def build_dossier(material: Rendered, mapped_new_lines: Sequence[int], new_file:
     rows, text = render_tests(chosen)
     dossier = assemble_dossier(material.text, mapped_text, repair.text, description_lines, text)
     return Dossier(dossier, material, mapped, new_file, repair, list(description_lines), rows,
-                   truncated, test_locators(chosen))
+                   truncated, test_locators(chosen), empty_base)
 
 
 # ---------------------------------------------------------------------------

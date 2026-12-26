@@ -33,6 +33,7 @@ class FakeConnection:
         self.canonical_id = uuid.uuid4()
         self.canonical_ts = "2026-09-14T12:00:00+00:00"
         self.snapshot = json.dumps({"primary_eisv": {"E": 0.7}})
+        self.delivery_exists = False
 
     def transaction(self):
         return FakeTransaction(self.events)
@@ -79,6 +80,9 @@ class FakeConnection:
 
     async def fetchval(self, sql, *args):
         self.queries.append(sql)
+        if "FROM audit.outcome_calibration_deliveries" in sql:
+            assert args == (self.canonical_id,)
+            return self.delivery_exists
         assert sql == "SELECT audit.partition_maintenance()"
         return None
 
@@ -140,6 +144,18 @@ async def test_identical_existing_claim_reads_canonical_row_without_insert():
     assert conn.events == ["begin", "commit"]
     assert sum("INSERT INTO audit.outcome_events" in q for q in conn.queries) == 0
     assert sum("FROM audit.outcome_events" in q for q in conn.queries) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery_exists", [True, False])
+async def test_a_replay_reports_whether_the_first_write_queued_calibration(delivery_exists):
+    conn = FakeConnection(mode="existing")
+    conn.delivery_exists = delivery_exists
+    result = await record(Backend(conn))
+
+    assert result["status"] == "existing"
+    assert result["calibration_queued"] is delivery_exists
+    assert any("FROM audit.outcome_calibration_deliveries" in q for q in conn.queries)
 
 
 @pytest.mark.asyncio

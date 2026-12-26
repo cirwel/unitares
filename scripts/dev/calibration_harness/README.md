@@ -36,10 +36,9 @@ and the report's SECONDARY check confirm the global channel count does NOT move
 (`delta ~ 0`). This is belt-and-suspenders behind the loopback guard, and it makes
 the self-marking functional rather than merely forensic.
 
-> `governance_test` is currently 2 migrations behind prod (046 vs 048). 047
-> (knowledge CHECK widen) and 048 (un-onboarded check-in floor) do not touch the
-> onboard → check-in → outcome → calibration path the harness uses, so 046 is
-> sufficient for v1. Bring it current if that changes.
+> Keep `governance_test` at the repo's current migration level
+> (`db/postgres/migrations/`); the harness uses the onboard → check-in →
+> outcome → calibration path.
 
 ## Run
 
@@ -69,11 +68,12 @@ python3 -m scripts.dev.calibration_harness.run_v1 --episodes 200
   → grade `externally_verified` → weight `1.0`, and also includes the real
   `exit_code`/`command` in `detail` so the grade is grounded in tool observation.
 - **Stated confidence is NOT registered as-is.** `process_agent_update`
-  (`src/mcp_handlers/updates/phases.py:635-669`) applies two transforms to the
-  stated confidence before it becomes the tactical prediction: (1)
-  `apply_confidence_correction` (global calibration adjustment) and (2) a
-  **weak-identity cap** `min(confidence, 0.55)` when `identity_assurance.tier ==
-  "weak"`. `report.py` therefore bins on `detail.reported_confidence` (the
+  (`src/mcp_handlers/updates/phases.py`, "Low-assurance identity" block) applies
+  one transform to the stated confidence before it becomes the tactical
+  prediction: a **weak-identity cap** `min(confidence, 0.55)` when
+  `identity_assurance.tier == "weak"`. The global `apply_confidence_correction`
+  adjustment, applied here when these facts were pinned, is now switched off in
+  this path. `report.py` therefore bins on `detail.reported_confidence` (the
   registered value), never the stated input.
 - **`bad_rate` / `ece` exist** in the response: `per_channel_health.tests.bad_rate`
   and `calibration_guidance.failure_modes.tactical.ece` (the latter has a
@@ -101,9 +101,11 @@ confidence) is reported as a SECONDARY view; the divergence between the two is t
 cap/corrector finding, not noise.
 
 ### The confidence cap — lifted in v2 (`--transport mcp`, default)
-Weak-tier agents get `min(confidence, 0.55)` (`phases.py:667-669`), so the 0.6–1.0
+Weak-tier agents get `min(confidence, 0.55)` (`phases.py`, "Low-assurance
+identity" block), so the 0.6–1.0
 bins can't populate. The fix, pinned live: **strong tier requires the MCP transport
-AND a `continuity_token`** passed on each call (`session.py:619-642` marks
+AND a `continuity_token`** passed on each call (`_CALLER_ASSERTED_SOURCES` in
+`src/mcp_handlers/identity/session.py` marks
 `continuity_token` → `caller_asserted` → strong). The plain REST `/v1/tools/call`
 surface *ignores* the token (it resolves identity by `ip_ua_fingerprint` → weak →
 capped); the MCP streamable-HTTP transport honors it. Verified three ways: REST +

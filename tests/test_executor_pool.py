@@ -413,6 +413,120 @@ async def test_close_returns_when_raw_pool_close_hangs():
     )
 
 
+def _exhausted_pool():
+    """A pool with no free connection and a close that never finishes, plus the
+    event that says a caller is waiting for a connection on the executor loop.
+
+    A forced close posts "cancel the waiters", "terminate" and "stop the loop"
+    to the executor thread. If all three land in one loop iteration, the loop
+    stops before the waiter sees its cancellation and the caller gets a
+    ConnectionError. If the thread runs in between, the cancellation reaches
+    the caller. This pool always takes the second path: terminate waits until
+    the waiter has been cancelled.
+    """
+    waiting = threading.Event()
+    cancelled = threading.Event()
+
+    async def no_free_connection():
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def hung_close():
+        await asyncio.Event().wait()
+
+    pool, _ = _make_pool_with_conn({})
+    pool._raw_pool.acquire.return_value.__aenter__.side_effect = no_free_connection
+    pool._raw_pool.close = hung_close
+    terminate = pool._terminate_raw_pool_on_executor_loop
+
+    def terminate_after_cancel():
+        assert cancelled.wait(2.0), "the waiter was never cancelled"
+        terminate()
+
+    pool._terminate_raw_pool_on_executor_loop = terminate_after_cancel
+    return pool, waiting
+
+
+async def _query(pool):
+    async with pool.acquire() as conn:
+        return await conn.fetchval("SELECT 1")
+
+
+async def _force_close(pool, waiting, monkeypatch):
+    """Close the pool under the waiting caller, as the backend's recovery does
+    when it replaces an exhausted pool."""
+    monkeypatch.setattr("src.db.executor_pool.CLOSE_TIMEOUT_SECONDS", 0.2)
+    await asyncio.get_running_loop().run_in_executor(None, waiting.wait, 2.0)
+    assert waiting.is_set(), "nothing waited for a connection"
+    await asyncio.wait_for(pool.close(), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_forced_close_fails_a_waiting_acquire_without_cancelling_its_caller(monkeypatch):
+    """A forced close cancels the acquire on the executor loop. Its caller was not
+    cancelled, so it must see a database error: a CancelledError reads as a
+    shutdown, and a background loop that sees one exits for good."""
+    pool, waiting = _exhausted_pool()
+    task = asyncio.create_task(_query(pool))
+    await _force_close(pool, waiting, monkeypatch)
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_background_loop_outlives_a_forced_pool_close(monkeypatch):
+    """2026-12-11: a dialectic sweep was running when the exhausted pool was
+    replaced. The sweeper took the cancelled database call for a shutdown, and
+    no periodic sweep ran for three days while the server stayed up."""
+    from src import background_tasks
+
+    pool, waiting = _exhausted_pool()
+    second_cycle = asyncio.Event()
+    cycles = 0
+
+    async def cycle():
+        nonlocal cycles
+        cycles += 1
+        if cycles == 1:
+            await _query(pool)
+        second_cycle.set()
+        await asyncio.Event().wait()
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _seconds: real_sleep(0))
+    monkeypatch.setattr(background_tasks, "_run_dialectic_auto_resolve_cycle", cycle)
+
+    sweeper = asyncio.create_task(background_tasks.dialectic_auto_resolve_sweeper_task())
+    try:
+        await _force_close(pool, waiting, monkeypatch)
+        await asyncio.wait_for(second_cycle.wait(), timeout=2.0)
+    finally:
+        sweeper.cancel()
+        done, _ = await asyncio.wait({sweeper}, timeout=2.0)
+    assert done, "a real cancellation must still stop the loop"
+
+
+@pytest.mark.asyncio
+async def test_timeout_around_a_query_is_still_a_timeout():
+    """asyncio.timeout cancels the calling task, so that cancellation must not
+    be turned into a database error."""
+    async def slow_query(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    wrapped, _ = _make_pool_with_conn({"fetchval": slow_query})
+    try:
+        async with wrapped.acquire() as conn:
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await conn.fetchval("SELECT 1")
+    finally:
+        await wrapped.close()
+
+
 @pytest.mark.asyncio
 async def test_closed_reports_a_pool_whose_raw_close_never_finished():
     """A close that hangs leaves asyncpg's own `_closed` False, yet the wrapper

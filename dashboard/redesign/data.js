@@ -171,9 +171,27 @@
       (event && event.metrics && event.metrics.primary_eisv_source) || "unknown";
   }
 
+  function isUnscoredBehavioralAxis(eventOrReadings, axis) {
+    const readings = eventOrReadings && eventOrReadings.axis_readings
+      ? eventOrReadings.axis_readings
+      : eventOrReadings;
+    if (!readings || typeof readings !== "object" || readings.shown_from !== "behavioral") {
+      return false;
+    }
+    const axes = readings.axes;
+    if (!axes || typeof axes !== "object") return false;
+    const unscored = (dim) => {
+      const entry = axes[dim];
+      return !!(entry && typeof entry === "object" && (entry.status === "never_read" || entry.status === "stale"));
+    };
+    if (axis === "V") return unscored("V") || unscored("E") || unscored("I");
+    return unscored(axis);
+  }
+
   // Fleet-average raw eisv_update events into 1-min buckets (last 20), with an
   // optional source filter. "all" remains available for continuity but is
-  // labeled mixed in the view; a named lane never averages across instruments.
+  // labeled mixed in the view; a named lane never averages across instruments,
+  // and never_read/stale behavioral placeholders are excluded per axis.
   function bucketEisv(evs, source) {
     const buckets = {};
     (evs || []).forEach((e) => {
@@ -182,9 +200,12 @@
       if (ts.length < 16) return;
       const k = ts.slice(11, 16);
       const m = e.eisv || e || {};
-      (buckets[k] || (buckets[k] = [])).push({ E: m.E, I: m.I, S: m.S, V: m.V, C: e.coherence, R: e.risk });
+      const val = (ax) => isUnscoredBehavioralAxis(e, ax) ? null : m[ax];
+      (buckets[k] || (buckets[k] = [])).push({
+        E: val("E"), I: val("I"), S: val("S"), V: val("V"), C: e.coherence, R: e.risk,
+      });
     });
-    const avg = (xs, f) => { const v = xs.map((x) => x[f]).filter((n) => typeof n === "number"); return v.length ? v.reduce((a, n) => a + n, 0) / v.length : null; };
+    const avg = (xs, f) => { const v = xs.map((x) => x[f]).filter((n) => typeof n === "number" && Number.isFinite(n)); return v.length ? v.reduce((a, n) => a + n, 0) / v.length : null; };
     return Object.keys(buckets).sort().slice(-20).map((t) => {
       const xs = buckets[t];
       return { t, E: avg(xs, "E"), I: avg(xs, "I"), S: avg(xs, "S"), V: avg(xs, "V"), C: avg(xs, "C"), R: avg(xs, "R") };
@@ -193,7 +214,8 @@
 
   // Event-weighted summaries grouped by the consumed measurement source. This
   // table is intentionally source-separated: no value in one lane incorporates
-  // a physical/behavioral/fallback observation from another lane.
+  // a physical/behavioral/fallback observation from another lane, nor averages
+  // never_read/stale behavioral placeholder defaults into scored lane means.
   function summarizeEisvSources(evs) {
     const lanes = {};
     (evs || []).forEach((event) => {
@@ -207,6 +229,7 @@
       });
       lane.events += 1;
       ["E", "I", "S", "V"].forEach((key) => {
+        if (isUnscoredBehavioralAxis(event, key)) return;
         if (typeof m[key] === "number" && Number.isFinite(m[key])) lane.values[key].push(m[key]);
       });
       if (typeof telemetry.behavioral_confidence === "number" && Number.isFinite(telemetry.behavioral_confidence)) lane.confidence.push(telemetry.behavioral_confidence);
@@ -251,6 +274,7 @@
     snapshotFallback: SNAPSHOT_FALLBACK,
     bucketEisv,
     eisvMeasurementSource,
+    isUnscoredBehavioralAxis,
     summarizeEisvSources,
 
     // ── THE resident-liveness predicate ──────────────────────────────────────
@@ -287,8 +311,10 @@
         if (!j || !j.residents) return null;
         return j.residents.map((r) => ({
           id: r.agent_id, name: r.label, status: r.status, coherence: r.coherence, risk: r.risk_score,
-          verdict: r.verdict, eisv: r.eisv, silence: r.silence_seconds,
-          silenceThreshold: r.silence_threshold_seconds, event_driven: r.event_driven === true,
+          verdict: r.verdict, eisv: r.eisv, heldAxes: r.held_axes || null,
+          eisvSource: r.eisv_source || null, axisReadings: r.axis_readings || null,
+          silence: r.silence_seconds, silenceThreshold: r.silence_threshold_seconds,
+          event_driven: r.event_driven === true,
         }));
       }, () => S().residents);
     },
@@ -530,14 +556,18 @@
     // first, plus the agents they name. An empty window is live ("nothing
     // happened"); only a failed or malformed response falls back.
     async timeline(opts) {
+      // `tools` is served only when named, so every kind drawn is named.
+      const TIMELINE_KINDS = "checkin,outcome,lifecycle,knowledge,lineage,dialectic,external";
       const o = opts || {};
       const h = Number.isFinite(o.hours) ? Math.max(1, Math.min(168, Math.round(o.hours))) : 6;
       const sub = o.includeSubstrate !== false;
+      // Hooks record the tool counts too, so hiding hook observations hides them.
+      const kinds = TIMELINE_KINDS + (sub ? ",tools" : "");
       // Every window asks for the server's per-kind maximum: 6h already holds
       // more check-ins than the default 500 (portal-live-timeline-v0 §3), and a
       // shorter window must never show fewer rows than a longer one.
       return withFallback(async () => {
-        const j = await authFetch("/v1/timeline?hours=" + h + "&include_substrate=" + (sub ? "1" : "0") + "&limit=2000");
+        const j = await authFetch("/v1/timeline?hours=" + h + "&include_substrate=" + (sub ? "1" : "0") + "&limit=2000&kinds=" + kinds);
         if (!j || !j.success || !Array.isArray(j.events)) return null;
         return {
           hours: h, window: j.window || null, events: j.events, agents: j.agents || [],
@@ -683,7 +713,8 @@
       return withFallback(async () => {
         const j = await authFetch("/v1/governance/trend?days=" + d);
         if (!j || !j.success || !Array.isArray(j.risk)) return null;
-        return { windowDays: j.window_days || d, risk: j.risk, pause: j.pause || [], guide: j.guide || [] };
+        return { windowDays: j.window_days || d, risk: j.risk, pause: j.pause || [], guide: j.guide || [],
+          riskCoverage: Array.isArray(j.risk_coverage) ? j.risk_coverage : [] };
       }, () => S().riskTrend || { windowDays: d, risk: [], pause: [], guide: [] });
     },
 

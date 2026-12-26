@@ -758,6 +758,16 @@ async def test_truncation_is_explicit(monkeypatch):
         "finish_reason": "length",
         "answer_complete": False,
     }
+    assert "cut off at the output limit" in parsed["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_whole_answer_is_not_called_cut_off(monkeypatch):
+    monkeypatch.setattr(co, "run_model_inference", AsyncMock(return_value=_completed()))
+
+    parsed = _payload(await co.handle_consult({"brief": "Explain"}))
+
+    assert parsed["message"] == "Advisory consultation completed."
 
 
 @pytest.mark.asyncio
@@ -1246,6 +1256,7 @@ async def test_consultation_record_keeps_envelope_never_text(monkeypatch, audit_
     assert record["route"]["host_id"] == "ollama:local"
     assert record["route"]["model_used"] == "test-model"
     assert "warnings" not in record["route"]
+    assert record["route"]["routed_via"] == "ollama"
     assert record["hashes"]["scheme"] == "hmac-sha256"
     assert record["hashes"]["brief"] == _verify(key, _BRIEF_SENTINEL)
     assert record["hashes"]["advice"] == _verify(key, parsed["advice"])

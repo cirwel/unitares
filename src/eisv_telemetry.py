@@ -594,6 +594,56 @@ def build_eisv_telemetry_envelope(
     }
 
 
+def _innovation_summary(value: Any) -> dict[str, float | None] | None:
+    """Project persisted pre-EMA behavioral innovation residuals cleanly."""
+    if not isinstance(value, Mapping):
+        return None
+    return {axis: _number(value.get(axis)) for axis in ("E", "I", "S", "V")}
+
+
+def _raw_observation_summary(value: Any) -> dict[str, float | None] | None:
+    """Project persisted pre-EMA behavioral raw observations (E, I, S)."""
+    if isinstance(value, Mapping):
+        out = {axis: _number(value.get(axis)) for axis in ("E", "I", "S")}
+        return out if any(v is not None for v in out.values()) else None
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        items = list(value)
+        if not items:
+            return None
+        out = {
+            "E": _number(items[0]) if len(items) > 0 else None,
+            "I": _number(items[1]) if len(items) > 1 else None,
+            "S": _number(items[2]) if len(items) > 2 else None,
+        }
+        return out if any(v is not None for v in out.values()) else None
+    return None
+
+
+def active_terms_summary(derivation: Mapping[str, Any]) -> dict[str, list[str]] | None:
+    """Project observed base-term names per behavioral axis for composition-shift tracking."""
+    if derivation.get("kind") != "behavioral_sensor":
+        return None
+    components = derivation.get("components")
+    dimensions = components.get("dimensions") if isinstance(components, Mapping) else None
+    if not isinstance(dimensions, Mapping):
+        return None
+    active: dict[str, list[str]] = {}
+    for axis in ("E", "I", "S"):
+        record = dimensions.get(axis)
+        base_terms = record.get("components") if isinstance(record, Mapping) else None
+        if not isinstance(base_terms, list):
+            return None
+        active[axis] = [
+            str(term.get("name"))
+            for term in base_terms
+            if isinstance(term, Mapping) and term.get("observed") is True and term.get("name")
+        ]
+    return active
+
+
+_active_terms_summary = active_terms_summary
+
+
 def summarize_eisv_telemetry(envelope: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Return the compact event/dashboard projection of a full envelope."""
     if not isinstance(envelope, Mapping):
@@ -687,6 +737,11 @@ def summarize_eisv_telemetry(envelope: Mapping[str, Any] | None) -> dict[str, An
         ),
         "behavioral_source": behavioral_source,
         "behavioral_confidence": _number(behavioral.get("confidence")),
+        "behavioral_raw_observation": _raw_observation_summary(
+            behavioral.get("raw_observation")
+        ),
+        "behavioral_innovation": _innovation_summary(behavioral.get("innovation")),
+        "active_terms": _active_terms_summary(derivation),
         "missing_inputs": list(derivation.get("missing_inputs") or ()),
         "unobserved_share": (
             _number(derivation["unobserved_share"].get("mean"))
@@ -786,6 +841,11 @@ def summarize_state_eisv_telemetry(state_json: Mapping[str, Any] | None) -> dict
         "afferent_policy_applied": None,
         "behavioral_source": behavioral_source,
         "behavioral_confidence": confidence,
+        "behavioral_raw_observation": _raw_observation_summary(
+            behavioral.get("raw_obs")
+        ),
+        "behavioral_innovation": _innovation_summary(behavioral.get("innovation")),
+        "active_terms": None,
         "missing_inputs": ["eisv_telemetry"],
         "unobserved_share": None,
         "shadow_ablation_schema": None,

@@ -25,7 +25,6 @@ from scripts.eval.cross_review_study.core import (
     VISIT_ORDER,
     WINDOW_START,
     J,
-    SpecGap,
     StudyError,
     artifact_id,
     check_id_collisions,
@@ -55,9 +54,6 @@ EXCLUDED_COMPONENTS = frozenset({
 EXCLUDED_BASENAME = re.compile(r"^(test_|conftest\.)|(_test|_spec|\.test|\.spec|\.min|\.generated)\.[^.]+$",
                                re.IGNORECASE)
 GENERATED_MARKERS = ("@generated", "code generated", "do not edit")
-#: Section 5 "test directory or test basename predicates": the subset of
-#: Section 4's lists that names tests without doubt. The rest of the Section 4
-#: lists are checked separately and refuse if they would change the excerpt.
 TEST_COMPONENTS = frozenset({"test", "tests", "__tests__", "spec", "specs"})
 TEST_BASENAME = re.compile(r"^(test_|conftest\.)|(_test|_spec|\.test|\.spec)\.[^.]+$", re.IGNORECASE)
 ACCEPTED_MODES = ("100644", "100755")
@@ -306,11 +302,6 @@ def suffix_of(path: str) -> str | None:
     for suffix in SUFFIXES:
         if base.endswith(suffix):
             return suffix
-    lowered = base.lower()
-    if any(lowered.endswith(s) for s in SUFFIXES):
-        raise SpecGap("Section 4.3, Code filter: suffix case",
-                      f"{path!r} carries a listed suffix only under case folding; the text makes "
-                      "path matching case-insensitive for exclusions only")
     return None
 
 
@@ -343,14 +334,7 @@ def _generated(data: bytes) -> bool:
 
 
 def _whitespace_only_delta(path: str, old: bytes, new: bytes) -> bool:
-    """Section 4.3: "a delta whose old and new contents are identical after removing ASCII
-    whitespace". Refuses when VT or FF would change the answer (see ``ASCII_WHITESPACE``)."""
-    narrow = remove_ascii_whitespace(old, undecided=False) == remove_ascii_whitespace(new, undecided=False)
-    if narrow != (remove_ascii_whitespace(old, undecided=True) == remove_ascii_whitespace(new, undecided=True)):
-        raise SpecGap("Section 4.3, Code filter: ASCII whitespace",
-                      f"{path!r}: whether the delta is whitespace-only depends on whether VT and FF "
-                      "are ASCII whitespace, which the text does not define")
-    return narrow
+    return remove_ascii_whitespace(old) == remove_ascii_whitespace(new)
 
 
 @dataclass
@@ -362,13 +346,13 @@ class FileSides:
     new: bytes | None
 
 
-def code_filter(repo: str, change: gitsrc.RawChange, *, packet: bool) -> tuple[FileSides | None, str]:
+def code_filter(repo: str, change: gitsrc.RawChange, *, packet: bool, test: bool = False) -> tuple[FileSides | None, str]:
     """Apply Section 4.3 to one changed path. Returns (sides, reason)."""
     path = change.path
     if suffix_of(path) is None:
         return None, "suffix"
     excluded = path_excluded(path)
-    if excluded:
+    if excluded and not test:
         return None, excluded
     old_present = change.old_oid != gitsrc.ZERO_OID
     new_present = change.new_oid != gitsrc.ZERO_OID
@@ -386,13 +370,9 @@ def code_filter(repo: str, change: gitsrc.RawChange, *, packet: bool) -> tuple[F
         if packet and data and not data.endswith(b"\n"):
             return None, "no_final_lf"
     flags = [_generated(d) for d in (old, new) if d is not None]
-    if flags and any(flags) != all(flags):
-        raise SpecGap("Section 4.3, Code filter: generated markers",
-                      f"{path!r}: only one side carries a generated-file marker in its first ten "
-                      "lines; the text does not say which side's content decides")
-    if flags and all(flags):
+    if any(flags):
         return None, "generated_marker"
-    if _whitespace_only_delta(path, old or b"", new or b""):
+    if not test and _whitespace_only_delta(path, old or b"", new or b""):
         return None, "whitespace_only_delta"
     return FileSides(path, change.old_oid if old_present else None,
                      change.new_oid if new_present else None, old, new), "eligible"
@@ -411,14 +391,7 @@ def change_for(repo: str, parent: str, commit: str, path: str) -> gitsrc.RawChan
 
 
 def _blank(content: bytes) -> bool:
-    """Section 4.4: a deleted line "entirely ASCII whitespace". Refuses when VT or FF would
-    change the answer (see ``ASCII_WHITESPACE``)."""
-    narrow = remove_ascii_whitespace(content, undecided=False) == b""
-    if narrow != (remove_ascii_whitespace(content, undecided=True) == b""):
-        raise SpecGap("Section 4.4, Nomination: ASCII whitespace",
-                      f"whether the deleted line {content!r} is entirely ASCII whitespace depends on "
-                      "whether VT and FF are ASCII whitespace, which the text does not define")
-    return narrow
+    return not remove_ascii_whitespace(content)
 
 
 @dataclass
@@ -669,14 +642,13 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
 
     for data in (fix_sides.old, fix_sides.new):
         if data and not data.endswith(b"\n"):
-            raise SpecGap("Section 4.3 / Section 5 REPAIR: final LF",
-                          f"a fix blob of {path!r} lacks a final LF; the text requires a final LF "
-                          "for blobs used in packets and does not say whether the dossier is one")
+            return fail("dossier", "repair_no_final_lf")
     fix_hunks = gitsrc.file_diff(repo, fix.parents[0], fix.sha, path, CONTEXT_LINES)
     repair = mat.render_hunks(suffix, fix_hunks, "P", "Q")
     new_file = intro_sides.old is None
     tests = test_hunks(repo, intro, fix, path)
-    dossier = mat.build_dossier(rendered, per_file[path], new_file, repair, description.lines, tests)
+    dossier = mat.build_dossier(rendered, per_file[path], new_file, repair, description.lines, tests,
+                                empty_base=intro_sides.old == b"")
     if dossier is None:
         return fail("dossier", "mandatory_dossier_over_key_cap")
 
@@ -714,6 +686,7 @@ def screen_pair(repo: str, frame: Frame, archive: Archive, matcher: Matcher, int
         "dossier.txt": dossier.text.encode("utf-8"),
         "dossier-sections.json": (J({
             "material_anchors": rendered.anchors, "mapped": dossier.mapped, "new_file": new_file,
+            "empty_base": dossier.empty_base,
             "repair_anchors": repair.anchors, "description": dossier.description,
             "tests": dossier.tests, "test_excerpt_truncated": dossier.test_excerpt_truncated,
         }) + "\n").encode("utf-8"),
@@ -746,9 +719,9 @@ def source_joins(path: str, intro_sides: FileSides, fix_sides: FileSides, render
     for anchor in rendered.anchors:
         refs[anchor] = {"source": "intro", **_side_join("O", anchor, path, intro_sides.old_oid,
                                                          intro_sides.new_oid)}
-    if new_file:
-        refs["O0"] = {"source": "intro", "path": path, "side": "old", "blob": None, "line": 0,
-                      "absent": True}
+    if new_file or dossier.empty_base:
+        refs["O0"] = {"source": "intro", "path": path, "side": "old", "blob": intro_sides.old_oid,
+                      "line": 0, "absent": new_file}
     for anchor in repair.anchors:
         refs[anchor] = {"source": "fix", **_side_join("P", anchor, path, fix_sides.old_oid,
                                                        fix_sides.new_oid)}
@@ -765,16 +738,12 @@ def source_joins(path: str, intro_sides: FileSides, fix_sides: FileSides, render
 # ---------------------------------------------------------------------------
 
 
-def _test_status(path: str) -> tuple[bool, bool]:
-    """(clear test file, matches only through the broader Section 4 lists)."""
-    suffix = suffix_of(path)
-    if suffix is None:
-        return False, False
+def _test_path(path: str) -> bool:
     parts = path.split("/")
-    base = parts[-1]
-    clear = any(c.lower() in TEST_COMPONENTS for c in parts[:-1]) or bool(TEST_BASENAME.search(base))
-    broad = any(c.lower() in EXCLUDED_COMPONENTS for c in parts[:-1]) or bool(EXCLUDED_BASENAME.search(base))
-    return clear, (broad and not clear)
+    dirs = {p.lower() for p in parts[:-1]}
+    return bool(suffix_of(path) and (dirs & TEST_COMPONENTS or TEST_BASENAME.search(parts[-1]))
+                and not dirs & (EXCLUDED_COMPONENTS - TEST_COMPONENTS)
+                and not re.search(r"\.(min|generated)\.[^.]+$", parts[-1], re.IGNORECASE))
 
 
 def _hunk_lines(hunk: gitsrc.Hunk) -> list[bytes]:
@@ -796,41 +765,22 @@ def test_hunks(repo: str, intro: Landing, fix: Landing, path: str) -> list[mat.T
     file_tokens = sources.identifiers(l.content for h in file_hunks for l in h.lines if l.sign in "+-")
     chosen: list[tuple[bytes, int, int, gitsrc.Hunk, str]] = []
     for change in gitsrc.changed_files(repo, fix.parents[0], fix.sha):
-        clear, broad_only = _test_status(change.path)
-        if not clear and not broad_only:
+        if not _test_path(change.path):
             continue
-        try:
-            hunks = gitsrc.file_diff(repo, fix.parents[0], fix.sha, change.path, TEST_CONTEXT_LINES)
-        except StudyError:
-            if clear:
-                raise SpecGap("Section 5, Test excerpt", f"test file {change.path!r} is binary")
+        sides, _ = code_filter(repo, change, packet=True, test=True)
+        if sides is None:
             continue
+        hunks = gitsrc.file_diff(repo, fix.parents[0], fix.sha, change.path, TEST_CONTEXT_LINES)
         for hunk in hunks:
             if not (_hunk_tokens(hunk) & file_tokens):
                 continue
-            if broad_only:
-                raise SpecGap("Section 5, Test excerpt: test file predicates",
-                              f"{change.path!r} is a test file only through Section 4's broader "
-                              "exclusion lists (fixtures, snapshots, vendor, build, .min, ...); the "
-                              "text does not say which predicates identify test files")
             chosen.append((change.path.encode("utf-8"), hunk.old_start, hunk.new_start, hunk,
                            change))
     chosen.sort(key=lambda item: item[:3])
     result = []
     for _, old_start, new_start, hunk, test_change in chosen:
         test_path = test_change.path
-        lines = []
-        for line in hunk.lines:
-            if not line.terminated:
-                raise SpecGap("Section 12 TESTS", f"a test hunk of {test_path!r} ends without a final "
-                              "LF; rendering of the no-newline marker is unspecified")
-            try:
-                text = (line.sign.encode() + line.content).decode("utf-8")
-            except UnicodeDecodeError:
-                raise SpecGap("Section 12 TESTS", f"test file {test_path!r} is not valid UTF-8")
-            if "\r" in text or "\0" in text:
-                raise SpecGap("Section 12 TESTS", f"test file {test_path!r} contains CR or NUL")
-            lines.append(text)
+        lines = [line.decode("utf-8") for line in _hunk_lines(hunk)]
         zero = gitsrc.ZERO_OID
         result.append(mat.TestHunk(
             test_path, old_start, new_start, lines, [(l.old_no, l.new_no) for l in hunk.lines],

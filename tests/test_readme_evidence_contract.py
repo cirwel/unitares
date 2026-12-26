@@ -7,21 +7,53 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text()
+PYPI_README = (ROOT / "unitares" / "README.md").read_text()
+PRODUCT_DEFINITION = (ROOT / "docs" / "PRODUCT_DEFINITION.md").read_text()
 EVIDENCE = (ROOT / "docs" / "EVIDENCE_AND_LIMITS.md").read_text()
 NORMALIZED_EVIDENCE = " ".join(EVIDENCE.split())
 
 
 def test_readme_leads_with_the_product_and_earned_capabilities() -> None:
     assert "Accountability infrastructure for long-running AI agents" in README
+    does = README.split("## What UNITARES does\n", 1)[1].split("\n## ", 1)[0]
     for capability in (
-        "Identity and lineage",
-        "Claims and evidence",
-        "Governed review",
-        "Outcome grounding",
-        "Digital proprioception",
-        "Reconstruction",
+        "Shared findings",
+        "File claims",
+        "Reviews that last",
+        "Second opinions",
+        "Results on record",
     ):
-        assert capability in README
+        assert f"**{capability}.**" in does
+    # The names say what an agent can do; the product page keeps the terms.
+    for term in ("claims and evidence", "outcomes", "reconstruction"):
+        assert term in PRODUCT_DEFINITION
+
+
+def test_readme_commands_are_copyable_and_offer_one_install() -> None:
+    install = README.split("## Install\n", 1)[1].split("\n## ", 1)[0]
+    blocks = [part.split("```", 1)[0].strip() for part in install.split("```bash\n")[1:]]
+    assert blocks == [
+        "uvx unitares",
+        "agy mcp add unitares -- uvx unitares",
+        "claude mcp add unitares -- uvx unitares",
+        "codex mcp add unitares -- uvx unitares",
+    ]
+    pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
+    assert pypi_blocks == blocks
+    assert "## Try it" not in README
+
+
+def test_definition_and_instrument_live_on_the_product_page() -> None:
+    assert "docs/PRODUCT_DEFINITION.md#how-it-fits-together" in README
+    assert "## How it fits together" in PRODUCT_DEFINITION
+    assert "Digital proprioception" in PRODUCT_DEFINITION
+
+
+def test_readme_says_what_asking_another_model_needs() -> None:
+    """Say which install can ask the signed-in Claude, Codex and Antigravity tools."""
+    section = README.split("## Ask another model\n", 1)[1].split("\n## ", 1)[0]
+    assert "docs/guides/CONSULT.md" in section
+    assert "one-command install" in section and "With Docker, it asks a local model" in section
 
 
 def test_readme_links_to_evidence_instead_of_repeating_the_ledger() -> None:

@@ -28,31 +28,34 @@ REGISTRATION_COMMIT = "663a1c5a553ccd9f0da1f667b934d052b918e816"
 REGISTRATION_PROTOCOL_SHA256 = "0d3e65af11e874b42f6ab2990fb46e241df8f73563a5fe36f744569d6055ad4f"
 REPO_SLUG = "cirwel/unitares"
 
-#: Section 1: "Record amendments with UTC time, author, reason, approval, and commit. An
-#: amendment after enrollment applies only to a new cohort." Section 13 logs each one, and
-#: "The amendment commit supplies its ID and UTC time" (the UTC time is read from that
-#: commit at enrollment). ``protocol_sha256`` is the file the amendment commit leaves;
-#: ``author``, ``reason``, ``approval`` and ``changed`` are verbatim from the log entry.
-#: The last entry is the text in force for a cohort enrolled by this runner.
+# Branch metadata is pinned separately from the squash-safe file snapshots.
 AMENDMENTS = (
     {
         "amendment": 1,
         "commit": "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1",
         "protocol_sha256": "71fee387af14a8bc04cd47d66db00fbc407c893174af3d29ab18b265221dadbe",
         "author": "OpenAI (Codex, gpt-6.2-astra), checked by Google before commit",
-        "reason": ("resolve twelve points the registered text left undecided, found when the runner "
-                   "was built; no canary, key call, enrollment or scored call had occurred"),
-        "approval": ("the operator approved the Section 1 reserved block on 2026-12-09 (shared-memory "
-                     "record `2026-12-09T09:07:05.553702+00:00`), before this amendment. Google "
-                     "(Antigravity, `gemini-4-neon-high`) checked every edit before commit, returned "
-                     "COMMIT, and assessed the four edits that touch reserved rules (span resolution, "
-                     "unknown capacity, served-model comparison, key-phase closure) as clarifications "
-                     "of those approved rules, not changes, so no further reserved approval was "
-                     "sought."),
+        "utc": "2026-12-09T21:41:13.000000Z",
+        "reason": "resolve twelve points the registered text left undecided, found when the runner was built",
+        "approval": "the original approval preceded edits to span resolution, unknown capacity, "
+                    "served-model comparison and key-phase closure. Those edits require renewed "
+                    "operator approval under Section 1.",
         "changed": ("Changed: card screening, blame joins, span resolution, SHA citations, unknown "
                     "capacity, author fields, frame and SHA inventory membership, test tokens, "
                     "description fallback, served-model comparison, key-phase closure, and vote "
                     "release."),
+    },
+    {
+        "amendment": 2,
+        "commit": "acb64072078dabfd899a1e6f142e76a441e1b8b4",
+        "utc": "2026-12-26T10:18:56.000000Z",
+        "protocol_sha256": "22cafefa9a3f913c71f4ff54257cca91d77c35f55573805bbbecb1f657b7c44f",
+        "author": "OpenAI (Codex)",
+        "reason": "resolve the independent review findings and remaining implementation ambiguities before use",
+        "approval": "independent Google check and renewed operator approval pending.",
+        "changed": "Changed: registration verification, approval scope, capacity and pin rules, "
+                   "archive and attribution parsing, test and dossier filters, empty base witness, "
+                   "key integrity, closure timing, routing evidence, canaries, Unicode handling and boundary fixtures.",
     },
 )
 #: The SHA-256 of the protocol text in force: the registration as amended by every entry
@@ -178,21 +181,6 @@ class StudyError(RuntimeError):
     def __init__(self, message: str, *, path: str | os.PathLike[str] | None = None) -> None:
         self.path = None if path is None else str(path)
         super().__init__(message if path is None else f"{path}: {message}")
-
-
-class SpecGap(StudyError):
-    """The registered text is silent or ambiguous on a decision the code must make.
-
-    Claude implements the runner and has no discretion to fill a selection,
-    blinding, scoring, classification, prompt, key, rubric or analysis gap
-    (Section 1, Section 12). The runner refuses instead, naming the clause, so
-    OpenAI and Google can resolve it by a recorded amendment.
-    """
-
-    def __init__(self, clause: str, detail: str) -> None:
-        self.clause = clause
-        self.detail = detail
-        super().__init__(f"SPEC GAP [{clause}]: {detail}")
 
 
 # ---------------------------------------------------------------------------
@@ -591,7 +579,10 @@ def parse_utc(text: str, *, where: str = "timestamp") -> datetime:
     fraction = re.search(r"\.(\d+)", normalized)
     if fraction and len(fraction.group(1)) > 6:
         normalized = normalized.replace(fraction.group(0), "." + fraction.group(1)[:6])
-    return datetime.fromisoformat(normalized).astimezone(timezone.utc)
+    try:
+        return datetime.fromisoformat(normalized).astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise StudyError(f"{where}: invalid RFC 3339 timestamp: {text!r}") from exc
 
 
 class Clock:
@@ -674,43 +665,19 @@ def template_hashes() -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-#: Sections 4 and 12 say "ASCII whitespace" without listing its members. Space, TAB, LF
-#: and CR belong to every common definition. VT and FF do not: Python's
-#: ``string.whitespace`` and C ``isspace`` include both, WHATWG Infra includes FF only,
-#: and Git's own ``isspace`` includes neither. Wherever VT or FF would change a result,
-#: the runner refuses instead of choosing a definition.
-ASCII_WHITESPACE = " \t\n\r"
-ASCII_WHITESPACE_UNDECIDED = "\x0b\x0c"
-WHITESPACE_CLAUSE = "Sections 4 and 12, ASCII whitespace"
+ASCII_WHITESPACE = " \t\n\r\v\f"
 
 
-def _whitespace_gap(clause: str, value: Any) -> SpecGap:
-    return SpecGap(clause, f"the result for {value!r} depends on whether VT and FF are ASCII "
-                           "whitespace, which the text does not define")
+def ascii_strip(text: str, clause: str = "") -> str:
+    return text.strip(ASCII_WHITESPACE)
 
 
-def ascii_strip(text: str, clause: str = WHITESPACE_CLAUSE) -> str:
-    """Trim outer ASCII whitespace; refuse when VT or FF would change the trimmed value."""
-    narrow = text.strip(ASCII_WHITESPACE)
-    if narrow != text.strip(ASCII_WHITESPACE + ASCII_WHITESPACE_UNDECIDED):
-        raise _whitespace_gap(clause, text)
-    return narrow
+def ascii_blank(text: str, clause: str = "") -> bool:
+    return not ascii_strip(text)
 
 
-def ascii_blank(text: str, clause: str = WHITESPACE_CLAUSE) -> bool:
-    """True when ``text`` is empty or entirely ASCII whitespace; refuse when VT or FF
-    would change the answer."""
-    narrow = text.strip(ASCII_WHITESPACE) == ""
-    if narrow != (text.strip(ASCII_WHITESPACE + ASCII_WHITESPACE_UNDECIDED) == ""):
-        raise _whitespace_gap(clause, text)
-    return narrow
-
-
-def remove_ascii_whitespace(data: bytes, *, undecided: bool) -> bytes:
-    """``data`` without ASCII whitespace bytes, with or without VT and FF. Callers compare
-    the two outcomes and refuse when they differ."""
-    chars = ASCII_WHITESPACE + (ASCII_WHITESPACE_UNDECIDED if undecided else "")
-    return data.translate(None, chars.encode("ascii"))
+def remove_ascii_whitespace(data: bytes) -> bytes:
+    return data.translate(None, ASCII_WHITESPACE.encode("ascii"))
 
 
 def nonblank(value: Any) -> bool:

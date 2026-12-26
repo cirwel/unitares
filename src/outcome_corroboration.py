@@ -9,8 +9,11 @@ keep reading outcome_events without a schema migration.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+import re
+import unicodedata
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 
@@ -50,10 +53,17 @@ GRADE_ORDER = (
 
 _GRADE_RANK = {grade: rank for rank, grade in enumerate(GRADE_ORDER)}
 
-#: verification_source values that denote a caller attesting its OWN result.
-#: Such a row can never be graded above TOOL_OBSERVED -- at write time or when
-#: an audit surface re-grades it later -- because the two top grades assert a
-#: non-agent observation.
+#: The highest grade a caller's own description of its work can earn on the
+#: public path. It sits BELOW the calibration admission weight (0.65,
+#: ``_MIN_TACTICAL_EVIDENCE_WEIGHT`` in ``src/outcomes.py``) on purpose: every
+#: TOOL_OBSERVED trigger except ``phase5_emitter`` is vocabulary the caller
+#: writes (a ``source`` string, ``kind`` plus ``exit_code``, ``tool`` plus a
+#: return code, a ``captured_output`` payload), so capping self-attested rows at
+#: TOOL_OBSERVED let an agent move its own claim into calibration by describing
+#: a tool run in the right shape. The grade still records what the payload
+#: looked like in ``corroboration_reasons``; it no longer trains on it.
+SELF_ATTESTED_CEILING = SELF_REPORT_WITH_REFS
+
 #: Explicit opt-out from the default cap. A caller that has ESTABLISHED trust by
 #: some means other than the payload passes this; nothing else lifts the cap.
 #: Deliberately not ``None``: omission and "I checked, it is trusted" must not
@@ -98,6 +108,36 @@ def ceiling_for_verification_source(verification_source: str | None) -> str:
     caps like any other unvouched row.
     """
     return _PROVENANCE_CEILINGS.get(verification_source or "", TOOL_OBSERVED)
+
+
+def audit_ceiling_for_stored_row(
+    verification_source: str | None, detail: Mapping[str, Any] | None
+) -> str:
+    """Ceiling for RE-GRADING a stored row on an audit surface.
+
+    The provenance ceiling alone is not what the write path applied: since
+    2026-12 the recorder caps an unvouched caller at SELF_ATTESTED_CEILING, below
+    the provenance ceiling for ``agent_reported_tool_result``. Re-grading such a
+    row with the provenance ceiling lifted it back to tool_observed / 0.65 in
+    the audit while the stored verdict said self_report_with_refs / 0.35.
+
+    So the audit takes the weaker of the provenance ceiling and the grade the
+    write path stored. It never raises: a stored grade above the provenance
+    ceiling, an unknown value or no stored grade (pre-grader rows) leaves the
+    provenance ceiling as it was. A caller that forged a low stored grade only
+    lowers its own row, and vouched rows keep the grade they were awarded.
+    """
+    ceiling = ceiling_for_verification_source(verification_source)
+    stored = detail.get("corroboration_grade") if isinstance(detail, Mapping) else None
+    # Stored detail is JSON: a list or object here would make the membership
+    # test raise and abort the whole audit window, so only a string counts.
+    if (
+        isinstance(stored, str)
+        and stored in _GRADE_RANK
+        and _GRADE_RANK[stored] < _GRADE_RANK[ceiling]
+    ):
+        return stored
+    return ceiling
 
 _CLAIM_FIELD_FAMILIES = {
     "pr": {
@@ -191,9 +231,9 @@ def extra_substrate_markers() -> frozenset[str]:
     """Substrate markers the operator adds to the built-in set (UNITARES_TRUSTED_SUBSTRATE_MARKERS).
 
     Comma-separated. Each entry is matched the way the built-in markers are,
-    as a case-insensitive substring of the context's source text, so an entry
-    shorter than three characters is ignored rather than trusting nearly
-    everything.
+    case-insensitively and as a word of its own in the context's source text
+    (see ``_mentions``). An entry shorter than three characters is ignored
+    rather than trusting nearly everything.
     """
     global _extra_markers_cache
     raw = os.getenv("UNITARES_TRUSTED_SUBSTRATE_MARKERS", "").strip()
@@ -208,6 +248,79 @@ def extra_substrate_markers() -> frozenset[str]:
 
 def _substrate_markers() -> frozenset[str]:
     return _TRUSTED_SUBSTRATE_MARKERS | extra_substrate_markers()
+
+
+#: A letter or digit in any script. ``[^\W_]`` is a word character that is not
+#: an underscore, so underscores stay separators while "ê" in "ciência" does not.
+_LETTER_OR_DIGIT = r"[^\W_]"
+
+
+@lru_cache(maxsize=256)
+def _marker_pattern(marker: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?<!{_LETTER_OR_DIGIT}){re.escape(marker)}(?!{_LETTER_OR_DIGIT})",
+        re.IGNORECASE,
+    )
+
+
+#: Format characters that sit inside a word: soft hyphen, zero-width
+#: non-joiner and joiner, word joiner. Other format characters (a byte-order
+#: mark, bidi controls, a zero-width space) still separate words.
+_INTRA_WORD_FORMAT = frozenset("\u00ad\u200c\u200d\u2060")
+
+
+def _joins_word(ch: str) -> bool:
+    """A combining mark (M*) or an intra-word format character.
+
+    Python's ``\\w`` excludes both, so the regex alone reads them as
+    separators even though they sit inside a word.
+    """
+    if not ch:
+        return False
+    return unicodedata.category(ch).startswith("M") or ch in _INTRA_WORD_FORMAT
+
+
+def _mentions(source: str, markers: Iterable[str]) -> bool:
+    """True when a marker appears in ``source`` as a word of its own.
+
+    A plain substring test let short markers fire inside ordinary words:
+    "gh" in "high", "ci" in "decision", "git" in "digit". A marker now has
+    to start and end next to something that is not a letter or digit in any
+    script. Underscores, spaces, slashes and hyphens are separators, so
+    "github_actions", "build_ci_job", "ci/cd" and "post_tool_use hook" still
+    match. Matching is case-insensitive whether or not the caller lowercased.
+
+    Source text is NFC-normalized first, so "círculo" typed with a combining
+    accent reads like the precomposed spelling, and a combining mark or an
+    intra-word format character (soft hyphen, zero-width joiner) beside a
+    match counts as part of the word.
+
+    What it cannot see: a marker that is itself a whole word inside a label
+    meaning the opposite ("non_ci_check", "fake_gh_token") still matches, a
+    suffixed label ("pytest3", "githubactions") no longer does, and an
+    operator marker that begins or ends with punctuation ("_foo") does not
+    match inside "bar_foo", because the letter before it is adjacent.
+    """
+    frozen = frozenset(unicodedata.normalize("NFC", m) for m in markers if m)
+    if not source or not frozen:
+        return False
+    text = unicodedata.normalize("NFC", source)
+    # Each marker is searched on its own, so a rejected match of one marker
+    # ("foo_bar" beside a combining mark) cannot hide an overlapping valid
+    # match of another ("bar").
+    # A rejected match resumes one character later rather than at its end,
+    # so a marker whose start repeats its end ("a_a" in "a_a_a") is not
+    # skipped either.
+    for marker in frozen:
+        pattern = _marker_pattern(marker)
+        match = pattern.search(text)
+        while match is not None:
+            before = text[match.start() - 1] if match.start() else ""
+            after = text[match.end()] if match.end() < len(text) else ""
+            if not (_joins_word(before) or _joins_word(after)):
+                return True
+            match = pattern.search(text, match.start() + 1)
+    return False
 
 
 @dataclass(frozen=True)
@@ -343,7 +456,7 @@ def _has_external_evidence(detail: Mapping[str, Any], verification_source: str |
         return True
     for context in _nested_contexts(detail):
         source = _source_text(context)
-        if _has_verified_marker(context) and any(s in source for s in _TRUSTED_EXTERNAL_SOURCES):
+        if _has_verified_marker(context) and _mentions(source, _TRUSTED_EXTERNAL_SOURCES):
             return True
         # A nested verification_source is caller-authored dict content like any
         # other key here. It previously short-circuited with NO verified marker,
@@ -364,9 +477,7 @@ def _has_substrate_evidence(detail: Mapping[str, Any], verification_source: str 
         return True
     for context in _nested_contexts(detail):
         source = _source_text(context)
-        if _has_verified_marker(context) and any(
-            marker in source for marker in _substrate_markers()
-        ):
+        if _has_verified_marker(context) and _mentions(source, _substrate_markers()):
             return True
     return False
 
@@ -374,15 +485,16 @@ def _has_substrate_evidence(detail: Mapping[str, Any], verification_source: str 
 #: The single TOOL_OBSERVED trigger the SERVER sets. ``phase5_emitter`` is
 #: written by the phase-5 emitter itself (``src/mcp_handlers/updates/phases.py``)
 #: and is stripped from caller-supplied detail on the public path, so a caller
-#: cannot spell it. Every other trigger below is caller-authored vocabulary: an
-#: agent that DESCRIBES a tool call in the right shape reaches the same grade as
-#: one the server watched make it.
+#: cannot spell it. The flag says the server relayed the item, not that it saw
+#: the tool run: the items are the agent's own ``recent_tool_results``, so the
+#: emitter does not vouch them and they take SELF_ATTESTED_CEILING. Every other
+#: trigger below is caller-authored vocabulary.
 #:
-#: This asymmetry is recorded, not resolved. 0.65 is also the calibration
-#: admission threshold (``_MIN_TACTICAL_EVIDENCE_WEIGHT``), so the distinction
-#: decides whether a row trains the tactical channel. Narrowing the set is an
-#: operator call that wants the distribution first --
-#: ``scripts/diagnostics/outcome_evidence_provenance_split.py`` reports it.
+#: 0.65 is also the calibration admission threshold
+#: (``_MIN_TACTICAL_EVIDENCE_WEIGHT``). The public path no longer lets the
+#: caller-authored triggers reach it: an unvouched caller is capped at
+#: SELF_ATTESTED_CEILING, below the threshold, so describing a tool call
+#: changes the recorded reasons but never admits the row to calibration.
 SERVER_SET_TOOL_TRIGGERS = frozenset({"phase5_emitter"})
 
 #: Reference families the hint may advertise. "command" is left out on
@@ -417,7 +529,7 @@ def tool_observation_triggers(detail: Mapping[str, Any]) -> set[str]:
     if _truthy(detail.get("phase5_emitter")):
         triggers.add("phase5_emitter")
     source = _source_text(detail)
-    if any(marker in source for marker in _TRUSTED_TOOL_SOURCES):
+    if _mentions(source, _TRUSTED_TOOL_SOURCES):
         triggers.add("trusted_tool_source")
     kind = str(detail.get("kind") or "").lower()
     if kind in {"test", "command", "lint", "build", "file_op", "tool_call"} and "exit_code" in detail:
@@ -466,9 +578,9 @@ def _verified_fields_from_contexts(
             continue
         source = _source_text(context)
         if not (
-            any(s in source for s in _TRUSTED_EXTERNAL_SOURCES)
-            or any(s in source for s in _TRUSTED_TOOL_SOURCES)
-            or any(s in source for s in _substrate_markers())
+            _mentions(source, _TRUSTED_EXTERNAL_SOURCES)
+            or _mentions(source, _TRUSTED_TOOL_SOURCES)
+            or _mentions(source, _substrate_markers())
             or context.get("verification_source") in {"external_signal", "server_observation"}
         ):
             continue
@@ -613,26 +725,25 @@ def corroboration_upgrade_hint(grade: str | None, *, ceiling: str | None) -> str
     an external agent guessed test_exit_code / artifact_hash /
     external_verifier_id, none of which the grader reads (2026-09-24).
 
-    Deliberately stops at SELF_REPORT_WITH_REFS (0.35). The next grade,
-    TOOL_OBSERVED, is 0.65, which is also the calibration admission weight,
-    and a caller can reach it by DESCRIBING a tool result in the right shape
-    (see SERVER_SET_TOOL_TRIGGERS: recorded, not resolved, and an operator
-    call). Advertising those shapes to every caller would move rows across the
-    calibration floor before that call is made, so the hint names only the
-    reference keys, which stay below it, and the cap.
+    Stops at SELF_REPORT_WITH_REFS (0.35), which is also SELF_ATTESTED_CEILING:
+    on the public path nothing a caller writes grades higher, so the hint names
+    the reference keys that reach it and the cap. It does not list the
+    tool-call shapes (``kind`` plus ``exit_code`` and the like), which the cap
+    folds to the same grade and which would only read as a recipe.
 
-    Only self-attested rows (ceiling TOOL_OBSERVED, the public path's cap) get
-    a hint: a vouched in-process emitter is not an agent reading advice, and
-    the cap sentence would be false for it.
+    Only self-attested rows (ceiling SELF_ATTESTED_CEILING, the public path's
+    cap) get a hint: a vouched in-process emitter is not an agent reading
+    advice, and the cap sentence would be false for it.
     """
-    if grade != CLAIM_ONLY or ceiling != TOOL_OBSERVED:
+    if grade != CLAIM_ONLY or ceiling != SELF_ATTESTED_CEILING:
         return None
     ref_keys = ", ".join(_REF_EXAMPLE_KEYS.values())
     return (
         f"A reference in detail ({ref_keys}) raises this to "
         f"{SELF_REPORT_WITH_REFS}. "
-        f"Self-attested detail is capped at {TOOL_OBSERVED} whatever it carries; "
-        f"higher grades need server_observation or external_signal provenance, "
+        f"Self-attested detail is capped at {SELF_ATTESTED_CEILING} whatever it "
+        f"carries, which is below the calibration admission weight; higher "
+        f"grades need server_observation or external_signal provenance, "
         f"which a caller cannot set."
     )
 

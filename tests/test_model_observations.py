@@ -137,9 +137,15 @@ async def test_response_keeps_identity_and_subject_separate(caller, monkeypatch,
         payload["_response_size"] = {}
     original = deepcopy(payload)
     tail = TextContent(type="text", text="additional content")
-    result = await observations.attach_model_observation([TextContent(type="text", text=json.dumps(payload)), tail])
+    result = await observations.attach_model_observation(
+        [TextContent(type="text", text=json.dumps(payload)), tail], name="store_finding"
+    )
     enriched = json.loads(result[0].text)
-    assert enriched.pop("caller_model_observation") == model
+    assert enriched.pop("caller_model_observation") == {
+        "agent_uuid": caller,
+        "model": {k: model["model"][k] for k in ("identifier", "exact", "verification")},
+        "observed_at": "2026-10-20T00:00:00+00:00",
+    }
     if shape == "friendly":
         size = enriched.pop("_response_size")
         original.pop("_response_size")
@@ -222,3 +228,66 @@ async def test_existing_post_execution_seam_delivers_observation(caller, monkeyp
     raw = [TextContent(type="text", text='{"success":true}')]
     result = await apply_experience_envelope(name, {}, DispatchContext(original_name=name), raw)
     assert json.loads(result[0].text)["caller_model_observation"]["model"]["identifier"] == "test-model-v2"
+
+
+def _recorded(caller):
+    return {
+        "agent_uuid": caller, "model": provenance()["model"], "harness": provenance()["harness"],
+        "observed_at": "2026-10-20T00:00:00+00:00", "record": {"kind": "agent_state", "id": "1"},
+        "scope": "latest_recorded_observation",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "full"), [
+    ("knowledge", False), ("store_finding", False), ("consult", False), (None, False),
+    ("identity", True), ("get_governance_metrics", True), ("check_working_state", True),
+])
+async def test_routine_replies_carry_the_short_observation(caller, monkeypatch, name, full):
+    recorded = _recorded(caller)
+    monkeypatch.setattr(observations, "read_model_observation", AsyncMock(return_value=recorded))
+    raw = [TextContent(type="text", text=json.dumps({"success": True, "agent_uuid": str(uuid4())}))]
+    result = await observations.attach_model_observation(raw, name=name)
+    block = json.loads(result[0].text)["caller_model_observation"]
+    if full:
+        assert block == recorded
+        return
+    assert set(block) == {"agent_uuid", "model", "observed_at", "scope"}
+    assert set(block["model"]) == {"identifier", "exact", "verification"}
+    # Same paths as the full block, so a reader needs no second code path, and
+    # the caller stays distinguishable from the subject of a cross-agent read.
+    assert block["agent_uuid"] == caller
+    assert all(block[k] == recorded[k] for k in ("observed_at", "scope"))
+    assert all(recorded["model"][k] == v for k, v in block["model"].items())
+
+
+@pytest.mark.asyncio
+async def test_use_tool_outer_pass_keeps_the_inner_full_observation(caller, monkeypatch):
+    recorded = _recorded(caller)
+    monkeypatch.setattr(observations, "read_model_observation", AsyncMock(return_value=recorded))
+    raw = [TextContent(type="text", text='{"success":true}')]
+    inner = await observations.attach_model_observation(raw, name="get_governance_metrics")
+    outer = await observations.attach_model_observation(inner, name="use_tool")
+    assert json.loads(outer[0].text)["caller_model_observation"] == recorded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("invoked", "arguments"), [
+    ("store_finding", {"summary": "a finding"}),
+    ("knowledge", {"action": "list"}),
+])
+async def test_schema_filled_full_mode_does_not_lengthen_the_reply(caller, monkeypatch, invoked, arguments):
+    """Validation fills an omitted response_mode with ``full`` on ``knowledge``."""
+    from src.mcp_handlers.middleware import DispatchContext
+    from src.mcp_handlers.middleware.envelope_step import apply_experience_envelope
+    from src.mcp_handlers.middleware.params_step import resolve_alias, validate_params
+
+    monkeypatch.setattr(observations, "read_model_observation", AsyncMock(return_value=_recorded(caller)))
+    monkeypatch.setattr("src.knowledge_notices.attach_notices", AsyncMock(side_effect=lambda n, a, c, r: r))
+    ctx = DispatchContext()
+    name, args, ctx = await resolve_alias(invoked, dict(arguments), ctx)
+    name, args, ctx = await validate_params(name, args, ctx)
+    assert args["response_mode"] == "full"  # the premise: the caller sent none
+    raw = [TextContent(type="text", text=json.dumps({"success": True, "discovery_id": "d1"}))]
+    block = json.loads((await apply_experience_envelope(name, args, ctx, raw))[0].text)["caller_model_observation"]
+    assert set(block) == {"agent_uuid", "model", "observed_at", "scope"}

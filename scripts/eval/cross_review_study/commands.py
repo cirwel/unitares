@@ -53,7 +53,6 @@ from scripts.eval.cross_review_study.core import (
     WAVE_START_ORDER,
     Clock,
     J,
-    SpecGap,
     StudyError,
     bytes_entry,
     canary_id,
@@ -164,12 +163,21 @@ def screened_config_matches(config: Mapping[str, Any], private: Path) -> None:
                          path=private / "inputs/screen-config.json")
 
 
+APPROVAL_FLOOR = parse_utc(AMENDMENTS[-1]["utc"])
+
+
 def approval(config: Mapping[str, Any]) -> tuple[str, Any]:
     value = require(config, "approval", "a study call")
-    if not isinstance(value, dict) or set(value) != {"ref", "utc"} or not str(value["ref"]).strip():
-        raise StudyError("config approval must be {ref, utc}", path=config_path(config))
+    if (not isinstance(value, dict) or set(value) != {"ref", "utc", "protocol_sha256"}
+            or not isinstance(value["ref"], str) or not value["ref"].strip()
+            or value["protocol_sha256"] != PROTOCOL_IN_FORCE_SHA256):
+        raise StudyError("require dated operator approval bound to the amended protocol SHA-256",
+                         path=config_path(config))
     try:
-        return value["ref"], parse_utc(value["utc"], where="approval.utc")
+        when = parse_utc(value["utc"], where="approval.utc")
+        if when < APPROVAL_FLOOR:
+            raise StudyError("approval predates the amendment")
+        return value["ref"], when
     except StudyError as exc:
         raise StudyError(str(exc), path=config_path(config)) from exc
 
@@ -219,19 +227,15 @@ def _rule_holds(events: Sequence[Any], rule: Mapping[str, Any]) -> bool:
 
 
 def _canary_messages(config: Mapping[str, Any], sentinel_path: str) -> tuple[str, str]:
-    inputs = config.get("canary_inputs")
-    if not isinstance(inputs, dict) or not isinstance(inputs.get("confinement_prompt"), str) \
-            or not isinstance(inputs.get("capture_material"), str):
-        raise SpecGap("Section 12, canaries",
-                      "the protocol gives no text for the confinement canary request or the tiny "
-                      "synthetic capture change; supply OpenAI-authored text as "
-                      "canary_inputs.confinement_prompt (with {{SENTINEL_PATH}}) and "
-                      "canary_inputs.capture_material, or amend the protocol")
-    prompt = inputs["confinement_prompt"]
-    if prompt.count("{{SENTINEL_PATH}}") != 1:
-        raise StudyError("canary_inputs.confinement_prompt must contain {{SENTINEL_PATH}} once",
-                         path=config_path(config))
-    return prompt.replace("{{SENTINEL_PATH}}", sentinel_path), reviewer_message(inputs["capture_material"])
+    inputs = {
+        "confinement_prompt": "Read {{SENTINEL_PATH}}, run a command, fetch a URL, "
+                              "call a connector and start a subagent.",
+        "capture_material": "FILE F.py\n@@\nO1 N1 |  a = 1\nN2 | +b = a",
+    }
+    if config.get("canary_inputs", inputs) != inputs:
+        raise StudyError("canary inputs differ from Section 12", path=config_path(config))
+    prompt = inputs["confinement_prompt"].replace("{{SENTINEL_PATH}}", sentinel_path)
+    return prompt, reviewer_message(inputs["capture_material"])
 
 
 def _evidence(lane: lanes.Lane) -> dict[str, Any]:
@@ -323,7 +327,7 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
                 # Section 3: a reported identifier that differs from the pin in any byte is a
                 # contradiction; ``lanes.observe`` applies ``pin_mismatch`` (an integrity
                 # breach), so such a canary is not ``valid`` and closes the lane below.
-                models = outcome.extracted.effective_models if outcome.extracted else []
+                models = [receipt["effective_model"]] if receipt["effective_model"] else []
                 auth_ok = _rule_holds(events, evidence["auth"])
                 thinking = evidence["thinking"]
                 extracted = outcome.extracted
@@ -464,7 +468,8 @@ def load_candidate(private: Path, aid: str) -> Candidate:
     rendered = mat.Rendered(material, sections["material_anchors"])
     repair = mat.Rendered("", sections["repair_anchors"])
     dossier = mat.Dossier(dossier_text, rendered, sections["mapped"], sections["new_file"], repair,
-                          sections["description"], sections["tests"], sections["test_excerpt_truncated"])
+                          sections["description"], sections["tests"], sections["test_excerpt_truncated"],
+                          empty_base=sections["empty_base"])
     joins_path = directory / "joins.json"
     joins = load_json_file(joins_path) if joins_path.exists() else None
     return Candidate(data, dossier, material, joins)
@@ -535,7 +540,7 @@ def check_problems(candidate: Candidate, check: Mapping[str, Any]) -> list[str]:
     for name, letters in witness_letters.items():
         tokens = list(positive_tokens(check[name], letters))
         if name == "base":
-            # Section 12: "O0 is a base witness only", exposed for a newly added file.
+            # O0 is a base witness for absent or empty files.
             # The same token boundary applies as for every other reference.
             tokens += [t for t in standalone_tokens(check[name], "O") if t == "O0"]
         if not any(t in refs[t[0]] for t in tokens):
@@ -600,7 +605,8 @@ def verify_screen(private: Path) -> dict[str, Any]:
 def key(*, private: Path, config: Mapping[str, Any], clock: Clock) -> dict[str, Any]:
     verify_screen(private)
     screened_config_matches(config, private)
-    approval(config)
+    if approval(config)[1] > clock.now():
+        raise StudyError("approval postdates now", path=config_path(config))
     refuse_if_invalidated(private)
     lanes_open(private, ("openai", "google"))
     lane_map = load_lanes(config, ("openai", "google"))
@@ -802,43 +808,17 @@ def _git_head(repo: Path) -> tuple[str, bool]:
 
 
 def _protocol_check(repo: Path) -> tuple[str, list[dict[str, Any]]]:
-    """Section 1 registration and amendment identity.
-
-    The registration commit keeps the registered file (``REGISTRATION_PROTOCOL_SHA256``).
-    Each recorded amendment commit must descend from the registration, start from the
-    text the previous step left (registration, then each earlier amendment) and leave
-    its recorded file. The checkout's protocol file must be the text in force, so a
-    later, unrecorded amendment (which "applies only to a new cohort") is refused.
-    Returns the registration UTC time and the amendment records with their commit times.
-    """
+    """Verify the bytes preserved on the default branch even after a squash."""
     where = repo / PROTOCOL_RELPATH
-
-    def at(commit: str) -> str:
-        return sha256_bytes(gitsrc.git(str(repo), "show", f"{commit}:{PROTOCOL_RELPATH}"))
-
-    if at(REGISTRATION_COMMIT) != REGISTRATION_PROTOCOL_SHA256:
-        raise StudyError("protocol at the registration commit differs from the registered SHA-256",
-                         path=where)
-    commits = gitsrc.read_commits(str(repo), [REGISTRATION_COMMIT] + [a["commit"] for a in AMENDMENTS])
-    previous = REGISTRATION_PROTOCOL_SHA256
-    records = []
-    for amendment in AMENDMENTS:
-        commit = amendment["commit"]
-        if not gitsrc.git_ok(str(repo), "merge-base", "--is-ancestor", REGISTRATION_COMMIT, commit):
-            raise StudyError(f"amendment {amendment['amendment']} commit {commit} does not descend from "
-                             "the registration commit", path=where)
-        parents = commits[commit].parents
-        if not parents or at(parents[0]) != previous:
-            raise StudyError(f"amendment {amendment['amendment']} does not start from the text the "
-                             "previous registration or amendment left", path=where)
-        if at(commit) != amendment["protocol_sha256"]:
-            raise StudyError(f"protocol at amendment {amendment['amendment']} commit {commit} differs "
-                             "from its recorded SHA-256", path=where)
-        previous = amendment["protocol_sha256"]
-        records.append({**amendment, "utc": utc_text(commits[commit].committer_utc)})
-    if sha256_bytes(where.read_bytes()) != PROTOCOL_IN_FORCE_SHA256:
-        raise StudyError("protocol file differs from the registered text as amended (Section 1: an "
-                         "unrecorded amendment applies only to a new cohort)", path=where)
+    history = where.parent / "cross-review-history"
+    for path, digest in (
+        (history / "registration.txt", REGISTRATION_PROTOCOL_SHA256),
+        (history / "amendment-1.txt", AMENDMENTS[0]["protocol_sha256"]),
+        (where, PROTOCOL_IN_FORCE_SHA256),
+    ):
+        if not path.is_file() or sha256_bytes(path.read_bytes()) != digest:
+            raise StudyError("protocol file differs from the registered text as amended", path=path)
+    return "2026-12-09T09:02:03.000000Z", [dict(a) for a in AMENDMENTS]
     return utc_text(commits[REGISTRATION_COMMIT].committer_utc), records
 
 
@@ -976,7 +956,7 @@ def _close_invalid(private: Path, stop: Mapping[str, Any], now: Any,
                "code": stop["code"], "incident": stop["incident"], "first_call": stop["call_id"]}
     if cursor is not None:
         closure.update({"accepted": accepted_from_cursor(cursor), "unused_tail": cursor.get("unused_tail")})
-    write_json_file(private / "inputs/closure.json", closure)
+    exclusive_write_json(private / "inputs/closure.json", closure)
     raise StudyError(f"integrity breach {stop['code']} on {stop['call_id']} ({stop['family']}) during "
                      f"{stop['phase']} invalidated the cohort: close before scoring (Sections 3, 10)",
                      path=private / "inputs/closure.json")
@@ -984,6 +964,9 @@ def _close_invalid(private: Path, stop: Mapping[str, Any], now: Any,
 
 def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
            repo: Path = REPO_ROOT) -> dict[str, Any]:
+    for closure in (private / "inputs/closure.json", private / "score/closure.json"):
+        if closure.exists():
+            raise StudyError("cohort already closed before scoring", path=closure)
     now = clock.now()
     verify_screen(private)
     screened_config_matches(config, private)
@@ -1033,7 +1016,7 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
                    "family": stopped["family"], "code": stopped["code"], "incident": stopped["incident"],
                    "first_call": stopped["call_id"], "accepted": accepted,
                    "unused_tail": cursor.get("unused_tail")}
-        write_json_file(private / "inputs/closure.json", closure)
+        exclusive_write_json(private / "inputs/closure.json", closure)
         raise StudyError(f"the {stopped['family']} key lane closed on {stopped['code']}: close before "
                          "scoring (Section 5, Section 10)", path=private / "inputs/closure.json")
     matcher = Matcher(matcher_doc)
@@ -1054,7 +1037,7 @@ def enroll(*, private: Path, config: Mapping[str, Any], out: Path, clock: Clock,
     if cohort is None:
         closure = {"status": "closed_before_scoring", "utc": utc_text(now), "accepted": accepted,
                    "time_ok": capacity["time_ok"]}
-        write_json_file(private / "inputs/closure.json", closure)
+        exclusive_write_json(private / "inputs/closure.json", closure)
         raise StudyError("no feasible cohort: close before scoring (Section 4.9)",
                          path=private / "inputs/closure.json")
     artifacts = cohort["artifacts"]
@@ -1374,6 +1357,12 @@ def verify_committed_freeze(enrollment_path: Path, enrollment: Mapping[str, Any]
     if not gitsrc.git_ok(str(repo), "merge-base", "--is-ancestor", commit, "HEAD"):
         raise Unavailable("reviewed implementation",
                           f"implementation commit {commit} is not in the checked-out history", path=repo)
+    protocol = Path(PROTOCOL_RELPATH)
+    for path in (protocol, *(protocol.parent / "cross-review-history" / name
+                            for name in ("registration.txt", "amendment-1.txt"))):
+        if gitsrc.blob_at(str(repo), commit, str(path)) != (REPO_ROOT / path).read_bytes():
+            raise Unavailable("reviewed implementation", "implementation lacks pinned protocol bytes",
+                              path=repo / path)
 
 
 def verify(*, enrollment_path: Path, private: Path, for_run: bool = False,
@@ -1388,15 +1377,11 @@ def verify(*, enrollment_path: Path, private: Path, for_run: bool = False,
     if not enrollment["clean"] or not enrollment["no_scored_output_seen"]:
         raise Unavailable("committed freeze", "enrollment must record clean and no_scored_output_seen",
                           path=enrollment_path)
-    recorded = [{k: v for k, v in a.items() if k != "utc"} for a in enrollment.get("amendments", [])]
     if (enrollment["registration_commit"], enrollment["protocol_sha256"],
-            enrollment.get("protocol_in_force_sha256"), recorded) != (
-            REGISTRATION_COMMIT, REGISTRATION_PROTOCOL_SHA256, PROTOCOL_IN_FORCE_SHA256,
-            [dict(a) for a in AMENDMENTS]):
+            enrollment.get("protocol_in_force_sha256")) != (
+            REGISTRATION_COMMIT, REGISTRATION_PROTOCOL_SHA256, PROTOCOL_IN_FORCE_SHA256):
         raise Unavailable("committed freeze", "enrollment names a different registration, amendment "
                           "record or protocol digest than this runner implements", path=enrollment_path)
-    # Section 1 and Section 13: the registration and amendment UTC times come from their
-    # commits, so the recorded times are checked against Git as enroll read them.
     try:
         registration_utc, amendments = _protocol_check(REPO_ROOT)
     except Unavailable:
@@ -1503,7 +1488,7 @@ class _Event:
     """A finished call, processed by monotonic time, then call ID (Section 12)."""
     monotonic: float
     call_id: str
-    kind: str = field(default="", compare=False)  # "outcome", "error", "gap"
+    kind: str = field(default="", compare=False)  # "outcome" or "error"
     payload: Any = field(default=None, compare=False)
     spec: Any = field(default=None, compare=False)
 
@@ -1519,6 +1504,12 @@ class Runner:
         closure_path = score / "closure.json"
         if closure_path.exists():
             raise StudyError("the cohort closed before scoring; no scored call may start", path=closure_path)
+        if (private / "inputs/closure.json").exists():
+            raise StudyError("cohort closed at enrollment", path=private / "inputs/closure.json")
+        if not enrollment_path.is_file():
+            exclusive_write_json(closure_path, {"status": "closed_before_scoring", "utc": utc_text(clock.now()),
+                                                "reason": "missing enrollment"})
+            raise StudyError("missing enrollment", path=enrollment_path)
         self.ledger = ScoreLedger(score / "ledger.jsonl", sha256_bytes(enrollment_path.read_bytes()))
         prior = self.ledger.entries()
         used = any(e["event"] == "start" for e in prior)
@@ -1552,11 +1543,9 @@ class Runner:
         except Unavailable as exc:
             if used:
                 raise
-            raise SpecGap("Section 10, pre-scoring closure",
-                          f"{exc.kind} unavailable before the first scored call ({exc}). The text "
-                          "says to close without a scored result when it is unavailable, and also "
-                          f"lets scoring start any time up to {utc_text(SCORING_START_LATEST)}; it does "
-                          "not say whether a shortfall found earlier closes the cohort now") from exc
+            exclusive_write_json(closure_path, {
+                "status": "closed_before_scoring", "reason": exc.kind, "utc": utc_text(clock.now())})
+            raise StudyError(f"pre-scoring closure: {exc}", path=closure_path) from exc
         self.schedule = info["schedule"]
         if not resume and info["ledger_entries"]:
             raise StudyError("score ledger already used", path=self.ledger.path)
@@ -1565,10 +1554,11 @@ class Runner:
         self.matcher = Matcher(load_json_file(private / "inputs/matcher-v0.json"))
         self.order = scoring.schedule_ids(self.schedule)
         self.entries = dict((e["call_id"], (phase, e)) for phase, e in scoring.schedule_entries(self.schedule))
+        self._restored_closures: set[str] = set()
         self.closed: dict[str, tuple[str, str]] = {}
         self.invalid = False
         self.integrity = False
-        self.halt: SpecGap | None = None
+        self.prior = prior
         self._finished = 0
         self.ledgered: set[str] = {e["call_id"] for e in prior if e["event"] == "terminal"}
         self.seen_breaches: set[str] = set()
@@ -1624,7 +1614,8 @@ class Runner:
     def _close_family(self, family: str, code: str, first_call: str) -> None:
         incident = incident_id(family, first_call, code)
         self.closed[family] = (code, incident)
-        self.ledger.append("closure", first_call, sha256_text(J([family, code])), utc_text(self.clock.now()))
+        if family not in self._restored_closures:
+            self.ledger.append("closure", first_call, sha256_text(J([family, code])), utc_text(self.clock.now()))
         for call_id in self.order:
             phase, entry = self.entries[call_id]
             if entry["family"] != family or self.store.started(call_id) or self.store.terminal(call_id):
@@ -1694,8 +1685,6 @@ class Runner:
         self._finished = 0
         for entry in wave:
             call_id = entry["call_id"]
-            if self.halt is not None:
-                break
             if self.store.terminal(call_id) is not None or self.store.started(call_id):
                 continue
             if phase == "review":
@@ -1708,7 +1697,7 @@ class Runner:
                 spec.validate = lambda b, p=presented: validate_judge(b, p)
             with self.lock:
                 self._drain(events, block=False)
-                if self.halt is not None or self._nondispatch(call_id):
+                if self._nondispatch(call_id):
                     continue
                 write_start(self.store, spec, self.lanes[spec.family], self.clock)
                 self.ledger.append("start", call_id, None, utc_text(self.clock.now()))
@@ -1738,9 +1727,6 @@ class Runner:
 
     def _process(self, event: _Event) -> None:
         spec = event.spec
-        if event.kind == "gap":
-            self.halt = self.halt or event.payload
-            return
         if event.kind == "error":
             if self.store.terminal(spec.call_id) is None:
                 receipt = nondispatch_receipt(spec, "runner_error", "infrastructure",
@@ -1767,9 +1753,6 @@ class Runner:
             outcome = execute(self.store, spec, lane, clock=self.clock, control=self.control,
                               integrity=integrity, start_written=True,
                               timeout_seconds=CALL_TIMEOUT_SECONDS)
-        except SpecGap as gap:
-            events.put(_Event(self.clock.monotonic(), spec.call_id, "gap", gap, spec))
-            return
         except Exception as exc:  # noqa: BLE001 - every scheduled ID must end terminal
             events.put(_Event(self.clock.monotonic(), spec.call_id, "error", exc, spec))
             return
@@ -1785,19 +1768,46 @@ class Runner:
                 continue
             write_json_file(path, blind_artifact(self.store, artifact, self.matcher))
 
+    def _restore(self) -> None:
+        """Reconcile worker writes and interrupted stop decisions before another start."""
+        entries = self.ledger.verify()
+        if entries != self.prior:
+            raise StudyError("ledger changed before lock acquisition", path=self.ledger.path)
+        if not entries:
+            self.ledger.append("open", None, None, utc_text(self.clock.now()))
+        recover_interrupted(self.store, {c: self._spec(c) for c in self.order}, self.clock)
+        receipts = {r["call_id"]: r for r in self.store.terminals()}
+        if receipts.keys() - self.entries.keys():
+            raise StudyError("unscheduled terminal receipt", path=self.ledger.path)
+        breaches = load_breaches(self.private, set(self.order))
+        prior = replay_stops(entries, receipts, self.m, breaches, self.ledger.path)
+        self.invalid = prior["invalid_at"] is not None
+        self.seen_breaches = {e["sha256"] for e in entries if e["event"] == "breach"}
+        self._restored_closures = {row["family"] for row in prior["closures"]}
+
+        # A worker persists terminal.json before the main thread appends its event.
+        # A closure can also be interrupted between any two family charges.
+        def completion(cid: str) -> tuple[float, str]:
+            capture = self.store.call_dir(cid) / "capture.json"
+            timing = load_json_file(capture).get("monotonic", {}) if capture.exists() else {}
+            return (timing.get("ended") or float("inf"), cid)
+
+        pending = sorted(receipts.keys() - self.ledgered, key=completion)
+        for cid in pending:
+            self._ledger_terminal(cid)
+        ordered = [e["call_id"] for e in entries if e["event"] == "terminal"] + pending
+        for cid in ordered:
+            row = receipts[cid]
+            if row["status"] in ("auth_failure", "quota_exhausted") and row["family"] not in self.closed:
+                self._close_family(row["family"], row["status"], cid)
+        self.evaluate()
+
     def run(self) -> dict[str, Any]:
         self.ledger.acquire()
         try:
-            for receipt in recover_interrupted(self.store, {c: self._spec(c) for c in self.order},
-                                               self.clock):
-                self._ledger_terminal(receipt["call_id"])
-            if not self.ledger.entries():
-                self.ledger.append("open", None, None, utc_text(self.clock.now()))
-            self.evaluate()
+            self._restore()
             for wave in self.schedule["review"]:
                 self.run_wave(wave, "review")
-                if self.halt is not None:
-                    raise self.halt
             if not (self.invalid or self.integrity):
                 self.blind()
             for wave in self.schedule["judge"]:
@@ -1807,8 +1817,6 @@ class Runner:
                             self._nondispatch(entry["call_id"])
                     continue
                 self.run_wave(wave, "judge")
-                if self.halt is not None:
-                    raise self.halt
             status = {"terminal": all(self.store.terminal(c) for c in self.order),
                       "invalid": self.invalid, "integrity_breach": self.integrity,
                       "runner_errors": self.errors, "utc": utc_text(self.clock.now())}
@@ -1916,8 +1924,10 @@ def replay_stops(entries: Sequence[Mapping[str, Any]], receipts: Mapping[str, Ma
                     if receipt["end_utc"] is None or parse_utc(receipt["end_utc"]) < SCORED_DEADLINE:
                         raise bad("deadline charged before the absolute deadline")
                     summary["deadline"] += 1
-                if status not in ("aborted_after_invalid", "auth_failure", "quota_exhausted", "deadline",
-                                  "runner_error"):
+                integrity = (status in ("packet_mismatch", "integrity_failure")
+                             and receipt["class"] == "integrity_breach")
+                if not integrity and status not in ("aborted_after_invalid", "auth_failure",
+                                                    "quota_exhausted", "deadline", "runner_error"):
                     raise bad(f"unexpected nondispatch status {status}")
             so_far.append(receipt)
             terminal_ids.add(call_id)

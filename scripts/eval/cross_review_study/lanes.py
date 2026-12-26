@@ -36,7 +36,6 @@ from scripts.eval.cross_review_study.core import (
     PINS,
     PROJECT_MARKERS,
     Clock,
-    SpecGap,
     StudyError,
     sha256_bytes,
 )
@@ -289,9 +288,9 @@ def extract(lane: Lane, raw: RawResult) -> Extracted:
         if not values:
             final = None
         elif final_spec["mode"] == "terminal":
-            final = values[-1].encode("utf-8")
+            final = values[-1].encode("utf-8", "surrogatepass")
         else:
-            final = "".join(values).encode("utf-8")
+            final = "".join(values).encode("utf-8", "surrogatepass")
     served = values_at(events, paths["effective_model"])
     models = [v for v in served if isinstance(v, str)]
     # JSON null reports no identifier, as nullable fields do throughout Section 12.
@@ -437,17 +436,8 @@ def observe(lane: Lane, raw: RawResult, extracted: Extracted | None,
         obs.diagnostics = list(extracted.diagnostics)
         if extracted.tool_successes:
             obs.integrity.append("tool_succeeded")
-        if extracted.nonstring_models:
-            # Section 3 compares reported identifiers "as decoded strings encoded in UTF-8"
-            # and calls a request with no reported identifier requested_only. A number,
-            # boolean, array or object at the trusted served-model path is neither, and the
-            # text does not say whether it contradicts the pin, so the call is left
-            # unclassified (``ledger.execute`` keeps its bytes and the gap).
-            raise SpecGap("Section 3, served-model comparison: non-string value",
-                          f"the trusted served-model field of the {lane.family} lane holds "
-                          f"{extracted.nonstring_models!r}; the text compares decoded strings and "
-                          "does not say whether a non-string value is a reported identifier")
-        if any(not pin_matches(model, PINS[lane.family]) for model in extracted.effective_models):
+        if extracted.nonstring_models or any(
+                not pin_matches(model, PINS[lane.family]) for model in extracted.effective_models):
             obs.integrity.append("pin_mismatch")
         completion = lane.config["field_paths"]["completion"]
         if completion is not None and extracted.completion:
