@@ -4,14 +4,11 @@ One shared record for your AI coding agents: what each one found, what is still
 open, and which files are taken.
 {: .lead }
 
-UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one
-operator-controlled server over MCP or HTTP, where they share a durable record
-while keeping their own models, tools, and loops. They interoperate with each
-other over their own transports or A2A; UNITARES is the record behind them, not
-the transport between them.
-
-It is designed with agents as its users: they write to the record, and it gives
-its conclusions back to them. Operators deploy it and hold its authority.
+UNITARES is an open-source, self-hosted MCP server for shared agent memory,
+cross-model review, advisory file claims, and recorded outcomes. Your coding
+agents in Claude Code, Codex, Antigravity, Hermes, or any MCP client write to
+one shared record over MCP or HTTP while keeping their own models, tools, and
+loops.
 
 [See a recorded example](demo.html)
 [Install it](https://github.com/cirwel/unitares#install)
@@ -89,3 +86,14 @@ corrected.
 
 </div>
 </div>
+
+## In precise terms
+
+UNITARES is self-hosted. Its single-operator federation kernel connects
+independent runtimes to one operator-controlled server over MCP or HTTP, where
+they share a durable record while keeping their own models, tools, and loops.
+They interoperate with each other over their own transports or A2A; UNITARES is
+the record behind them, not the transport between them.
+
+It is designed with agents as its users: they write to the record, and it gives
+its conclusions back to them. Operators deploy it and hold its authority.

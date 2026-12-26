@@ -349,4 +349,86 @@ describe("agents observability semantics", () => {
     // Active chart must remain the "recent" one (E=0.71), with no canvas collision error.
     expect(charts.at(-1).data.datasets[0].data).toEqual([0.71]);
   });
+
+  it("omits never-read behavioral axes from solid lines and renders sparse stated confidence + inflection tooltips", async () => {
+    const dom = new JSDOM('<div id="ag-mount"></div>', {
+      runScripts: "outside-only",
+      url: "https://governance.test/#agents",
+    });
+    const charts = [];
+    dom.window.DATA = {
+      agents: async () => ({
+        source: "live",
+        data: {
+          list: [{
+            agent_id: "ag-inf",
+            label: "Inflection Worker",
+            status: "active",
+            tier: "emerging",
+            updates: 3,
+            last: "2026-12-25T06:10:00Z",
+            tags: [],
+            presence: { status: "live", signals: ["process_binding"] },
+            metrics: { E: 0.77, I: 0.50, S: 0.17, V: 0.00, coherence: 0.50, risk: 0.08, verdict: "safe" },
+          }],
+          summary: { total: 1, active: 1, observed: 1, unobserved: 0, live: 1, presenceUnknown: 0, presenceUnavailable: 0, archived: 0 },
+        },
+      }),
+      residentFreshness: async () => ({ source: "live", data: {} }),
+      stuckAgents: async () => ({ source: "live", data: [] }),
+      residentLiveness: () => "down",
+      agentHistory: async () => ({
+        source: "live",
+        data: {
+          total: 2,
+          points: [
+            {
+              t: "2026-12-25T06:05:00Z", E: 0.74, I: 0.50, S: 0.18, V: 0.00, coherence: 0.50,
+              telemetry: { primary_source: "behavioral", measurement_source: "behavioral_sensor", coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback", behavioral_raw_observation: { E: 0.75, S: 0.17 } },
+              axis_readings: { shown_from: "behavioral", axes: { E: { status: "read" }, I: { status: "never_read" }, S: { status: "read" }, V: { status: "never_read" } } },
+              stated_confidence: { value: null, source: "not_stated", reference: 0.80, statements: 3 },
+              inflection: { causes: ["new_observation"], unscored_axes: ["I", "V"] },
+              chart_segments: { eisv: 1, coherence: 1 },
+            },
+            {
+              t: "2026-12-25T06:10:00Z", E: 0.77, I: 0.50, S: 0.17, V: 0.00, coherence: 0.50,
+              telemetry: { primary_source: "behavioral", measurement_source: "behavioral_sensor", coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback", behavioral_raw_observation: { E: 0.79, S: 0.16 } },
+              axis_readings: { shown_from: "behavioral", axes: { E: { status: "read" }, I: { status: "never_read" }, S: { status: "read" }, V: { status: "never_read" } } },
+              stated_confidence: { value: 0.65, source: "stated", reference: 0.80, deviation: -0.15, statements: 4 },
+              inflection: { causes: ["composition_shift", "new_observation"], dropped_terms: { E: ["outcome_success"] }, unscored_axes: ["I", "V"] },
+              chart_segments: { eisv: 1, coherence: 1 },
+            },
+          ],
+        },
+      }),
+    };
+    dom.window.Chart = class FakeChart {
+      constructor(canvas, config) {
+        if (canvas._activeChart) throw new Error("Canvas is already in use");
+        canvas._activeChart = this;
+        this.canvas = canvas;
+        this.data = config.data;
+        this.options = config.options;
+        charts.push(this);
+      }
+      destroy() {
+        if (this.canvas && this.canvas._activeChart === this) this.canvas._activeChart = null;
+      }
+    };
+
+    dom.window.eval(sectionSource);
+    await dom.window.Agents.load();
+    dom.window.document.querySelector(".ag-row").dispatchEvent(new dom.window.Event("click", { bubbles: true }));
+    await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
+
+    const chart = charts.at(-1);
+    expect(chart.data.datasets.some((d) => d.label.startsWith("I ·"))).toBe(false);
+    expect(chart.data.datasets.some((d) => d.label.startsWith("V ·"))).toBe(false);
+    const stated = chart.data.datasets.find((d) => d.label === "stated conf (unscored)");
+    expect(stated.showLine).toBe(false);
+    expect(stated.data).toEqual([null, 0.65]);
+    const tip = chart.options.plugins.tooltip.callbacks.afterBody([{ dataIndex: 1 }]).join(" ");
+    expect(tip).toContain("Composition shift: −E[outcome_success]");
+    expect(tip).toContain("Stated confidence: 0.65 (median 0.80, Δ-0.15, n=4)");
+  });
 });

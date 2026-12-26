@@ -172,7 +172,10 @@ AXIS_READINGS_NOTES = {
 
 def _behavioral_axis(behavioral_state: Mapping[str, Any], axis: str) -> tuple[str, int | None]:
     """Status of the behavioral channel's number for one axis, and its age."""
-    from src.behavioral_state import STALE_AFTER_UPDATES
+    from src.behavioral_state import (
+        PASSIVE_SUBSTRATE_STALENESS_STEP,
+        STALE_AFTER_UPDATES,
+    )
 
     readings = behavioral_state.get("readings")
     since = behavioral_state.get("since_reading")
@@ -187,6 +190,17 @@ def _behavioral_axis(behavioral_state: Mapping[str, Any], axis: str) -> tuple[st
     age = int(since.get(axis) or 0)
     if age == 0:
         return "read", 0
+    unscored = behavioral_state.get("unscored")
+    if isinstance(unscored, (list, tuple, set, frozenset)):
+        return ("stale" if axis in unscored else "held"), age
+    passive_map = behavioral_state.get("passive_hold_ticks")
+    if isinstance(passive_map, Mapping):
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+        if behavioral_sensor_repair_v1_enabled():
+            passive = min(age, max(0, int(passive_map.get(axis, 0) or 0)))
+            effective_age = (age - passive) + PASSIVE_SUBSTRATE_STALENESS_STEP * passive
+            return ("held" if effective_age < STALE_AFTER_UPDATES - 1e-9 else "stale"), age
     return ("held" if age < STALE_AFTER_UPDATES else "stale"), age
 
 
