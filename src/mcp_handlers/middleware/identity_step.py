@@ -636,15 +636,14 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     )
 
     _direct_uuid = arguments.get("agent_uuid") if arguments else None
-    _resume_flag = coerce_bool(arguments.get("resume"), default=True)
     # Self-resolving fresh-mint lifecycle calls without an explicit credential
-    # (start_session/onboard with force_new/resume=false/parent_agent_id, or
-    # identity with force_new) do not consume a middleware resume. Skipping
-    # sticky-cache lookup and pre-resolution avoids sliding TTLs on stale
-    # transport/oauth bindings and avoids re-populating the sticky cache that
-    # force_new just invalidated (while keeping forged client_session_id
-    # validation on force_new, identity(resume=false) schema reads, and
-    # bind_session parity intact).
+    # (start_session/onboard with force_new or parent_agent_id, or identity with
+    # force_new) do not consume a middleware resume. Skipping sticky-cache
+    # lookup and pre-resolution avoids sliding TTLs on stale transport/oauth
+    # bindings and avoids re-populating the sticky cache that force_new just
+    # invalidated (while keeping forged client_session_id validation on
+    # force_new, header-bound onboard(resume=false) proof, identity(resume=false)
+    # schema reads, and bind_session parity intact).
     _is_path0_passthrough = bool(_direct_uuid and name in ("identity", "onboard"))
     _skip_lifecycle_preresolve = (
         not _is_path0_passthrough
@@ -656,7 +655,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
             force_new
             or (
                 canonical_name == "onboard"
-                and (not _resume_flag or bool(arguments.get("parent_agent_id")))
+                and bool(arguments.get("parent_agent_id"))
             )
         )
     )

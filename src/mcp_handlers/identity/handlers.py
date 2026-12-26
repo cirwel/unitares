@@ -1474,6 +1474,26 @@ async def _try_resume_by_session_key(
     return _identity_success_for_request(arguments, payload, agent_uuid=agent_uuid), existing_identity
 
 
+def _has_valid_header_session(signals: Any) -> bool:
+    """True when the request carries a non-inferred X-Session-ID or Mcp-Session-Id.
+
+    Mirrors ``derive_session_key``, which ignores inferred shapes (``oauth:*``,
+    IP:UA fingerprints, ``ua:*``, ``stdio:*``) in ``X-Session-ID`` so a spoofed
+    header cannot elevate a ``server_inferred`` sibling pin into caller header
+    proof.
+    """
+    from .credential_issuance import is_inferred_session_key
+    from ..context import get_mcp_session_id
+
+    x_sid = getattr(signals, "x_session_id", None) if signals else None
+    if isinstance(x_sid, str) and x_sid.strip() and not is_inferred_session_key(x_sid.strip()):
+        return True
+    mcp_sid = (getattr(signals, "mcp_session_id", None) if signals else None) or get_mcp_session_id()
+    if isinstance(mcp_sid, str) and mcp_sid.strip() and not is_inferred_session_key(mcp_sid.strip()):
+        return True
+    return False
+
+
 @mcp_tool("identity", timeout=10.0, requires_identity="pre_onboard")
 async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
@@ -1508,14 +1528,10 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
 
     from ..context import (
         get_session_signals,
-        get_mcp_session_id,
         get_session_proof_origin,
     )
     signals = get_session_signals()
-    _has_header_session = bool(
-        (signals and (signals.x_session_id or signals.mcp_session_id))
-        or get_mcp_session_id()
-    )
+    _has_header_session = _has_valid_header_session(signals)
     _proof_origin = get_session_proof_origin()
 
     # S13 v2-ontology gate: arg-less identity() from a fresh process-instance
@@ -2405,16 +2421,12 @@ def _s13_freshness_gate(arguments: Dict[str, Any]):
     )
     try:
         from ..context import (
-            get_mcp_session_id,
             get_session_proof_origin,
             get_session_signals,
         )
         _proof_origin = get_session_proof_origin()
         _signals = get_session_signals()
-        _has_header_session = bool(
-            (_signals and (_signals.x_session_id or _signals.mcp_session_id))
-            or get_mcp_session_id()
-        )
+        _has_header_session = _has_valid_header_session(_signals)
     except Exception:
         _proof_origin = None
         _has_header_session = False
@@ -2891,7 +2903,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # not proof of identity. Callers who previously relied on
         # `onboard(name=X, resume=true)` must now pass agent_uuid or
         # continuity_token, or accept a fresh identity via force_new=true.
-        if middleware_identity is not None:
+        if middleware_identity is not None and resume:
             existing_identity = middleware_identity
         elif _token_agent_uuid and resume:
             existing_identity = await resolve_session_identity(

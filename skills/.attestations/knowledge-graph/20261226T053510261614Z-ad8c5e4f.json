@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2026-12-26T05:28:34Z",
+  "verified_at": "2026-12-26T05:35:10Z",
   "verified_date": "2026-12-26",
   "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, envelope UUID suppression, header-bound onboard/identity resume, and admin pre_onboard claims)",
   "source_digests": {

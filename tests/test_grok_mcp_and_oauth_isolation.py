@@ -1238,6 +1238,7 @@ async def test_caller_supplied_inferred_key_in_client_session_id_is_not_caller_a
     must never launder a shared principal into caller_asserted proof or bypass
     the #945 pre_onboard read short-circuit."""
     from src.http_routes.access import _explicit_bind_corroboration
+    import uuid
     from src.mcp_handlers.context import reset_session_context
     from src.mcp_handlers.identity.session import (
         bind_destination_refusal,
@@ -1308,7 +1309,7 @@ async def test_caller_supplied_inferred_key_in_client_session_id_is_not_caller_a
 @pytest.mark.asyncio
 async def test_start_session_force_new_skips_middleware_resume_and_initializes_context():
     """start_session(force_new=true), onboard(parent_agent_id=...), and
-    onboard(resume=false) without an explicit credential must skip both sticky
+    identity(force_new=true) without an explicit credential must skip both sticky
     cache and middleware resolve_session_identity(resume=True)."""
     from src.mcp_handlers.context import (
         get_context_agent_id,
@@ -1329,7 +1330,6 @@ async def test_start_session_force_new_skips_middleware_resume_and_initializes_c
         for tool, args in (
             ("start_session", {"force_new": True}),
             ("onboard", {"parent_agent_id": OTHER_UUID}),
-            ("onboard", {"resume": False}),
             ("identity", {"force_new": True}),
         ):
             identity_step.update_transport_binding(
@@ -1757,3 +1757,264 @@ async def test_ensure_agent_persisted_collision_check_reads_substituted_key(monk
             fake_broadcaster2.broadcast_event.await_args.kwargs["event_type"]
             == "pg_session_collision"
         )
+
+
+@pytest.mark.asyncio
+async def test_rejected_inferred_x_session_id_does_not_count_as_header_proof(monkeypatch):
+    """A spoofed X-Session-ID carrying an inferred shape (oauth:*, IP:ua6) is
+    ignored by derive_session_key and must NOT satisfy _has_valid_header_session
+    in identity() or _s13_freshness_gate (otherwise a live sibling onboard pin
+    would resume under server_inferred proof)."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+
+    from src.mcp_handlers.context import (
+        reset_session_context,
+        set_session_context,
+        set_session_proof_origin,
+    )
+    from src.mcp_handlers.identity.handlers import (
+        _has_valid_header_session,
+        _s13_freshness_gate,
+        handle_identity_adapter,
+    )
+
+    sibling_mw = {
+        "agent_uuid": OTHER_UUID,
+        "agent_id": "Sibling_Agent",
+        "label": "Sibling_Agent",
+        "created": False,
+        "persisted": True,
+        "source": "redis",
+    }
+
+    for spoofed_hdr in ("oauth:shared-static", "160.79.106.117:d20c2f"):
+        sig = _oauth_signals(
+            oauth_client_id="oauth:shared-static",
+            x_session_id=spoofed_hdr,
+        )
+        assert _has_valid_header_session(sig) is False
+
+        sig_tok = set_session_signals(sig)
+        ctx_tok = set_session_context(session_key="agent-sibling-pin", agent_id=OTHER_UUID)
+        set_session_proof_origin("server_inferred")
+        try:
+            # onboard() freshness gate must refuse rather than accept sibling pin.
+            refusal = _s13_freshness_gate({"_middleware_identity_result": dict(sibling_mw)})
+            assert refusal is not None
+            assert json.loads(refusal[0].text)["status"] == "lineage_declaration_required"
+
+            # identity() must default force_new=True instead of resuming sibling pin.
+            # Let the real _try_resume_by_session_key run — it must skip resume
+            # because force_new=True and fall through to handle_identity_v2.
+            captured_force_new: list[bool] = []
+
+            async def _fake_identity_v2(arguments, base_session_key, **kwargs):
+                captured_force_new.append(bool(arguments.get("force_new")))
+                return {
+                    "agent_uuid": AGENT_UUID,
+                    "agent_id": "Fresh_Agent",
+                    "created": True,
+                    "persisted": True,
+                    "source": "created",
+                }
+
+            with (
+                patch(
+                    "src.mcp_handlers.identity.handlers.derive_session_key",
+                    AsyncMock(return_value="agent-sibling-pin"),
+                ),
+                patch(
+                    "src.mcp_handlers.identity.handlers.handle_identity_v2",
+                    side_effect=_fake_identity_v2,
+                ),
+                patch(
+                    "src.mcp_handlers.identity.handlers._build_identity_diag_payload_for_request",
+                    side_effect=lambda arguments, model_type, **kw: {
+                        "success": True,
+                        "uuid": kw.get("agent_uuid"),
+                        "agent_id": kw.get("agent_id"),
+                    },
+                ),
+            ):
+                res = await handle_identity_adapter(
+                    {
+                        "_middleware_identity_result": dict(sibling_mw),
+                        "_middleware_identity_session_key": "agent-sibling-pin",
+                    }
+                )
+            assert captured_force_new == [True]
+            assert json.loads(res[0].text)["uuid"] == AGENT_UUID
+        finally:
+            set_session_proof_origin(None)
+            reset_session_context(ctx_tok)
+            reset_session_signals(sig_tok)
+
+
+@pytest.mark.asyncio
+async def test_header_bound_onboard_resume_false_mints_fresh_end_to_end(monkeypatch):
+    """End-to-end middleware + handle_onboard_v2: a caller already bound via
+    X-Session-ID calling onboard(resume=False) under strict mode passes the S13
+    gate and mints a fresh identity (instead of returning
+    lineage_declaration_required or silently resuming the old agent)."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+
+    import uuid
+    from src.mcp_handlers.context import reset_session_context
+    from src.mcp_handlers.identity.handlers import handle_onboard_v2
+    from src.mcp_handlers.middleware import DispatchContext, identity_step, params_step
+
+    fresh_uuid = str(uuid.uuid4())
+    existing_mw = {
+        "agent_uuid": OTHER_UUID,
+        "agent_id": "Prior_Agent",
+        "label": "Prior_Agent",
+        "created": False,
+        "persisted": True,
+        "source": "postgres",
+    }
+    fresh_mint = {
+        "agent_uuid": fresh_uuid,
+        "agent_id": "Fresh_Agent",
+        "label": None,
+        "created": True,
+        "persisted": False,
+        "source": "created",
+    }
+
+    async def _fake_resolve(session_key, **kwargs):
+        if kwargs.get("resume") is False:
+            return dict(fresh_mint)
+        return dict(existing_mw)
+
+    sig_tok = set_session_signals(
+        SessionSignals(transport="mcp", x_session_id="sess-resume-false-1")
+    )
+    identity_step._transport_identity_cache.clear()
+    ctx = None
+    try:
+        with (
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                side_effect=_fake_resolve,
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers.ensure_agent_persisted",
+                AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers._assign_onboard_thread",
+                AsyncMock(return_value=("thread-fresh", 1, "explicit")),
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers._choose_fresh_persist_session_key",
+                AsyncMock(return_value=f"agent-{fresh_uuid[:12]}"),
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers._finalize_onboard_lineage",
+                AsyncMock(return_value=(None, "no_lineage_declared")),
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers.create_continuity_token",
+                return_value="v1.fake.tok",
+            ),
+            patch(
+                "src.mcp_handlers.identity.session.set_onboard_pin",
+                AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.mcp_handlers.identity.session.set_identity_anchor",
+                AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.mcp_handlers.context.update_context_agent_id",
+            ),
+            patch(
+                "src.db.get_db",
+                return_value=SimpleNamespace(
+                    update_session_activity=AsyncMock(),
+                    get_identity=AsyncMock(return_value=None),
+                ),
+            ),
+        ):
+            name, args, ctx = await identity_step.resolve_identity(
+                "onboard", {"resume": False}, DispatchContext()
+            )
+            name, args, ctx = await params_step.inject_identity(name, args, ctx)
+            assert "agent_id" not in args
+            res = await handle_onboard_v2(args)
+
+        payload = json.loads(res[0].text)
+        assert payload.get("status") != "lineage_declaration_required"
+        assert payload["uuid"] == fresh_uuid
+        assert payload["uuid"] != OTHER_UUID
+        assert payload["is_new"] is True
+    finally:
+        if ctx is not None and ctx.context_token is not None:
+            reset_session_context(ctx.context_token)
+        identity_step._transport_identity_cache.clear()
+        reset_session_signals(sig_tok)
+
+
+@pytest.mark.asyncio
+async def test_admin_connections_reports_bound_mcp_and_x_client_id_through_middleware(
+    monkeypatch,
+):
+    """Through #945 middleware short-circuit, admin(action='connections') must
+    report session_bound=True for an already-bound Mcp-Session-Id or X-Client-Id
+    connection while staying unbound (session_bound=False) for an unbound
+    connection or bare OAuth caller."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+
+    from src.mcp_handlers.admin.handlers import handle_get_connection_status
+    import uuid
+    from src.mcp_handlers.context import reset_session_context
+    from src.mcp_handlers.middleware import DispatchContext, identity_step
+
+    bound_record = {
+        "agent_uuid": AGENT_UUID,
+        "agent_id": "Claude_20261225",
+        "label": "BoundMCP",
+        "created": False,
+        "persisted": True,
+        "source": "postgres",
+    }
+
+    for sig_kwargs, expected_key in (
+        ({"mcp_session_id": "mcp-conn-1"}, "mcp:mcp-conn-1"),
+        ({"x_client_id": "client-conn-1"}, "client-conn-1"),
+    ):
+        sig_tok = set_session_signals(SessionSignals(transport="mcp", **sig_kwargs))
+        ctx = None
+        try:
+            mock_resolve = AsyncMock(return_value=dict(bound_record))
+            with patch(
+                "src.mcp_handlers.identity.resolve_session_identity",
+                mock_resolve,
+            ):
+                _, args, ctx = await identity_step.resolve_identity(
+                    "admin", {"action": "connections"}, DispatchContext()
+                )
+                assert ctx.bound_agent_id is None  # #945 short-circuit stayed unbound
+                res = await handle_get_connection_status(args)
+            payload = json.loads(res[0].text)
+            assert payload["session_bound"] is True, sig_kwargs
+            assert payload["resolved_uuid"] == f"{AGENT_UUID[:8]}..."
+            assert payload["resolved_agent_id"] == "Claude_20261225"
+            mock_resolve.assert_awaited_once_with(expected_key, persist=False, resume=True)
+
+            # Unbound Mcp-Session-Id / X-Client-Id returns session_bound=False without refusing.
+            miss_resolve = AsyncMock(
+                return_value={"resume_failed": True, "error": "session_resolve_miss"}
+            )
+            with patch(
+                "src.mcp_handlers.identity.resolve_session_identity",
+                miss_resolve,
+            ):
+                res_miss = await handle_get_connection_status({})
+            payload_miss = json.loads(res_miss[0].text)
+            assert payload_miss["session_bound"] is False, sig_kwargs
+            assert payload_miss["resolved_uuid"] is None
+        finally:
+            if ctx is not None and ctx.context_token is not None:
+                reset_session_context(ctx.context_token)
+            reset_session_signals(sig_tok)
