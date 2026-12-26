@@ -248,6 +248,7 @@ class SessionMixin:
                 api_key_hash        = EXCLUDED.api_key_hash,
                 spawn_reason        = COALESCE(EXCLUDED.spawn_reason, core.session_bindings.spawn_reason),
                 bind_ip_ua          = COALESCE(EXCLUDED.bind_ip_ua, core.session_bindings.bind_ip_ua),
+                bound_at            = CASE WHEN EXCLUDED.bind_ip_ua IS NOT NULL THEN now() ELSE core.session_bindings.bound_at END,
                 trajectory_required = EXCLUDED.trajectory_required,
                 bind_count          = core.session_bindings.bind_count + 1,
                 expires_at          = EXCLUDED.expires_at
@@ -300,7 +301,8 @@ class SessionMixin:
             result = await conn.execute(
                 """
                 UPDATE core.session_bindings
-                SET bind_ip_ua = $3
+                SET bind_ip_ua = $3,
+                    bound_at = now()
                 WHERE session_key = $1 AND agent_uuid = $2
                   AND bind_ip_ua IS DISTINCT FROM $3
                 """,

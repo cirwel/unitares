@@ -2391,6 +2391,66 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
                 )
                 == "160.79.106.117:cccccc"
             )
+
+            # 5. PATH 0 direct identity(agent_uuid, continuity_token) rebind on
+            #    bare oauth:* in non-strict mode also refreshes client_info.bind_ip_ua
+            #    so a later PATH 2 resume under UA v3 succeeds even with mirror OFF.
+            from contextlib import ExitStack
+            from src.mcp_handlers.identity import handlers as id_handlers
+
+            sig_v3 = set_session_signals(
+                _oauth_signals(
+                    oauth_client_id="oauth:shared-static",
+                    ip_ua_fingerprint="160.79.106.117:eeeeee",
+                    user_agent="claude-web/3.0",
+                )
+            )
+            try:
+                fake_db.get_session_binding = AsyncMock(return_value=None)
+                with ExitStack() as stack:
+                    for ctx_mgr in (
+                        patch.object(id_handlers, "get_db", return_value=fake_db),
+                        patch.object(id_handlers, "_cache_session", mock_cache_session),
+                        patch.object(id_handlers, "_agent_exists_in_postgres", AsyncMock(return_value=True)),
+                        patch.object(id_handlers, "_get_agent_status", AsyncMock(return_value="active")),
+                        patch.object(id_handlers, "_get_agent_id_from_metadata", AsyncMock(return_value="ClaudeV3")),
+                        patch.object(id_handlers, "_get_agent_label", AsyncMock(return_value="ClaudeV3")),
+                        patch("src.mcp_handlers.shared.get_mcp_server", return_value=SimpleNamespace(monitors={})),
+                        patch.object(id_handlers, "extract_token_agent_uuid", return_value=claude_uuid),
+                        patch.object(id_handlers, "proven_token_agent_uuid", return_value=claude_uuid),
+                        patch("src.mcp_handlers.identity.session.token_expired_for_agent", return_value=False),
+                        patch.object(id_handlers, "_observe_path0_token_accept", return_value=None),
+                        patch.object(
+                            id_handlers,
+                            "_build_identity_diag_payload_for_request",
+                            side_effect=lambda arguments, model_type, **kw: {
+                                "success": True,
+                                "uuid": kw.get("agent_uuid"),
+                            },
+                        ),
+                    ):
+                        stack.enter_context(ctx_mgr)
+                    path0_res = await id_handlers._try_resume_by_agent_uuid_direct(
+                        {
+                            "agent_uuid": claude_uuid,
+                            "continuity_token": "v1.fake.tok",
+                            "resume": True,
+                        },
+                        resume=True,
+                        base_session_key="oauth:shared-static",
+                        model_type=None,
+                    )
+                assert path0_res is not None
+                assert json.loads(path0_res[0].text)["success"] is True
+                assert sessions["oauth:shared-static"].client_info["bind_ip_ua"] == "160.79.106.117:eeeeee"
+
+                resumed_v3 = await resolution.resolve_session_identity(
+                    "oauth:shared-static", resume=True, persist=False
+                )
+                assert resumed_v3.get("resume_failed") is not True
+                assert resumed_v3["agent_uuid"] == claude_uuid
+            finally:
+                reset_session_signals(sig_v3)
     finally:
         _session_identities.pop("oauth:shared-static", None)
         reset_session_signals(sig_claude_v2)

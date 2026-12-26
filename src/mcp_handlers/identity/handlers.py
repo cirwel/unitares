@@ -1284,6 +1284,18 @@ async def _try_resume_by_agent_uuid_direct(
 
     if _issuable(_direct_uuid)[0] and not oauth_bare_key_disallowed(base_session_key):
         await _cache_session(base_session_key, _direct_uuid, display_agent_id=agent_id)
+        if isinstance(base_session_key, str) and base_session_key.startswith("oauth:"):
+            try:
+                from .session import attach_oauth_bind_ip_ua, maybe_refresh_oauth_bind_ip_ua
+                _path0_db = get_db()
+                _path0_ident = await _path0_db.get_identity(_direct_uuid)
+                if _path0_ident:
+                    _path0_info = attach_oauth_bind_ip_ua(base_session_key, {})
+                    await maybe_refresh_oauth_bind_ip_ua(
+                        _path0_db, base_session_key, _path0_ident.identity_id, _path0_info
+                    )
+            except Exception:
+                pass
     try:
         from ..context import update_context_agent_id, set_session_resolution_source
         update_context_agent_id(_direct_uuid)
