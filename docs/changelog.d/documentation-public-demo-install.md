@@ -1,0 +1,1 @@
+- **docs:** replace stale `one-command trial for Claude Code and Codex` copy on `demo.html` (`docs/public-site/demo.md`) with client-agnostic `uvx unitares` and include Antigravity alongside Claude Code, Codex, and Hermes.

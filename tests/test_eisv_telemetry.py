@@ -592,10 +592,18 @@ def test_self_report_record_keeps_reported_and_dampened_confidence_apart():
 
     dampened = SimpleNamespace(arguments={"confidence": "0.8"}, confidence=0.55, confidence_dampened=True)
     assert _self_report_record(dampened) == {
-        "confidence_reported": 0.8, "confidence_effective": 0.55, "confidence_dampened": True}
+        "confidence_reported": 0.8,
+        "confidence_effective": 0.55,
+        "confidence_dampened": True,
+        "confidence_statement_source": "capped",
+    }
     silent = SimpleNamespace(arguments={}, confidence=None, confidence_dampened=False)
     assert _self_report_record(silent) == {
-        "confidence_reported": None, "confidence_effective": None, "confidence_dampened": False}
+        "confidence_reported": None,
+        "confidence_effective": None,
+        "confidence_dampened": False,
+        "confidence_statement_source": "not_stated",
+    }
     garbage = SimpleNamespace(arguments={"confidence": "high"}, confidence=None)
     assert _self_report_record(garbage)["confidence_reported"] is None
 
