@@ -37,3 +37,5 @@ The first agent starts the server and later ones share it, so what one agent sav
 - [What is and is not shown to work](https://github.com/cirwel/unitares/blob/master/docs/EVIDENCE_AND_LIMITS.md)
 
 An early project by an independent researcher, under the Apache License 2.0.
+
+<!-- mcp-name: io.github.cirwel/unitares -->

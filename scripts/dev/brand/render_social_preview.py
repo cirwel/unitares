@@ -29,8 +29,8 @@ CHROME_CANDIDATES = (
 
 TAGLINE = "Accountability infrastructure for long-running AI agents."
 SUBLINE = (
-    "Many agents, one record: identity, claims and evidence, review, outcomes, "
-    "and reconstruction across agent runtimes."
+    "One shared record for Claude Code, Codex, Antigravity &amp; MCP agents:<br>"
+    "shared findings, edit leases, and cross-model review."
 )
 
 PAGE = """<!doctype html>
@@ -38,22 +38,23 @@ PAGE = """<!doctype html>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;1,400&family=JetBrains+Mono:wght@400&display=swap">
 <style>
   body {{ margin:0; background:#F5F1E8; color:#1A1612; font-family:"EB Garamond",Garamond,Georgia,serif; -webkit-font-smoothing:antialiased; }}
-  .card {{ width:1280px; height:640px; box-sizing:border-box; padding:56px 120px 48px; display:flex; flex-direction:column; justify-content:space-between; }}
+  .card {{ width:1280px; height:640px; box-sizing:border-box; padding:56px 96px 48px; display:flex; flex-direction:column; justify-content:space-between; }}
   .mono {{ font-family:"JetBrains Mono",ui-monospace,Menlo,monospace; font-size:15px; letter-spacing:.18em; text-transform:uppercase; color:#5C544A; }}
   .rule {{ height:1px; background:#C9C0AE; flex:1; }}
   .row {{ display:flex; align-items:center; gap:24px; }}
-  .mid {{ display:flex; flex-direction:column; align-items:center; gap:28px; }}
-  .tag {{ font-size:44px; line-height:1.2; text-align:center; max-width:900px; }}
-  .sub {{ font-size:24px; line-height:1.3; text-align:center; color:#5C544A; font-style:italic; }}
+  .mid {{ display:flex; flex-direction:column; align-items:center; gap:26px; }}
+  .tag {{ font-size:42px; line-height:1.2; text-align:center; white-space:nowrap; }}
+  .sub {{ font-size:24px; line-height:1.45; text-align:center; color:#5C544A; font-style:italic; }}
   .foot {{ display:flex; justify-content:space-between; }}
   .foot .mono {{ letter-spacing:.08em; text-transform:none; }}
+  .foot .cmd {{ color:#7A1F1F; }}
 </style></head>
 <body><div class="card">
-  <div class="row"><div class="rule"></div><div class="mono">Cirwel Systems · Self-hosted · Apache-2.0</div><div class="rule"></div></div>
+  <div class="row"><div class="rule"></div><div class="mono">Self-hosted MCP server · Apache-2.0</div><div class="rule"></div></div>
   <div class="mid">{lockup}<div class="tag">{tagline}</div><div class="sub">{subline}</div></div>
   <div style="display:flex; flex-direction:column; gap:14px;">
     <div class="rule" style="flex:none;"></div>
-    <div class="foot"><div class="mono">github.com/cirwel/unitares</div><div class="mono">doi 10.5281/zenodo.19647159</div><div class="mono">running since November 2025</div></div>
+    <div class="foot"><div class="mono">github.com/cirwel/unitares</div><div class="mono cmd">uvx unitares</div><div class="mono">cirwel.org</div></div>
   </div>
 </div></body></html>
 """
