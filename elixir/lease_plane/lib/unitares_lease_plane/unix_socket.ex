@@ -344,6 +344,17 @@ defmodule UnitaresLeasePlane.UnixSocket do
 
   # ---------- Lifetime flock(2) via Port ----------
 
+  @doc false
+  # The same lifetime lock, for other single-owner files in this
+  # application. The lock is held by a helper process and is released by
+  # the kernel when that helper exits, which it does when its owner dies.
+  @spec acquire_lifetime_lock(Path.t()) :: {:ok, port()} | {:error, term()}
+  def acquire_lifetime_lock(lock_path), do: acquire_lock(lock_path)
+
+  @doc false
+  @spec release_lifetime_lock(port() | nil) :: :ok
+  def release_lifetime_lock(port), do: release_lock(port)
+
   defp acquire_lock(lock_path) do
     case lock_helper_command(lock_path) do
       {:ok, executable, args} ->

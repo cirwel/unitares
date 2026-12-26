@@ -181,6 +181,8 @@ FETCH_QUERY = f"""
       st.hold_unread_raw,
       st.v_readings_raw,
       st.v_since_raw,
+      st.v_unscored_raw,
+      st.v_passive_hold_raw,
       st.state_beh_v_raw,
       st.strictly_bracketed,
       st.bracketed_state_count,
@@ -198,6 +200,8 @@ FETCH_QUERY = f"""
         ranked.hold_unread_raw,
         ranked.v_readings_raw,
         ranked.v_since_raw,
+        ranked.v_unscored_raw,
+        ranked.v_passive_hold_raw,
         ranked.state_beh_v_raw,
         ranked.strictly_bracketed,
         ranked.cur_updates_raw,
@@ -211,6 +215,12 @@ FETCH_QUERY = f"""
           sr.state_json->'behavioral_eisv'->>'hold_unread' AS hold_unread_raw,
           sr.state_json->'behavioral_eisv'->'readings'->>'V' AS v_readings_raw,
           sr.state_json->'behavioral_eisv'->'since_reading'->>'V' AS v_since_raw,
+          CASE
+            WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'unscored') = 'array'
+            THEN (sr.state_json->'behavioral_eisv'->'unscored') @> '["V"]'::jsonb
+            ELSE NULL
+          END AS v_unscored_raw,
+          sr.state_json->'behavioral_eisv'->'passive_hold_ticks'->>'V' AS v_passive_hold_raw,
           sr.state_json->'behavioral_eisv'->>'V' AS state_beh_v_raw,
           CASE
             WHEN jsonb_typeof(sr.state_json->'behavioral_eisv'->'updates') = 'number'
@@ -499,6 +509,16 @@ def classify_v_freshness(row: Mapping[str, Any]) -> Optional[str]:
     since = v_since or 0
     if since <= 0:
         return "v_stepped_this_checkin"
+    v_unscored = _bool_or_none(row.get("v_unscored"))
+    if v_unscored is not None:
+        return "v_held_stale_ge10" if v_unscored else "v_held_recent_lt10"
+    v_passive = _int_or_none(row.get("v_passive_hold_ticks"))
+    if v_passive is not None and v_passive > 0:
+        passive = min(since, max(0, v_passive))
+        effective_since = (since - passive) + 0.25 * passive
+        if effective_since < STALE_AFTER_UPDATES - 1e-9:
+            return "v_held_recent_lt10"
+        return "v_held_stale_ge10"
     if since < STALE_AFTER_UPDATES:
         return "v_held_recent_lt10"
     return "v_held_stale_ge10"
@@ -1548,6 +1568,12 @@ def _row_from_record(
     v_since = _int_or_none(record.get("v_since_raw"))
     if v_since is not None:
         row["v_since_reading"] = v_since
+    v_unscored = _bool_or_none(record.get("v_unscored_raw"))
+    if v_unscored is not None:
+        row["v_unscored"] = v_unscored
+    v_passive = _int_or_none(record.get("v_passive_hold_raw"))
+    if v_passive is not None:
+        row["v_passive_hold_ticks"] = v_passive
     state_beh_v = _float_or_none(record.get("state_beh_v_raw"))
     if state_beh_v is not None:
         row["state_beh_v"] = state_beh_v
