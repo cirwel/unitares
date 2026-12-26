@@ -153,6 +153,7 @@ DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN:
 PIN_WINDOW_MIN="${PR_QUEUE_PIN_WINDOW_MIN:-15}"
 CLEAN_MERGE_MAX_HOPS="${PR_QUEUE_CLEAN_MERGE_MAX_HOPS:-8}"
 MERGE_PROOF_TIMEOUT_SEC="${PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC:-45}"
+MERGE_PROOF_TICK_BUDGET_SEC="${PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC:-90}"
 # Extra checks (space-separated names) that must have passed on the head before
 # it is armed, beyond the ones branch protection requires. Empty by default:
 # review is advisory (operator decision, 2026-10-08), so the queue merges on
@@ -455,6 +456,9 @@ case "$CLEAN_MERGE_MAX_HOPS" in
 esac
 case "$MERGE_PROOF_TIMEOUT_SEC" in
   ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
+esac
+case "$MERGE_PROOF_TICK_BUDGET_SEC" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
 esac
 # At most six digits (about 694 days), so the shell's integer comparison
 # below can never overflow into an error that reads as "no window", and no
@@ -764,15 +768,18 @@ pin() {  # <pr> <sha> <labelled-at> <fingerprint> [provenance]
   mkdir -p "$(dirname "$STATE_FILE")" && echo "$1 $2 $3 $4${5:+ $5}" >>"$STATE_FILE"
 }
 MERGE_PROOF_NEG_FILE="$STATE_FILE.merge-proof-neg"
+merge_proof_spent_sec=0
+merge_proof_budget_exceeded=0
 # Prove that <head-sha> is reachable from <pinned-sha> by 1..CLEAN_MERGE_MAX_HOPS
 # clean two-parent merges with BASE (zero manual edits or conflict resolutions,
 # and no 3-way overlaps on second_family_paths).
 # Exit codes: 0=clean, 1=definitive refusal (cached in MERGE_PROOF_NEG_FILE),
-# 2=transient API/timeout error (never cached; Steps 0/2 defer without notice,
-# Step 1 disarms fail-closed while holding the slot).
+# 2=transient API/timeout/budget/unexpected error (never cached; Steps 0/2 defer
+# and escalate after UNREADABLE_TICKS, Step 1 disarms fail-closed while holding the slot).
 clean_base_merge_proof() {  # <pinned-sha> <head-sha>
-  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag
+  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag rem call_timeout t0
   local -a args
+  merge_proof_budget_exceeded=0
   [ -f "$verifier" ] || return 1
   command -v python3 >/dev/null 2>&1 || return 1
   cache_tag=$(printf '%s\n%s\n%s\n%s\n' "$BASE" "$CLEAN_MERGE_MAX_HOPS" "${auth_state:-none}" "$auth_globs" | shasum -a 256 | cut -c1-16)
@@ -781,8 +788,15 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
           '$1 == a && $2 == b && $3 == c { f = 1; exit } END { exit !f }' "$MERGE_PROOF_NEG_FILE" 2>/dev/null; then
     return 1
   fi
+  rem=$(( MERGE_PROOF_TICK_BUDGET_SEC - merge_proof_spent_sec ))
+  if [ "$rem" -le 0 ]; then
+    merge_proof_budget_exceeded=1
+    return 2
+  fi
+  call_timeout="$MERGE_PROOF_TIMEOUT_SEC"
+  [ "$rem" -lt "$call_timeout" ] && call_timeout="$rem"
   args=(--repo "$REPO" --base "$BASE" --pinned "$1" --head "$2"
-        --max-hops "$CLEAN_MERGE_MAX_HOPS" --timeout "$MERGE_PROOF_TIMEOUT_SEC")
+        --max-hops "$CLEAN_MERGE_MAX_HOPS" --timeout "$call_timeout")
   if [ "$auth_state" = "ok" ]; then
     while IFS= read -r glob; do
       [ -n "$glob" ] && args+=(--forbid-overlap-glob "$glob")
@@ -790,7 +804,13 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
   elif [ "$auth_state" = "unreadable" ]; then
     args+=(--forbid-overlap-glob "*")
   fi
+  t0=$SECONDS
   python3 "$verifier" "${args[@]}" >/dev/null || rc=$?
+  merge_proof_spent_sec=$(( merge_proof_spent_sec + SECONDS - t0 ))
+  case "$rc" in
+    0|1) ;;
+    *) rc=2 ;;
+  esac
   if [ "$rc" -eq 1 ] && [ "$auth_state" = "unreadable" ]; then
     return 2
   fi
@@ -799,6 +819,31 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
       && echo "$1 $2 $cache_tag" >>"$MERGE_PROOF_NEG_FILE" 2>/dev/null || true
   fi
   return "$rc"
+}
+# Handle a transient exit-2 merge proof in Step 0 / Step 2:
+# - per-tick budget exhaustion defers silently without blaming the PR;
+# - otherwise record_unreadable escalates after UNREADABLE_TICKS with one notice
+#   and avoids re-running the slow proof on subsequent ticks for the same head.
+handle_unreadable_merge_proof() {  # <slot> <pr-json> <stage> <n> <head> <pinned-sha> <label> <reason-key> <last-act>
+  local slot="$1" pr_json="$2" stage="$3" pr_n="$4" pr_head="$5" pin_sha="$6" lbl="$7" rkey="$8" lact="$9" tries
+  if [ "$merge_proof_budget_exceeded" -eq 1 ]; then
+    log "#$pr_n clean base merge verification deferred: per-tick proof budget (${MERGE_PROOF_TICK_BUDGET_SEC}s) exhausted"
+    return 0
+  fi
+  if ! record_unreadable "$slot" "$pr_head"; then
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} temporarily unreadable, and state could not be recorded ($UNREADABLE_FILE); skipped"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification temporarily unreadable" "$lact"
+    return 0
+  fi
+  tries=$(unreadable_ticks "$slot" "$pr_head")
+  if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} unreadable across $tries ticks; skipped"
+    notify "$pr_n" "$rkey" "$pr_head" "skipped: clean base-merge verification from \`${pin_sha:0:8}\` to \`${pr_head:0:8}\` failed or timed out across $tries consecutive checks. Once validation passes on \`${pr_head:0:8}\`, renew the \`$lbl\` label (remove it, then add it)."
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification unreadable across $tries checks; renew $lbl" "$lact"
+  else
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} temporarily unreadable ($tries of $UNREADABLE_TICKS); skipped"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$lact"
+  fi
 }
 update_pr_branch() {  # <pr> <expected-head-sha>
   act gh api -X PUT "repos/$REPO/pulls/$1/update-branch" -f "expected_head_sha=$2"
@@ -1346,14 +1391,19 @@ while read -r pr; do
       if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
         stale_ok=1
       elif [ "$pinned_sha" != "$head" ]; then
+        if [ "$(unreadable_ticks "declared-merge-proof-$n" "$head")" -ge "$UNREADABLE_TICKS" ]; then
+          log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} previously failed across $UNREADABLE_TICKS ticks; declaration skipped"
+          record_observation "$pr" declared automation_broken declared-unreadable "clean base merge verification unreadable across $UNREADABLE_TICKS checks; renew $READY_LABEL" "$declared_last_act"
+          continue
+        fi
         proof_rc=0
         clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
         if [ "$proof_rc" -eq 0 ]; then
+          clear_unreadable "declared-merge-proof-$n"
           stale_ok=1
           verified_clean_merge=1
         elif [ "$proof_rc" -eq 2 ]; then
-          log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} temporarily unreadable; declaration skipped"
-          record_observation "$pr" declared automation_broken declared-unreadable "clean base merge verification temporarily unreadable" "$declared_last_act"
+          handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-unreadable "$declared_last_act"
           continue
         fi
       fi
@@ -1386,14 +1436,19 @@ while read -r pr; do
         if [ "$verified_clean_merge" -eq 1 ]; then
           log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
         else
+          if [ "$(unreadable_ticks "declared-merge-proof-$n" "$head")" -ge "$UNREADABLE_TICKS" ]; then
+            log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} previously failed across $UNREADABLE_TICKS ticks; declaration skipped"
+            record_observation "$pr" declared automation_broken declared-unreadable "clean base merge verification unreadable across $UNREADABLE_TICKS checks; renew $READY_LABEL" "$declared_last_act"
+            continue
+          fi
           proof_rc=0
           clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
           if [ "$proof_rc" -eq 0 ]; then
+            clear_unreadable "declared-merge-proof-$n"
             verified_clean_merge=1
             log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
           elif [ "$proof_rc" -eq 2 ]; then
-            log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} temporarily unreadable; declaration skipped"
-            record_observation "$pr" declared automation_broken declared-unreadable "clean base merge verification temporarily unreadable" "$declared_last_act"
+            handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-unreadable "$declared_last_act"
             continue
           else
             log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
@@ -1860,15 +1915,21 @@ while read -r pr; do
       if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
         stale_ok=1
       elif [ "$pinned_sha" != "$head" ]; then
+        if [ "$(unreadable_ticks "queue-merge-proof-$n" "$head")" -ge "$UNREADABLE_TICKS" ]; then
+          log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} previously failed across $UNREADABLE_TICKS ticks; skipped"
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken diff-unreadable "clean base merge verification unreadable across $UNREADABLE_TICKS checks; renew $LABEL" "$last_act"
+          continue
+        fi
         proof_rc=0
         clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
         if [ "$proof_rc" -eq 0 ]; then
+          clear_unreadable "queue-merge-proof-$n"
           stale_ok=1
           verified_clean_merge=1
         elif [ "$proof_rc" -eq 2 ]; then
-          log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} temporarily unreadable; skipped"
           mark_evaluated "$n"
-          record_observation "$pr" queued automation_broken diff-unreadable "clean base merge verification temporarily unreadable" "$last_act"
+          handle_unreadable_merge_proof "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"
           continue
         fi
       fi
@@ -1903,15 +1964,21 @@ while read -r pr; do
         if [ "$verified_clean_merge" -eq 1 ]; then
           log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying approval forward"
         else
+          if [ "$(unreadable_ticks "queue-merge-proof-$n" "$head")" -ge "$UNREADABLE_TICKS" ]; then
+            log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} previously failed across $UNREADABLE_TICKS ticks; skipped"
+            mark_evaluated "$n"
+            record_observation "$pr" queued automation_broken diff-unreadable "clean base merge verification unreadable across $UNREADABLE_TICKS checks; renew $LABEL" "$last_act"
+            continue
+          fi
           proof_rc=0
           clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
           if [ "$proof_rc" -eq 0 ]; then
+            clear_unreadable "queue-merge-proof-$n"
             verified_clean_merge=1
             log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying approval forward"
           elif [ "$proof_rc" -eq 2 ]; then
-            log "#$n clean base merge verification from ${pinned_sha:0:8} to ${head:0:8} temporarily unreadable; skipped"
             mark_evaluated "$n"
-            record_observation "$pr" queued automation_broken diff-unreadable "clean base merge verification temporarily unreadable" "$last_act"
+            handle_unreadable_merge_proof "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"
             continue
           else
             log "#$n changed since its approval at ${pinned_sha:0:8}; remove and re-add $LABEL to approve ${head:0:8}"

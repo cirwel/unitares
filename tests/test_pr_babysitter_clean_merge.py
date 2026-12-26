@@ -446,6 +446,8 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         "a = p.parse_args()\n"
         f"transient = pathlib.Path({str(tmp_path / 'transient_pairs')!r})\n"
         "if transient.exists() and f'{a.pinned} {a.head}' in transient.read_text().splitlines(): sys.exit(2)\n"
+        f"crash = pathlib.Path({str(tmp_path / 'crash_pairs')!r})\n"
+        "if crash.exists() and f'{a.pinned} {a.head}' in crash.read_text().splitlines(): sys.exit(137)\n"
         f"pairs = pathlib.Path({str(allow_file)!r}).read_text().splitlines() if pathlib.Path({str(allow_file)!r}).exists() else []\n"
         "sys.exit(0 if f'{a.pinned} {a.head}' in pairs else 1)\n"
     )
@@ -454,9 +456,9 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
     qmod.SCRIPT = script_copy
     try:
         for sub in (
-            "t1", "t2_transient", "t2_unreadable_policy", "t2_refused", "t2_config_invalidates_neg",
-            "t2_proven", "t3_agent_clean", "t3_agent_next_tick", "t3_agent_real_commit",
-            "t4_declared", "t4_declared_next", "t5_armed", "t5_armed_transient",
+            "t1", "t2_transient", "t2_crash_137", "t2_escalate", "t2_unreadable_policy", "t2_refused",
+            "t2_config_invalidates_neg", "t2_proven", "t3_agent_clean", "t3_agent_next_tick",
+            "t3_agent_real_commit", "t4_declared", "t4_declared_next", "t5_armed", "t5_armed_transient",
             "t5_armed_sneaky_push", "t5_step2_after_disarm", "t6_dry_run",
         ):
             (tmp_path / sub).mkdir()
@@ -472,7 +474,9 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         assert calls == ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=aaa"]
         state_file = tmp_path / "t1" / "state" / "approvals"
 
-        # 2a. Transient verifier error (exit 2): defers WITHOUT posting a permanent PR notice or caching negative.
+        # 2a. Transient verifier error (exit 2) and unexpected signal exit (137): defer WITHOUT
+        # posting a permanent notice or caching negative; after UNREADABLE_TICKS consecutive failures
+        # escalate with one notice and stop re-running.
         (tmp_path / "transient_pairs").write_text("aaa bbb\n")
         calls, out = qmod._run(
             tmp_path / "t2_transient",
@@ -480,12 +484,41 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
             timelines={1: tl_github},
             compares={"bbb": qmod.CHANGE_B},
             PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_UNREADABLE_TICKS="3",
             PR_QUEUE_NOTIFY="1",
         )
         assert calls == []
-        assert "temporarily unreadable" in out
+        assert "temporarily unreadable (1 of 3)" in out
         assert not (state_file.parent / "approvals.merge-proof-neg").exists()
         (tmp_path / "transient_pairs").unlink()
+
+        (tmp_path / "crash_pairs").write_text("aaa bbb\n")
+        calls, out = qmod._run(
+            tmp_path / "t2_crash_137",
+            [qmod._pr(1, head="bbb")],
+            timelines={1: tl_github},
+            compares={"bbb": qmod.CHANGE_B},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_UNREADABLE_TICKS="3",
+            PR_QUEUE_NOTIFY="1",
+        )
+        assert calls == []
+        assert "temporarily unreadable (2 of 3)" in out
+        assert not (state_file.parent / "approvals.merge-proof-neg").exists()
+
+        calls, out = qmod._run(
+            tmp_path / "t2_escalate",
+            [qmod._pr(1, head="bbb")],
+            timelines={1: tl_github},
+            compares={"bbb": qmod.CHANGE_B},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_UNREADABLE_TICKS="3",
+            PR_QUEUE_NOTIFY="1",
+        )
+        assert len(qmod._notices(calls)) == 1 and "across 3 consecutive checks" in qmod._notices(calls)[0]
+        assert "unreadable across 3 ticks" in out
+        (tmp_path / "crash_pairs").unlink()
+        (state_file.parent / "approvals.unreadable").unlink(missing_ok=True)
 
         # 2a-policy. Unreadable review policy (auth_state="unreadable"): a verifier exit 1
         # degrades to transient exit 2 — defers without posting a permanent notice or caching negative.
@@ -501,6 +534,7 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         assert calls == []
         assert "temporarily unreadable" in out
         assert not (state_file.parent / "approvals.merge-proof-neg").exists()
+        (state_file.parent / "approvals.unreadable").unlink(missing_ok=True)
 
         # 2b. Without proof: rejected as `changed` (and cached in negative cache).
         calls, out = qmod._run(
@@ -561,7 +595,7 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         assert "stale-push" not in out
 
         # Tick 3b (same head `ccc` on next tick, pushed_at STILL > labelled_at): stays approved
-        # because `orig_sha (aaa) != pinned_sha (ccc) == head`, even with allow_file cleared!
+        # because the pin carries explicit `clean_merge` provenance, even with allow_file cleared!
         allow_file.write_text("")
         calls, out = qmod._run(
             tmp_path / "t3_agent_next_tick",
