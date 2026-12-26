@@ -110,11 +110,17 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   `:received_at` defaults to now. Returns `{:ok, ordinal}` for a new item,
   `{:ok, :duplicate, ordinal}` when the id is already held with the same
   digest, and `{:error, :id_conflict}` when it is held with another.
+
+  The same item again while it is parked is `{:ok, :resubmitted, ordinal}`:
+  it arrives again, as after `release/3`, and with the payload just sent.
+  That is how a report parked for an expired proof gets a current one.
   `{:error, :full}` and `{:error, :integrity}` refuse the item; nothing
   was stored.
   """
   @spec append(GenServer.server(), map(), timeout()) ::
-          {:ok, pos_integer()} | {:ok, :duplicate, pos_integer()} | {:error, term()}
+          {:ok, pos_integer()}
+          | {:ok, :duplicate | :resubmitted, pos_integer()}
+          | {:error, term()}
   def append(journal, attrs, timeout \\ 15_000) do
     GenServer.call(journal, {:append, attrs}, timeout)
   end
@@ -191,12 +197,14 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
 
   @doc """
   Counts and state for a health report: `:pending`, `:parked`, `:settled_held`,
-  `:bytes`, `:max_bytes`, `:oldest_pending_at`, `:integrity`
+  `:replaced_held` (earlier arrivals of items released or resubmitted
+  since; compaction drops them), `:bytes`, `:max_bytes`,
+  `:oldest_pending_at`, `:integrity`
   (`:ok | :gap`), `:repaired` (whether the last open repaired the file) and
   `:damaged_copy` (path of the retained damaged file, or nil).
   """
-  @spec stats(GenServer.server()) :: map()
-  def stats(journal), do: GenServer.call(journal, :stats)
+  @spec stats(GenServer.server(), timeout()) :: map()
+  def stats(journal, timeout \\ 5_000), do: GenServer.call(journal, :stats, timeout)
 
   @doc """
   Rewrites the file without settled items. Appends wait while it runs.
@@ -227,6 +235,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       # and is not known to be refused; its payload is kept until someone
       # settles it with another outcome or releases it.
       parked: %{},
+      # Arrivals in the file that a release or resubmission has replaced.
+      replaced: 0,
       integrity: :ok,
       # False only when a gap was seen and could not be written down.
       fence_recorded: true,
@@ -306,8 +316,11 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
           {:reply, {:error, {:write_failed, reason}}, state}
       end
     else
-      {:duplicate, ordinal} ->
-        reply_after_sync(state, from, {:ok, :duplicate, ordinal})
+      {:duplicate, %{settled?: :parked} = entry} ->
+        resubmit(state, from, attrs, entry)
+
+      {:duplicate, entry} ->
+        reply_after_sync(state, from, {:ok, :duplicate, entry.ordinal})
 
       {:error, :id_conflict} = err ->
         reply_after_sync(state, from, err)
@@ -379,6 +392,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
             | bytes: state.bytes + record_bytes(record),
               next_n: state.next_n + 1,
               next_ordinal: new_ordinal + 1,
+              replaced: state.replaced + 1,
               index: Map.put(state.index, id, %{entry | settled?: false, ordinal: new_ordinal}),
               parked: Map.delete(state.parked, ordinal),
               pending: Map.put(state.pending, new_ordinal, item)
@@ -450,6 +464,35 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       true ->
         # Rewriting the file would renumber what survived and hide the gap.
         {:reply, {:error, :integrity}, state}
+    end
+  end
+
+  # The new arrival is one ordinary accept record under the same id, which
+  # replay takes as replacing the parked one. It keeps the time the report
+  # first arrived.
+  defp resubmit(state, from, attrs, entry) do
+    with :ok <- check_integrity(state),
+         :ok <- check_room(state, attrs) do
+      %{item: held} = parked = Map.fetch!(state.parked, entry.ordinal)
+      item = %{held | ordinal: state.next_ordinal, payload: attrs.payload}
+      record = {:v1, :accept, state.next_n, item}
+
+      case :disk_log.log(state.log, record) do
+        :ok ->
+          state =
+            apply_record(
+              %{state | bytes: state.bytes + record_bytes(record), next_n: state.next_n + 1},
+              record
+            )
+
+          undo = {:unrelease, item.id, entry, parked, item.ordinal}
+          {:noreply, await_flush(state, from, {:ok, :resubmitted, item.ordinal}, undo, item)}
+
+        {:error, reason} ->
+          {:reply, {:error, {:write_failed, reason}}, state}
+      end
+    else
+      {:error, _} = err -> {:reply, err, state}
     end
   end
 
@@ -534,6 +577,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     %{
       pending: map_size(state.pending),
       settled_held: Enum.count(state.index, fn {_, e} -> e.settled? == true end),
+      replaced_held: state.replaced,
       parked: map_size(state.parked),
       bytes: state.bytes,
       max_bytes: state.max_bytes,
@@ -669,6 +713,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
     %{
       state
       | index: Map.put(state.index, id, entry),
+        replaced: state.replaced - 1,
         pending: Map.delete(state.pending, new_ordinal),
         parked: Map.put(state.parked, entry.ordinal, parked)
     }
@@ -830,8 +875,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       :error ->
         :new
 
-      {:ok, %{digest: digest, ordinal: ordinal}} when digest == attrs.digest ->
-        {:duplicate, ordinal}
+      {:ok, %{digest: digest} = entry} when digest == attrs.digest ->
+        {:duplicate, entry}
 
       {:ok, _} ->
         {:error, :id_conflict}
@@ -1205,9 +1250,22 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
   end
 
   defp apply_record(state, {:v1, :accept, _n, item}) do
+    # An id accepted while it is parked was sent again: the new arrival
+    # takes the parked one's place.
+    {parked, replaced} =
+      case Map.fetch(state.index, item.id) do
+        {:ok, %{settled?: :parked, ordinal: ordinal}} ->
+          {Map.delete(state.parked, ordinal), state.replaced + 1}
+
+        _new ->
+          {state.parked, state.replaced}
+      end
+
     %{
       state
       | next_ordinal: max(state.next_ordinal, item.ordinal + 1),
+        parked: parked,
+        replaced: replaced,
         index:
           Map.put(state.index, item.id, %{
             ordinal: item.ordinal,
@@ -1235,6 +1293,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
       %{
         state
         | next_ordinal: max(state.next_ordinal, new_ordinal + 1),
+          replaced: state.replaced + 1,
           index: Map.put(state.index, id, %{entry | settled?: false, ordinal: new_ordinal}),
           parked: Map.delete(state.parked, entry.ordinal),
           pending: Map.put(state.pending, new_ordinal, %{item | ordinal: new_ordinal})
@@ -1304,6 +1363,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Journal do
         | log: log,
           next_n: base_n + length(records),
           index: index,
+          replaced: 0,
           bytes: file_bytes(state.path)
       }
 
