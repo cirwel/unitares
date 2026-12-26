@@ -1681,6 +1681,12 @@ defmodule UnitaresLeasePlane.HTTPRouter do
       not (is_binary(to_holder_agent_uuid) and byte_size(to_holder_agent_uuid) > 0) ->
         {:error, "to_holder_agent_uuid required"}
 
+      not valid_uuid?(lease_id) ->
+        {:error, "lease_id must be a valid UUID"}
+
+      not valid_uuid?(to_holder_agent_uuid) ->
+        {:error, "to_holder_agent_uuid must be a valid UUID"}
+
       is_nil(to_holder_issuer) and not IdentityBinding.single_or_no_trusted_issuer?() ->
         {:error, "to_holder_issuer required when multiple trusted issuers are configured"}
 
