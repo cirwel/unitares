@@ -103,7 +103,8 @@ PAGE = """<!doctype html>
   }}
   .record {{
     background:#FCFBF8; border:1px solid #D8D1C3; border-radius:18px;
-    padding:22px 22px 18px; display:flex; flex-direction:column; height:100%;
+    padding:18px 20px 16px; display:flex; flex-direction:column;
+    height:auto; align-self:center;
   }}
   .agents {{
     display:flex; justify-content:space-between; gap:16px;
@@ -118,10 +119,11 @@ PAGE = """<!doctype html>
   .dot {{ width:9px; height:9px; border-radius:50%; flex:none; }}
   .dot.crimson {{ background:#7A1F1F; }}
   .dot.charcoal {{ background:#1A1612; }}
-  .wires {{ width:100%; height:54px; display:block; margin:2px 0 0; }}
+  .wires {{ width:100%; height:42px; display:block; margin:0; }}
   .findings {{
     border:1px solid #D8D1C3; background:#FCFBF8; border-radius:12px;
-    padding:14px 14px 12px; display:flex; flex-direction:column; gap:10px; flex:1;
+    margin-top:8px; padding:12px 14px 12px;
+    display:flex; flex-direction:column; gap:8px;
   }}
   .findings-kicker {{
     font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;
@@ -134,7 +136,7 @@ PAGE = """<!doctype html>
   }}
   .row {{
     display:flex; align-items:center; justify-content:space-between; gap:10px;
-    border-radius:10px; padding:11px 12px; min-height:52px;
+    border-radius:10px; padding:10px 12px; min-height:46px;
   }}
   .row.superseded {{
     background:#F5F1E8; color:#8A8176;
@@ -183,10 +185,10 @@ PAGE = """<!doctype html>
         <div class="agent"><span class="dot crimson"></span>Claude Code</div>
         <div class="agent"><span class="dot charcoal"></span>Codex</div>
       </div>
-      <svg class="wires" viewBox="0 0 476 54" preserveAspectRatio="none" aria-hidden="true">
-        <path d="M78 0 V18 Q78 34 238 34" fill="none" stroke="#C9C0AE" stroke-width="1.4"/>
-        <path d="M398 0 V18 Q398 34 238 34" fill="none" stroke="#C9C0AE" stroke-width="1.4"/>
-        <path d="M238 34 V54" fill="none" stroke="#C9C0AE" stroke-width="1.4"/>
+      <svg class="wires" viewBox="0 0 476 42" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M78 0 V14 Q78 26 238 26" fill="none" stroke="#C9C0AE" stroke-width="1.4"/>
+        <path d="M398 0 V14 Q398 26 238 26" fill="none" stroke="#C9C0AE" stroke-width="1.4"/>
+        <path d="M238 26 V42" fill="none" stroke="#C9C0AE" stroke-width="1.4"/>
       </svg>
       <div class="findings">
         <div class="findings-kicker">SHARED LOCAL RECORD</div>
