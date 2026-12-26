@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2026-12-26T05:23:04Z",
+  "verified_at": "2026-12-26T05:28:34Z",
   "verified_date": "2026-12-26",
-  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, envelope UUID suppression, and admin pre_onboard claims)",
+  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, envelope UUID suppression, header-bound onboard/identity resume, and admin pre_onboard claims)",
   "source_digests": {
     "unitares/db/postgres/migrations/074_knowledge_change_notices.sql": "af3d714755d077d4",
     "unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql": "5ca440873e255e47",

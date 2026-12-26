@@ -1002,8 +1002,9 @@ async def ensure_agent_persisted(
                 client_type="mcp",
                 client_info=client_info,
             )
-            # create_session uses ON CONFLICT (session_id) DO NOTHING, so a
-            # False return means a row for this session_key already existed.
+            # create_session uses conditional ON CONFLICT (session_id) DO UPDATE
+            # (reclaiming only inactive or expired rows), so a False return means
+            # an active, unexpired row for _persist_session_id already existed.
             # That is benign when it maps to the same identity (a re-persist),
             # but a divergent identity is a PG-layer session collision — the
             # S21-a ghost-fork shape at the durable layer. The Redis guard
@@ -1014,7 +1015,7 @@ async def ensure_agent_persisted(
             # block is enforced). See redis-retirement-phase-1-plan.md.
             if not created:
                 try:
-                    existing = await db.get_session(session_key)
+                    existing = await db.get_session(_persist_session_id)
                     existing_uuid = getattr(existing, "agent_id", None) if existing else None
                     if existing_uuid and existing_uuid != agent_uuid:
                         # The identifying UUIDs go to the structured broadcast

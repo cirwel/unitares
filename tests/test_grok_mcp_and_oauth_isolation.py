@@ -1540,3 +1540,220 @@ async def test_admin_connections_pre_onboard_and_admin_operator_actions_reject_s
             reset_session_context(proven_tok)
     finally:
         reset_session_signals(sig_tok)
+
+
+@pytest.mark.asyncio
+async def test_header_bound_onboard_and_x_client_id_identity_resume(monkeypatch):
+    """Adding onboard and identity to _SELF_RESOLVING_IDENTITY_CALLS must keep
+    existing caller-asserted header sessions (X-Session-ID, Mcp-Session-Id,
+    X-Client-Id) resuming cleanly on bare onboard()/start_session() and
+    identity(), while still refusing unbound or server_inferred callers."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+
+    from src.mcp_handlers.context import (
+        reset_session_context,
+        set_session_context,
+        set_session_proof_origin,
+    )
+    from src.mcp_handlers.identity.handlers import (
+        _s13_freshness_gate,
+        handle_identity_adapter,
+    )
+    from src.mcp_handlers.middleware import DispatchContext, params_step
+
+    existing_mw = {
+        "agent_uuid": AGENT_UUID,
+        "agent_id": "Bound_Agent",
+        "label": "Bound_Agent",
+        "created": False,
+        "persisted": True,
+        "source": "postgres",
+    }
+
+    # 1. Existing X-Session-ID, Mcp-Session-Id, and X-Client-Id bindings pass
+    #    _s13_freshness_gate even when inject_identity skips onboard.
+    for sig_kwargs in (
+        {"x_session_id": "sess-header-1"},
+        {"mcp_session_id": "mcp-header-1"},
+        {"x_client_id": "client-header-1"},
+    ):
+        sig_tok = set_session_signals(SessionSignals(transport="mcp", **sig_kwargs))
+        ctx_tok = set_session_context(session_key="hdr-key", agent_id=AGENT_UUID)
+        set_session_proof_origin("caller_asserted")
+        try:
+            ctx = DispatchContext(
+                bound_agent_id=AGENT_UUID,
+                identity_result=dict(existing_mw),
+            )
+            _, args, _ = await params_step.inject_identity(
+                "onboard", {"resume": True, "_middleware_identity_result": dict(existing_mw)}, ctx
+            )
+            assert "agent_id" not in args
+            assert _s13_freshness_gate(args) is None
+            assert args.get("force_new") is not True
+
+            # Archived existing binding must also pass so onboard() can reactivate it.
+            archived_args = {
+                "_middleware_identity_result": {**existing_mw, "archived": True}
+            }
+            assert _s13_freshness_gate(archived_args) is None
+        finally:
+            set_session_proof_origin(None)
+            reset_session_context(ctx_tok)
+            reset_session_signals(sig_tok)
+
+    # 2. Unbound header (resume_failed=True) or server_inferred binding without
+    #    a header session still gets lineage_declaration_required on bare onboard.
+    sig_tok = set_session_signals(
+        SessionSignals(transport="mcp", x_session_id="sess-unbound-1")
+    )
+    ctx_tok = set_session_context(session_key="sess-unbound-1")
+    set_session_proof_origin("caller_asserted")
+    try:
+        refusal = _s13_freshness_gate(
+            {"_middleware_identity_result": {"resume_failed": True, "error": "session_resolve_miss"}}
+        )
+        assert refusal is not None
+        assert json.loads(refusal[0].text)["status"] == "lineage_declaration_required"
+    finally:
+        set_session_proof_origin(None)
+        reset_session_context(ctx_tok)
+        reset_session_signals(sig_tok)
+
+    sig_tok = set_session_signals(_oauth_signals(oauth_client_id="oauth:shared-static"))
+    ctx_tok = set_session_context(session_key="oauth:shared-static", agent_id=OTHER_UUID)
+    set_session_proof_origin("server_inferred")
+    try:
+        refusal = _s13_freshness_gate({"_middleware_identity_result": dict(existing_mw)})
+        assert refusal is not None
+        assert json.loads(refusal[0].text)["status"] == "lineage_declaration_required"
+    finally:
+        set_session_proof_origin(None)
+        reset_session_context(ctx_tok)
+        reset_session_signals(sig_tok)
+
+    # 3. Existing X-Client-Id binding calling identity() / identity(name="X")
+    #    resumes instead of defaulting force_new=True and minting fresh.
+    sig_tok = set_session_signals(
+        SessionSignals(transport="mcp", x_client_id="client-header-1")
+    )
+    ctx_tok = set_session_context(session_key="client-header-1", agent_id=AGENT_UUID)
+    set_session_proof_origin("caller_asserted")
+    try:
+        captured: list[dict] = []
+
+        async def _fake_resolve(session_key, **kwargs):
+            captured.append({"session_key": session_key, **kwargs})
+            return dict(existing_mw)
+
+        with (
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                side_effect=_fake_resolve,
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers.set_agent_label",
+                AsyncMock(return_value=True),
+            ) as mock_rename,
+            patch(
+                "src.mcp_handlers.identity.handlers._label_write_allowed",
+                return_value=True,
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers._build_identity_diag_payload_for_request",
+                side_effect=lambda arguments, model_type, **kw: {
+                    "success": True,
+                    "agent_id": kw.get("agent_id"),
+                    "label": kw.get("label"),
+                    "uuid": kw.get("agent_uuid"),
+                },
+            ),
+        ):
+            res = await handle_identity_adapter(
+                {
+                    "name": "Renamed_XClient",
+                    "_middleware_identity_result": dict(existing_mw),
+                    "_middleware_identity_session_key": "client-header-1",
+                }
+            )
+            payload = json.loads(res[0].text)
+            assert payload["uuid"] == AGENT_UUID
+            assert payload["label"] == "Renamed_XClient"
+            assert not captured, "middleware-bound X-Client-Id should reuse existing identity without minting"
+            mock_rename.assert_awaited_once_with(
+                AGENT_UUID, "Renamed_XClient", session_key="client-header-1"
+            )
+    finally:
+        set_session_proof_origin(None)
+        reset_session_context(ctx_tok)
+        reset_session_signals(sig_tok)
+
+
+@pytest.mark.asyncio
+async def test_ensure_agent_persisted_collision_check_reads_substituted_key(monkeypatch):
+    """When ensure_agent_persisted substitutes bare oauth:* with the agent's own
+    stable session key, the post-create_session collision check must query that
+    substituted key — not the bare oauth:* key."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+
+    from src.mcp_handlers.identity import persistence
+    from src.mcp_handlers.identity.shared import make_client_session_id
+
+    own_key = make_client_session_id(AGENT_UUID)
+
+    def _make_db(get_session_mock):
+        db = AsyncMock()
+        db.init = AsyncMock()
+        db.get_identity = AsyncMock(
+            side_effect=[None, SimpleNamespace(identity_id=77, metadata={})]
+        )
+        db.get_agent = AsyncMock(return_value=None)
+        db.upsert_agent = AsyncMock()
+        db.upsert_identity = AsyncMock()
+        db.create_session = AsyncMock(return_value=False)
+        db.get_session = get_session_mock
+        return db
+
+    # Legacy bare oauth:* row belongs to OTHER_UUID, while own_key belongs to AGENT_UUID:
+    # querying own_key must NOT fire a false pg_session_collision.
+    async def _get_session_no_collision(sid):
+        if sid == "oauth:shared-static":
+            return SimpleNamespace(agent_id=OTHER_UUID)
+        if sid == own_key:
+            return SimpleNamespace(agent_id=AGENT_UUID)
+        return None
+
+    fake_db = _make_db(AsyncMock(side_effect=_get_session_no_collision))
+    fake_broadcaster = MagicMock()
+    fake_broadcaster.broadcast_event = AsyncMock()
+
+    with (
+        patch.object(persistence, "_redis_cache", False),
+        patch.object(persistence, "get_db", return_value=fake_db),
+        patch.object(persistence, "_broadcaster", return_value=fake_broadcaster),
+    ):
+        ok = await persistence.ensure_agent_persisted(AGENT_UUID, "oauth:shared-static")
+        assert ok is True
+        fake_db.create_session.assert_awaited_once()
+        assert fake_db.create_session.await_args.kwargs["session_id"] == own_key
+        fake_db.get_session.assert_awaited_once_with(own_key)
+        fake_broadcaster.broadcast_event.assert_not_awaited()
+
+    # Positive control: a real divergent row on the substituted key DOES broadcast.
+    fake_db2 = _make_db(AsyncMock(return_value=SimpleNamespace(agent_id=OTHER_UUID)))
+    fake_broadcaster2 = MagicMock()
+    fake_broadcaster2.broadcast_event = AsyncMock()
+
+    with (
+        patch.object(persistence, "_redis_cache", False),
+        patch.object(persistence, "get_db", return_value=fake_db2),
+        patch.object(persistence, "_broadcaster", return_value=fake_broadcaster2),
+    ):
+        ok2 = await persistence.ensure_agent_persisted(AGENT_UUID, "oauth:shared-static")
+        assert ok2 is True
+        fake_db2.get_session.assert_awaited_once_with(own_key)
+        fake_broadcaster2.broadcast_event.assert_awaited_once()
+        assert (
+            fake_broadcaster2.broadcast_event.await_args.kwargs["event_type"]
+            == "pg_session_collision"
+        )

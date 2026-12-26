@@ -1528,9 +1528,12 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # Mcp-Session-Id) can still resume and rename its bound agent through STEP 1.
     # Middleware-injected `agent_id` from a server_inferred sticky/fingerprint
     # binding does not count unless accompanied by an explicit header session.
+    _mw_res = arguments.get("_middleware_identity_result")
     _mw_bound_uuid = (
-        (arguments.get("_middleware_identity_result") or {}).get("agent_uuid")
-        if isinstance(arguments.get("_middleware_identity_result"), dict)
+        _mw_res.get("agent_uuid")
+        if isinstance(_mw_res, dict)
+        and not _mw_res.get("resume_failed")
+        and not _mw_res.get("created")
         else None
     )
     _has_proof_signal = bool(
@@ -1541,7 +1544,11 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
             arguments.get("agent_id")
             and (_proof_origin != "server_inferred" or _has_header_session)
         )
-        or (_has_header_session and (bool(arguments.get("name")) or bool(_mw_bound_uuid)))
+        or (
+            _mw_bound_uuid
+            and (_proof_origin == "caller_asserted" or _has_header_session)
+        )
+        or (_has_header_session and bool(arguments.get("name")))
     )
     # Coerced once, before the S13 default and like handle_identity_v2's
     # resolver call, so a string "false" is treated exactly as False here,
@@ -2388,12 +2395,42 @@ def _s13_freshness_gate(arguments: Dict[str, Any]):
         # unavailable, preserve the legacy caller-supplied interpretation.
         _client_session_id_caller_asserted = bool(arguments.get("client_session_id"))
 
+    _mw_res = arguments.get("_middleware_identity_result")
+    _mw_bound_uuid = (
+        _mw_res.get("agent_uuid")
+        if isinstance(_mw_res, dict)
+        and not _mw_res.get("resume_failed")
+        and not _mw_res.get("created")
+        else None
+    )
+    try:
+        from ..context import (
+            get_mcp_session_id,
+            get_session_proof_origin,
+            get_session_signals,
+        )
+        _proof_origin = get_session_proof_origin()
+        _signals = get_session_signals()
+        _has_header_session = bool(
+            (_signals and (_signals.x_session_id or _signals.mcp_session_id))
+            or get_mcp_session_id()
+        )
+    except Exception:
+        _proof_origin = None
+        _has_header_session = False
+
+    _has_transport_bound_session = bool(
+        _mw_bound_uuid
+        and (_proof_origin == "caller_asserted" or _has_header_session)
+    )
+
     _has_proof_signal = bool(
         arguments.get("continuity_token")
         or _client_session_id_caller_asserted
         or arguments.get("agent_uuid")
         or arguments.get("agent_id")
         or arguments.get("name")
+        or _has_transport_bound_session
     )
     _force_new_requested = coerce_bool(arguments.get("force_new"), default=False)
     if arguments.get("parent_agent_id") and not _force_new_requested:
