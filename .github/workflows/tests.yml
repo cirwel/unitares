@@ -789,6 +789,12 @@ jobs:
         PY
         unitares status
 
+    # Downloads the real search model once, as a new user's first start does.
+    - name: Search by meaning on that server, with the real model
+      run: >-
+        python scripts/ci/meaning_search_check.py
+        --url http://127.0.0.1:8767 --models /tmp/uni/server/models
+
     # Pinned like the one in docker-quickstart.yml, so that a plugin merge cannot
     # turn this job red on an unrelated PR.
     - name: Check out the governance plugin at a pinned commit
