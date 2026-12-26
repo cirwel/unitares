@@ -407,8 +407,8 @@ def host_switched_off(host_id: str) -> str | None:
 def host_family(host_id: str, environ: Mapping[str, str] | None = None) -> str | None:
     """A host's declared family, or its builtin default when the file did not load.
 
-    Family is descriptive in step 1: it changes no routing. On a load error the
-    builtin default is reported, since nothing reads it to decide anything yet.
+    This is for display (the registry's ``family`` field). Routing reads the
+    loaded config itself and refuses when the file did not load.
     """
     result = load(environ)
     config = result.config or default_config()
