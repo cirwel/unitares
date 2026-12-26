@@ -1096,7 +1096,7 @@ def test_same_family_join_matches_native_and_capped_records_without_rerunning(re
 
 @pytest.mark.parametrize("branch,body", [
     ("claude/fix", ""),
-    ("gemini/fix", "Model: claude-opus-5-5\nUNITARES agent: 9203c516-50c5-4ce1-aec5-765a030f0fda"),
+    ("agy/fix", "Model: claude-opus-5-5\nUNITARES agent: 9203c516-50c5-4ce1-aec5-765a030f0fda"),
 ])
 def test_second_family_runs_over_open_findings_without_hiding_them_and_labels_skips(
         repo, monkeypatch, capsys, branch, body):
@@ -1118,7 +1118,7 @@ def test_second_family_runs_over_open_findings_without_hiding_them_and_labels_sk
     monkeypatch.setattr(rg, "changed_paths", lambda *a: ["a.txt"])
     monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [])
     # This local repo has no origin. Ordinary review still knows the signed
-    # author even when the branch prefix identifies a different family.
+    # author when the branch prefix names no family.
     monkeypatch.setattr(rg, "gh_json", lambda *a: {
         "body": body, "head": {"sha": head, "ref": branch}, "base": {"ref": "master", "sha": base},
     })

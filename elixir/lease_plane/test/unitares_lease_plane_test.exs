@@ -8,6 +8,7 @@ defmodule UnitaresLeasePlaneTest do
 
   alias UnitaresLeasePlane.{
     AuditOutboxForwarder,
+    HandoffServer,
     LeaseHolder,
     LeaseSupervisor,
     Reaper,
@@ -605,6 +606,33 @@ defmodule UnitaresLeasePlaneTest do
 
     test "unknown handoff returns not_found" do
       assert {:error, :not_found} = UnitaresLeasePlane.handoff_accept(random_uuid())
+    end
+
+    test "a malformed recipient is refused at offer and pending offers survive", ctx do
+      assert {:ok, lease, :new} =
+               UnitaresLeasePlane.acquire_local_beam(local_beam_params(ctx.surface))
+
+      assert {:ok, good_id} =
+               UnitaresLeasePlane.handoff_offer(lease.lease_id, random_uuid(), 45)
+
+      server = Process.whereis(HandoffServer)
+
+      for bad <- ["not-a-uuid", "", "abcdefghijklmnop", String.duplicate("z", 36), <<0::128>>] do
+        assert {:error, :invalid_recipient} =
+                 UnitaresLeasePlane.handoff_offer(lease.lease_id, bad, 45)
+      end
+
+      assert Process.whereis(HandoffServer) == server
+      assert :ok = UnitaresLeasePlane.handoff_accept(good_id)
+    end
+
+    test "a malformed lease id is not_found at offer and does not stop the server" do
+      server = Process.whereis(HandoffServer)
+
+      assert {:error, :not_found} =
+               UnitaresLeasePlane.handoff_offer("not-a-uuid", random_uuid(), 45)
+
+      assert Process.whereis(HandoffServer) == server
     end
   end
 

@@ -31,7 +31,7 @@ The name `Plexus` emerged in Dispatch scratch planning while the canonical repo 
 | Name | Role | Canonical location |
 |---|---|---|
 | Plexus | Product/system boundary name for the narrow TTL coordination layer | This document |
-| Surface Lease Plane | Current UNITARES contract/RFC and implementation track for leases | [`surface-lease-plane-v0.md`](surface-lease-plane-v0.md) |
+| Surface Lease Plane | Current UNITARES contract for leases; open items are in [the RFC](surface-lease-plane-v0.md) | [`lease-plane-reference.md`](../../operations/lease-plane-reference.md) |
 | BEAM Coordination Kernel | Ontology/integration framing for the BEAM sidecar | [`../ontology/beam-coordination-kernel.md`](../../ontology/beam-coordination-kernel.md) |
 | UNITARES | Governance truth, identity, calibration, audit, dialectic, KG | Existing UNITARES governance stack |
 | KG | Durable semantic memory: sediment, not chatter | KG tools/schema; future KG scope artifact |
@@ -125,8 +125,8 @@ Manual Plexus Zero may use human-readable `repo://unitares/...` aliases in Disco
 | Manual Plexus Zero alias | Canonical service surface | Purpose | Notes |
 |---|---|---|---|
 | `repo://unitares/docs/proposals/active/plexus-scope.md` | `file://$HOME/projects/unitares/docs/proposals/active/plexus-scope.md` | Canonical Plexus boundary | This document; one holder at a time for edits |
-| `repo://unitares/docs/proposals/active/surface-lease-plane-v0.md` | `file://$HOME/projects/unitares/docs/proposals/active/surface-lease-plane-v0.md` | Lease-plane contract/RFC | Existing canonical implementation contract |
-| `repo://unitares/docs/proposals/active/surface-lease-plane-phase-a-plan.md` | `file://$HOME/projects/unitares/docs/proposals/active/surface-lease-plane-phase-a-plan.md` | Phase A staging plan | Implementation sequencing |
+| `repo://unitares/docs/proposals/active/surface-lease-plane-v0.md` | `file://$HOME/projects/unitares/docs/proposals/active/surface-lease-plane-v0.md` | Lease-plane RFC | Open items and section map |
+| `repo://unitares/docs/proposals/active/surface-lease-plane-phase-a-plan.md` | `file://$HOME/projects/unitares/docs/proposals/active/surface-lease-plane-phase-a-plan.md` | Phase A staging plan | Pointer to the completed build log |
 | `repo://unitares/docs/ontology/beam-coordination-kernel.md` | `file://$HOME/projects/unitares/docs/ontology/beam-coordination-kernel.md` | Ontology/integration framing | BEAM sidecar role and non-goals |
 | `repo://unitares/src/lease_plane/<file>` | `file://$HOME/projects/unitares/src/lease_plane/<file>` | Python client/advisory contract | Choose the exact file before acquiring |
 | `repo://unitares/elixir/lease_plane/<file>` | `file://$HOME/projects/unitares/elixir/lease_plane/<file>` | BEAM implementation | Choose the exact file before acquiring |
