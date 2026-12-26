@@ -2200,6 +2200,9 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
         row = sessions.get(session_id)
         if row and row.identity_id == identity_id and row.is_active:
             row.client_info["bind_ip_ua"] = bind_ip_ua
+            row.client_info["bind_ip_ua_at"] = (
+                datetime.now(timezone.utc) + timedelta(seconds=5)
+            ).isoformat()
             return True
         return False
 
@@ -2359,12 +2362,35 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
             assert rebound["agent_uuid"] == claude_uuid
             assert sessions["oauth:shared-static"].client_info["bind_ip_ua"] == "160.79.106.117:cccccc"
 
-            # Subsequent PATH 2 resume (no token, Redis empty) under UA v2 now succeeds.
+            # Subsequent PATH 2 resume (no token, Redis empty) under UA v2 succeeds
+            # EVEN IF a stale v1 mirror row still exists (mirror write failed or
+            # shadow mirroring was later disabled), because client_info.bind_ip_ua_at
+            # is fresher than mirror.bound_at.
+            fake_db.get_session_binding = AsyncMock(
+                return_value={
+                    "agent_uuid": claude_uuid,
+                    "bind_ip_ua": "160.79.106.117:aaaaaa",
+                    "bound_at": datetime.now(timezone.utc) - timedelta(minutes=5),
+                }
+            )
             resumed_v2 = await resolution.resolve_session_identity(
                 "oauth:shared-static", resume=True, persist=False
             )
             assert resumed_v2.get("resume_failed") is not True
             assert resumed_v2["agent_uuid"] == claude_uuid
+
+            # Conversely, when a mirror row is strictly newer than client_info
+            # (e.g. a later mirror write succeeded after a failed client_info
+            # refresh), PATH 2 selects the fresher mirror fingerprint.
+            assert (
+                resolution._select_freshest_oauth_bind_fp(
+                    "160.79.106.117:aaaaaa",
+                    datetime.now(timezone.utc) - timedelta(minutes=5),
+                    "160.79.106.117:cccccc",
+                    datetime.now(timezone.utc),
+                )
+                == "160.79.106.117:cccccc"
+            )
     finally:
         _session_identities.pop("oauth:shared-static", None)
         reset_session_signals(sig_claude_v2)

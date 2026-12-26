@@ -828,8 +828,8 @@ def attach_oauth_bind_ip_ua(
     when persisting or rebinding a bare ``oauth:<client_id>`` row (non-strict
     deployments).
 
-    PATH 2 reads this directly off ``SessionRecord.client_info`` (when the
-    fresher ``core.session_bindings`` mirror has no matching entry), so
+    PATH 2 selects the fresher timestamped fingerprint between
+    ``SessionRecord.client_info`` and the ``core.session_bindings`` mirror, so
     cross-UA OAuth hijack rejection works for newly persisted and proven-rebound
     rows even when Redis is evicted and ``UNITARES_SESSION_MIRROR_SHADOW`` is
     disabled. Pre-existing rows created before this change carry no
@@ -837,11 +837,13 @@ def attach_oauth_bind_ip_ua(
     """
     if isinstance(session_id, str) and session_id.startswith("oauth:"):
         try:
+            from datetime import datetime, timezone
             from ..context import get_session_signals
             signals = get_session_signals()
             bind_fp = getattr(signals, "ip_ua_fingerprint", None) if signals else None
             if bind_fp and "bind_ip_ua" not in client_info:
                 client_info["bind_ip_ua"] = bind_fp
+                client_info["bind_ip_ua_at"] = datetime.now(timezone.utc).isoformat()
         except Exception:
             pass
     return client_info

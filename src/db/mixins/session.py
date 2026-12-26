@@ -61,14 +61,18 @@ class SessionMixin:
         identity_id: int,
         bind_ip_ua: str,
     ) -> bool:
-        """Refresh ``client_info.bind_ip_ua`` on an active same-identity session row."""
+        """Refresh ``client_info.bind_ip_ua`` (and its UTC timestamp) on an
+        active same-identity session row."""
         async with self.acquire() as conn:
             try:
                 result = await conn.execute(
                     """
                     UPDATE core.sessions
                     SET client_info = COALESCE(client_info, '{}'::jsonb)
-                        || jsonb_build_object('bind_ip_ua', $3::text)
+                        || jsonb_build_object(
+                            'bind_ip_ua', $3::text,
+                            'bind_ip_ua_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"')
+                        )
                     WHERE session_id = $1
                       AND identity_id = $2
                       AND is_active = TRUE

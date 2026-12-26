@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-26T06:00:55Z",
+  "verified_at": "2026-12-26T06:05:31Z",
   "verified_date": "2026-12-26",
-  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, client_info bind_ip_ua refresh, fail-closed PG mint/lazy guards, and admin pre_onboard claims)",
+  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, timestamped bind_ip_ua selection, fail-closed PG guards, and admin pre_onboard claims)",
   "source_digests": {
     "unitares/commands/closeout.md": "0055db80330890ec",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "3fa7fe00b64234c8",

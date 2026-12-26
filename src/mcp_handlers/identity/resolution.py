@@ -9,7 +9,7 @@ cosmetic label, not an identity key.
 from __future__ import annotations
 
 from typing import Optional, Dict, Any
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import uuid
 import re
 import time
@@ -645,6 +645,40 @@ from .session import (
     maybe_refresh_oauth_bind_ip_ua,
     oauth_bare_key_disallowed,
 )
+
+
+def _parse_utc_timestamp(value: Any) -> Optional[datetime]:
+    """Normalize a datetime or ISO-8601 string to timezone-aware UTC, or None."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+    return None
+
+
+def _select_freshest_oauth_bind_fp(
+    session_fp: Optional[str],
+    session_ts: Any,
+    mirror_fp: Optional[str],
+    mirror_ts: Any,
+) -> Optional[str]:
+    """Pick the fresher durable OAuth bind fingerprint between
+    ``core.sessions.client_info`` and the ``core.session_bindings`` mirror."""
+    if not session_fp:
+        return mirror_fp
+    if not mirror_fp or mirror_fp == session_fp:
+        return session_fp
+    s_dt = _parse_utc_timestamp(session_ts)
+    m_dt = _parse_utc_timestamp(mirror_ts)
+    if m_dt is not None and s_dt is not None:
+        return mirror_fp if m_dt > s_dt else session_fp
+    if m_dt is not None and s_dt is None:
+        return mirror_fp
+    return session_fp
 
 
 def _pg_session_is_resumable(session: Any) -> bool:
@@ -1692,20 +1726,29 @@ async def resolve_session_identity(
                     return _sub_reject
 
                 if session_key.startswith("oauth:"):
-                    _pg_bind_fp = None
+                    _session_info = getattr(session, "client_info", None)
+                    _session_fp = (
+                        _session_info.get("bind_ip_ua")
+                        if isinstance(_session_info, dict)
+                        else None
+                    )
+                    _session_ts = (
+                        _session_info.get("bind_ip_ua_at")
+                        if isinstance(_session_info, dict)
+                        else None
+                    ) or getattr(session, "created_at", None)
+                    _mirror_fp = None
+                    _mirror_ts = None
                     try:
                         _pg_binding = await db.get_session_binding(session_key)
                         if _pg_binding and str(_pg_binding.get("agent_uuid")) == agent_uuid:
-                            _pg_bind_fp = _pg_binding.get("bind_ip_ua")
+                            _mirror_fp = _pg_binding.get("bind_ip_ua")
+                            _mirror_ts = _pg_binding.get("bound_at")
                     except Exception as _mb_err:
                         logger.debug(f"[PATH2_PG_BINDING] mirror lookup skipped: {_mb_err}")
-                    if not _pg_bind_fp:
-                        _session_info = getattr(session, "client_info", None)
-                        _pg_bind_fp = (
-                            _session_info.get("bind_ip_ua")
-                            if isinstance(_session_info, dict)
-                            else None
-                        )
+                    _pg_bind_fp = _select_freshest_oauth_bind_fp(
+                        _session_fp, _session_ts, _mirror_fp, _mirror_ts
+                    )
                     if _pg_bind_fp and await _fingerprint_hijack_check(
                         session_key, _pg_bind_fp, agent_uuid,
                         path_label="path2_pg_session",
