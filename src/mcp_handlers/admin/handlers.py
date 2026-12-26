@@ -1023,8 +1023,11 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
     tools_available = len(getattr(_handlers, 'TOOL_HANDLERS', {})) > 0
     
     # Get current session identity if available (never report a server-inferred
-    # binding as this caller's bound session).
-    session_bound = False
+    # binding as this caller's bound session, and never probe shared
+    # connection/client headers that #945 declined to bind).
+    session_bound: Optional[bool] = False
+    binding_status = "unbound"
+    binding_note: Optional[str] = None
     resolved_agent_id = None
     resolved_uuid = None
     try:
@@ -1036,54 +1039,55 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
         context_id = get_context_agent_id()
         if context_id and get_session_proof_origin() != "server_inferred":
             session_bound = True
+            binding_status = "bound"
             resolved_uuid = context_id
+            if context_id in mcp_server.agent_metadata:
+                meta = mcp_server.agent_metadata[context_id]
+                resolved_agent_id = getattr(meta, 'structured_id', None) or getattr(meta, 'label', None)
         elif context_id is None:
-            # As a pre_onboard read, the #945 middleware short-circuit skips
-            # resolution for connection/client-scoped caller_asserted headers
-            # (Mcp-Session-Id, X-Client-Id) so unbound subagents stay unbound.
-            # Probe ONLY those caller-asserted headers read-only (never oauth:*
-            # or IP:UA pins, and without mutating context or sticky cache) so
-            # already-bound MCP/X-Client-Id connections report session_bound=True.
+            # #945 skips pre_onboard resolution for connection/client-scoped
+            # headers (Mcp-Session-Id is shared with subagents; X-Client-Id is
+            # client-wide). Report that binding was not checked rather than
+            # claiming session_bound=False (which misleads a bound caller) or
+            # probing the shared header (which would leak a parent binding to
+            # an unbound subagent and refresh session TTLs).
             signals = get_session_signals()
             if signals and (signals.mcp_session_id or signals.x_client_id):
-                from ..identity import resolve_session_identity
-                from ..identity.session import derive_session_key_with_source
-
-                derived_key, derived_source = await derive_session_key_with_source(
-                    signals, arguments, stamp=False
-                )
-                if derived_source in ("mcp_session_id", "x_client_id"):
-                    probe = await resolve_session_identity(
-                        derived_key, persist=False, resume=True
+                from ..identity.credential_issuance import is_inferred_session_key
+                _has_shared_hdr = bool(
+                    signals.mcp_session_id
+                    or (
+                        signals.x_client_id
+                        and not is_inferred_session_key(str(signals.x_client_id).strip())
                     )
-                    if (
-                        isinstance(probe, dict)
-                        and probe.get("agent_uuid")
-                        and not probe.get("resume_failed")
-                        and not probe.get("created")
-                    ):
-                        session_bound = True
-                        resolved_uuid = probe["agent_uuid"]
-                        resolved_agent_id = probe.get("agent_id") or probe.get("label")
-        if resolved_uuid and not resolved_agent_id and resolved_uuid in mcp_server.agent_metadata:
-            meta = mcp_server.agent_metadata[resolved_uuid]
-            resolved_agent_id = getattr(meta, 'structured_id', None) or getattr(meta, 'label', None)
+                )
+                if _has_shared_hdr:
+                    session_bound = None
+                    binding_status = "unchecked_without_session_proof"
+                    binding_note = (
+                        "Connection/client headers are not resolved on pre_onboard reads; "
+                        "pass client_session_id (or X-Session-ID) to verify this process's binding."
+                    )
     except Exception:
         pass
     
     status = "connected" if (server_available and tools_available) else "disconnected"
     
-    return success_response({
+    payload: Dict[str, Any] = {
         "status": status,
         "server_available": server_available,
         "tools_available": tools_available,
         "transport": transport,
         "session_bound": session_bound,
+        "binding_status": binding_status,
         "resolved_agent_id": resolved_agent_id,
         "resolved_uuid": (resolved_uuid[:8] + "...") if resolved_uuid else None,
         "message": "✅ Tools Connected" if status == "connected" else "❌ Tools Not Available",
         "recommendation": "You can use MCP tools" if status == "connected" else "Check MCP server connection and configuration"
-    }, arguments=arguments)
+    }
+    if binding_note:
+        payload["binding_note"] = binding_note
+    return success_response(payload, arguments=arguments)
 
 # REMOVED: quick_start - deprecated Dec 2025, identity auto-binds on first tool call
 # Mint with start_session(force_new=true); set a display name with

@@ -259,9 +259,11 @@ class TestStickyResolveIdentity:
 
                         _, _, out_ctx = result
                         assert out_ctx.bound_agent_id is None
+                        assert out_ctx.session_key == "sk-derived"
                         assert out_ctx.context_token == "tok"
                         mock_set_ctx.assert_called_once()
-                        mock_derive.assert_not_awaited()
+                        mock_derive.assert_awaited_once()
+                        assert mock_derive.await_args.kwargs.get("stamp") is False
                         mock_resolve.assert_not_awaited()
                         # Old cache entry must be invalidated and not re-populated
                         assert "sticky:192.168.1.1:abc" not in _transport_identity_cache

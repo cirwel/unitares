@@ -1336,20 +1336,53 @@ async def test_start_session_force_new_skips_middleware_resume_and_initializes_c
                 "sticky:127.0.0.1:abcdef:mcp-sticky-1", OTHER_UUID, "mcp:mcp-sticky-1", "redis"
             )
             mock_resolve = AsyncMock()
-            mock_derive = AsyncMock()
-            with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", mock_resolve), \
-                 patch("src.mcp_handlers.identity.handlers.derive_session_key", mock_derive):
+            with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", mock_resolve):
                 _, _, ctx = await identity_step.resolve_identity(tool, dict(args), DispatchContext())
             try:
                 assert ctx.bound_agent_id is None, (tool, args)
+                assert ctx.session_key == "mcp:mcp-sticky-1", (tool, args)
                 assert "sticky:127.0.0.1:abcdef:mcp-sticky-1" not in identity_step._transport_identity_cache
                 mock_resolve.assert_not_awaited()
-                mock_derive.assert_not_awaited()
                 # Context must be initialized so handler update_context_agent_id works.
                 update_context_agent_id(AGENT_UUID)
                 assert get_context_agent_id() == AGENT_UUID
             finally:
                 reset_session_context(ctx.context_token)
+
+        # Follow-up parity on a reused Mcp-Session-Id connection already bound
+        # to OTHER_UUID: after start_session(force_new=True) mints AGENT_UUID,
+        # post-handler sticky rebind stores session_key="mcp:mcp-sticky-1" (not
+        # make_client_session_id(AGENT_UUID)), so a follow-up bare identity()
+        # matches _middleware_identity_for_session and returns AGENT_UUID, not OTHER_UUID.
+        from src.mcp_handlers.identity.handlers import _middleware_identity_for_session
+
+        mock_resolve = AsyncMock()
+        with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", mock_resolve):
+            _, _, ctx = await identity_step.resolve_identity(
+                "start_session", {"force_new": True}, DispatchContext()
+            )
+            try:
+                update_context_agent_id(AGENT_UUID)
+                identity_step.update_transport_binding(
+                    ctx._transport_key,
+                    AGENT_UUID,
+                    ctx.session_key,
+                    "post_handler:start_session",
+                    original_session_source="mcp_session_id",
+                )
+            finally:
+                reset_session_context(ctx.context_token)
+
+            _, id_args, id_ctx = await identity_step.resolve_identity(
+                "identity", {}, DispatchContext()
+            )
+            try:
+                assert id_ctx.bound_agent_id == AGENT_UUID
+                mw = _middleware_identity_for_session(id_args, "mcp:mcp-sticky-1")
+                assert mw is not None
+                assert mw["agent_uuid"] == AGENT_UUID
+            finally:
+                reset_session_context(id_ctx.context_token)
     finally:
         identity_step._transport_identity_cache.clear()
         reset_session_signals(sig_tok)
@@ -1956,65 +1989,88 @@ async def test_header_bound_onboard_resume_false_mints_fresh_end_to_end(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_admin_connections_reports_bound_mcp_and_x_client_id_through_middleware(
+async def test_admin_connections_reports_unchecked_for_shared_headers_and_bound_with_proof(
     monkeypatch,
 ):
     """Through #945 middleware short-circuit, admin(action='connections') must
-    report session_bound=True for an already-bound Mcp-Session-Id or X-Client-Id
-    connection while staying unbound (session_bound=False) for an unbound
-    connection or bare OAuth caller."""
+    NEVER probe shared Mcp-Session-Id/X-Client-Id headers (which would leak a
+    parent binding to an unbound subagent and refresh TTLs) — instead it reports
+    session_bound=None + binding_status='unchecked_without_session_proof' when a
+    shared header is present without per-process proof, session_bound=False for
+    bare OAuth/anonymous callers, and session_bound=True when X-Session-ID or
+    client_session_id proves the session."""
     monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
 
     from src.mcp_handlers.admin.handlers import handle_get_connection_status
-    import uuid
     from src.mcp_handlers.context import reset_session_context
     from src.mcp_handlers.middleware import DispatchContext, identity_step
 
-    bound_record = {
-        "agent_uuid": AGENT_UUID,
-        "agent_id": "Claude_20261225",
-        "label": "BoundMCP",
-        "created": False,
-        "persisted": True,
-        "source": "postgres",
-    }
-
-    for sig_kwargs, expected_key in (
-        ({"mcp_session_id": "mcp-conn-1"}, "mcp:mcp-conn-1"),
-        ({"x_client_id": "client-conn-1"}, "client-conn-1"),
+    # 1. Shared connection/client headers without session proof: no resolver call,
+    #    reports session_bound=None and binding_status='unchecked_without_session_proof'.
+    for sig_kwargs in (
+        {"mcp_session_id": "mcp-conn-1"},
+        {"x_client_id": "client-conn-1"},
     ):
         sig_tok = set_session_signals(SessionSignals(transport="mcp", **sig_kwargs))
         ctx = None
         try:
-            mock_resolve = AsyncMock(return_value=dict(bound_record))
-            with patch(
-                "src.mcp_handlers.identity.resolve_session_identity",
-                mock_resolve,
+            mock_resolve = AsyncMock(
+                side_effect=AssertionError("must not probe shared header on pre_onboard read")
+            )
+            with (
+                patch("src.mcp_handlers.identity.resolve_session_identity", mock_resolve),
+                patch("src.mcp_handlers.identity.handlers.resolve_session_identity", mock_resolve),
             ):
                 _, args, ctx = await identity_step.resolve_identity(
                     "admin", {"action": "connections"}, DispatchContext()
                 )
-                assert ctx.bound_agent_id is None  # #945 short-circuit stayed unbound
+                assert ctx.bound_agent_id is None
                 res = await handle_get_connection_status(args)
             payload = json.loads(res[0].text)
-            assert payload["session_bound"] is True, sig_kwargs
-            assert payload["resolved_uuid"] == f"{AGENT_UUID[:8]}..."
-            assert payload["resolved_agent_id"] == "Claude_20261225"
-            mock_resolve.assert_awaited_once_with(expected_key, persist=False, resume=True)
-
-            # Unbound Mcp-Session-Id / X-Client-Id returns session_bound=False without refusing.
-            miss_resolve = AsyncMock(
-                return_value={"resume_failed": True, "error": "session_resolve_miss"}
-            )
-            with patch(
-                "src.mcp_handlers.identity.resolve_session_identity",
-                miss_resolve,
-            ):
-                res_miss = await handle_get_connection_status({})
-            payload_miss = json.loads(res_miss[0].text)
-            assert payload_miss["session_bound"] is False, sig_kwargs
-            assert payload_miss["resolved_uuid"] is None
+            assert payload["session_bound"] is None, sig_kwargs
+            assert payload["binding_status"] == "unchecked_without_session_proof", sig_kwargs
+            assert payload["resolved_uuid"] is None
+            assert "client_session_id" in payload["binding_note"]
+            mock_resolve.assert_not_awaited()
         finally:
             if ctx is not None and ctx.context_token is not None:
                 reset_session_context(ctx.context_token)
             reset_session_signals(sig_tok)
+
+    # 2. Per-process X-Session-ID proof resolves cleanly and reports session_bound=True.
+    sig_tok = set_session_signals(
+        SessionSignals(transport="mcp", x_session_id="sess-conn-proven-1")
+    )
+    ctx = None
+    try:
+        bound_record = {
+            "agent_uuid": AGENT_UUID,
+            "agent_id": "Claude_20261225",
+            "label": "BoundConn",
+            "created": False,
+            "persisted": True,
+            "source": "postgres",
+        }
+        with (
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                AsyncMock(return_value=dict(bound_record)),
+            ),
+            patch(
+                "src.db.get_db",
+                return_value=SimpleNamespace(update_session_activity=AsyncMock()),
+            ),
+        ):
+            _, args, ctx = await identity_step.resolve_identity(
+                "admin", {"action": "connections"}, DispatchContext()
+            )
+            assert ctx.bound_agent_id == AGENT_UUID
+            res = await handle_get_connection_status(args)
+        payload = json.loads(res[0].text)
+        assert payload["session_bound"] is True
+        assert payload["binding_status"] == "bound"
+        assert payload["resolved_uuid"] == f"{AGENT_UUID[:8]}..."
+    finally:
+        if ctx is not None and ctx.context_token is not None:
+            reset_session_context(ctx.context_token)
+        reset_session_signals(sig_tok)

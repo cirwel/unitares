@@ -749,15 +749,24 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
 
     if _skip_lifecycle_preresolve:
         from ..context import set_session_context
+        # Derive the transport session key with stamp=False so the post-handler
+        # sticky-binding writeback records the same transport key (e.g. mcp:M)
+        # that a follow-up bare identity()/start_session() derives, without
+        # mutating provenance contextvars, sliding pin TTLs, or resuming a prior
+        # identity through resolve_session_identity.
+        _transport_session_key = (
+            client_session_id
+            or await derive_session_key(signals, arguments, stamp=False)
+        )
         client_hint = arguments.get("client_hint") if arguments else None
         context_token = set_session_context(
-            session_key=client_session_id,
+            session_key=_transport_session_key,
             client_session_id=client_session_id,
             agent_id=None,
             client_hint=client_hint,
             identity_result=None,
         )
-        ctx.session_key = client_session_id
+        ctx.session_key = _transport_session_key
         ctx.client_session_id = client_session_id
         ctx.bound_agent_id = None
         ctx.context_token = context_token
@@ -766,7 +775,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         ctx._transport_key = transport_key
         _attach_middleware_identity(
             arguments,
-            session_key=client_session_id,
+            session_key=_transport_session_key,
             identity_result=None,
         )
         return name, arguments, ctx

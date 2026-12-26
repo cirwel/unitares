@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "knowledge-graph",
-  "verified_at": "2026-12-26T05:35:10Z",
+  "verified_at": "2026-12-26T05:40:45Z",
   "verified_date": "2026-12-26",
-  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, envelope UUID suppression, header-bound onboard/identity resume, and admin pre_onboard claims)",
+  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, envelope UUID suppression, sticky transport key preservation, and admin pre_onboard claims)",
   "source_digests": {
     "unitares/db/postgres/migrations/074_knowledge_change_notices.sql": "af3d714755d077d4",
     "unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql": "5ca440873e255e47",
@@ -33,7 +33,7 @@
     "unitares/src/storage/knowledge_graph_age.py": "5e25ced36d0cf31c",
     "unitares/src/storage/knowledge_graph_age_search.py": "93588e965e6b72e9",
     "unitares/src/storage/knowledge_graph_postgres.py": "a9aad21129ac7f64",
-    "unitares/src/tool_descriptions.json": "d78a4e379bf2a061"
+    "unitares/src/tool_descriptions.json": "e9d17e2b6ea6ac41"
   },
   "skill_digest": "ea0feddbe3808ea6",
   "superseded_digests": {
