@@ -87,7 +87,7 @@ EXPLICIT_TARGET_CALLS = _EXPLICIT_TARGET_CALLS
 # would turn a session binding into an explicit outer agent_id argument.
 _SELF_RESOLVING_IDENTITY_CALLS = call_set(
     "inject_identity.self_resolving",
-    tools={"bind_session", "use_tool"},
+    tools={"bind_session", "use_tool", "onboard", "identity"},
 )
 SELF_RESOLVING_IDENTITY_CALLS = _SELF_RESOLVING_IDENTITY_CALLS
 
@@ -114,6 +114,7 @@ _VALIDATION_CONTEXT_KEYS = frozenset({
     "_core_agent_row_status",
     "_mangled_s22_recovery_warnings",
     "_param_coercions",
+    "_agent_uuid",
     ALIAS_RESPONSE_MODE_KEY,
 })
 
@@ -429,6 +430,8 @@ async def inject_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                     and not _EXPLICIT_TARGET_CALLS.matches(name, arguments)
                 ):
                     arguments["agent_id"] = bound_id
+                    from ..context import mark_agent_id_middleware_injected
+                    mark_agent_id_middleware_injected(True)
                     logger.debug(f"Injected session-bound agent_id: {bound_id}")
             elif provided_id != bound_id:
                 # Prevent impersonation
