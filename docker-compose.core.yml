@@ -27,8 +27,8 @@
 #   checkpoint and returns a receipt with no verdict, risk or policy action;
 #   no EISV state is computed or stored, and EISV-only tools say the assessor
 #   is off. Identity, findings, review, outcomes and export work. Prediction
-#   ids are kept in process memory, so one minted before a restart no longer
-#   binds an outcome after it.
+#   ids are stored in PostgreSQL (core.tactical_predictions) and still bind an
+#   outcome after a restart within their TTL.
 #
 # Residents, orchestrated review, governed spawn, the GitHub observer, the
 # Discord bridge, dashboard extensions and route packs are off by default in
