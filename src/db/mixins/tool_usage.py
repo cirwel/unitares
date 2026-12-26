@@ -227,6 +227,38 @@ class ToolUsageMixin:
             )
             return None
 
+    async def has_outcome_prediction_binding(
+        self,
+        *,
+        agent_id: str,
+        prediction_id: str,
+    ) -> bool:
+        """Return True if an authoritative binding row still exists for (agent_id, prediction_id)."""
+        if not agent_id or not prediction_id:
+            return False
+        async with self.acquire() as conn:
+            try:
+                return bool(
+                    await conn.fetchval(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM audit.outcome_prediction_bindings
+                            WHERE agent_id = $1 AND prediction_id = $2
+                        )
+                        """,
+                        str(agent_id),
+                        str(prediction_id),
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    "has_outcome_prediction_binding failed for %s/%s: %s",
+                    agent_id,
+                    prediction_id,
+                    exc,
+                )
+                raise
+
     async def record_bound_outcome_event(
         self,
         *,
