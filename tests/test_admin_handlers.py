@@ -76,6 +76,7 @@ def patch_context_agent_id():
 # handle_get_server_info
 # ============================================================================
 
+@pytest.mark.usefixtures("resolved_diagnostic_reader")
 class TestGetServerInfo:
 
     @pytest.mark.asyncio
@@ -173,7 +174,7 @@ class TestGetConnectionStatus:
 
         with patch("src.mcp_handlers.admin.handlers.mcp_server", mock_server), \
              patch("src.mcp_handlers.TOOL_HANDLERS", {"tool1": None}), \
-             patch("src.mcp_handlers.context.get_context_agent_id", return_value="uuid-123"):
+             patch("src.mcp_handlers.context.get_context_resolved_agent_id", return_value="uuid-123"):
             from src.mcp_handlers.admin.handlers import handle_get_connection_status
             result = await handle_get_connection_status({})
 
@@ -2568,6 +2569,7 @@ class TestListTools:
 # handle_get_server_info - psutil edge cases
 # ============================================================================
 
+@pytest.mark.usefixtures("resolved_diagnostic_reader")
 class TestGetServerInfoPsutil:
 
     @pytest.mark.asyncio
@@ -3336,7 +3338,7 @@ class TestGetConnectionStatusAdditional:
 
         with patch("src.mcp_handlers.admin.handlers.mcp_server", mock_server), \
              patch("src.mcp_handlers.TOOL_HANDLERS", {"tool1": None}), \
-             patch("src.mcp_handlers.context.get_context_agent_id", return_value="uuid-xyz"):
+             patch("src.mcp_handlers.context.get_context_resolved_agent_id", return_value="uuid-xyz"):
             from src.mcp_handlers.admin.handlers import handle_get_connection_status
             result = await handle_get_connection_status({})
 
