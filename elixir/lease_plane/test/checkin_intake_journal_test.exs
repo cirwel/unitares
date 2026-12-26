@@ -1074,8 +1074,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     j = start(dir)
     check.(j)
 
-    # A parked id is still known: the same item is a duplicate, not new.
-    assert {:ok, :duplicate, 2} = Journal.append(j, item(2))
+    # A parked id is still known: other content under it is a conflict.
+    assert {:error, :id_conflict} = Journal.append(j, %{item(2) | digest: "other"})
 
     # Resolving one with a final outcome lets its payload go.
     :ok = Journal.settle(j, "id-2", {:delivered, "found-later"})
@@ -1257,6 +1257,52 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
                })
 
       GenServer.stop(journal)
+    end
+  end
+
+  describe "a parked item sent again" do
+    defp report(id, payload),
+      do: %{id: id, key: "k", queue_key: "q", digest: "d", payload: payload}
+
+    test "arrives again with the new payload, through a kill and compaction", %{dir: dir} do
+      j = start(dir)
+      {:ok, 1} = Journal.append(j, report("a", "old"))
+      {:ok, 2} = Journal.append(j, report("b", "other"))
+      [%{received_at: first} | _] = Journal.pending(j)
+      :ok = Journal.settle(j, "a", {:parked, "identity_required"})
+
+      assert {:ok, :resubmitted, 3} = Journal.append(j, report("a", "new"))
+      # Pending once more, so the same again is an ordinary duplicate.
+      assert {:ok, :duplicate, 3} = Journal.append(j, report("a", "newer"))
+      assert %{pending: 2, parked: 0, replaced_held: 1} = Journal.stats(j)
+
+      held = fn j -> Enum.map(Journal.pending(j), &{&1.id, &1.ordinal, &1.payload}) end
+      expected = [{"b", 2, "other"}, {"a", 3, "new"}]
+      assert held.(j) == expected
+      kill(j)
+
+      j = start(dir)
+      assert held.(j) == expected
+      assert List.last(Journal.pending(j)).received_at == first
+      assert %{parked: 0, replaced_held: 1, integrity: :ok} = Journal.stats(j)
+      :ok = Journal.compact(j)
+      assert %{replaced_held: 0, pending: 2} = Journal.stats(j)
+      stop(j)
+
+      j = start(dir)
+      assert held.(j) == expected
+      # A late settlement of the arrival it replaced does not touch it.
+      assert {:error, :superseded} = Journal.settle(j, %{id: "a", ordinal: 1}, {:refused, "x"})
+      assert :ok = Journal.settle(j, %{id: "a", ordinal: 3}, {:delivered, "cp"})
+      assert {:ok, :duplicate, 3} = Journal.append(j, report("a", "newest"))
+    end
+
+    test "with other content is still a conflict", %{dir: dir} do
+      j = start(dir)
+      {:ok, 1} = Journal.append(j, report("a", "old"))
+      :ok = Journal.settle(j, "a", {:parked, "x"})
+      assert {:error, :id_conflict} = Journal.append(j, %{report("a", "new") | digest: "e"})
+      assert %{parked: 1, pending: 0} = Journal.stats(j)
     end
   end
 end

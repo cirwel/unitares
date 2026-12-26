@@ -1,0 +1,1 @@
+- **docs / ci:** Updated the merge-queue section of `docs/operations/github-workflow-conventions.md` and the missing-check notice in `scripts/ops/pr-babysitter.sh` (with tests) to reflect `.github/workflows/codeql.yml` (advanced setup) now that CodeQL default setup is off.
