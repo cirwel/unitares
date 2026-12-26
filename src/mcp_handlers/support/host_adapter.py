@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import re
 import json
 import math
 import os
@@ -692,7 +693,9 @@ def extract_cli_result(
     payload = _parse_json_output(raw)
     if payload is None:
         return _extract_text(output_lines, family=family), {
+            "model_used": None,
             "models_used": [],
+            "model_reporting_status": "unavailable_from_unparseable_claude_output",
             "warnings": ["Claude CLI output was not a parseable JSON envelope"],
         }
 
@@ -725,6 +728,11 @@ def extract_cli_result(
     return text, {
         "model_used": models_used[0] if len(models_used) == 1 else None,
         "models_used": models_used,
+        "model_reporting_status": (
+            "reported_by_claude_json"
+            if models_used
+            else "unavailable_from_claude_json"
+        ),
         "provider_usage": usage,
         "provider_model_usage": model_usage,
         "tokens_used": tokens_used,
@@ -864,6 +872,137 @@ def _raw_spawn_spec(
     return spec
 
 
+_COARSE_FAMILY_ALIASES = frozenset({"opus", "sonnet", "haiku", "fable", "default"})
+_DATED_MODEL_SUFFIX_RE = re.compile(r"^(?P<stem>.+)-\d{8}$")
+_BRACKET_SUFFIX_RE = re.compile(r"\[[^\]]+\]$")
+
+
+def _strip_model_context_bracket(token: str) -> str:
+    """Strip optional CLI context-window suffixes such as ``[1m]``."""
+    return _BRACKET_SUFFIX_RE.sub("", token.strip().lower())
+
+
+def _compare_requested_and_served_model(requested: str, served: str) -> str:
+    """Classify relationship between a requested model token and one served ID.
+
+    Returns ``"exact"`` (including context-window bracket suffixes like ``[1m]``
+    and a dated snapshot serving an undated stem or vice versa; two *different*
+    explicit 8-digit snapshots remain ``"mismatch"``), ``"alias_resolved"``
+    (when a coarse CLI alias such as ``"opus"``, ``"sonnet"``, ``"haiku"``, or
+    ``"fable"`` resolved to a matching family model, without claiming exact
+    version parity), or ``"mismatch"``.
+    """
+    req_low = _strip_model_context_bracket(requested)
+    srv_low = _strip_model_context_bracket(served)
+    if req_low == srv_low:
+        return "exact"
+    req_dated = _DATED_MODEL_SUFFIX_RE.match(req_low)
+    srv_dated = _DATED_MODEL_SUFFIX_RE.match(srv_low)
+    if bool(req_dated) != bool(srv_dated):
+        req_stem = req_dated.group("stem") if req_dated else req_low
+        srv_stem = srv_dated.group("stem") if srv_dated else srv_low
+        if req_stem == srv_stem:
+            return "exact"
+    if req_low in _COARSE_FAMILY_ALIASES:
+        if (
+            req_low == "default"
+            or f"-{req_low}-" in srv_low
+            or srv_low.endswith(f"-{req_low}")
+            or srv_low.startswith(f"{req_low}-")
+        ):
+            return "alias_resolved"
+    return "mismatch"
+
+
+def classify_model_substitution(
+    *,
+    model_requested: Optional[str],
+    model_used: Optional[str] = None,
+    models_used: Optional[List[str]] = None,
+    model_reroutes: Optional[List[Any]] = None,
+    model_selected: Optional[str] = None,
+    model_effective: Optional[str] = None,
+) -> tuple[str, Optional[str]]:
+    """Classify whether the provider served a different model than requested.
+
+    Returns ``(status, warning)`` where ``status`` is one of:
+    - ``"observed_reroute"``: explicit provider reroute event(s) captured.
+    - ``"observed_mismatch"``: provider-reported model(s) exclude requested/selected model.
+    - ``"alias_resolved"``: coarse CLI alias (e.g. ``opus``) resolved to a family model.
+    - ``"multi_model_with_requested"``: requested model ran alongside auxiliary model(s).
+    - ``"multi_model_observed"``: multiple models ran when no single model was pinned.
+    - ``"none_observed"``: single provider-reported model matched ``model_requested``.
+    - ``"none_reported"``: single provider-reported model with no caller pin or reroute.
+    - ``"unobservable"``: CLI did not report an exact served model identifier.
+
+    Does not infer silent training-time capability restrictions, which produce
+    no runtime substitution signal.
+    """
+    requested = (
+        model_requested.strip()
+        if isinstance(model_requested, str) and model_requested.strip()
+        else None
+    )
+    selected = (
+        model_selected.strip()
+        if isinstance(model_selected, str) and model_selected.strip()
+        else None
+    )
+    effective = (
+        model_effective.strip()
+        if isinstance(model_effective, str) and model_effective.strip()
+        else None
+    )
+    raw_observed: List[str] = []
+    if isinstance(models_used, list):
+        raw_observed = [
+            item.strip()
+            for item in models_used
+            if isinstance(item, str) and item.strip()
+        ]
+    if not raw_observed and isinstance(model_used, str) and model_used.strip():
+        raw_observed = [model_used.strip()]
+    observed = list(dict.fromkeys(raw_observed))
+
+    if isinstance(model_reroutes, list) and len(model_reroutes) > 0:
+        return (
+            "observed_reroute",
+            "Provider reported model reroute away from selected model",
+        )
+    if selected and effective and _compare_requested_and_served_model(selected, effective) == "mismatch":
+        return (
+            "observed_mismatch",
+            f"Selected model '{selected}' differed from effective model '{effective}'",
+        )
+    if not observed:
+        return "unobservable", None
+    if requested is not None:
+        relations = [
+            _compare_requested_and_served_model(requested, item)
+            for item in observed
+        ]
+        if len(observed) == 1:
+            if relations[0] == "exact":
+                return "none_observed", None
+            if relations[0] == "alias_resolved":
+                return "alias_resolved", None
+            return (
+                "observed_mismatch",
+                f"Requested model '{requested}' differed from provider-reported model(s): {', '.join(observed)}",
+            )
+        if all(rel == "mismatch" for rel in relations):
+            return (
+                "observed_mismatch",
+                f"Requested model '{requested}' differed from provider-reported model(s): {', '.join(observed)}",
+            )
+        # Auxiliary CLI model(s) (e.g. Haiku sub-routing alongside Opus) ran with requested model;
+        # record the multi-model status without raising a substitution mismatch alarm.
+        return "multi_model_with_requested", None
+    if len(observed) > 1:
+        return "multi_model_observed", None
+    return "none_reported", None
+
+
 def _terminal_result(
     host_id: str,
     family: str,
@@ -882,6 +1021,19 @@ def _terminal_result(
         provider_text
     )
     provenance.update(provider_metadata)
+    sub_status, sub_warning = classify_model_substitution(
+        model_requested=provenance.get("model_requested"),
+        model_used=provenance.get("model_used"),
+        models_used=provenance.get("models_used"),
+        model_reroutes=provenance.get("model_reroutes"),
+        model_selected=provenance.get("model_selected"),
+        model_effective=provenance.get("model_effective"),
+    )
+    provenance["model_substitution_status"] = sub_status
+    if sub_warning:
+        existing_warnings = list(provenance.get("warnings") or [])
+        if sub_warning not in existing_warnings:
+            provenance["warnings"] = [*existing_warnings, sub_warning]
     provenance["terminal_answer"] = terminal_answer
     provenance["latency_ms"] = int((time.monotonic() - started) * 1000)
     adapter_ok = exit_status == 0

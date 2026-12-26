@@ -3730,3 +3730,158 @@ def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(t
     assert by_pr[5]["category"] == "needs_owner"
     assert by_pr[5]["adoptable_candidate"] is False
     assert by_pr[5]["reason_key"] == "unpinned"
+
+
+def test_declared_draft_defers_review_request_until_smoke_passes(tmp_path: Path) -> None:
+    # A draft whose `smoke` check is still running (using GitHub's GraphQL
+    # conclusion=None shape) or not yet reported must not burn a shared-host
+    # review slot before fast lint/freshness checks pass.
+    pending_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[
+            _check("smoke", None, status="IN_PROGRESS"),
+            _check("test", None, status="QUEUED"),
+        ],
+    )
+    calls, out = _run(tmp_path, [pending_smoke], timelines={1: _declaration()})
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=PENDING)" in out
+
+    # Production fleet config passes `smoke` via FLEET_QUEUE_REQUIRED_CHECKS (JSON
+    # array) with PR_QUEUE_REQUIRED_CHECKS empty: an empty rollup on a fresh push
+    # still defers review-requested because smoke=MISSING.
+    missing_smoke = _declared(labels=(READY,), review="NEUTRAL", checks=[])
+    calls, out = _run(
+        tmp_path,
+        [missing_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["dashboard", "smoke", "test (3.12)"]',
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=MISSING)" in out
+
+    # PR_QUEUE_REQUIRED_CHECKS="smoke" also defers on empty rollup.
+    calls, out = _run(
+        tmp_path,
+        [missing_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="smoke",
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=MISSING)" in out
+
+    # Non-smoke enrolled repos (e.g. fleet-ops, unitares-host-adapter) without
+    # `smoke` in required checks or rollup still request review immediately.
+    calls, _ = _run(
+        tmp_path,
+        [_declared(labels=(READY,), review="NEUTRAL", checks=[_check("test", None, status="IN_PROGRESS")])],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["test", "review"]',
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # Missing second family (`review=ACTION_REQUIRED`) also defers review-requested
+    # while `smoke` is pending, while still posting the declared-review notice.
+    ar_pending_smoke = _declared(
+        labels=(READY,),
+        review="ACTION_REQUIRED",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, out = _run(
+        tmp_path,
+        [ar_pending_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_NOTIFY="1",
+    )
+    notices = _notices(calls)
+    assert len(notices) == 1 and "declared-review" in notices[0]
+    assert [c for c in calls if c not in notices] == []
+    assert "deferring review-requested until preflight passes (smoke=PENDING)" in out
+
+    # Once `smoke` passes, request review immediately even while slower tests still run.
+    green_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("test", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(tmp_path, [green_smoke], timelines={1: _declaration()})
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+
+def test_review_preflight_checks_env_override_and_opt_out(tmp_path: Path) -> None:
+    # Explicit empty PR_QUEUE_REVIEW_PREFLIGHT_CHECKS disables the automatic smoke wait.
+    pending_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(
+        tmp_path,
+        [pending_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["smoke"]',
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # Custom preflight checks defer until every named check concludes SUCCESS.
+    waiting_validate = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("validate", None, status="IN_PROGRESS")],
+    )
+    calls, out = _run(
+        tmp_path,
+        [waiting_validate],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="smoke validate",
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (validate=PENDING)" in out
+
+    ready_both = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("validate")],
+    )
+    calls, _ = _run(
+        tmp_path,
+        [ready_both],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="smoke validate",
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+
+def test_queued_prs_do_not_defer_review_request_and_cannot_deadlock_recovery(tmp_path: Path) -> None:
+    # Step 4 (queued ready PRs) stays ungated by review preflight: ready PRs
+    # are already swept without `review-requested`, and deferring on a failed
+    # `smoke` in Step 4 would deadlock queued `review=ACTION_REQUIRED` / `BEHIND`
+    # PRs before their rerun/update recovery paths run.
+    _review_policy(tmp_path, "src/identity/*")
+    for checks in (
+        [_check("smoke", "FAILURE"), _check("review", "ACTION_REQUIRED", run=5)],
+        [_check("smoke", "FAILURE"), _check("review", "NEUTRAL", run=5)],
+    ):
+        pr_queued = _pr(1, head="aaa", state="BEHIND", review=None, checks=checks)
+        calls, _ = _run(
+            tmp_path,
+            [pr_queued],
+            compares={"aaa": AUTH},
+            PR_QUEUE_REQUIRED_CHECKS="",
+            FLEET_QUEUE_REQUIRED_CHECKS='["smoke", "test (3.12)"]',
+        )
+        assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # A declared draft that ALREADY carries `review-requested` (e.g. from a prior
+    # head) keeps its label untouched while waiting for checks on the new head.
+    already_labelled = _declared(
+        labels=(READY, REQUESTED),
+        review="NEUTRAL",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(tmp_path, [already_labelled], timelines={1: _declaration()})
+    assert calls == []
