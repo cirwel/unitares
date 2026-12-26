@@ -5,7 +5,8 @@
 # (`strict`), so every merge re-dirties every other open PR. GitHub's own merge
 # queue would handle this at the root, but it is unavailable on a user-owned
 # repo (verified 2026-08-02: the rulesets API 422s on the merge_queue rule
-# type), and conventions §4 records the CodeQL work it would need besides.
+# type); all seven required checks, including `.github/workflows/codeql.yml`,
+# now carry `merge_group` triggers once the repo is org-owned.
 #
 # With auto-merge set, GitHub updates an armed PR's branch itself when the base
 # moves, but not reliably and not for every armed PR at once: on 2026-09-27 it
@@ -1510,9 +1511,9 @@ clear_refused_arms() {  # <pr>
   awk -v n="$1" '$1 != n' "$ARM_REFUSALS_FILE" >"$ARM_REFUSALS_FILE.tmp" && mv "$ARM_REFUSALS_FILE.tmp" "$ARM_REFUSALS_FILE"
 }
 # A refusal is not always a check that is late or stuck: a required check may
-# never have started on the head at all. CodeQL default setup does not start
-# its analysis on a head Dependabot pushed itself, so branch protection waits
-# on `Analyze (...)` checks that will never come, and re-running a job cannot
+# never have started on the head at all — for example, `Analyze (...)` from
+# `.github/workflows/codeql.yml` on a head whose branch predates the workflow
+# or where the `pull_request` trigger did not run, so re-running a job cannot
 # help. From the PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS-th refusal on a head
 # (default 3), the queue looks for required checks with no run and no status
 # on it and, if it finds any, says so on the PR. The required names are the
@@ -1555,7 +1556,7 @@ absent_checks_notice() {  # <names, one per line> -> what to tell the PR about t
     echo "queue found no run or status for $names on this head. Check the workflow trigger and prerequisite jobs."
     return 0
   fi
-  echo "$names never started on this head, so the queue cannot arm it. If Dependabot pushed this head itself, CodeQL default setup does not start its analysis; a push by the agents' GitHub App does (\`gh pr update-branch\` when the branch is behind its base, otherwise an empty commit). A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
+  echo "$names never started on this head, so the queue cannot arm it. CodeQL runs from \`.github/workflows/codeql.yml\`: update the branch from \`$BASE\` (\`gh pr update-branch\` when behind, otherwise push an empty commit) so the \`pull_request\` workflow runs on this head. A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
 }
 armed_by_script() {  # <pr> <enabledAt>
   local at
