@@ -820,6 +820,29 @@ def oauth_bare_key_disallowed(session_key: Optional[str]) -> bool:
     return is_strict_identity_required()
 
 
+def attach_oauth_bind_ip_ua(
+    session_id: Optional[str],
+    client_info: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Record the caller's IP:UA fingerprint inside ``core.sessions.client_info``
+    when persisting a bare ``oauth:<client_id>`` row (non-strict deployments).
+
+    PATH 2 reads this directly off ``SessionRecord.client_info`` so cross-UA
+    OAuth hijack rejection works even when Redis is evicted and
+    ``UNITARES_SESSION_MIRROR_SHADOW`` is disabled.
+    """
+    if isinstance(session_id, str) and session_id.startswith("oauth:"):
+        try:
+            from ..context import get_session_signals
+            signals = get_session_signals()
+            bind_fp = getattr(signals, "ip_ua_fingerprint", None) if signals else None
+            if bind_fp and "bind_ip_ua" not in client_info:
+                client_info["bind_ip_ua"] = bind_fp
+        except Exception:
+            pass
+    return client_info
+
+
 def bind_destination_refusal(
     agent_uuid: str,
     session_key: Optional[str],

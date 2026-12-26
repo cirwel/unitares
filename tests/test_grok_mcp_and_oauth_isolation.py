@@ -2067,6 +2067,33 @@ async def test_admin_connections_reports_unchecked_for_shared_headers_and_bound_
             reset_session_context(ctx.context_token)
         reset_session_signals(sig_tok)
 
+    # 1c. Over REST, _inject_http_client_session copies X-Client-Id into
+    #     arguments["client_session_id"] and sets csid_injected_source="x_client_id".
+    #     Because REST prebind skips resolution for X-Client-Id on pre_onboard
+    #     reads, connections must still report unchecked_without_session_proof.
+    from src.mcp_handlers.context import (
+        reset_csid_injected_source,
+        set_csid_injected_source,
+        set_unbound_resolution,
+    )
+
+    set_unbound_resolution(None)
+    sig_tok = set_session_signals(
+        SessionSignals(transport="rest", x_client_id="client-rest-1")
+    )
+    src_tok = set_csid_injected_source("x_client_id")
+    try:
+        res_rest = await handle_get_connection_status(
+            {"client_session_id": "client-rest-1"}
+        )
+        payload_rest = json.loads(res_rest[0].text)
+        assert payload_rest["session_bound"] is None
+        assert payload_rest["binding_status"] == "unchecked_without_session_proof"
+        assert "client_session_id" in payload_rest["binding_note"]
+    finally:
+        reset_csid_injected_source(src_tok)
+        reset_session_signals(sig_tok)
+
     # 2. Per-process X-Session-ID proof resolves cleanly and reports session_bound=True.
     sig_tok = set_session_signals(
         SessionSignals(transport="mcp", x_session_id="sess-conn-proven-1")
@@ -2107,18 +2134,21 @@ async def test_admin_connections_reports_unchecked_for_shared_headers_and_bound_
 
 
 @pytest.mark.asyncio
-async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_via_pg_binding_mirror(
+async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserves_owner(
     monkeypatch,
 ):
-    """Under STRICT_IDENTITY_REQUIRED=false, if Redis was evicted and PATH 2
-    resumes an active bare oauth:* PG session row while the PG session_binding
-    mirror records Claude's UA fingerprint, a Grok request must fail closed with
-    resume_rejected_hijack_guard and must NOT warm Redis with Grok's fingerprint."""
+    """Under STRICT_IDENTITY_REQUIRED=false with UNITARES_SESSION_MIRROR_SHADOW
+    OFF and UNITARES_SESSION_FINGERPRINT_CHECK=log, PATH 2 reads bind_ip_ua from
+    core.sessions.client_info, fails closed with resume_rejected_hijack_guard on
+    cross-UA mismatch without warming Redis, and the non-strict dispatch_auto_mint
+    retry caches under the new agent's own stable key instead of overwriting
+    Claude's bare oauth:* slot."""
     monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
-    monkeypatch.setenv("UNITARES_FINGERPRINT_CHECK_MODE", "log")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "log")
 
     from datetime import datetime, timedelta, timezone
     from src.mcp_handlers.identity import resolution
+    from src.mcp_handlers.identity.shared import _session_identities
 
     fake_db = MagicMock()
     fake_db.init = AsyncMock()
@@ -2127,11 +2157,11 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_via_pg_binding_mi
             agent_id=OTHER_UUID,
             is_active=True,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            client_info={"agent_uuid": OTHER_UUID, "bind_ip_ua": "160.79.106.117:aaaaaa"},
         )
     )
-    fake_db.get_session_binding = AsyncMock(
-        return_value={"agent_uuid": OTHER_UUID, "bind_ip_ua": "160.79.106.117:aaaaaa"}
-    )
+    # Mirror disabled / returns None — guard must still fire from client_info.
+    fake_db.get_session_binding = AsyncMock(return_value=None)
     mock_cache_session = AsyncMock()
     sig_tok = set_session_signals(
         _oauth_signals(
@@ -2140,6 +2170,7 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_via_pg_binding_mi
             user_agent="grok-connectors-manager/0.1.0",
         )
     )
+    _session_identities.pop("oauth:shared-static", None)
     try:
         with (
             patch.object(resolution, "_get_redis", return_value=None),
@@ -2150,11 +2181,28 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_via_pg_binding_mi
             res = await resolution.resolve_session_identity(
                 "oauth:shared-static", resume=True, persist=False
             )
-        assert res["resume_failed"] is True
-        assert res["error"] == "resume_rejected_hijack_guard"
-        assert res["reason"] == "fingerprint_mismatch"
-        mock_cache_session.assert_not_awaited()
+            assert res["resume_failed"] is True
+            assert res["error"] == "resume_rejected_hijack_guard"
+            assert res["reason"] == "fingerprint_mismatch"
+            mock_cache_session.assert_not_awaited()
+
+            # Non-strict middleware retry (force_new=True, persist=False,
+            # spawn_reason="dispatch_auto_mint") must NOT cache under bare
+            # oauth:shared-static even when Redis and memory are empty.
+            retry_res = await resolution.resolve_session_identity(
+                "oauth:shared-static",
+                force_new=True,
+                persist=False,
+                spawn_reason="dispatch_auto_mint",
+            )
+            assert retry_res["created"] is True
+            mock_cache_session.assert_awaited_once()
+            cached_key = mock_cache_session.await_args.args[0]
+            assert cached_key != "oauth:shared-static"
+            assert cached_key.startswith("agent-")
+            assert "oauth:shared-static" not in _session_identities
     finally:
+        _session_identities.pop("oauth:shared-static", None)
         reset_session_signals(sig_tok)
 
 

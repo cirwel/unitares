@@ -1033,6 +1033,8 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
     try:
         from ..context import (
             get_context_agent_id,
+            get_csid_injected_source,
+            get_csid_transport_injected,
             get_session_proof_origin,
             get_session_signals,
             get_unbound_resolution,
@@ -1049,17 +1051,24 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
             # #945 skips pre_onboard resolution for connection/client-scoped
             # headers (Mcp-Session-Id is shared with subagents; X-Client-Id is
             # client-wide). When resolution did NOT run (no unbound resolution
-            # recorded and no explicit session credential supplied), report that
+            # recorded and no explicit caller-supplied credential), report that
             # binding was not checked rather than claiming session_bound=False
-            # or probing the shared header. When a caller DID supply proof that
-            # missed/expired, leave session_bound=False ("unbound").
+            # or probing the shared header. On REST, _inject_http_client_session
+            # copies X-Client-Id into arguments["client_session_id"] and records
+            # get_csid_injected_source(), so exclude transport/header-injected
+            # copies here. When a caller DID supply proof that missed/expired,
+            # leave session_bound=False ("unbound").
             from ..identity.credential_issuance import is_inferred_session_key
 
             _arg_csid = (arguments or {}).get("client_session_id")
+            _csid_was_injected = bool(
+                get_csid_transport_injected() or get_csid_injected_source()
+            )
             _caller_supplied_proof = bool(
                 (arguments or {}).get("continuity_token")
                 or (
-                    isinstance(_arg_csid, str)
+                    not _csid_was_injected
+                    and isinstance(_arg_csid, str)
                     and _arg_csid.strip()
                     and not is_inferred_session_key(_arg_csid.strip())
                 )

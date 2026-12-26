@@ -985,14 +985,17 @@ async def ensure_agent_persisted(
 
         # Create session binding once we have a durable identity row.
         if identity:
-            from .session import oauth_bare_key_disallowed
+            from .session import attach_oauth_bind_ip_ua, oauth_bare_key_disallowed
             from .shared import make_client_session_id
             _persist_session_id = (
                 make_client_session_id(agent_uuid)
                 if oauth_bare_key_disallowed(session_key)
                 else session_key
             )
-            client_info = {"agent_id": agent_uuid, "agent_uuid": agent_uuid, "lazy_created": True}
+            client_info = attach_oauth_bind_ip_ua(
+                _persist_session_id,
+                {"agent_id": agent_uuid, "agent_uuid": agent_uuid, "lazy_created": True},
+            )
             if public_agent_id and public_agent_id != agent_uuid:
                 client_info["public_agent_id"] = public_agent_id
             created = await db.create_session(

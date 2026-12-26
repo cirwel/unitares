@@ -1920,7 +1920,10 @@ async def _perform_session_bind(
             await db.init()
         identity_record = await db.get_identity(agent_uuid)
         if identity_record:
-            client_info = {"agent_uuid": agent_uuid, "bound_via": source}
+            from .session import attach_oauth_bind_ip_ua
+            client_info = attach_oauth_bind_ip_ua(
+                session_key, {"agent_uuid": agent_uuid, "bound_via": source}
+            )
             if display_agent_id and display_agent_id != agent_uuid:
                 client_info["public_agent_id"] = display_agent_id
                 client_info["agent_id"] = display_agent_id
