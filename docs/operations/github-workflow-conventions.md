@@ -1428,25 +1428,23 @@ A merge queue is the native answer: it tests each PR against the *projected*
 result of the ones ahead and merges in order, so `strict` stays on and nobody
 hand-updates anything.
 
-**Do not enable it yet.** A merge queue only advances when the required checks
-report on `merge_group` events. Five of the seven do — `tests.yml`
-(smoke / test / dashboard), `repo-scope.yml` (scope), and
-`documentation-validation.yml` (validate) all carry a `merge_group` trigger.
-The remaining two, **`Analyze (actions)` and `Analyze (python)`, come from
-CodeQL default setup**, which has no workflow file to add a trigger to and does
-not run on `merge_group`. Enabling the queue against those two as required
-checks means every entry waits forever for a check that will never arrive —
-i.e. it blocks all merges rather than speeding them up.
+**All seven required checks now report on `merge_group` events:** `tests.yml`
+(`smoke` / `test (3.12)` / `dashboard`), `repo-scope.yml` (`scope`),
+`documentation-validation.yml` (`validate`), and `.github/workflows/codeql.yml`
+(`Analyze (actions)` / `Analyze (python)`). CodeQL default setup was disabled
+in repository settings on `2026-12-25` and replaced by the advanced-setup
+workflow in `#3712`, so CodeQL no longer blocks a native merge queue. Keep
+CodeQL default setup off while `.github/workflows/codeql.yml` is active:
+re-enabling default setup causes GitHub to reject advanced-setup SARIF uploads
+and fail `Analyze (...)` (verify with
+`gh api repos/cirwel/unitares/code-scanning/default-setup`, which requires
+code-scanning admin scope).
 
-Two ways to unblock, whichever is preferred:
-
-1. Drop the two `Analyze` checks from *required* status checks. They still run
-   on every PR; they just stop gating the merge.
-2. Convert CodeQL from default setup to an advanced-setup workflow file and add
-   `merge_group` to its triggers.
-
-Verify with `gh api repos/cirwel/unitares/code-scanning/default-setup` before
-assuming this note is still current.
+**What still blocks native merge queue today:** GitHub's native merge queue is
+unavailable on a user-owned repository (verified `2026-08-02`: the rulesets
+API returns HTTP 422 on the `merge_queue` rule type). Until the repository
+lives under a GitHub organization, `scripts/ops/pr-babysitter.sh` remains the
+serial merge queue.
 
 ### Merge-loss guards — the detective layer
 

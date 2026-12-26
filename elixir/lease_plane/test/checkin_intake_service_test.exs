@@ -56,6 +56,22 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
     Application.put_env(:lease_plane, :checkin_intake_dir, dir)
   end
 
+  defp await_queued(pid, count, tries \\ 200) do
+    {:message_queue_len, queued} = Process.info(pid, :message_queue_len)
+
+    cond do
+      queued >= count ->
+        :ok
+
+      tries == 0 ->
+        flunk("only #{queued} of #{count} calls reached the journal")
+
+      true ->
+        Process.sleep(10)
+        await_queued(pid, count, tries - 1)
+    end
+  end
+
   # Delivery and lookup that report to the test and answer as told.
   defp start(parent, extra \\ []) do
     test = self()
@@ -99,11 +115,12 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
     {resp.status, Jason.decode!(resp.resp_body)}
   end
 
+  # Every report carries a proof; most of these tests are not about it.
   defp submit(queue_key, arguments),
     do:
       call(:post, "/v1/checkin-intake/submit", %{
         "queue_key" => queue_key,
-        "arguments" => arguments
+        "arguments" => Map.put_new(arguments, "client_session_id", "s0")
       })
 
   defp health do
@@ -278,6 +295,18 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       assert {409, _} = submit("agent-a", Map.put(report, "complexity", 0.9))
     end
 
+    test "a report with no proof of its caller is refused" do
+      for proof <- [%{}, %{"client_session_id" => " "}, %{"continuity_token" => nil}] do
+        assert {422, _} =
+                 call(:post, "/v1/checkin-intake/submit", %{
+                   "queue_key" => "a",
+                   "arguments" => Map.put(proof, "response_text", "x")
+                 })
+      end
+
+      assert {202, _} = submit("a", %{"continuity_token" => "t", "client_session_id" => nil})
+    end
+
     test "malformed requests are refused and nothing is stored" do
       for body <- [
             %{"arguments" => %{}},
@@ -286,10 +315,20 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
             %{"queue_key" => "a", "arguments" => "text"},
             %{"queue_key" => "a", "arguments" => %{"receipt_only" => true}},
             %{"queue_key" => "a", "arguments" => %{"receipt_only" => false}},
-            %{"queue_key" => "a", "arguments" => %{"idempotency_key" => 7}},
             %{
               "queue_key" => "a",
-              "arguments" => %{"idempotency_key" => String.duplicate("k", 201)}
+              "arguments" => %{"client_session_id" => "s", "idempotency_key" => 7}
+            },
+            %{
+              "queue_key" => "a",
+              "arguments" => %{"client_session_id" => "s", "idempotency_key" => " \t"}
+            },
+            %{
+              "queue_key" => "a",
+              "arguments" => %{
+                "client_session_id" => "s",
+                "idempotency_key" => String.duplicate("k", 201)
+              }
             }
           ] do
         assert {422, %{"error" => "schema_invalid"}} =
@@ -320,6 +359,54 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
   end
 
   describe "order and recovery" do
+    test "a report parked for an expired session is delivered when sent again under a new one",
+         %{parent: parent, dir: dir} do
+      on(dir)
+
+      refused =
+        {:ok, 200, %{"success" => true, "result" => %{"status" => "identity_required"}}}
+
+      deliver = fn %{payload: %{"arguments" => arguments}} ->
+        if arguments["client_session_id"] == "new",
+          do:
+            {:ok, 200,
+             %{
+               "result" => %{
+                 "success" => true,
+                 "checkpoint" => %{
+                   "status" => "accepted",
+                   "checkpoint_id" => "cp",
+                   "assessment" => %{"status" => "completed"}
+                 }
+               }
+             }},
+          else: refused
+      end
+
+      start(parent,
+        deliver: deliver,
+        lookup: fn _ -> CheckinIntake.PythonClient.read_lookup(refused) end,
+        forwarder_opts: [
+          observer: self(),
+          base_backoff_ms: 1,
+          max_backoff_ms: 2,
+          max_refusals: 2
+        ]
+      )
+
+      report = %{"response_text" => "x", "idempotency_key" => "rescue"}
+      assert {202, first} = submit("agent-a", Map.put(report, "client_session_id", "old"))
+      assert %{"duplicate" => false, "resubmitted" => false, "intake_id" => id} = first
+
+      assert_receive {:checkin_intake_settled, ^id, {:parked, "identity_required:unspecified"}},
+                     2_000
+
+      assert {202, again} = submit("agent-a", Map.put(report, "client_session_id", "new"))
+      assert %{"duplicate" => true, "resubmitted" => true, "intake_id" => ^id} = again
+      assert_receive {:checkin_intake_settled, ^id, {:delivered, "cp"}}, 2_000
+      assert %{"parked" => 0, "pending" => 0} = health()["checkin_intake"]["journal"]
+    end
+
     test "one identity's reports are delivered in arrival order, one at a time", %{
       parent: parent,
       dir: dir
@@ -482,10 +569,11 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
     alias UnitaresLeasePlane.CheckinIntake.Compactor
 
     test "due?/2 needs something settled, a healthy journal and a file past the share" do
-      stats = %{integrity: :ok, settled_held: 3, bytes: 250, max_bytes: 1_000}
+      stats = %{integrity: :ok, settled_held: 3, replaced_held: 0, bytes: 250, max_bytes: 1_000}
       assert Compactor.due?(stats, 25)
       refute Compactor.due?(%{stats | bytes: 249}, 25)
       refute Compactor.due?(%{stats | settled_held: 0}, 25)
+      assert Compactor.due?(%{stats | settled_held: 0, replaced_held: 1}, 25)
       refute Compactor.due?(%{stats | integrity: :gap}, 25)
       refute Compactor.due?(nil, 25)
     end
@@ -506,6 +594,44 @@ defmodule UnitaresLeasePlane.CheckinIntakeServiceTest do
       end
 
       assert health()["checkin_intake"]["journal"]["pending"] == 0
+    end
+
+    test "a report found full just before another rewrite frees room is stored", %{
+      parent: parent,
+      dir: dir
+    } do
+      on(dir)
+
+      start(parent,
+        journal_opts: [max_bytes: 8_000, reserve_bytes: 1_000],
+        compactor_opts: [interval_ms: 3_600_000]
+      )
+
+      for n <- 1..5 do
+        assert {202, %{"intake_id" => id}} =
+                 submit("agent-a", %{"response_text" => String.duplicate("x", 300), "n" => n})
+
+        assert_receive {:checkin_intake_settled, ^id, {:delivered, _}}, 2_000
+      end
+
+      # Hold the journal still, so that the report is found full first and
+      # someone else's rewrite then runs before the report asks again.
+      journal = Process.whereis(CheckinIntake.journal())
+      :sys.suspend(journal)
+
+      # Fits an empty journal, and does not fit beside the settled reports.
+      report =
+        Task.async(fn ->
+          submit("agent-a", %{"response_text" => String.duplicate("y", 4_000)})
+        end)
+
+      await_queued(journal, 1)
+      rewrite = Task.async(fn -> Journal.compact(CheckinIntake.journal()) end)
+      await_queued(journal, 2)
+      :sys.resume(journal)
+
+      assert Task.await(rewrite) == :ok
+      assert {202, _} = Task.await(report)
     end
 
     test "the compactor removes settled records on its own", %{parent: parent, dir: dir} do

@@ -124,6 +124,10 @@ validate membership only, not the transition. Treat the lifecycle as advisory.
 - `response_to_id` + `response_type` — relational parent link for dialectic
   chains. Response types: `extend`, `question`, `disagree`, `support`,
   `answer`, `follow_up`, `correction`, `elaboration`, `supersedes`.
+  A `correction` or `supersedes` reply leaves the parent's status alone, so
+  search, listings and details report it on the parent as `corrected_by`
+  (newest first), on either backend. A reply that was itself superseded,
+  disputed or marked wont_fix is left out.
 - `discovery_edges` — graph edges (AGE backend only).
 - **supersession** — marks the old row `status="superseded"` and records a
   `supersedes` edge to the successor. Via store (`supersedes=<old_id>`) the old
