@@ -2,8 +2,8 @@
 
 **Status: draft design, 2026-12-26.** The operator had expected file claims to
 be a tool that any agent can call, and on this date reopened the question and
-asked for a design. Nothing is built, and nothing here authorizes a build. §9
-lists what the operator decides.
+asked for a design. Later that day the operator approved building steps 1 and 2
+of §7 as recommended in §9. Nothing is built yet.
 
 ## 1. The need
 
@@ -172,9 +172,9 @@ count is not grounds to remove the tool.
   answering, edits proceed within the deadline.
 - The server tests pass on the `uvx` install and on the full install.
 
-## 9. For the operator
+## 9. Operator choices, approved 2026-12-26
 
-| Choice | Recommended |
+| Choice | Approved |
 |---|---|
 | Build steps 1 and 2 | Yes, notices only |
 | Show the tool in the first `tools/list` | Yes. An agent will not look for a tool it has not heard of |
