@@ -164,7 +164,7 @@ def served_description(name: str, definition, schema_model) -> str:
 
     if schema_model is not None:
         return TOOL_DESCRIPTIONS.get(name) or schema_model.__doc__ or f"Tool: {name}"
-    return definition.description or TOOL_DESCRIPTIONS.get(name) or f"Tool: {name}"
+    return TOOL_DESCRIPTIONS.get(name) or definition.description or f"Tool: {name}"
 
 
 def _action_entries(
