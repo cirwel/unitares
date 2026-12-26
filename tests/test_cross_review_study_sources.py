@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from scripts.eval.cross_review_study import sources
-from scripts.eval.cross_review_study.core import SpecGap
 
 
 def test_fix_subject_and_terminal_pr():
@@ -25,11 +24,9 @@ def test_local_citations():
     assert sources.local_citations(url, fix_pr=201, candidate_prs=cands) == {103}
 
 
-def test_citation_ambiguities_refuse():
-    with pytest.raises(SpecGap):
-        sources.local_citations("CIRWEL/unitares#101", fix_pr=201, candidate_prs={101})
-    with pytest.raises(SpecGap):
-        sources.local_citations("abc#101", fix_pr=201, candidate_prs={101})
+def test_qualified_case_and_token_boundaries():
+    assert sources.local_citations("CIRWEL/unitares#101", fix_pr=201, candidate_prs={101}) == {101}
+    assert sources.local_citations("abc#101", fix_pr=201, candidate_prs={101}) == set()
     assert sources.local_citations("abc#999", fix_pr=201, candidate_prs={101}) == set()
 
 
@@ -66,15 +63,15 @@ def test_conflicting_and_neutral_declarations():
     coauthor = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
                        landing_message="feat\n\nCo-authored-by: gemini-4-neon-high <x@y>\n")
     assert coauthor.family is None
-    assert coauthor.reason == "coauthor_contradiction|declared_family_disagreement"
+    assert coauthor.reason == "coauthor_contradiction"
     human = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
                     landing_message="feat\n\nCo-authored-by: Dev Person <dev@example.invalid>\n")
     assert human.family == "openai"
 
 
 def test_author_stratum_refusals_and_vendor_word_co_authors():
-    with pytest.raises(SpecGap):
-        stratum(subject="feat: x [model:claude-opus-5-5] (#1)", landing_message="f\n\nModel: unavailable\n")
+    assert stratum(subject="feat: x [model:claude-opus-5-5] (#1)",
+                   landing_message="f\n\nModel: unavailable\n").family is None
     # Amendment 1: a Co-authored-by value names a model only through the registered model
     # identifier pattern, so a vendor or product word contradicts nothing.
     other = stratum(subject="feat: x [model:gpt-6.2-sol] (#1)",
@@ -104,11 +101,9 @@ def test_detector_value_mapping(value, family):
     assert sources.map_detector_value(value)[0] == family
 
 
-def test_detector_mapping_refusals():
-    with pytest.raises(SpecGap):
-        sources.map_detector_value("claude-code-xyz")
-    with pytest.raises(SpecGap):
-        sources.map_detector_value("gpt-6.2-claudette")
+def test_detector_host_prefix_and_hyphen():
+    assert sources.map_detector_value("claude-code-xyz")[0] == "unknown"
+    assert sources.map_detector_value("gpt-6.2-claudette")[0] == "openai"
 
 
 def test_detector_family_across_sources_with_opaque_discovery_id():
@@ -132,13 +127,10 @@ def test_description_cleaning():
     assert sources.clean_description(body) == ["Fixes the drop.", "## Testing", "ran tests"]
 
 
-def test_description_cleaning_refusals():
-    with pytest.raises(SpecGap):
-        sources.clean_description("## Review\nx\n")  # case-only match
-    with pytest.raises(SpecGap):
-        sources.clean_description("text\n  > indented quote\n")
-    with pytest.raises(SpecGap):
-        sources.clean_description("line\r\n")
+def test_description_normalization():
+    assert sources.clean_description("## Review\nx\n") == []
+    assert sources.clean_description("text\n  > indented quote\n") == ["text"]
+    assert sources.clean_description("line\r\n") == ["line"]
     assert sources.clean_description("```\n# review inside fence\n```\n") == [
         "```", "# review inside fence", "```"]
 
@@ -156,3 +148,9 @@ def test_fix_description_sources():
     # Amendment 1, Section 4.2: a null archived body sends both fields to the landed pair.
     fallback = sources.fix_description(archive_title="T", archive_body=None, has_row=True, landed_message=landed)
     assert fallback.source == "landed_description" and fallback.lines == desc.lines
+
+
+def test_crlf_subject_and_description():
+    message = "fix: remove extra (#17)\r\n\r\nRepair.\r\n"
+    assert sources.terminal_pr(sources.message_subject(message)) == 17
+    assert sources.message_body(message) == "Repair.\n"

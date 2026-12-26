@@ -13,10 +13,13 @@ from typing import Any, Mapping, Sequence
 from scripts.eval.cross_review_study import analysis as an
 from scripts.eval.cross_review_study.core import (
     FAMILIES,
+    h_sort_key,
+    load_jsonl_file,
+    parse_utc,
+    sha256_text,
     PROTOCOL_RELPATH,
     ROUTING_WINDOW,
     SIZE_BUCKETS,
-    SpecGap,
     StudyError,
     utc_text,
 )
@@ -161,7 +164,7 @@ def zero_causes(data: an.Data) -> list[dict[str, Any]]:
     for family in FAMILIES:
         zeros = [r for r in data.all_reviews() if r.family == family and an.y_primary(r) == 0.0]
         counts = {"valid_empty": 0, "missing_review": 0, "missing_judge": 0, "disputed_match": 0,
-                  "withheld": 0, "unsupported": 0, "agreed_non_key": 0, "split_non_key": 0}
+                  "withheld": 0, "unsupported": 0, "agreed_non_key": 0, "split_non_key": 0, "unresolved": 0}
         for review in zeros:
             flags = set()
             if not review.valid:
@@ -173,12 +176,19 @@ def zero_causes(data: an.Data) -> list[dict[str, Any]]:
                     flags.add("missing_judge")
                 elif slot.combined == "split":
                     labels = {slot.google["label"], slot.openai["label"]}
-                    flags.add("disputed_match" if "key" in labels else "split_non_key")
+                    if "key" in labels:
+                        flags.add("disputed_match")
+                    if "unclear" in labels:
+                        flags.add("unresolved")
+                    elif "key" not in labels:
+                        flags.add("split_non_key")
                 elif slot.combined == "unclear_blinding":
                     flags.add("withheld")
                 elif slot.combined == "unsupported":
                     flags.add("unsupported")
-                else:
+                elif slot.combined == "unclear":
+                    flags.add("unresolved")
+                elif slot.combined in ("new", "false_positive"):
                     flags.add("agreed_non_key")
             for flag in flags:
                 counts[flag] += 1
@@ -315,8 +325,10 @@ def validate_routing_inventory(doc: Any, routing_dir: Path, *, where: str | None
         coverage = doc["coverage"]
         if not isinstance(coverage, dict) or set(coverage) != {"from", "to"}:
             raise bad("coverage must be {from, to}")
-        parse_utc(coverage["from"], where="routing_inventory.coverage.from")
-        parse_utc(coverage["to"], where="routing_inventory.coverage.to")
+        start = parse_utc(coverage["from"], where="routing_inventory.coverage.from")
+        end = parse_utc(coverage["to"], where="routing_inventory.coverage.to")
+        if end <= start:
+            raise bad("empty or reversed coverage interval")
     except StudyError as exc:
         if exc.path is None:
             raise bad(str(exc)) from exc
@@ -348,17 +360,85 @@ def routing_missing(frozen: Mapping[str, Any] | None, reason: str) -> list[dict[
             for host in ROUTING_HOSTS]
 
 
+def _route_state(rows: list[tuple[str, dict]], prop: str, host: str) -> str:
+    # Count corroborating sources, never duplicate rows from one export.
+    actual, declared = {
+        "served_host": ("served_host", "requested_host"),
+        "model": ("reported_model", "declared_model"),
+        "family": ("reported_family", "declared_family"),
+    }.get(prop, (prop, prop))
+    values = {(src, fields[key]) for src, fields in rows for key in {actual, declared}
+              if isinstance(fields.get(key), str) and fields[key]}
+    if prop == "served_host":
+        values.add(("request", host))
+    digests = set()
+    if prop in ("decision_text", "rationale"):
+        key = prop + "_sha256"
+        digests = {(src, f[key]) for src, f in rows if isinstance(f.get(key), str) and f[key]}
+    if len({v for _, v in values}) > 1 or len({v for _, v in digests}) > 1:
+        return "contradicted"
+    if not values:
+        return "present_unverified" if digests else "missing"
+    if not any(isinstance(f.get(actual), str) and f[actual] for _, f in rows):
+        return "missing"
+    verified = len({src for src, _ in values}) > 1
+    for source, digest in digests:
+        for other, value in values:
+            if source != other:
+                if sha256_text(value) != digest:
+                    return "contradicted"
+                verified = True
+    return "verified" if verified else "present_unverified"
+
+
 def routing_from_export(directory: Path, frozen: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     from scripts.eval.cross_review_study.core import verify_inventory
 
     if not frozen or not frozen.get("files"):
         raise StudyError("no frozen routing inventory to verify the export against", path=directory)
     verify_inventory(directory, frozen["files"])
-    raise SpecGap("Section 9, routing properties",
-                  "the export's fields object has no registered names for requested host, served "
-                  "host, model declaration and report, requester binding, terminal state, decision "
-                  "and rationale, and no rule names which input is the independently retained "
-                  "source that makes a property verified")
+    if "requests.jsonl" not in frozen["files"]:
+        return routing_missing(frozen, "no independent request roster")
+    joined: dict[str, list[tuple[str, dict]]] = {}
+    requests: dict[str, set[str]] = {}
+    for name, source in zip(ROUTING_FILES, ROUTING_SOURCES):
+        if name not in frozen["files"]:
+            continue
+        path = directory / name
+        for row in load_jsonl_file(path):
+            if (not isinstance(row, dict) or row.get("source") != source
+                    or not isinstance(row.get("consultation_id"), str) or not row["consultation_id"]
+                    or not isinstance(row.get("fields"), dict)):
+                raise StudyError("invalid routing row", path=path)
+            when = parse_utc(row.get("time"), where=str(path))
+            if not ROUTING_WINDOW[0] <= when < ROUTING_WINDOW[1]:
+                continue
+            cid, fields = row["consultation_id"], row["fields"]
+            joined.setdefault(cid, []).append((source, fields))
+            hosts = fields.get("host_ids")
+            if (source == "request" and fields.get("operation") == "consult"
+                    and isinstance(hosts, list) and len(hosts) == 1 and isinstance(hosts[0], str)):
+                requests.setdefault(cid, set()).add(hosts[0])
+    result = []
+    conflicts = sorted(cid for cid, hosts in requests.items() if len(hosts) > 1)
+    for host in ROUTING_HOSTS:
+        eligible = [cid for cid, hosts in requests.items() if hosts == {host}]
+        ids = sorted(eligible, key=lambda cid: h_sort_key("route", cid))[:5]
+        records = []
+        for cid in ids:
+            rows = joined[cid]
+            present = {src for src, _ in rows}
+            records.append({"selected_id": cid, "consultation_id": cid,
+                            "source_presence": {s: s in present for s in ROUTING_SOURCES},
+                            "properties": {p: _route_state(rows, p, host) for p in ROUTING_PROPERTIES}})
+        counts = {p: {state: sum(r["properties"][p] == state for r in records)
+                      for state in ("missing", "contradicted", "present_unverified", "verified")}
+                  for p in ROUTING_PROPERTIES}
+        for record in records or [{"selected_id": None, "source_presence": {}, "properties": {}}]:
+            result.append({**record, "requested_host": host, "coverage": "available",
+                           "conflicting_requests": conflicts, "numerators": counts,
+                           "denominators": {p: len(ids) for p in ROUTING_PROPERTIES}})
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -601,8 +681,12 @@ def render_markdown(result: Mapping[str, Any], confounds: str) -> str:
                      f"{_fmt(row.get('new_bytes'))} | {_fmt(row.get('pr_additions'))}/{_fmt(row.get('pr_deletions'))} |")
     lines += ["", "## Routing", ""]
     for row in result["routing"]:
-        lines.append(f"- {row['requested_host']}: {row.get('coverage', row.get('status', ''))} "
-                     f"({row.get('reason', '')})")
+        lines.append(f"- {row['requested_host']} {row.get('selected_id') or ''} "
+                     f"{row['coverage']} {row.get('reason', '')}")
+        if row["numerators"]:
+            for prop, counts in row["numerators"].items():
+                lines.append(f"  - {prop} {row['properties'].get(prop, 'empty')} "
+                             f"({counts}, n={row['denominators'][prop]})")
     lines += ["", "## Usage", ""]
     usage = result["usage"]
     attempts = usage.get("runner_attempts", {})

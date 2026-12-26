@@ -18,7 +18,6 @@ from typing import Any, Iterable, Mapping
 from scripts.eval.cross_review_study.core import (
     J,
     PINS,
-    SpecGap,
     StudyError,
     sha256_text,
 )
@@ -61,7 +60,7 @@ RULE_TEXT = (
     '`http://localhost:8767/` passes this rule, while `https://localhost.example/` and '
     '`https://localhost@other.example/` match. An exempt URL remains subject to the other '
     'identity rules. Also match `git@github\\.com:[^\\s<>"\'\\x60)]+` and '
-    '`(?:git|ssh)://[^\\s<>"\'\\x60)]+`.\n'
+    '`(?:git|ssh)://[^\\s<>"\'\\x60)]+`. Treat an exempt local URL containing a non-exempt nested HTTP(S) URL as one match.\n'
     '- Match bounded `#[0-9]+` PR or issue tokens. Match a bounded `[0-9a-f]{7,40}` token '
     'when it contains both a digit and a letter. Also match a bounded all-letter or '
     'all-digit hex token of length 7 through 40 when it is a prefix of an in-window numbered '
@@ -194,30 +193,19 @@ class Matcher:
         if pattern.filter == "url_authority":
             if not self._url_exempt(match.group(0)):
                 return True
-            self._check_nested_url(text, match)
-            return False
+            return self._check_nested_url(text, match)
         if pattern.filter == "sha_prefix":
             return self._is_sha_prefix(match.group(0))
         raise StudyError(f"unknown matcher filter {pattern.filter!r}")
 
-    def _check_nested_url(self, text: str, match: re.Match[str]) -> None:
-        """An exempt URL token that contains a non-exempt inner HTTP(S) URL.
-
-        Section 12 says to find ``https?://...`` and match it unless its whole
-        authority is local, and that an exempt URL remains subject to the
-        other identity rules. It does not say whether the URL rule itself is
-        re-applied at later starts inside an exempt token, so a token such as
-        ``http://localhost:1/?next=https://other.example/`` has two readings.
-        """
+    def _check_nested_url(self, text: str, match: re.Match[str]) -> bool:
+        """A nested external URL makes the entire token identifying."""
         inner = self._url.search(text, match.start() + 1)
         while inner is not None and inner.start() < match.end():
             if not self._url_exempt(inner.group(0)):
-                raise SpecGap(
-                    "Section 12, Identity screening: URL rule",
-                    "an exempt local URL token contains a non-exempt inner http(s) URL; the "
-                    "text does not say whether the URL rule re-applies inside an exempt token: "
-                    f"{match.group(0)!r}")
+                return True
             inner = self._url.search(text, inner.start() + 1)
+        return False
 
     # -- scanning ----------------------------------------------------------
 

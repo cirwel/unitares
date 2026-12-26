@@ -18,15 +18,15 @@ from ..schemas.core import (
     DELEGATE_INFERENCE_OVERHEAD_S,
 )
 from ..utils import error_response, require_argument, success_response
-from . import host_availability
+from . import direct_runner, host_availability
 from src import inference_config
 from .host_adapter import (
     HOST_ADAPTER_EXTENSION,
-    HOST_ADAPTER_EXTENSION_NOTE,
     ORCHESTRATOR_BACKSTOP_GRACE_S,
     codex_answer_region_located,
     host_adapter_disabled_hosts,
     host_adapter_lane_configured,
+    host_adapter_note,
     host_cli_env_var,
     invoke_host_adapter,
 )
@@ -257,7 +257,7 @@ async def run_delegated_inference(
                     recovery={
                         "action": (
                             "Use consult(effort='standard') for the local lane. "
-                            + (HOST_ADAPTER_EXTENSION_NOTE if needs_extension else
+                            + (host_adapter_note() if needs_extension else
                                "Configure and enable a host listed by list_inference_hosts.")
                         ),
                         "related_tools": ["consult", "list_inference_hosts"],
@@ -332,6 +332,8 @@ async def run_delegated_inference(
         and not host_adapter_lane_configured()
     ):
         return InferenceOutcome.failed(
+            f"Inference host '{host_id}' is switched off on this server"
+            if direct_runner.runs_directly() else
             f"Inference host '{host_id}' needs the agent orchestrator "
             "extension, which this server does not have configured",
             code="INFERENCE_HOST_UNAVAILABLE",
@@ -344,7 +346,7 @@ async def run_delegated_inference(
             recovery={
                 "action": (
                     "Use consult(effort='standard') for the local lane. "
-                    + HOST_ADAPTER_EXTENSION_NOTE
+                    + host_adapter_note()
                 ),
                 "related_tools": ["consult", "list_inference_hosts"],
             },
@@ -403,9 +405,11 @@ async def run_delegated_inference(
             details={"host": host},
             recovery={
                 "action": (
-                    "Set UNITARES_HOST_ADAPTER_ENABLED=1, configure the "
-                    "orchestrator bearer, and install or point "
-                    f"{host_cli_env_var(host_id) or 'the host CLI variable'} "
+                    ("Install and sign in to the CLI for this host, or point "
+                     if direct_runner.runs_directly() else
+                     "Set UNITARES_HOST_ADAPTER_ENABLED=1, configure the "
+                     "orchestrator bearer, and install or point ")
+                    + f"{host_cli_env_var(host_id) or 'the host CLI variable'} "
                     "at an authenticated CLI for this host"
                 ),
                 "related_tools": ["describe_inference_host", "health_check"],
@@ -547,7 +551,8 @@ async def run_delegated_inference(
                         else ""
                     )
                     if possibly_running
-                    else "Check the host adapter configuration and orchestrator logs"
+                    else "Check that the CLI is signed in, and the host adapter "
+                    "configuration and logs"
                 ),
                 "related_tools": ["describe_inference_host", "health_check"],
             },
@@ -583,6 +588,7 @@ async def run_delegated_inference(
         # Why model_used may be None (the CLI did not report one) and any
         # mid-run model switch the host observed; dropped here until 2026-09-26.
         "model_reporting_status": adapter_provenance.get("model_reporting_status"),
+        "model_substitution_status": adapter_provenance.get("model_substitution_status"),
         "model_reroutes": adapter_provenance.get("model_reroutes") or [],
         "model_requested": request.model,
         "task_type": request.task_type,
@@ -617,7 +623,7 @@ async def run_delegated_inference(
     return InferenceOutcome(
         response=response_text,
         inference=inference,
-        routed_via="agent_orchestrator",
+        routed_via=str(adapter_provenance.get("via") or HOST_ADAPTER_EXTENSION),
         task_type=request.task_type,
         model_used=inference["model_used"],
         models_used=tuple(models_used),

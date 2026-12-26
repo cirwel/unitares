@@ -1,20 +1,25 @@
 # Local full PR review
 
-Codex and Claude can use the same fresh Ollama reviewer from any UNITARES checkout:
+Ollama can review a full diff with read-only tools against a frozen PR head.
+Local reviews are supplemental. A local CLEAN result cannot fill a
+[required reviewer family](github-workflow-conventions.md#second-family-review).
+Published findings still need a response.
+
+The examples assume a checkout authorized to use the runner's GitHub CLI
+and Git fetch calls. Agents required to use `unitares-github` must use its
+supported review commands. The standalone local script calls GitHub directly.
 
 ```sh
-scripts/dev/review-local.sh --pr 2585
-scripts/dev/review-local.sh --pr 2585 --second-family --record
+scripts/dev/review-local.sh --pr NUMBER
+scripts/dev/review-local.sh --pr NUMBER --second-family --record
 ```
 
-Gemma4 is the validated default on the reference deployment. `--second-family` also selects Gemma4,
-which the existing review gate recognizes as Google family. Qwen currently has no
-recognized family credit. Both modes review the full diff with immutable repository
-read/search tools; neither is a targeted fix verifier. A second family only completes
-the family requirement when an independent passing first-family review also exists.
+Gemma4 is the default for both configurations. The legacy `--second-family`
+flag selects `review.localSecondModel`. It changes only which model runs.
+Gemma, Qwen and other local models all follow the same supplemental review rules.
 
-Install Ollama and the models before running. No paid API or external endpoint is
-used. Override installed model names per repository:
+Install Ollama and the models before running. Inference uses a local Ollama
+endpoint. The following Git settings select installed models per repository.
 
 ```sh
 git config review.localModel gemma4:latest
@@ -22,9 +27,9 @@ git config review.localSecondModel gemma4:latest
 git config review.verifier ollama:gemma4:latest
 ```
 
-The last setting serves the existing **targeted fix verifier**, not full-review
-credit. The runner verifies the installed model architecture before assigning family credit;
-renaming a different architecture cannot earn Google credit. Pass `--model NAME` for a single run.
+The last setting configures the **targeted fix verifier**. For full reviews,
+the runner checks the installed architecture to identify the model's lineage
+for cycle accounting. Pass `--model NAME` to override either model for one run.
 
 `--repo PATH` selects the repository without switching branches. The runner fetches
 the PR head/base, sends the complete diff, supplies source context from up to three changed files, and allows only read/search against the
@@ -46,14 +51,15 @@ match. Exit codes: 0 = CLEAN, 1 = FINDINGS, 2 = UNREVIEWED/error. A CLEAN exit d
 not itself assert CI green, family coverage, readiness, or authorization to merge.
 Assess findings independently and follow the normal gate/disposition workflow.
 
-A local full review uses the shared three-cycle budget: two distinct families on
-the same revision can complete one cycle, including cycle three. Unposted completed
-local reviews consume budget but provide no approval coverage; posted App receipts
-are deduplicated. Local and main reviewers share a PR lock. An operator can authorize
-one additional cycle using the [bounded comment grant](github-workflow-conventions.md#round-cap),
-consumed with `--review-cycle-grant COMMENT_ID`. Honor operator pauses.
-This command does not resume scheduled sweeps. Never use it to
-manufacture a missing review or replace a required reviewer with author reasoning.
+The [cycle count](github-workflow-conventions.md#round-cap) is advisory by
+default. Completed local reviews count toward spending even when unposted.
+The ledger counts the local run and its posted receipt once. If the cap is
+enabled, an operator can authorize one more cycle with a bounded comment grant.
+Pass `--review-cycle-grant COMMENT_ID` to use that grant.
+
+Local and hosted reviewers share a PR lock for coordination. Local inference
+runs in a separate execution slot, so a hosted request cannot join a local
+run. Honor operator pauses. A local run does not resume paused sweeps.
 
 For a shared shortcut, set `git config alias.review-local "!ABSOLUTE/PATH/TO/scripts/dev/review-local.sh"`.
 The canonical gate is imported from the runner checkout, never from the PR being reviewed.
@@ -61,5 +67,4 @@ The canonical gate is imported from the runner checkout, never from the PR being
 Qwen is opt-in: `git review-local --pr NUMBER --model qwen3-coder-next-64k:latest`.
 The installed Qwen model repeated identical tools in the initial pilots; Gemma completed
 a full review of #2585. Repeating an identical tool more than twice fails UNREVIEWED.
-Gemma supplies Google credit alongside a passing Codex/OpenAI or Claude/Anthropic review;
-two Gemma runs are still one family. Tool messages follow the [Ollama API](https://docs.ollama.com/capabilities/tool-calling).
+Tool messages follow the [Ollama API](https://docs.ollama.com/capabilities/tool-calling).

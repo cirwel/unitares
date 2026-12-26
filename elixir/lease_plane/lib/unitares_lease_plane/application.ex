@@ -87,6 +87,15 @@ defmodule UnitaresLeasePlane.Application do
       System.get_env("UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT") == "1"
     )
 
+    # Directories a file_write may land under. Empty unless configured.
+    Application.put_env(
+      :lease_plane,
+      :file_write_allowed_roots,
+      UnitaresLeasePlane.FileWriteExecutor.parse_roots(
+        System.get_env("UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS")
+      )
+    )
+
     # Explicit record_only -> execute continuity remains independently gated.
     # A deploy may exercise direct execute without accepting promotion claims;
     # the promotion gate is enabled only after the continuity review conditions
@@ -214,7 +223,18 @@ defmodule UnitaresLeasePlane.Application do
       ] ++ worker_children() ++ http_children()
 
     opts = [strategy: :one_for_one, name: UnitaresLeasePlane.Supervisor]
-    Supervisor.start_link(children, opts)
+
+    # Before the HTTP listener is up: a submit that comes in ahead of the
+    # intake is told "not running" (503, try again), not "off" (404).
+    UnitaresLeasePlane.CheckinIntake.configure_from_env()
+
+    with {:ok, pid} <- Supervisor.start_link(children, opts) do
+      # After everything else is up, and never able to fail this start: the
+      # check-in intake is a temporary child that the lease plane can run
+      # without. Off unless UNITARES_CHECKIN_INTAKE=1.
+      UnitaresLeasePlane.CheckinIntake.start_under(pid)
+      {:ok, pid}
+    end
   end
 
   # Fail-closed boot guard for the file_write execute flags: turning ON the real
@@ -228,6 +248,15 @@ defmodule UnitaresLeasePlane.Application do
     if commit and not enabled do
       raise "lease_plane boot refused: UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT is on " <>
               "but UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE (dispatch) is off — enable both or neither."
+    end
+
+    # Not a boot refusal: the same plane serves leases. But a plane with file
+    # writes on and nowhere to write refuses every one, so say it once here.
+    if enabled and Application.get_env(:lease_plane, :file_write_allowed_roots, []) == [] do
+      Logger.warning(
+        "lease_plane: file_write is switched on but UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS " <>
+          "lists no usable directory; every file_write will be refused with path_outside_allowed_roots"
+      )
     end
 
     :ok

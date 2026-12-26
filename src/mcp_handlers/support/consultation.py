@@ -28,6 +28,7 @@ from src.mcp_handlers.context import (
 
 from ..decorators import mcp_tool
 from ..utils import error_response, require_argument, success_response
+from . import direct_runner
 from .coerce import coerce_bool
 from ..schemas.core import council_host_ids
 from .delegated_inference import (
@@ -124,6 +125,19 @@ _STANDARD_HOST_ROUTES = {
 }
 _SELECTABLE_HOST_ROUTES = {**_STANDARD_HOST_ROUTES, **_THOROUGH_HOST_ROUTES}
 
+
+def _expected_route(host_id: str) -> tuple[str, str, str, str]:
+    """The one route an answer from this host may arrive by on this server.
+
+    The CLI hosts run in the agent orchestrator, or in this server when it has
+    none (direct_runner). Which one is the server's setting, never the answer's.
+    """
+    route = _SELECTABLE_HOST_ROUTES[host_id]
+    if host_id in _THOROUGH_HOST_ROUTES and direct_runner.runs_directly():
+        return (direct_runner.ROUTE, *route[1:])
+    return route
+
+
 @dataclass(frozen=True, slots=True)
 class ThoroughPlan:
     """The consult.thorough candidates for one caller.
@@ -191,7 +205,8 @@ def _availability_skip(host_id: str) -> dict[str, str]:
     cooling = host_availability.cooldown(host_id)
     if cooling is not None:
         return _skip(host_id, "cooldown", "provider cooling down after a quota or auth failure")
-    return _skip(host_id, "unconfigured", "not available on this server (flag, CLI or orchestrator)")
+    missing = "flag or signed-in CLI" if direct_runner.runs_directly() else "flag, CLI or orchestrator"
+    return _skip(host_id, "unconfigured", f"not available on this server ({missing})")
 
 _SAFE_PROVENANCE_FIELDS = (
     "host_id",
@@ -213,6 +228,7 @@ _SAFE_PROVENANCE_FIELDS = (
     "configured_by",
     "warnings",
     "model_reporting_status",
+    "model_substitution_status",
     "model_reroutes",
 )
 
@@ -778,8 +794,11 @@ async def _run_standard(
 ) -> InferenceOutcome:
     # Under privacy='local' an endpoint that classifies external is not asked
     # for its model list either: run_model_inference refuses it from the URL
-    # alone, before any request.
-    may_ask = not force_local or classify_endpoint().is_local
+    # alone, before any request. Nor is one the hosts file switched off.
+    may_ask = (
+        (not force_local or classify_endpoint().is_local)
+        and inference_config.host_switched_off("ollama:local") is None
+    )
     if request.model is not None and may_ask:
         # The agent's choice is bounded by what the endpoint serves. When the
         # list cannot be read, the call goes ahead and the endpoint answers.
@@ -920,7 +939,7 @@ def _delivery_postcondition_error(
         inference.get("provider_kind"),
         inference.get("privacy_class"),
     )
-    if selected_host_id is not None and actual != _SELECTABLE_HOST_ROUTES[selected_host_id]:
+    if selected_host_id is not None and actual != _expected_route(selected_host_id):
         return (
             "CONSULT_ROUTE_POSTCONDITION_FAILED",
             "inference resolved outside the explicitly selected host route",
@@ -946,7 +965,9 @@ def _delivery_postcondition_error(
             "CONSULT_ROUTE_POSTCONDITION_FAILED",
             "standard inference resolved outside the approved local-first routes",
         )
-    thorough_external = _THOROUGH_HOST_ROUTES.get(thorough_host_id)
+    thorough_external = (
+        _expected_route(thorough_host_id) if thorough_host_id in _THOROUGH_HOST_ROUTES else None
+    )
     if delivery_policy == "thorough_external" and actual != thorough_external:
         return (
             "CONSULT_ROUTE_POSTCONDITION_FAILED",
@@ -999,6 +1020,8 @@ def _success(
         brief_hash=brief_hash,
         constructed_prompt_hash=prompt_hash,
     )
+    # For the durable record; a full reply already shows it as diagnostics.route.
+    recorded = {**provenance, "routed_via": outcome.routed_via}
     if outcome.inference.get("accountability_class") != "tool_evidence":
         return dataclasses.replace(_failed(
             request,
@@ -1011,7 +1034,7 @@ def _success(
             ),
             failure_details={"reason": "non_advisory_accountability_class"},
             degradation=degradation,
-        ), provenance=provenance)
+        ), provenance=recorded)
     postcondition_error = _delivery_postcondition_error(
         outcome,
         delivery_policy,
@@ -1034,7 +1057,7 @@ def _success(
             ),
             failure_details={"reason": reason},
             degradation=degradation,
-        ), provenance=provenance)
+        ), provenance=recorded)
     if not isinstance(outcome.response, str) or not outcome.response.strip():
         return dataclasses.replace(_failed(
             request,
@@ -1044,7 +1067,7 @@ def _success(
             recovery_action="Retry once; if this persists, inspect the inference service logs.",
             failure_details={"reason": "empty_advisory_response"},
             degradation=degradation,
-        ), provenance=provenance)
+        ), provenance=recorded)
 
     data = _base_data(request)
     privacy_class = provenance.get("privacy_class", "unknown")
@@ -1063,6 +1086,12 @@ def _success(
             else "Advisory consultation completed."
         ),
     })
+    if data["completion"]["state"] == "truncated":
+        # "completed" is about the call; say that the answer itself is partial.
+        data["message"] += (
+            " The answer was cut off at the output limit, so treat it as "
+            "incomplete; a narrower question may fit."
+        )
     if degradation is not None:
         data["degradation"] = degradation
     if provenance.get("family"):
@@ -1078,14 +1107,20 @@ def _success(
             "route": outcome.routed_via,
             **provenance,
         }
-    return ConsultationOutcome(data=data, provenance=provenance)
+    return ConsultationOutcome(data=data, provenance=recorded)
 
 
-_THOROUGH_NOT_CONFIGURED_RECOVERY = (
-    "This server does not run the agent orchestrator extension that serves "
-    "effort='thorough'. Use effort='standard', or pass allow_degraded=true to "
-    "accept a standard local answer."
-)
+def _thorough_not_configured_recovery() -> str:
+    missing = (
+        "Outside models are switched off on this server (other_models in its "
+        "settings.toml, or UNITARES_HOST_ADAPTER_ENABLED=0), and they serve "
+        if direct_runner.runs_directly() else
+        "This server does not run the agent orchestrator extension that serves "
+    )
+    return missing + (
+        "effort='thorough'. Use effort='standard', or pass allow_degraded=true to "
+        "accept a standard local answer."
+    )
 
 
 def _recovery_for_upstream(
@@ -1101,7 +1136,7 @@ def _recovery_for_upstream(
             "host was requested."
         )
     if failure.details.get("reason") == "extension_not_configured":
-        return _THOROUGH_NOT_CONFIGURED_RECOVERY
+        return _thorough_not_configured_recovery()
     if failure.possibly_running:
         return (
             "The thorough execution may still be running; reconcile the execution "
@@ -1132,6 +1167,11 @@ def _recovery_for_upstream(
             "Choose a model the local endpoint serves"
             + (f" ({', '.join(served)})" if served else "")
             + ", or omit model to use the default."
+        )
+    if failure.details.get("reason") == "stopped_by_hosts_file":
+        return (
+            "The operator's inference hosts file stops this host. Name another "
+            "host, or have the operator change the file."
         )
     if failure.code in {
         "INFERENCE_HOST_NOT_FOUND",
@@ -1242,7 +1282,7 @@ async def run_consultation(request: ConsultRequest) -> ConsultationOutcome:
                     "Choose privacy='cloud_allowed', or permit a standard local "
                     "result with allow_degraded=true."
                     if host_adapter_lane_configured()
-                    else _THOROUGH_NOT_CONFIGURED_RECOVERY
+                    else _thorough_not_configured_recovery()
                 ),
                 delivery=None,
                 failure_details={"reason": "thorough_route_requires_external_processing"},
@@ -1305,7 +1345,7 @@ async def run_consultation(request: ConsultRequest) -> ConsultationOutcome:
                 code=reason_code,
                 category="system_error",
                 recovery_action=(
-                    _THOROUGH_NOT_CONFIGURED_RECOVERY if not_configured else
+                    _thorough_not_configured_recovery() if not_configured else
                     "Pass host_id from list_inference_hosts, or configure "
                     "consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE. "
                     "Without a preference, exactly one enabled and available peer "
@@ -1469,6 +1509,7 @@ _RECORD_ROUTE_FIELDS = (
     "host_id",
     "provider_kind",
     "transport",
+    "routed_via",
     "model_used",
     "models_used",
     "model_requested",
@@ -1481,6 +1522,7 @@ _RECORD_ROUTE_FIELDS = (
     "latency_ms",
     "tokens_used",
     "model_reporting_status",
+    "model_substitution_status",
     "model_reroutes",
     "family",
 )
@@ -1670,7 +1712,7 @@ def _hosts_file_refusal(error: Any, *, council: bool = False) -> tuple[str, str,
         f"The inference hosts file does not load, so the thorough lane refuses: {error}",
         f"The operator fixes the file named by {inference_config.HOSTS_FILE_ENV}; "
         "the doctor's inference_hosts_file check names the line or field."
-        + ("" if council else " Standard effort still works."),
+        + ("" if council else " Standard effort still works when the model endpoint is local."),
     )
 
 

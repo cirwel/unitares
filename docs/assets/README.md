@@ -65,7 +65,7 @@ not part of any install path. The tagline it prints is a constant at the top of
 | `unitares-lockup.svg`, `unitares-lockup-dark.svg` | Mark plus wordmark, 493×96 | README header (`<picture>`) |
 | `unitares-favicon.svg` | Heavier cut on a cream tile, 64×64 | `docs/public-site/favicon.svg` |
 | `social-preview.png` | 1280×640 share card | repo social-preview setting |
-| `dashboard-preview-light.png`, `dashboard-preview-dark.png` | Redesigned dashboard overview (`paper` and `ink`, synthetic `snapshot.js` fixture), 1280×804 | README `<picture>` preview |
+| `dashboard-preview-light.png`, `dashboard-preview-dark.png` | The dashboard's Discoveries list (`paper` and `ink`, synthetic `snapshot.js` fixture), 960×556. It shows findings, not risk scores, because the README describes the shared record | README `<picture>` preview |
 | `dashboard-overview.png` | Overview — fleet, metrics, trust tiers, Pulse | Production snapshot |
 | `dashboard-agents.png` | Agents — per-instance verdict/coherence/risk | Production snapshot |
 | `dashboard-eisv.png` | EISV — live fleet trajectory charts | Production snapshot |

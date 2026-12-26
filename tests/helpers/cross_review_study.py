@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from scripts.eval.cross_review_study.core import PINS, sha256_bytes
+from scripts.eval.cross_review_study.core import PINS, PROTOCOL_IN_FORCE_SHA256, sha256_bytes
 
 
 class FakeClock:
@@ -76,7 +76,7 @@ class SyntheticRepo:
         env = {"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_NAME": "Dev",
                "GIT_AUTHOR_EMAIL": "dev@example.invalid", "GIT_COMMITTER_NAME": "Dev",
                "GIT_COMMITTER_EMAIL": "dev@example.invalid"}
-        self.git("commit", "-q", "--no-verify", "--allow-empty", "-F", "-", input_text=message, env=env)
+        self.git("commit", "-q", "--allow-empty", "-F", "-", input_text=message, env=env)
         return self.git("rev-parse", "HEAD").strip()
 
     def head(self) -> str:
@@ -437,7 +437,7 @@ def lane_configs(stub: Path, sandbox: Path, real_home: Path) -> dict[str, Any]:
 def study_config(lanes: dict[str, Any], *, approval_utc: str = "2026-12-09T22:30:00Z") -> dict[str, Any]:
     return {
         "pins": dict(PINS), "host_ids": [],
-        "approval": {"ref": "fixture approval", "utc": approval_utc},
+        "approval": {"ref": "fixture approval", "utc": approval_utc, "protocol_sha256": PROTOCOL_IN_FORCE_SHA256},
         "analysts": ["fixture-analyst"],
         "runner_reviews": [{"family": "openai", "ref": "fixture-review-openai"},
                            {"family": "google", "ref": "fixture-review-google"}],

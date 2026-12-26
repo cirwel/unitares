@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.eval.cross_review_study.core import SpecGap
 from scripts.eval.cross_review_study.matcher import Matcher, expand_matcher, sha_inventory_for_units
 
 KNOWN_SHA = "a" * 7 + "1" * 33  # mixed: digit and letter
@@ -52,9 +51,8 @@ def test_exempt_url_remains_subject_to_other_rules():
     assert make().has_match("http://localhost:8767/codex")
 
 
-def test_exempt_url_with_inner_external_url_refuses():
-    with pytest.raises(SpecGap):
-        make().scan("http://localhost:1/?next=https://other.example/")
+def test_exempt_url_with_inner_external_url_matches():
+    assert make().has_match("http://localhost:1/?next=https://other.example/")
 
 
 def test_pr_tokens_and_hex_tokens():

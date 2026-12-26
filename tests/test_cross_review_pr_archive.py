@@ -26,3 +26,33 @@ def test_row_for_matches_the_section_12_field_set():
     from scripts.eval.cross_review_study import screening
     assert set(row) == set(screening.ARCHIVE_FIELDS)
     assert row["commit_trailers"] == ["Model: m"] and row["author_emails"] == ["e@example.com"]
+
+
+def test_trailer_spacing_crlf_and_empty_values():
+    fields = ["Model:gpt-x", "UNITARES agent: abc", "Co-authored-by:\tA", "Empty:"]
+    assert archive.trailer_lines("s\r\n\r\n\r\n" + "\r\n".join(fields) + "\r\n \t\n") == fields
+
+
+def test_metadata_reads_both_connections(monkeypatch):
+    def page(nodes, cursor=None):
+        return {"nodes": nodes, "pageInfo": {"endCursor": cursor, "hasNextPage": bool(cursor)}}
+
+    def commit(oid, cursor=None):
+        return {"commit": {"oid": oid, "message": "s\n\nModel:" + oid, "authors": page([], cursor)}}
+
+    first = {"headRefOid": "abc", "commits": page([commit("a")], "next")}
+    responses = iter([{"pullRequest": {"headRefOid": "abc", "commits": page([commit("b", "more")])}},
+                      {"object": {"authors": page([{"email": "dev@example.invalid"}])}}])
+    monkeypatch.setattr(archive, "_repository", lambda fields: next(responses))
+    archive.complete_metadata(1, first)
+    row = archive.row_for(1, "c" * 40, first, None)
+    assert row["commit_trailers"] == ["Model:a", "Model:b"]
+    assert row["author_emails"] == ["dev@example.invalid"]
+
+
+def test_unavailable_diff(monkeypatch):
+    for error in [OSError(), archive.subprocess.TimeoutExpired("gh", 180)]:
+        def fail(*args, **kwargs):
+            raise error
+        monkeypatch.setattr(archive.subprocess, "run", fail)
+        assert archive.fetch_diff(7) is None

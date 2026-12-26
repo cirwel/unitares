@@ -20,27 +20,19 @@ def protocol_text() -> str:
     return PROTOCOL.read_text(encoding="utf-8")
 
 
-def _git_show(commit: str) -> bytes:
-    import subprocess
-
-    return subprocess.run(["git", "-C", str(REPO), "show", f"{commit}:{core.PROTOCOL_RELPATH}"],
-                          capture_output=True, check=True).stdout
-
-
 def test_protocol_file_is_the_registered_text_as_amended():
     # Section 1: the registration stays at its commit and file digest; the checkout holds the
     # text in force, which the last recorded amendment commit left.
     assert hashlib.sha256(PROTOCOL.read_bytes()).hexdigest() == core.PROTOCOL_IN_FORCE_SHA256
     assert core.REGISTRATION_COMMIT == "663a1c5a553ccd9f0da1f667b934d052b918e816"
-    assert hashlib.sha256(_git_show(core.REGISTRATION_COMMIT)).hexdigest() == core.REGISTRATION_PROTOCOL_SHA256
-    assert core.REGISTRATION_PROTOCOL_SHA256.startswith("0d3e65af")
-    assert [a["commit"] for a in core.AMENDMENTS] == ["9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1"]
+    history = PROTOCOL.parent / "cross-review-history"
+    assert hashlib.sha256((history / "registration.txt").read_bytes()).hexdigest() == core.REGISTRATION_PROTOCOL_SHA256
+    assert hashlib.sha256((history / "amendment-1.txt").read_bytes()).hexdigest() == core.AMENDMENTS[0]["protocol_sha256"]
     assert core.PROTOCOL_IN_FORCE_SHA256 == core.AMENDMENTS[-1]["protocol_sha256"]
-    assert core.PROTOCOL_IN_FORCE_SHA256.startswith("71fee387")
-    for amendment in core.AMENDMENTS:
-        assert hashlib.sha256(_git_show(amendment["commit"])).hexdigest() == amendment["protocol_sha256"]
     index = (REPO / "docs/proposals/registered/README.md").read_text(encoding="utf-8")
     assert core.REGISTRATION_COMMIT[:8] in index and core.REGISTRATION_PROTOCOL_SHA256 in index
+    for amendment in core.AMENDMENTS:
+        assert amendment["commit"][:8] in index and amendment["protocol_sha256"] in index
 
 
 def test_amendment_records_are_verbatim_from_the_amendment_log():
@@ -117,18 +109,13 @@ def test_registered_regex_literals_are_byte_equal_to_the_protocol():
     assert "enumerate maximal runs of `[0-9A-Fa-f]+`" in text
 
 
-def test_ascii_whitespace_refuses_where_vt_or_ff_would_decide():
-    # Sections 4 and 12 do not list ASCII whitespace; space, TAB, LF and CR are in every
-    # common definition, VT and FF are not, so the runner refuses where they would decide.
-    assert core.ascii_strip(" \tgpt-6.2-sol\r\n") == "gpt-6.2-sol"
+def test_ascii_whitespace_includes_vt_and_ff():
     assert core.ascii_blank(" \t\r\n") and not core.ascii_blank("x")
     assert core.ascii_strip("a\x0bb") == "a\x0bb"  # inner VT changes nothing
     for value in ("\x0bgpt-6.2-sol", "gpt-6.2-sol\x0c"):
-        with pytest.raises(core.SpecGap, match="ASCII whitespace"):
-            core.ascii_strip(value)
+        assert core.ascii_strip(value) == "gpt-6.2-sol"
     for value in ("\x0b", " \x0c\n"):
-        with pytest.raises(core.SpecGap, match="ASCII whitespace"):
-            core.ascii_blank(value)
+        assert core.ascii_blank(value)
     assert core.ascii_blank("") and not core.ascii_blank("x\x0b")
 
 
@@ -260,3 +247,9 @@ def test_receipt_codes_cover_the_failure_table_and_limitations_are_registered_te
     text = (REPO / PROTOCOL_RELPATH).read_text(encoding="utf-8")
     for item in commands.REGISTERED_LIMITATIONS:
         assert item.split(": ", 1)[1] in text
+
+
+@pytest.mark.parametrize("bad", ["2026-02-30T10:00:00Z", "2026-13-45T99:99:99Z", "2026-01-01T00:00:00+01:75"])
+def test_invalid_calendar_date_is_a_study_error(bad):
+    with pytest.raises(StudyError, match="approval.utc"):
+        core.parse_utc(bad, where="approval.utc")

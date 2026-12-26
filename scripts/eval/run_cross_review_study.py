@@ -15,8 +15,7 @@ local files only: no service, watcher, scheduled job or live governance call.
     report    --enrollment E/enrollment-v0.json --private P --out E [--routing-export DIR]
 
 Exit status: 0 success; 1 input, integrity or precondition error (the message
-names the offending file); 4 a registered-text gap the runner refuses to fill
-(the message names the clause); 5 ``key`` is waiting for fresh capacity
+names the offending file); 5 ``key`` is waiting for fresh capacity
 readings; ``report`` returns 3 for EVIDENCE STARVED, otherwise 2 for INVALID.
 """
 
@@ -34,13 +33,11 @@ from scripts.eval.cross_review_study import commands, screening  # noqa: E402
 from scripts.eval.cross_review_study.core import (  # noqa: E402
     Clock,
     J,
-    SpecGap,
     StudyError,
     ensure_private_dir,
 )
 
 EXIT_ERROR = 1
-EXIT_SPEC_GAP = 4
 EXIT_AWAITING_READINGS = 5
 
 
@@ -125,9 +122,6 @@ def main(argv: Sequence[str] | None = None, *, clock: Clock | None = None) -> in
                 enrollment_path=Path(args.enrollment), private=private, out=Path(args.out),
                 routing_export=Path(args.routing_export) if args.routing_export else None, clock=clock)
             return code
-    except SpecGap as gap:
-        print(str(gap), file=sys.stderr)
-        return EXIT_SPEC_GAP
     except StudyError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR

@@ -10,6 +10,7 @@ a second live runner cannot acquire the ledger.
 from __future__ import annotations
 
 import fcntl
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +20,6 @@ from scripts.eval.cross_review_study import lanes
 from scripts.eval.cross_review_study.core import (
     Clock,
     J,
-    SpecGap,
     StudyError,
     bytes_entry,
     exclusive_write_json,
@@ -167,6 +167,19 @@ def raw_inventory(call_dir: Path) -> dict[str, Any]:
     return files
 
 
+def _diagnostic_copy(value: Any) -> Any:
+    """Escape isolated surrogates after classification. Raw stream bytes stay private."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    if isinstance(value, dict):
+        return {_diagnostic_copy(k): _diagnostic_copy(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_diagnostic_copy(v) for v in value]
+    return value
+
+
 def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
             control: lanes.CallControl, integrity: Sequence[str] = (),
             on_start: Callable[[], None] | None = None,
@@ -218,15 +231,9 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
         "validation": None if validation is None else {"status": validation.status,
                                                         "detail": validation.detail},
     }
-    try:
-        obs = lanes.observe(lane, raw, extracted, validation, integrity=integrity)
-    except SpecGap as gap:
-        # The call cannot be classified without choosing a reading of the text. Keep its
-        # bytes, leave it without a terminal receipt, and mark it so no later recovery
-        # classifies it either.
-        write_json_file(call_dir / "capture.json", {**capture, "integrity": list(integrity)})
-        write_json_file(call_dir / "spec-gap.json", {"clause": gap.clause, "detail": gap.detail})
-        raise
+    obs = lanes.observe(lane, raw, extracted, validation, integrity=integrity)
+    capture["nonstring_models"] = [] if extracted is None else extracted.nonstring_models
+    capture = _diagnostic_copy(capture)
     status, klass = lanes.classify(obs)
     write_json_file(call_dir / "capture.json", {**capture, "integrity": list(obs.integrity),
                                                 "classification": {"status": status, "class": klass}})
@@ -248,6 +255,7 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
         finish_reason=None if extracted is None else extracted.finish_reason,
         usage=empty_usage() if extracted is None else extracted.usage, recognized=recognized,
         finding_count=finding_count)
+    receipt = _diagnostic_copy(receipt)
     write_terminal(store, receipt)
     return CallOutcome(receipt, value, final, extracted, raw)
 
@@ -267,10 +275,8 @@ def recover_interrupted(store: CallStore, specs: Mapping[str, CallSpec], clock: 
         if store.terminal(call_id) is not None:
             continue
         call_dir = store.call_dir(call_id)
-        gap = call_dir / "spec-gap.json"
-        if gap.exists():
-            info = load_json_file(gap)
-            raise SpecGap(info["clause"], f"call {call_id} was left unclassified: {info['detail']}")
+        if (call_dir / "spec-gap.json").exists():
+            raise StudyError("unclassified receipt from a prior protocol version", path=call_dir)
         process = call_dir / "process.json"
         spawn = call_dir / "spawn.json"
         if process.exists():

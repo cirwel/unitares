@@ -127,7 +127,7 @@ Available to a successor declaring `parent_agent_id`:
 |---|---|---|
 | KG discoveries written by parent | `knowledge` tool, KG storage | Yes |
 | Audit events for parent | `audit.events` filtered by `agent_id` | Yes (operator-readable subset) |
-| Parent's EISV trajectory | R1's planned `reconstruct_eisv_series` (internal helper, no agent surface) | Yes — used by R1 measurement |
+| Parent's EISV trajectory | R1's `reconstruct_eisv_series` (internal helper, no agent surface) | Yes — used by R1 measurement |
 | Parent's identity metadata (role, class tags, status) | `core.identities` row | Yes |
 | Files keyed by parent agent_id | `data/`, log files, harness-side caches | Out-of-band; not gated by governance |
 
@@ -288,11 +288,11 @@ The orphan-archival call-site (S8) — when a long-idle agent re-emerges with de
 
 ## Test fixture (synthetic)
 
-**Honest dependency note.** R1's test fixture (`tests/helpers/trajectory_fixtures.py` per R1 v3.1) does not exist in master either. R2's test fixture builds on R1's; R1 implementation row creates `synthetic_trajectory_pair`, R2 implementation row creates `synthetic_lineage_pair` on top.
+**Honest dependency note.** R1's test fixture (`tests/helpers/trajectory_fixtures.py` per R1 v3.1) did not exist in master when this was written; it has since shipped and exports `synthetic_trajectory_pair`. The `synthetic_lineage_pair` helper planned on top of it was not built.
 
-`tests/helpers/lineage_integration_fixtures.py` (new) exports `synthetic_lineage_pair(seed, kind, observations)` returning `(parent_rows, successor_rows, expected_terminal_state)` where `expected_terminal_state ∈ {"confirmed", "demoted", "archived", "rejected_cross_role"}`.
+`tests/helpers/lineage_integration_fixtures.py` (planned, not created) was to export `synthetic_lineage_pair(seed, kind, observations)` returning `(parent_rows, successor_rows, expected_terminal_state)` where `expected_terminal_state ∈ {"confirmed", "demoted", "archived", "rejected_cross_role"}`.
 
-Test cases in `tests/test_lineage_integration.py` (new):
+Test cases planned for `tests/test_lineage_integration.py` (not created; Phase 1 tests are in `tests/test_lineage_lifecycle.py`, `tests/test_lineage_cross_role.py`, `tests/test_lineage_eval_sweeper.py`, `tests/test_lineage_liveness_guard.py`, `tests/test_process_agent_update_lineage_trigger.py` and `tests/test_r2_phase1_telemetry.py`):
 
 1. **Genuine, fast-promotion.** Parent 30 rows; successor 10 rows from same generator. After successor's 5th check-in (`min_observations`), R1 returns `plausible`; lineage flips to `confirmed`. Assert `lineage_promoted` audit event fires once.
 2. **Divergent, fast-demotion.** Parent 30 rows; successor 10 rows from independent generator. After 5th check-in, R1 returns `unsupported`; lineage edge removed. Assert `lineage_demoted` audit event with `reason="r1_unsupported"`.
@@ -361,4 +361,4 @@ R2 design proceeds in parallel with R1 implementation. R2 implementation sequenc
 
 ---
 
-**End v2 draft.** Ready for a light second-pass review and for the operator's read on the three open questions.
+**End of v2 design.** See "Implementation status" above for what is built.

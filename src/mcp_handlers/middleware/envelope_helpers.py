@@ -141,10 +141,10 @@ _SEARCH_MORE_SUMMARY_CHARS = 100
 _SEARCH_MORE_BY_CHARS = 40
 
 
-_START_SESSION_BUDGET_BYTES = 1_350
+_START_SESSION_BUDGET_BYTES = 1_420
 
 
-_START_SESSION_SIBLING_BUDGET_BYTES = 1_700
+_START_SESSION_SIBLING_BUDGET_BYTES = 1_770
 
 
 _START_SESSION_NOTICE_ALLOWANCE_BYTES = 300
@@ -250,7 +250,11 @@ def _project_checkpoint_receipt(value: Any) -> Optional[Dict[str, Any]]:
             isinstance(assessor, str)
             and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", assessor)
             and isinstance(status, str)
-            and status in {"started", "completed", "failed", "unconfirmed", "not_repeated"}
+            and status in {
+                "started", "completed", "failed", "unconfirmed", "not_repeated",
+                # UNITARES_CHECKIN_ASSESSOR=none: no assessment was asked for.
+                "not_requested",
+            }
             and assessment.get("automatic_replay") is False
         ):
             projected["assessment"] = {
@@ -521,6 +525,25 @@ def _project_sync_receipt(
     return receipt
 
 
+def _no_assessor_fields(source) -> Dict[str, Any]:
+    """``assessor``, ``prediction_id`` and ``warnings`` from a server that runs no assessor.
+
+    Empty for every assessed reply, so the default path's shapes are unchanged.
+    """
+    if source.get("assessor") != "none":
+        return {}
+    fields: Dict[str, Any] = {"assessor": "none"}
+    prediction_id = source.get("prediction_id")
+    if isinstance(prediction_id, str) and _checkpoint_uuid(prediction_id):
+        fields["prediction_id"] = prediction_id
+    warnings = source.get("warnings")
+    if isinstance(warnings, list):
+        kept = [line for line in (_one_line(w, limit=500) for w in warnings[:5]) if line]
+        if kept:
+            fields["warnings"] = kept
+    return fields
+
+
 def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
     """A small acknowledgement with no current-state inference, even in full mode."""
     if _receipt_requested(arguments, None):
@@ -535,6 +558,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
                 "no new assessment or policy decision is supplied."
             ),
         }
+        envelope.update(_no_assessor_fields(source))
         compact_checkpoint = _receipt_checkpoint(receipt)
         if compact_checkpoint is not None:
             envelope["checkpoint"] = compact_checkpoint
@@ -558,6 +582,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
             "no new assessment or policy decision is supplied."
         ),
     }
+    envelope.update(_no_assessor_fields(source))
     if receipt is not None:
         envelope["checkpoint"] = receipt
     for key in ("agent_id", "agent_uuid"):
@@ -1086,6 +1111,17 @@ def _metrics_state_summary(
             )
         if value is not None:
             state.setdefault(key, value)
+    # Per-axis provenance travels with the E/I/S/V it describes, so the tier
+    # that shows no E/I/S/V does not carry it.
+    axis_readings = payload.get("axis_readings")
+    if not operational_only and isinstance(axis_readings, dict) and axis_readings:
+        state.setdefault("axis_readings", axis_readings)
+    # The agent's own stated-confidence trace rides beside them, without the
+    # list of recent values.
+    from src.stated_confidence import compact_trace
+    stated_confidence = compact_trace(payload.get("stated_confidence"))
+    if not operational_only and stated_confidence:
+        state.setdefault("stated_confidence", stated_confidence)
     return state
 
 

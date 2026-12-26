@@ -209,3 +209,15 @@ def test_report_exit_code_precedence():
     assert exit_code({"evidence_starved": True, "invalid": True}) == 3
     assert exit_code({"evidence_starved": False, "invalid": True}) == 2
     assert exit_code({"evidence_starved": False, "invalid": False}) == 0
+
+
+def test_unclear_zeroes_remain_unresolved():
+    from scripts.eval.cross_review_study.reporting import zero_causes
+
+    data = build({"a": "google"}, slots_of={
+        ("a", "google", 1): [slot(UNCLEAR, UNCLEAR)],
+        ("a", "google", 2): [slot(UNCLEAR, FP)],
+    })
+    causes = next(row["causes"] for row in zero_causes(data) if row["reviewer"] == "google")
+    assert causes["unresolved"] == 2
+    assert causes["agreed_non_key"] == causes["split_non_key"] == 0

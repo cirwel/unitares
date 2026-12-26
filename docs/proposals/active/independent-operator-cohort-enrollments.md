@@ -1,6 +1,8 @@
 # Independent-operator cohort — enrollment records
 
-**Status:** Append-only ledger, **currently empty** — the template below is the required shape, and no phase-1 enrollment has been recorded. Entries are added by PR and never edited afterward; corrections are new dated entries. An empty ledger here means nobody has enrolled, not that the protocol is inactive; the protocol lives in its preregistration companion and does not change when an operator enrolls.
+**Status:** Recruitment for v0 closed on 2026-11-30 with no phase-1 enrollment.
+The [standing result](https://github.com/cirwel/unitares/issues/1607#issuecomment-7545042685)
+was published on 2026-12-09. The template below preserves the required fields.
 
 Append-only companion to
 [`independent-operator-cohort-preregistration-v0.md`](../registered/independent-operator-cohort-preregistration-v0.md).
@@ -20,8 +22,8 @@ first qualifying check-in.
 
 ## Entry template
 
-Copy this block for a phase-1 enrollment PR; every field is required, and
-"none" is an acceptable value only where it is true:
+The v0 phase-1 template required every field. An entry could use "none"
+only where accurate.
 
 ```markdown
 ### <operator pseudonym> — phase 1, <UTC date>
@@ -48,4 +50,4 @@ Phase-2 amendment template:
 
 ---
 
-*(no enrollments yet)*
+*No enrollments by the v0 deadline of 2026-11-30.*

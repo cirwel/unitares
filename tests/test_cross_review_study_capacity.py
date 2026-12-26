@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from scripts.eval.cross_review_study import capacity as cap
-from scripts.eval.cross_review_study.core import SpecGap, parse_utc
+from scripts.eval.cross_review_study.core import parse_utc
 
 
 def reading(value, minute, *, usage="study_only", calls=1, reset="r1", meter="m", family="google",
@@ -84,17 +84,13 @@ def test_key_reservation_without_and_with_divergence():
     assert ok and m == 3
     ok, m = cap.key_reservation_ok(accepted(1, 1, 1), caps_for(google=9), FULL)
     assert not ok  # three-artifact demand 9 plus one key call exceeds 9
-    with pytest.raises(SpecGap):
-        # Supply supports m=12, capacity only m=9 plus a key call.
-        cap.key_reservation_ok(accepted(4, 4, 4), caps_for(google=28, openai=28), FULL)
+    assert cap.key_reservation_ok(accepted(4, 4, 4), caps_for(google=28, openai=28), FULL) == (True, 9)
 
 
-def test_exhaustion_on_a_nonbinding_latest_reading_refuses():
-    # Section 3 decides binding from the latest reading and gives zero capacity for explicit
-    # exhaustion; one reading recording both exhaustion and binding=false is not decided.
-    with pytest.raises(SpecGap, match="exhaustion on a nonbinding meter"):
-        cap.meter_capacity([reading(0, 0, exhausted=True, binding=False, usage=None, calls=None)])
-    # An older contradictory reading superseded by a later one is not the latest reading.
+def test_exhaustion_on_nonbinding_meter_does_not_close_lane():
+    meter = cap.meter_capacity([reading(0, 0, exhausted=True, binding=False, usage=None, calls=None)])
+    family = cap.family_capacities([meter])[meter.family]
+    assert family.unknown_binding and not family.exhausted
     later = cap.meter_capacity([reading(0, 0, exhausted=True, binding=False, usage=None, calls=None),
                                 reading(40, 1, usage="non_study", binding=False)])
     assert later.binding is False and later.status == "capacity_unknown"

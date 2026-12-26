@@ -33,10 +33,16 @@ class Study:
         self.private = tmp_path / "private"
         # The public study directory sits in a checkout, where the freeze is committed.
         self.checkout = SyntheticRepo(tmp_path / "checkout")
-        self.checkout.commit({"README": "checkout\n"}, "chore: implementation", when="2026-12-09T22:00:00+00:00")
+        rel = Path(PROTOCOL_RELPATH)
+        files = [rel, *(rel.parent / "cross-review-history" / name for name in
+                       ("registration.txt", "amendment-1.txt"))]
+        self.checkout.commit({str(p): (REPO / p).read_text() for p in files}, "chore: implementation",
+                             when="2026-12-09T22:00:00+00:00")
         self.implementation = self.checkout.head()
         self.out = self.checkout.path / commands.FREEZE_DIR
         self.clock = FakeClock(utc("2026-12-10T08:00Z"))
+        # Replay the historical calendar with a synthetic amendment date for stub calls only.
+        monkeypatch.setattr(commands, "APPROVAL_FLOOR", utc("2026-12-09T22:00Z"))
         monkeypatch.setenv("HOME", str(tmp_path / "runnerhome"))
         monkeypatch.setattr(screening, "SNAPSHOT", self.info["tip"])
         monkeypatch.setattr(commands, "_git_head", lambda repo: (self.implementation, True))
@@ -108,13 +114,13 @@ def test_full_study_happy_path(study, capsys):
     assert (enrollment["registration_commit"], enrollment["registration_utc"]) == (
         "663a1c5a553ccd9f0da1f667b934d052b918e816", "2026-12-09T09:02:03.000000Z")
     assert enrollment["protocol_sha256"].startswith("0d3e65af")
-    assert enrollment["protocol_in_force_sha256"].startswith("71fee387")
-    [amendment] = enrollment["amendments"]
+    assert enrollment["protocol_in_force_sha256"].startswith("22cafefa")
+    amendment, latest = enrollment["amendments"]
     assert (amendment["amendment"], amendment["commit"], amendment["utc"]) == (
         1, "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1", "2026-12-09T21:41:13.000000Z")
-    assert amendment["protocol_sha256"] == enrollment["protocol_in_force_sha256"]
+    assert latest["protocol_sha256"] == enrollment["protocol_in_force_sha256"]
     assert amendment["author"].startswith("OpenAI (Codex, gpt-6.2-astra)")
-    assert amendment["approval"].startswith("the operator approved the Section 1 reserved block")
+    assert "renewed operator approval" in amendment["approval"]
     preflight = {f: load_json_file(study.private / "preflight" / f"capability-{f}.json")
                  for f in ("anthropic", "google", "openai")}
     assert all(r["lane"] == "open" for r in preflight.values())
@@ -218,6 +224,8 @@ def test_interruption_then_continuation(study, monkeypatch):
     assert study.report() in (0, 3)
     schedule = load_json_file(study.out / "schedule-v0.json")
     interrupted_id = schedule["review"][1][0]["call_id"]
+    entries = load_jsonl_file(study.private / "score/ledger.jsonl")
+    assert [e["event"] for e in entries if e["call_id"] == interrupted_id] == ["start", "terminal"]
     calls_out = {c["call_id"]: c for c in load_jsonl_file(study.out / "calls-v0.jsonl")}
     assert calls_out[interrupted_id]["status"] == "interrupted"
     assert calls_out[interrupted_id]["class"] == "infrastructure"
@@ -274,7 +282,7 @@ def test_report_requires_terminal_entries(study, capsys):
     assert "has no terminal receipt" in capsys.readouterr().err
 
 
-def test_routing_export_refuses_until_amended(study, capsys):
+def test_routing_export_requires_frozen_inventory(study, capsys):
     study.prepare()
     assert study.run() == 0
     rc = study.main("report", "--enrollment", str(study.enrollment), "--private", str(study.private),
@@ -347,12 +355,12 @@ def test_run_requires_the_freeze_committed_under_the_study_directory(study, caps
     study.checkout.git("commit", "-q", "-m", "drop", env={"GIT_AUTHOR_NAME": "Dev", "GIT_AUTHOR_EMAIL": "d@x.invalid",
                                                         "GIT_COMMITTER_NAME": "Dev",
                                                         "GIT_COMMITTER_EMAIL": "d@x.invalid"})
-    assert study.run() == cli.EXIT_SPEC_GAP
+    assert study.run() == cli.EXIT_ERROR
     err = capsys.readouterr().err
     assert "pre-scoring closure" in err and "enrollment-v0.json" in err and "not committed" in err
-    assert not (study.private / "score" / "closure.json").exists()
+    assert (study.private / "score" / "closure.json").exists()
     study.commit_freeze()
-    assert study.run() == 0
+    assert study.run() == cli.EXIT_ERROR
 
 
 def test_reserved_time_window_closes_the_cohort_before_scoring(study, capsys):
@@ -506,6 +514,9 @@ def test_demonstrated_leakage_before_dispatch_stops_every_start(study):
     schedule = load_json_file(study.out / "schedule-v0.json")
     _breach(study, schedule["review"][0][1]["call_id"])
     assert study.run() == 0
+    assert study.run("--resume") == 0
+    events = [row["event"] for row in load_jsonl_file(study.private / "score/ledger.jsonl")]
+    assert events.count("invalid") == events.count("breach") == 1
     store = CallStore(study.private / "score")
     receipts = [store.terminal(c) for c in scoring.schedule_ids(schedule)]
     assert {r["status"] for r in receipts} == {"aborted_after_invalid"} and not any(r["started"] for r in receipts)
@@ -696,23 +707,20 @@ def test_confinement_canary_tool_success_invalidates_the_cohort(study):
     assert not (study.private / "preflight" / "capability-google.json").exists()
 
 
-def test_non_string_served_model_value_refuses(study, capsys):
+def test_non_string_served_model_invalidates(study):
     # Section 3 compares reported identifiers as decoded strings; a number at the trusted
     # served-model path is neither a string identifier nor "no reported identifier".
     set_plan(study.plan, {"anthropic": {"review": "numeric_model"}})
     assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
                       "--config", str(study.config), "--private", str(study.private)) == 0
     assert study.main("preflight", "--config", str(study.config),
-                      "--private", str(study.private)) == cli.EXIT_SPEC_GAP
-    assert "served-model comparison: non-string value" in capsys.readouterr().err
+                      "--private", str(study.private)) == 0
     from scripts.eval.cross_review_study.core import canary_id
 
     store = CallStore(study.private / "preflight")
     capture = canary_id("anthropic", "capture")
-    assert store.started(capture) and store.terminal(capture) is None
-    gap = load_json_file(store.call_dir(capture) / "spec-gap.json")
-    assert gap["clause"] == "Section 3, served-model comparison: non-string value"
-    assert not (study.private / "preflight" / "capability-anthropic.json").exists()
+    assert store.terminal(capture)["status"] == "pin_mismatch"
+    assert (study.private / "preflight" / "invalid.json").exists()
 
 
 def test_released_votes_redact_identity_spans_and_keep_locked_decisions(study):
@@ -753,3 +761,69 @@ def test_exactly_half_retained_in_a_secondary_slice_is_not_starved(study):
         assert rows[("judge_dependence", level)]["admitted"] == 18
     lower, upper = [s for s in result["sensitivity"] if s.get("slice") == "missingness"]
     assert lower["estimate"] <= upper["estimate"] and lower["interval_kind"] == "bound"
+
+
+@pytest.mark.parametrize("code", ["packet_mismatch", "integrity_failure"])
+def test_replay_integrity_nondispatch(study, monkeypatch, code):
+    study.prepare()
+    original = commands.Runner.review_message
+
+    def mismatch(self, artifact):
+        return original(self, artifact)[0], [code]
+
+    monkeypatch.setattr(commands.Runner, "review_message", mismatch)
+    assert study.run() == 0
+    assert study.report() in (2, 3)
+    assert study.result()["invalid"]
+    assert any(c["status"] == code and not c["started"] for c in load_jsonl_file(study.out / "calls-v0.jsonl"))
+
+
+@pytest.mark.parametrize("cut", ["terminal", "closure", "charge"])
+def test_resume_across_worker_and_closure_writes(study, cut):
+    study.prepare()
+    set_plan(study.plan, {"google": {"review": "auth_failure"}})
+    assert study.run() == 0
+    # Recreate durable files at the instant of interruption, before the next append.
+    ledger = study.private / "score/ledger.jsonl"
+    lines = ledger.read_bytes().splitlines(keepends=True)
+    events = [json.loads(line) for line in lines]
+    i = next(i for i, row in enumerate(events) if row["event"] == "closure")
+    assert events[i - 1]["event"] == "terminal"
+    through = i + {"terminal": -1, "closure": 1, "charge": 2}[cut]
+    ledger.write_bytes(b"".join(lines[:through]))
+    keep = {e["call_id"] for e in events[:through] if e["event"] == "terminal"}
+    store = CallStore(study.private / "score")
+    for row in store.terminals():
+        if not row["started"] and row["call_id"] not in keep:
+            store.terminal_path(row["call_id"]).unlink()
+    assert study.main("run", "--enrollment", str(study.tmp / "missing"), "--private",
+                      str(study.private), "--resume") == 1
+    assert not (study.private / "score/closure.json").exists()
+    assert study.run("--resume") == 0
+    assert study.report() in (2, 3)
+    events = load_jsonl_file(ledger)
+    assert sum(e["event"] == "closure" for e in events) == 1
+    terminal = [e["call_id"] for e in events if e["event"] == "terminal"]
+    assert len(terminal) == len(set(terminal)) == 24
+    family = [r for r in store.terminals() if r["family"] == "google"]
+    assert len({r["incident"] for r in family}) == 1
+    assert sum(r["started"] for r in family) == 1
+
+
+@pytest.mark.parametrize("lost", [1, 2])
+def test_attainable_review_stop_neighbors(study, monkeypatch, lost):
+    # For m=3 there are 18 reviews. Either side of 10% is reachable, equality is not.
+    study.prepare()
+    schedule = load_json_file(study.out / "schedule-v0.json")
+    failures = {wave[0]["call_id"] for wave in schedule["review"][:lost]}
+    execute = commands.execute
+
+    def inject(store, spec, *args, **kwargs):
+        if spec.call_id in failures:
+            raise OSError("synthetic launch failure")
+        return execute(store, spec, *args, **kwargs)
+
+    monkeypatch.setattr(commands, "execute", inject)
+    assert study.run() == 0
+    assert study.report() in (0, 2, 3)
+    assert study.result()["invalid"] is (lost == 2)

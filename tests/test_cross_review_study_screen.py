@@ -276,3 +276,20 @@ def test_cli_screen_entry_point(tmp_path, monkeypatch, capsys):
     script = Path(__file__).resolve().parents[1] / "scripts" / "eval" / "run_cross_review_study.py"
     proc = subprocess.run(["python3", str(script), "--help"], capture_output=True, text=True, check=False)
     assert proc.returncode == 0 and "screen" in proc.stdout and "report" in proc.stdout
+
+
+def test_empty_base_has_an_o0_witness_and_blob(tmp_path):
+    from scripts.eval.cross_review_study.commands import load_candidate
+
+    repo = make_repo(tmp_path)
+    repo.commit({"src/empty.py": ""}, "chore: empty (#29)", when="2026-09-30T12:00:00+00:00")
+    repo.commit({"src/empty.py": "value = 1\n"}, "feat: fill [model:gpt-x] (#30)\n\nbody",
+                when="2026-10-02T12:00:00+00:00")
+    repo.commit({"src/empty.py": "value = 2\n", "vendor/tests/x.py": "value = 3\n",
+                 "tests/foo.generated.py": "value = 4\n", "tests/bar.py": "value = 5\r\n"},
+                "fix: value (#31)\n\nUse two.\n\nDefect-in: #30", when="2026-10-03T12:00:00+00:00")
+    private, _, rows = screen(tmp_path, repo)
+    candidate = load_candidate(private, artifact_id(30, 31))
+    assert candidate.dossier.section_refs()["O"] == {"O0": "file empty in base"}
+    assert candidate.joins["refs"]["O0"]["blob"] and not candidate.joins["refs"]["O0"]["absent"]
+    assert not candidate.dossier.tests and "O0" not in candidate.material

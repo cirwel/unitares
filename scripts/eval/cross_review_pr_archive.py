@@ -35,42 +35,88 @@ if str(ROOT) not in sys.path:
 from scripts.eval.cross_review_study import screening  # noqa: E402
 from scripts.eval.cross_review_study.core import REPO_SLUG, SNAPSHOT  # noqa: E402
 
-GH = ["unitares-github", "--read-only", "gh"]
-TRAILER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*: \S")
+GH = ["unitares-github", "--read-only", "--repo", REPO_SLUG, "gh"]
+TRAILER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*(?: [A-Za-z0-9-]+)*:")
 BATCH = 20
 
+AUTHOR_FIELDS = "pageInfo { hasNextPage endCursor } nodes { email user { login } }"
+COMMIT_FIELDS = """pageInfo { hasNextPage endCursor }
+  nodes { commit { oid message authors(first: 10) { """ + AUTHOR_FIELDS + """ } } }"""
 PR_FIELDS = """
   number title body headRefName headRefOid baseRefOid
   author { login }
-  commits(first: 100) { nodes { commit { message authors(first: 10) { nodes { email user { login } } } } } }
+  commits(first: 100) { """ + COMMIT_FIELDS + """ }
 """
 
 
 def trailer_lines(message: str) -> list[str]:
     """Lines of the final paragraph when every line there is a ``Key: value`` trailer."""
-    paragraphs = [p for p in message.strip().split("\n\n") if p.strip()]
-    if len(paragraphs) < 2:
+    lines = message.replace("\r\n", "\n").split("\n")
+    while lines and not lines[-1].strip(" \t"):
+        lines.pop()
+    start = len(lines)
+    while start and lines[start - 1].strip(" \t"):
+        start -= 1
+    if not start:
         return []
-    last = [line for line in paragraphs[-1].splitlines() if line.strip()]
+    last = lines[start:]
     return last if last and all(TRAILER_RE.match(line) for line in last) else []
 
 
-def fetch_batch(numbers: list[int]) -> dict[int, dict]:
+def _repository(fields: str) -> dict:
     owner, name = REPO_SLUG.split("/")
-    parts = [f"p{n}: pullRequest(number: {n}) {{{PR_FIELDS}}}" for n in numbers]
-    query = f'query {{ repository(owner: "{owner}", name: "{name}") {{ {" ".join(parts)} }} }}'
+    query = f'query {{ repository(owner: "{owner}", name: "{name}") {{ {fields} }} }}'
     out = subprocess.run(GH + ["api", "graphql", "-f", f"query={query}"],
                          capture_output=True, text=True, timeout=180)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.strip()[:500])
-    repo = json.loads(out.stdout)["data"]["repository"]
+    response = json.loads(out.stdout)
+    if response.get("errors"):
+        raise RuntimeError("incomplete GraphQL response")
+    return response["data"]["repository"]
+
+
+def fetch_batch(numbers: list[int]) -> dict[int, dict]:
+    repo = _repository(" ".join(f"p{n}: pullRequest(number: {n}) {{{PR_FIELDS}}}" for n in numbers))
     return {n: repo[f"p{n}"] for n in numbers if repo.get(f"p{n}")}
 
 
+def complete_metadata(number: int, node: dict) -> None:
+    """Read both connections to exhaustion, refusing partial or non-advancing pages."""
+    def extend(connection, fetch):
+        seen = set()
+        while connection["pageInfo"]["hasNextPage"]:
+            cursor = connection["pageInfo"]["endCursor"]
+            if not cursor or cursor in seen:
+                raise RuntimeError("missing or repeated pagination cursor")
+            seen.add(cursor)
+            page = fetch(json.dumps(cursor))
+            connection["nodes"].extend(page["nodes"])
+            connection["pageInfo"] = page["pageInfo"]
+
+    def commits(after):
+        pr = _repository(f"pullRequest(number:{number}) {{ headRefOid commits(first:100,after:{after}) "
+                         f"{{ {COMMIT_FIELDS} }} }}")["pullRequest"]
+        if pr["headRefOid"] != node["headRefOid"]:
+            raise RuntimeError("PR head changed during pagination")
+        return pr["commits"]
+
+    extend(node["commits"], commits)
+    for item in node["commits"]["nodes"]:
+        commit = item["commit"]
+        oid = json.dumps(commit["oid"])
+        extend(commit["authors"], lambda after: _repository(
+            f"object(oid:{oid}) {{ ... on Commit {{ authors(first:100,after:{after}) "
+            f"{{ {AUTHOR_FIELDS} }} }} }}")["object"]["authors"])
+
+
 def fetch_diff(number: int) -> bytes | None:
-    out = subprocess.run(GH + ["api", f"repos/{REPO_SLUG}/pulls/{number}",
-                               "-H", "Accept: application/vnd.github.diff"],
-                         capture_output=True, timeout=180)
+    try:
+        out = subprocess.run(GH + ["api", f"repos/{REPO_SLUG}/pulls/{number}",
+                                   "-H", "Accept: application/vnd.github.diff"],
+                             capture_output=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     return out.stdout if out.returncode == 0 and out.stdout else None
 
 
@@ -126,6 +172,12 @@ def main() -> int:
             for n in batch:
                 failed_meta[n] = f"graphql:{exc}"[:300]
     for n in numbers:
+        if n in nodes:
+            try:
+                complete_metadata(n, nodes[n])
+            except (RuntimeError, KeyError, TypeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                failed_meta[n] = f"pagination:{exc}"[:300]
+                del nodes[n]
         if n not in nodes and n not in failed_meta:
             failed_meta[n] = "not returned by GitHub"
 

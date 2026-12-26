@@ -38,6 +38,14 @@ class UpdateContext:
     # True when the server clamped the caller's confidence (weak identity), so
     # the value recorded is no longer the caller's own claim.
     confidence_dampened: bool = False
+    # True when a relay filled the confidence in for a caller that stated none
+    # (the gateway's default). Read from the relay's marker, not from the trace.
+    confidence_defaulted: bool = False
+    # This check-in's confidence as the caller sent it, with where it came
+    # from (src/stated_confidence.py), and the trace built from it. Display
+    # only: nothing that computes state, risk or a verdict reads either.
+    stated_confidence: Optional[Dict[str, Any]] = None
+    stated_confidence_trace: Optional[Dict[str, Any]] = None
     epistemic_class: str = "agent_report"
     ethical_drift: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     task_type: str = "mixed"
@@ -79,6 +87,12 @@ class UpdateContext:
     checkpoint_unconfirmed: bool = False
     checkpoint_assessment: Any = None
     checkpoint_assessment_status: str | None = None
+    # Operator selection (UNITARES_CHECKIN_ASSESSOR), captured once per
+    # check-in by the workflow; never read from the request.
+    checkin_assessor: str = "eisv"
+    # Process-local prediction id the no-assessor path mints for a stated
+    # confidence, linked to the accepted checkpoint.
+    checkpoint_prediction_id: str | None = None
 
     # ── Response accumulator (Phase 6) ─────────────────────────────
     response_data: Dict[str, Any] = field(default_factory=dict)

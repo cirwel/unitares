@@ -11,7 +11,7 @@ an analogy or proposal is not mistaken for a deployed contract.
 | You are… | Read in this order |
 |---|---|
 | **A reviewer / first-time visitor** | [repo README](../README.md) → [product](PRODUCT_DEFINITION.md) → [architecture: the record's layers](UNIFIED_ARCHITECTURE.md) → [interface](INTERFACE_CONTRACT.md) → [evidence and limits](EVIDENCE_AND_LIMITS.md) |
-| **Integrating an agent client** | [`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md) → [`integration/CLIENT_CAPABILITY_MATRIX.md`](integration/CLIENT_CAPABILITY_MATRIX.md) → [`manual/04-integrating-agents.md`](manual/04-integrating-agents.md) → [`integration/MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) → [`guides/TROUBLESHOOTING.md`](guides/TROUBLESHOOTING.md) |
+| **Integrating an agent client** | [`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md) → [`integration/MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) → [`manual/04-integrating-agents.md`](manual/04-integrating-agents.md) → [`guides/TROUBLESHOOTING.md`](guides/TROUBLESHOOTING.md) |
 | **Installing / deploying** | [`manual/02-install.md`](manual/02-install.md) → [`install/PLAYBOOK.md`](install/PLAYBOOK.md) → [`operations/OPERATOR_RUNBOOK.md`](operations/OPERATOR_RUNBOOK.md) |
 | **Contributing to the identity layer** | [`../AGENTS.md`](../AGENTS.md) → [`ontology/README.md`](ontology/README.md) → [`ontology/identity.md`](ontology/identity.md) → [`ontology/plan.md`](ontology/plan.md) |
 | **Following current research** | [current designs and contracts](proposals/active/README.md); [frozen protocols](proposals/registered/README.md) have their own registration and execution rules |
@@ -38,7 +38,7 @@ A cohesive, multi-chapter front door for operators and integrators. Thin chapter
 - **[`PRODUCT_DEFINITION.md`](PRODUCT_DEFINITION.md)** — what UNITARES is, in plain language: the one-sentence product, the Core/userland boundary, MCP's place in the stack, identity, claims/evidence, review, outcomes, and reconstruction, and the honest limits. Start here when the architecture nouns aren't landing.
 - **[`UNIFIED_ARCHITECTURE.md`](UNIFIED_ARCHITECTURE.md)** — the canonical architecture doc, organized around the record: userlands and interfaces, then the core layers (identity and lineage, findings and the knowledge graph, review, outcomes, policy and the EISV instrument), coordination, and storage, with each layer's maturity. Start here for architecture.
 - **[`EISV_COMPUTATION.md`](EISV_COMPUTATION.md)** — the owner of the EISV instrument: how each check-in's state estimate, risk, and margin are computed, the warmup stages, and what the evidence does and does not show.
-- **[`FLAGS.md`](FLAGS.md)** — generated catalog of `UNITARES_*` / `GOVERNANCE_*` environment reads and their reader fallbacks.
+- **[`FLAGS.md`](FLAGS.md)** — generated catalog of `UNITARES_*` / `GOVERNANCE_*` environment reads and their reader fallbacks, grouped by who each one is for.
 - **[`REPO_SCOPE.md`](REPO_SCOPE.md)** — what belongs in this repository and what belongs in an operator's own deployment repository.
 - **[`INTERFACE_CONTRACT.md`](INTERFACE_CONTRACT.md)** — versioned, transport-neutral capability names and the boundary between tool reachability and host lifecycle integration.
 - **[`REVIEWER_GUIDE.md`](REVIEWER_GUIDE.md)** — guided tour for reviewers evaluating the project.
@@ -66,8 +66,9 @@ Operating guidance for individual subsystems lives next to the code as Skills, n
 User- and integrator-facing how-tos. Thin by design — most architecture lives in `UNIFIED_ARCHITECTURE.md` and the repo README.
 
 - [`AGENT_SESSION_WALKTHROUGH.md`](guides/AGENT_SESSION_WALKTHROUGH.md) — one task across two processes, every call with the server's captured response: search, start, check in, grade, exit cleanly, hand off
+- [`CONSULT.md`](guides/CONSULT.md) — ask another model for advice: a real answer, the calls, and how to connect a local model or Claude, Codex and Antigravity
 - [`CODEX_START.md`](guides/CODEX_START.md) — human-facing Codex quickstart for direct repository work
-- [`INDEPENDENT_OPERATOR_COHORT.md`](guides/INDEPENDENT_OPERATOR_COHORT.md) — participant-facing invitation and onboarding outline for the registered independent-operator usability study
+- [`INDEPENDENT_OPERATOR_COHORT.md`](guides/INDEPENDENT_OPERATOR_COHORT.md) — onboarding requirements for the independent-operator study (v0 recruitment closed without enrollment)
 - [`START_HERE.md`](guides/START_HERE.md) — compatibility redirect to the current audience paths
 - [`TROUBLESHOOTING.md`](guides/TROUBLESHOOTING.md) — canonical symptom-and-recovery guide
 - [`CIRS_PROTOCOL.md`](guides/CIRS_PROTOCOL.md) — multi-agent coordination protocol (specialized; not a general architecture overview)
@@ -76,9 +77,9 @@ User- and integrator-facing how-tos. Thin by design — most architecture lives 
 
 ### `install/` — installation
 
-- [`CHOOSING_INSTALLATION.md`](install/CHOOSING_INSTALLATION.md) — choose one primary installation: Homebrew preview, Docker Compose (including its opt-in [core profile](manual/02-install.md#a-smaller-stack-the-core-profile)), or a source checkout.
+- [`CHOOSING_INSTALLATION.md`](install/CHOOSING_INSTALLATION.md) — choose one primary installation: Homebrew preview, Docker Compose (which can [run with fewer parts](manual/03-running-the-server.md#running-with-fewer-parts)), or a source checkout.
 - [`HOMEBREW_SETUP.md`](install/HOMEBREW_SETUP.md) — published Apple Silicon Homebrew preview, private configuration, database readiness and native service control. Package install and first-time provisioning are in the [tap README](https://github.com/cirwel/homebrew-unitares).
-- [`PLAYBOOK.md`](install/PLAYBOOK.md) — advanced source-checkout install (Homebrew Postgres, manually built extensions, native Python). Docker setup is in the [installation manual](manual/02-install.md#21-docker-quickstart). **Live reference** — keep this current.
+- [`PLAYBOOK.md`](install/PLAYBOOK.md) — advanced source-checkout install (Homebrew Postgres, manually built extensions, native Python). Docker setup is in the [installation manual](manual/02-install.md#on-a-server). **Live reference** — keep this current.
 - [`cross-machine-surface.md`](install/cross-machine-surface.md) — *point-in-time install-surface audit (2026-04-24), preserved as a record.* Inventory of machine-varying values; useful background for a cross-machine setup, but the install path itself is `PLAYBOOK.md`, not this.
 
 ### `deployment/` — hosted installation
@@ -87,8 +88,8 @@ User- and integrator-facing how-tos. Thin by design — most architecture lives 
 
 ### `integration/` — MCP and client wiring
 
-- [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) — Streamable HTTP MCP endpoints, stdio bridges, and hosted/client-neutral setup
-- [`CLIENT_CAPABILITY_MATRIX.md`](integration/CLIENT_CAPABILITY_MATRIX.md) — what direct MCP, host plugins, adapters, and UNITARES Resident do and do not automate
+- [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) — every way to reach the server (one-command install, direct MCP, stdio bridge, REST, hosted connector, gateway), every layer that adds the lifecycle (plugin, host adapter, SDK), and Claude Code tool names
+- [`REMOTE_CONNECTORS.md`](integration/REMOTE_CONNECTORS.md) — operator reference for hosted connectors, tunnels, Bearer and OAuth
 - [`INTENT_MAP.md`](integration/INTENT_MAP.md) — *draft:* the tool surface organized by agent need, with recipes and the guarantees it does not make
 - [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md) — *draft:* overlaps, gaps and open questions behind the intent map, and a proposed check for new tools
 
@@ -132,7 +133,7 @@ For people working on UNITARES itself, not using it.
 
 ### `releases/` — release notes and errata
 
-Per-release notes and post-release errata, for example [`releases/3.4.0.md`](releases/3.4.0.md) and [`releases/4.0.0.md`](releases/4.0.0.md). [`CHANGELOG.md`](CHANGELOG.md) is the cumulative history from `3.0.0` onward; pre-`3.0.0` history lives in [`releases/archive/CHANGELOG-pre-3.0.md`](releases/archive/CHANGELOG-pre-3.0.md).
+Per-release notes and post-release errata, for example [`releases/3.4.0.md`](releases/3.4.0.md) and [`releases/4.0.0.md`](releases/4.0.0.md). [`CHANGELOG.md`](CHANGELOG.md) covers the current major version; `3.0.0` to `4.1.0` are in [the changelog as tagged at `v5.2.0`](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md), and pre-`3.0.0` history lives in [`releases/archive/CHANGELOG-pre-3.0.md`](releases/archive/CHANGELOG-pre-3.0.md).
 
 ## Research, provenance, and optional interpretation
 

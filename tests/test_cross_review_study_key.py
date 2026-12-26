@@ -43,6 +43,8 @@ class KeyEnv:
                                                                     tmp_path / "realhome"))))
         self.private = tmp_path / "private"
         self.clock = FakeClock(utc("2026-12-10T08:00Z"))
+        # Replay the historical calendar with a synthetic amendment date for stub calls only.
+        monkeypatch.setattr(commands, "APPROVAL_FLOOR", utc("2026-12-09T22:00Z"))
         monkeypatch.setenv("HOME", str(tmp_path / "runnerhome"))
         monkeypatch.setattr(screening, "SNAPSHOT", repo.head())
         monkeypatch.setattr(lanes.adapter("codex"), "admin_config_conflict", lambda paths=None: None)

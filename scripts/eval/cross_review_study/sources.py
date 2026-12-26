@@ -13,7 +13,7 @@ from typing import Iterable, Sequence
 
 from scripts.dev.check_detection_record import _plain_lines as _pinned_plain_lines
 from scripts.dev.check_detection_record import detection_fields
-from scripts.eval.cross_review_study.core import FAMILIES, REPO_SLUG, SpecGap, ascii_blank, ascii_strip
+from scripts.eval.cross_review_study.core import FAMILIES, REPO_SLUG, StudyError, ascii_blank, ascii_strip
 
 # ---------------------------------------------------------------------------
 # Lines
@@ -48,9 +48,13 @@ def field_value(line: str, name: str) -> str | None:
     return rest if colon and _ascii_fold(head) == name else None
 
 
+def message_subject(message: str) -> str:
+    return message.partition("\n")[0].removesuffix("\r")
+
+
 def message_body(message: str) -> str:
     """The commit body: everything after the subject line and its blank separator."""
-    lines = message.split("\n", 1)
+    lines = message.replace("\r\n", "\n").split("\n", 1)
     if len(lines) == 1:
         return ""
     rest = lines[1]
@@ -66,7 +70,6 @@ def message_body(message: str) -> str:
 FIX_SUBJECT = re.compile(r"^fix(?:\([^)]+\))?!?:")
 TERMINAL_PR = re.compile(r"\(#([0-9]+)\)$")
 _BOUNDED_LOCAL = re.compile(r"(?<![A-Za-z0-9_])#([0-9]+)(?![A-Za-z0-9_])")
-_ANY_HASH_NUMBER = re.compile(r"#([0-9]+)")
 _QUALIFIED = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)")
 _PR_URL = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)(?![0-9])",
                      re.IGNORECASE)
@@ -97,35 +100,16 @@ def local_citations(text: str, *, fix_pr: int, candidate_prs: set[int]) -> set[i
         qualified_spans.append(match.span())
         repo = match.group(1)
         number = int(match.group(2))
-        if repo == REPO_SLUG:
+        if repo.lower() == REPO_SLUG:
             found.add(number)
-        elif repo.lower() == REPO_SLUG and number in candidate_prs:
-            raise SpecGap("Section 4.5, Priority: qualified reference case",
-                          f"reference {match.group(0)!r} names this repository only under case "
-                          "folding; the text does not say whether owner and name compare "
-                          "case-insensitively")
     for match in _PR_URL.finditer(text):
-        owner, name, number = match.group(1), match.group(2), int(match.group(3))
-        exact = f"{owner}/{name}" == REPO_SLUG and match.group(0).startswith(
-            ("https://github.com/", "http://github.com/"))
-        if exact:
-            found.add(number)
-        elif f"{owner}/{name}".lower() == REPO_SLUG and number in candidate_prs:
-            raise SpecGap("Section 4.5, Priority: repository PR URL case",
-                          f"URL {match.group(0)!r} names this repository only under case folding")
-    bounded = {m.start() for m in _BOUNDED_LOCAL.finditer(text)}
-    for match in _ANY_HASH_NUMBER.finditer(text):
-        if any(start <= match.start() < end for start, end in qualified_spans):
-            continue
-        number = int(match.group(1))
-        if match.start() in bounded and _BOUNDED_LOCAL.match(text, match.start()):
-            found.add(number)
-        elif number in candidate_prs and number != fix_pr:
-            raise SpecGap("Section 4.5, Priority: local #N token boundary",
-                          f"#{number} is adjacent to an identifier character in {text[max(0, match.start() - 12):match.end() + 12]!r}; "
-                          "the text does not define the boundary of a local #N token")
+        if f"{match[1]}/{match[2]}".lower() == REPO_SLUG:
+            found.add(int(match[3]))
+    for match in _BOUNDED_LOCAL.finditer(text):
+        if not any(start <= match.start() < end for start, end in qualified_spans):
+            found.add(int(match[1]))
     found.discard(fix_pr)
-    return found
+    return found & candidate_prs
 
 
 def defect_in_values(text: str | None) -> list[str]:
@@ -167,17 +151,7 @@ def model_family(value: str) -> str | None:
 
 
 def subject_tags(subject: str) -> list[str]:
-    """The landing subject's ``[model:...]`` declarations, as written. Section 4.6 trims
-    outer ASCII whitespace from field values; a subject tag is not a field, and the text
-    does not say whether its value is trimmed, so the runner refuses a tag value with outer
-    whitespace instead of choosing."""
-    tags = [m.group(1) for m in _SUBJECT_TAG.finditer(subject)]
-    for tag in tags:
-        if tag != tag.strip():
-            raise SpecGap("Section 4.6, Author stratum: [model:...] tag whitespace",
-                          f"the subject tag value {tag!r} has outer whitespace; the text trims field "
-                          "values but does not say whether a [model:...] value is trimmed")
-    return tags
+    return [ascii_strip(m.group(1)) for m in _SUBJECT_TAG.finditer(subject)]
 
 
 def _fields(lines: Sequence[str], name: str) -> list[str]:
@@ -187,19 +161,9 @@ def _fields(lines: Sequence[str], name: str) -> list[str]:
 
 
 def _first_line(entry: str) -> str:
-    """Section 4.6: "For archived commit trailers, apply the same field-name and value rules
-    to each entry of commit_trailers." Those rules read a field and "the value on that line".
-    Lines are split as the pinned parser splits bodies (``str.splitlines``). An entry of one
-    line is that field. The text does not say how to read an entry that spans more than one
-    line (one field, several fields, or a field with continuation lines), so the runner
-    refuses one; the archive exporter writes one line per entry."""
-    lines = entry.splitlines()
-    if len(lines) > 1:
-        raise SpecGap("Section 4.6, Author stratum: multi-line commit_trailers entry",
-                      f"the archived commit_trailers entry {entry!r} spans {len(lines)} lines; the "
-                      "text applies the field rules to each entry and reads the value on the field's "
-                      "line, but does not say how to read an entry of more than one line")
-    return lines[0] if lines else ""
+    if "\r" in entry or "\n" in entry:
+        raise StudyError("multi-line commit_trailers entry")
+    return entry
 
 
 def coauthor_model_ids(values: Sequence[str]) -> list[str]:
@@ -245,13 +209,7 @@ def author_stratum(*, archived_body: str | None, subject: str, landing_message: 
     the landing body and of ``commit_trailers`` contributes each model identifier its value
     holds.
 
-    The text takes ``Co-authored-by:`` fields beside the ``Model:`` fields ("For landing
-    trailers, take every eligible Model: and Co-authored-by: field"), then requires "at
-    least one model declaration" and checks "model-naming Co-authored-by: trailers for
-    contradicting contributor families". Whether a Co-authored-by model identifier is itself
-    a model declaration, or only a contributor family checked for contradiction, is not
-    stated. Both readings are evaluated; the runner refuses when they give different strata.
-    When both exclude for different reasons, the recorded reason names both.
+    Co-author identifiers can contradict a declaration but cannot supply one.
     """
     body_models = _fields(plain_lines(archived_body), "model")
     landing_lines = plain_lines(message_body(landing_message))
@@ -283,45 +241,20 @@ def author_stratum(*, archived_body: str | None, subject: str, landing_message: 
     for family in sorted({model_family(i) for i in coauthor_ids}):
         basis.append(f"coauthor:{family}")
 
-    def decide(coauthor_declares: bool) -> tuple[str | None, str]:
-        families, unmappable = _declaration_family_set(declared + (coauthor_ids if coauthor_declares
-                                                                   else []))
-        if not families and not unmappable:
-            return None, "no_model_declaration"
-        if unmappable and families:
-            raise SpecGap("Section 4.6, Author stratum: unmappable declarations",
-                          f"unmappable declarations {list(unmappable)!r} accompany mappable ones; the "
-                          "text does not say whether an unmappable declaration excludes the case or "
-                          "is itself excluded from consideration")
-        if not families:
-            # An empty value (empty after trimming) is a field the text does not classify as
-            # an unmappable declaration or as no declaration. Both exclude the case here, so
-            # the label records the fact without choosing; beside a mappable declaration the
-            # case refuses above.
-            if all(value == "" for value in unmappable):
-                return None, "empty_model_declaration"
-            return None, "unmappable_declaration"
-        if len(families) > 1:
-            return None, "declared_family_disagreement"
-        family = next(iter(families))
-        if branch_family is not None and branch_family != family:
-            return None, "branch_contradiction"
-        if {model_family(i) for i in coauthor_ids} - {family}:
-            return None, "coauthor_contradiction"
-        return family, "declared"
-
-    check_only = decide(False)
-    as_declaration = decide(True)
-    if check_only[0] != as_declaration[0]:
-        raise SpecGap("Section 4.6, Author stratum: Co-authored-by model identifiers",
-                      f"Co-authored-by model identifiers {coauthor_ids!r} decide the stratum: as "
-                      f"contradiction checks only the case is "
-                      f"{check_only[0] or 'excluded (' + check_only[1] + ')'}, as model declarations "
-                      f"it is {as_declaration[0] or 'excluded (' + as_declaration[1] + ')'}; the text "
-                      "does not say whether such an identifier is a model declaration")
-    reason = check_only[1] if check_only[1] == as_declaration[1] else "|".join(
-        sorted({check_only[1], as_declaration[1]}))
-    return Attribution(check_only[0], reason, basis)
+    families, unmappable = _declaration_family_set(declared)
+    if unmappable:
+        reason = "unmappable_declaration" if any(unmappable) else "empty_model_declaration"
+        return Attribution(None, reason, basis)
+    if not families:
+        return Attribution(None, "no_model_declaration", basis)
+    if len(families) > 1:
+        return Attribution(None, "declared_family_disagreement", basis)
+    family = next(iter(families))
+    if branch_family is not None and branch_family != family:
+        return Attribution(None, "branch_contradiction", basis)
+    if {model_family(i) for i in coauthor_ids} - {family}:
+        return Attribution(None, "coauthor_contradiction", basis)
+    return Attribution(family, "declared", basis)
 
 
 # ---------------------------------------------------------------------------
@@ -329,15 +262,13 @@ def author_stratum(*, archived_body: str | None, subject: str, landing_message: 
 # ---------------------------------------------------------------------------
 
 _DETECTOR_MODEL = re.compile(r"(claude|gpt|gemini)-[a-z0-9][a-z0-9.-]*")
-_DETECTOR_REGEX = re.compile(r"(?:codex-|agy-|antigravity-|claude-code-)?(claude|gpt|gemini)-[a-z0-9][a-z0-9.-]*")
 HOST_PREFIXES = ("codex-", "agy-", "antigravity-", "claude-code-")
 HOST_ONLY = ("codex", "agy", "antigravity", "claude-code")
 _PREFIX_FAMILY = {"claude": "anthropic", "gpt": "openai", "gemini": "google"}
 
 
-def _second_family(model: str, first: str, *, hyphen: bool) -> bool:
-    suffix = "-" if hyphen else ""
-    pattern = re.compile(r"(?:^|(?<=[^a-z0-9]))(claude|gpt|gemini)" + re.escape(suffix))
+def _second_family(model: str, first: str) -> bool:
+    pattern = re.compile(r"(?:^|(?<=[^a-z0-9]))(claude|gpt|gemini)-")
     return any(_PREFIX_FAMILY[m.group(1)] != first for m in pattern.finditer(model))
 
 
@@ -356,21 +287,10 @@ def map_detector_value(value: str) -> tuple[str, str]:
             stripped = text[len(prefix):]
             break
     strip_reading = _DETECTOR_MODEL.fullmatch(stripped)
-    regex_reading = _DETECTOR_REGEX.fullmatch(text)
     strip_family = _PREFIX_FAMILY[strip_reading.group(1)] if strip_reading else None
-    regex_family = _PREFIX_FAMILY[regex_reading.group(1)] if regex_reading else None
-    if strip_family != regex_family:
-        raise SpecGap("Section 4, Historical detector: host prefix",
-                      f"value {value!r} maps differently when the host prefix is stripped first "
-                      "than when the optional-prefix pattern is matched whole")
     if strip_family is None:
         return "unknown", "no_model_identifier"
-    checks = {_second_family(stripped, strip_family, hyphen=h) for h in (True, False)}
-    if len(checks) > 1:
-        raise SpecGap("Section 4, Historical detector: second family prefix",
-                      f"value {value!r}: whether a second model-family prefix must be followed by "
-                      "a hyphen is unspecified and changes the outcome")
-    if checks.pop():
+    if _second_family(stripped, strip_family):
         return "unknown", "second_family_prefix"
     return strip_family, "model_identifier"
 
@@ -423,13 +343,7 @@ _SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 
 
 def _term_in(text: str) -> bool:
-    exact = any(term in text for term in HEADING_TERMS)
-    folded = any(term in text.lower() for term in HEADING_TERMS)
-    if exact != folded:
-        raise SpecGap("Section 5, Dossier: heading terms",
-                      f"heading {text!r} contains a stripping term only under case folding; the "
-                      "text does not say whether heading terms match case-insensitively")
-    return exact
+    return any(term in text.lower() for term in HEADING_TERMS)
 
 
 _LIST_ITEM = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)")
@@ -495,51 +409,23 @@ def clean_description(text: str) -> list[str]:
 
 def clean_description_indexed(text: str) -> list[tuple[int, str]]:
     """Section 5 cleaning; each kept line with its 1-based line number in ``text``."""
-    if "\r" in text:
-        raise SpecGap("Section 5 / Section 12 DESCRIPTION", "the fix description contains CR; "
-                      "line splitting of CR text is unspecified")
-    lines = text_lines(text)
+    lines = text_lines(text.replace("\r\n", "\n").replace("\r", "\n"))
     headings = _headings(lines)
     out: list[tuple[int, str]] = []
     skip_level: int | None = None
-    fence = ""
     for index, line in enumerate(lines):
         heading = headings.get(index)
         if heading is not None:
-            level, heading_text, last, multi = heading
+            level, heading_text, _, _ = heading
             ends_skip = skip_level is not None and level <= skip_level
             starts_skip = (skip_level is None or ends_skip) and _term_in(heading_text)
-            if multi and (ends_skip or starts_skip):
-                raise SpecGap("Section 5, Dossier: setext headings",
-                              f"lines {index + 1}-{last + 1} form a setext heading whose content "
-                              "spans several lines; which lines a multi-line heading covers "
-                              "under 'Markdown headings' is not registered")
             if ends_skip:
                 skip_level = None
             if starts_skip:
                 skip_level = level
-        run = _FENCE.match(line)
-        in_fence = bool(fence) or bool(run)
-        if run:
-            marker = run.group(1)
-            if not fence:
-                if not (marker[0] == "`" and "`" in run.group(2)):
-                    fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence) and not run.group(2).strip():
-                fence = ""
         if skip_level is not None:
             continue
-        if line.startswith(">"):
-            continue
-        if re.match(r"^ {1,3}>", line):
-            raise SpecGap("Section 5, Dossier: quoted lines",
-                          f"line {line!r} is an indented block quote; the text strips lines "
-                          "beginning '>' and does not cover indentation")
-        if line.lower().startswith(TRAILER_PREFIXES):
-            if in_fence:
-                raise SpecGap("Section 5, Dossier: standalone trailer lines",
-                              f"line {line!r} begins with an omitted trailer key inside fenced "
-                              "code; the text does not say whether a fenced line is 'standalone'")
+        if re.match(r"^ {0,3}>", line) or line.lower().startswith(TRAILER_PREFIXES):
             continue
         out.append((index + 1, line))
     return out
@@ -581,7 +467,7 @@ def fix_description(*, archive_title: str | None, archive_body: str | None, has_
     Test availability before dossier cleaning." Cleaning then decides primary evidence."""
     if has_row and _available(archive_title) and _available(archive_body):
         return _describe(archive_title, archive_body, "archived_pr")
-    return _describe(landed_message.split("\n", 1)[0], message_body(landed_message), "landed_description")
+    return _describe(message_subject(landed_message), message_body(landed_message), "landed_description")
 
 
 #: Section 5: whole tokens, matched on line content without the diff sign.

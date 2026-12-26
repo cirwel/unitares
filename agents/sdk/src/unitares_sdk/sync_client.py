@@ -27,6 +27,7 @@ from unitares_sdk.models import (
     _host_ids_list,
     ArchiveResult,
     AuditResult,
+    CheckinRecorded,
     CheckinReplay,
     CheckinResult,
     CleanupResult,
@@ -205,11 +206,13 @@ class SyncGovernanceClient:
         response_mode: str = "compact",
         epistemic_class: str | None = None,
         **kwargs: Any,
-    ) -> CheckinResult | CheckinReplay:
+    ) -> CheckinResult | CheckinReplay | CheckinRecorded:
         """Sync mirror of :meth:`UnitaresClient.checkin`.
 
         A repeated idempotency key can return a ``CheckinReplay`` with the
         accepted checkpoint and no new verdict.
+        A server with no assessor returns ``CheckinRecorded``: the checkpoint,
+        and no verdict.
 
         ``confidence`` and ``epistemic_class`` default to ``None`` and are
         omitted when unset: a non-None confidence mints a scored calibration
@@ -235,8 +238,8 @@ class SyncGovernanceClient:
         self._raise_for_tool_failure("sync_state", raw)
 
         result = parse_checkin_result(raw)
-        if isinstance(result, CheckinReplay):
-            return result
+        if isinstance(result, (CheckinReplay, CheckinRecorded)):
+            return result  # No assessment, so no metrics to pass on.
         metrics = result.metrics
 
         # RFC §7.13: emit substrate observation alongside process_agent_update

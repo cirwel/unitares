@@ -13,7 +13,9 @@ from src.mcp_handlers.observability.outcome_events import _record_outcome_event_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome_id", ["outcome-parity", None])
 async def test_legacy_adapter_preserves_owner_acknowledgement_and_write(outcome_id):
-    """Both entry points retain success/failure, grading and argument mutation."""
+    """Both entry points retain success/failure and grading, and neither
+    mutates the caller's arguments: popping the trust key from the caller's
+    dict made a retry with the same dict run unvouched (review of #3596)."""
     db = SimpleNamespace(
         get_latest_eisv_by_agent_id=AsyncMock(return_value=None),
         record_outcome_event=AsyncMock(return_value=outcome_id),
@@ -45,8 +47,8 @@ async def test_legacy_adapter_preserves_owner_acknowledgement_and_write(outcome_
     assert adapter_ack == owner_ack
     assert db.record_outcome_event.await_count == 2
     assert db.record_outcome_event.await_args.kwargs == owner_write
-    assert adapter_arguments == owner_arguments
-    assert "_trusted_ingestion" not in owner_arguments
+    assert adapter_arguments == owner_arguments == submitted
+    assert owner_arguments["_trusted_ingestion"] is True
     assert owner_write["detail"]["calibration_excluded"] is True
     if outcome_id is None:
         assert owner_ack["error_code"] == "DB_ERROR"

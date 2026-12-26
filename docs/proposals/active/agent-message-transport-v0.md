@@ -1,8 +1,8 @@
 # Agent message transport v0
 
 **Status: deployed** (re-read 2026-09-23, proposals audit). The live
-`governance` database is at migration 70 and `lease_plane.topic_messages`
-exists; the lease plane (`:8788`) serves `/v1/msg/*` behind its bearer gate.
+`governance` database has `lease_plane.topic_messages` (migration 069); the
+lease plane (`:8788`) serves `/v1/msg/*` behind its bearer gate.
 This document is the contract for those routes. It is deliberately *not* an
 amendment to `surface-lease-plane-v0.md`: leases and messages share a node, not
 a contract.
@@ -186,7 +186,8 @@ they are worth recording because each is a trap for the next person:**
    `required_for_surface?/1`. A guard reading only the global mode would then
    pass while `authorize/4` short-circuited to `:ok`, serving mail to any
    bearer holder. `docker-compose.yml` already ships that set defaulting to
-   `maintenance`, so this was the *shipped* configuration, not a hypothetical.
+   `maintenance,dialectic_beam`, so this was the *shipped* configuration, not a
+   hypothetical.
 3. **It would have stood down unrelated telemetry.** Narrowing the surface-kind
    set moves every *other* lease surface from `:log` to `:off` — verification
    stops and the `IdentityMetrics` counters stop advancing. Enabling a mailbox

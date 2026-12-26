@@ -73,7 +73,8 @@ def test_landing_docs_link_the_proprioception_contract():
 
     for text in (readme, start_here, evaluation_index):
         assert "eisv-proprioception-contract.md" in text
-    assert "runtime [proprioception]" in readme
+    product = (ROOT / "docs" / "PRODUCT_DEFINITION.md").read_text()
+    assert "runtime [proprioception]" in product
     assert "not an outcome oracle" in contract
     assert "external outcome evidence" in contract
     assert "task-negative" in evaluation_index

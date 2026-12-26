@@ -48,9 +48,13 @@ defmodule AgentOrchestrator.Application do
     # returns 503 on every request (fail closed, never silently open). Mirrors
     # the lease plane's posture; matters more here because POST /v1/agents spawns
     # an OS process — an unauthenticated reach is RCE.
-    if token = System.get_env("AGENT_ORCHESTRATOR_BEARER_TOKEN") do
-      Application.put_env(:agent_orchestrator, :bearer_token, token)
+    shared = System.get_env("AGENT_ORCHESTRATOR_BEARER_TOKEN")
+
+    if shared do
+      Application.put_env(:agent_orchestrator, :bearer_token, shared)
     end
+
+    configure_write_token(System.get_env("AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN"), shared)
 
     configure_lease_client_from_env()
 
@@ -70,6 +74,45 @@ defmodule AgentOrchestrator.Application do
 
     opts = [strategy: :one_for_one, name: AgentOrchestrator.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  @doc false
+  # The optional second bearer for write-capable launch profiles (HTTPAuth).
+  # Unset or blank: nothing is stored and the shared bearer starts every
+  # profile, as before, with one warning saying so. Equal to the shared
+  # bearer: refused here, so the service never runs with a setting that
+  # reads as a restriction and restricts nothing.
+  def configure_write_token(raw, shared) do
+    case raw && String.trim(raw) do
+      blank when blank in [nil, ""] ->
+        Application.delete_env(:agent_orchestrator, :write_bearer_token)
+
+        Logger.warning(
+          "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN is not set: write-capable launch " <>
+            "profiles are startable with the shared bearer"
+        )
+
+        :unset
+
+      token ->
+        if is_binary(shared) and Plug.Crypto.secure_compare(token, String.trim(shared)) do
+          raise ArgumentError,
+                "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN equals AGENT_ORCHESTRATOR_BEARER_TOKEN; " <>
+                  "set a different value or unset it"
+        end
+
+        # A header cannot carry a control character or a line break.
+        if token =~ ~r/[^\x21-\x7E]/ do
+          Logger.warning(
+            "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN holds whitespace or non-printing " <>
+              "characters; a request may be unable to present it, and write-capable " <>
+              "launch profiles are then refused"
+          )
+        end
+
+        Application.put_env(:agent_orchestrator, :write_bearer_token, token)
+        :set
+    end
   end
 
   defp idempotency_children do

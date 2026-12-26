@@ -108,6 +108,9 @@ New servers return `checkpoint` when neutral acceptance is known:
   returned (not atomic durability of every effect); `failed` may have partial
   effects; a crash can leave `started` ambiguous. Keyed retries never restart
   these deliveries, including ones that never started.
+- On a server with no assessor (`assessor: "none"`, the opt-in core profile)
+  the status is `not_requested`, or `not_repeated` on a keyed replay, and no
+  `state_persistence` receipt follows: no assessment row is written.
 
 On completed check-ins that reach the state writer, `state_persistence`
 describes the assessment-row acknowledgement:
@@ -135,6 +138,19 @@ describes the assessment-row acknowledgement:
   `prediction_source` (which prediction was graded), and `calibration_excluded: true`
   when confidence was scraped rather than bound (meaning the row does not train
   calibration).
+- `calibration_admission` says what calibration did with the outcome: `queued`
+  (prediction-bound; delivered later), `recorded` (applied now), `not_admitted`,
+  or `failed` (admitted, but the write did not complete). A refusal lists every
+  reason in `calibration_admission_reasons`: `no_confidence`,
+  `calibration_excluded`, `below_evidence_floor`, or `not_queued`. A replay
+  reports whether the first write queued a delivery; a replay of a refusal
+  reads `not_queued` only, since the first reply named the conditions. Read it
+  rather than inferring admission from
+  `calibration_excluded: false`; a `claim_only` row is not excluded and still
+  does not train calibration. An outcome you report yourself, or send as
+  `recent_tool_results`, is capped below the evidence floor however it is
+  phrased, so expect `below_evidence_floor` unless the server or an outside
+  signal observed it.
 - When `UNITARES_REVIEW_NUDGE` is enabled, a warmed session may receive a
   once-per-session `review_suggested` nudge for low confidence, high complexity,
   or a guide verdict, pointing to `request_review` (on-record review) or

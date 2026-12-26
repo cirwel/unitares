@@ -42,7 +42,7 @@ _ACK_NEXT_ACTION = (
 def _isolate_later_notices(monkeypatch):
     monkeypatch.setattr(
         "src.services.model_observations.attach_model_observation",
-        AsyncMock(side_effect=lambda result: result),
+        AsyncMock(side_effect=lambda result, **_: result),
     )
     monkeypatch.setattr(
         "src.knowledge_notices.attach_notices",

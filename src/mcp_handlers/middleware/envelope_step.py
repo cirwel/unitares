@@ -1109,6 +1109,29 @@ def build_experience_envelope(
     )
     if canonical_name == "process_agent_update" and _checkpoint_receipt_only(source_payload, checkpoint):
         return _checkpoint_only_envelope(friendly_name, source_payload, checkpoint, arguments)
+    if canonical_name == "get_governance_metrics" and source_payload.get("assessor") == "none":
+        # A server with no assessor reads identity, lifecycle and the latest
+        # checkpoint. Nothing below may derive a state, risk or verdict.
+        envelope.update(_lift(
+            source_payload,
+            "agent_id", "agent_uuid", "public_handle", "display_name", "status",
+            "purpose", "assessor", "last_checkpoint", "last_checkpoint_error",
+            "summary", "next_action",
+        ))
+        # _lift drops None, but the contract says last_checkpoint is null
+        # before the first check-in and on a failed read, so keep the key.
+        if "last_checkpoint" in source_payload:
+            envelope["last_checkpoint"] = source_payload["last_checkpoint"]
+        write_gate = source_payload.get("write_gate")
+        if isinstance(write_gate, dict) and "writes_held" in write_gate:
+            envelope["action_summary"] = _lift(
+                write_gate, "paused", "writes_held", "expiry_eligible",
+                "held", "expires_at", "note",
+            )
+        assurance = _metrics_identity_assurance(source_payload, binding_assurance)
+        if assurance:
+            envelope["identity_assurance"] = assurance
+        return envelope
     # Resolve the tactical prediction id ONCE, canonical-source first.
     # _harvest_payload treats a nested raw_governance as the canonical payload,
     # so preferring the outer copy could hand back a stale id when a caller
@@ -1359,6 +1382,23 @@ def build_experience_envelope(
         reading_coverage = payload.get("reading_coverage")
         if isinstance(reading_coverage, dict) and not include_raw:
             envelope["reading_coverage"] = reading_coverage
+        # Which published axes are held rather than read. Sent on every
+        # check-in while it applies, unlike the coverage account above. The
+        # default receipt publishes no E/I/S/V, so it does not carry this.
+        held_axes = payload.get("held_axes")
+        if isinstance(held_axes, dict) and held_axes and not include_raw:
+            envelope["held_axes"] = held_axes
+        # Where each published number comes from; present under the ODE
+        # fallback too, and carries the source-change notice when there is one.
+        axis_readings = payload.get("axis_readings")
+        if isinstance(axis_readings, dict) and axis_readings and not include_raw:
+            envelope["axis_readings"] = axis_readings
+        # The agent's own stated confidence against its own recent level,
+        # without the list of recent values (the full response keeps it).
+        from src.stated_confidence import compact_trace
+        stated_confidence = compact_trace(payload.get("stated_confidence"))
+        if stated_confidence and not include_raw:
+            envelope["stated_confidence"] = stated_confidence
         # This check-in's non-fatal warnings (update_response_service mints
         # them, e.g. "confidence dampened" on a weak binding or a failed
         # evidence write; the tool description says to inspect them for
@@ -1723,14 +1763,65 @@ def build_experience_envelope(
         ).items():
             if value != []:
                 state_summary[key] = value
+        # Admission is what calibration did with the row. calibration_excluded
+        # is one reason among three, so a row with no confidence or a weight
+        # below the floor read "excluded: false" and looked counted.
+        admission = source_payload.get("calibration_admission")
+        admission_reasons = list(source_payload.get("calibration_admission_reasons") or [])
+        if admission is not None:
+            state_summary["calibration_admission"] = admission
+        if admission_reasons:
+            state_summary["calibration_admission_reasons"] = admission_reasons
         next_action = "Outcome recorded - continue, or sync_state to fold it into your working state."
-        if binding.get("calibration_excluded"):
+        if admission == "queued":
+            next_action = (
+                "Outcome recorded and queued for calibration - continue, or "
+                "sync_state to fold it into your working state."
+            )
+        elif admission == "recorded":
+            next_action = (
+                "Outcome recorded and applied to calibration - continue, or "
+                "sync_state to fold it into your working state."
+            )
+        elif admission == "failed":
+            next_action = (
+                "Outcome stored, but the calibration write did not complete."
+            )
+        elif admission == "not_admitted" and not binding.get("calibration_excluded"):
+            advice = []
+            if "no_confidence" in admission_reasons:
+                advice.append(
+                    "state a confidence, or pass the prediction_id from the "
+                    "sync_state you are grading"
+                )
+            if "below_evidence_floor" in admission_reasons:
+                advice.append(
+                    "corroboration_hint names evidence that would raise the grade"
+                    if state_summary.get("corroboration_hint")
+                    else "its evidence grade is below the calibration floor"
+                )
+            next_action = (
+                "Outcome recorded, but not admitted to calibration ("
+                + ", ".join(admission_reasons or ["not_admitted"])
+                + ")"
+                + (": " + "; ".join(advice) if advice else "")
+                + "."
+            )
+        # The exclusion message explains a refusal; it does not override a
+        # producer that reports the outcome was queued, recorded or failed.
+        if binding.get("calibration_excluded") and admission in (None, "not_admitted"):
             next_action = (
                 "Outcome recorded, but stamped calibration_excluded (binding: "
                 f"{binding.get('prediction_binding') or 'unknown'}), so it does "
                 "not train calibration. Pass the prediction_id from the "
                 "sync_state you are grading to bind the outcome to it."
             )
+            other_reasons = [
+                r for r in admission_reasons
+                if r not in {"calibration_excluded", "not_queued"}
+            ]
+            if other_reasons:
+                next_action += " Also not admitted: " + ", ".join(other_reasons) + "."
 
     elif canonical_name == "dialectic":
         state_summary = _lift(
@@ -2145,5 +2236,5 @@ async def apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, r
     from src.services.model_observations import attach_model_observation
 
     projected = await _apply_experience_envelope(name, arguments, ctx, result)
-    projected = await attach_model_observation(projected)
+    projected = await attach_model_observation(projected, name=name)
     return await attach_notices(name, arguments, ctx, projected)

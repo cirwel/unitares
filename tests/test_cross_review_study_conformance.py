@@ -1,8 +1,4 @@
-"""Conformance fixtures for the registered protocol's screening, key and freeze rules.
-
-Each test names the clause it exercises. Refusals (``SpecGap``) mark places where
-the registered text leaves a decision open; the runner refuses instead of choosing.
-"""
+"""Conformance fixtures for the registered protocol's screening, key and freeze rules."""
 
 from __future__ import annotations
 
@@ -16,7 +12,7 @@ import pytest
 from scripts.eval.cross_review_study import capacity as cap
 from scripts.eval.cross_review_study import commands, gitsrc, material as mat, screening, sources
 from scripts.eval.cross_review_study.core import (
-    CARD_CAP, KEY_MESSAGE_CAP, PINS, J, SpecGap, StudyError, artifact_id, check_id_collisions,
+    CARD_CAP, KEY_MESSAGE_CAP, PINS, J, StudyError, artifact_id, check_id_collisions,
     ensure_private_dir, id_derivations, key_call_id, load_json_file, load_jsonl_file, parse_utc,
 )
 from scripts.eval.cross_review_study.matcher import Matcher
@@ -88,16 +84,15 @@ def test_setext_heading_of_equal_or_higher_level_ends_a_skipped_section():
     assert sources.clean_description(text) == ["Intro", "", "# Next", "shown"]
 
 
-def test_setext_heading_with_a_term_starts_a_skip_and_multi_line_content_refuses():
+def test_setext_heading_with_a_term_starts_a_skip_and_multi_line_content_ends_skip():
     assert sources.clean_description("Intro\n\nreview notes\n------\nhidden\n\n# Next\nvisible") == [
         "Intro", "", "# Next", "visible"]
-    with pytest.raises(SpecGap, match="setext headings"):
-        sources.clean_description("Intro\n\n## review\nhidden\nmore\nNext section\n=====\nbody")
+    assert sources.clean_description("Intro\n\n## review\nhidden\nmore\nNext section\n=====\nbody") == [
+        "Intro", "", "hidden", "more", "Next section", "=====", "body"]
 
 
-def test_fenced_trailer_line_refuses_and_indexed_lines_keep_source_numbers():
-    with pytest.raises(SpecGap, match="standalone trailer"):
-        sources.clean_description("a\n```\nModel: x\n```\nb")
+def test_fenced_trailer_line_stripped_and_indexed_lines_keep_source_numbers():
+    assert sources.clean_description("a\n```\nModel: x\n```\nb") == ["a", "```", "```", "b"]
     assert sources.clean_description_indexed("t\n\n## provenance\nx\n## Other\ny\nModel: z") == [
         (1, "t"), (2, ""), (5, "## Other"), (6, "y")]
 
@@ -240,12 +235,12 @@ def test_blob_rules_generated_marker_whitespace_delta_and_text_problems(tmp_path
     assert base
 
 
-def test_generated_marker_on_one_side_only_refuses(tmp_path):
+def test_generated_marker_on_one_side_excludes(tmp_path):
     repo = make_repo(tmp_path)
     old = repo.commit({"src/g.py": "x = 1\n"}, "chore: g (#2)", when="2026-09-02T00:00:00+00:00")
     new = repo.commit({"src/g.py": "# do not edit\nx = 2\n"}, "feat: g (#3)", when="2026-09-03T00:00:00+00:00")
-    with pytest.raises(SpecGap, match="generated markers"):
-        screening.code_filter(str(repo.path), _change(repo, old, new, "src/g.py"), packet=False)
+    assert screening.code_filter(str(repo.path), _change(repo, old, new, "src/g.py"),
+                                 packet=False)[1] == "generated_marker"
 
 
 # ---------------------------------------------------------------------------
@@ -547,20 +542,16 @@ def test_archived_commit_trailers_use_the_same_field_rules():
     "Model: gpt-6.2-sol\nModel: claude-opus-5-5",
     "Model: gpt-6.2-sol\n continued",
     "\nModel: gpt-6.2-sol",
-    "Model: gpt-6.2-sol\x0bModel: claude-opus-5-5",
-    "Model: gpt-6.2-sol Model: claude-opus-5-5",
+    "Model: x\rModel: y",
 ])
 def test_multi_line_commit_trailers_entry_refuses(entry):
-    # Section 4.6 applies the field rules to each entry and reads "the value on that line";
-    # it does not say how to read an entry of more than one line, so the runner refuses
-    # rather than keep only the first line.
-    with pytest.raises(SpecGap, match="multi-line commit_trailers entry"):
+    with pytest.raises(StudyError, match="multi-line commit_trailers entry"):
         stratum(archive_trailers=[entry])
 
 
-def test_single_line_commit_trailers_entry_with_a_terminator_is_that_line():
-    # Lines split as the pinned parser splits bodies: a terminator ends the only line.
-    assert stratum(archive_trailers=["Model: gpt-6.2-sol\n"]).family == "openai"
+def test_trailer_entries_have_no_line_endings():
+    with pytest.raises(StudyError, match="multi-line"):
+        stratum(archive_trailers=["Model: gpt-6.2-sol\n"])
 
 
 @pytest.mark.parametrize("coauthor, family", [
@@ -578,57 +569,44 @@ def test_co_authored_by_model_identifiers(coauthor, family):
                   landing_message=f"feat\n\nBody.\n\nCo-authored-by: {coauthor}\n")
     assert got.family == family
     if family is None:
-        # Excluded under either reading of a Co-authored-by model identifier's role.
-        assert got.reason == "coauthor_contradiction|declared_family_disagreement"
+        assert got.reason == "coauthor_contradiction"
 
 
-def test_co_authored_by_identifier_without_a_declaration_refuses():
-    # Whether a Co-authored-by model identifier is itself a "model declaration" decides
-    # this case, and the amended text does not say.
-    with pytest.raises(SpecGap, match="Co-authored-by model identifiers"):
-        stratum(landing_message="feat\n\nBody.\n\nCo-authored-by: gpt-6.2-sol <x@y>\n")
-    # When both readings exclude, the case is excluded without refusal.
+def test_coauthor_only_does_not_declare():
+    assert stratum(landing_message="feat\n\nBody.\n\nCo-authored-by: gpt-6.2-sol <x@y>\n").family is None
     both = stratum(landing_message="feat\n\nCo-authored-by: gpt-6.2-sol <x@y>\n"
                                    "Co-authored-by: claude-opus-5-5 <z@y>\n")
     assert both.family is None
-    assert both.reason == "declared_family_disagreement|no_model_declaration"
+    assert both.reason == "no_model_declaration"
 
 
-def test_unmappable_beside_mappable_declarations_still_refuses():
-    with pytest.raises(SpecGap, match="unmappable declarations"):
-        stratum(subject="feat: x [model:claude-opus-5-5] (#1)", landing_message="f\n\nModel: unavailable\n")
+def test_unmappable_excludes_even_with_mappable():
+    assert stratum(subject="feat: x [model:claude-opus-5-5] (#1)",
+                   landing_message="f\n\nModel: unavailable\n").family is None
     assert stratum(landing_message="f\n\nModel: unavailable\n").reason == "unmappable_declaration"
 
 
-def test_empty_model_value_is_recorded_without_choosing_a_reading():
-    # A "Model:" field whose value is empty after trimming is a field the text does not
-    # classify. Alone, both readings exclude the case; the label states the fact.
+def test_empty_model_excludes():
     assert stratum(landing_message="f\n\nModel:  \n").reason == "empty_model_declaration"
     assert stratum(archived_body="Model: gpt-6.2-sol\n\nModel:\n").reason == "empty_model_declaration"
     assert stratum(subject="feat: x [model:] (#1)").reason == "empty_model_declaration"
-    # Beside a mappable declaration the readings differ (excluded, or that family): refuse.
-    with pytest.raises(SpecGap, match="unmappable declarations"):
-        stratum(subject="feat: x [model:gpt-6.2-sol] (#1)", landing_message="f\n\nModel:\n")
+    assert stratum(subject="feat: x [model:gpt-6.2-sol] (#1)", landing_message="f\n\nModel:\n").family is None
 
 
 @pytest.mark.parametrize("subject", ["feat: x [model: gpt-6.2-sol] (#1)", "feat: x [model:gpt-6.2-sol ] (#1)",
                                      "feat: x [model:\tgpt-6.2-sol] (#1)"])
-def test_subject_tag_with_outer_whitespace_refuses(subject):
-    # Field values lose outer ASCII whitespace; a subject tag is not a field, and the text
-    # does not say whether its value is trimmed.
-    with pytest.raises(SpecGap, match=r"\[model:\.\.\.\] tag whitespace"):
-        stratum(subject=subject)
+def test_subject_tag_trim(subject):
+    assert stratum(subject=subject).family == "openai"
 
 
-def test_vt_and_ff_refuse_where_they_decide_ascii_whitespace(tmp_path):
-    # Sections 4.2, 4.3 and 4.4 use "ASCII whitespace" without listing it; VT and FF are in
-    # some common definitions and not others.
+def test_vt_and_ff_are_ascii_whitespace(tmp_path):
     landed = "fix: x (#2)\n\nThe landed body explains the repair.\n"
-    with pytest.raises(SpecGap, match="ASCII whitespace"):
-        sources.fix_description(archive_title="T", archive_body="\x0b", has_row=True, landed_message=landed)
-    with pytest.raises(SpecGap, match="ASCII whitespace"):
-        sources.fix_description(archive_title="\x0c ", archive_body="Body.", has_row=True, landed_message=landed)
-    # A VT or FF that changes nothing does not refuse.
+    for title, body in (("T", "\x0b"), ("\x0c ", "Body.")):
+        assert sources.fix_description(archive_title=title, archive_body=body, has_row=True,
+                                       landed_message=landed).source == "landed_description"
+    for ws in ("\x0b", "\x0c"):
+        assert stratum(archive_trailers=[f"Model: {ws}gpt-6.2-sol{ws}"]).family == "openai"
+        assert sources._first_line("Model: a" + ws) == "Model: a" + ws
     assert sources.fix_description(archive_title="T\x0c", archive_body="Body.\x0b", has_row=True,
                                    landed_message=landed).source == "archived_pr"
     repo = make_repo(tmp_path)
@@ -637,13 +615,12 @@ def test_vt_and_ff_refuse_where_they_decide_ascii_whitespace(tmp_path):
     new = repo.commit({"src/ff.py": "a = 1\n\x0c\n", "src/vt.py": "a = 1\x0b\n", "src/plain.py": "a = 1\n\n"},
                       "feat: news (#3)", when="2026-09-03T00:00:00+00:00")
     for path in ("src/ff.py", "src/vt.py"):
-        with pytest.raises(SpecGap, match="Section 4.3, Code filter: ASCII whitespace"):
-            screening.code_filter(str(repo.path), _change(repo, old, new, path), packet=False)
+        assert screening.code_filter(str(repo.path), _change(repo, old, new, path),
+                                     packet=False)[1] == "whitespace_only_delta"
     assert screening.code_filter(str(repo.path), _change(repo, old, new, "src/plain.py"),
                                  packet=False)[1] == "whitespace_only_delta"
     assert not screening._blank(b"  x") and screening._blank(b" \t")
-    with pytest.raises(SpecGap, match="Section 4.4, Nomination: ASCII whitespace"):
-        screening._blank(b"\x0c")
+    assert screening._blank(b"\x0c")
 
 
 # ---------------------------------------------------------------------------
@@ -875,74 +852,38 @@ def test_witness_references_must_exist_and_have_the_right_type(new_file_candidat
 def test_protocol_check_on_this_checkout_records_registration_and_amendment_1():
     registration_utc, amendments = commands._protocol_check(commands.REPO_ROOT)
     assert registration_utc == "2026-12-09T09:02:03.000000Z"
-    assert len(amendments) == 1
+    assert len(amendments) == 2
     record = amendments[0]
     assert (record["amendment"], record["commit"], record["utc"]) == (
         1, "9b3322ce59c2bcb37f8a4f76a755c142c12ae2a1", "2026-12-09T21:41:13.000000Z")
-    assert record["protocol_sha256"] == commands.PROTOCOL_IN_FORCE_SHA256
+    assert amendments[-1]["protocol_sha256"] == commands.PROTOCOL_IN_FORCE_SHA256
     assert {"author", "reason", "approval", "changed"} <= set(record)
 
 
-@pytest.fixture
-def amended_protocol(tmp_path, monkeypatch):
-    """A synthetic registration, an unrelated commit, then one amendment."""
-    import hashlib
+@pytest.mark.parametrize("changed", ["registration.txt", "amendment-1.txt", "current"])
+def test_protocol_check_after_squash_and_tamper(tmp_path, changed):
+    import shutil
 
-    rel = commands.PROTOCOL_RELPATH
-    repo = SyntheticRepo(tmp_path / "proto")
-    registered = repo.commit({rel: "registered text\n"}, "docs: register", when="2026-12-09T09:00:00+00:00")
-    repo.commit({"README": "index\n"}, "docs: index", when="2026-12-09T10:00:00+00:00")
-    amended = repo.commit({rel: "registered text\namended\n"}, "docs: amend", when="2026-12-09T21:00:00+00:00")
-    digest = {name: hashlib.sha256(text.encode()).hexdigest()
-              for name, text in (("reg", "registered text\n"), ("amd", "registered text\namended\n"))}
-    record = {"amendment": 1, "commit": amended, "protocol_sha256": digest["amd"], "author": "a",
-              "reason": "r", "approval": "p", "changed": "Changed: x."}
-    monkeypatch.setattr(commands, "REGISTRATION_COMMIT", registered)
-    monkeypatch.setattr(commands, "REGISTRATION_PROTOCOL_SHA256", digest["reg"])
-    monkeypatch.setattr(commands, "AMENDMENTS", (record,))
-    monkeypatch.setattr(commands, "PROTOCOL_IN_FORCE_SHA256", digest["amd"])
-    return repo, record, digest
+    rel = Path(commands.PROTOCOL_RELPATH)
+    where = tmp_path / rel
+    where.parent.mkdir(parents=True)
+    shutil.copyfile(commands.REPO_ROOT / rel, where)
+    history = where.parent / "cross-review-history"
+    shutil.copytree((commands.REPO_ROOT / rel).parent / history.name, history)
+    assert commands._protocol_check(tmp_path) == commands._protocol_check(commands.REPO_ROOT)
+    bad = where if changed == "current" else history / changed
+    bad.write_bytes(b"changed")
+    with pytest.raises(StudyError, match="protocol file differs"):
+        commands._protocol_check(tmp_path)
 
 
-def test_protocol_check_accepts_the_registered_text_as_amended(amended_protocol):
-    repo, record, _ = amended_protocol
-    registration_utc, amendments = commands._protocol_check(repo.path)
-    assert registration_utc == "2026-12-09T09:00:00.000000Z"
-    assert amendments == [{**record, "utc": "2026-12-09T21:00:00.000000Z"}]
-
-
-def test_protocol_check_refuses_an_unrecorded_later_amendment(amended_protocol):
-    repo, _, _ = amended_protocol
-    (repo.path / commands.PROTOCOL_RELPATH).write_text("registered text\namended\namended again\n")
-    with pytest.raises(StudyError, match="differs from the registered text as amended"):
-        commands._protocol_check(repo.path)
-
-
-def test_protocol_check_refuses_a_misrecorded_amendment(amended_protocol, monkeypatch):
-    repo, record, digest = amended_protocol
-    monkeypatch.setattr(commands, "AMENDMENTS", ({**record, "protocol_sha256": digest["reg"]},))
-    with pytest.raises(StudyError, match="differs from its recorded SHA-256"):
-        commands._protocol_check(repo.path)
-
-
-def test_protocol_check_refuses_an_amendment_that_skips_the_registered_text(amended_protocol, monkeypatch):
-    repo, record, digest = amended_protocol
-    repo.commit({commands.PROTOCOL_RELPATH: "rewritten\n"}, "docs: rewrite", when="2026-12-09T22:00:00+00:00")
-    again = repo.commit({commands.PROTOCOL_RELPATH: "registered text\namended\n"}, "docs: amend again",
-                        when="2026-12-09T23:00:00+00:00")
-    monkeypatch.setattr(commands, "AMENDMENTS", ({**record, "commit": again},))
-    with pytest.raises(StudyError, match="does not start from the text"):
-        commands._protocol_check(repo.path)
-
-
-def test_protocol_check_refuses_an_amendment_outside_the_registration_history(amended_protocol, monkeypatch):
-    repo, record, _ = amended_protocol
-    repo.git("checkout", "-q", "--orphan", "elsewhere")
-    stray = repo.commit({commands.PROTOCOL_RELPATH: "registered text\namended\n"}, "docs: stray",
-                        when="2026-12-09T23:30:00+00:00")
-    monkeypatch.setattr(commands, "AMENDMENTS", ({**record, "commit": stray},))
-    with pytest.raises(StudyError, match="does not descend from the registration commit"):
-        commands._protocol_check(repo.path)
+def test_approval_bound_to_amendment_and_time():
+    config = {"approval": {"ref": "prior", "utc": "2026-12-09T09:07:05Z"}}
+    with pytest.raises(StudyError, match="SHA-256"):
+        commands.approval(config)
+    config["approval"]["protocol_sha256"] = commands.PROTOCOL_IN_FORCE_SHA256
+    with pytest.raises(StudyError, match="predates"):
+        commands.approval(config)
 
 
 # ---------------------------------------------------------------------------
@@ -1302,10 +1243,57 @@ def test_routing_inventory_validation_and_unavailable_marking(tmp_path):
     assert frozen["status"] == "available" and frozen["window"][0].startswith("2026-11-19")
     with pytest.raises(StudyError, match="partition"):
         reporting.validate_routing_inventory({**doc, "unavailable": ["receipts.jsonl"]}, tmp_path)
-    with pytest.raises(SpecGap, match="routing properties"):
+    with pytest.raises(StudyError, match="invalid routing row"):
         reporting.routing_from_export(tmp_path, frozen)
     (tmp_path / "requests.jsonl").write_bytes(b"changed\n")
     with pytest.raises(StudyError, match="does not match"):
         reporting.routing_from_export(tmp_path, frozen)
     rows = reporting.routing_missing(frozen, "not supplied")
     assert len(rows) == 3 and rows[0]["frozen_inputs"] == ["requests.jsonl"]
+
+
+def test_routing_join_uses_independent_sources_and_limits_disclosure(tmp_path):
+    from scripts.eval.cross_review_study import reporting
+    from scripts.eval.cross_review_study.core import inventory_entry, sha256_text, write_jsonl_file
+
+    host = reporting.ROUTING_HOSTS[0]
+    inventory = {}
+    for source, fields in [
+        ("request", {"operation": "consult", "host_ids": [host], "declared_model": "x"}),
+        ("receipt", {"served_host": host, "reported_model": "y", "terminal_state": "failed"}),
+        ("decision", {"rationale": "retained bytes"}),
+        ("durable", {"rationale_sha256": sha256_text("retained bytes")}),
+    ]:
+        name = reporting.ROUTING_FILES[reporting.ROUTING_SOURCES.index(source)]
+        rows = [{"source": source, "fields": fields, "time": "2026-11-20T00:00:00Z",
+                 "consultation_id": str(i)} for i in range(6)]
+        write_jsonl_file(tmp_path / name, rows + rows)
+        inventory[name] = inventory_entry(tmp_path / name, name)
+    result = reporting.routing_from_export(tmp_path, {"files": inventory})
+    assert "retained bytes" not in J(result)
+    chosen = [r for r in result if r["requested_host"] == host]
+    assert len(chosen) == 5
+    assert chosen[0]["properties"] == {
+        "served_host": "verified", "model": "contradicted", "family": "missing",
+        "requester_attribution": "missing", "terminal_state": "present_unverified",
+        "decision_text": "missing", "rationale": "verified"}
+    assert chosen[0]["numerators"]["served_host"]["verified"] == 5
+
+
+def test_preparation_window_cannot_be_reopened_by_approval(tmp_path):
+    from tests.helpers.cross_review_study import FakeClock, utc
+
+    with pytest.raises(StudyError, match="expired"):
+        commands.preflight(config={}, private=tmp_path, clock=FakeClock(utc("2026-12-26T00:00Z")))
+    assert not (tmp_path / "preflight").exists()
+
+
+def test_closed_cohort_cannot_enroll_again(tmp_path):
+    from tests.helpers.cross_review_study import FakeClock, utc
+
+    path = tmp_path / "inputs" / "closure.json"
+    path.parent.mkdir()
+    path.write_text("{}")
+    with pytest.raises(StudyError, match="already closed"):
+        commands.enroll(private=tmp_path, config={}, out=tmp_path, clock=FakeClock(utc("2026-12-10T18:00Z")))
+    assert path.read_text() == "{}"

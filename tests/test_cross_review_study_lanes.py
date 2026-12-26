@@ -379,3 +379,18 @@ def test_abort_before_spawn_starts_no_process(env):
     receipt = call(env, "anthropic", control=control, call_id="pre").receipt
     assert (receipt["status"], receipt["started"]) == ("aborted_after_invalid", False)
     assert not (env["store"].call_dir("pre") / "process.json").exists()
+
+
+@pytest.mark.parametrize("model,status", [("claude-opus-5-5", "schema_invalid"),
+                                           ("claude-opus-5-5\ud800", "pin_mismatch"),
+                                           (float("inf"), "pin_mismatch")])
+def test_surrogate_stream_writes_terminal_after_classification(env, monkeypatch, model, status):
+    events = [{"type": "system", "model": model},
+              {"type": "result", "subtype": "success", "result": "\ud800", "usage": {"native": "\ud800"}}]
+    raw = lanes.RawResult(started=True, exit_code=0,
+                          stdout=b"\n".join(json.dumps(e).encode() for e in events))
+    monkeypatch.setattr(lanes, "run_process", lambda *args, **kwargs: raw)
+    result = call(env, "anthropic")
+    assert result.receipt["status"] == status
+    assert env["store"].terminal("anthropic-call") == result.receipt
+    assert result.receipt["usage"]["native"]["native"] == r"\ud800"
