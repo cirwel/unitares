@@ -1,0 +1,24 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-dashboard",
+  "verified_at": "2026-12-25T01:23:22Z",
+  "verified_date": "2026-12-25",
+  "verifier": "claude-opus-5-6 (re-checked the data.js, credentials and RELOAD claims on the merge with master: withFallback, the S accessor and live-only connectorRequest are intact, Connectors is not in RELOAD; master's data.js change only names timeline kinds)",
+  "source_digests": {
+    "unitares/dashboard/EXTENSIONS.md": "4716d2889f87ef55",
+    "unitares/dashboard/redesign/app.html": "ff4c086ab35d6a08",
+    "unitares/dashboard/redesign/data.js": "ef0899e41a7217a7",
+    "unitares/dashboard/redesign/sections/connectors.js": "baec2246866d94f9",
+    "unitares/dashboard/redesign/sections/eisv.js": "b99e948a891f358f",
+    "unitares/dashboard/redesign/sections/knowledge-flow.js": "c8f60496ac6b245f",
+    "unitares/dashboard/redesign/sections/risk.js": "612efbee4272b06b",
+    "unitares/dashboard/redesign/snapshot.js": "663fcf8dede3b3db",
+    "unitares/dashboard/redesign/tokens.css": "ffad3d92c1033924",
+    "unitares/dashboard/redesign/ws.js": "5cf2d3484b008032",
+    "unitares/src/dashboard_auth.py": "2fd0963dc806f921",
+    "unitares/src/http_routes/connectors.py": "6967c4faa916a6e3",
+    "unitares/src/http_routes/dashboard.py": "3d127da722a97b53",
+    "unitares/src/http_routes/telemetry.py": "59bd561d51e5fbe8"
+  },
+  "skill_digest": "70e1890f000043df"
+}

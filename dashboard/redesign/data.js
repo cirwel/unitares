@@ -119,7 +119,11 @@
     const response = await fetch(path, Object.assign({}, options, { headers, credentials: "same-origin", cache: "no-store" }));
     let body;
     try { body = await response.json(); } catch { body = null; }
-    if (!response.ok || !body) throw new Error((body && body.error) || "Connector request failed. Try again.");
+    if (!response.ok || !body) {
+      const failure = new Error((body && body.error) || "Connector request failed. Try again.");
+      if (body && typeof body.setup_url === "string") failure.setupUrl = body.setup_url;
+      throw failure;
+    }
     return body;
   }
 

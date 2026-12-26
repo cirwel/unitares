@@ -814,6 +814,12 @@ def test_connectors_route_distinguishes_oauth_startup_failure_from_unconfigured(
     r_unconfigured = TestClient(unconfigured_app).get("/auth/connectors", headers=headers)
     assert r_unconfigured.status_code == 503
     assert "OAuth is not configured on this server" in r_unconfigured.json()["error"]
+    # The link must name a setup page that exists in this repository.
+    from pathlib import Path
+
+    assert r_unconfigured.json()["setup_url"] == routes._SETUP_URL
+    assert routes._SETUP_URL.endswith("/" + routes._SETUP_DOC)
+    assert (Path(__file__).resolve().parents[1] / routes._SETUP_DOC).is_file()
 
     failed_app = Starlette()
     _register_application_routes(
@@ -830,5 +836,58 @@ def test_connectors_route_distinguishes_oauth_startup_failure_from_unconfigured(
     assert r_failed.status_code == 503
     err = r_failed.json()["error"]
     assert "OAuth startup failed on this server" in err
+    assert r_failed.json()["setup_url"] == routes._SETUP_URL
     assert "not configured" not in err
     assert "unitares_connector_" not in err
+
+
+def test_dashboard_shows_the_setup_link_from_a_failed_connector_request(tmp_path):
+    """Run the dashboard's own request and message code under Node with a 503 reply."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    root = Path(__file__).resolve().parents[1] / "dashboard" / "redesign"
+    script = r"""
+const fs = require("fs");
+const [dataPath, sectionPath, setupUrl] = process.argv.slice(2);
+const status = { textContent: "", className: "", children: [],
+  append(...parts) { this.children.push(...parts); } };
+const stub = () => ({ textContent: "", className: "", hidden: false, disabled: false, value: "",
+  addEventListener() {}, replaceChildren() {}, querySelectorAll() { return []; }, append() {} });
+const nodes = { "connector-status": status };
+global.document = {
+  getElementById: (id) => nodes[id] || (nodes[id] = stub()),
+  createElement: () => ({}), addEventListener() {}, querySelectorAll() { return []; },
+};
+global.window = global;
+global.addEventListener = () => {};
+global.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+global.sessionStorage = global.localStorage;
+global.location = { hash: "#connectors", search: "", origin: "http://127.0.0.1:8767", pathname: "/dashboard", href: "http://127.0.0.1:8767/dashboard" };
+global.history = { replaceState() {} };
+global.fetch = async () => ({ ok: false, status: 503,
+  json: async () => ({ error: "OAuth is not configured on this server.", setup_url: setupUrl }) });
+(0, eval)(fs.readFileSync(dataPath, "utf8"));
+(0, eval)(fs.readFileSync(sectionPath, "utf8"));
+const section = global.Connectors || global.ConnectorsSection;
+Promise.resolve(section.load()).then(() => {
+  const link = status.children.find((part) => part && part.href);
+  console.log(JSON.stringify({ text: status.textContent, href: link && link.href, rel: link && link.rel }));
+});
+"""
+    harness = tmp_path / "harness.js"
+    harness.write_text(script, encoding="utf-8")
+    out = subprocess.run(
+        [node, str(harness), str(root / "data.js"), str(root / "sections" / "connectors.js"), routes._SETUP_URL],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    shown = json.loads(out.stdout.strip().splitlines()[-1])
+    assert "OAuth is not configured" in shown["text"]
+    assert shown["href"] == routes._SETUP_URL
+    assert shown["rel"] == "noopener noreferrer"
+

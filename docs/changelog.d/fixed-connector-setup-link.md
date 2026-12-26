@@ -1,0 +1,1 @@
+- **dashboard:** when OAuth is not configured or failed to start, the Connectors tab now shows a "Setup steps" link beside the error. The server already returned a `setup_url`, but the page discarded it. The link now points at `docs/integration/REMOTE_CONNECTORS.md`, the page that holds the steps, and tests fail if that page is moved or the link stops being shown.

@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
+# Where the dashboard sends an operator whose OAuth is missing or failed to start.
+_SETUP_DOC = "docs/integration/REMOTE_CONNECTORS.md"
+_SETUP_URL = f"https://github.com/cirwel/unitares/blob/master/{_SETUP_DOC}"
+
+
 def _reply(body, status=200):
     return JSONResponse(body, status_code=status, headers=NO_STORE)
 
@@ -77,12 +82,12 @@ async def http_connectors(request):
             return _reply(
                 {
                     "error": "OAuth startup failed on this server. Check the server logs and OAuth configuration, then restart.",
-                    "setup_url": "https://github.com/cirwel/unitares/blob/master/docs/integration/MCP_CLIENTS.md",
+                    "setup_url": _SETUP_URL,
                 },
                 503,
             )
         return _reply({"error": "OAuth is not configured on this server. Complete the public HTTPS server setup first.",
-                       "setup_url": "https://github.com/cirwel/unitares/blob/master/docs/integration/MCP_CLIENTS.md"}, 503)
+                       "setup_url": _SETUP_URL}, 503)
     if request.method == "GET":
         issuer = str(request.state.oauth_issuer).rstrip("/")
         try:

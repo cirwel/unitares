@@ -8,9 +8,19 @@
   let credentialGeneration = 0;
   let createInFlight = false;
   const el = (id) => document.getElementById(id);
-  function message(text, error) {
-    el("connector-status").textContent = text;
-    el("connector-status").className = "security-status" + (error ? " error" : "");
+  function message(text, error, setupUrl) {
+    const status = el("connector-status");
+    status.textContent = text;
+    status.className = "security-status" + (error ? " error" : "");
+    // A setup failure names the page that holds the steps. Only an https link is shown.
+    if (typeof setupUrl === "string" && setupUrl.startsWith("https://")) {
+      const link = document.createElement("a");
+      link.href = setupUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Setup steps";
+      status.append(" ", link);
+    }
   }
   function field(label, value, secret) {
     return `<label class="security-secret-label">${esc(label)}
@@ -32,7 +42,8 @@
     if (add) add.disabled = createInFlight || !settings;
     if (refreshButton) refreshButton.disabled = createInFlight;
   }
-  async function refresh() {
+  // failurePrefix says what already succeeded when only the reload failed.
+  async function refresh(failurePrefix = "") {
     try {
       settings = await window.DATA.connectors();
       el("connector-list").innerHTML = settings.connectors.length ? settings.connectors.map((item) =>
@@ -49,7 +60,7 @@
       settings = null;
       syncControls();
       el("connector-list").textContent = "Connector list unavailable.";
-      message(error.message, true);
+      message(failurePrefix + error.message, true, error.setupUrl);
       return false;
     }
   }
@@ -100,7 +111,7 @@
       event.target.reset();
       message("Connector saved. No server restart is needed.");
       await refresh();
-    } catch (error) { message(error.message, true); }
+    } catch (error) { message(error.message, true, error.setupUrl); }
     finally { createInFlight = false; syncControls(); }
   }
   async function click(event) {
@@ -122,9 +133,8 @@
       try {
         await window.DATA.revokeConnector(button.dataset.revoke);
         if (button.dataset.revoke === activeSecretClientId) clearSecret();
-        if (await refresh()) message("Connector disabled.");
-        else message(`Connector disabled; ${el("connector-status").textContent}`, true);
-      } catch (error) { button.disabled = false; message(error.message, true); }
+        if (await refresh("Connector disabled; ")) message("Connector disabled.");
+      } catch (error) { button.disabled = false; message(error.message, true, error.setupUrl); }
     }
   }
   async function load() {
