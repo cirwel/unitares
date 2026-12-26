@@ -1,1 +1,1 @@
-- Interface contract 3.6.0: Check refused before success. Diagnostic details require proof. request_review preserves list and get reads and rejects unsupported actions.
+- Interface contract 4.0.0: Check refused before success. Diagnostic details require proof. request_review preserves list and get reads and rejects unsupported or conflicting selectors.

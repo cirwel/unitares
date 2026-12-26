@@ -415,8 +415,9 @@ def _detect_stuck_agents(
     An agent is stuck when it's in a problematic state AND not recovering.
 
     Detection rules:
-    1. Critical margin + no updates > 5 min → stuck (can't proceed safely)
-    2. Tight margin + no updates > 15 min → potentially stuck (struggling)
+    1. Critical margin + inactivity beyond critical_margin_timeout_minutes.
+    2. Tight margin + inactivity beyond max(tight_margin_timeout_minutes, 60)
+       minutes, at least 50 updates and either risk > 0.45 or entropy > 0.5.
     3. Cognitive loop pattern → stuck (repeating unproductive behavior)
     4. Time box exceeded → stuck (taking too long on a task)
     5. Cadence-silence (SOFT) → reason "cadence_silence". An agent that HAD an
@@ -1001,20 +1002,19 @@ async def _try_recover_agent(stuck: dict, note_cooldown_minutes: float) -> list:
 
 @mcp_tool("detect_stuck_agents", timeout=15.0, requires_identity="pre_onboard")
 async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
-    """Detect stuck agents using proprioceptive margin + patterns.
+    """Detect stuck agents by margin, activity patterns and reporting cadence.
 
-    IMPORTANT: Inactivity alone does NOT mean stuck!
-
-    Detection rules:
-    1. Critical margin + no updates > 5 min → stuck
-    2. Tight margin + no updates > 15 min → potentially stuck
-    3. Cognitive loop / time box exceeded → stuck
-
-    NOT stuck: Simply being idle (that's normal behavior).
+    A critical margin requires inactivity beyond the critical timeout. A tight
+    margin requires more than max(tight_margin_timeout_minutes, 60) minutes
+    of inactivity, at least 50 updates and either risk > 0.45 or entropy > 0.5.
+    Pattern detection flags cognitive loops and exceeded time boxes. Prolonged
+    silence after an active reporting cadence can trigger the soft signal
+    ``cadence_silence``, which never triggers automatic recovery.
 
     Args:
         critical_margin_timeout_minutes: Timeout for critical margin (default: 5)
-        tight_margin_timeout_minutes: Timeout for tight margin (default: 15)
+        tight_margin_timeout_minutes: Tight timeout (default: 15, floor: 60 minutes)
+        min_updates: Minimum updates for the sweep (default: 1)
         auto_recover: If True, automatically recover safe stuck agents
             (default: False). Requires an operator caller; anyone else is
             refused with NOT_OPERATOR rather than silently downgraded.

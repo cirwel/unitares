@@ -402,12 +402,13 @@ def get_tool_wrapper(tool_name: str):
                         )
                         _record(True)
                         return proxy_result.response
-                    # BEAM failed — fall through to Python dispatch.
-                    # The proxy already emitted the §4.2 fallback event.
+                    # Only failed attempts emit §4.2 events.
+                    reason = proxy_result.fallback_reason
                     logger.info(
-                        "[TOOL_WRAPPER] %s: BEAM fallback (reason=%s)",
+                        "[TOOL_WRAPPER] %s: BEAM %s (reason=%s)",
                         tool_name,
-                        proxy_result.fallback_reason,
+                        "bypass" if reason == "resolve_session" else "fallback",
+                        reason,
                     )
 
                 # Dispatch to existing handler (which has @mcp_tool timeout protection)

@@ -91,6 +91,7 @@ def test_federation_contract_names_live_negotiation_and_lifecycle_envelope():
     contract = build_interface_contract()
     federation = contract["federation"]
 
+    assert contract["schema"] == "unitares.interface-contract.v1"
     assert contract["version"] == INTERFACE_CONTRACT_VERSION
     assert federation["negotiation"] == {
         "tool": "list_tools",

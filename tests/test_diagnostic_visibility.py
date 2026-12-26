@@ -142,12 +142,16 @@ async def test_bound_health_must_resolve_before_disclosing_details(transport, mo
     from src import wave3a_beam_proxy as proxy
 
     monkeypatch.setattr(context, "get_session_signals", lambda: context.SessionSignals(transport=transport))
-    with patch.object(proxy, "_call_beam", AsyncMock()) as send:
+    with patch.object(proxy, "_call_beam", AsyncMock()) as send, \
+         patch.object(proxy, "_spawn_emit") as emit, \
+         patch.object(proxy, "_record_proxy_metric") as metric:
         result = await proxy.proxy_to_beam(
             tool_name="health_check", beam_url="stub", kwargs={"client_session_id": "example"},
         )
-    assert not result.ok
+    assert not result.ok and result.fallback_reason == "resolve_session"
     send.assert_not_awaited()
+    emit.assert_not_called()
+    metric.assert_not_called()
 
 
 def test_inferred_agent_does_not_grant_diagnostic_access(monkeypatch):
@@ -273,7 +277,7 @@ async def test_rest_explicit_diagnostic_proof(monkeypatch, target, route, proof)
 @pytest.mark.usefixtures("no_live_redis")
 @pytest.mark.parametrize("route", ["direct", "use_tool"])
 @pytest.mark.parametrize("proof", ["csid", "token", "mcp_session_id"])
-async def test_mcp_gateway_diagnostic_probe(monkeypatch, route, proof):
+async def test_mcp_gateway_diagnostic_probe(monkeypatch, route, proof, caplog):
     from src import wave3a_beam_proxy as proxy
     from src.mcp_handlers.identity.session import create_continuity_token
     from tests.helpers import read_transport as rt
@@ -290,7 +294,8 @@ async def test_mcp_gateway_diagnostic_probe(monkeypatch, route, proof):
         signals = rt.signals(mcp_session_id=rt.CONNECTION)
     snapshot = {"status": "healthy", "checks": {"db": {"status": "healthy"}}}
     body = dict(snapshot, ok=True, protocol_version=proxy.PROTOCOL_VERSION)
-    with patch.object(proxy, "_call_beam", AsyncMock(return_value=body)) as probe, \
+    with caplog.at_level("INFO", logger="src.tool_registration"), \
+         patch.object(proxy, "_call_beam", AsyncMock(return_value=body)) as probe, \
          patch.object(proxy, "_spawn_success_measurement"), \
          patch("src.services.health_snapshot.get_snapshot", return_value=(snapshot, 1, None)):
         seen = await rt.mcp_call(
@@ -304,6 +309,8 @@ async def test_mcp_gateway_diagnostic_probe(monkeypatch, route, proof):
         assert "checks" not in seen["result"]
     else:
         probe.assert_not_awaited()
+        assert "BEAM bypass (reason=resolve_session)" in caplog.text
+        assert "BEAM fallback" not in caplog.text
         assert seen["result"]["checks"] == snapshot["checks"]
 
 

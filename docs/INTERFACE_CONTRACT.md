@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.6.0`
+**Current contract:** `unitares.interface-contract.v1`, version `4.0.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1638,22 +1638,39 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 - **Schema digests:** none move; no tool, argument or input schema changes.
 - **Client action:** none unless a client reads a dropped entry from a routine reply.
 
-## 3.6.0 (2026-12-26)
+## 4.0.0 (2026-12-26)
 
-Check refused before success. Diagnostic details require proof. request_review preserves list and get reads and rejects unsupported actions.
+This is a major release because the same unbound calls that returned
+diagnostics in 3.x now return summaries or a refusal. The document shape
+is unchanged, so the schema stays `unitares.interface-contract.v1`.
+Contract 3.5.0 belongs to #3648, which merges first.
+
+- **Compatibility:** Without diagnostic access, an unbound client loses
+  `checks`, `operator_summary`, `redis_present`, `identity_continuity_mode`,
+  `status_breakdown` and cache timing details from `health_check`.
+  `admin(action='server_info')` and its alias `get_server_info` omit the
+  build date, detailed tool counts, PIDs, uptime, process list, process
+  limit and PID file details. `detect_stuck_agents({})` returns
+  `DIAGNOSTICS_RESTRICTED` before scanning the fleet. For any caller,
+  `request_review` returns `USE_DIALECTIC` for unsupported actions
+  (including explicit null), a conflicting `op` or
+  a typed MCP call with `kwargs`. No review opens on refusal.
+- **Client action:** Pass the `client_session_id` from `start_session` on
+  diagnostic reads that need details or a fleet sweep. Pass `request_review`
+  parameters directly and use `action='request'`, `'list'` or `'get'`.
 
 The handshake records the existing identity refusal shape in
 `federation.lifecycle.refusal_envelope`. Check `refused: true`, `status` and
-`tool` on the tool result. Strict identity refusals can carry `success: true`.
-A harness onboarding decline omits `success`. Neither calls for a fresh mint.
+`tool` on the tool result before checking `success`. Strict identity refusals
+can carry `success: true`. A harness onboarding decline omits `success`.
+Neither calls for a fresh mint.
 On successful calls, a `continuity_token_invalid` warning now includes
 `bound` and reports `resolved_via: "unbound"` if no identity resolved.
 
-Without diagnostic access, `health_check` returns cached status, version,
+The public `health_check` reply contains cached status, version,
 timestamp and `_cache.stale` when available. `admin(action='server_info')`
-and its compatibility alias return version, transport, tool count and health
-without process details. `detect_stuck_agents` returns `DIAGNOSTICS_RESTRICTED`
-before scanning. These limits also apply to BEAM shortcuts.
+and its compatibility alias return version, transport, tool count and health.
+These limits also apply to BEAM shortcuts.
 
 A resolved identity from caller proof, a validated REST bearer or dashboard
 session, or a valid operator token grants diagnostic access after transport
@@ -1684,11 +1701,7 @@ The proxy replaces the probe's masked server time with the UTC response time.
 return the session result directly. Only `request` defaults `use_brief_as_thesis`
 to true. Reads omit that default from `normalized_parameters`.
 Leave `check_timeout` off for a read-only `get`. A bound caller who enables it
-can change session state. Unsupported actions, including explicit null,
-cannot open a review. If supplied, the router synonym `op` must match
-`action` (default `request`). A conflict returns `USE_DIALECTIC` before
-the review handler runs. On typed `/mcp/`, pass parameters directly.
-A `request_review` call carrying `kwargs` returns `USE_DIALECTIC` without
-opening a review. Schema-driven clients can call
+can change session state. If supplied, the router synonym `op` must match
+`action` (default `request`). Schema-driven clients can call
 `use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
 `{'action':'get','session_id':'…'}` to the same tool.
