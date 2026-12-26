@@ -575,7 +575,8 @@ macos_runner_candidate_run() {  # <pr-json>
   [ -n "$run_id" ] || return 1
   echo "$run_id"
 }
-# Exit codes: 0=unassigned-runner (prints failure epoch on stdout), 2=retry in flight/CI grace, 1=other/unreadable
+# Exit codes: 0=unassigned-runner (prints failure epoch on stdout),
+# 2=retry in flight/CI grace, 3=transient API/tool error (defer), 1=not starvation
 classify_infra_failure() {  # <run-id> <head-sha>
   local classifier="$SCRIPT_DIR/classify_infra_failure.py"
   [ -f "$classifier" ] || return 1
@@ -1412,6 +1413,10 @@ while read -r pr; do
       if [ "$infra_rc" -eq 2 ]; then
         log "#$n declared ready; unassigned-runner retry already in progress or in CI grace on run $infra_run; waiting"
         continue
+      elif [ "$infra_rc" -ge 3 ]; then
+        log "#$n declared ready; unassigned-runner classification temporarily unreadable on run $infra_run; deferring"
+        record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification temporarily unreadable" "$declared_last_act"
+        continue
       elif [ "$infra_rc" -eq 0 ]; then
         if ! infra_state=$(infra_retry_state "$n" "$declared_at"); then
           log "#$n declared ready; infra retry state unreadable ($INFRA_RETRIES_FILE); skipping retry"
@@ -2198,6 +2203,11 @@ while read -r labelled_at n head last_act; do
       if [ "$infra_rc" -eq 2 ]; then
         log "#$n: unassigned-runner retry already in progress or in CI grace on run $infra_run; trying next PR"
         mark_evaluated "$n"
+        continue
+      elif [ "$infra_rc" -ge 3 ]; then
+        log "#$n: unassigned-runner classification temporarily unreadable on run $infra_run; deferring and trying next PR"
+        mark_evaluated "$n"
+        record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification temporarily unreadable" "$last_act"
         continue
       elif [ "$infra_rc" -eq 0 ]; then
         if [ "$infra_state_ok" -ne 1 ]; then

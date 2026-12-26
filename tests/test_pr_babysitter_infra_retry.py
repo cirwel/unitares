@@ -98,12 +98,12 @@ def test_classifier_defers_attempt_1_during_ci_fast_retry_grace(fake_gh: FakeGit
     assert classifier.classify("o/r", "77", "sha9", ci_grace_sec=120, now_epoch=failed_epoch + 180) == (0, failed_epoch)
 
 
-def test_classifier_main_fails_closed_on_gh_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_classifier_main_returns_transient_exit_3_on_gh_error(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*_args: str) -> Any:
-        raise RuntimeError("gh failed")
+        raise classifier.TransientClassifyError("gh failed")
 
     monkeypatch.setattr(classifier, "_gh_json", boom)
-    assert classifier.main(["--repo", "o/r", "--run-id", "77", "--head", "sha9"]) == 1
+    assert classifier.main(["--repo", "o/r", "--run-id", "77", "--head", "sha9"]) == 3
 
 
 @pytest.mark.parametrize(
@@ -181,10 +181,10 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         subs = (
             "t1_initial_backoff", "t1_initial_backoff_behind", "t1_initial_backoff_behind_pending",
             "t1_retry1", "t2_backoff_behind", "t3_exp_backoff_retry2", "t3c_pending_yields",
-            "t3d_pending_behind_yields", "t4_exhausted_behind", "t5_partial_rollup_keeps_budget",
-            "t6_inprog_yields", "t6b_403_refusal_counts", "t6c_already_in_progress_rollback",
-            "t7_real_macos_failure", "t8_retried_recovers_macos", "t9_corrupt_state",
-            "t10_max_zero", "t11_declared_with_review_fail", "t12_dry_run",
+            "t3d_pending_behind_yields", "t4_exhausted_behind", "t4b_exhausted_behind_transient_err",
+            "t5_partial_rollup_keeps_budget", "t6_inprog_yields", "t6b_403_refusal_counts",
+            "t6c_already_in_progress_rollback", "t7_real_macos_failure", "t8_retried_recovers_macos",
+            "t9_corrupt_state", "t10_max_zero", "t11_declared_with_review_fail", "t12_dry_run",
             "t13_clear_on_success", "t14_bad_octal",
         )
         for sub in subs:
@@ -343,6 +343,21 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         _tick, obs = qmod._read_obs(obs_file)
         row = next(o for o in obs if o["pr_number"] == 1)
         assert row["category"] == "automation_broken" and row["reason_key"] == "infra-exhausted"
+
+        # Tick 4b (exhausted + BEHIND + classifier transient API error exit 3): MUST NOT fall through
+        # to update-branch or merge-retried; defers and yields slot to #2!
+        mode_file.write_text("3\n")
+        calls, out = qmod._run(
+            tmp_path / "t4b_exhausted_behind_transient_err",
+            [qmod._pr(1, state="BEHIND", checks=macos_cancel), qmod._pr(2)],
+            timelines={1: tl1, 2: tl2},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+            PR_QUEUE_NOTIFY="1",
+        )
+        assert calls == [qmod._arm(2)]
+        assert "temporarily unreadable" in out
+        mode_file.write_text(f"0 {now0 - 2700}\n")
 
         # Tick 5 (partial rollup with smoke=SUCCESS before Tests reports): MUST NOT wipe .infra-retries!
         calls, _ = qmod._run(

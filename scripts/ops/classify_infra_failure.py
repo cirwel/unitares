@@ -10,8 +10,9 @@ branch and event on `head`.
 
 Exit codes:
   0  Positively verified unassigned-runner starvation (prints failure epoch on stdout)
+  1  Definitively not an unassigned-runner failure (fail closed)
   2  Retry already in flight (attempt >= 2 active, or attempt 1 within CI fast-retry grace)
-  1  Not an unassigned-runner failure, or unreadable/ambiguous (fail closed)
+  3  Transient API/tool error or timeout (caller should defer without falling through)
 """
 
 from __future__ import annotations
@@ -37,17 +38,27 @@ _RUN_ID_RE = re.compile(r"^[0-9]+$")
 _CHECK_RUN_URL_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+/[^/]+)/check-runs/([0-9]+)$")
 
 
+class TransientClassifyError(Exception):
+    """Transient gh API, network, JSON, or timeout error (exit 3)."""
+
+
 def _gh_json(*args: str) -> Any:
-    proc = subprocess.run(
-        ["gh", *args],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["gh", *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise TransientClassifyError(f"gh {args[0]} failed to run: {exc}") from exc
     if proc.returncode != 0:
-        raise RuntimeError(f"gh {args[0]} failed (exit {proc.returncode})")
-    return json.loads(proc.stdout)
+        raise TransientClassifyError(f"gh {args[0]} failed (exit {proc.returncode})")
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise TransientClassifyError(f"gh {args[0]} returned invalid JSON") from exc
 
 
 def _parse_iso_epoch(raw: Any) -> int:
@@ -178,10 +189,14 @@ def main(argv: list[str] | None = None) -> int:
         if rc == 0:
             print(failed_epoch)
         return rc
+    except TransientClassifyError as exc:
+        if os.environ.get("PR_QUEUE_INFRA_CLASSIFY_VERBOSE") == "1":
+            print(f"[infra-classify] transient: {exc}", file=sys.stderr)
+        return 3
     except Exception as exc:
         if os.environ.get("PR_QUEUE_INFRA_CLASSIFY_VERBOSE") == "1":
             print(f"[infra-classify] error: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+        return 3
 
 
 if __name__ == "__main__":
