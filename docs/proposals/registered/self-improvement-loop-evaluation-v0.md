@@ -216,4 +216,26 @@ Lane A supported:
 
 ## Amendment log
 
-- (none - v0 as registered)
+- v0 as registered; no earlier amendments.
+- **Feasibility stop, 2026-12-26.** Recorded by operator decision before any
+  build, task selection, model run or enrollment. No protocol text above is
+  changed. This is not a result: it supports no claim that an adaptive loop
+  works or fails.
+  - **Missing arm.** This repository contains no adaptive remediation policy
+    for arm A, and no frozen policy for arm F, so the enrollment gate cannot
+    be filled.
+  - **Sample size.** Assume pass/fail scoring with one sealed variant per arm
+    and family. The registered paired sign-flip test then equals an exact sign
+    test on the families where the arms differ. At two-sided 0.05 and 40
+    families, its power for a 15-point adaptive-minus-fixed effect is at most
+    57%, and 24% to 45% when 20% to 40% of families differ. Reaching 80% needs
+    about 52 to 147 families when 15% to 40% differ, each with three sealed
+    variants plus discovery tasks. A 10-point effect needs 122 or more. This is
+    beyond a single operator's supply of independent task families.
+  - **Publication language.** Until a new protocol registers, say: "Whether an
+    adaptive UNITARES improvement loop outperforms a fixed one is untested. A
+    registered evaluation was stopped as infeasible before any run." Verified
+    repairs remain operational closure (lane O).
+  - **Reopening** requires a working adaptive policy with a matched fixed
+    policy, a source of independent task families in the range above, and
+    funding for the runs. It takes a new protocol version.
