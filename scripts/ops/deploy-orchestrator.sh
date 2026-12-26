@@ -13,12 +13,15 @@
 # THREE THINGS THIS SERVICE DOES DIFFERENTLY — all load-bearing:
 #
 # 1. RESTART ONLY WHEN ITS OWN CODE CHANGED. The worktree tracks all of master,
-#    but the orchestrator only runs elixir/agent_orchestrator, and that subdir
-#    has not changed since 2026-06-29 while the tree drifted 200+ commits. A
-#    restart is genuine risk here (see 3) and "N commits behind" is NOT evidence
-#    the orchestrator needs one. So the ff always runs — keeping `behind` a real
-#    signal instead of permanent noise — but the restart is gated on the subdir
-#    actually differing. --force overrides.
+#    but the orchestrator only runs elixir/agent_orchestrator plus the SDK it
+#    compiles in. A restart is genuine risk here (see 2) and "N commits behind"
+#    is NOT evidence the orchestrator needs one. So the ff always runs — keeping
+#    `behind` a real signal instead of permanent noise — but the restart is
+#    gated on that code differing from the revision this script last saw come up
+#    healthy (RUNNING_REV_FILE), NOT from the pre-ff HEAD: the ff precedes the
+#    migration, compile and test steps, so if one of those stops a run, the next
+#    ff is empty and a pre-ff comparison would skip the restart from then on.
+#    --force overrides.
 #
 # 2. bootout + bootstrap, NOT `kickstart -k`. The plist carries the worktree
 #    path in ProgramArguments/WorkingDirectory and env in EnvironmentVariables;
@@ -54,6 +57,7 @@ LABEL="com.unitares.agent-orchestrator"
 PLIST="${UNITARES_ORCHESTRATOR_PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
 PORT="${AGENT_ORCHESTRATOR_HTTP_PORT:-8789}"
 LOG="${UNITARES_ORCHESTRATOR_LOG:-$HOME/Library/Logs/unitares-agent-orchestrator.log}"
+RUNNING_REV_FILE="${UNITARES_DEPLOY_STATE_DIR:-$HOME/.unitares/deploy-state}/$LABEL.running-rev"
 UID_NUM="$(id -u)"
 TAG="deploy-orch"
 
@@ -93,25 +97,29 @@ deploy_lib_require_plist_target "$TAG" "$PLIST" "$DEPLOY/$APP_SUBDIR" \
 # --detach: `master` is checked out in unitares-deploy, and git permits one
 # branch checkout per repo, so this tree must be detached at origin/master.
 deploy_lib_ff_worktree "$TAG" "$REPO" "$DEPLOY" --detach
-PREV="$DEPLOY_LIB_PREV"
 NOW="$(git -C "$DEPLOY" rev-parse HEAD)"
 
-# Did the orchestrator's OWN code move? Empty diff => the running node is
-# already on this code and a restart buys nothing but risk. The SDK path dep
-# (elixir/unitares_sdk, mix.exs) compiles INTO this node — an SDK-only
-# classifier fix without it here would leave the live service on stale code.
-CODE_CHANGED=0
-if [ "$PREV" != "$NOW" ] && [ -n "$(git -C "$DEPLOY" diff --name-only "$PREV" "$NOW" -- "$APP_SUBDIR" elixir/unitares_sdk 2>/dev/null)" ]; then
-  CODE_CHANGED=1
+# Did the orchestrator's OWN code move since it last came up healthy? No diff =>
+# the running node is already on this code and a restart buys nothing but risk.
+# The SDK path dep (elixir/unitares_sdk, mix.exs) compiles INTO this node — an
+# SDK-only classifier fix without it here would leave the live service on stale
+# code. With no record, or one git cannot resolve, what is running is unknown:
+# restart and record it. `git diff --quiet` is non-zero for "differs" and for
+# "bad revision", so both restart.
+RUNNING="$(cat "$RUNNING_REV_FILE" 2>/dev/null || true)"
+CODE_CHANGED=1
+if [ -n "$RUNNING" ] \
+  && git -C "$DEPLOY" diff --quiet "$RUNNING" "$NOW" -- "$APP_SUBDIR" elixir/unitares_sdk 2>/dev/null; then
+  CODE_CHANGED=0
 fi
 
 if [ "$CODE_CHANGED" = 0 ] && [ "$FORCE" = 0 ]; then
-  echo "[$TAG] $APP_SUBDIR unchanged ${PREV:0:8}..${NOW:0:8} — worktree is current, NOT restarting."
-  echo "[$TAG] (the orchestrator's code has been frozen since 2026-06-29; commit distance on the"
-  echo "[$TAG]  shared history is not evidence it is stale. Use --force to restart anyway.)"
+  echo "[$TAG] $APP_SUBDIR unchanged since the running revision (${RUNNING:0:8}..${NOW:0:8}) — NOT restarting."
+  echo "[$TAG] (commit distance on the shared history is not evidence it is stale; --force restarts anyway.)"
   # The lock releases via deploy-lib's EXIT trap; do not release it by hand.
   exit 0
 fi
+echo "[$TAG] restart needed: last healthy revision ${RUNNING:-not recorded}, deploying ${NOW:0:8}"
 
 # ── Migration preflight (gate, not silent) ───────────────────────────────────
 # This service is deliberately NOT pinned to the shared unitares-deploy worktree
@@ -190,6 +198,9 @@ verify_orchestrator() {
 }
 
 if deploy_lib_poll 20 3 verify_orchestrator; then
+  # Only here: any earlier exit must leave the old record so the next run retries.
+  { mkdir -p "$(dirname "$RUNNING_REV_FILE")" && printf '%s\n' "$NOW" > "$RUNNING_REV_FILE"; } \
+    || echo "[$TAG] WARN — could not write $RUNNING_REV_FILE; the next deploy may restart again." >&2
   echo "[$TAG] OK — orchestrator serving on :$PORT from $DEPLOY @ $(git -C "$DEPLOY" rev-parse --short HEAD)"
   # Note 4. The not-configured warning is logged at boot, before the port
   # answers, so it is already there; a configured-but-unreachable database
