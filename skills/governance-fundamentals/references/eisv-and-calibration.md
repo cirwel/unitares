@@ -83,24 +83,28 @@ Filtered response modes show `reading_coverage` whenever the set of defaulted
 axes changes from the previous check-in, including when a reading becomes fully
 measured; full mode always carries it.
 
-Filtered modes and the `response_mode="compact"` envelope also carry
-`held_axes` on every check-in while an axis is held: check-ins since that
+Filtered modes, `response_mode="full"`, and the `response_mode="compact"` envelope also carry
+`held_axes` on every check-in while a behavioral axis is held: check-ins since that
 axis was last read, or `null` if it never was. A held number is the last
 reading, not a steady one. The default `sync_state` receipt publishes no
-E/I/S/V and omits it; full mode has the same counts in
+E/I/S/V and omits it; full mode also keeps the raw counters in
 `behavioral.state.since_reading`.
 
 Check-in responses, `get_governance_metrics`, `observe` for one agent, the
 event feed and the resident views carry `axis_readings`, which says where each
-shown number comes from. The agent list and `observe` compare show raw
-legacy-estimator state and label it `eisv_source` only.
+shown number comes from. `observe` compare and in-memory `agent(action="list", include_metrics=true)`
+rows show raw legacy-estimator state and label it `eisv_source: "ode_state"`,
+whereas persisted `agent(action="list", include_metrics=true)` rows project the
+stored row's recorded `eisv_source` and `axis_readings`.
 `shown_from` is `behavioral` or `ode_fallback`. Per axis, `status` is `read`
 (measured on this check-in), `held`, `stale`, or `never_read` (the number is a
 placeholder). Under `ode_fallback` every axis is `prior`, with the behavioral
 channel's own status beside it. `source_changed` appears when the source differs
-from your previous check-in: a jump between the two vectors is then a change of
-source, not of your state. The default `sync_state` receipt shows no E/I/S/V
-and carries neither.
+from the source last shown to you in a check-in response (`last check-in` on
+consecutive shown responses, or `when last shown` if a `sync_state` receipt
+intervened): a jump between the two vectors is then a change of source, not of
+your state. The default `sync_state` receipt shows no E/I/S/V, omits both, and
+defers `source_changed` until the next check-in response that publishes E/I/S/V.
 
 When you pass `confidence` on a check-in, the response also carries
 `stated_confidence`: your value, its `source` (`stated`, `capped`, or

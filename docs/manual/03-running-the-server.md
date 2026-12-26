@@ -286,7 +286,7 @@ that verifies identity for the BEAM writer is not running.
 | `check_working_state` | Reports identity, lifecycle, the write gate and the latest checkpoint |
 | `self_recovery` | Works. It reads and reports no risk or stability reading, so ownership and status decide |
 | EISV-only tools (`simulate_update`, `get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`, `get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`, `calibration`, `observe` with `agent`, `compare`, `similar` or `anomalies`) and the history-only export | Answer `ASSESSOR_DISABLED` |
-| Prediction ids (minted when a check-in states a confidence) | Kept in process memory: one minted before a restart no longer binds an outcome after it |
+| Prediction ids (minted when a check-in states a confidence) | Stored in PostgreSQL (`core.tactical_predictions`): one minted before a restart still binds its outcome after it within its TTL |
 | Non-keyed session keys (`X-Session-ID`, `Mcp-Session-Id`, fingerprint pins), OAuth state, provider cooldowns | Kept in process memory, lost on restart |
 | Onboard pins (the continuity a client gets when it does not pass its `client_session_id`) | Not available: the pin has no fallback without Redis, so pass `client_session_id` |
 | Surface leases, agent messages and coordination (the lease plane) | Not available |
@@ -306,9 +306,9 @@ no lease plane, and needs none of the dev-fleet hooks; the plugin needs no
 code change.
 
 Not yet available: the same choice under Homebrew (the formula depends on Redis
-and the lease plane, and its service script starts all four services), a setup
-without the AGE extension (the stock database init and the server's required
-extensions both expect it), and prediction ids that survive a restart.
+and the lease plane, and its service script starts all four services), and a
+setup without the AGE extension (the stock database init and the server's
+required extensions both expect it).
 
 ## 3.9 Model settings
 
