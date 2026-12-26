@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from typing import Any, Iterable
 
@@ -380,7 +381,7 @@ def build_alias_tool_definition(
 ) -> Tool:
     """Build the public Tool definition for one workflow alias."""
 
-    from src.mcp_handlers.tool_stability import resolve_tool_alias
+    from src.mcp_handlers.tool_stability import alias_full_description, resolve_tool_alias
     from src.tool_schemas import get_tool_definitions
 
     actual_name, alias = resolve_tool_alias(alias_name)
@@ -403,7 +404,11 @@ def build_alias_tool_definition(
         schema,
         inject_action=bool(alias.inject_action),
     )
-    description = alias.migration_note or f"Alias for {actual_name}"
+    verbosity = os.getenv("UNITARES_TOOL_SCHEMA_VERBOSITY", "short").strip().lower()
+    if verbosity == "short":
+        description = alias.migration_note or f"Alias for {actual_name}"
+    else:
+        description = alias_full_description(alias) or f"Alias for {actual_name}"
     # An alias is annotated in its own right rather than inheriting the
     # implementation tool's hints: it narrows the schema, and a router alias
     # pins one action, so its side effects are a subset of what the router as a
