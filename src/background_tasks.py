@@ -17,6 +17,7 @@ from src.background_maintenance_tasks import (  # noqa: F401
     _SESSION_CLEANUP_REDIS_TIMEOUT_S,
     _lineage_eval_sweep_once,
     _session_cleanup_pass,
+    _tactical_prediction_cleanup_pass,
     class_promotion_sweeper_task,
     lineage_eval_sweeper_task,
     perf_monitor_persist_task,
@@ -24,6 +25,7 @@ from src.background_maintenance_tasks import (  # noqa: F401
     restore_host_cooldowns,
     session_cleanup_task,
     substrate_claims_refresh,
+    tactical_prediction_cleanup_task,
     transport_binding_cache_warmup,
 )
 from src.background_resident_monitors import (  # noqa: F401
@@ -860,6 +862,12 @@ def start_all_background_tasks(set_ready):
 
     _supervised_create_task(session_cleanup_task(interval_hours=6.0), name="session_cleanup")
     logger.info("[SESSION_CLEANUP] Started periodic expired session cleanup (every 6h)")
+
+    _supervised_create_task(
+        tactical_prediction_cleanup_task(interval_hours=6.0),
+        name="tactical_prediction_cleanup",
+    )
+    logger.info("[TACTICAL_PREDICTION_CLEANUP] Started periodic expired tactical prediction cleanup (every 6h)")
 
     _supervised_create_task(perf_monitor_persist_task(interval_minutes=5.0), name="perf_monitor_persist")
     logger.info("[PERF_PERSIST] Started perf_monitor snapshot persistence (every 5m)")
