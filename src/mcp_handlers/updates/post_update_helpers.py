@@ -158,10 +158,25 @@ def _self_report_record(ctx) -> dict:
         reported = float(raw) if raw is not None else None
     except (TypeError, ValueError):
         reported = None
+    stated_cls = getattr(ctx, "stated_confidence", None)
+    if isinstance(stated_cls, dict) and isinstance(stated_cls.get("source"), str):
+        statement_source = stated_cls["source"]
+    elif reported is None:
+        statement_source = "not_stated"
+    else:
+        from src.stated_confidence import DEFAULTED_SOURCES
+
+        raw_source = (ctx.arguments or {}).get("confidence_source")
+        statement_source = (
+            "defaulted"
+            if isinstance(raw_source, str) and raw_source in DEFAULTED_SOURCES
+            else ("capped" if getattr(ctx, "confidence_dampened", False) else "stated")
+        )
     return {
         "confidence_reported": reported,
         "confidence_effective": ctx.confidence,
         "confidence_dampened": bool(getattr(ctx, "confidence_dampened", False)),
+        "confidence_statement_source": statement_source,
     }
 
 async def _track_thread_identity(ctx: "UpdateContext") -> bool:
@@ -636,6 +651,20 @@ async def _post_update_record_state(ctx: UpdateContext) -> bool:
             shadow_ablations.setdefault(name, {})[
                 "derived_confidence"
             ] = dict(candidate)
+        if monitor is not None and getattr(monitor, "_behavioral_state", None) is not None:
+            try:
+                ewma_shadow = monitor._behavioral_state.build_ewma_variance_shadow()
+                if isinstance(ewma_shadow, dict):
+                    shadow_ablations["ewma_baseline_variance"] = ewma_shadow
+            except Exception as exc:
+                logger.debug(
+                    "EWMA baseline variance shadow skipped for %s...: %s",
+                    (agent_id or "")[:8],
+                    exc,
+                )
+        host_exec_trace = ctx.agent_state.get("_host_execution_sibling_trace")
+        if isinstance(host_exec_trace, dict):
+            shadow_ablations["host_execution_sibling_trace"] = dict(host_exec_trace)
         eisv_telemetry = build_eisv_telemetry_envelope(
             metrics=ctx.metrics_dict,
             behavioral_snapshot=behavioral_snapshot,

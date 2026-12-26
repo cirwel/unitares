@@ -15,7 +15,8 @@ Modes:
   2. Post-merge command card (`--after-merge`):
        python3 scripts/ops/prepare_release.py --after-merge [--sha <sha>] [--version <X.Y.Z>]
      Prints copy-paste commands for the operator and releasing agent with the
-     merged release commit SHA and version filled in.
+     merged release commit SHA and version filled in, after rebuilding the
+     release notes from that commit's changelog entry.
 
   3. Anonymous GHCR visibility check (`--check-ghcr`):
        python3 scripts/ops/prepare_release.py --check-ghcr [--version <X.Y.Z>]
@@ -262,12 +263,12 @@ def check_quickstart_gate(repo_root: Path, prev_tag: str | None) -> tuple[bool, 
     return bool(commits), commits
 
 
-def detect_migrations_since(repo_root: Path, prev_tag: str | None) -> list[str]:
-    """List migration files added or modified since `prev_tag`."""
+def detect_migrations_since(repo_root: Path, prev_tag: str | None, head: str = "HEAD") -> list[str]:
+    """List migration files added or modified between `prev_tag` and `head`."""
     if not prev_tag:
         return []
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{prev_tag}..HEAD", "--", "db/postgres/migrations/"],
+        ["git", "diff", "--name-only", f"{prev_tag}..{head}", "--", "db/postgres/migrations/"],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -276,20 +277,29 @@ def detect_migrations_since(repo_root: Path, prev_tag: str | None) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def read_component_versions(repo_root: Path) -> dict[str, str]:
-    interface_file = repo_root / "src" / "interface_contract.py"
-    interface_version = "unknown"
-    if interface_file.exists():
-        m = INTERFACE_VERSION_RE.search(interface_file.read_text(encoding="utf-8"))
-        if m:
-            interface_version = m.group(1)
+def _read_tracked(repo_root: Path, rel: str, rev: str | None) -> str:
+    """Return `rel` from the working tree, or from commit `rev` when given ("" if absent)."""
+    if rev is None:
+        path = repo_root / rel
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+    proc = subprocess.run(
+        ["git", "show", f"{rev}:{rel}"], cwd=repo_root, capture_output=True, text=True, check=False
+    )
+    return proc.stdout if proc.returncode == 0 else ""
 
-    sdk_file = repo_root / "agents" / "sdk" / "pyproject.toml"
+
+def read_component_versions(repo_root: Path, rev: str | None = None) -> dict[str, str]:
+    interface_version = "unknown"
+    m = INTERFACE_VERSION_RE.search(_read_tracked(repo_root, "src/interface_contract.py", rev))
+    if m:
+        interface_version = m.group(1)
+
     sdk_version = "unknown"
-    if sdk_file.exists():
-        m = re.search(r'^version\s*=\s*"([^"]+)"', sdk_file.read_text(encoding="utf-8"), re.M)
-        if m:
-            sdk_version = m.group(1)
+    m = re.search(
+        r'^version\s*=\s*"([^"]+)"', _read_tracked(repo_root, "agents/sdk/pyproject.toml", rev), re.M
+    )
+    if m:
+        sdk_version = m.group(1)
 
     return {
         "interface_contract": interface_version,
@@ -304,15 +314,27 @@ def build_release_notes(
     components: dict[str, str],
     migrations: list[str],
 ) -> str:
+    # The server reads core.schema_migrations but never applies a migration itself.
     migration_text = (
-        "\n".join(f"- `{m}` (applies automatically on startup)" for m in migrations)
+        "The server does not apply these when it starts. Apply them before starting "
+        f"v{version} against an existing database: `scripts/unitares update` on Docker "
+        "Compose, or `python3 scripts/dev/apply_migrations.py --apply` on an operator install.\n\n"
+        + "\n".join(f"- `{m}`" for m in migrations)
         if migrations
         else "None."
     )
+    # Coverage exemptions and bundle-recut markers are gate inputs, not release notes.
+    # They are single whole lines, so drop whole lines rather than parse HTML.
+    kept = [
+        line
+        for line in changelog_section.splitlines()
+        if not (line.strip().startswith("<!--") and line.strip().endswith("-->"))
+    ]
+    section = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
     prev_display = prev_tag or "previous release tag"
     return (
         f"# v{version}\n\n"
-        f"{changelog_section or '_See docs/CHANGELOG.md._'}\n\n"
+        f"{section or '_See docs/CHANGELOG.md._'}\n\n"
         f"## Compatibility\n"
         f"- `INTERFACE_CONTRACT_VERSION`: `{components['interface_contract']}`\n"
         f"- `unitares-sdk`: `{components['sdk']}`\n\n"
@@ -582,8 +604,11 @@ def _default_ghcr_status_fetcher(pkg: str, tag: str) -> int:
         if exc.code in (401, 403):
             return exc.code
         return exc.code
-    except OSError:
-        return 503
+    except OSError as exc:
+        # No HTTP response at all (DNS, TLS, timeout). Report it as such rather than
+        # as an HTTP status, which reads like a GHCR answer about the package.
+        print(f"[ghcr] {pkg}: no response: {exc}", file=sys.stderr)
+        return 0
 
     manifest_url = f"https://ghcr.io/v2/{GHCR_OWNER}/{pkg}/manifests/{tag}"
     headers = {
@@ -603,8 +628,11 @@ def _default_ghcr_status_fetcher(pkg: str, tag: str) -> int:
             return resp.status
     except urllib.error.HTTPError as exc:
         return exc.code
-    except OSError:
-        return 503
+    except OSError as exc:
+        # No HTTP response at all (DNS, TLS, timeout). Report it as such rather than
+        # as an HTTP status, which reads like a GHCR answer about the package.
+        print(f"[ghcr] {pkg}: no response: {exc}", file=sys.stderr)
+        return 0
 
 
 def check_ghcr_visibility(
@@ -638,6 +666,13 @@ def check_ghcr_visibility(
                 f"{image_ref} was not found (HTTP 404). Wait for `Publish Container` "
                 f"to finish building `{tag}`, or check if the package is private at: {settings_url}"
             )
+        elif code == 0:
+            state = "unreachable"
+            all_public = False
+            detail = (
+                f"{image_ref} got no HTTP response (network or TLS failure, such as a Python "
+                "without CA certificates); this says nothing about the package's visibility."
+            )
         else:
             state = "error"
             all_public = False
@@ -657,6 +692,35 @@ def check_ghcr_visibility(
     return all_public, results
 
 
+def refresh_release_notes(repo_root: Path, version: str, sha: str, notes_file: Path) -> bool:
+    """Rebuild the notes from the merged commit, so entries folded in during review are included."""
+    section = extract_changelog_section(_read_tracked(repo_root, "docs/CHANGELOG.md", sha), version)
+    if not section:
+        return False
+    proc = subprocess.run(
+        ["git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*.[0-9]*.[0-9]*", f"{sha}^"],
+        cwd=repo_root, capture_output=True, text=True, check=False,
+    )
+    prev_tag = proc.stdout.strip() or None
+    components = read_component_versions(repo_root, rev=sha)
+    migrations = detect_migrations_since(repo_root, prev_tag, head=sha)
+    notes_file.parent.mkdir(parents=True, exist_ok=True)
+    notes_file.write_text(
+        build_release_notes(version, prev_tag, section, components, migrations), encoding="utf-8"
+    )
+    return True
+
+
+# The releasing agent tags as the agents' GitHub App, not as whoever the host's
+# Git is configured for: v5.1.0 and sdk-v0.7.1 were tagged without this and name
+# the operator as tagger. No signing key is configured for the App, so the tag is
+# annotated, not signed.
+AGENT_TAGGER_ENV = (
+    "GIT_COMMITTER_NAME='unitares-agents[bot]' "
+    "GIT_COMMITTER_EMAIL='342195540+unitares-agents[bot]@users.noreply.github.com'"
+)
+
+
 def format_after_merge(version: str, sha: str, notes_file: Path | None = None) -> str:
     clean_version = version.lstrip("v")
     tag = f"v{clean_version}"
@@ -669,8 +733,8 @@ def format_after_merge(version: str, sha: str, notes_file: Path | None = None) -
         f"# Post-Merge Release Sequence for {tag} (merged commit: {sha})\n\n"
         f"## 1. Releasing Agent — Create and push the release tag\n"
         f"```bash\n"
-        f"git fetch origin master\n"
-        f'git tag -s {tag} {sha} -m "UNITARES {tag}"\n'
+        f"unitares-github -- git fetch origin master\n"
+        f'{AGENT_TAGGER_ENV} git tag -a {tag} {sha} -m "UNITARES {tag}"\n'
         f"unitares-github -- git push origin {tag}\n"
         f"```\n\n"
         f"## 2. Releasing Agent — Publish the GitHub release page (triggers Publish Container)\n"
@@ -687,9 +751,9 @@ def format_after_merge(version: str, sha: str, notes_file: Path | None = None) -
         f"```bash\n"
         f"unitares-github -- gh workflow run promote-release.yml -f tag={tag}\n"
         f"```\n\n"
-        f"## 5. Operator — Approve the `release-promotion` environment in GitHub UI\n"
-        f"https://github.com/cirwel/unitares/actions/workflows/promote-release.yml\n\n"
-        f"## 6. Releasing Agent — Open and merge the automated pin PR (`publish/{tag}`)\n"
+        f"Promote Release moves `latest` and pushes `publish/{tag}` on its own once its\n"
+        f"checks pass; no one approves it.\n\n"
+        f"## 5. Releasing Agent — Open and merge the automated pin PR (`publish/{tag}`)\n"
         f"Run the `gh pr create --base master --head publish/{tag} ...` command printed in the\n"
         f"`Promote Release` workflow run summary (which embeds the verified index digest and\n"
         f"run evidence link), appending the required provenance footer (`Model:` and\n"
@@ -770,10 +834,26 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.after_merge:
-        version = (args.version or read_current_version(repo_root)).lstrip("v")
         sha = args.sha or resolve_head_sha(repo_root)
+        known = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo_root, capture_output=True, check=False
+        )
+        if known.returncode != 0:
+            print(
+                f"prepare_release: {sha} is not in this clone; run `unitares-github -- git fetch origin master` first",
+                file=sys.stderr,
+            )
+            return 1
+        # The release is whatever the merged commit says, not the working tree.
+        version = (args.version or _read_tracked(repo_root, "VERSION", sha).strip()).lstrip("v")
+        if not version:
+            print(f"prepare_release: {sha} has no VERSION file; pass --version", file=sys.stderr)
+            return 1
         out_dir = (args.output_dir or default_output_dir(repo_root)).resolve()
         notes_file = out_dir / f"release-notes-{version}.md"
+        if not refresh_release_notes(repo_root, version, sha, notes_file):
+            print(f"prepare_release: {sha} has no `## [{version}]` changelog entry", file=sys.stderr)
+            return 1
         print(format_after_merge(version, sha, notes_file=notes_file))
         return 0
 

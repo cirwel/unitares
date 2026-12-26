@@ -87,9 +87,20 @@ if [ "$1" = "api" ]; then
         || echo '{"check_runs":[{"name":"review","completed_at":"2026-01-01T00:00:00Z","output":{"title":"clean (codex, antigravity)"}}]}')
       # Like GitHub, return only the newest run of each name unless asked for all.
       case "$*" in
-        *filter=all*) echo "$runs" ;;
+        *filter=all*)
+          echo "$runs"
+          if [[ "$*" != *check_name=review* && -f "$d/earlier_$sha.json" ]]; then
+            cat "$d/earlier_$sha.json"
+          fi ;;
         *) jq -c '.check_runs |= (group_by(.name) | map(max_by(.started_at // .completed_at // "")))' <<<"$runs" ;;
       esac
+      exit 0 ;;
+    */commits/*/status*)
+      # A head's commit statuses (combined status); none unless a fixture says so.
+      sha=$(sed -E 's#.*commits/([^/]+)/status.*#\1#' <<<"$*")
+      echo "$sha" >> "$d/status_reads.log"
+      [ -f "$d/status_$sha.fail" ] && exit 1
+      cat "$d/status_$sha.json" 2>/dev/null || echo '{"state":"pending","statuses":[]}'
       exit 0 ;;
     */commits/*)
       # A later read in the same tick may see master moved (base_moved).
@@ -833,6 +844,260 @@ def test_without_the_refusal_exit_a_wrapper_refusal_is_an_ordinary_failed_arm(tm
     assert calls == [_arm(1)]
     assert "#1 arm failed" in out
     assert _arm_refusals(tmp_path) == []
+
+
+# A required check can be absent from a head altogether — for example,
+# `Analyze (...)` when a branch predates the repository's CodeQL workflow or
+# its `pull_request` trigger did not run. The fleet runner passes the branch's
+# required checks as FLEET_QUEUE_REQUIRED_CHECKS.
+REQUIRED = json.dumps(["test", "Analyze (actions)", "Analyze (python)", "license/cla"])
+GENERIC_REFUSAL = (
+    "not armed: the queue's pre-arm checks have refused this head 12 times, so the PRs behind it are no"
+    " longer held. Let running checks finish. If a finished job still appears pending or failed,"
+    " inspect its result before retrying it. The queue tries this PR again on every tick."
+)
+
+
+def _head_checks(tmp_path: Path, sha: str, runs: tuple[str, ...] = (), statuses: tuple[str, ...] = ()) -> None:
+    d = tmp_path / "gh"
+    d.mkdir(exist_ok=True)
+    (d / f"checkruns_{sha}.json").write_text(json.dumps(
+        {"check_runs": [{"name": r, "started_at": "2026-01-01T00:00:00Z"} for r in runs]}))
+    (d / f"status_{sha}.json").write_text(json.dumps(
+        {"state": "success", "statuses": [{"context": c, "state": "success"} for c in statuses]}))
+
+
+def _refused_tick(tmp_path: Path, seeded: int, **env: str) -> tuple[list[str], str]:
+    _seed_refusals(tmp_path, "1 sha1", seeded)
+    return _run(
+        tmp_path, [_pr(1), _pr(2)], timelines={1: _timeline(12), 2: _timeline(8)},
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2", PR_QUEUE_NOTIFY="1", **env,
+    )
+
+
+def test_a_required_check_that_never_started_is_named_at_the_grace_tick(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review"), statuses=("license/cla",))
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+                          PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    notices = _notices(calls)
+    # Still holding the queue: #2 is not armed behind it.
+    assert calls == [_arm(1), *notices] and len(notices) == 1
+    assert "(3 of 12 on sha1)" in out
+    assert "<!-- pr-queue-notice required-check-absent sha1 -->" in notices[0]
+    assert "required checks `Analyze (actions)`, `Analyze (python)` never started on this head" in notices[0]
+    assert "`test`" not in notices[0] and "license/cla" not in notices[0]
+    assert "CodeQL analysis starts on this head" in notices[0]
+    assert "CodeQL default setup" not in notices[0]
+    assert "`gh pr update-branch`" in notices[0]
+    assert "remove and re-add `approved-to-merge` once checks pass" in notices[0]
+    _, obs = _read_obs(obs_file)
+    [o1] = [o for o in obs if o["pr_number"] == 1]
+    assert (o1["stage"], o1["category"], o1["reason_key"]) == ("queued", "needs_owner", "required-check-absent")
+    assert "Analyze (actions), Analyze (python)" in o1["detail"]
+
+    # notify posts once per reason and head: the next refusal adds nothing.
+    (tmp_path / "gh" / "comments_1.txt").write_text(
+        "<!-- pr-queue-notice required-check-absent sha1 -->\n**Merge queue:** not armed\n")
+    calls, out = _refused_tick(tmp_path, 3, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1)]
+    assert "(4 of 12 on sha1)" in out
+
+    # A notice during the grace period must not suppress the later handoff.
+    calls, _ = _refused_tick(tmp_path, 11, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    handoff, = _notices(calls)
+    assert "arm-refused sha1" in handoff and "required-check-absent sha1" not in handoff
+    assert calls == [_arm(1), handoff, _arm(2)]
+
+
+def test_dependent_job_is_not_missing_while_a_shard_runs(tmp_path: Path) -> None:
+    required = json.dumps(["test (3.12)"])
+    _head_checks(tmp_path, "sha1")
+    runs = tmp_path / "gh" / "checkruns_sha1.json"
+    shard = {"name": "test shard (3.14, tests-l-r)", "status": "in_progress", "conclusion": None}
+    runs.write_text(json.dumps({"check_runs": [shard]}))
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=required,
+                               PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    assert calls == [_arm(1)] and "(3 of 12 on sha1)" in out
+    assert "never started" not in out
+    assert "required-check-absent" not in obs_file.read_text()
+
+    # The aggregate can appear on the same head as soon as the shard finishes.
+    done = dict(shard, status="completed", conclusion="success")
+    runs.write_text(json.dumps({"check_runs": [done, dict(done, name="test (3.12)")]}))
+    calls, _ = _refused_tick(tmp_path, 3, FLEET_QUEUE_REQUIRED_CHECKS=required)
+    assert calls == [_arm(1)]
+
+    # A stale progress flag with a terminal result must not hide a real omission.
+    runs.write_text(json.dumps({"check_runs": [dict(shard, conclusion="success")]}))
+    calls, _ = _refused_tick(tmp_path, 4, FLEET_QUEUE_REQUIRED_CHECKS=required)
+    notice, = _notices(calls)
+    assert "required-check-absent sha1" in notice and "test (3.12)" in notice
+    assert "prerequisite" in notice and "empty commit" not in notice
+
+
+def test_unreadable_history_does_not_claim_an_absence(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("review",))
+    (tmp_path / "gh" / "earlier_sha1.json").write_text('{"incomplete": true}')
+    calls, out = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1)]
+    assert "never started" not in out
+
+
+def test_previous_attempt_counts_as_evidence_that_a_job_started(tmp_path: Path) -> None:
+    # A rerun can list a finished shard before its aggregate has been recreated.
+    _head_checks(tmp_path, "sha1", runs=("review", "test shard (3.14, tests-l-r)"))
+    (tmp_path / "gh" / "earlier_sha1.json").write_text(json.dumps({"check_runs": [
+        {"name": "test (3.12)", "status": "completed", "conclusion": "failure"},
+    ]}))
+    calls, _ = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=json.dumps(["test (3.12)"]))
+    assert calls == [_arm(1)]
+    # A job absent from both attempts still gets the right notice.
+    required = json.dumps(["test (3.12)", "Analyze (python)"])
+    calls, _ = _refused_tick(tmp_path, 3, FLEET_QUEUE_REQUIRED_CHECKS=required)
+    notice, = _notices(calls)
+    assert "Analyze (python)" in notice and "test (3.12)" not in notice
+
+
+def test_pending_status_defers_missing_diagnosis_without_holding_the_queue_forever(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("review",))
+    (tmp_path / "gh" / "status_sha1.json").write_text(json.dumps({
+        "statuses": [{"context": "build", "state": "pending"}],
+    }))
+    calls, out = _refused_tick(tmp_path, 11, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    notice, = _notices(calls)
+    assert calls == [_arm(1), notice, _arm(2)]
+    assert "arm-refused sha1" in notice and "never started" not in out
+    assert "Let running checks finish" in notice and "re-running that job clears it" not in notice
+    assert "empty commit" not in notice
+
+    # Once the shard finishes, a genuine omission needs its own notice,
+    # even if the owner has already been told the queue moved on.
+    comments = tmp_path / "gh" / "comments_1.txt"
+    comments.write_text(notice)
+    _head_checks(tmp_path, "sha1", runs=("review", "Analyze (python)", "Analyze (actions)"),
+                 statuses=("build", "license/cla"))
+    calls, _ = _refused_tick(tmp_path, 12, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    missing, = _notices(calls)
+    assert calls == [_arm(1), missing, _arm(2)]
+    assert "required-check-absent sha1" in missing and "arm-refused sha1" not in missing
+    assert "required check `test`" in missing and "prerequisite" in missing
+    comments.write_text(notice + "\n" + missing)
+    calls, _ = _refused_tick(tmp_path, 13, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1), _arm(2)]
+
+
+def test_mixed_missing_checks_do_not_prescribe_an_empty_commit(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("review",))
+    required = json.dumps(["Analyze (python)", "test (3.12)"])
+    calls, _ = _refused_tick(tmp_path, 2, FLEET_QUEUE_REQUIRED_CHECKS=required)
+    notice, = _notices(calls)
+    assert "`Analyze (python)`" in notice and "`test (3.12)`" in notice
+    assert "prerequisite" in notice and "empty commit" not in notice
+
+
+def test_queued_rollup_defers_the_absence_probe(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1")
+    _seed_refusals(tmp_path, "1 sha1", 2)
+    calls, out = _run(
+        tmp_path, [_pr(1, checks=[_check("shard", "", status="QUEUED")]), _pr(2)],
+        timelines={1: _timeline(12), 2: _timeline(8)}, refuse=("pr merge 1",),
+        PR_QUEUE_ARM_REFUSAL_EXIT="2", PR_QUEUE_NOTIFY="1", FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+    )
+    assert calls == [_arm(1)] and "(3 of 12 on sha1)" in out
+    assert not (tmp_path / "gh" / "status_reads.log").exists()
+
+
+def test_an_absent_check_is_not_looked_for_before_the_grace_tick(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review"))
+    calls, out = _refused_tick(tmp_path, 1, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1)]
+    assert "(2 of 12 on sha1)" in out
+    assert not (tmp_path / "gh" / "status_reads.log").exists()
+
+
+def test_the_grace_tick_is_configurable(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review"))
+    calls, _ = _refused_tick(tmp_path, 0, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+                        PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS="1")
+    assert len(_notices(calls)) == 1 and "required-check-absent sha1" in _notices(calls)[0]
+
+
+def test_the_twelfth_refusal_names_the_absent_checks_instead_of_a_rerun(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review"), statuses=("license/cla",))
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _refused_tick(tmp_path, 11, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+                          PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    notices = _notices(calls)
+    # The queue stops holding as before and arms the next PR.
+    assert calls == [_arm(1), *notices, _arm(2)] and len(notices) == 1
+    assert "(12 times on sha1); no longer holding the queue" in out
+    assert "<!-- pr-queue-notice arm-refused sha1 -->" in notices[0]
+    assert "<!-- pr-queue-notice required-check-absent sha1 -->" in notices[0]
+    assert "refused this head 12 times, so the PRs behind it are no longer held." in notices[0]
+    assert "required checks `Analyze (actions)`, `Analyze (python)` never started on this head" in notices[0]
+    assert "re-running that job clears it" not in notices[0]
+    _, obs = _read_obs(obs_file)
+    [o1] = [o for o in obs if o["pr_number"] == 1]
+    assert (o1["category"], o1["reason_key"]) == ("needs_owner", "required-check-absent")
+    (tmp_path / "gh" / "comments_1.txt").write_text(notices[0])
+    calls, _ = _refused_tick(tmp_path, 12, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1), _arm(2)]
+
+
+def test_a_refusal_with_every_required_check_present_reads_as_before(tmp_path: Path) -> None:
+    _head_checks(tmp_path, "sha1", runs=("test", "review", "Analyze (actions)", "Analyze (python)"),
+                 statuses=("license/cla",))
+    calls, out = _refused_tick(tmp_path, 5, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED)
+    assert calls == [_arm(1)]
+    assert "(6 of 12 on sha1)" in out
+    assert (tmp_path / "gh" / "status_reads.log").exists()  # it looked, and found nothing absent
+    assert "never started" not in out
+
+    obs_file = tmp_path / "obs.jsonl"
+    calls, out = _refused_tick(tmp_path, 11, FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+                          PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    notices = _notices(calls)
+    assert calls == [_arm(1), *notices, _arm(2)] and len(notices) == 1
+    assert notices[0].endswith(f"<!-- pr-queue-notice arm-refused sha1 --> **Merge queue:** {GENERIC_REFUSAL}")
+    _, obs = _read_obs(obs_file)
+    [o1] = [o for o in obs if o["pr_number"] == 1]
+    assert (o1["category"], o1["reason_key"]) == ("automation_broken", "arm-refused")
+
+
+@pytest.mark.parametrize("required", [None, "", "[]", "not json"])
+def test_without_a_required_check_list_a_refusal_reads_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: str | None
+) -> None:
+    monkeypatch.delenv("FLEET_QUEUE_REQUIRED_CHECKS", raising=False)
+    env = {} if required is None else {"FLEET_QUEUE_REQUIRED_CHECKS": required}
+    _head_checks(tmp_path, "sha1", runs=("test", "review"))
+    calls, out = _refused_tick(tmp_path, 2, **env)
+    assert calls == [_arm(1)]
+    assert "(3 of 12 on sha1)" in out
+    assert not (tmp_path / "gh" / "status_reads.log").exists()
+
+    calls, out = _refused_tick(tmp_path, 11, **env)
+    notices = _notices(calls)
+    assert calls == [_arm(1), *notices, _arm(2)] and len(notices) == 1
+    assert notices[0].endswith(f"**Merge queue:** {GENERIC_REFUSAL}")
+
+
+@pytest.mark.parametrize("unreadable", ["checkruns", "status"])
+def test_unreadable_head_checks_post_no_absent_check_notice(tmp_path: Path, unreadable: str) -> None:
+    # No `review` entry, so the review-run read that shares the check-runs
+    # route is not made for this PR.
+    _head_checks(tmp_path, "sha1", runs=("test",))
+    (tmp_path / "gh" / f"{unreadable}_sha1.fail").write_text("")
+    _seed_refusals(tmp_path, "1 sha1", 2)
+    calls, out = _run(
+        tmp_path, [_pr(1, review=None), _pr(2, review=None)], timelines={1: _timeline(12), 2: _timeline(8)},
+        refuse=("pr merge 1",), PR_QUEUE_ARM_REFUSAL_EXIT="2", PR_QUEUE_NOTIFY="1",
+        PR_QUEUE_REQUIRED_CHECKS="", FLEET_QUEUE_REQUIRED_CHECKS=REQUIRED,
+    )
+    assert calls == [_arm(1)]
+    assert "(3 of 12 on sha1)" in out
 
 
 # --- the slot -------------------------------------------------------------------
@@ -3264,6 +3529,54 @@ def test_observations_emitted_with_author_and_substantive_adoption_clock(tmp_pat
     assert o2["second_family_path"] is None
 
 
+def test_unqueued_attention_replaces_old_blockers_without_adopting(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    quiet = dict(_pr(1, draft=True, labels=(REQUESTED,), body="Model: claude-opus-5-5"),
+                 updatedAt=_iso(48 * 60))
+    del quiet["statusCheckRollup"]  # fleet omits checks on unqueued heads
+    pulls = [
+        quiet, _pr(2, labels=(), author="app/dependabot"),
+        dict(quiet, number=3, updatedAt=_iso(47 * 60)),
+        dict(quiet, number=4, updatedAt="bad"),
+        dict(quiet, number=5, isCrossRepository=True),
+        dict(quiet, number=6, baseRefName="other"),
+        _pr(7, draft=True, labels=()),
+        dict(quiet, number=9, baseRefName="other", body="Delivery mode: manual"),
+        dict(quiet, number=8, updatedAt=_iso(1), body="Fix\r\nDelivery mode: manual\r\n---"),
+    ]
+    calls, _ = _run(tmp_path, pulls, PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    tick, obs = _read_obs(obs_file)
+    assert calls == []
+    assert set(tick["evaluated_prs"]) == set(range(1, 10))
+    assert {r["pr_number"]: r["reason_key"] for r in obs} == {
+        1: "quiet-draft", 2: "unapproved", 8: "manual-draft", 9: "manual-draft",
+    }
+    assert obs[0]["author_family"] == "anthropic"
+    for row in obs:
+        assert row["category"] == "needs_owner" and row["stage"] == "unqueued"
+        assert row["adoptable_candidate"] is False
+        assert row["last_substantive_activity_at"] is None
+
+
+def test_unqueued_attention_clears_retargeted_and_operator_prs(tmp_path: Path) -> None:
+    obs_file = tmp_path / "obs.jsonl"
+    pulls = [
+        _pr(1, base="other"),
+        _pr(2, base="other", labels=("ready-when-validated",), draft=True, body="Delivery mode: manual"),
+        _pr(3, base="other", armed_min_ago=5),
+        _pr(4, labels=("operator-armed",)),
+        _pr(5, labels=(), draft=True, body="~~~text\nDelivery mode: manual\n~~~"),
+        _pr(6, labels=(), draft=True, body="```\nDelivery mode: manual\n```"),
+    ]
+    fresh = [{"event": "labeled", "label": {"name": "operator-armed"}, "created_at": _iso(2)}]
+    calls, out = _run(tmp_path, pulls, timelines={4: fresh}, PR_QUEUE_OBSERVATIONS_FILE=str(obs_file))
+    assert calls == []
+    assert "holding the slot for the operator" in out
+    tick, obs = _read_obs(obs_file)
+    assert set(tick["evaluated_prs"]) == set(range(1, 7))
+    assert [(r["pr_number"], r["reason_key"]) for r in obs] == [(2, "manual-draft")]
+
+
 def test_declared_draft_blockers_are_needs_owner_never_adoptable(tmp_path: Path) -> None:
     obs_file = tmp_path / "obs.jsonl"
     old_ts = _iso(24 * 60)
@@ -3410,3 +3723,158 @@ def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(t
     assert by_pr[5]["category"] == "needs_owner"
     assert by_pr[5]["adoptable_candidate"] is False
     assert by_pr[5]["reason_key"] == "unpinned"
+
+
+def test_declared_draft_defers_review_request_until_smoke_passes(tmp_path: Path) -> None:
+    # A draft whose `smoke` check is still running (using GitHub's GraphQL
+    # conclusion=None shape) or not yet reported must not burn a shared-host
+    # review slot before fast lint/freshness checks pass.
+    pending_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[
+            _check("smoke", None, status="IN_PROGRESS"),
+            _check("test", None, status="QUEUED"),
+        ],
+    )
+    calls, out = _run(tmp_path, [pending_smoke], timelines={1: _declaration()})
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=PENDING)" in out
+
+    # Production fleet config passes `smoke` via FLEET_QUEUE_REQUIRED_CHECKS (JSON
+    # array) with PR_QUEUE_REQUIRED_CHECKS empty: an empty rollup on a fresh push
+    # still defers review-requested because smoke=MISSING.
+    missing_smoke = _declared(labels=(READY,), review="NEUTRAL", checks=[])
+    calls, out = _run(
+        tmp_path,
+        [missing_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["dashboard", "smoke", "test (3.12)"]',
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=MISSING)" in out
+
+    # PR_QUEUE_REQUIRED_CHECKS="smoke" also defers on empty rollup.
+    calls, out = _run(
+        tmp_path,
+        [missing_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="smoke",
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=MISSING)" in out
+
+    # Non-smoke enrolled repos (e.g. fleet-ops, unitares-host-adapter) without
+    # `smoke` in required checks or rollup still request review immediately.
+    calls, _ = _run(
+        tmp_path,
+        [_declared(labels=(READY,), review="NEUTRAL", checks=[_check("test", None, status="IN_PROGRESS")])],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["test", "review"]',
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # Missing second family (`review=ACTION_REQUIRED`) also defers review-requested
+    # while `smoke` is pending, while still posting the declared-review notice.
+    ar_pending_smoke = _declared(
+        labels=(READY,),
+        review="ACTION_REQUIRED",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, out = _run(
+        tmp_path,
+        [ar_pending_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_NOTIFY="1",
+    )
+    notices = _notices(calls)
+    assert len(notices) == 1 and "declared-review" in notices[0]
+    assert [c for c in calls if c not in notices] == []
+    assert "deferring review-requested until preflight passes (smoke=PENDING)" in out
+
+    # Once `smoke` passes, request review immediately even while slower tests still run.
+    green_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("test", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(tmp_path, [green_smoke], timelines={1: _declaration()})
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+
+def test_review_preflight_checks_env_override_and_opt_out(tmp_path: Path) -> None:
+    # Explicit empty PR_QUEUE_REVIEW_PREFLIGHT_CHECKS disables the automatic smoke wait.
+    pending_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(
+        tmp_path,
+        [pending_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["smoke"]',
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # Custom preflight checks defer until every named check concludes SUCCESS.
+    waiting_validate = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("validate", None, status="IN_PROGRESS")],
+    )
+    calls, out = _run(
+        tmp_path,
+        [waiting_validate],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="smoke validate",
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (validate=PENDING)" in out
+
+    ready_both = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("validate")],
+    )
+    calls, _ = _run(
+        tmp_path,
+        [ready_both],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="smoke validate",
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+
+def test_queued_prs_do_not_defer_review_request_and_cannot_deadlock_recovery(tmp_path: Path) -> None:
+    # Step 4 (queued ready PRs) stays ungated by review preflight: ready PRs
+    # are already swept without `review-requested`, and deferring on a failed
+    # `smoke` in Step 4 would deadlock queued `review=ACTION_REQUIRED` / `BEHIND`
+    # PRs before their rerun/update recovery paths run.
+    _review_policy(tmp_path, "src/identity/*")
+    for checks in (
+        [_check("smoke", "FAILURE"), _check("review", "ACTION_REQUIRED", run=5)],
+        [_check("smoke", "FAILURE"), _check("review", "NEUTRAL", run=5)],
+    ):
+        pr_queued = _pr(1, head="aaa", state="BEHIND", review=None, checks=checks)
+        calls, _ = _run(
+            tmp_path,
+            [pr_queued],
+            compares={"aaa": AUTH},
+            PR_QUEUE_REQUIRED_CHECKS="",
+            FLEET_QUEUE_REQUIRED_CHECKS='["smoke", "test (3.12)"]',
+        )
+        assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # A declared draft that ALREADY carries `review-requested` (e.g. from a prior
+    # head) keeps its label untouched while waiting for checks on the new head.
+    already_labelled = _declared(
+        labels=(READY, REQUESTED),
+        review="NEUTRAL",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(tmp_path, [already_labelled], timelines={1: _declaration()})
+    assert calls == []

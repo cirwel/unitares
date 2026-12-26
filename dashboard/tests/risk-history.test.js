@@ -115,6 +115,29 @@ describe("risk history section", () => {
     expect(subOf("Agent spread")).toBe("3 agents checked in recently");
   });
 
+  it("leaves a gap and clears an older mean when the latest week is unscored", async () => {
+    const [a, b, c] = TREND.risk;
+    const riskCoverage = [a, b, c].map(({ ts }, i) => ({ ts, scored: i === 0 ? 2 : 0, unscored: 5 }));
+    const m = mount({ trend: { ...TREND, risk: [{ ...a, value: 0 }], riskCoverage } });
+    await m.win.Risk.load();
+    const card = m.el("risk-stats").querySelector(".card");
+    expect(card.querySelector(".num").textContent).toBe("—");
+    expect(card.querySelector(".sub").textContent).toContain("0 scored · 5 unscored");
+    expect(m.built[0].data.datasets[0].data).toEqual([0, null, null]);
+    m.win.Risk.retheme();
+    expect(m.el("risk-stats").querySelector(".num").textContent).toBe("—");
+  });
+
+  it("shows a measured zero and the number of unscored check-ins", async () => {
+    const ts = TREND.risk[0].ts;
+    const m = mount({ trend: { ...TREND, risk: [{ ts, value: 0 }],
+      riskCoverage: [{ ts, scored: 3, unscored: 1 }] } });
+    await m.win.Risk.load();
+    const card = m.el("risk-stats").querySelector(".card");
+    expect(card.querySelector(".num").textContent).toBe("0.000");
+    expect(card.querySelector(".sub").textContent).toContain("3 scored · 1 unscored");
+  });
+
   it("labels the pause card as produced, never delivered", async () => {
     const m = mount();
     await m.win.Risk.load();
@@ -320,11 +343,13 @@ describe("risk trend accessor (#2502)", () => {
   it("keeps a successful empty risk series live, with its verdict pressure", async () => {
     const dom = new JSDOM("", { runScripts: "outside-only", url: "https://governance.test/" });
     dom.window.fetch = async () => ({ ok: true, status: 200, json: async () => ({
-      success: true, window_days: 14, risk: [], guide: [{ ts: "2026-09-27T00:00:00Z", value: 4 }], pause: [] }) });
+      success: true, window_days: 14, risk: [],
+      risk_coverage: [{ ts: "2026-09-27T00:00:00Z", scored: 0, unscored: 4 }], guide: [{ ts: "2026-09-27T00:00:00Z", value: 4 }], pause: [] }) });
     dom.window.eval(readFileSync(new URL("../redesign/data.js", import.meta.url), "utf8"));
     const r = await dom.window.DATA.riskTrend(14);
     expect(r.source).toBe("live");
     expect(r.data.risk).toEqual([]);
+    expect(r.data.riskCoverage[0]).toMatchObject({ scored: 0, unscored: 4 });
     expect(r.data.guide[0].value).toBe(4);
   });
 });

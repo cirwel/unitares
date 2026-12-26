@@ -1,6 +1,7 @@
 """UNITARES Agent SDK — typed client and lifecycle base class for governance agents."""
 
 from unitares_sdk.errors import (
+    AgentArchivedError,
     GovernanceConnectionError,
     GovernanceToolRefused,
     GovernanceError,
@@ -13,6 +14,7 @@ from unitares_sdk.errors import (
 from unitares_sdk.models import (
     ArchiveResult,
     AuditResult,
+    CheckinRecorded,
     CheckinReplay,
     CheckinResult,
     CleanupResult,
@@ -41,6 +43,7 @@ __all__ = [
     # Models
     "ArchiveResult",
     "AuditResult",
+    "CheckinRecorded",
     "CheckinReplay",
     "CheckinResult",
     "CleanupResult",
@@ -58,6 +61,7 @@ __all__ = [
     "RecoveryResult",
     "SearchResult",
     # Errors
+    "AgentArchivedError",
     "GovernanceError",
     "IdentityGuidanceReturned",
     "ResidentRegistrationRefused",

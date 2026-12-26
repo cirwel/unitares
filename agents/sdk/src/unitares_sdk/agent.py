@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import signal
 import time
 from dataclasses import dataclass
@@ -26,7 +27,7 @@ from unitares_sdk.errors import (
     IdentityDriftError,
     VerdictError,
 )
-from unitares_sdk.models import CheckinReplay, CheckinResult
+from unitares_sdk.models import CheckinRecorded, CheckinReplay, CheckinResult
 from unitares_sdk.utils import (
     load_json_state,
     notify,
@@ -35,6 +36,55 @@ from unitares_sdk.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _token_usable_locally(
+    token: str | None, *, skew_s: int = 30, max_ttl_s: int = 3600
+) -> bool:
+    """Whether a continuity token's ``exp`` still leaves room to use it.
+
+    Read without the key: the payload is base64 JSON, and the signature is
+    the server's to check. The test is stricter than the server's, never
+    looser, so the agent switches to its session id before the server would
+    refuse the token: ``exp`` must be an integer, at least ``skew_s`` ahead
+    of now (a client clock that lags the server, or a slow request, still
+    lands inside the token's life), and no further ahead than any token the
+    server mints (the server reads an older, longer-lived token as expired).
+    A missing or unreadable token is not usable.
+    """
+    if not token or not isinstance(token, str):
+        return False
+    try:
+        import base64
+        import json
+
+        part = token.split(".", 2)[1]
+        payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        exp = payload.get("exp")
+    except Exception:
+        return False
+    if type(exp) is not int:
+        return False
+    now = int(time.time())
+    return now + skew_s < exp <= now + max_ttl_s + skew_s
+
+
+_KEYED_SESSION_ID = re.compile(r"^agent-([0-9a-f]{8}-[0-9a-f]{3})-[a-z2-7]{20}$")
+
+
+def _keyed_session_id_for(session_id: str | None, agent_uuid: str | None) -> bool:
+    """Whether ``session_id`` is a server-keyed id for ``agent_uuid``.
+
+    A keyed id authenticates itself on the server: it resolves to its agent
+    with no stored binding, or is refused outright, so resuming by it cannot
+    fall through to minting a new agent the way an unbound legacy or
+    client-chosen id can.
+    """
+    if not session_id or not agent_uuid:
+        return False
+    m = _KEYED_SESSION_ID.match(session_id)
+    return bool(m) and m.group(1) == agent_uuid.lower()[:12]
+
 
 # Tag set stamped on every resident identity when persistent=True.
 #   - 'persistent':  exempts from auto_archive_orphan_agents
@@ -347,6 +397,19 @@ class GovernanceAgent:
         """Identity resolution: UUID lookup (fast) or fresh onboard."""
         self._load_session()
 
+        # A gap longer than the token's hour leaves the anchor with an expired
+        # token, which a server running UNITARES_EXPIRED_TOKENS=refuse does not
+        # accept as proof. The saved client_session_id still names this agent,
+        # so resume by it and take the fresh token the server returns.
+        session_resume_ok = bool(self.agent_uuid) and _keyed_session_id_for(
+            self.client_session_id, self.agent_uuid
+        )
+        if session_resume_ok and not _token_usable_locally(self.continuity_token):
+            session_resume_ok = False  # tried once below; not again on failure
+            if await self._resume_by_session_id(client):
+                await self._reconcile_resident_tags(client)
+                return
+
         # Fast path: we know who we are — just tell the server
         if self.agent_uuid:
             # Identity Honesty Part C: server's PATH 0 now requires
@@ -369,15 +432,30 @@ class GovernanceAgent:
                 if token:
                     identity_kwargs["continuity_token"] = token
                 await client.identity(**identity_kwargs)
-                self._sync_from_client(client)
-                self._save_session()
-                logger.info("%s: resumed via UUID %s", self.name, self.agent_uuid[:12])
             except Exception as e:
+                # The server may have refused the token (expired by its clock,
+                # or never readable here). A keyed session id still names this
+                # agent and cannot mint one, so try it before giving up. A
+                # reply naming another agent is not a refusal: never paper
+                # over it with a second path.
+                from .errors import IdentityDriftError
+                if (
+                    not isinstance(e, IdentityDriftError)
+                    and session_resume_ok
+                    and await self._resume_by_session_id(client)
+                ):
+                    await self._reconcile_resident_tags(client)
+                    return
                 logger.error(
                     "%s: UUID lookup failed for %s: %s — refusing to create ghost",
                     self.name, self.agent_uuid[:12], e,
                 )
                 raise
+            # Outside the try: a drift caught here, or a local save error, is
+            # not a server refusal and must not trigger the session-id path.
+            self._sync_from_client(client)
+            self._save_session()
+            logger.info("%s: resumed via UUID %s", self.name, self.agent_uuid[:12])
 
             # Resume already succeeded and is persisted above. Reconcile resident
             # tags as a best-effort, non-fatal step OUTSIDE the resume try block:
@@ -433,6 +511,66 @@ class GovernanceAgent:
         # Phase-1, 2026-04-23), so this is usually a no-op against a current
         # server; it still covers pre-Phase-1 deploys where the server didn't.
         await self._reconcile_resident_tags(client)
+
+    async def _resume_by_session_id(self, client: GovernanceClient) -> bool:
+        """Resume by the saved client_session_id. True when the server named
+        this same agent; False (with nothing changed) when it did not answer
+        usefully, so the caller falls back to the token path. Raises
+        AgentArchivedError when the server says the agent is archived, and
+        IdentityDriftError when it names a different agent."""
+        expected = self.agent_uuid
+        # client.identity() stores whatever the reply carries, including a
+        # fresh token on an archived-agent warning. Put the client back as it
+        # was on every False, so the token path cannot pick that token up.
+        saved = {
+            attr: getattr(client, attr, None)
+            for attr in ("agent_uuid", "client_session_id", "continuity_token", "resident_name")
+        }
+
+        def _restore() -> None:
+            for attr, value in saved.items():
+                try:
+                    setattr(client, attr, value)
+                except Exception:
+                    pass
+
+        try:
+            result = await client.identity(
+                name=self.name,
+                resume=True,
+                client_session_id=self.client_session_id,
+            )
+        except Exception as e:
+            _restore()
+            from .errors import IdentityDriftError
+            if isinstance(e, IdentityDriftError):
+                raise  # the session id names another agent: not a miss
+            logger.warning(
+                "%s: resume by client_session_id failed (%s)",
+                self.name, e,
+            )
+            return False
+        if getattr(result, "archived", None):
+            # The server has answered: this agent is archived. Trying the
+            # agent_uuid path next would hide that or, from a stale monitor,
+            # resume it anyway, so stop with the server's answer.
+            _restore()
+            from .errors import AgentArchivedError
+            logger.error(
+                "%s: client_session_id maps to archived agent %s; not resuming",
+                self.name, (expected or "?")[:12],
+            )
+            raise AgentArchivedError(expected)
+        got = getattr(result, "uuid", None) or client.agent_uuid
+        if got != expected:
+            # Leave no other agent's credentials on the client.
+            _restore()
+            from .errors import IdentityDriftError
+            raise IdentityDriftError(expected, got)
+        self._sync_from_client(client)
+        self._save_session()
+        logger.info("%s: resumed via client_session_id %s", self.name, (expected or "?")[:12])
+        return True
 
     async def _reconcile_resident_tags(self, client: GovernanceClient) -> None:
         """Non-fatal guard wrapper around :meth:`_reconcile_resident_tags_inner`.
@@ -613,8 +751,8 @@ class GovernanceAgent:
                 except Exception as e:
                     logger.warning("%s: failed to leave note: %r", self.name, e)
 
-        if isinstance(checkin_result, CheckinReplay):
-            return  # The original checkpoint was acknowledged without a new cycle assessment.
+        if isinstance(checkin_result, (CheckinReplay, CheckinRecorded)):
+            return  # Acknowledged without an assessment: there is no verdict to act on.
 
         # Pause-recovery hook: retry once if the subclass recovered.
         if checkin_result.verdict == "pause":
@@ -634,7 +772,7 @@ class GovernanceAgent:
                     ),
                 )
                 self._last_checkin_time = time.monotonic()
-                if not isinstance(retry_result, CheckinReplay):
+                if not isinstance(retry_result, (CheckinReplay, CheckinRecorded)):
                     checkin_result = retry_result
 
         # State-tracking hook: runs on the FINAL checkin_result (post-retry).

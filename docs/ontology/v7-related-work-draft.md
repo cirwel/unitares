@@ -99,7 +99,8 @@ failure modes head-on, because they bound our claims: behavioral signatures are
 10.1145/3442151) — hence UNITARES scopes trajectory identity to detecting
 *honest over-claims, not adversaries*; and static templates suffer **concept
 drift / template aging** (Maciejewski et al., 2020) — the open risk our
-genesis-immutability rule must answer (see `genesis-baseline-aging-v0.md`).
+genesis-immutability rule must answer (see
+`../proposals/archive/genesis-baseline-aging-v0.md`).
 
 ## 10.5 Runtime AI governance (the head-on neighbor)
 
@@ -123,7 +124,8 @@ consumer, no contested claim. Cite it as a neighbor rather than a head-to-head,
 and **disambiguate "harness" on first use** — NeoHorse's harness looks down at a
 model pool, ours looks across an agent's trajectory. Do not import its
 recursive-self-improvement banner; the protocol that would license such a claim
-here is preregistered and unread (`self-improvement-loop-evaluation-v0.md`).
+here is preregistered and unread
+(`../proposals/registered/self-improvement-loop-evaluation-v0.md`).
 (Full triage: `archive/neohorse-1-triage-2026-09.md`.)
 
 ## 10.6 Gaps this work identifies

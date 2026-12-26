@@ -21,6 +21,8 @@ concurrency:
 
 jobs:
   resolve-native-bootstrap-image:
+    needs: macos-scope
+    if: ${{ needs.macos-scope.outputs.python_sidecars == 'true' }}
     runs-on: ubuntu-latest
     outputs:
       postgres-image: ${{ steps.resolve.outputs.postgres-image }}
@@ -374,10 +376,11 @@ jobs:
     # open PR whose last run reported the old name then needs a fresh run.
     name: test (3.12)
     if: ${{ always() }}
-    # macos-platform rides on this context so its identity-proof tests block
-    # a merge without a second protected check; it finishes well inside the
-    # slowest shard, so the gate waits no longer.
-    needs: [test_shard, macos-platform, native-bootstrap]
+    # macos-platform and native-bootstrap ride on this context so their checks
+    # block merges without extra protected contexts; macos-scope says when a
+    # pull request changes only provably isolated non-Python surfaces and may
+    # skip them (failing closed on push, merge_group, or incomplete lists).
+    needs: [test_shard, macos-scope, macos-platform, native-bootstrap]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -398,7 +401,8 @@ jobs:
 
     steps:
     - name: Require native bootstrap and recovery acceptance to pass
-      if: ${{ needs.native-bootstrap.result != 'success' }}
+      # A skip passes only where macos-scope said the PR touches only isolated non-Python surfaces.
+      if: ${{ needs.native-bootstrap.result != 'success' && !(needs.macos-scope.outputs.python_sidecars == 'false' && needs.native-bootstrap.result == 'skipped') }}
       run: |
         echo "native bootstrap/recovery acceptance failed or was cancelled" >&2
         exit 1
@@ -409,8 +413,16 @@ jobs:
         echo "one or more test shards failed or were cancelled" >&2
         exit 1
 
+    - name: Require the macOS scope decision
+      # Without it nobody can say whether the macOS job was allowed to skip.
+      if: ${{ needs.macos-scope.result != 'success' }}
+      run: |
+        echo "the macOS scope decision failed or was cancelled" >&2
+        exit 1
+
     - name: Require the macOS platform tests to pass
-      if: ${{ needs.macos-platform.result != 'success' }}
+      # A skip passes only where macos-scope said the run does not need them.
+      if: ${{ needs.macos-platform.result != 'success' && !(needs.macos-scope.outputs.required == 'false' && needs.macos-platform.result == 'skipped') }}
       run: |
         echo "the macOS platform tests failed, skipped a test, or were cancelled" >&2
         exit 1
@@ -533,9 +545,27 @@ jobs:
 
 
   dashboard:
+    # Required check on master (must conclude SUCCESS or FAILURE, never
+    # SKIPPED). Fail closed if macos-scope fails or omits dashboard_tests; skip
+    # checkout and npm ci/lint/test only when macos-scope explicitly emits
+    # dashboard_tests=false on a pull request.
+    needs: macos-scope
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
+    - name: Require scope decision for dashboard checks
+      if: ${{ needs.macos-scope.result != 'success' || (needs.macos-scope.outputs.dashboard_tests != 'true' && needs.macos-scope.outputs.dashboard_tests != 'false') }}
+      run: |
+        echo "scope decision failed, was cancelled, or omitted dashboard_tests" >&2
+        exit 1
+
+    - name: Report skipped dashboard checks on non-dashboard PR
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'false' }}
+      run: |
+        echo "dashboard checks: skipped (pull request does not change dashboard/, check_dependency_regression.py, or tests.yml)." >> "$GITHUB_STEP_SUMMARY"
+
     - name: Checkout code
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         persist-credentials: false
@@ -549,6 +579,7 @@ jobs:
     # it. See scripts/dev/check_dependency_regression.py.
     - name: Determine diff base
       id: dep_base
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       run: |
         if [ "${{ github.event_name }}" = "pull_request" ]; then
           echo "ref=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
@@ -557,11 +588,13 @@ jobs:
         fi
 
     - name: Dependency regression guard
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       run: |
         python3 scripts/dev/check_dependency_regression.py \
           --base "${{ steps.dep_base.outputs.ref }}"
 
     - name: Set up Node.js
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: '22'
@@ -569,6 +602,7 @@ jobs:
         cache-dependency-path: dashboard/package-lock.json
 
     - name: Install dashboard deps
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       working-directory: dashboard
       run: npm ci
 
@@ -581,17 +615,20 @@ jobs:
     # changed and only lint was enforced. Lint cannot catch a section that
     # renders the wrong value; these tests can.
     - name: Lint
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       working-directory: dashboard
       run: npm run lint
 
     - name: Test
+      if: ${{ needs.macos-scope.outputs.dashboard_tests == 'true' }}
       working-directory: dashboard
       run: npm test
 
   server-package:
     # Build the non-editable distribution and keep the checkout off sys.path.
-    # Setuptools otherwise treats `src/` as a layout root, flattens the literal
-    # `src` package, and silently drops the top-level governance_core package.
+    # The wheel installs the one name `unitares`, with the server's own packages
+    # inside it (setup.py). Steps that import those packages directly put that
+    # folder on the path themselves; the commands must find it on their own.
     #
     # This job existed before 2026-08-19 but only imported `src`, `governance_core`
     # and `src.versioning` — none of which import `config`. So it passed green
@@ -599,6 +636,8 @@ jobs:
     # standalone smoke's import list below is therefore deliberately config-bound
     # (every entry but src.monitor_result reaches `config` at import time):
     # a package that builds but cannot import its own server is not packaged.
+    needs: macos-scope
+    if: ${{ !cancelled() && (needs.macos-scope.result != 'success' || needs.macos-scope.outputs.server_package != 'false') }}
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
@@ -615,12 +654,23 @@ jobs:
       run: |
         python -m pip install --upgrade pip build
         python -m build
-        pip install dist/governance_mcp-*.whl -c constraints.txt
+        pip install dist/unitares-*.whl -c constraints.txt
+        cd /tmp && echo "SERVER_ROOT=$(python -c 'from unitares.cli import server_root; print(server_root())')" >> "$GITHUB_ENV"
 
     - name: Verify installed package layout and metadata
       run: |
         cd /tmp
         python - <<'PY'
+        from importlib.metadata import files, packages_distributions
+        from importlib.util import find_spec
+
+        # The two commands are the only files outside the package's own folders.
+        names = {path.parts[0] for path in files("unitares")} - {".."}
+        assert all(name == "unitares" or name.startswith("unitares-") for name in names), names
+        assert not any(find_spec(name) for name in ("src", "config", "db", "dashboard", "skills", "governance_core"))
+        assert [name for name, owners in packages_distributions().items() if "unitares" in owners] == ["unitares"]
+        PY
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
         from importlib.metadata import version
         from importlib.resources import files
         from pathlib import Path
@@ -632,7 +682,7 @@ jobs:
         import src.eisv.validation as canonical_validation
         from src.versioning import load_version_from_file
 
-        installed_version = version("governance-mcp")
+        installed_version = version("unitares")
         assert installed_version != "0.0.0"
         assert legacy_formatting is canonical_formatting
         assert legacy_validation is canonical_validation
@@ -651,7 +701,7 @@ jobs:
     - name: Standalone import smoke (no repo on path)
       run: |
         cd /tmp
-        python - <<'PY'
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
         # Every import here except src.monitor_result (whose `config` imports are
         # function-local) is module-level and reaches `config`, which is the
         # regression this guards. Kept to the CORE dependency set on purpose:
@@ -699,7 +749,7 @@ jobs:
                         found = json.loads((await s.call_tool("search_shared_memory", {"query": "Trial smoke"})).content[0].text)
                         assert found["count"] == 1
                         chk = json.loads((await s.call_tool("sync_state", {"complexity": 0.4, "confidence": 0.8})).content[0].text)
-                        assert chk["posture"] == "observe" and chk["prediction_id"]
+                        assert chk["assessor"] == "none" and "risk_score" not in chk and chk["prediction_id"]
                         res = json.loads((await s.call_tool("record_result", {"outcome_type": "test_passed", "prediction_id": chk["prediction_id"]})).content[0].text)
                         assert res["success"] is True and res["prediction_bound"] is True
                 subprocess.run(["unitares-trial", "export-bundle", str(bundle), "--db", str(db)], check=True)
@@ -709,6 +759,119 @@ jobs:
         asyncio.run(run())
         print("trial wheel smoke OK")
         PY
+
+    - name: The unitares command from the installed wheel (own database, no repo)
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+      run: |
+        cd /tmp
+        PYTHONPATH="$SERVER_ROOT" python - <<'PY'
+        import re, urllib.parse, urllib.request
+        from src import local_install
+
+        port = local_install.ensure_running()
+        page = f"http://127.0.0.1:{port}/dashboard"
+        with urllib.request.urlopen(page) as reply:
+            base, html = reply.geturl(), reply.read().decode()
+        base = urllib.parse.urljoin(base, (re.findall(r'<base href="([^"]+)"', html) or [""])[0])
+        wanted = re.findall(r'<(?:script|link)[^>]+(?:src|href)="([^"]+\.(?:js|css)(?:\?[^"]*)?)"', html)
+        assert len(wanted) > 5, wanted
+        for name in wanted:
+            url = urllib.parse.urljoin(base, name)
+            if not url.startswith(f"http://127.0.0.1:{port}/"):
+                continue
+            with urllib.request.urlopen(url) as reply:  # Raises on anything but success.
+                assert len(reply.read()) > 100, url
+        print(f"dashboard and its {len(wanted)} files OK")
+        guides = list((local_install.server_home() / "app").glob("*/skills/*/references/*.md"))
+        assert len(guides) > 5, guides
+        print(f"{len(guides)} agent guide references OK")
+        PY
+        unitares status
+
+    # Pinned like the one in docker-quickstart.yml, so that a plugin merge cannot
+    # turn this job red on an unrelated PR.
+    - name: Check out the governance plugin at a pinned commit
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-governance-plugin
+        ref: b82f137b32fc6892aacb21ba285b0d025f895d0d
+        path: _plugin
+        persist-credentials: false
+
+    - name: The plugin's file claims against that server
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+        LEASE_PLANE_BASE_URL: http://127.0.0.1:8788
+        # The proof makes claims required, and a required claim names its bearer
+        # and transport instead of relying on the loopback default.
+        LEASE_PLANE_BEARER_TOKEN: unitares-local-lease-plane
+        UNITARES_ALLOW_INSECURE_LOOPBACK_LEASE_HTTP: "1"
+        UNITARES_SECRETS_ENV: /dev/null
+      run: |
+        python scripts/ci/plugin_file_lease_proof.py --plugin-dir _plugin --work-dir "$RUNNER_TEMP/lease-proof"
+        cd /tmp && unitares stop
+
+    # Clients are pinned for the same reason. Move a pin when that client
+    # releases. The first Hermes pin is the commit its catalog installs.
+    - name: Check out the published Hermes plugin
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-host-adapter
+        ref: bf534cf031593f785b6022f0edf0fc594c2aa912
+        path: _hermes-published
+        persist-credentials: false
+
+    - name: Check out the next Hermes plugin
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: cirwel/unitares-host-adapter
+        ref: ce15e6b40078fedf7b1cf20bb74596e47ab04f3e
+        path: _hermes-next
+        persist-credentials: false
+
+    - name: Real clients against that server, with check-in scores on and off
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+        # Resident refuses a server that does not list it.
+        UNITARES_RESIDENTS: client-release-check
+      run: |
+        trap 'cd /tmp && unitares stop || true' EXIT
+        python -m venv /tmp/clients
+        /tmp/clients/bin/pip install -q ./agents/sdk "unitares-resident @ git+https://github.com/cirwel/unitares-resident@0907e1f7172f872c952ffe35092c92ffba3df9d5"
+        check() {
+          sed -i "s/^check_in_scores = .*/check_in_scores = $1/" "$UNITARES_LOCAL_HOME/settings.toml"
+          grep -qx "check_in_scores = $1" "$UNITARES_LOCAL_HOME/settings.toml"
+          (cd /tmp && unitares < /dev/null)
+          /tmp/clients/bin/python scripts/ci/client_release_check.py --url http://127.0.0.1:8767/mcp/ "${@:2}"
+          (cd /tmp && unitares stop)
+        }
+        check true --scores on --hermes _hermes-published/src --hermes _hermes-next/src
+        # The published plugin (0.3.3) stops after three turns without scores.
+        # Add it here once its catalog installs a version with the fix.
+        check false --scores off --hermes _hermes-next/src
+
+    # No Redis and no AGE here.
+    # The Docker setups get the same check in minimal-core-matrix.yml.
+    - name: This setup loses nothing that is not listed
+      env:
+        UNITARES_LOCAL_HOME: /tmp/uni/server
+      run: |
+        trap 'cd /tmp && unitares stop || true' EXIT
+        lost=0
+        check() {
+          (cd /tmp && unitares < /dev/null)
+          python scripts/ci/setup_loss_check.py --url http://127.0.0.1:8767 --state "$RUNNER_TEMP/$1.json" --setup "$1" "${@:2}" || lost=1
+          (cd /tmp && unitares stop)
+        }
+        for setup in "true uvx" "false uvx-no-scores"; do
+          read -r scores name <<< "$setup"
+          sed -i "s/^check_in_scores = .*/check_in_scores = $scores/" "$UNITARES_LOCAL_HOME/settings.toml"
+          grep -qx "check_in_scores = $scores" "$UNITARES_LOCAL_HOME/settings.toml"
+          check "$name"
+          check "$name" --after-restart
+        done
+        exit "$lost"
 
   sdk-package:
     # Be our own consumer.
@@ -725,6 +888,8 @@ jobs:
     # not editable, not on sys.path) and runs its suite against that install,
     # so a packaging regression fails a PR instead of surfacing the first time
     # someone outside this repo tries to depend on it.
+    needs: macos-scope
+    if: ${{ !cancelled() && (needs.macos-scope.result != 'success' || needs.macos-scope.outputs.python_sidecars != 'false') }}
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
@@ -788,6 +953,8 @@ jobs:
     # package admits this resolution, red blocks merges; green is also the
     # precondition for bumping constraints.txt.
     name: mcp-newest (supported)
+    needs: macos-scope
+    if: ${{ !cancelled() && (needs.macos-scope.result != 'success' || needs.macos-scope.outputs.python_sidecars != 'false') }}
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
@@ -824,6 +991,104 @@ jobs:
         tests/test_mcp_text_compact.py
         -q
 
+  macos-scope:
+    # Decides which runner-heavy jobs this pull request actually needs.
+    # GitHub has gone hours without a free macOS runner (2026-12-02, 2026-12-21,
+    # 2026-12-22, 2026-12-25), and fan-out on docs/dashboard/Elixir PRs also
+    # competes for the account's 20-job concurrency cap.
+    # Every output defaults to `true` (fail closed) on push, merge_group,
+    # incomplete/unreadable PR file lists, renames out of code, or unrecognized
+    # paths. `elixir/lease_plane/*` stays required because
+    # tests/test_lease_plane_canonicalize.py reads its canonicalize.ex directly,
+    # and `unitares/*` stays required because pyproject.toml packages
+    # `unitares/README.md`. `tests/test_macos_scope.py` enforces import-closure
+    # disjointness against the 4 macOS test targets + tests/conftest.py.
+    name: macos scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+      python_sidecars: ${{ steps.scope.outputs.python_sidecars }}
+      server_package: ${{ steps.scope.outputs.server_package }}
+      dashboard_tests: ${{ steps.scope.outputs.dashboard_tests }}
+    steps:
+    - name: Decide whether the macOS platform tests must run
+      id: scope
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPORTED_FILES: ${{ github.event.pull_request.changed_files }}
+      run: |
+        set -euo pipefail
+        required=true
+        python_sidecars=true
+        server_package=true
+        dashboard_tests=true
+        if [ "$EVENT_NAME" = pull_request ]; then
+          listing="$RUNNER_TEMP/changed-files"
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+              --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' > "$listing"; then
+            listed=$(wc -l < "$listing" | tr -d ' ')
+            if [ "$listed" -gt 0 ] && [ "$listed" = "$REPORTED_FILES" ]; then
+              macos_isolated=true
+              server_pkg_isolated=true
+              touches_dashboard=false
+              while IFS=$'\t' read -r name previous; do
+                for path in "$name" "$previous"; do
+                  [ -n "$path" ] || continue
+                  case "$path" in
+                    skills/*|dashboard/*)
+                      server_pkg_isolated=false
+                      ;;
+                    docs/*|formal/*|commands/*|elixir/agent_orchestrator/*|elixir/dialectic_live/*|elixir/portal/*|elixir/sentinel/*|elixir/wave3a_handlers/*|elixir/unitares_sdk/*)
+                      ;;
+                    */*)
+                      macos_isolated=false
+                      server_pkg_isolated=false
+                      ;;
+                    *.md)
+                      ;;
+                    *)
+                      macos_isolated=false
+                      server_pkg_isolated=false
+                      ;;
+                  esac
+                  case "$path" in
+                    dashboard/*|scripts/dev/check_dependency_regression.py|.github/workflows/tests.yml)
+                      touches_dashboard=true
+                      ;;
+                  esac
+                done
+              done < "$listing"
+              if [ "$macos_isolated" = true ]; then
+                required=false
+                python_sidecars=false
+              fi
+              if [ "$server_pkg_isolated" = true ]; then
+                server_package=false
+              fi
+              if [ "$touches_dashboard" = false ]; then
+                dashboard_tests=false
+              fi
+            fi
+          fi
+        fi
+        echo "required=$required" >> "$GITHUB_OUTPUT"
+        echo "python_sidecars=$python_sidecars" >> "$GITHUB_OUTPUT"
+        echo "server_package=$server_package" >> "$GITHUB_OUTPUT"
+        echo "dashboard_tests=$dashboard_tests" >> "$GITHUB_OUTPUT"
+        {
+          echo "PR CI scope decisions:"
+          echo "- macOS platform tests: $required"
+          echo "- Python sidecar jobs (native-bootstrap, sdk-package, mcp-newest): $python_sidecars"
+          echo "- server-package wheel smoke: $server_package"
+          echo "- dashboard lint/test/dep-regression steps: $dashboard_tests"
+        } >> "$GITHUB_STEP_SUMMARY"
+
   macos-platform:
     # The test shards run on Linux, where these files skip themselves: the
     # substrate identity proof reads a Unix-socket peer's PID, executable path
@@ -834,15 +1099,16 @@ jobs:
     # the selected tests need neither Postgres nor Redis. Every test here must
     # run, so a skip fails the job rather than passing quietly.
     name: macos platform tests
+    needs: macos-scope
+    if: ${{ needs.macos-scope.outputs.required == 'true' }}
     runs-on: macos-latest
     # The run itself takes about a minute. On 2026-12-02, 12 of 39 Tests runs
     # had this job cancelled with no runner ever assigned; five of those ended
     # within a minute of the old 15-minute limit (the rest were superseded by
     # a newer push), and three of them turned master red with every test
-    # passing. GitHub documents this limit as execution time, and runner
-    # acquisition can also fail on its own, so this is a measured bet: if
-    # cancellations without a runner continue at other durations, the remedy
-    # is in the aggregate check, not here.
+    # passing. Raising the limit to 30 did not help: on 2026-12-21 five
+    # master runs lost this job at 15 minutes, because GitHub gives up on
+    # finding a runner by then. rerun-unassigned-runner.yml reruns those.
     timeout-minutes: 30
     steps:
     - name: Checkout code

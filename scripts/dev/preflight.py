@@ -27,8 +27,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-PROGRESSIVE_FLOOR_BYTES = 40_400
-PROGRESSIVE_CEILING_BYTES = 42_500
+PROGRESSIVE_FLOOR_BYTES = 35_600
+PROGRESSIVE_CEILING_BYTES = 37_600
 
 SURFACE_POLICY_ENV = (
     "UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS",
@@ -354,7 +354,14 @@ def touches_flag_catalog(rel: str) -> bool:
         rel.startswith(("src/", "config/", "scripts/", "governance_core/", "agents/"))
         or rel.lower().startswith("docker")
         or name.startswith("docker")
-        or rel == "docs/FLAGS.md"
+        # The files a flag's section is read from, and the catalog itself.
+        or rel.startswith("docs/manual/")
+        or rel in {
+            ".env.example",
+            "docs/DEPLOYMENT_SECURITY.md",
+            "docs/FLAGS.md",
+            "docs/operations/dormant-capability-registry.md",
+        }
     )
 
 

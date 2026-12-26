@@ -1096,6 +1096,52 @@ def enrich_reading_coverage(ctx: UpdateContext) -> None:
     except Exception as e:
         logger.debug(f"Could not build reading_coverage: {e}")
 
+# ─── Axis readings ──────────────────────────────────────────────────
+
+# Not lite_safe: it keeps the previous source on the monitor, so it has to run
+# on minimal check-ins too or the next notice compares against a stale source.
+@enrichment(order=207)
+def enrich_axis_readings(ctx: UpdateContext) -> None:
+    """Say where each published E/I/S/V number comes from, on every check-in.
+
+    Restates the source the check-in already chose and the reading counters
+    the behavioral state already keeps; display only. ``source_changed`` is
+    added when the source differs from this agent's previous check-in in this
+    process, so a jump between the two vectors is not read as a state change.
+    """
+    try:
+        from src.reading_coverage import axis_readings_for_response, mark_source_change
+
+        readings = axis_readings_for_response(ctx.response_data)
+        if readings is None:
+            return
+        monitor = ctx.monitor
+        mark_source_change(readings, getattr(monitor, "_axis_readings_shown_from", None))
+        if monitor is not None:
+            monitor._axis_readings_shown_from = readings["shown_from"]
+        ctx.response_data["axis_readings"] = readings
+    except Exception as e:
+        logger.debug(f"Could not build axis_readings: {e}")
+
+# ─── Stated confidence ──────────────────────────────────────────────
+#
+# Not lite_safe: the trace is the agent's own statement shown back, so it is
+# on minimal check-ins too. The history itself is kept before the state row is
+# written (phases._record_stated_confidence), so the row carries the statement.
+@enrichment(order=208)
+def enrich_stated_confidence(ctx: UpdateContext) -> None:
+    """Show the agent's stated confidence beside its own recent level.
+
+    Display only (src/stated_confidence.py). Absent when the agent has never
+    stated a confidence and stated none on this check-in.
+    """
+    try:
+        trace = ctx.stated_confidence_trace
+        if isinstance(trace, dict) and trace:
+            ctx.response_data["stated_confidence"] = dict(trace)
+    except Exception as e:
+        logger.debug(f"Could not attach stated_confidence: {e}")
+
 # ─── Learning Context ──────────────────────────────────────────────────
 
 

@@ -455,6 +455,14 @@ async def main():
     if _published_refusal:
         print(f"[FastMCP] ERROR: {_published_refusal}", file=sys.stderr, flush=True)
         raise SystemExit(1)
+    # UNITARES_CHECKIN_ASSESSOR: an unknown value, or `none` under the enforce
+    # posture, is refused here rather than on the first check-in.
+    from src.checkin_assessor import assessor_startup_refusal
+
+    _assessor_refusal = assessor_startup_refusal()
+    if _assessor_refusal:
+        print(f"[FastMCP] ERROR: {_assessor_refusal}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
 
     from src.services.mcp_server_bootstrap import (
         ServerStartupError,
@@ -537,7 +545,10 @@ async def main():
                 "Bind it to loopback or set UNITARES_MCP_BEARER_TOKENS if that is not intended.",
                 file=sys.stderr, flush=True,
             )
-        await runtime.serve()
+        from src.lease_plane.file_claims import answering
+
+        async with answering(main_port=args.port):
+            await runtime.serve()
     except ImportError:
         print(
             "Error: uvicorn not installed. Install with: pip install uvicorn",

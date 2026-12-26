@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.1.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.4.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -65,7 +65,7 @@ The contract deliberately does **not** imply that a
 client host installs lifecycle hooks, forwards edit or stop events, schedules
 check-ins, or honors a returned policy action outside UNITARES-governed writes.
 Those are host-integration capabilities, documented separately in the
-[client capability matrix](integration/CLIENT_CAPABILITY_MATRIX.md).
+[routes table](integration/MCP_CLIENTS.md#routes).
 
 ### Policy recommendation and actuation
 
@@ -674,7 +674,9 @@ job is set, which is the order the per-family peer table gave. Results:
   for the current closed set of reason codes. `skipped` appears only when a host
   was skipped and is omitted for `privacy="local"`.
 - New refusals: `INFERENCE_CONFIG_INVALID` (the hosts file does not load; the
-  standard lane is unaffected), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
+  standard lane still answers from an endpoint that classifies local, and refuses
+  the Hugging Face route and an external endpoint with
+  `INFERENCE_HOST_UNAVAILABLE`), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
   job was skipped; with `allow_degraded=true` the call answers locally
   instead, contacting no thorough host), `CONSULT_HOST_NOT_IN_JOB` and
   `CONSULT_HOST_DISABLED` for a pinned host. All are recorded.
@@ -1563,3 +1565,71 @@ On `/mcp/`, a response names the arguments its tool's schema does not have.
 - **Compatibility:** additive. A call that sends only declared arguments gets an unchanged response. The notice is added after the response envelope, so an envelope's `_response_size` receipt does not count it.
 - **Schema digests:** no input schema changes, so no `input_schema_sha256` and not `surface_sha256` moves; the version records the output change.
 - **Client action:** none required. A client may treat a non-empty `unknown_parameters.names` as a sign that part of what it sent was not read.
+
+## 3.2.0 (2026-12-06)
+
+record_result and the harness outcome reply say what calibration did with the outcome: calibration_admission is queued, recorded, not_admitted or failed, with calibration_admission_reasons for a refusal.
+
+- **New output:** `outcome_event` (and so `record_result`) returns
+  `calibration_admission` and `calibration_admission_reasons`. The state is
+  `queued` when a prediction-bound outcome wrote a calibration delivery row in
+  its own transaction (applied later by the delivery worker), `recorded` when an
+  unbound outcome was applied in process, `not_admitted` when it was refused, and
+  `failed` when an unbound outcome was admitted but an in-process calibration
+  write raised (possibly after another succeeded, so "did not complete", not
+  "did not change"). Reasons list every failing condition, in order:
+  `no_confidence`, `calibration_excluded`, `below_evidence_floor` (an
+  `evidence_weight` under the `tool_observed` weight, 0.65); `not_queued` means
+  no calibration write was made and this reply attributes no reason: a bound
+  outcome the outbox did not queue although no condition failed, or a replay
+  whose first write queued nothing. A queued outcome carries no reasons. A
+  replay of a bound outcome reports whether the first write left a delivery row
+  (`audit.outcome_calibration_deliveries`, kept for as long as the binding that
+  makes a replay possible); a replay of a refused outcome reads `not_admitted`
+  with `not_queued` only, because the rule may have changed since the first
+  write, whose reply named the conditions. The `record_result` envelope lifts
+  both into `state_summary` (reasons only when non-empty) and words
+  `next_action` by state; a refused row that is not `calibration_excluded` now
+  reads "Outcome recorded, but not admitted to calibration (...)" instead of
+  "Outcome recorded - continue". An excluded row keeps its existing message and
+  names any other reason after it.
+  `POST /v1/harness/outcome` returns both fields on success.
+- **One rule:** `calibration_admission_refusals` in
+  `src/calibration_delivery.py` now decides admission for both the unbound
+  recorder and the bound outbox; its three conditions are the ones both gates
+  already applied. The only decision that moves: a NaN `evidence_weight`, which
+  the bound gate's `< 0.65` admitted and the unbound gate's `>= 0.65` refused,
+  is refused on both. Graded weights come from fixed grade constants, so no
+  stored outcome has one. `enqueue_delivery` returns whether it wrote a row.
+- **Compatibility:** additive. `calibration_excluded` keeps its value and
+  meaning. A client that matched the `record_result` `next_action` text sees new
+  wording for queued, recorded, failed and refused outcomes; one that reads no
+  `calibration_admission` (an older server) gets the previous text.
+- **Schema digests:** none move. No input schema or description changes.
+- **Client action:** none required. A client that wants to know whether an
+  outcome trained calibration reads `calibration_admission` instead of inferring
+  it from `calibration_excluded`.
+
+## 3.3.0 (2026-12-20)
+
+Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, which only the opt-in core Compose profile sets): sync_state returns the checkpoint receipt with assessor none and no verdict, risk or policy action, check_working_state reports identity and the latest checkpoint, and assessor-only tools answer ASSESSOR_DISABLED; the default eisv assessor and every existing reply are unchanged.
+
+- **Who sees it:** only a server whose operator sets `UNITARES_CHECKIN_ASSESSOR=none` in its environment. The opt-in core Compose profile (`docker-compose.core.yml`) is the one shipped configuration that does; unset or `eisv` keeps every reply in this contract unchanged. No request field or agent preference selects it. The server refuses to start with any other value, or with `none` under `UNITARES_POLICY_ACTUATION=enforce`.
+- **New output, check-ins:** `sync_state` and `process_agent_update` return `success`, `assessor: "none"`, the checkpoint receipt, `prediction_id` when the call stated a confidence, and `warnings` when its confidence was dampened, its `recent_tool_results` were not recorded, or a loop pattern was noticed (advice under the observe posture; nothing is refused). On `process_agent_update`, and on `sync_state` in any mode but `receipt`, the checkpoint's `assessment` reads `{"assessor": "none", "status": "not_requested", "automatic_replay": false}` on a fresh acceptance and `status: "not_repeated"` on a keyed replay. The `sync_state` receipt (`response_mode="receipt"`, that name's default) keeps its checkpoint to `checkpoint_id`, `seq` and `status`, as on the default server; its top-level `assessor: "none"` says no assessment ran. No `action`, `sub_action`, `verdict`, `risk_score`, `margin`, E/I/S/V, coherence or policy fields appear in any response mode. A failure after acceptance returns `CHECKPOINT_FOLLOWUP_FAILED` with the receipt; a configuration problem met at check-in time returns `CHECKIN_ASSESSOR_CONFIG_ERROR` before anything is recorded.
+- **New output, reads:** `get_governance_metrics` returns identity, `status`, `write_gate`, `assessor: "none"` and `last_checkpoint` (`checkpoint_id`, `seq`, `recorded_at`, or null before the first check-in) instead of a state estimate; when the checkpoint read itself fails, `last_checkpoint` is null and `last_checkpoint_error` names the error, so a null without it means no checkpoint was recorded; `check_working_state` returns the same with the write gate under `action_summary`, as on the default server. `export(action='file', complete_package=true)` carries `assessor: "none"` and an empty `history` layer; `record_result` attaches no EISV snapshot.
+- **New output, recovery:** `self_recovery` (`check`, `quick`, `review`) and `operator_resume_agent` return `assessor: "none"` and no `metrics`, `margin`, `risk_authority`, `target_metrics` or `recovery_policy`; no risk or stability reading gates them, so ownership and status decide. A reviewed recovery reports `recovery_basis: "no_assessor"`.
+- **New refusal:** `simulate_update`, `get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`, `get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`, `calibration`, `observe(action='agent'|'compare'|'similar'|'anomalies')`, `export(action='history')` and the history-only file export answer `error_code: "ASSESSOR_DISABLED"` (`error_category: "state_error"`) on such a server, including through `use_tool`.
+- **Compatibility:** additive for clients of the default server, whose replies do not change. A client that may meet a no-assessor server branches on `assessor == "none"` (or a missing `action`) rather than reading a missing action as `proceed`.
+- **Descriptions and schema digests:** the descriptions of `sync_state`, `process_agent_update`, `check_working_state`, `get_governance_metrics` and `outcome_event` gain one clause on what a server run with `UNITARES_CHECKIN_ASSESSOR=none` returns, on every server. Tool descriptions are not part of the input schemas, and no input schema changes, so no `input_schema_sha256` and not `surface_sha256` moves; the version records the output change. The MCP `instructions` sentence about `sync_state` also says when no assessor runs; it is outside the digests.
+- **Client action:** none for the default server. Clients of a core-profile server read success from `success` and the checkpoint receipt.
+
+## 3.4.0 (2026-12-22)
+
+Routine tool replies carry a short caller_model_observation (caller UUID, model identifier, exactness, verification, observed_at and scope); identity and check_working_state still return the whole block.
+
+- **Affected output:** the optional `caller_model_observation` block on successful, caller-proven replies. A routine reply keeps `agent_uuid`, `model.identifier`, `model.exact`, `model.verification`, `observed_at` and `scope`. It no longer carries `harness`, `record`, or the model's `provider`, `source`, `provider_source`, `reporting_channel`, `missing_reason` and `provider_missing_reason`.
+- **Where the whole block is:** `identity` and `check_working_state` (`get_governance_metrics`), in every response mode. `response_mode="full"` on any other tool, `sync_state` included, no longer adds it.
+- **Unchanged:** the key, the path of every entry that remains, the `sync_state` receipt's `caller_model`, when the block is omitted, and everything recorded. This is reply shaping only.
+- **Compatibility:** a minor release. The block is an optional diagnostic field outside the lifecycle guarantees and nothing is renamed. A client that reads one of the dropped entries takes it from one of the calls above.
+- **Schema digests:** none move; no tool, argument or input schema changes.
+- **Client action:** none unless a client reads a dropped entry from a routine reply.

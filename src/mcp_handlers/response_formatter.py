@@ -148,6 +148,30 @@ def _surfaced_reading_coverage(response_data: dict) -> Optional[dict]:
     return None
 
 
+def _with_held_axes(result: dict, response_data: dict) -> dict:
+    """Mark held E/I/S/V numbers in a filtered response, on every check-in.
+
+    ``held_axes`` maps each held axis to the check-ins since it was last read
+    (null: never read). Absent when every axis was read.
+    """
+    from src.reading_coverage import axis_readings_for_response, held_axes_for_response
+
+    held = held_axes_for_response(response_data)
+    if held:
+        result["held_axes"] = held
+    # Where each published number comes from. Unlike ``held_axes`` this is
+    # present under the ODE fallback too, where every axis is a prior.
+    readings = axis_readings_for_response(response_data)
+    if readings is not None:
+        result["axis_readings"] = readings
+    # The agent's own stated confidence against its own recent level; a
+    # readout beside E/I/S/V, not part of them.
+    stated = response_data.get("stated_confidence")
+    if isinstance(stated, dict) and stated:
+        result["stated_confidence"] = stated
+    return result
+
+
 def _bounded_text(value: Any) -> Any:
     """Collapse free text to one bounded line for filtered response modes."""
     if not isinstance(value, str):
@@ -757,7 +781,7 @@ def _format_standard(response_data: dict, task_type: str, saved_trust_tier: Any 
         enforcement_summary = _compact_enforcement(enforcement_source)
     if enforcement_summary is not None:
         result["enforcement"] = enforcement_summary
-    return result
+    return _with_held_axes(result, response_data)
 
 def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None) -> dict:
     """Build mirror response: a lens on the full data, not a filter that hides it."""
@@ -782,7 +806,10 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
     # 1. Confidence reliability — surface source for transparency
     conf_rel = response_data.get("confidence_reliability", {})
     if isinstance(conf_rel, dict):
-        if conf_rel.get("source") == "observed":
+        from src.confidence import STATEMENT_REPORTED_KEY
+        if conf_rel.get("source") == "observed" and not conf_rel.get(
+            STATEMENT_REPORTED_KEY
+        ):
             mirror_signals.append(
                 "No confidence reported — system derived from observed tool outcomes"
             )
@@ -974,6 +1001,20 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
         from src.reading_coverage import mirror_line as coverage_line
         mirror_signals.append(coverage_line(reading_coverage))
 
+    # 8b. Source change: the published vector switched between behavioral
+    # readings and the legacy estimator since the previous check-in.
+    from src.reading_coverage import axis_readings_for_response, source_change_line
+    source_line = source_change_line(axis_readings_for_response(response_data))
+    if source_line:
+        mirror_signals.append(source_line)
+
+    # 8c. Stated confidence: the statement beside the agent's own recent
+    # level, when there is a statement and a reference to show it against.
+    from src.stated_confidence import mirror_line as stated_confidence_line
+    stated_line = stated_confidence_line(response_data.get("stated_confidence"))
+    if stated_line:
+        mirror_signals.append(stated_line)
+
     # In-flow review nudge (#1685): render as a mirror line so the suggestion
     # is visible in the mode that actionable states resolve to.
     if response_data.get("review_suggested"):
@@ -1067,7 +1108,7 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
             "knowledge_surfacing_degraded",
         ),
     )
-    return result
+    return _with_held_axes(result, response_data)
 
 
 def _format_minimal(response_data: dict, using_default_mode: bool, saved_trust_tier: Any) -> dict:
@@ -1131,7 +1172,7 @@ def _format_minimal(response_data: dict, using_default_mode: bool, saved_trust_t
         result["identity_notifications"] = identity_notifications
     _copy_passthrough_fields(response_data, result, ("warnings", "evidence_status"))
 
-    return result
+    return _with_held_axes(result, response_data)
 
 def _format_compact(response_data: dict, using_default_mode: bool, saved_trust_tier: Any) -> dict:
     """Build compact response: brief metrics + decision summary."""
@@ -1271,7 +1312,7 @@ def _format_compact(response_data: dict, using_default_mode: bool, saved_trust_t
             "Use response_mode='full' for complete policy and enforcement diagnostics."
         )
 
-    return result
+    return _with_held_axes(result, response_data)
 
 def _strip_context(response_data: dict, is_new_agent: bool, key_was_generated: bool, api_key_auto_retrieved: bool):
     """Strip optional context fields for minimal/compact/mirror modes (in-place)."""

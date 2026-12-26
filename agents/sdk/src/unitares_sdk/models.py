@@ -34,6 +34,9 @@ class IdentityResult(_GovModel):
     client_session_id: str
     uuid: str
     continuity_token: str | None = None
+    # Set when the session maps to an archived agent, which identity() does
+    # not resume (it answers with a warning and resumed=False).
+    archived: bool | None = None
     resolution_source: str | None = Field(
         default=None,
         validation_alias=AliasChoices("resolution_source", "session_resolution_source"),
@@ -57,6 +60,23 @@ class CheckinReplay(_GovModel):
     checkpoint: dict[str, Any]
     next_action: str | None = None
     message: str | None = None
+
+
+class CheckinRecorded(_GovModel):
+    """A check-in the server recorded without assessing it (``assessor: "none"``).
+
+    There is no verdict, because none was made: a server that runs no assessor
+    records the checkpoint and returns a receipt. Treating that as ``proceed``
+    would report an approval nobody gave.
+    """
+
+    success: Literal[True]
+    assessor: Literal["none"]
+    checkpoint: dict[str, Any]
+    prediction_id: str | None = None
+    next_action: str | None = None
+    message: str | None = None
+    warnings: list[Any] | None = None
 
 
 class NoteResult(_GovModel):

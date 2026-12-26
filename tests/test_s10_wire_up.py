@@ -51,12 +51,17 @@ class TestOutcomeEventsClassTagWireUp:
 
             mock_runtime.return_value.monitors = {}
 
-            from src.mcp_handlers.observability.outcome_events import handle_outcome_event
-            await handle_outcome_event({
+            # Admitted rows now come from server-controlled ingestion (the
+            # operator-gated harness route); the public handler caps a
+            # caller below the calibration gate (test_self_attested_ceiling).
+            from src.outcomes import record_outcome
+            await record_outcome({
+                'agent_id': 'agent-engaged',
+                'verification_source': 'external_signal',
+                '_trusted_ingestion': True,
                 'outcome_type': 'test_passed',
                 'confidence': 0.9,
                 'detail': {
-                    'phase5_emitter': True,
                     'kind': 'test',
                     'tool': 'pytest',
                     'exit_code': 0,
@@ -91,12 +96,17 @@ class TestOutcomeEventsClassTagWireUp:
 
             mock_runtime.return_value.monitors = {}
 
-            from src.mcp_handlers.observability.outcome_events import handle_outcome_event
-            await handle_outcome_event({
+            # Admitted rows now come from server-controlled ingestion (the
+            # operator-gated harness route); the public handler caps a
+            # caller below the calibration gate (test_self_attested_ceiling).
+            from src.outcomes import record_outcome
+            await record_outcome({
+                'agent_id': 'agent-missing',
+                'verification_source': 'external_signal',
+                '_trusted_ingestion': True,
                 'outcome_type': 'test_passed',
                 'confidence': 0.9,
                 'detail': {
-                    'phase5_emitter': True,
                     'kind': 'test',
                     'tool': 'pytest',
                     'exit_code': 0,
@@ -131,12 +141,17 @@ class TestOutcomeEventsClassTagWireUp:
 
             mock_runtime.return_value.monitors = {}
 
-            from src.mcp_handlers.observability.outcome_events import handle_outcome_event
-            await handle_outcome_event({
+            # Admitted rows now come from server-controlled ingestion (the
+            # operator-gated harness route); the public handler caps a
+            # caller below the calibration gate (test_self_attested_ceiling).
+            from src.outcomes import record_outcome
+            await record_outcome({
+                'agent_id': 'agent-raise',
+                'verification_source': 'external_signal',
+                '_trusted_ingestion': True,
                 'outcome_type': 'test_passed',
                 'confidence': 0.9,
                 'detail': {
-                    'phase5_emitter': True,
                     'kind': 'test',
                     'tool': 'pytest',
                     'exit_code': 0,

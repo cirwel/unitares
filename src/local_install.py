@@ -1,0 +1,890 @@
+"""``unitares``: the whole server from one install, with its own database.
+
+One command does everything a person needs:
+
+- An agent runs it as a local (stdio) MCP server. The first agent starts the
+  shared server; later ones join it. If UNITARES is already running on this
+  machine, however it was installed, the agent joins that one instead.
+- Typed in a terminal, it starts the server and prints the dashboard address.
+
+``unitares status`` and ``unitares stop`` are the only other commands.
+
+Everything lives in one directory (``$XDG_DATA_HOME/unitares/server``): the
+database, the settings, the server's own data and its log. The database is a private
+PostgreSQL from the ``pixeltable-pgserver`` package. It listens on a socket
+inside that directory and on no network port.
+
+This module imports only the standard library at the top, so joining a running
+server does not load it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import tomllib
+from typing import Any, Iterator, NamedTuple
+import urllib.error
+import urllib.request
+
+try:
+    import fcntl
+    import pwd
+except ImportError:  # Windows: cli_main says so.
+    fcntl = pwd = None  # type: ignore[assignment]
+
+DEFAULT_PORT = 8767
+DATABASE = "unitares"
+START_TIMEOUT_S = 120.0
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+
+# What the server needs beside its code. It is copied into the home directory
+# because the server keeps its data next to itself, and a package environment is
+# replaced on every update.
+_PROGRAM_TREES = ("src", "config", "governance_core", "db/postgres", "dashboard", "skills")
+# Present in a checkout. An installed package has none and reports the version
+# from its own metadata (src/versioning.py).
+_PROGRAM_FILES = ("VERSION",)
+_IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", "tests")
+
+# The private PostgreSQL uses no extension, so it runs wherever PostgreSQL does.
+# It carries none of these but pgvector, and its x86 Linux build of pgvector
+# needs AVX-512: on a processor without it, the database crashes.
+#   pg_trgm, uuid-ossp  nothing in the schema uses them
+#   pgcrypto            only two API-key functions, which nothing here calls
+#   age                 graph traversal; the postgres knowledge backend has none
+#   vector              semantic search, which also needs an embedding model
+# Named, not matched as a class: a migration that asks for another one must fail
+# until someone has checked what needs it.
+_DONE_WITHOUT = ("age", "pgcrypto", "pg_trgm", "uuid-ossp", "vector")
+_CREATE_EXTENSION = re.compile(
+    r"^[ \t]*CREATE EXTENSION\s+(?:IF NOT EXISTS\s+)?\"?(?:" + "|".join(_DONE_WITHOUT) + r")\"?(?=[\s;])[^;]*;",
+    re.IGNORECASE | re.MULTILINE,
+)
+_VECTOR_COLUMN = re.compile(r"\bvector\(\d+\)", re.IGNORECASE)
+_VECTOR_INDEX = re.compile(
+    r"^[ \t]*CREATE INDEX\b[^;]*\bUSING\s+(?:hnsw|ivfflat)\b[^;]*;", re.IGNORECASE | re.MULTILINE
+)
+
+
+# Tells the server process that the person chose UNITARES_LOCAL_HOME; it is
+# always set there, so that both processes use the same directory.
+_HOME_WAS_SET = "_UNITARES_LOCAL_HOME_CHOSEN"
+_MAX_PGDATA_BYTES = 80
+
+
+class LocalInstallError(RuntimeError):
+    """Something the person running the command can read and act on."""
+
+
+def server_home() -> Path:
+    override = os.environ.get("UNITARES_LOCAL_HOME", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    base = os.environ.get("XDG_DATA_HOME", "").strip()
+    root = Path(base).expanduser() if base else Path.home() / ".local" / "share"
+    return root.resolve() / "unitares" / "server"
+
+
+# --- finding a running server -------------------------------------------------
+
+
+def _health(port: int, timeout: float = 1.0) -> dict[str, Any] | None:
+    """The /health answer of a UNITARES server on this port, or None."""
+    try:
+        try:
+            reply = urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            reply = exc  # A starting server answers 503 with the same kind of body.
+        with reply:
+            body = reply.read(65536)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    # Something else can own the port. While starting, UNITARES answers with its
+    # server_version; once ready, with its own onboarding and transport entries.
+    if isinstance(data, dict) and ("server_version" in data or {"version", "onboarding", "transports"} <= data.keys()):
+        return data
+    return None
+
+
+def _ready(port: int) -> bool:
+    data = _health(port)
+    return data is not None and data.get("status") != "warming_up"
+
+
+def _record(home: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((home / "server.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _wanted_port() -> int | None:
+    """The one port to use, when the person names it."""
+    text = os.environ.get("UNITARES_LOCAL_PORT", "").strip()
+    if not text:
+        return None
+    if not text.isdigit() or not 0 < int(text) < 65536:
+        raise LocalInstallError(f"UNITARES_LOCAL_PORT must be a port number; got {text!r}")
+    return int(text)
+
+
+def _own_port(home: Path) -> int | None:
+    """Port of the server this install is running, or None."""
+    port = _record(home).get("port")
+    if isinstance(port, int) and _server_pid(home) is not None and _health(port) is not None:
+        return port
+    return None
+
+
+def running_port(home: Path) -> int | None:
+    """Port of the server to join: this install's, else one already answering.
+
+    There is one store per machine unless the person asks otherwise, so a server
+    installed another way is joined rather than started beside.
+    """
+    own = _own_port(home)
+    wanted = _wanted_port()
+    if own is not None:
+        if wanted not in (None, own):
+            raise LocalInstallError(
+                f"UNITARES is already running on port {own}, not {wanted}. Run `unitares stop` first, "
+                "or unset UNITARES_LOCAL_PORT to join it"
+            )
+        return own
+    port = wanted or DEFAULT_PORT
+    return port if _health(port) is not None else None
+
+
+# --- starting the server ------------------------------------------------------
+
+
+def _program_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    for name in _PROGRAM_FILES:
+        if (root / name).is_file():
+            digest.update((root / name).read_bytes())
+    for tree in _PROGRAM_TREES:
+        for path in sorted((root / tree).rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts and "node_modules" not in path.parts:
+                digest.update(str(path.relative_to(root)).encode())
+                digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def install_program(home: Path, root: Path = PACKAGE_ROOT) -> Path:
+    """Copy this version's program into the home directory, once per version."""
+    missing = [tree for tree in _PROGRAM_TREES if not (root / tree).is_dir()]
+    if missing:
+        raise LocalInstallError(f"this install is incomplete; missing: {', '.join(missing)}")
+    data = home / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    apps = home / "app"
+    target = apps / _program_digest(root)
+    if not target.is_dir():
+        partial = apps / f".{target.name}.{os.getpid()}"
+        shutil.rmtree(partial, ignore_errors=True)
+        for tree in _PROGRAM_TREES:
+            shutil.copytree(root / tree, partial / tree, ignore=_IGNORED)
+        for name in _PROGRAM_FILES:
+            if (root / name).is_file():
+                shutil.copy2(root / name, partial / name)
+        # Relative, so that the whole home can be moved or restored elsewhere.
+        (partial / "data").symlink_to(Path("..", "..", "data"), target_is_directory=True)
+        partial.rename(target)
+    for old in apps.iterdir():
+        if old != target:
+            shutil.rmtree(old, ignore_errors=True)
+    return target
+
+
+def _postgres_tool(name: str) -> str:
+    import pixeltable_pgserver
+
+    return str(Path(pixeltable_pgserver.__file__).parent / "pginstall" / "bin" / name)
+
+
+def _why_it_stopped(server: Any) -> str:
+    """What the database logged if it crashed; psql only sees the line go dead."""
+    try:
+        log = (Path(server.pgdata) / "log").read_text(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        return ""
+    telling = [line for line in log.splitlines()[-200:] if re.search(r"terminated by|PANIC|FATAL|could not load", line)]
+    return "\nThe database's log says:\n" + "\n".join(telling[-4:]) if telling else ""
+
+
+def _psql(server: Any, sql: str, *, database: str = DATABASE, label: str = "") -> str:
+    result = subprocess.run(
+        [_postgres_tool("psql"), "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", server.get_uri(database)],
+        input=sql, text=True, capture_output=True, check=False,
+    )
+    if result.returncode != 0:
+        errors = [line for line in result.stderr.splitlines() if "ERROR" in line] or [result.stderr.strip()]
+        raise LocalInstallError(
+            f"database step failed{f' ({label})' if label else ''}: {errors[0][:300]}{_why_it_stopped(server)}"
+        )
+    return result.stdout.strip()
+
+
+def _bundled_sql(path: Path) -> str:
+    sql = _CREATE_EXTENSION.sub("-- not in the private database", path.read_text(encoding="utf-8"))
+    sql = _VECTOR_INDEX.sub("-- not in the private database", sql)
+    # The table stays, so that the schema keeps its shape; nothing fills it here.
+    sql = _VECTOR_COLUMN.sub("real[]", sql)
+    # Function bodies that name an absent extension are stored, not checked.
+    return "SET check_function_bodies = off;\n" + sql
+
+
+def _numbered(migrations: Path) -> list[tuple[int, Path]]:
+    found = []
+    for path in migrations.glob("*.sql"):
+        prefix = path.name.split("_", 1)[0]
+        if prefix.isdigit():
+            found.append((int(prefix), path))
+    return sorted(found)
+
+
+def _checksum(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _record_checksums(server: Any, applied: list[tuple[int, Path]], *, database: str = DATABASE) -> None:
+    """Record what was applied, in the run that applied it (migration 062)."""
+    _psql(server, "\n".join(
+        f"UPDATE core.schema_migrations SET checksum = '{_checksum(path)}' WHERE version = {version} AND checksum IS NULL;"
+        for version, path in applied
+    ), database=database, label="recording migrations")
+
+
+def _apply_migration(server: Any, version: int, path: Path, home: Path) -> None:
+    """Run one migration and record its checksum, even across a crash.
+
+    A migration commits by itself, so its checksum is written down first. If
+    this is interrupted in between, _finish_recording completes the record with
+    what really ran, not with whatever the file says by then.
+    """
+    note = home / "migrating.json"
+    partial = note.with_suffix(".tmp")
+    partial.write_text(json.dumps({"version": version, "checksum": _checksum(path)}), encoding="utf-8")
+    partial.replace(note)
+    _psql(server, _bundled_sql(path), label=path.name)
+    _record_checksums(server, [(version, path)])
+    note.unlink(missing_ok=True)
+
+
+def _finish_recording(server: Any, home: Path) -> None:
+    note = home / "migrating.json"
+    if not note.is_file():
+        return
+    ran = json.loads(note.read_text(encoding="utf-8"))
+    version, checksum = int(ran["version"]), str(ran["checksum"])
+    if re.fullmatch(r"[0-9a-f]{64}", checksum):
+        _psql(server, (
+            f"UPDATE core.schema_migrations SET checksum = '{checksum}' "
+            f"WHERE version = {version} AND checksum IS NULL;"
+        ), label="recording migrations")
+    note.unlink()
+
+
+def prepare_database(server: Any, sql_root: Path, home: Path) -> None:
+    """Create the schema on first use; apply new migrations after an update.
+
+    Same order as db/postgres/docker-initdb.sh. The server is not running, so
+    nothing else writes while a migration does.
+    """
+    migrations = _numbered(sql_root / "migrations")
+    if _psql(server, f"SELECT 1 FROM pg_database WHERE datname = '{DATABASE}';", database="postgres"):
+        if _psql(server, "SELECT to_regclass('core.schema_migrations') IS NOT NULL;") != "t":
+            raise LocalInstallError(
+                f"the database in {home} is not one this command created. Nothing was changed; "
+                "move that directory aside to start fresh"
+            )
+        _finish_recording(server, home)
+        recorded = dict(
+            line.split("|", 1)
+            for line in _psql(server, "SELECT version, coalesce(checksum, '') FROM core.schema_migrations;").splitlines()
+        )
+        changed = [p.name for v, p in migrations if recorded.get(str(v)) not in (None, "", _checksum(p))]
+        if changed:
+            # Same rule as scripts/dev/apply_migrations.py: later migrations
+            # assume the content that ran, and this is no longer that content.
+            raise LocalInstallError(
+                f"this version changed a database step your data already went through ({', '.join(changed)}). "
+                "Nothing was changed. Please report it: https://github.com/cirwel/unitares/issues"
+            )
+        pending = [(v, p) for v, p in migrations if v >= 3 and str(v) not in recorded]
+        if pending:
+            _dump(server, home / f"before-update-{time.strftime('%Y%m%dT%H%M%S')}.dump")
+            for version, path in pending:
+                _apply_migration(server, version, path, home)
+        return
+
+    # Built under another name and renamed last, so a first start that was
+    # interrupted leaves only a scratch database, which is built again.
+    building = f"{DATABASE}_building"
+    _psql(server, f'DROP DATABASE IF EXISTS "{building}";', database="postgres")
+    _psql(server, f'CREATE DATABASE "{building}";', database="postgres")
+    # Without embeddings_schema.sql and embeddings_bge_m3_schema.sql: semantic
+    # search only, and all pgvector.
+    steps = [sql_root / name for name in ("schema.sql", "knowledge_schema.sql")]
+    steps += [path for version, path in migrations if 3 <= version <= 30]
+    steps.append(sql_root / "partitions.sql")
+    steps += [path for version, path in migrations if version >= 31]
+    for path in steps:
+        _psql(server, _bundled_sql(path), database=building, label=path.name)
+        if path.name == "knowledge_schema.sql":
+            _psql(
+                server,
+                "INSERT INTO core.schema_migrations (version, name, applied_at) "
+                "VALUES (2, 'knowledge_schema', NOW()) ON CONFLICT (version) DO NOTHING;",
+                database=building,
+            )
+    _record_checksums(server, [(v, p) for v, p in migrations if v >= 3], database=building)
+    _psql(server, f'ALTER DATABASE "{building}" RENAME TO "{DATABASE}";', database="postgres")
+
+
+def _dump(server: Any, target: Path) -> None:
+    result = subprocess.run(
+        [_postgres_tool("pg_dump"), "-Fc", "-f", str(target), server.get_uri(DATABASE)],
+        text=True, capture_output=True, check=False,
+    )
+    if result.returncode != 0:
+        raise LocalInstallError(f"could not back up the database before updating: {result.stderr.strip()[:300]}")
+
+
+def trial_database() -> Path:
+    from src.trial_mcp import default_db_path
+
+    return default_db_path()
+
+
+def bring_trial_findings(server: Any, trial: Path) -> int:
+    """Copy findings from `unitares-trial` that this database does not have yet.
+
+    Each keeps its id, author, dates, status and correction links. The trial's
+    file is only read. Its check-ins and results stay there: they belong to
+    sessions this server never had.
+    """
+    if not trial.is_file():
+        return 0
+    with contextlib.closing(sqlite3.connect(trial, timeout=5)) as source:
+        source.row_factory = sqlite3.Row
+        source.execute("PRAGMA query_only = ON")
+        findings = [
+            {**dict(row), "tags": json.loads(row["tags"] or "[]")}
+            for row in source.execute(
+                "SELECT id, agent_uuid AS agent_id, type, summary, details, tags_json AS tags, severity, "
+                "status, closure_class, created_at, updated_at, resolved_at FROM trial_discoveries"
+            )
+        ]
+        links = [dict(row) for row in source.execute(
+            "SELECT replacement_id AS src_id, target_id AS dst_id, created_at FROM trial_supersedes"
+        )]
+    if not findings:
+        return 0
+
+    from src.storage.knowledge_graph_postgres import findings_import_sql
+
+    return int(_psql(server, findings_import_sql(findings, links, source="unitares-trial"), label="trial findings"))
+
+
+class _Switch(NamedTuple):
+    """One part of the server that the settings file turns on or off."""
+
+    default: bool
+    meaning: str
+    variable: str
+    on: str
+    off: str
+
+
+# Agents share one server, so what is on cannot depend on the environment of the
+# agent that happened to start it. Names in people's files: do not rename them.
+_SWITCHES = {
+    "file_claims": _Switch(
+        True, "Stop two agents editing the same file at once. Their UNITARES plugin asks before each edit.",
+        "UNITARES_FILE_LEASES_ENABLED", "1", "0",
+    ),
+    "other_models": _Switch(
+        True, "Let `consult` ask Claude, Codex or Antigravity through the apps signed in here.\n"
+        "# A question goes to one only when the agent asking allows an outside model.",
+        "UNITARES_HOST_ADAPTER_ENABLED", "1", "0",
+    ),
+    "check_in_scores": _Switch(
+        True, "Score each agent's check-ins over time (EISV).",
+        "UNITARES_CHECKIN_ASSESSOR", "eisv", "none",
+    ),
+}
+
+
+def settings_file(home: Path) -> Path:
+    return home / "settings.toml"
+
+
+def read_settings(home: Path) -> dict[str, str]:
+    """The person's switches as environment settings; writes the file if there is none."""
+    path = settings_file(home)
+    if not path.exists():
+        lines = ["# UNITARES settings. A change counts from the next start: run `unitares stop`,",
+                 "# and the next agent that connects starts it again."]
+        for name, switch in _SWITCHES.items():
+            lines += ["", f"# {switch.meaning}", f"{name} = {str(switch.default).lower()}"]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        chosen = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # A TOML or text error is a ValueError.
+        raise LocalInstallError(f"cannot read {path}: {exc}") from exc
+    for name, value in chosen.items():
+        if name not in _SWITCHES:
+            raise LocalInstallError(f"{path}: there is no setting {name!r}; the settings are {', '.join(_SWITCHES)}")
+        if not isinstance(value, bool):
+            raise LocalInstallError(f"{path}: {name} must be true or false")
+    return {
+        switch.variable: switch.on if chosen.get(name, switch.default) else switch.off
+        for name, switch in _SWITCHES.items()
+    }
+
+
+def server_environment(db_url: str, settings: dict[str, str]) -> dict[str, str]:
+    """The server's environment. Values the person set there themselves win over
+    the settings file, except the ones that tie this server to its own database."""
+    env = dict(os.environ)
+    for name, value in {
+        **settings,
+        "UNITARES_DIALECTIC_BEAM_RESOLUTION": "0",
+        "UNITARES_LEASE_IDENTITY_BINDING": "off",
+    }.items():
+        env.setdefault(name, value)
+    env.update({
+        "DB_BACKEND": "postgres",
+        "DB_POSTGRES_URL": db_url,
+        "REDIS_ENABLED": "0",
+        "UNITARES_KNOWLEDGE_BACKEND": "postgres",
+        "UNITARES_EMBEDDED_DATABASE": "1",
+        "UNITARES_HOST_ADAPTER_DIRECT": "1",
+    })
+    for name in ("UNITARES_TRIAL_MODE", "UNITARES_PROXY_URL", "UNITARES_STDIO_PROXY_HTTP_URL", "PYTHONPATH"):
+        env.pop(name, None)
+    return env
+
+
+def _choose_port() -> int:
+    wanted = _wanted_port()
+    # Without a request, a stranger on the usual port moves this server to any free one.
+    for candidate in (wanted,) if wanted else (DEFAULT_PORT, 0):
+        # On macOS a bind to 127.0.0.1 succeeds beside a listener on every address,
+        # and would take over its local traffic. So ask whether anyone answers.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as caller:
+            caller.settimeout(1)
+            if candidate and caller.connect_ex(("127.0.0.1", candidate)) == 0:
+                continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with contextlib.suppress(OSError):
+                probe.bind(("127.0.0.1", candidate))
+                return int(probe.getsockname()[1])
+    raise LocalInstallError(f"port {wanted} is in use by something else" if wanted else "no free port on this machine")
+
+
+@contextlib.contextmanager
+def _only_server(home: Path, wait: float = 0.0) -> Iterator[bool]:
+    """Yield True to the one process that may run this home's server.
+
+    The holder's pid is in the lock file, so the pid there is a live server's
+    exactly while the lock is held. A crash releases the lock.
+    """
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    deadline = time.monotonic() + wait
+    with open(home / "server.lock", "a+", encoding="utf-8") as handle:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        try:
+            yield True
+        finally:
+            handle.seek(0)
+            handle.truncate()
+
+
+def _server_pid(home: Path) -> int | None:
+    """Pid of the process running this home's server, or None if there is none."""
+    path = home / "server.lock"
+    for _ in range(20):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    return None  # Nobody holds it.
+                except OSError:
+                    text = handle.read().strip()
+        except FileNotFoundError:
+            return None
+        if text.isdigit():
+            return int(text)
+        time.sleep(0.05)  # Taken a moment ago; its pid is not written yet.
+    return None
+
+
+def _check_pgdata_path(home: Path) -> Path:
+    pgdata = home / "database"
+    size = len(os.fsencode(pgdata))
+    if size > _MAX_PGDATA_BYTES:
+        # A longer path does not fit a socket address, and the package would
+        # then put the socket in a shared temporary directory.
+        chosen = os.environ.get(_HOME_WAS_SET)
+        if chosen is not None:
+            user_set_local_home = chosen == "1"
+        else:
+            user_set_local_home = bool(os.environ.get("UNITARES_LOCAL_HOME", "").strip())
+        setting = "UNITARES_LOCAL_HOME" if user_set_local_home else "XDG_DATA_HOME"
+        raise LocalInstallError(
+            f"the path {pgdata} is too long; set {setting} to a shorter one "
+            f"({size} bytes; PostgreSQL sockets allow at most {_MAX_PGDATA_BYTES})"
+        )
+    return pgdata
+
+
+def serve() -> int:
+    """Run the database and the server until told to stop."""
+    _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
+    home = server_home()
+    # The short wait outlasts a moment's look at the lock by _server_pid.
+    with _only_server(home, wait=1.0) as mine:
+        if not mine:
+            return 0  # Another agent got here first; its server is the shared one.
+        child: subprocess.Popen[bytes] | None = None
+        stopping = False
+
+        def stop(*_: Any) -> None:
+            nonlocal stopping
+            stopping = True
+            if child is not None and child.poll() is None:
+                child.terminate()
+
+        # Before the database starts, so a stop during startup still ends it cleanly.
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        (home / "server.json").unlink(missing_ok=True)
+        # PGPORT, PGSSLMODE and the like are for the person's own databases.
+        for name in [name for name in os.environ if name.startswith("PG")]:
+            del os.environ[name]
+        import pixeltable_pgserver
+
+        home.chmod(0o700)
+        pgdata = _check_pgdata_path(home)
+        settings = read_settings(home)  # Before anything is started for a file that cannot be read.
+        program = install_program(home)
+        if stopping:
+            return 0
+        database = pixeltable_pgserver.get_server(pgdata)
+        try:
+            if not stopping:
+                # A stop that arrives during this waits for it: half a migration
+                # is worse than a slow stop.
+                prepare_database(database, program / "db" / "postgres", home)
+                try:
+                    brought = bring_trial_findings(database, trial_database())
+                    if brought:
+                        print(f"unitares: brought {brought} finding(s) over from the trial", flush=True)
+                except (LocalInstallError, sqlite3.Error, ValueError) as exc:
+                    # They are still in the trial's file; the next start tries again.
+                    print(f"unitares: could not bring the trial's findings over: {exc}", file=sys.stderr, flush=True)
+            if stopping:
+                return 0
+            port = _choose_port()
+            child = subprocess.Popen(
+                [sys.executable, str(program / "src" / "mcp_server.py"), "--host", "127.0.0.1", "--port", str(port)],
+                cwd=program, env=server_environment(database.get_uri(DATABASE), settings),
+            )
+            if stopping:  # It arrived before there was a child to pass it to.
+                child.terminate()
+            record = home / "server.json"
+            partial = record.with_suffix(".tmp")
+            partial.write_text(json.dumps({"port": port}), encoding="utf-8")
+            partial.replace(record)
+            code = child.wait()
+            return 0 if stopping else code
+        finally:
+            # Normally the server has ended by now. If something here failed
+            # instead, it must not outlive its database and this lock.
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+            (home / "server.json").unlink(missing_ok=True)
+            database.cleanup()
+
+
+def _log_tail(home: Path, lines: int = 6) -> str:
+    try:
+        text = (home / "server.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def _in_a_container() -> bool:
+    return any(os.path.exists(mark) for mark in ("/.dockerenv", "/run/.containerenv"))
+
+
+# Where people's accounts start: macOS gives them 501 and up, Linux 1000 and up.
+_FIRST_PERSON_UID = 501 if sys.platform == "darwin" else 1000
+
+
+def _refuse_root_where_others_have_accounts() -> None:
+    """PostgreSQL will not run as root, so for root its package runs it as a new
+    user, and opens every folder on the way there, /root included, to all users.
+    That harms nobody in a container or where root is the only person."""
+    if os.geteuid() != 0 or _in_a_container():
+        return
+    people = [
+        entry.pw_name for entry in pwd.getpwall()
+        if _FIRST_PERSON_UID <= entry.pw_uid < 60000 and entry.pw_name not in ("pgserver", "nobody")
+    ]
+    if people:
+        raise LocalInstallError(
+            "start it as an ordinary user, not as root: its database cannot run as root, "
+            "and working around that would let every user on this machine look into root's folders"
+        )
+
+
+def _spawn(home: Path) -> subprocess.Popen[bytes]:
+    _refuse_root_where_others_have_accounts()
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = {**os.environ, "UNITARES_LOCAL_HOME": str(home)}
+    env[_HOME_WAS_SET] = "1" if os.environ.get("UNITARES_LOCAL_HOME", "").strip() else "0"
+    # In an installed package `src` is found only from here. Named on the path,
+    # since PYTHONSAFEPATH keeps the working directory off it.
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PACKAGE_ROOT), os.environ.get("PYTHONPATH", ""))))
+    with open(home / "server.log", "ab") as log:
+        return subprocess.Popen(
+            [sys.executable, "-m", "src.local_install", "serve"],
+            cwd=PACKAGE_ROOT, env=env,
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+        )
+
+
+def ensure_running(*, announce: bool = False) -> int:
+    """Port of a server that is ready to answer, starting one if there is none.
+
+    Several agents can be here at once, and a server can be starting, stopping
+    or crashing meanwhile. So each pass asks the same questions afresh: is one
+    ready, does anyone hold the lock, and did the server this agent started fail?
+    """
+    home = server_home()
+    started: subprocess.Popen[bytes] | None = None
+    announced = False
+    deadline = time.monotonic() + START_TIMEOUT_S
+    while time.monotonic() < deadline:
+        port = running_port(home)
+        if port is not None:
+            if _ready(port):
+                return port
+        elif started is None or started.poll() is not None:
+            if started is not None and started.returncode != 0:
+                raise LocalInstallError(
+                    f"the server did not start. Last lines of {home / 'server.log'}:\n{_log_tail(home)}"
+                )
+            # A held lock is a server on its way up or down; wait for it.
+            if _server_pid(home) is None:
+                started = _spawn(home)
+        if announce and not announced:
+            announced = True
+            if port is not None:
+                print("Waiting for UNITARES to be ready...", file=sys.stderr, flush=True)
+            elif not (home / "database").exists():
+                print("Starting UNITARES (creating database on first run)...", file=sys.stderr, flush=True)
+            else:
+                print("Starting UNITARES...", file=sys.stderr, flush=True)
+        time.sleep(0.2)
+    raise LocalInstallError(f"the server was not ready after {START_TIMEOUT_S:.0f}s; see {home / 'server.log'}")
+
+
+# --- connecting an agent ------------------------------------------------------
+
+
+def _authorization() -> dict[str, str]:
+    """For joining a server that asks for a token, as the stdio bridge does."""
+    token = (
+        os.environ.get("UNITARES_MCP_BEARER_TOKEN", "").strip()
+        or os.environ.get("UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN", "").strip()
+    )
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+async def _join(port: int) -> None:
+    """Pass MCP messages between this agent's stdio and the shared server."""
+    import anyio
+    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+    from mcp.server.stdio import stdio_server
+
+    failure: list[str] = []
+
+    async with (
+        stdio_server() as (from_agent, to_agent),
+        create_mcp_http_client(headers=_authorization()) as http,
+        streamable_http_client(f"http://127.0.0.1:{port}/mcp/", http_client=http) as streams,
+        anyio.create_task_group() as tasks,
+    ):
+        from_server, to_server = streams[0], streams[1]
+
+        async def agent_to_server() -> None:
+            async for message in from_agent:
+                # An unreadable line from the agent has no request to answer.
+                if isinstance(message, Exception):
+                    continue
+                try:
+                    await to_server.send(message)
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    failure.append("the server closed the connection")
+                    break
+            tasks.cancel_scope.cancel()  # The agent is done, or the server is.
+
+        async def server_to_agent() -> None:
+            async for message in from_server:
+                if isinstance(message, Exception):
+                    failure.append(str(message) or type(message).__name__)
+                    break
+                try:
+                    await to_agent.send(message)
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    break  # The agent is gone; nobody is left to tell.
+            else:
+                failure.append("the server closed the connection")
+            tasks.cancel_scope.cancel()
+
+        tasks.start_soon(agent_to_server)
+        tasks.start_soon(server_to_agent)
+        try:
+            await anyio.sleep_forever()
+        finally:
+            # stdio_server waits for its output stream to close before it ends.
+            to_agent.close()
+            if failure:
+                # It also waits for a line from the agent, which may never come.
+                print(
+                    f"unitares: lost the connection to UNITARES on port {port}: {failure[0]}",
+                    file=sys.stderr, flush=True,
+                )
+                os._exit(1)
+
+
+# --- the command --------------------------------------------------------------
+
+
+def _show_status(home: Path) -> int:
+    port = running_port(home)
+    if port is None:
+        print("UNITARES is not running. An agent starts it when it connects, or run: unitares")
+        return 1
+    print(f"UNITARES is running.\n  Dashboard: http://127.0.0.1:{port}/dashboard")
+    if _own_port(home) == port:
+        print(f"  Your data: {home}\n  Settings:  {settings_file(home)}")
+    else:
+        print("  Installed another way (Docker, Homebrew or source).")
+    return 0
+
+
+def _stop(home: Path) -> int:
+    pid = _server_pid(home)
+    if pid is None:
+        print("UNITARES was not started by this install; nothing to stop.")
+        return 1
+    with contextlib.suppress(ProcessLookupError):  # It ended by itself just now.
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if _server_pid(home) is None:
+            print("UNITARES stopped. Your data is kept.")
+            return 0
+        time.sleep(0.2)
+    print("UNITARES is still shutting down.", file=sys.stderr)
+    return 1
+
+
+def _installed_version() -> str:
+    """The version the server will report: a checkout's VERSION, else the package's own."""
+    from src.versioning import load_version_from_file
+
+    return load_version_from_file(PACKAGE_ROOT)
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="unitares",
+        description="Run UNITARES, or connect an agent to it. With no command it does whichever is needed.",
+    )
+    # `serve` is what the launcher runs for itself; it is accepted but not listed.
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("status", "stop", "serve"),
+        metavar="{status,stop}",
+        help="status: show whether it is running and where your data and settings are. "
+        "stop: stop the server and keep your data.",
+    )
+    parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
+    args = parser.parse_args(argv)
+    try:
+        if fcntl is None:
+            raise LocalInstallError("Windows is not supported yet; run it inside WSL, or use the Docker install")
+        if args.command == "serve":
+            return serve()
+        if args.command == "status":
+            return _show_status(server_home())
+        if args.command == "stop":
+            return _stop(server_home())
+        interactive = sys.stdin.isatty()
+        port = ensure_running(announce=True) if interactive else ensure_running()
+        if interactive:
+            return _show_status(server_home())
+        import anyio
+
+        anyio.run(_join, port)
+        return 0
+    except LocalInstallError as exc:
+        print(f"unitares: {exc}", file=sys.stderr)
+        return 1
+    except (BrokenPipeError, KeyboardInterrupt):
+        return 0
+    except BaseExceptionGroup as group:
+        # The agent went away while a reply was being written to it.
+        if group.split((BrokenPipeError, KeyboardInterrupt))[1] is not None:
+            raise
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli_main())

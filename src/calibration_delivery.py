@@ -26,6 +26,44 @@ HARD_EXOGENOUS_CHANNELS = {
 CONFIDENCE_BINS = [(0.0, 0.5), (0.5, 0.7), (0.7, 0.8), (0.8, 0.9), (0.9, 1.0)]
 
 
+#: Why an outcome was not admitted to calibration, in the order they are
+#: tested. Stable strings: the record_result and harness replies carry them.
+NOT_ADMITTED_NO_CONFIDENCE = "no_confidence"
+NOT_ADMITTED_EXCLUDED = "calibration_excluded"
+NOT_ADMITTED_BELOW_FLOOR = "below_evidence_floor"
+#: No calibration write was made, and this reply does not attribute a reason:
+#: a replay whose first write queued nothing (the reasons were in the first
+#: reply, and the rule may have changed since), or a write that did not run
+#: although the rule above lists no refusal.
+NOT_ADMITTED_NOT_QUEUED = "not_queued"
+
+#: The evidence weight an outcome must reach to train calibration: the
+#: tool_observed grade weight.
+ADMISSION_WEIGHT_FLOOR = GRADE_WEIGHTS[TOOL_OBSERVED]
+
+
+def calibration_admission_refusals(detail: dict) -> list[str]:
+    """The reasons a graded outcome is NOT admitted to calibration; empty if it is.
+
+    The one admission rule for both outcome paths: the unbound recorder in
+    ``src/outcomes.py`` and the bound outbox in ``enqueue_delivery`` below.
+    Both read the same canonical ``detail``, so a reply that reports
+    admission reports what the gate decided rather than a re-derivation that
+    could drift from it. Every failing condition is listed, not only the
+    first, so a caller fixing one does not discover the next on retry.
+    """
+    reasons: list[str] = []
+    if detail.get("reported_confidence") is None:
+        reasons.append(NOT_ADMITTED_NO_CONFIDENCE)
+    if detail.get("calibration_excluded"):
+        reasons.append(NOT_ADMITTED_EXCLUDED)
+    # Written as "not >=" so a NaN weight is refused, as the unbound gate's
+    # ">= floor" refused it; the bound gate's "< floor" had let it through.
+    if not (float(detail.get("evidence_weight") or 0) >= ADMISSION_WEIGHT_FLOOR):
+        reasons.append(NOT_ADMITTED_BELOW_FLOOR)
+    return reasons
+
+
 def digest(payload: dict) -> str:
     return hashlib.sha256(json.dumps(
         payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
@@ -55,14 +93,17 @@ def delivery_target() -> dict:
     }
 
 
-async def enqueue_delivery(conn, *, claim, agent_id: str, prediction_id: str) -> None:
-    """Called only by the owner of a newly inserted canonical binding."""
+async def enqueue_delivery(conn, *, claim, agent_id: str, prediction_id: str) -> bool:
+    """Called only by the owner of a newly inserted canonical binding.
+
+    Returns True when a delivery row was written in this transaction, False
+    when ``calibration_admission_refusals`` refused the outcome.
+    """
     detail = claim["canonical_detail"]
     detail = json.loads(detail) if isinstance(detail, str) else detail
     confidence = detail.get("reported_confidence")
-    if (confidence is None or detail.get("calibration_excluded")
-            or float(detail.get("evidence_weight") or 0) < GRADE_WEIGHTS[TOOL_OBSERVED]):
-        return
+    if calibration_admission_refusals(detail):
+        return False
     class_tag = None
     if detail.get("eprocess_eligible"):
         try:
@@ -94,6 +135,7 @@ async def enqueue_delivery(conn, *, claim, agent_id: str, prediction_id: str) ->
         agent_id, prediction_id, digest(target), json.dumps(payload, allow_nan=False),
         bool(detail.get("eprocess_eligible")),
     )
+    return True
 
 
 def apply_calibration_sample(state: dict, payload: dict) -> dict:

@@ -1,6 +1,6 @@
 # Proprioceptive coherence thresholds — derivation (v0)
 
-> **Status:** proposal. Changes no deployed behaviour. The measurements are live-DB reads
+> **Status:** Built (partial): the default-off coherence-gate shadow and its soak reader are built; the threshold change itself is not, and changes no deployed behaviour. The measurements are live-DB reads
 > (2026-08-10); the threshold *form* is argued, the constant `k` is a stated tolerance and
 > is flagged as such rather than dressed up as derived.
 >
@@ -192,7 +192,7 @@ Choosing `k` is a policy call and should be recorded as one.
    and carries an arithmetic reachability bound (`|z| <= (V_MAX - V_MIN) / floor`)
    that a bad k cannot satisfy by construction. Reachability stays necessary, never
    sufficient: a k chosen because traffic was quiet at it still passes. See
-   [`../operations/positive-control-validity-2026-08-23.md`](../../operations/positive-control-validity-2026-08-23.md).
+   [`../../operations/positive-control-validity-2026-08-23.md`](../../operations/positive-control-validity-2026-08-23.md).
 
 ## 7. Reproduce
 

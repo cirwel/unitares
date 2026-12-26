@@ -1,6 +1,6 @@
 # Data Directory
 
-Runtime data for Unitares governance. Everything here is generated at runtime and **not tracked in git** (except this README, `.gitkeep`, and `agent_metadata.example.json`).
+Runtime data for Unitares governance. Everything here is generated at runtime and **not tracked in git**, except this README, `.gitkeep`, `agent_metadata.example.json`, and the `v7-fhat/` research spike (code, SQL, parameters and figures).
 
 ## Structure
 
@@ -28,5 +28,6 @@ Only these files are tracked:
 - `README.md` — this file
 - `.gitkeep` — directory placeholder
 - `agent_metadata.example.json` — template
+- `v7-fhat/` — the halted v7 F-hat spike (see `docs/ontology/v7-fhat-spec.md`)
 
 Everything else is gitignored.
