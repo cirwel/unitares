@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.5.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.6.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1644,4 +1644,16 @@ A consult or council that was answered carries guidance.coverage saying its host
 - **Unchanged:** the schema names, `council_id`, the error codes, member entries (they never carried `guidance`) and everything recorded.
 - **Compatibility:** a minor release. One optional key is added inside `guidance` and one guidance string changes.
 - **Schema digests:** none move; no tool, argument or input schema changes.
+- **Client action:** none.
+
+## 3.6.0 (2026-12-24)
+
+consult's text calls the hosts it asks models, not council members; wire names are unchanged
+
+- **Why:** "council" also names a set of reviewers that examine the work itself. A consult of several models is given only pasted text, and its reply used the same word.
+- **Output:** a multi-model consult's `message` reads "Consult: N of M models answered. Those that answered were given only the brief, not the code or the running system." The second sentence is left out when none answered. `guidance.council` says "Each model answers on its own" and adds that this is a consult, not a council of reviewers that examine the work. The messages and recovery text of `INVALID_CONSULT_COUNCIL`, `CONSULT_COUNCIL_FAILED` and the other `host_ids` refusals say hosts or models.
+- **Descriptions:** `consult` and its `host_ids` argument no longer say "council", and the full description says once, not twice, that hosts get only the brief. `request_review` says it is not a PR diff review, in the line `tools/list` serves and in the full description.
+- **Unchanged:** the wire names `unitares.consultation_council.v1`, `council_id`, `guidance.council`, `members`, the error codes and the `reason` values. They are legacy names for a consult of several models; no alias is added.
+- **Compatibility:** a minor release. Only human-readable strings change; a client that matches on them should use the error code, `status` or `answered` instead.
+- **Schema digests:** `consult`'s `input_schema_sha256` and `surface_sha256` move, because the `host_ids` description is part of the input schema. No argument, type or constraint changes.
 - **Client action:** none.
