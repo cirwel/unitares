@@ -5,7 +5,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Compactor do
   The journal counts every record in its file against its size limit,
   settled ones too, and only `Journal.compact/1` takes them out. This
   process asks for the journal's counts on a timer and compacts when the
-  file is past a share of its limit and holds something settled.
+  file is past a share of its limit and holds history: items settled, or
+  earlier arrivals of items sent again.
 
   Compaction forgets settled ids. A caller that sends a settled report
   again with its own key is then stored and delivered again, and the
@@ -34,13 +35,15 @@ defmodule UnitaresLeasePlane.CheckinIntake.Compactor do
   Whether `stats` call for compaction at `threshold_percent`.
   """
   def due?(
-        %{integrity: :ok, settled_held: settled, bytes: bytes, max_bytes: max},
+        %{integrity: :ok, bytes: bytes, max_bytes: max} = stats,
         threshold_percent
-      )
-      when settled > 0,
-      do: bytes * 100 >= max * threshold_percent
+      ),
+      do: history?(stats) and bytes * 100 >= max * threshold_percent
 
   def due?(_stats, _threshold_percent), do: false
+
+  @doc "Whether compaction would drop anything."
+  def history?(%{settled_held: settled, replaced_held: replaced}), do: settled + replaced > 0
 
   @impl true
   def init(opts) do
