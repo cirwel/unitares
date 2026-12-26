@@ -52,10 +52,10 @@ servers or unwrapped handler payloads.
   signals; current servers refuse weak-signal resumes (`resume_proof_required`).
   Use `start_session(force_new=true)` for a new process identity.
 - **Stateless/OAuth transport nuances**: bearer-token `/mcp/` with no session
-  header keeps no binding between calls, and an OAuth client's binding is per
-  client (shared across its conversations), not per process. Pass
-  `client_session_id` on ordinary calls; reserve `continuity_token` for explicit
-  proof-owned rebinds.
+  header keeps no durable binding between calls, and an OAuth `client_id`
+  identifies only the connector principal (shared across its conversations),
+  never a resumable strict-mode session. Pass `client_session_id` on ordinary
+  calls; reserve `continuity_token` for explicit proof-owned rebinds.
 
 ## Transport Binding (`bind_session`) and Identity Verification
 
