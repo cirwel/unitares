@@ -76,6 +76,9 @@ bash "$ROOT/scripts/dev/test-deploy-lib.sh" || err "functional sandbox tests fai
 bash "$ROOT/scripts/dev/test-deploy-lease-plane.sh" \
   || err "lease-plane migration deploy guards failed (scripts/dev/test-deploy-lease-plane.sh)"
 
+bash "$ROOT/scripts/dev/test-deploy-orchestrator.sh" \
+  || err "orchestrator restart gate failed (scripts/dev/test-deploy-orchestrator.sh)"
+
 # External fleet wrapper tests live with those wrappers in the deployment repo.
 bash "$ROOT/scripts/dev/test-deploy-integrity.sh" \
   || err "deployment revision/result tests failed"
