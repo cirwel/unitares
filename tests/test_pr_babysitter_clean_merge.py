@@ -438,12 +438,16 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
     shutil.copy2(REPO / "scripts/ops/pr-babysitter.sh", script_copy)
     verifier_stub = work_ops / "verify_clean_base_merge.py"
     allow_file = tmp_path / "allow_pairs"
+    invocations_file = tmp_path / "verifier_invocations"
     verifier_stub.write_text(
-        "import argparse, pathlib, sys\n"
+        "import argparse, pathlib, sys, time\n"
         "p = argparse.ArgumentParser()\n"
         "for f in ('--repo','--base','--pinned','--head','--max-hops','--timeout'): p.add_argument(f)\n"
         "p.add_argument('--forbid-overlap-glob', action='append', default=[])\n"
         "a = p.parse_args()\n"
+        f"with pathlib.Path({str(invocations_file)!r}).open('a') as fh: fh.write(f'{{a.pinned}} {{a.head}}\\n')\n"
+        f"slow = pathlib.Path({str(tmp_path / 'slow_pairs')!r})\n"
+        "if slow.exists() and f'{a.pinned} {a.head}' in slow.read_text().splitlines(): time.sleep(2); sys.exit(2)\n"
         f"transient = pathlib.Path({str(tmp_path / 'transient_pairs')!r})\n"
         "if transient.exists() and f'{a.pinned} {a.head}' in transient.read_text().splitlines(): sys.exit(2)\n"
         f"crash = pathlib.Path({str(tmp_path / 'crash_pairs')!r})\n"
@@ -456,10 +460,11 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
     qmod.SCRIPT = script_copy
     try:
         for sub in (
-            "t1", "t2_transient", "t2_crash_137", "t2_escalate", "t2_unreadable_policy", "t2_refused",
+            "t1", "t2_transient", "t2_crash_137", "t2_escalate", "t2_locked_out",
+            "t2_budget_pin2", "t2_budget_defer", "t2_unreadable_policy", "t2_refused",
             "t2_config_invalidates_neg", "t2_proven", "t3_agent_clean", "t3_agent_next_tick",
-            "t3_agent_real_commit", "t4_declared", "t4_declared_next", "t5_armed", "t5_armed_transient",
-            "t5_armed_sneaky_push", "t5_step2_after_disarm", "t6_dry_run",
+            "t3_agent_real_commit", "t4_declared", "t4_declared_next", "t5_armed",
+            "t5_armed_transient", "t5_armed_sneaky_push", "t5_step2_after_disarm", "t6_dry_run",
         ):
             (tmp_path / sub).mkdir()
 
@@ -517,11 +522,56 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         )
         assert len(qmod._notices(calls)) == 1 and "across 3 consecutive checks" in qmod._notices(calls)[0]
         assert "unreadable across 3 ticks" in out
+
+        # Tick 4 (already locked out): MUST NOT re-invoke the verifier, while retrying deduplicated notice!
+        before_inv = len(invocations_file.read_text().splitlines())
+        calls, out = qmod._run(
+            tmp_path / "t2_locked_out",
+            [qmod._pr(1, head="bbb")],
+            timelines={1: tl_github},
+            compares={"bbb": qmod.CHANGE_B},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_UNREADABLE_TICKS="3",
+            PR_QUEUE_NOTIFY="1",
+        )
+        assert len(invocations_file.read_text().splitlines()) == before_inv
+        assert "previously failed across 3 ticks" in out
+        assert len(qmod._notices(calls)) == 1
         (tmp_path / "crash_pairs").unlink()
         (state_file.parent / "approvals.unreadable").unlink(missing_ok=True)
 
+        # 2a-budget. Per-tick proof budget: PR #1 spends 2s of a 2s tick budget; PR #2 defers WITHOUT
+        # invoking verifier or recording a strike against PR #2!
+        tl_p2 = qmod._timeline(labelled_min_ago=9, pushed_min_ago=20)
+        qmod._run(
+            tmp_path / "t2_budget_pin2",
+            [qmod._pr(2, head="p2a")],
+            timelines={2: tl_p2},
+            compares={"p2a": qmod.CHANGE_A},
+            PR_QUEUE_STATE_FILE=str(state_file),
+        )
+        (tmp_path / "slow_pairs").write_text("aaa bbb\n")
+        before_inv = len(invocations_file.read_text().splitlines())
+        calls, out = qmod._run(
+            tmp_path / "t2_budget_defer",
+            [qmod._pr(1, head="bbb"), qmod._pr(2, head="p2b")],
+            timelines={1: tl_github, 2: tl_p2},
+            compares={"bbb": qmod.CHANGE_B, "p2b": qmod.CHANGE_B},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC="2",
+            PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC="2",
+        )
+        assert calls == []
+        assert len(invocations_file.read_text().splitlines()) == before_inv + 1
+        assert "#2 clean base merge verification deferred: per-tick proof budget (2s) exhausted" in out
+        unr_text = (state_file.parent / "approvals.unreadable").read_text()
+        assert "queue-merge-proof-1" in unr_text and "queue-merge-proof-2" not in unr_text
+        (tmp_path / "slow_pairs").unlink()
+        (state_file.parent / "approvals.unreadable").unlink(missing_ok=True)
+
         # 2a-policy. Unreadable review policy (auth_state="unreadable"): a verifier exit 1
-        # degrades to transient exit 2 — defers without posting a permanent notice or caching negative.
+        # degrades to transient exit 2 — defers without posting a permanent notice, caching negative,
+        # OR recording strikes against the PR!
         calls, out = qmod._run(
             tmp_path / "t2_unreadable_policy",
             [qmod._pr(1, head="bbb")],
@@ -532,9 +582,9 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
             PR_QUEUE_NOTIFY="1",
         )
         assert calls == []
-        assert "temporarily unreadable" in out
+        assert "temporarily unreadable (review policy unreadable)" in out
         assert not (state_file.parent / "approvals.merge-proof-neg").exists()
-        (state_file.parent / "approvals.unreadable").unlink(missing_ok=True)
+        assert not (state_file.parent / "approvals.unreadable").exists()
 
         # 2b. Without proof: rejected as `changed` (and cached in negative cache).
         calls, out = qmod._run(
