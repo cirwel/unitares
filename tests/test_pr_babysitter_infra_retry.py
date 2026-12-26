@@ -171,15 +171,20 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
     )
 
     old_script = qmod.SCRIPT
+    old_fake_gh = qmod.FAKE_GH
     qmod.SCRIPT = script_copy
+    qmod.FAKE_GH = qmod.FAKE_GH.replace(
+        'echo "fake gh refused: $pattern" >&2;',
+        'if [ -f "$d/fail_stderr" ]; then cat "$d/fail_stderr" >&2; else echo "fake gh refused: $pattern" >&2; fi;',
+    )
     try:
         subs = (
-            "t1_initial_backoff", "t1_retry1", "t2_backoff_behind", "t3_exp_backoff_retry2",
-            "t3c_pending_yields", "t3d_pending_behind_yields", "t4_exhausted_behind",
-            "t5_partial_rollup_keeps_budget", "t6_inprog_yields", "t6b_403_refusal_counts",
-            "t7_real_macos_failure", "t8_retried_recovers_macos", "t9_corrupt_state",
-            "t10_max_zero", "t11_declared_with_review_fail", "t12_dry_run",
-            "t13_clear_on_success", "t14_bad_octal",
+            "t1_initial_backoff", "t1_initial_backoff_behind", "t1_retry1", "t2_backoff_behind",
+            "t3_exp_backoff_retry2", "t3c_pending_yields", "t3d_pending_behind_yields",
+            "t4_exhausted_behind", "t5_partial_rollup_keeps_budget", "t6_inprog_yields",
+            "t6b_403_refusal_counts", "t6c_already_in_progress_rollback", "t7_real_macos_failure",
+            "t8_retried_recovers_macos", "t9_corrupt_state", "t10_max_zero",
+            "t11_declared_with_review_fail", "t12_dry_run", "t13_clear_on_success", "t14_bad_octal",
         )
         for sub in subs:
             (tmp_path / sub).mkdir()
@@ -196,12 +201,24 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
             qmod._check("test (3.12)", "FAILURE", run=77),
         ]
 
-        # Tick 1a (failure completed only 10m ago): initial 20m backoff holds BEFORE retry 1!
+        # Tick 1a (failure completed only 10m ago): initial 20m backoff holds BEFORE retry 1,
+        # both when BLOCKED and when BEHIND (with 0 persisted attempts)!
         now0 = int(time.time())
         mode_file.write_text(f"0 {now0 - 600}\n")
         calls, out = qmod._run(
             tmp_path / "t1_initial_backoff",
             [qmod._pr(1, state="BLOCKED", checks=macos_cancel), qmod._pr(2)],
+            timelines={1: tl1, 2: tl2},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+            PR_QUEUE_INFRA_RETRY_BACKOFF_MIN="20",
+        )
+        assert calls == [qmod._arm(2)]
+        assert "backoff" in out and "retry 1 of 3" in out
+
+        calls, out = qmod._run(
+            tmp_path / "t1_initial_backoff_behind",
+            [qmod._pr(1, state="BEHIND", checks=macos_cancel), qmod._pr(2)],
             timelines={1: tl1, 2: tl2},
             PR_QUEUE_STATE_FILE=str(state_file),
             PR_QUEUE_INFRA_RETRY_MAX="3",
@@ -335,9 +352,14 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         assert calls == [qmod._arm(2)]
         assert "already in progress" in out
 
-        # Tick 6b (permanent gh run rerun refusal): counts toward budget instead of rolling back forever!
+        # Tick 6b (permanent gh run rerun refusal with "cannot be rerun"): MUST count toward budget
+        # instead of rolling back forever!
         retries_file.write_text("")
         mode_file.write_text("0 0\n")
+        (tmp_path / "t6b_403_refusal_counts" / "gh").mkdir(exist_ok=True)
+        (tmp_path / "t6b_403_refusal_counts" / "gh" / "fail_stderr").write_text(
+            "run 77 cannot be rerun; workflow file is invalid (HTTP 403)\n"
+        )
         calls, out = qmod._run(
             tmp_path / "t6b_403_refusal_counts",
             [qmod._pr(1, state="BLOCKED", checks=macos_cancel), qmod._pr(2)],
@@ -350,6 +372,25 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         assert calls == ["run rerun 77 --failed -R o/r", qmod._arm(2)]
         assert "counted as attempt 1 of 3" in out
         assert retries_file.read_text().strip().split()[2] == "1"
+
+        # Tick 6c (actual "already in progress" refusal): rolls back attempt count instead of burning budget!
+        retries_file.write_text("")
+        (tmp_path / "t6c_already_in_progress_rollback" / "gh").mkdir(exist_ok=True)
+        (tmp_path / "t6c_already_in_progress_rollback" / "gh" / "fail_stderr").write_text(
+            "gh: This workflow run is already in progress (HTTP 403)\n"
+        )
+        calls, out = qmod._run(
+            tmp_path / "t6c_already_in_progress_rollback",
+            [qmod._pr(1, state="BLOCKED", checks=macos_cancel), qmod._pr(2)],
+            timelines={1: tl1, 2: tl2},
+            fail=("run rerun 77",),
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+            PR_QUEUE_INFRA_RETRY_BACKOFF_MIN="20",
+        )
+        assert calls == ["run rerun 77 --failed -R o/r", qmod._arm(2)]
+        assert "without burning infra retry" in out
+        assert retries_file.read_text().strip().split()[2] == "0"
 
         # Tick 7 (real macOS test FAILURE, not CANCELLED): never invokes infra lane -> normal merge-retried!
         mode_file.write_text("0 0\n")
@@ -457,3 +498,4 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         assert "no leading zero" in out
     finally:
         qmod.SCRIPT = old_script
+        qmod.FAKE_GH = old_fake_gh

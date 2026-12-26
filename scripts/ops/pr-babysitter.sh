@@ -2179,15 +2179,19 @@ while read -r labelled_at n head last_act; do
     fi
   fi
   pr_merge_state=$(jq -r .mergeStateStatus <<<"$pr")
-  if [ "$failed" -gt 0 ] && { [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ] || [ "$infra_attempts" -gt 0 ] || [ "$infra_state_ok" -eq 0 ]; }; then
+  infra_run=""
+  if [ "$failed" -gt 0 ] && [ "$INFRA_RETRY_MAX" -gt 0 ] && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
+    infra_run=$(macos_runner_candidate_run "$pr") || infra_run=""
+  fi
+  if [ "$failed" -gt 0 ] && { [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ] || [ "$infra_attempts" -gt 0 ] || [ "$infra_state_ok" -eq 0 ] || [ -n "$infra_run" ]; }; then
     # An unretried BEHIND PR is updated onto the fresh base first; once its
     # retry is spent on this head (or an unrecorded pre-existing label), or while
-    # an infra-retry lineage is in backoff/exhausted, base moves do not loop it
-    # back into update-branch.
+    # an infra-retry lineage is in backoff (including initial cooldown) or
+    # exhausted, base moves do not loop it back into update-branch.
     if [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
       continue  # its run is still going; failed jobs can be re-run once it ends
     fi
-    if [ "$INFRA_RETRY_MAX" -gt 0 ] && infra_run=$(macos_runner_candidate_run "$pr"); then
+    if [ -n "$infra_run" ]; then
       infra_rc=0
       infra_failed_epoch=$(classify_infra_failure "$infra_run" "$head") || infra_rc=$?
       case "$infra_failed_epoch" in ''|*[!0-9]*) infra_failed_epoch=0 ;; esac
