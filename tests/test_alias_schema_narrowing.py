@@ -158,13 +158,18 @@ async def test_describe_request_review_uses_friendly_wire_schema_and_authority()
     assert properties == (
         ALIAS_SCHEMA_KEEP["request_review"] | _ALIAS_ALWAYS_KEEP
     )
-    # The alias describes itself with the text tools/list serves for it (its
-    # migration note, via build_alias_tool_definition); that text is where the
-    # authority claim lives. Until 2026-09-12 a catalog override supplied a
-    # different sentence here, so describe_tool and the wire disagreed.
+    # The alias advertises its compact summary on tools/list (migration_note via
+    # build_alias_tool_definition) and serves summary + detail on describe_tool
+    # (lite=False); both open with the same authority claim.
     from src.interface_contract import build_alias_tool_definition
+    from src.mcp_handlers.tool_stability import alias_full_description, resolve_tool_alias
 
-    assert tool["description"] == build_alias_tool_definition("request_review").description
+    wire_description = build_alias_tool_definition("request_review").description
+    _, alias_info = resolve_tool_alias("request_review")
+    assert alias_info is not None
+    assert tool["description"].startswith(wire_description)
+    assert tool["description"] == alias_full_description(alias_info)
+    assert "governed, on-record" in wire_description
     assert "governed, on-record" in tool["description"]
     assert tool["name"] == "request_review"
     assert tool["implementation_name"] == "dialectic"
