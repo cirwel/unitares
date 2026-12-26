@@ -27,10 +27,11 @@ The default progressive `tools/list` starts with 13 of them; `list_tools`,
 - **Timeouts** are the limits each tool's `@mcp_tool` wrapper enforces, at the
   shipped defaults. On a running server these variables change some of them:
   `UNITARES_DIALECTIC_REVIEW_BUDGET`, `UNITARES_CALL_MODEL_TIMEOUT`.
-  REST `/v1/tools/call` answers a call by the exact name
-  `get_governance_metrics` or `health_check` through a direct handler that
-  skips that wrapper, so it runs with no server-side limit; the same
-  tool called by another of its names keeps its limit.
+  The direct REST handler for `get_governance_metrics` always skips the wrapper.
+  The direct REST handler for `health_check` skips the wrapper for live checks
+  and uses the wrapped cache reader for the public health summary.
+  REST `/v1/tools/call` selects these handlers by exact name.
+  The same tool called by another name keeps its limit.
   `use_tool` sets no limit of its own: the call it forwards
   goes back through the same transport as a call to its target,
   with the limit a direct call to that tool has.
@@ -332,7 +333,7 @@ EISV FIELD CONTRACT:
 
 - **Tier** common · **operation** read · **stability** stable
 - **Identity:** `pre_onboard`
-- **Timeout:** 10s; not applied to a REST call by this exact name (see Timeouts above)
+- **Timeout:** 10s · The direct REST handler always skips this limit (see Timeouts above)
 - **Workflow alias:** `check_working_state`
 - **Related:** `process_agent_update`, `observe(action='agent')`, `export(action='history')`
 
@@ -1186,18 +1187,17 @@ Monitor agents, compare patterns, and detect anomalies
 - **Timeout:** 15s
 - **Related:** `observe`, `agent`
 
-Detect active agents in margin-timeout, cognitive-loop, or time-box stuck states; to resume one use operator_resume_agent.
-Does not flag healthy silent agents (not a general liveness detector); auto_recover=true mutates state and requires X-Unitares-Operator.
+Detect stuck agents with a resolved identity or diagnostic credentials. To resume one use operator_resume_agent.
+Legacy timeout_minutes and auto_resolve are ignored. auto_recover=true requires X-Unitares-Operator.
 
-Sweeps active agents for margin-timeout, cognitive-loop and time-box stuck states. The advertised timeout_minutes and auto_resolve are accepted and ignored; the honoured critical_margin_timeout_minutes and tight_margin_timeout_minutes ride unadvertised. Its one inactivity signal, cadence_silence, fires only for an agent that had an established check-in cadence and then went quiet, so a silent agent without one is never flagged: this is not a general liveness detector. The unadvertised auto_recover=true also mutates state, writing notes, opening dialectic sessions, resuming agents and archiving superseded parents, so it requires an operator caller (X-Unitares-Operator token); anyone else is refused with NOT_OPERATOR. Agents tagged autonomous or embodied (or embodied's deprecated alias) are skipped entirely; a changed non-empty result appends a stuck_detected audit entry. To act on one named agent, use operator_resume_agent.
+Sweeps active agents for margin-timeout, cognitive-loop and time-box stuck states. Without diagnostic access the call returns DIAGNOSTICS_RESTRICTED before scanning. Use critical_margin_timeout_minutes, tight_margin_timeout_minutes and min_updates. Its one inactivity signal, cadence_silence, fires only for an agent that had an established check-in cadence and then went quiet, so a silent agent without one is never flagged: this is not a general liveness detector. The unadvertised auto_recover=true also mutates state, writing notes, opening dialectic sessions, resuming agents and archiving superseded parents, so it requires an operator caller (X-Unitares-Operator token); anyone else is refused with NOT_OPERATOR. Agents tagged autonomous or embodied (or embodied's deprecated alias) are skipped entirely; a changed non-empty result appends a stuck_detected audit entry. To act on one named agent, use operator_resume_agent.
 
-Detection rules — an agent is stuck only when in a problematic STATE or actively looping. Inactivity alone is NOT stuck:
-1) Critical margin + no updates > 5 min → reason "critical_margin_timeout"
-2) Tight margin + no updates > 15 min → reason "tight_margin_timeout"
-3) Cognitive loop pattern (repeating unproductive behavior) → reason "cognitive_loop"
-4) Time box exceeded → reason "time_box_exceeded"
-
-NOT detected (deliberate — avoids false-positiving on agents that legitimately finished and went idle): a previously-HEALTHY agent that simply goes silent. There is no pure inactivity timeout. This tool does NOT flag a silently-hung or abandoned agent whose last state was healthy — do not rely on it for liveness/hang detection.
+Detection rules
+1) Critical margin and no updates for longer than critical_margin_timeout_minutes (default 5) → "critical_margin_timeout"
+2) Tight margin, no updates for longer than both tight_margin_timeout_minutes and 60 minutes, at least 50 updates, and either risk > 0.45 or entropy S > 0.5 → "tight_margin_timeout"
+3) Repeating unproductive behavior → "cognitive_loop"
+4) Time box exceeded → "time_box_exceeded"
+5) An established reporting cadence followed by unusual silence, even after a healthy report → "cadence_silence". This soft signal requires verification and never triggers auto-recovery.
 
 USE CASES:
 - Identify agents in a problematic state that may need recovery
@@ -1210,12 +1210,16 @@ RETURNS:
   "stuck_agents": [
     {
       "agent_id": "string",
-      "reason": "critical_margin_timeout | tight_margin_timeout | cognitive_loop | time_box_exceeded",
+      "public_agent_id": "string" | null,
+      "agent_name": "string" | null,
+      "soft": boolean (optional),
+      "reason": "critical_margin_timeout | tight_margin_timeout | cognitive_loop | time_box_exceeded | cadence_silence",
       "age_minutes": float | null,
       "details": "string"
     }
   ],
-  "count": int
+  "recovered": [...],
+  "summary": {"total_stuck": int, "total_recovered": int, "by_reason": {...}}
 }
 ~~~
 
@@ -1227,6 +1231,7 @@ RELATED TOOLS:
 ~~~text
 EXAMPLE REQUEST:
 {
+  "client_session_id": "<your client_session_id>",
   "critical_margin_timeout_minutes": 5,
   "tight_margin_timeout_minutes": 15,
   "min_updates": 1
@@ -1235,12 +1240,12 @@ EXAMPLE REQUEST:
 
 PARAMS:
 - critical_margin_timeout_minutes (default 5)
-- tight_margin_timeout_minutes (default 15)
+- tight_margin_timeout_minutes (default 15, effective floor 60)
 - min_updates (default 1) — agents below this are treated as orphans, not stuck
 - include_pattern_detection (default true)
 - auto_recover (default false; operator only)
 - note_cooldown_minutes (default 120)
-- max_age_minutes — DEPRECATED, accepted but ignored (there is no inactivity rule; kept for API compatibility)
+- max_age_minutes — DEPRECATED, accepted but ignored (kept for API compatibility)
 
 ### `observe`
 
@@ -1556,13 +1561,13 @@ System administration, health checks, and diagnostics
 
 - **Tier** essential · **operation** read · **stability** stable
 - **Identity:** `pre_onboard`
-- **Timeout:** 5s; not applied to a REST call by this exact name (see Timeouts above)
+- **Timeout:** 5s · The direct REST handler sometimes skips this limit (see Timeouts above)
 - **Related:** `admin(action='server_info')`, `admin(action='telemetry')`
 
-Read the last cached snapshot of this governance server's subsystems; for one agent's state use get_governance_metrics.
-Needs no identity binding; lags the ~30s probe refresh (stale past 90s). For Python dependencies use get_workspace_health.
+Read server health. Without diagnostic access you see only cached status, version, timestamp and cache freshness.
+Detailed checks require a resolved identity or diagnostic credentials. For one agent use get_governance_metrics.
 
-Reads the last cached snapshot of this governance server's own subsystems. Nothing is probed at call time, so the answer lags the ~30s refresh, is flagged stale past 90s, and before the first probe lands the call returns an error instead of a snapshot. Needs no identity binding. For installed Python dependencies and server-module availability use get_workspace_health; for one agent's governance state use get_governance_metrics.
+MCP reads the cached snapshot, refreshed about every 30 seconds and flagged stale past 90 seconds. Before the first snapshot the call returns an error. REST calls without diagnostic access also use the cache. REST calls with diagnostic access run live checks. With access, use lite=false for full details. For installed Python dependencies and server-module availability use get_workspace_health.
 
 USE CASES:
 - Monitor system health and component status
@@ -1571,7 +1576,7 @@ USE CASES:
 - Debug system issues
 
 ~~~text
-RETURNS:
+RETURNS (with diagnostic access):
 {
   "success": true,
   "status": "healthy" | "moderate" | "critical",
@@ -1605,23 +1610,23 @@ RETURNS:
 
 SEE ALSO:
 - get_governance_metrics - Agent-specific metrics (EISV, risk, coherence)
-- admin(action='server_info') - Detailed server process information (PID, uptime, version)
+- admin(action='server_info', client_session_id=...) - Detailed server process information (PID, uptime, version)
 - admin(action='connections') - MCP connection status (transport-level)
 - get_workspace_health - Installation dependency and server-module checks
 
 ALTERNATIVES:
 - Want agent metrics? → Use get_governance_metrics() (agent-level, not system)
-- Want server details? → Use admin(action='server_info') (process info, PID, uptime)
+- Want server details? → Use admin(action='server_info', client_session_id=...) (process info, PID, uptime)
 - Want connection status? → Use admin(action='connections') (MCP transport health)
 - Want workspace health? → Use get_workspace_health() (installation dependencies and server-module availability)
 
 RELATED TOOLS:
-- admin(action='server_info'): Get detailed server process information
+- admin(action='server_info', client_session_id=...): Get detailed server process information
 - admin(action='telemetry'): Get detailed telemetry data
 
 ~~~text
 EXAMPLE REQUEST:
-{}
+{"client_session_id": "<your client_session_id>"}
 ~~~
 
 ~~~text
@@ -1640,12 +1645,12 @@ EXAMPLE RESPONSE:
 ~~~
 
 DEPENDENCIES:
-- No dependencies - safe to call anytime
+- Cached reads require a completed snapshot
 
 RESPONSE WRAPPER FIELDS:
 - server_time: ISO timestamp added by the shared MCP success wrapper
 - agent_signature: caller identity signature object, e.g. {"uuid": string|null, "agent_id": public structured handle, "display_name": cosmetic label, "identity_context": s22.identity_response.v1}; may be {"uuid": null} before a caller is bound
-- _cache: cached health snapshot metadata (age_seconds, produced_at, stale, probe_interval_seconds, staleness_threshold_seconds)
+- _cache: cached snapshots report stale. Diagnostic access also includes age_seconds, produced_at, probe_interval_seconds and staleness_threshold_seconds. Live checks omit this block.
 
 ### `list_tools`
 
@@ -1716,11 +1721,11 @@ Returns the server-authored governance skill bundle, read fresh from disk on eve
 - **Timeout:** 20s for the router; some actions stop sooner (table below)
 - **Related:** `health_check`, `observe`, `config`
 
-Run a server-side diagnostic or maintenance operation; for cached subsystem health use health_check.
-Actions: server_info (unbound); connections, debug_context, workspace_health, telemetry, tool_usage, cleanup_locks, validate_path, reset_monitor (bound).
+Run a server-side diagnostic or maintenance operation; for cached subsystem health use health_check(client_session_id=...).
+Actions: server_info (public summary, process details with diagnostic access); connections, debug_context, workspace_health, telemetry, tool_usage, cleanup_locks, validate_path, reset_monitor (bound).
 telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true (fleet-wide cumulative state, not a window_hours slice).
 
-Runs one server-side diagnostic or maintenance operation named by action. Only server_info answers an unbound caller; the rest need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; neither grades subsystems, which is health_check. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
+Runs one server-side diagnostic or maintenance operation named by action. Only server_info answers an unbound caller, with version, transport, tool count and health. Process details require a resolved identity or diagnostic credentials. Other actions need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; use health_check(client_session_id=...) for component checks. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
 
 | Action | Identity | Timeout (at most) | Older names |
 |---|---|---|---|
@@ -1745,10 +1750,10 @@ Workspace health and file validation
 - **Timeout:** 20s
 - **Related:** `health_check`, `admin(action='server_info')`
 
-Check this server installation's Python dependencies and module availability; for running subsystems use health_check.
+Check installed Python dependencies and server modules. For component status use health_check(client_session_id=...).
 Headless-safe server check; never inspects the caller's machine or probes live responsiveness.
 
-Checks this server installation's Python dependencies and server-module availability. The default call works in headless, container, and packaged installs: it does not discover desktop clients, read personal configuration files, or require development-checkout documents. It never sees the caller's own machine and does not probe live server responsiveness. Use health_check for cached running-subsystem health.
+Checks this server installation's Python dependencies and server-module availability. The default call works in headless, container, and packaged installs: it does not discover desktop clients, read personal configuration files, or require development-checkout documents. It never sees the caller's own machine and does not probe live server responsiveness. Use health_check(client_session_id=...) for cached running-subsystem health.
 
 RETURNS:
 - health: healthy, moderate, unhealthy, or error; grades only the checks actually performed
@@ -1770,8 +1775,8 @@ EXAMPLE REQUEST:
 ~~~
 
 RELATED TOOLS:
-- health_check: Cached server subsystem health
-- admin(action='server_info'): Server process and version details
+- health_check(client_session_id=...): Cached server subsystem health
+- admin(action='server_info', client_session_id=...): Server process and version details
 - admin(action='connections'): MCP transport connections
 
 ## Dialectic

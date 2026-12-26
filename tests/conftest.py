@@ -1125,3 +1125,18 @@ def _reset_host_availability_cooldowns(monkeypatch):
     module = _loaded()
     if module is not None:
         module._reset_for_tests()
+
+
+@pytest.fixture
+def resolved_diagnostic_reader():
+    """An identity resolved by middleware, for direct handler tests."""
+    from src.mcp_handlers.context import (
+        reset_session_context, set_session_context, update_context_agent_id,
+    )
+
+    token = set_session_context()
+    try:
+        update_context_agent_id("diagnostic-reader")
+        yield
+    finally:
+        reset_session_context(token)

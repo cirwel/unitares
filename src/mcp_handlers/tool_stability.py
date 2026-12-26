@@ -349,21 +349,21 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "request_review": ToolAlias(
         old_name="request_review", new_name="dialectic", reason="intuitive_alias",
         migration_note=(
-            "Request a governed, on-record review with reviewer provenance "
-            "(neither a consult nor a PR diff review; for advice use consult).\n"
-            "issue_description is the thesis by default "
-            "(use_brief_as_thesis=false for two calls); pass "
-            "reviewed_work_author_agent_ids on proxy filings."
+            "Open a governed, on-record review with a bound identity. For advisory help use consult.\n"
+            "issue_description is the thesis by default. Pass reviewed_work_author_agent_ids "
+            "on proxy filings. For reads use dialectic list or get."
         ),
         detail=(
-            "Opens a governed, on-record review through the dialectic "
-            "lifecycle. issue_description is the thesis by default; set "
-            "use_brief_as_thesis=false for two calls. Proxy-filed reviews "
-            "should pass reviewed_work_author_agent_ids to recuse declared "
-            "authors. Requires a session-owned registered identity; refuses "
-            "with SESSION_EXISTS if one is active, and skips without a session "
-            "while waiting_input. dialectic advances the session; consult "
-            "returns advisory model evidence from pasted text only."
+            "Opening a review requires a session-owned registered identity. "
+            "Set use_brief_as_thesis=false for two calls. Proxy filers should "
+            "recuse declared authors via reviewed_work_author_agent_ids. "
+            "SESSION_EXISTS means a review is active. While waiting_input, "
+            "the request skips without opening a session. Only request, list "
+            "and get are accepted. Leave check_timeout off for a read-only "
+            "get. Schema-driven clients can read via "
+            "use_tool(tool_name='dialectic', arguments={'action':'list'}) "
+            "or pass {'action':'get','session_id':'…'} to the same tool. "
+            "Use dialectic to advance a session. consult is advisory."
         ),
         inject_action="request", inject_defaults={"use_brief_as_thesis": True},
         experience=True),

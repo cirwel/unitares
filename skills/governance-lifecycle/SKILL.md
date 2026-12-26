@@ -62,27 +62,24 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-12-09
+**Last Updated:** 2026-12-26
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.4.0` on 2026-12-22.
+contract `4.0.0` on 2026-12-26.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts
    mint fresh, and proof-rebind is for the same live owner. Declare lineage only
    for a real dispatch or handoff from an exited predecessor.
-2. **Branch on control flow, not `success` alone.** Read the action and
-   `sub_action` (top-level on a `sync_state` receipt, otherwise in
-   `action_summary`); check `refused`, `status`, and
-   `rollout_flag` even when `success` is true. `proceed` and `guide` continue;
+2. **Check `refused` before `success`.** On refusal follow `status`, `next_step`
+   and `safe_options`. Otherwise read the action and `sub_action` (top-level on a
+   `sync_state` receipt, otherwise in `action_summary`). `proceed` and `guide` continue;
    an **applied** `pause` stops ordinary governed writes for its named recovery.
    Under the default observation posture, a raw pause recommendation appears in
    `policy_evaluation` while the effective action remains `proceed` / `guide`.
-   Follow
-   `next_step` and `safe_options` rather than repeat a refusal. State estimates
-   and verdicts describe process state, not task outcomes.
+   State estimates and verdicts describe process state, not task outcomes.
 3. **Use each record for its job.** Call `sync_state` only at a meaningful
    milestone when you also hold a judgment the substrate cannot infer, not
    after every tool call. Use `store_finding` / `update_finding` for durable
@@ -186,9 +183,9 @@ sync_state(
   the legacy `state_persistence` assessment writer is non-idempotent.
 - **Predictions**: if `sync_state` returns a `prediction_id`, thread that exact
   ID into `record_result(..., prediction_id="...")` when the outcome lands.
-- **Identity refusals** return `refused: true`, `status`, `next_step`,
-  `safe_options`, `do_not` with `success: true` — branch on `refused`/`status`,
-  not `success is False`, and do not repeat the call.
+- **Identity refusals** stop the operation. Check `refused: true` before
+  `success`, which can be true or absent. Read `status` and follow the
+  supplied recovery guidance before retrying.
 - **No assessor**: a server whose operator runs it without a check-in
   assessor (the opt-in core profile) returns `assessor: "none"` and the
   checkpoint receipt, with no action, verdict or risk. There is nothing to

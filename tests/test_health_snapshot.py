@@ -85,6 +85,7 @@ def _parse_handler_response(result):
     return json.loads(text)
 
 
+@pytest.mark.usefixtures("resolved_diagnostic_reader")
 class TestHealthCheckHandlerCached:
 
     def setup_method(self):

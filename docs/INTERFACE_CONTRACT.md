@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.4.0`
+**Current contract:** `unitares.interface-contract.v1`, version `4.0.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -50,11 +50,15 @@ A contract capability is:
    under full advertisement, every transport listing.
 
 The `federation.lifecycle` section also names the product-facing lifecycle
-capabilities and their normalized success/failure envelope. It guarantees the
-small stable seam a separate userland needs: successful lifecycle calls carry
-`success`, `tool`, and `next_action`; optional state, risk, recovery, memory,
-and raw-governance fields may be omitted when they have nothing to say. It does
-not freeze every diagnostic field returned by Core. A checkpoint-only
+capabilities and their success, refusal and failure envelopes. Inspect the
+tool payload (on REST, the inner `result`) for `refused: true` **first**.
+This stops the operation even when `success` is true or absent. Use `status`
+and the supplied recovery guidance. Never mint a replacement automatically.
+
+Successful lifecycle calls carry `success`, `tool`, and `next_action`.
+Optional state, risk, recovery, memory and raw-governance fields may be
+omitted when they have nothing to say. The contract leaves other diagnostic
+fields open to change. A checkpoint-only
 acknowledgement keeps `next_action` as neutral evidence-handling guidance; it
 does not supply a new assessment or operational policy decision. The one
 exception is opt-in and listed under `success_envelope.opt_in_omissions`:
@@ -1633,3 +1637,72 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 - **Compatibility:** a minor release. The block is an optional diagnostic field outside the lifecycle guarantees and nothing is renamed. A client that reads one of the dropped entries takes it from one of the calls above.
 - **Schema digests:** none move; no tool, argument or input schema changes.
 - **Client action:** none unless a client reads a dropped entry from a routine reply.
+
+## 4.0.0 (2026-12-26)
+
+This is a major release because the same unbound calls that returned
+diagnostics in 3.x now return summaries or a refusal. The document shape
+is unchanged, so the schema stays `unitares.interface-contract.v1`.
+
+- **Compatibility:** Without diagnostic access, an unbound client loses
+  `checks`, `operator_summary`, `redis_present`, `identity_continuity_mode`,
+  `status_breakdown` and cache timing details from `health_check`.
+  `admin(action='server_info')` and its alias `get_server_info` omit the
+  build date, detailed tool counts, PIDs, uptime, process list, process
+  limit and PID file details. `detect_stuck_agents({})` returns
+  `DIAGNOSTICS_RESTRICTED` before scanning the fleet.
+  Where identity is required, unbound `request_review` calls over REST,
+  `use_tool` or stdio return `identity_required` before selector validation.
+  When validation runs, unsupported actions (including explicit null),
+  a conflicting `op` or a typed MCP call with `kwargs` return
+  `USE_DIALECTIC`. No review opens on either refusal.
+- **Client action:** Pass the `client_session_id` from `start_session` on
+  diagnostic reads that need details or a fleet sweep. Pass `request_review`
+  parameters directly and use `action='request'`, `'list'` or `'get'`.
+
+The handshake records the existing identity refusal shape in
+`federation.lifecycle.refusal_envelope`. Check `refused: true`, `status` and
+`tool` on the tool result before checking `success`. Strict identity refusals
+can carry `success: true`. A harness onboarding decline omits `success`.
+Neither calls for a fresh mint.
+On successful calls, a `continuity_token_invalid` warning now includes
+`bound` and reports `resolved_via: "unbound"` if no identity resolved.
+
+The public `health_check` reply contains cached status, version,
+timestamp and `_cache.stale` when available. `admin(action='server_info')`
+and its compatibility alias return version, transport, tool count and health.
+These limits also apply to BEAM shortcuts.
+
+A resolved identity from caller proof, a validated REST bearer or dashboard
+session, or a valid operator token grants diagnostic access after transport
+admission. On REST, an explicit agent UUID can be corroborated by a matching
+continuity token or client session, including inside `use_tool`. Neither
+proof can corroborate a different UUID. REST resolves proof before unpacking
+`kwargs`. On MCP, `use_tool` resolves proof inside the target's `kwargs`.
+Direct typed diagnostic calls drop `kwargs` and report it in `unknown_parameters`.
+A shared `Mcp-Session-Id`, an inferred session or local network admission
+alone grants no access.
+In the dashboard's Agents pane, sign in or add an operator token in Security
+to see stuck reasons, even on loopback. Refresh the pane after adding a token.
+Direct REST `health_check` calls with access run live checks. MCP reads the
+cached snapshot. Stuck-agent recovery still requires `X-Unitares-Operator`.
+
+Refresh the surface digest and the input digests for `health_check` (the
+`lite` field description changed) and `detect_stuck_agents` (now advertises
+`critical_margin_timeout_minutes`, `tight_margin_timeout_minutes` and
+`min_updates`). The tight timeout has a 60-minute floor. The legacy
+`timeout_minutes` and `auto_resolve` inputs remain ignored.
+
+Only explicit, unfiltered `describe_tool(lite=true)` requests can use the
+short BEAM probe. Default, full and action-specific descriptions use Python.
+The proxy replaces the probe's masked server time with the UTC response time.
+
+`request_review` still advertises opening a review and defaults to
+`action='request'`. Explicit `list` and `get` actions keep their filters and
+return the session result directly. Only `request` defaults `use_brief_as_thesis`
+to true. Reads omit that default from `normalized_parameters`.
+Leave `check_timeout` off for a read-only `get`. A bound caller who enables it
+can change session state. If supplied, the router synonym `op` must match
+`action` (default `request`). Schema-driven clients can call
+`use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
+`{'action':'get','session_id':'…'}` to the same tool.

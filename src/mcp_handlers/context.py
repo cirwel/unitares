@@ -64,6 +64,9 @@ class SessionSignals:
  # for why
     # client_session_id cannot serve this role.
     unitares_operator_token: Optional[str] = None
+    # Set by the REST bridge after a credential check, never from tool input.
+    # Allows diagnostic reads only. Grants no operator or identity privileges.
+    diagnostic_reader: bool = False
 
 # Contextvar for SessionSignals — set once per request at the transport layer
 _session_signals: ContextVar[Optional[SessionSignals]] = ContextVar('session_signals', default=None)

@@ -22,8 +22,8 @@ defmodule Wave3aHandlers.Handlers.HealthCheck do
 
   ## Handler contract
 
-  Mirrors the Python `health_check` post-processing at
-  `src/mcp_handlers/admin/handlers.py:285-354` — specifically the
+  Mirrors the Python `handle_health_check` diagnostic view in
+  `src/mcp_handlers/admin/handlers.py` — specifically the
   `lite` argument (default true) that strips per-check detail and the
   `_cache` block that summarizes snapshot age/staleness. The Python probe
   at `src/mcp_handlers/wave3a_probe.py::_health_snapshot` returns the FULL
@@ -32,9 +32,9 @@ defmodule Wave3aHandlers.Handlers.HealthCheck do
   ## Identity gate
 
   Per RFC §2.4, `health_check` carries `requires_identity="pre_onboard"`.
-  The BEAM listener does NOT enforce identity in Wave 3a — the Python
-  transport's identity middleware ran before the routing-table lookup, and
-  `pre_onboard` tools are exempted there. The pre-cutover script at
+  The BEAM listener leaves identity and diagnostic access to Python.
+  The MCP proxy runs before identity resolution and sends calls with
+  session proof back through Python dispatch. The pre-cutover script at
   `scripts/ops/wave-3a-pre-cutover-health-check.sh` verifies this attribute
   on the Python side before the operator flips the env flag.
 
@@ -42,14 +42,15 @@ defmodule Wave3aHandlers.Handlers.HealthCheck do
 
   Returns a map whose keys are merged flat into the §2.2 success envelope
   by `HTTPRouter`. The router adds `ok: true` and `protocol_version:
-  "wave3a.v1"`. The Python proxy at
-  `src/wave3a_beam_proxy.py::_validate_success_envelope` validates only
-  those two keys; every other key passes through to the MCP client.
+  "wave3a.v1"`. After validating the envelope, the Python proxy calls
+  `visible_diagnostics` in `src/diagnostic_visibility.py`. Unbound callers
+  without diagnostic access see only public health fields (status, version,
+  timestamp and `_cache.stale` when available), even with `lite=false`.
 
   ## §2.6 parity contract
 
-  The keys returned here are intentionally the same set the Python handler
-  emits inside its `success_response(...)` payload — `status`, `version`,
+  Before public filtering, the lite response mirrors the Python handler's
+  lite diagnostic payload — `status`, `version`,
   `redis_present`, `identity_continuity_mode`, `status_breakdown`,
   `operator_summary`, `timestamp`, `checks`, `_note`, `_cache`. Volatile
   fields (timestamps, `_cache.age_seconds`, `_cache.produced_at`) are

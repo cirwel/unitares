@@ -10,6 +10,7 @@ from pathlib import Path
 from ..utils import success_response, error_response, require_registered_agent
 from ..decorators import mcp_tool
 from ..validators import validate_file_path_policy
+from src.diagnostic_visibility import can_read_diagnostics, visible_diagnostics
 from src.logging_utils import get_logger
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 
@@ -230,7 +231,7 @@ def build_server_info_payload() -> Dict[str, Any]:
 @mcp_tool("get_server_info", timeout=10.0, requires_identity="pre_onboard", register=False)
 async def handle_get_server_info(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Get MCP server version, process information, and health status"""
-    return success_response(build_server_info_payload())
+    return success_response(visible_diagnostics("get_server_info", build_server_info_payload()))
 
 @mcp_tool("check_continuity_health", timeout=15.0, register=False)
 async def handle_check_continuity_health(arguments: Dict[str, Any]) -> Sequence[TextContent]:
@@ -449,6 +450,11 @@ async def handle_health_check(arguments: Dict[str, Any]) -> Sequence[TextContent
 
     # Lite filter operates on the cached copy — does not re-run checks
     lite = arguments.get("lite", True)
+    if not can_read_diagnostics():
+        public = visible_diagnostics("health_check", {
+            **snapshot, "_cache": {"stale": is_stale(age_seconds)},
+        })
+        return success_response(public)
     if lite:
         response = {
             "status": snapshot.get("status"),

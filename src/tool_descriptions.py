@@ -343,9 +343,9 @@ _DESCRIPTION_APPENDICES = {
         "{\"uuid\": string|null, \"agent_id\": public structured handle, "
         "\"display_name\": cosmetic label, \"identity_context\": "
         "s22.identity_response.v1}; may be {\"uuid\": null} before a caller is bound\n"
-        "- _cache: cached health snapshot metadata "
-        "(age_seconds, produced_at, stale, probe_interval_seconds, "
-        "staleness_threshold_seconds)"
+        "- _cache: cached snapshots report stale. Diagnostic access also "
+        "includes age_seconds, produced_at, probe_interval_seconds and "
+        "staleness_threshold_seconds. Live checks omit this block."
     ),
     "process_agent_update": (
         "\n\nCURRENT HIGH-VALUE PARAMETERS:\n"

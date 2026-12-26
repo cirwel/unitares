@@ -80,12 +80,12 @@ finding writes):
 - Cold-start action summaries carry a provisional headline. A `proceed` before
   the behavioral baseline forms is permission to continue under current policy,
   not a validated all-clear.
-- **Typed identity refusals** deliberately do not use the normal envelope: they
-  return `refused: true`, `status` (`identity_required` or
-  `lineage_declaration_required`), `hint`, `next_step`, `safe_options`, `do_not`,
-  and `rollout_flag`, with `success: true` and no `next_action`. The target
-  handler did not run, though resolver-failure paths may have written
-  identity-resolution bookkeeping. Follow `next_step` instead of retrying.
+- **Typed identity refusals** carry `refused: true` and `status`. Check these
+  first. Strict identity refusals can carry `success: true` for SDK compatibility.
+  Follow `next_step`, `safe_options` and `do_not` when present. A harness decline
+  (`harness_onboarding_declined`) omits `success` and supplies `policy` and
+  `hint`. The target handler did not run, though the resolver may have recorded
+  identity bookkeeping.
 
 ## Neutral Checkpoints and `state_persistence` Receipts
 

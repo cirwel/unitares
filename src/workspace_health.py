@@ -109,7 +109,7 @@ def check_workspace_status() -> dict[str, Any]:
     """Check installed dependencies and discoverability of the server module.
 
     The server is not imported or started, and no network or runtime-health
-    probe is performed. Use ``health_check`` for cached subsystem health.
+    probe is performed. Use ``health_check(client_session_id=...)`` for cached component checks.
     """
     missing_dependencies = []
     for dependency in ("mcp", "numpy"):
@@ -161,7 +161,7 @@ def get_workspace_health(
         if total_issues == 0:
             health = "healthy"
             recommendation = (
-                "Installation checks passed. Use health_check for running server subsystem health."
+                "Installation checks passed. Use health_check(client_session_id=...) for running component checks."
             )
         elif total_issues <= 2:
             health = "moderate"

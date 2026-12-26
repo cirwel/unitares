@@ -92,9 +92,9 @@ class TestGovernanceHealth:
         content = result["result"]["content"][0]["text"]
         data = json.loads(content)
 
-        assert data["success"] is True
-        assert data["status"] in ["healthy", "degraded"]
-        print(f"[PASS] Health: {data['status']}, checks: {len(data.get('checks', {}))}")
+        assert data.get("success", data.get("ok")) is True
+        assert data["status"] in ["healthy", "moderate", "critical", "degraded"]
+        print(f"[PASS] Health endpoint responded. Public status: {data['status']}")
 
     def test_invalid_tool_returns_error(self):
         """Drill 2: Invalid tool should return structured error, not crash."""

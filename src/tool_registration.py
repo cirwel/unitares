@@ -57,7 +57,8 @@ from src.alias_schema import (
 )
 from src.tool_annotations import tool_annotations
 from src.tool_call_sets import call_set
-from src.mcp_handlers.middleware.params_step import remove_reserved_dispatch_keys
+from src.mcp_handlers.middleware.params_step import remove_reserved_dispatch_keys, review_action_error
+from src.mcp_handlers.support.wrapper_generator import DROPPED_ARGUMENTS_KEY
 
 from src.logging_utils import get_logger
 from src.metrics_registry import TOOL_CALLS_TOTAL, TOOL_CALL_DURATION
@@ -70,7 +71,7 @@ from src.mcp_handlers import dispatch_tool
 # affect the wrapper (a function-local import re-resolves the name from the
 # source module on each call, so it bypasses a patch on this module's
 # namespace). FIND-A3 review fold.
-from src.wave3a_routing import get_route as _wave3a_get_route
+from src.wave3a_routing import get_route as _wave3a_get_route, probe_supports_call
 from src.wave3a_beam_proxy import proxy_to_beam as _wave3a_proxy_to_beam
 # tool_usage telemetry (#1387). Module-level for the same two reasons as the
 # Wave 3a imports: zero per-call import cost on the dispatch hot path, and
@@ -359,6 +360,13 @@ def get_tool_wrapper(tool_name: str):
                 # sanitizer and the dispatch pipeline.
                 remove_reserved_dispatch_keys(kwargs)
                 dispatch_metadata_sanitized = True
+                # Only typed calls carry the argument model's dropped names.
+                # use_tool validates after unwrapping in the dispatch pipeline.
+                error = None
+                if tool_name == "request_review":
+                    dropped = kwargs.pop(DROPPED_ARGUMENTS_KEY, None)
+                    if isinstance(dropped, list):
+                        error = review_action_error(tool_name, kwargs, dropped=dropped)
                 usage_payload = build_tool_usage_payload(tool_name, kwargs)
                 session_id = kwargs.get("client_session_id")
 
@@ -376,7 +384,7 @@ def get_tool_wrapper(tool_name: str):
                 # are at module top-level (FIND-A3 review fold) so the
                 # per-call cost is zero and ``patch()``-style mocks work.
                 beam_url = _wave3a_get_route(tool_name)
-                if beam_url is not None:
+                if beam_url is not None and probe_supports_call(tool_name, kwargs):
                     proxy_result = await _wave3a_proxy_to_beam(
                         tool_name=tool_name,
                         beam_url=beam_url,
@@ -394,12 +402,13 @@ def get_tool_wrapper(tool_name: str):
                         )
                         _record(True)
                         return proxy_result.response
-                    # BEAM failed — fall through to Python dispatch.
-                    # The proxy already emitted the §4.2 fallback event.
+                    # Only failed attempts emit §4.2 events.
+                    reason = proxy_result.fallback_reason
                     logger.info(
-                        "[TOOL_WRAPPER] %s: BEAM fallback (reason=%s)",
+                        "[TOOL_WRAPPER] %s: BEAM %s (reason=%s)",
                         tool_name,
-                        proxy_result.fallback_reason,
+                        "bypass" if reason == "resolve_session" else "fallback",
+                        reason,
                     )
 
                 # Dispatch to existing handler (which has @mcp_tool timeout protection)
@@ -419,7 +428,7 @@ def get_tool_wrapper(tool_name: str):
 
                 invoker_token = set_nested_tool_invoker(_nested_invoker)
                 try:
-                    result = await dispatch_tool(tool_name, kwargs)
+                    result = [error] if error is not None else await dispatch_tool(tool_name, kwargs)
                 finally:
                     reset_nested_tool_invoker(invoker_token)
 
@@ -647,6 +656,11 @@ _KG_WRITE_PROVENANCE_KEYS = frozenset(
     {"runtime_provenance", "execution_scope", "subagent_type"}
 )
 SELECTED_ARGUMENT_PASSTHROUGH_TOOLS: Dict[str, frozenset] = {
+    # The advertised alias stays focused on opening a review. Explicit
+    # reads must keep their selectors and filters through FastMCP as well.
+    "request_review": frozenset({
+        "action", "op", "session_id", "check_timeout", "fields", "status", "limit", "include_transcript",
+    }),
     "knowledge": _KG_WRITE_PROVENANCE_KEYS,
     "store_finding": _KG_WRITE_PROVENANCE_KEYS,
     "leave_note": _KG_WRITE_PROVENANCE_KEYS,

@@ -295,13 +295,20 @@ class DetectStuckAgentsParams(AgentIdentityMixin):
     """
     Detect agents that are stuck.
     """
+    critical_margin_timeout_minutes: float = Field(
+        5, ge=0, description="Critical margin timeout in minutes."
+    )
+    tight_margin_timeout_minutes: float = Field(
+        15, ge=0, description="Tight margin timeout in minutes. The detector also applies a 60-minute floor."
+    )
+    min_updates: int = Field(1, ge=0, description="Minimum updates for inclusion in the sweep.")
     timeout_minutes: Union[int, float, str, None] = Field(
         default=15,
-        description="Consider agents stuck if inactive for this many minutes (default: 15)."
+        description="Ignored legacy input. Use critical_margin_timeout_minutes and tight_margin_timeout_minutes."
     )
     auto_resolve: Union[bool, str, None] = Field(
         default=False,
-        description="If true, attempt to auto-resolve stuck agents (e.g., move to waiting_input)."
+        description="Ignored legacy input. This flag never requests recovery."
     )
     
     @model_validator(mode='after')

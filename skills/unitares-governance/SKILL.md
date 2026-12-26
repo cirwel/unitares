@@ -170,13 +170,12 @@ maturity. Pass
 lands. Use raw `process_agent_update()` when you need the unwrapped handler
 response.
 
-If the call is refused for identity, the response is the typed refusal rather
-than the envelope: no `next_action`, but `status`, `hint`, `next_step`,
-`safe_options`, `do_not` and `refused: true`. It carries `success: true`, so
-detect it by `refused`, `status` or `rollout_flag`, not by `success is False`. The target tool handler
-did not run. Treat that as a no-handler-execution receipt, not a blanket
-no-write receipt: resolver-failure paths may already have performed
-identity-resolution bookkeeping.
+Check `refused: true` before `success` on the tool result. Strict identity
+refusals can carry `success: true`. A harness onboarding decline omits
+`success`. Stop, read `status` and `hint`, and follow `next_step`,
+`safe_options` and `do_not` when supplied. Never automatically mint a
+replacement. The target handler did not run, though the resolver may have
+recorded identity bookkeeping.
 
 ## Knowledge Layer
 

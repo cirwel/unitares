@@ -7,15 +7,15 @@ fallback,envelope_invalid}``).
 
 This module owns the outbound HTTP call to the BEAM listener. It does NOT
 own the routing table (``src/wave3a_routing.py``) or the dispatch hook
-(``src/mcp_server.py::get_tool_wrapper``). The call sequence is:
+(``src/tool_registration.py::get_tool_wrapper``). The call sequence is:
 
-  1. The wrapper checks ``is_routed(tool_name)``.
-  2. If routed, it calls ``proxy_to_beam(tool_name, kwargs)``.
+  1. The wrapper checks the route and whether the probe supports the call.
+  2. For eligible calls it invokes ``proxy_to_beam``.
   3. ``proxy_to_beam`` returns ``ProxyResult(ok=True, response=...)`` on
-     success or ``ProxyResult(ok=False, fallback_reason=...)`` on any
-     failure mode that requires falling back to Python.
+     success or ``ProxyResult(ok=False, fallback_reason=...)`` on a
+     deliberate bypass or failed attempt.
   4. The wrapper then either returns the BEAM response (success) or calls
-     ``dispatch_tool`` exactly once (fallback).
+     ``dispatch_tool`` exactly once (bypass or fallback).
 
 Hard contract from §3.2:
 
@@ -87,14 +87,12 @@ PROTOCOL_VERSION = "wave3a.v1"
 
 @dataclass(frozen=True)
 class ProxyResult:
-    """Outcome of a BEAM proxy attempt.
+    """Outcome of a BEAM proxy call.
 
     ``ok=True`` → BEAM succeeded; ``response`` carries the parsed JSON
-    body and the caller returns it directly to the MCP client. ``ok=False``
-    → BEAM failed at some stage; ``fallback_reason`` is the
-    short machine-readable label (also used as the trigger in the
-    ``coordination_failure.wave_3a.fallback`` payload) and the caller MUST
-    fall back to the Python in-process dispatch.
+    body and the caller returns it directly to the MCP client. On ``ok=False``
+    the caller MUST dispatch in Python. ``fallback_reason`` identifies the
+    deliberate bypass or the failure of an attempted call.
     """
 
     ok: bool
@@ -322,6 +320,10 @@ async def _call_beam(
     token = os.environ.get(BEAM_TOKEN_ENV)
     if token:
         headers["authorization"] = f"Bearer {token}"
+    # The description probe is always short and accepts only tool_name.
+    # Keep the caller's options intact for a possible Python fallback.
+    if tool_name == "describe_tool" and kwargs.get("lite") is True:
+        kwargs = {k: v for k, v in kwargs.items() if k != "lite"}
     body = {"tool_name": tool_name, "arguments": kwargs}
     # Per-call client: Wave 3a calls are HTTP-over-localhost (no TLS), so
     # connection setup cost is negligible against the 500ms budget. A shared
@@ -341,11 +343,15 @@ async def proxy_to_beam(
 
     Returns ``ProxyResult(ok=True, response=...)`` on a clean BEAM response
     that matches the §2.2 success envelope; in every other case returns
-    ``ProxyResult(ok=False, fallback_reason=...)`` and emits the appropriate
-    §4.2 coordination event. The caller (the MCP transport wrapper) MUST
-    fall back to Python on any ``ok=False`` outcome.
+    ``ProxyResult(ok=False, fallback_reason=...)``. The caller MUST dispatch
+    in Python on any ``ok=False`` outcome.
 
-    Failure taxonomy (mapped to ``fallback_reason``):
+    ``resolve_session`` is a deliberate bypass. Python must resolve session
+    proof on ``health_check`` and ``get_server_info`` before choosing the
+    diagnostic view. BEAM is never attempted, so the proxy emits no §4.2
+    fallback event and records no proxy metric.
+
+    Failed attempts emit §4.2 events according to ``fallback_reason``:
 
     - ``"timeout"`` — outbound HTTP exceeded the 500ms budget. Emits
       ``coordination_failure.wave_3a.timeout`` AND
@@ -357,6 +363,7 @@ async def proxy_to_beam(
       ``coordination_failure.wave_3a.fallback``.
     - ``"decode_error"`` — body was not valid JSON. Emits
       ``coordination_failure.wave_3a.fallback``.
+    - ``"other"`` — unexpected error. Emits ``coordination_failure.wave_3a.fallback``.
     - ``"envelope_invalid"`` — JSON parsed but failed §2.2 shape check.
       Emits ``coordination_failure.wave_3a.envelope_invalid``.
 
@@ -365,6 +372,19 @@ async def proxy_to_beam(
     return shapes are mutually exclusive: ok=True → use BEAM response,
     ok=False → fall back to Python. No third state.
     """
+    # A diagnostic probe runs before MCP identity resolution. A caller
+    # supplying proof needs normal dispatch to receive the bound view.
+    if tool_name == "health_check" or tool_name == "get_server_info":
+        from src.mcp_handlers.context import get_session_signals
+        from src.mcp_handlers.middleware.params_step import unwrapped_views
+
+        signals = get_session_signals()
+        # MCP unwraps one kwargs layer. Keep either layer's proof off the probe.
+        views = unwrapped_views(kwargs, depth=1) if "kwargs" in kwargs else (kwargs,)
+        if (signals and signals.x_session_id) or any(
+            view.get("client_session_id") or view.get("continuity_token") for view in views
+        ):
+            return ProxyResult(ok=False, fallback_reason="resolve_session")
     start = time.monotonic()
     try:
         body = await asyncio.wait_for(
@@ -521,6 +541,16 @@ async def proxy_to_beam(
         beam_url=beam_url,
     )
     _record_proxy_metric(tool_name, "ok", elapsed_ms)
+    # This fast path returns before Python handler dispatch. Apply the
+    # same visibility rules and stamp the response at the public boundary,
+    # leaving the deterministic internal probe fixture alone.
+    from src.diagnostic_visibility import visible_diagnostics
+
+    body = visible_diagnostics(tool_name, body)
+    if body.get("server_time") == "<MASKED_TIMESTAMP>":
+        from datetime import datetime, timezone
+
+        body = {**body, "server_time": datetime.now(timezone.utc).isoformat()}
     return ProxyResult(ok=True, response=body, elapsed_ms=elapsed_ms)
 
 
