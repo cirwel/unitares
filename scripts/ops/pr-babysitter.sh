@@ -1411,13 +1411,27 @@ while read -r pr; do
       infra_failed_epoch=$(classify_infra_failure "$infra_run" "$head") || infra_rc=$?
       case "$infra_failed_epoch" in ''|*[!0-9]*) infra_failed_epoch=0 ;; esac
       if [ "$infra_rc" -eq 2 ]; then
+        clear_unreadable "declared-infra-$n"
         log "#$n declared ready; unassigned-runner retry already in progress or in CI grace on run $infra_run; waiting"
         continue
       elif [ "$infra_rc" -ge 3 ]; then
-        log "#$n declared ready; unassigned-runner classification temporarily unreadable on run $infra_run; deferring"
-        record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification temporarily unreadable" "$declared_last_act"
+        if ! record_unreadable "declared-infra-$n" "$head"; then
+          log "#$n declared ready; unassigned-runner classification unreadable on run $infra_run, and state could not be recorded ($UNREADABLE_FILE); deferring"
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification temporarily unreadable" "$declared_last_act"
+          continue
+        fi
+        tries=$(unreadable_ticks "declared-infra-$n" "$head")
+        if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+          log "#$n declared ready; unassigned-runner classification unreadable on run $infra_run across $tries ticks; skipped"
+          notify "$n" declared-infra-unreadable "$head" "not promoted: \`macos platform tests\` failure on run \`$infra_run\` could not be classified across $tries consecutive checks. Re-run the workflow or check CI manually."
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification unreadable across $tries checks" "$declared_last_act"
+        else
+          log "#$n declared ready; unassigned-runner classification temporarily unreadable on run $infra_run ($tries of $UNREADABLE_TICKS); deferring"
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$declared_last_act"
+        fi
         continue
       elif [ "$infra_rc" -eq 0 ]; then
+        clear_unreadable "declared-infra-$n"
         if ! infra_state=$(infra_retry_state "$n" "$declared_at"); then
           log "#$n declared ready; infra retry state unreadable ($INFRA_RETRIES_FILE); skipping retry"
           record_observation "$pr" declared automation_broken declared-unreadable "infra retry state unreadable" "$declared_last_act"
@@ -1459,6 +1473,8 @@ while read -r pr; do
           log "#$n declared ready; infra rerun of $infra_run refused (counted as attempt $next_attempts of $INFRA_RETRY_MAX): $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
         fi
         continue
+      else
+        clear_unreadable "declared-infra-$n"
       fi
     fi
     failed_names=$(q -r "$others | failed | map(.name // .context) | unique | join(\", \")" <<<"$pr")
@@ -2201,15 +2217,29 @@ while read -r labelled_at n head last_act; do
       infra_failed_epoch=$(classify_infra_failure "$infra_run" "$head") || infra_rc=$?
       case "$infra_failed_epoch" in ''|*[!0-9]*) infra_failed_epoch=0 ;; esac
       if [ "$infra_rc" -eq 2 ]; then
+        clear_unreadable "queue-infra-$n"
         log "#$n: unassigned-runner retry already in progress or in CI grace on run $infra_run; trying next PR"
         mark_evaluated "$n"
         continue
       elif [ "$infra_rc" -ge 3 ]; then
-        log "#$n: unassigned-runner classification temporarily unreadable on run $infra_run; deferring and trying next PR"
         mark_evaluated "$n"
-        record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification temporarily unreadable" "$last_act"
+        if ! record_unreadable "queue-infra-$n" "$head"; then
+          log "#$n: unassigned-runner classification unreadable on run $infra_run, and state could not be recorded ($UNREADABLE_FILE); deferring and trying next PR"
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification temporarily unreadable" "$last_act"
+          continue
+        fi
+        tries=$(unreadable_ticks "queue-infra-$n" "$head")
+        if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+          log "#$n: unassigned-runner classification unreadable on run $infra_run across $tries ticks; trying next PR"
+          notify "$n" infra-unreadable "$head" "skipped: \`macos platform tests\` failure on run \`$infra_run\` could not be classified across $tries consecutive checks. Re-run the workflow or check CI manually."
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification unreadable across $tries checks" "$last_act"
+        else
+          log "#$n: unassigned-runner classification temporarily unreadable on run $infra_run ($tries of $UNREADABLE_TICKS); deferring and trying next PR"
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$last_act"
+        fi
         continue
       elif [ "$infra_rc" -eq 0 ]; then
+        clear_unreadable "queue-infra-$n"
         if [ "$infra_state_ok" -ne 1 ]; then
           log "#$n: infra retry state unreadable ($INFRA_RETRIES_FILE); skipping retry"
           mark_evaluated "$n"
@@ -2261,6 +2291,8 @@ while read -r labelled_at n head last_act; do
         fi
         mark_evaluated "$n"
         continue
+      else
+        clear_unreadable "queue-infra-$n"
       fi
     fi
     if [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; then

@@ -11,8 +11,8 @@ branch and event on `head`.
 Exit codes:
   0  Positively verified unassigned-runner starvation (prints failure epoch on stdout)
   1  Definitively not an unassigned-runner failure (fail closed)
-  2  Retry already in flight (attempt >= 2 active, or attempt 1 within CI fast-retry grace)
-  3  Transient API/tool error or timeout (caller should defer without falling through)
+  2  Run still active or attempt 1 within CI fast-retry grace (wait without burning retry)
+  3  Transient API/tool error or timeout (caller should defer and escalate after UNREADABLE_TICKS)
 """
 
 from __future__ import annotations
@@ -99,9 +99,7 @@ def classify(
     status = run.get("status")
     run_attempt = run.get("run_attempt")
     if status in ACTIVE_STATUSES:
-        if type(run_attempt) is int and run_attempt >= 2:
-            return (2, 0)
-        return (1, 0)
+        return (2, 0)
     if status != "completed" or run.get("conclusion") != "failure":
         return (1, 0)
 

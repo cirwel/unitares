@@ -1266,9 +1266,10 @@ Draft PRs cannot be queued, so mark ready first.
   per attempt — 20m, 40m, 80m, 160m — measured from failure completion and
   keyed to the approval or declaration lineage) without applying
   `merge-retried`. Neither active infra retries nor backoff windows hold the
-  queue slot, so unaffected PRs continue advancing; a PR in backoff or after
-  exhaustion is also not re-updated onto `master` on base moves until its
-  backoff elapses or its label is renewed. Declared drafts
+  queue slot, so unaffected PRs continue advancing; an unarmed PR in backoff or
+  after exhaustion is also not re-updated onto `master` on base moves until its
+  backoff elapses or its label is renewed (a PR already holding the armed slot
+  still follows the normal armed-`BEHIND` disarm-and-update path). Declared drafts
   (`ready-when-validated`) get the same unassigned-runner backoff retry before
   promotion. The queue waits for action
   on checks that report `ACTION_REQUIRED`. Open the named check for review
