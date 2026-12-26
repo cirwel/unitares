@@ -94,12 +94,19 @@ run 0 401
 ok 'a run stopped after the fast-forward is retried by the next run'
 
 commit elixir/agent_orchestrator/app.ex unhealthy
-before="$(cat "$REV_FILE")"
 run 0 000
-[ "$rc" != 0 ] && [ "$(cat "$REV_FILE")" = "$before" ] || fail 'unhealthy restart was recorded'
+[ "$rc" != 0 ] && [ ! -e "$REV_FILE" ] || fail 'unhealthy restart left a recorded revision'
 run 0 401
 [ "$rc" = 0 ] && restarted || fail 'unhealthy restart was not retried'
 ok 'a restart that never answers is retried by the next run'
+
+commit elixir/agent_orchestrator/app.ex bad
+run 0 000
+[ "$rc" != 0 ] || fail 'unhealthy restart reported success'
+git -C "$REPO" -c commit.gpgsign=false revert --no-edit HEAD >/dev/null
+run 0 401
+[ "$rc" = 0 ] && restarted || fail 'reverting after a failed restart skipped the restart'
+ok 'a revert to the last healthy code after a failed restart still restarts'
 
 commit elixir/unitares_sdk/sdk.ex sdk-change
 run 0 401

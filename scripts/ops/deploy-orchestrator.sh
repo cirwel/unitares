@@ -175,6 +175,9 @@ fi
 # deploy with no orchestrator running at all.
 echo "[$TAG] restarting $LABEL (bootout + bootstrap — kickstart would reuse the old service definition)"
 LOG_OFFSET="$(deploy_lib_log_size "$LOG")"
+# From here the old revision is no longer what is running. Without this, a failed
+# restart followed by a revert to that revision's code would diff empty and skip.
+rm -f "$RUNNING_REV_FILE"
 launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
 if ! launchctl bootstrap "gui/$UID_NUM" "$PLIST" 2>/dev/null; then
   echo "[$TAG] first bootstrap failed (the documented I/O footgun) — retrying"
@@ -198,7 +201,7 @@ verify_orchestrator() {
 }
 
 if deploy_lib_poll 20 3 verify_orchestrator; then
-  # Only here: any earlier exit must leave the old record so the next run retries.
+  # Only here: an earlier exit leaves the old record, or none, so the next run retries.
   { mkdir -p "$(dirname "$RUNNING_REV_FILE")" && printf '%s\n' "$NOW" > "$RUNNING_REV_FILE"; } \
     || echo "[$TAG] WARN — could not write $RUNNING_REV_FILE; the next deploy may restart again." >&2
   echo "[$TAG] OK — orchestrator serving on :$PORT from $DEPLOY @ $(git -C "$DEPLOY" rev-parse --short HEAD)"
