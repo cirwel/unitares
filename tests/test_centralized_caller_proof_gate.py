@@ -824,14 +824,13 @@ async def test_mcp_operator_token_earns_caller_asserted_without_sticky_pollution
 
 
 @pytest.mark.asyncio
-async def test_shared_mcp_session_sticky_hit_after_start_session_refuses_proofless_subagent(
+async def test_shared_mcp_session_refuses_proofless_subagent_on_both_cold_and_warm_cache(
     monkeypatch, clean_proof_context
 ):
-    """Regression: after a parent's start_session leaves a sticky binding with
-    session_key='mcp:<sid>' and original_session_source='mcp_session_id', a
-    proofless subagent sharing Mcp-Session-Id must still be stamped
-    server_inferred and refused; passing an explicit client_session_id bypasses
-    the sticky cache and passes."""
+    """Regression: a proofless subagent sharing Mcp-Session-Id must be refused
+    consistently whether the sticky cache is COLD (fresh / expired after 2h) or
+    WARM (populated after parent's start_session), without writing a sticky
+    entry on refusal; presenting an explicit client_session_id passes."""
     from src.mcp_handlers import TOOL_HANDLERS
     from src.mcp_handlers.middleware import identity_step
     from src.mcp_handlers.response_base import success_response
@@ -840,17 +839,11 @@ async def test_shared_mcp_session_sticky_hit_after_start_session_refuses_proofle
     monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
     identity_step._transport_identity_cache.clear()
 
-    spy_handler = AsyncMock(return_value=success_response({"ok": True}))
-    monkeypatch.setitem(TOOL_HANDLERS, "outcome_event", spy_handler)
+    outcome_spy = AsyncMock(return_value=success_response({"ok": True}))
+    config_spy = AsyncMock(return_value=success_response({"ok": True}))
+    monkeypatch.setitem(TOOL_HANDLERS, "outcome_event", outcome_spy)
+    monkeypatch.setitem(TOOL_HANDLERS, "config", config_spy)
 
-    # Seed the exact sticky state tool_dispatch_service leaves after start_session
-    identity_step.update_transport_binding(
-        "sticky:127.0.0.1:mcp111:shared-conn",
-        SIBLING_UUID,
-        "mcp:shared-conn",
-        "post_handler:onboard",
-        original_session_source="mcp_session_id",
-    )
     shared_signals = SessionSignals(
         transport="mcp",
         ip_ua_fingerprint="127.0.0.1:mcp111",
@@ -871,7 +864,7 @@ async def test_shared_mcp_session_sticky_hit_after_start_session_refuses_proofle
                 "src.mcp_handlers.identity.handlers.resolve_session_identity",
                 AsyncMock(
                     return_value={
-                        "agent_uuid": OTHER_UUID,
+                        "agent_uuid": SIBLING_UUID,
                         "persisted": False,
                         "source": "redis",
                     }
@@ -879,21 +872,45 @@ async def test_shared_mcp_session_sticky_hit_after_start_session_refuses_proofle
             ),
             patch("src.tool_registration.record_tool_usage"),
         ):
-            # 1) Proofless subagent on shared Mcp-Session-Id -> REFUSED
-            sub_resp = await get_tool_wrapper("outcome_event")(
+            # 1) COLD sticky cache (empty): both reject_no_exempt config(set)
+            #    and non-exempt outcome_event MUST refuse AND not populate cache!
+            cold_cfg = await get_tool_wrapper("config")(action="set", thresholds={})
+            assert cold_cfg["status"] == "identity_required"
+            assert cold_cfg["refused"] is True
+            assert cold_cfg["agent_signature"] == {"uuid": None}
+            assert config_spy.await_count == 0
+            assert identity_step._transport_identity_cache == {}
+
+            cold_out = await get_tool_wrapper("outcome_event")(
                 outcome_type="task_completed"
             )
-            assert sub_resp["status"] == "identity_required"
-            assert sub_resp["refused"] is True
-            assert spy_handler.await_count == 0
+            assert cold_out["status"] == "identity_required"
+            assert cold_out["refused"] is True
+            assert outcome_spy.await_count == 0
+            assert identity_step._transport_identity_cache == {}
 
-            # 2) Caller presenting its own explicit client_session_id -> PASSES
+            # 2) WARM sticky cache (as left by parent start_session): still REFUSED
+            identity_step.update_transport_binding(
+                "sticky:127.0.0.1:mcp111:shared-conn",
+                SIBLING_UUID,
+                "mcp:shared-conn",
+                "post_handler:onboard",
+                original_session_source="mcp_session_id",
+            )
+            warm_out = await get_tool_wrapper("outcome_event")(
+                outcome_type="task_completed"
+            )
+            assert warm_out["status"] == "identity_required"
+            assert warm_out["refused"] is True
+            assert outcome_spy.await_count == 0
+
+            # 3) Caller presenting its own explicit client_session_id -> PASSES
             proven_resp = await get_tool_wrapper("outcome_event")(
                 outcome_type="task_completed",
                 client_session_id="subagent-own-csid",
             )
             assert proven_resp["ok"] is True
-            assert spy_handler.await_count == 1
+            assert outcome_spy.await_count == 1
     finally:
         reset_session_signals(sig_tok)
 
@@ -1037,57 +1054,77 @@ async def test_refused_server_inferred_call_skips_pin_resolver_ttl_anchor_and_st
         assert pin_calls and all(refresh is False for _, refresh in pin_calls)
         refresh_ttl_spy.assert_not_awaited()
 
-        # Case D: REST use_tool wrapping a reject_no_exempt tool also passes
-        # refresh_pin_ttl=False during outer _inject_http_client_session
-        pin_calls.clear()
+        # Case D: REST use_tool wrapping a centralized-gate tool (both plain
+        # and kwargs-wrapped) passes refresh_pin_ttl=False during outer
+        # _inject_http_client_session
         from src.http_routes import access, tools
 
         req = SimpleNamespace(
             headers={"user-agent": "curl/8.7.1"},
             client=SimpleNamespace(host="127.0.0.1"),
         )
-        with (
-            patch.object(
-                access,
-                "_build_http_session_signals",
-                return_value=SessionSignals(
-                    transport="rest", ip_ua_fingerprint="127.0.0.1:fp9999"
-                ),
-            ),
-            patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_lookup_pin),
+        for wrapped_args in (
+            {"tool_name": "config", "arguments": {"action": "set"}},
+            {"kwargs": {"tool_name": "config", "arguments": {"action": "set"}}},
+            {"kwargs": {"tool_name": "record_progress_pulse", "arguments": {}}},
         ):
-            injected = await tools._inject_http_client_session(
-                req,
-                {"tool_name": "config", "arguments": {"action": "set"}},
-                tool_name="use_tool",
+            pin_calls.clear()
+            with (
+                patch.object(
+                    access,
+                    "_build_http_session_signals",
+                    return_value=SessionSignals(
+                        transport="rest", ip_ua_fingerprint="127.0.0.1:fp9999"
+                    ),
+                ),
+                patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_lookup_pin),
+            ):
+                injected = await tools._inject_http_client_session(
+                    req,
+                    dict(wrapped_args),
+                    tool_name="use_tool",
+                )
+            assert injected == "pinned-sid"
+            assert pin_calls and all(refresh is False for _, refresh in pin_calls), (
+                f"Expected refresh_ttl=False for {wrapped_args}, got {pin_calls}"
             )
-        assert injected == "pinned-sid"
-        assert pin_calls and all(refresh is False for _, refresh in pin_calls)
     finally:
         reset_session_signals(sig_tok)
 
 
 @pytest.mark.asyncio
-async def test_rest_handler_owned_and_resident_exempt_calls_keep_activity_refresh(
+async def test_reject_class_renewal_strictly_follows_admission_on_mcp_and_rest(
     monkeypatch, clean_proof_context
 ):
-    """REST parity with MCP: handler_owned calls (process_agent_update) AND
-    resident-exempt-eligible calls (record_progress_pulse) retain pin & session
-    renewal so exempt residents' steady traffic keeps bindings alive, while
-    unconditionally refused calls (config(set)) suppress renewal."""
+    """Admission-gated renewal on BOTH MCP and REST:
+    - handler_owned (process_agent_update): retains normal renewal.
+    - reject (record_progress_pulse) when agent IS substrate-exempt:
+      renews deferred pin TTL, resolver Redis/PG activity, anchor, and sticky.
+    - reject (record_progress_pulse) when agent is NOT exempt:
+      performs ZERO pin refresh, ZERO resolver refresh, ZERO anchor/sticky write.
+    - reject_no_exempt (config(set)): performs ZERO renewal regardless.
+    """
     from src.http_routes import access
-    from src.mcp_handlers.identity import session as id_session
+    from src.mcp_handlers import TOOL_HANDLERS
+    from src.mcp_handlers.identity import resolution, session as id_session
+    from src.mcp_handlers.middleware import identity_step
+    from src.mcp_handlers.response_base import success_response
+    from src.tool_registration import get_tool_wrapper
 
     monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
     signals = SessionSignals(transport="rest", ip_ua_fingerprint="127.0.0.1:fp7777")
+
+    pin_calls = []
+
+    async def _spy_pin(candidate, *, refresh_ttl=True):
+        pin_calls.append((candidate, refresh_ttl))
+        return "pinned-sid"
+
+    # --- REST checks ---
     touch_spy = AsyncMock()
     cache_spy = MagicMock()
+    deferred_refresh_spy = AsyncMock()
     resolve_calls = []
-    pin_refreshes = []
-
-    async def _spy_pin(_candidate, *, refresh_ttl=True):
-        pin_refreshes.append(refresh_ttl)
-        return "pinned-sid"
 
     async def _fake_resolve(session_key, **kwargs):
         resolve_calls.append(kwargs)
@@ -1101,10 +1138,13 @@ async def test_rest_handler_owned_and_resident_exempt_calls_keep_activity_refres
                 "src.mcp_handlers.identity.handlers.resolve_session_identity",
                 side_effect=_fake_resolve,
             ),
+            patch.object(
+                resolution, "refresh_resolved_session_activity", deferred_refresh_spy
+            ),
             patch.object(access, "_touch_http_session_activity", touch_spy),
             patch.object(access, "_cache_http_resolution", cache_spy),
         ):
-            # 1) handler_owned: process_agent_update retains renewal
+            # 1) handler_owned: process_agent_update retains direct renewal
             set_csid_transport_injected(True)
             await access._resolve_http_session_binding(
                 "process_agent_update", {"client_session_id": "pinned-sid"}, signals, None
@@ -1113,34 +1153,152 @@ async def test_rest_handler_owned_and_resident_exempt_calls_keep_activity_refres
             assert cache_spy.call_count == 1
             assert resolve_calls[-1].get("refresh_activity", True) is True
 
-            # 2) resident-exempt-eligible (reject): record_progress_pulse retains renewal
+            # 2) reject + NON-EXEMPT: ZERO renewal (pin never refreshed, no touch, no cache)
             touch_spy.reset_mock()
             cache_spy.reset_mock()
-            pin_refreshes.clear()
-            await access._resolve_http_session_binding(
-                "record_progress_pulse", {}, signals, None
-            )
-            assert touch_spy.await_count == 1
-            assert cache_spy.call_count == 1
-            assert resolve_calls[-1].get("refresh_activity", True) is True
-            assert pin_refreshes and all(r is True for r in pin_refreshes)
-
-            # 3) unconditionally refused (reject_no_exempt): config(set) suppresses renewal
-            touch_spy.reset_mock()
-            cache_spy.reset_mock()
-            pin_refreshes.clear()
-            await access._resolve_http_session_binding(
-                "config",
-                {"action": "set"},
-                signals,
-                None,
-            )
-            assert touch_spy.await_count == 0
-            assert cache_spy.call_count == 0
+            deferred_refresh_spy.reset_mock()
+            pin_calls.clear()
+            with patch(
+                "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
+                AsyncMock(return_value=False),
+            ):
+                await access._resolve_http_session_binding(
+                    "record_progress_pulse", {}, signals, None
+                )
+            assert pin_calls and all(r is False for _, r in pin_calls)
             assert resolve_calls[-1].get("refresh_activity") is False
-            assert pin_refreshes and all(r is False for r in pin_refreshes)
+            deferred_refresh_spy.assert_not_awaited()
+            touch_spy.assert_not_awaited()
+            cache_spy.assert_not_called()
+
+            # 3) reject + EXEMPT resident: deferred pin + resolver + sticky + PG ALL renewed!
+            touch_spy.reset_mock()
+            cache_spy.reset_mock()
+            deferred_refresh_spy.reset_mock()
+            pin_calls.clear()
+            with patch(
+                "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
+                AsyncMock(return_value=True),
+            ):
+                await access._resolve_http_session_binding(
+                    "record_progress_pulse", {}, signals, None
+                )
+            # Initial lookup had refresh_ttl=False; post-admission renewal had refresh_ttl=True
+            assert any(r is False for _, r in pin_calls)
+            assert any(r is True for _, r in pin_calls)
+            assert resolve_calls[-1].get("refresh_activity") is False
+            deferred_refresh_spy.assert_awaited_once()
+            touch_spy.assert_awaited_once()
+            cache_spy.assert_called_once()
+
+            # 4) reject_no_exempt: ZERO renewal even if agent is substrate-exempt
+            touch_spy.reset_mock()
+            cache_spy.reset_mock()
+            deferred_refresh_spy.reset_mock()
+            pin_calls.clear()
+            with patch(
+                "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
+                AsyncMock(return_value=True),
+            ):
+                await access._resolve_http_session_binding(
+                    "config", {"action": "set"}, signals, None
+                )
+            assert pin_calls and all(r is False for _, r in pin_calls)
+            deferred_refresh_spy.assert_not_awaited()
+            touch_spy.assert_not_awaited()
+            cache_spy.assert_not_called()
     finally:
         reset_session_context(ctx_tok)
+
+    # --- MCP check: reject-class outcome_event non-exempt vs exempt ---
+    identity_step._transport_identity_cache.clear()
+    pulse_spy = AsyncMock(return_value=success_response({"ok": True}))
+    monkeypatch.setitem(TOOL_HANDLERS, "outcome_event", pulse_spy)
+    fake_db = MagicMock()
+    fake_db.update_session_activity = AsyncMock()
+    anchor_spy = MagicMock()
+    sticky_spy = MagicMock()
+    sig_tok = set_session_signals(signals)
+    try:
+        # Non-exempt -> refused with ZERO renewal
+        pin_calls.clear()
+        deferred_refresh_spy.reset_mock()
+        with (
+            patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_pin),
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": SIBLING_UUID,
+                        "persisted": True,
+                        "created": False,
+                        "source": "redis",
+                    }
+                ),
+            ),
+            patch.object(
+                resolution, "refresh_resolved_session_activity", deferred_refresh_spy
+            ),
+            patch(
+                "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
+                AsyncMock(return_value=False),
+            ),
+            patch("src.db.get_db", return_value=fake_db),
+            patch.object(identity_step, "_anchor_resolved_identity", anchor_spy),
+            patch.object(identity_step, "update_transport_binding", sticky_spy),
+            patch("src.tool_registration.record_tool_usage"),
+        ):
+            refused_mcp = await get_tool_wrapper("outcome_event")(
+                outcome_type="task_completed"
+            )
+        assert refused_mcp["status"] == "identity_required"
+        assert pulse_spy.await_count == 0
+        assert pin_calls and all(r is False for _, r in pin_calls)
+        deferred_refresh_spy.assert_not_awaited()
+        fake_db.update_session_activity.assert_not_awaited()
+        anchor_spy.assert_not_called()
+        sticky_spy.assert_not_called()
+
+        # Exempt resident -> admitted AND pin + resolver + PG + anchor + sticky ALL renewed!
+        pin_calls.clear()
+        deferred_refresh_spy.reset_mock()
+        with (
+            patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_pin),
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": SIBLING_UUID,
+                        "persisted": True,
+                        "created": False,
+                        "source": "redis",
+                    }
+                ),
+            ),
+            patch.object(
+                resolution, "refresh_resolved_session_activity", deferred_refresh_spy
+            ),
+            patch(
+                "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
+                AsyncMock(return_value=True),
+            ),
+            patch("src.db.get_db", return_value=fake_db),
+            patch.object(identity_step, "_anchor_resolved_identity", anchor_spy),
+            patch.object(identity_step, "update_transport_binding", sticky_spy),
+            patch("src.tool_registration.record_tool_usage"),
+        ):
+            admitted_mcp = await get_tool_wrapper("outcome_event")(
+                outcome_type="task_completed"
+            )
+        assert admitted_mcp["ok"] is True
+        assert pulse_spy.await_count == 1
+        assert any(r is True for _, r in pin_calls)
+        deferred_refresh_spy.assert_awaited_once()
+        fake_db.update_session_activity.assert_awaited_once()
+        anchor_spy.assert_called_once()
+        sticky_spy.assert_called_once()
+    finally:
+        reset_session_signals(sig_tok)
 
 
 # ---------------------------------------------------------------------------

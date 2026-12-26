@@ -855,6 +855,16 @@ def bind_destination_refusal(
     return None
 
 
+async def refresh_onboard_pin_ttl(candidate: str) -> None:
+    """Renew an onboard pin's sliding TTL after an exempt call is admitted."""
+    if not candidate:
+        return
+    try:
+        await lookup_onboard_pin(candidate, refresh_ttl=True)
+    except Exception:
+        pass
+
+
 async def derive_session_key(
     signals: "Optional[SessionSignals]" = None,
     arguments: Optional[Dict[str, Any]] = None,
@@ -1207,6 +1217,9 @@ async def _derive_session_key_impl(
                 _mark("pinned_onboard_session")
                 if stamp:
                     _mark_pin_scope(candidate, signals.oauth_client_id, hint, model, signals.user_agent)
+                    if not refresh_pin_ttl:
+                        from ..context import set_deferred_pin_refresh_candidate
+                        set_deferred_pin_refresh_candidate(candidate)
                 return pinned
         _mark("oauth_client_id")
         return signals.oauth_client_id
@@ -1243,6 +1256,9 @@ async def _derive_session_key_impl(
                     _mark("pinned_onboard_session")
                     if stamp:
                         _mark_pin_scope(candidate, base_fp, hint, model, signals.user_agent)
+                        if not refresh_pin_ttl:
+                            from ..context import set_deferred_pin_refresh_candidate
+                            set_deferred_pin_refresh_candidate(candidate)
                     # S13: emit passive observation event distinct from the
                     # active-alert identity_hijack_suspected. Caller may still
                     # have proof signals; this fires regardless to build the

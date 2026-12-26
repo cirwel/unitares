@@ -1036,6 +1036,40 @@ async def _refresh_session_ttl(session_key: str) -> None:
         pass
 
 
+async def refresh_resolved_session_activity(
+    session_key: str,
+    *,
+    agent_uuid: str,
+    display_agent_id: Optional[str] = None,
+    from_postgres: bool = False,
+) -> None:
+    """Apply deferred resolver-level Redis/PG renewal once an exempt call is admitted.
+
+    Used when ``resolve_session_identity(..., refresh_activity=False)`` ran
+    ahead of the resident-exemption check so refused calls never prolong
+    inferred sessions while admitted exempt residents keep full sliding TTLs.
+    """
+    try:
+        if from_postgres:
+            await _cache_session(
+                session_key,
+                agent_uuid,
+                display_agent_id=display_agent_id,
+            )
+        else:
+            await _refresh_session_ttl(session_key)
+    except Exception:
+        pass
+    if from_postgres:
+        try:
+            db = get_db()
+            if hasattr(db, "init"):
+                await db.init()
+            await db.update_session_activity(session_key)
+        except Exception:
+            pass
+
+
 async def _decode_stored_identity(
     stored_id: str, display_agent_id: Optional[str] = None
 ) -> tuple[str, str]:

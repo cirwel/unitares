@@ -478,6 +478,29 @@ def get_pin_match_scope() -> Optional[str]:
     return _pin_match_scope.get()
 
 
+# Candidate key for an onboard pin matched while ``refresh_pin_ttl=False`` so
+# an admitted resident-exempt call can renew the pin AFTER the exemption check
+# succeeds, while refused calls never extend the pin's sliding TTL.
+_deferred_pin_refresh_candidate: ContextVar[Optional[str]] = ContextVar(
+    'deferred_pin_refresh_candidate', default=None
+)
+
+
+def set_deferred_pin_refresh_candidate(candidate: Optional[str]) -> object:
+    """Record a matched pin candidate whose TTL refresh was deferred."""
+    return _deferred_pin_refresh_candidate.set(candidate)
+
+
+def reset_deferred_pin_refresh_candidate(token: object) -> None:
+    """Restore the deferred pin refresh candidate."""
+    _deferred_pin_refresh_candidate.reset(token)
+
+
+def get_deferred_pin_refresh_candidate() -> Optional[str]:
+    """Return the deferred pin candidate key, if any."""
+    return _deferred_pin_refresh_candidate.get()
+
+
 # Shadow pin lookup observation. Set by derive_session_key after-hook when a
 # non-pin path won despite an IP/UA fingerprint signal being present — answers
 # "would the pin have hit if we'd looked it up?" without changing resolution

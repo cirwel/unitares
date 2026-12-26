@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-26T07:20:01Z",
+  "verified_at": "2026-12-26T07:25:58Z",
   "verified_date": "2026-12-26",
-  "verifier": "gemini-4-neon-xhigh re-verified strict refusal no-handler-execution, reject_no_exempt pin and resolver TTL suppression across IP/UA and OAuth, exempt-resident renewal preservation, and PATH 2.75 caller-proof claims against identity_step.py and session.py",
+  "verifier": "gemini-4-neon-xhigh re-verified strict refusal no-handler-execution, cold and warm Mcp-Session-Id consistency on centralized gate, admission-gated renewal across IP/UA and OAuth pins, and PATH 2.75 caller-proof claims against identity_step.py and session.py",
   "source_digests": {
     "unitares/commands/closeout.md": "0055db80330890ec",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "3fa7fe00b64234c8",
@@ -26,7 +26,7 @@
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/lifecycle/self_recovery.py": "651e0542974372ec",
     "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
-    "unitares/src/mcp_handlers/middleware/identity_step.py": "0ef32c3922386ca5",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "bde11899c94b0e39",
     "unitares/src/mcp_handlers/support/agent_auth.py": "0e05c6f5d89fc7b3",
     "unitares/src/mcp_handlers/support/pause_ttl.py": "0b985c1dc11abdc4",
     "unitares/src/mcp_handlers/tool_stability.py": "75119fe183b94386",

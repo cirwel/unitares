@@ -1018,36 +1018,66 @@ def _resolve_effective_inferred_call(
     )
 
 
-def is_unconditionally_refused_inferred_call(
+def is_unproven_for_centralized_gate() -> bool:
+    """True when the current request lacks per-process caller proof for the
+    centralized strict gate.
+
+    Covers both ``proof_origin == "server_inferred"`` (fingerprint, pin,
+    injected CSID, sticky cache, bare OAuth client) AND connection-scoped
+    ``session_resolution_source == "mcp_session_id"`` (shared across subagents
+    on one MCP connection) so admission is consistent across cold and warm
+    sticky-cache states.
+    """
+    from src.mcp_handlers.context import (
+        get_session_proof_origin,
+        get_session_resolution_source,
+    )
+
+    if get_session_proof_origin() == "server_inferred":
+        return True
+    return get_session_resolution_source() == "mcp_session_id"
+
+
+def centralized_inferred_gate_policy(
     tool_name: str,
     arguments: dict | None,
     *,
     _depth: int = 0,
-) -> bool:
-    """True when ``(tool_name, arguments)`` is guaranteed to be refused on a
-    ``server_inferred`` binding under strict mode (``policy_class ==
-    "reject_no_exempt"``).
+) -> str | None:
+    """Return the centralized gate policy class (``"reject_no_exempt"`` or
+    ``"reject"``) for ``(tool_name, arguments)``, or ``None`` if the call is
+    ``pre_onboard`` or ``handler_owned``.
 
-    Unwraps ``use_tool(tool_name=..., arguments=...)`` so outer pin lookups on
-    gateway calls targeting a ``reject_no_exempt`` tool also suppress pin TTL
-    refresh. Returns ``False`` for ``pre_onboard``, ``handler_owned``, and
-    resident-exempt-eligible ``reject`` calls so accepted exempt resident
-    traffic (e.g. ``record_progress_pulse``, ``outcome_event``) retains normal
-    pin and session renewal.
+    Unwraps ``use_tool(tool_name=..., arguments=...)`` across all ``kwargs``
+    depths (matching REST pre-dispatch) so wrapped gateway calls targeting a
+    centralized-gate tool suppress pin TTL refresh until admission succeeds.
     """
     if tool_name == "use_tool" and isinstance(arguments, dict) and _depth < 2:
-        target_name = arguments.get("tool_name")
-        target_args = arguments.get("arguments")
-        if isinstance(target_name, str) and (
-            target_args is None or isinstance(target_args, dict)
-        ):
-            return is_unconditionally_refused_inferred_call(
-                target_name, target_args, _depth=_depth + 1
-            )
+        from src.mcp_handlers.middleware.params_step import unwrapped_views
+
+        strictest: str | None = None
+        for view in unwrapped_views(arguments):
+            if not isinstance(view, dict):
+                continue
+            target_name = view.get("tool_name")
+            target_args = view.get("arguments")
+            if isinstance(target_name, str) and (
+                target_args is None or isinstance(target_args, dict)
+            ):
+                cand = centralized_inferred_gate_policy(
+                    target_name, target_args, _depth=_depth + 1
+                )
+                if cand is not None and (
+                    strictest is None
+                    or _POLICY_SEVERITY[cand] > _POLICY_SEVERITY[strictest]
+                ):
+                    strictest = cand
+        return strictest
+
     resolved = _resolve_effective_inferred_call(tool_name, arguments)
-    if resolved is None:
-        return False
-    return resolved[4] == "reject_no_exempt"
+    if resolved is None or resolved[4] == "handler_owned":
+        return None
+    return resolved[4]
 
 
 async def inferred_binding_gate_refusal(
@@ -1057,14 +1087,14 @@ async def inferred_binding_gate_refusal(
     bound_agent_id: str | None,
     transport_surface: str,
 ) -> dict | None:
-    """Centralized strict-identity refusal for server-inferred bindings.
+    """Centralized strict-identity refusal for unproven bindings.
 
     Returns a single-sourced typed refusal payload when:
       1. ``STRICT_IDENTITY_REQUIRED`` is active,
       2. a binding exists (``bound_agent_id`` is truthy),
-      3. ``get_session_proof_origin() == "server_inferred"`` (conservative:
-         ``None``/unknown origins pass so unit tests and paths without
-         derivation are unaffected),
+      3. ``is_unproven_for_centralized_gate()`` holds (``proof_origin ==
+         "server_inferred"`` or connection-scoped ``session_resolution_source
+         == "mcp_session_id"``; ``None``/unknown origins pass conservatively),
       4. the call is not ``pre_onboard`` at any unwrapped ``kwargs`` depth,
       5. the canonical call's policy class is ``reject_no_exempt``, or
          ``reject`` and ``await is_exempt_from_caller_proof(bound_agent_id)``
@@ -1081,10 +1111,10 @@ async def inferred_binding_gate_refusal(
         get_session_resolution_source,
     )
 
-    proof_origin = get_session_proof_origin()
-    if proof_origin != "server_inferred":
+    if not is_unproven_for_centralized_gate():
         return None
 
+    proof_origin = get_session_proof_origin()
     resolved = _resolve_effective_inferred_call(tool_name, arguments)
     if resolved is None:
         return None
@@ -1113,11 +1143,14 @@ async def inferred_binding_gate_refusal(
     ):
         session_source = injected_source
 
+    effective_proof_origin = (
+        proof_origin if proof_origin == "server_inferred" else "server_inferred"
+    )
     from src.services.identity_payloads import identity_assurance_from_source
 
     identity_assurance = identity_assurance_from_source(
         session_source or "server_inferred",
-        proof_origin="server_inferred",
+        proof_origin=effective_proof_origin,
     )
 
     call_op = resolve_call_operation(tool_name, effective_view)
@@ -1149,7 +1182,11 @@ async def inferred_binding_gate_refusal(
     surface_context = {
         "transport_surface": transport_surface,
         "session_resolution_source": session_source,
-        "proof_origin": proof_origin,
+        "proof_origin": (
+            "connection_scoped"
+            if session_source == "mcp_session_id" and proof_origin != "server_inferred"
+            else effective_proof_origin
+        ),
         "policy_class": policy_class,
         "lifecycle_automation": "not_confirmed",
     }
