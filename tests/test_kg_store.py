@@ -361,6 +361,25 @@ class TestStoreKnowledgeGraph:
         assert discovery.type == "note"
 
     @pytest.mark.asyncio
+    async def test_store_defaults_null_discovery_type_to_note(
+        self, patch_common, registered_agent
+    ):
+        """A present discovery_type=None is the same as omitting the field."""
+        mock_mcp_server, mock_graph = patch_common
+        from src.mcp_handlers.knowledge.handlers import handle_store_knowledge_graph
+
+        result = await handle_store_knowledge_graph({
+            "agent_id": registered_agent,
+            "summary": "Quick note about something",
+            "discovery_type": None,
+        })
+
+        data = parse_result(result)
+        assert data["success"] is True
+        discovery = mock_graph.add_discovery.call_args[0][0]
+        assert discovery.type == "note"
+
+    @pytest.mark.asyncio
     async def test_store_accepts_bug_alias(self, patch_common, registered_agent):
         """Shorthand discovery_type='bug' normalizes to bug_found."""
         mock_mcp_server, mock_graph = patch_common
@@ -646,6 +665,8 @@ class TestStoreKnowledgeGraph:
 
         data = parse_result(result)
         assert data["success"] is False
+        assert "invalid discovery_type" in data["error"].lower()
+        assert "invalid_type_xyz" in data["error"]
 
     @pytest.mark.asyncio
     async def test_store_with_param_aliases(self, patch_common, registered_agent):
