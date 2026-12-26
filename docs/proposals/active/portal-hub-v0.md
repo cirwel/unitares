@@ -1,6 +1,6 @@
 # Portal hub v0: start, resume and talk to any vendor's sessions from one app
 
-**Status:** Draft (2026-10-26), design only. This document answers the operator's hub direction of 2026-10-26 (KG `2026-10-26T04:55:07.374033+00:00`). It builds on the portal direction of 2026-10-23 (KG `2026-10-23T11:39:51.328628+00:00`) and on [`portal-live-timeline-v0.md`](portal-live-timeline-v0.md), whose §6 M5 anticipated a rename to "the portal" once a third pane arrived. The hub is that third pane. Every step that writes is operator-reserved (§8). Merging this document authorises none of them.
+**Status:** Built (partial): `elixir/portal`, migration 079 and the sign-in handoff are shipped; the design is dated 2026-10-26. This document answers the operator's hub direction of 2026-10-26 (KG `2026-10-26T04:55:07.374033+00:00`). It builds on the portal direction of 2026-10-23 (KG `2026-10-23T11:39:51.328628+00:00`) and on [`portal-live-timeline-v0.md`](portal-live-timeline-v0.md), whose §6 M5 anticipated a rename to "the portal" once a third pane arrived. The hub is that third pane. Every step that writes is operator-reserved (§8). This document authorises none of them.
 
 ## 1. Problem and goal
 

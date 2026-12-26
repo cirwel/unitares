@@ -219,6 +219,7 @@ ordinary install does not need them.
 | `UNITARES_EMBEDDED_DATABASE` | `''` | True when src/local_install.py started this server on its own database | src/db/postgres_backend.py |
 | `UNITARES_EMBEDDING_DEVICE` | `''` | read by _load_model() | src/embeddings.py |
 | `UNITARES_ENABLE_AUTO_AGENT_ARCHIVAL` | `''` | Return whether automated agent archival may mutate lifecycle state | src/agent_lifecycle.py |
+| `UNITARES_EXPIRED_TOKENS` | `'log'` | ``UNITARES_EXPIRED_TOKENS``: ``log`` (default) or ``refuse`` | src/mcp_handlers/identity/session.py |
 | `UNITARES_FINDINGS_AGENT_TOKEN` | `''` | Optional per-agent findings-scoped bearer for POST /api/findings; falls back to HTTP/MCP env tokens when unset. | agents/common/findings.py |
 | `UNITARES_FINDINGS_URL` | `'http://localhost:8767/api/findings'` | — | agents/common/findings.py |
 | `UNITARES_FIRST_RUN` | `None (no reader fallback)` | Identity resolution: UUID lookup | agents/sdk/src/unitares_sdk/agent.py |
@@ -280,6 +281,7 @@ ordinary install does not need them.
 | `UNITARES_SERVER_PID_FILE` | `'.mcp_server.pid'` | Resolve the server PID/lock path or use the repo-local data path | src/process_management.py |
 | `UNITARES_SESSION_FINGERPRINT_CHECK` | varies: `'log'` (config/governance_config.py:1696); `SESSION_FINGERPRINT_CHECK_MODE` (config/governance_config.py:1707) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_SESSION_MIRROR_APPLY` | `''` | Whether the resolver READS the PostgreSQL session mirror as a source of truth (UNITARES_SESSION_MIRROR_APPLY) | config/governance_config.py |
+| `UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT` | `'0'` | Return True when a caller-stated confidence is kept out of the estimator | src/confidence.py |
 | `UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN` | varies: `''` (src/local_install.py); `None (no reader fallback)` (src/mcp_server_std.py) | For joining a server that asks for a token, as the stdio bridge does. | src/local_install.py, src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_HTTP_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_SSE_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |

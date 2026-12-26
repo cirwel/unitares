@@ -1826,3 +1826,131 @@ def test_the_server_reads_floor_names_as_the_reviewer_does():
     from src.mcp_handlers.dialectic.handlers import _REVIEWER_FLOOR_NAMES
 
     assert _REVIEWER_FLOOR_NAMES == FLOOR_NAMES
+
+
+# --- the llm path (automatic recovery of a paused agent) follows the list rule ---
+
+
+async def _run_llm_path(recommendation: str = "RESUME"):
+    """Drive handle_llm_assisted_dialectic with the local model's verdict fixed.
+    Returns the response, the facilitation mock and the terminal-write mock."""
+    import contextlib
+
+    from src.mcp_handlers.dialectic.handlers import handle_llm_assisted_dialectic
+
+    server = MagicMock()
+    server.agent_metadata = {"agent-paused": MagicMock(status="active")}
+    server.monitors = {}
+    facilitation = AsyncMock(return_value=True)
+    resolve = AsyncMock(return_value=False)
+    append = AsyncMock(side_effect=successful_dialectic_message_append)
+    graph = MagicMock()
+    graph.add_discovery = AsyncMock()
+    verdict = {
+        "success": True,
+        "recommendation": recommendation,
+        "antithesis": _antithesis("refine"),
+        "synthesis": _synthesis(recommendation),
+    }
+    with contextlib.ExitStack() as stack:
+        for p in (
+            _patch_dialectic("mcp_server", server),
+            _patch_dialectic("require_registered_agent", return_value=("agent-paused", None)),
+            _patch_dialectic("resolve_agent_uuid", return_value="agent-paused"),
+            patch(f"{LLM}.local_endpoint_refusal", return_value=None),
+            patch(f"{LLM}.is_llm_available", new=AsyncMock(return_value=True)),
+            patch(f"{LLM}.run_full_dialectic", new=AsyncMock(return_value=verdict)),
+            _patch_dialectic("pg_create_session", new=AsyncMock()),
+            _patch_dialectic("pg_add_message", new=append),
+            _patch_dialectic("pg_update_phase", new=AsyncMock()),
+            _patch_dialectic("pg_mark_awaiting_facilitation", new=facilitation),
+            _patch_dialectic("pg_resolve_session", new=resolve),
+            _patch_dialectic("_emit_dialectic_event", new=AsyncMock()),
+            patch("src.knowledge_graph.get_knowledge_graph", new=AsyncMock(return_value=graph)),
+        ):
+            stack.enter_context(p)
+        response = await handle_llm_assisted_dialectic({
+            "agent_id": "agent-paused",
+            "root_cause": "Repeated a failing edit",
+            "proposed_conditions": ["Re-read before retrying"],
+        })
+    return parse_result(response), facilitation, resolve, append
+
+
+@pytest.fixture(autouse=True)
+def _no_reviewer_hosts(monkeypatch):
+    """Every test here starts with no host list, whatever the shell has set."""
+    from src import inference_config
+
+    for name in (inference_config.HOSTS_FILE_ENV, "UNITARES_DIALECTIC_REVIEWER_HOSTS",
+                 "UNITARES_DIALECTIC_REVIEWER_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    inference_config._cache.update(key=None, result=None)
+    yield
+    inference_config._cache.update(key=None, result=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_name,value", [
+    ("UNITARES_DIALECTIC_REVIEWER_HOST", "codex"),
+    ("UNITARES_DIALECTIC_REVIEWER_HOSTS", "codex,claude"),
+])
+async def test_llm_path_withholds_a_local_approval_when_hosts_are_listed(
+    _no_reviewer_hosts, monkeypatch, env_name, value
+):
+    monkeypatch.setenv(env_name, value)
+    data, facilitation, resolve, append = await _run_llm_path("RESUME")
+
+    assert data["resolved"] is False
+    assert data["awaiting_facilitation"] is True
+    assert data["approval_withheld"] == {"reason": "reviewer_hosts_listed", "detail": value}
+    resolve.assert_not_awaited()
+    facilitation.assert_awaited_once()
+    synthesis = [c.kwargs for c in append.await_args_list if c.kwargs.get("message_type") == "synthesis"]
+    assert [m["agrees"] for m in synthesis] == [False]
+    assert "withheld" in synthesis[0]["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_llm_path_withholds_when_the_host_list_cannot_be_resolved(
+    _no_reviewer_hosts, monkeypatch, tmp_path
+):
+    from src import inference_config
+
+    bad = tmp_path / "inference.yaml"
+    bad.write_text("version: 1\njobs:\n  summarize: { prefer: [ollama:local] }\n")
+    bad.chmod(0o600)
+    monkeypatch.setenv(inference_config.HOSTS_FILE_ENV, str(bad))
+    data, _facilitation, resolve, append = await _run_llm_path("RESUME")
+
+    assert data["resolved"] is False
+    assert data["approval_withheld"]["reason"] == "reviewer_hosts_unresolved"
+    synthesis = [c.kwargs for c in append.await_args_list if c.kwargs.get("message_type") == "synthesis"]
+    assert "could not be resolved" in synthesis[0]["reasoning"]
+    assert "hosts are configured" not in synthesis[0]["reasoning"]
+    resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_llm_path_keeps_a_local_objection_when_hosts_are_listed(
+    _no_reviewer_hosts, monkeypatch
+):
+    """The local model may still object; nothing is reported as withheld."""
+    monkeypatch.setenv("UNITARES_DIALECTIC_REVIEWER_HOSTS", "codex")
+    data, facilitation, resolve, append = await _run_llm_path("ESCALATE")
+
+    assert data["awaiting_facilitation"] is True
+    assert "approval_withheld" not in data
+    resolve.assert_not_awaited()
+    synthesis = [c.kwargs for c in append.await_args_list if c.kwargs.get("message_type") == "synthesis"]
+    assert "withheld" not in synthesis[0]["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_llm_path_still_approves_with_no_list(_no_reviewer_hosts):
+    """No list: the local model is the reviewer, and the approval reaches the
+    terminal write (refused here by the mock, which is what proves it tried)."""
+    data, _facilitation, resolve, _append = await _run_llm_path("RESUME")
+
+    resolve.assert_awaited()
+    assert data["error_code"] == "SESSION_RESOLUTION_WRITE_REFUSED"

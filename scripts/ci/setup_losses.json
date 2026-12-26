@@ -1,0 +1,32 @@
+{
+  "full": {},
+  "no-redis": {},
+  "no-lease-plane": {},
+  "no-age": {
+    "the dashboard links agents whose findings share tags": "Reads the AGE graph. The findings, their tags, replies and replacements are all kept.",
+    "the knowledge overview counts links": "Counts edges in the AGE graph."
+  },
+  "minimal-core": {
+    "a check-in gets scores": "Scoring is turned off on purpose. Check-ins are still recorded.",
+    "calibration and the other score tools answer": "They read scores, so they answer ASSESSOR_DISABLED. The background tasks that read scores, stuck-agent recovery among them, do not start either.",
+    "a result is matched to a prediction from before a restart": "Without scoring, predictions are kept in process memory only. The result is still recorded."
+  },
+  "minimal-floor": {
+    "a check-in gets scores": "Scoring is turned off on purpose. Check-ins are still recorded.",
+    "calibration and the other score tools answer": "They read scores, so they answer ASSESSOR_DISABLED. The background tasks that read scores, stuck-agent recovery among them, do not start either.",
+    "a result is matched to a prediction from before a restart": "Without scoring, predictions are kept in process memory only. The result is still recorded.",
+    "the dashboard links agents whose findings share tags": "Reads the AGE graph. The findings, their tags, replies and replacements are all kept.",
+    "the knowledge overview counts links": "Counts edges in the AGE graph."
+  },
+  "uvx": {
+    "the dashboard links agents whose findings share tags": "Reads the AGE graph. The findings, their tags, replies and replacements are all kept.",
+    "the knowledge overview counts links": "Counts edges in the AGE graph."
+  },
+  "uvx-no-scores": {
+    "a check-in gets scores": "Scoring is turned off on purpose. Check-ins are still recorded.",
+    "calibration and the other score tools answer": "They read scores, so they answer ASSESSOR_DISABLED. The background tasks that read scores, stuck-agent recovery among them, do not start either.",
+    "a result is matched to a prediction from before a restart": "Without scoring, predictions are kept in process memory only. The result is still recorded.",
+    "the dashboard links agents whose findings share tags": "Reads the AGE graph. The findings, their tags, replies and replacements are all kept.",
+    "the knowledge overview counts links": "Counts edges in the AGE graph."
+  }
+}

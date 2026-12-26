@@ -748,18 +748,32 @@ class TestProcessUpdate:
         result = monitor.process_update({'response_text': ''})
         assert 'status' in result
 
-    def test_explicit_confidence(self, monitor):
+    def test_explicit_confidence(self, monitor, monkeypatch):
         """Explicitly provided confidence should be passed through uncapped."""
+        monkeypatch.delenv("UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT", raising=False)
         agent_state = {'response_text': "Test.", 'complexity': 0.5}
         result = monitor.process_update(agent_state, confidence=0.9)
         assert 'confidence' in result['metrics']
         assert result['metrics']['confidence'] == 0.9  # Passed through, not capped
 
-    def test_low_confidence(self, monitor):
+    def test_low_confidence(self, monitor, monkeypatch):
         """Low confidence should be passed through."""
+        monkeypatch.delenv("UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT", raising=False)
         agent_state = {'response_text': "Test.", 'complexity': 0.5}
         result = monitor.process_update(agent_state, confidence=0.1)
         assert result['metrics']['confidence'] == 0.1  # Passed through
+
+    @pytest.mark.parametrize("stated", [0.1, 0.9])
+    def test_stated_confidence_is_not_the_estimators_with_the_switch_on(self, monitor, monkeypatch, stated):
+        """UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT=1: the estimator keeps its
+        derived confidence and the result says one was stated."""
+        monkeypatch.setenv("UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT", "1")
+        agent_state = {'response_text': "Test.", 'complexity': 0.5}
+        result = monitor.process_update(agent_state, confidence=stated)
+        assert result['metrics']['confidence'] != stated
+        reliability = result['confidence_reliability']
+        assert reliability['source'] != 'external'
+        assert reliability['stated_confidence_reported'] is True
 
     def test_hck_metrics_present(self, monitor):
         """HCK v3.0 metrics should be in result."""

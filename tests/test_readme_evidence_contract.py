@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text()
+PYPI_README = (ROOT / "unitares" / "README.md").read_text()
 PRODUCT_DEFINITION = (ROOT / "docs" / "PRODUCT_DEFINITION.md").read_text()
 EVIDENCE = (ROOT / "docs" / "EVIDENCE_AND_LIMITS.md").read_text()
 NORMALIZED_EVIDENCE = " ".join(EVIDENCE.split())
@@ -32,10 +33,13 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
     install = README.split("## Install\n", 1)[1].split("\n## ", 1)[0]
     blocks = [part.split("```", 1)[0].strip() for part in install.split("```bash\n")[1:]]
     assert blocks == [
+        "uvx unitares",
+        "agy mcp add unitares -- uvx unitares",
         "claude mcp add unitares -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
-        "uvx unitares",
     ]
+    pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
+    assert pypi_blocks == blocks
     assert "## Try it" not in README
 
 
