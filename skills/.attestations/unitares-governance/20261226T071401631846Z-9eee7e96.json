@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-12-26T07:06:26Z",
+  "verified_at": "2026-12-26T07:14:01Z",
   "verified_date": "2026-12-26",
-  "verifier": "gemini-4-neon-xhigh re-verified strict refusal no-handler-execution, operator-token parity, Mcp-Session-Id sticky consistency, and PATH 2.75 caller-proof claims against identity_step.py",
+  "verifier": "gemini-4-neon-xhigh re-verified strict refusal no-handler-execution, operator-token required-only parity, sticky subagent refusal, resolver TTL suppression, and PATH 2.75 caller-proof claims against identity_step.py and session.py",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "77504d4e57878981",
     "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
@@ -17,11 +17,11 @@
     "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
     "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
     "unitares/src/mcp_handlers/identity/handlers.py": "7b68eb0f7f04ba1e",
-    "unitares/src/mcp_handlers/identity/session.py": "7e4f44db4432df88",
+    "unitares/src/mcp_handlers/identity/session.py": "6475ecc3cfbbabc4",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "79356bb30d072c8b",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
-    "unitares/src/mcp_handlers/middleware/identity_step.py": "ab0fd465fd27ff38",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "50cbc6b4a339a1da",
     "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
     "unitares/src/mcp_handlers/tool_stability.py": "75119fe183b94386",
     "unitares/src/monitor_metrics.py": "2f76ac1a4ac2f300",
@@ -30,6 +30,9 @@
   },
   "skill_digest": "29ef434e827012da",
   "superseded_digests": {
+    "unitares/src/mcp_handlers/identity/session.py": [
+      "7e4f44db4432df88"
+    ],
     "unitares/src/mcp_handlers/middleware/identity_step.py": [
       "4a081dee9188c2e6"
     ]

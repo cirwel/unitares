@@ -1155,6 +1155,8 @@ async def resolve_session_identity(
 
     onboard_origin_basis: Optional[OnboardOriginBasis] = None,
 
+    refresh_activity: bool = True,
+
 ) -> Dict[str, Any]:
 
     """
@@ -1366,7 +1368,8 @@ async def resolve_session_identity(
         if _kind == "keyed" and resume and _keyed_uuid:
             # Sliding TTL, as on a PATH 1 hit: the binding keeps its recorded
             # fingerprint, which the strict check above compares against.
-            await _refresh_session_ttl(session_key)
+            if refresh_activity:
+                await _refresh_session_ttl(session_key)
             _keyed_status = await _get_agent_status(_keyed_uuid)
             return _resumed_identity_result(
                 agent_id=await _get_agent_id_from_metadata(_keyed_uuid) or _keyed_uuid,
@@ -1506,7 +1509,8 @@ async def resolve_session_identity(
                             traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "redis")
 
                             # SLIDING TTL: Refresh Redis expiry on every hit (v2.5.5)
-                            await _refresh_session_ttl(session_key)
+                            if refresh_activity:
+                                await _refresh_session_ttl(session_key)
 
 
 
@@ -1610,26 +1614,19 @@ async def resolve_session_identity(
                 # Soft trajectory verification (v2.8)
                 traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "postgres")
 
-                # Warm Redis cache for next time (cache UUID + display agent_id)
+                if refresh_activity:
+                    # Warm Redis cache for next time (cache UUID + display agent_id)
+                    # This also resets the TTL to 24h (sliding window)
+                    await _cache_session(
+                        session_key, agent_uuid, display_agent_id=agent_id,
+                        trajectory_required=traj_result.get("checked", False),
+                    )
 
-                # This also resets the TTL to 24h (sliding window)
-
-                await _cache_session(
-                    session_key, agent_uuid, display_agent_id=agent_id,
-                    trajectory_required=traj_result.get("checked", False),
-                )
-
-
-
-                # Update DB last_active (non-blocking best effort)
-
-                try:
-
-                    await db.update_session_activity(session_key)
-
-                except Exception:
-
-                    pass
+                    # Update DB last_active (non-blocking best effort)
+                    try:
+                        await db.update_session_activity(session_key)
+                    except Exception:
+                        pass
 
 
 

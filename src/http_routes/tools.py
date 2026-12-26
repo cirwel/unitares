@@ -208,7 +208,9 @@ async def http_list_tools(request):
         }, status_code=500)
 
 
-async def _inject_http_client_session(request, arguments: dict) -> str | None:
+async def _inject_http_client_session(
+    request, arguments: dict, tool_name: str | None = None
+) -> str | None:
     from src.mcp_handlers.context import (
         get_session_resolution_source,
         set_csid_injected_source,
@@ -224,7 +226,26 @@ async def _inject_http_client_session(request, arguments: dict) -> str | None:
         set_session_resolution_source(None)
         return arguments.get("client_session_id")
 
-    client_session_id, is_caller_asserted = await access._extract_client_session_id(request)
+    refresh_pin = True
+    if tool_name is not None:
+        from src.mcp_handlers.identity_bootstrap import (
+            is_centralized_inferred_gate_call,
+            is_strict_identity_required,
+        )
+
+        if is_strict_identity_required() and is_centralized_inferred_gate_call(
+            tool_name, arguments
+        ):
+            refresh_pin = False
+
+    if refresh_pin:
+        client_session_id, is_caller_asserted = await access._extract_client_session_id(
+            request
+        )
+    else:
+        client_session_id, is_caller_asserted = await access._extract_client_session_id(
+            request, refresh_pin_ttl=False
+        )
     arguments["client_session_id"] = client_session_id
     # Only a value the caller actually asserted (per `get_session_proof_origin`,
     # single-sourced in `_extract_client_session_id`) is NOT transport-injected.
@@ -476,7 +497,7 @@ async def http_call_tool(request):
         csid_source_token = set_csid_injected_source(None)
         try:
             client_session_id = await _inject_http_client_session(
-                request, parsed.arguments
+                request, parsed.arguments, tool_name=parsed.tool_name
             )
             result = await _execute_http_tool_in_context(
                 request,

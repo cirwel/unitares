@@ -523,7 +523,9 @@ def _check_ws_read_auth(websocket, *, http_api_token: str | None) -> bool:
     return _read_only_token_valid(token)
 
 
-async def _extract_client_session_id(request) -> tuple[str, bool]:
+async def _extract_client_session_id(
+    request, *, refresh_pin_ttl: bool = True
+) -> tuple[str, bool]:
     """
     Stable per-client session id for HTTP callers, plus whether the CALLER
     actually asserted it.
@@ -556,7 +558,10 @@ async def _extract_client_session_id(request) -> tuple[str, bool]:
     x_session_id = signals.x_session_id
     ip_ua_fp = signals.ip_ua_fingerprint
 
-    result = await derive_session_key(signals)
+    if refresh_pin_ttl:
+        result = await derive_session_key(signals)
+    else:
+        result = await derive_session_key(signals, refresh_pin_ttl=False)
     is_caller_asserted = get_session_proof_origin() == "caller_asserted"
 
     # If derive_session_key returned the raw IP:UA fingerprint (no pin found),
@@ -1030,14 +1035,27 @@ async def _resolve_http_session_binding(
     # normalizes to nothing (blank, whitespace, symbols only) is dropped by
     # the derivation and never looked up, so it is not "an id that names no
     # identity"; the caller gets the no-id recovery, as for an omitted one.
-    from src.mcp_handlers.identity_bootstrap import caller_sent_usable_session_id
+    from src.mcp_handlers.identity_bootstrap import (
+        caller_sent_usable_session_id,
+        is_centralized_inferred_gate_call,
+        is_strict_identity_required,
+    )
 
     caller_sent_session_id = caller_sent_usable_session_id(arguments)
+    _centralized_strict = (
+        is_strict_identity_required()
+        and is_centralized_inferred_gate_call(tool_name, arguments)
+    )
     # The derivation stamps the source that won. Clear the slot first so the
     # value read below is this derivation's, never one left by the
     # transport's own derivation in _inject_http_client_session.
     set_session_resolution_source(None)
-    session_key = await derive_session_key(signals, arguments)
+    if _centralized_strict:
+        session_key = await derive_session_key(
+            signals, arguments, refresh_pin_ttl=False
+        )
+    else:
+        session_key = await derive_session_key(signals, arguments)
     derived_source = get_session_resolution_source()
     token_agent_uuid = proven_token_agent_uuid(
         arguments.get("continuity_token"), route="path2_8_http"
@@ -1100,14 +1118,32 @@ async def _resolve_http_session_binding(
                 return None
             proof_read = True
 
-    resolved = await resolve_session_identity(
-        session_key,
-        persist=False,
-        model_type=arguments.get("model_type"),
-        client_hint=arguments.get("client_hint"),
-        resume=True,
-        token_agent_uuid=token_agent_uuid,
+    from src.mcp_handlers.context import get_session_proof_origin
+
+    _suppress_resolver_refresh = (
+        _centralized_strict
+        and get_session_proof_origin() == "server_inferred"
+        and not token_agent_uuid
     )
+    if _suppress_resolver_refresh:
+        resolved = await resolve_session_identity(
+            session_key,
+            persist=False,
+            model_type=arguments.get("model_type"),
+            client_hint=arguments.get("client_hint"),
+            resume=True,
+            token_agent_uuid=token_agent_uuid,
+            refresh_activity=False,
+        )
+    else:
+        resolved = await resolve_session_identity(
+            session_key,
+            persist=False,
+            model_type=arguments.get("model_type"),
+            client_hint=arguments.get("client_hint"),
+            resume=True,
+            token_agent_uuid=token_agent_uuid,
+        )
     # A resolver refusal can still carry the UUID it refused (for example,
     # ``_substrate_http_reject``).  That UUID is diagnostic context, not a
     # usable binding.  Treat every refusal/error shape as terminal here just
@@ -1152,12 +1188,11 @@ async def _resolve_http_session_binding(
     # a resumed session binding identifies the caller, not the target.
     _preserve_explicit_target(arguments, agent_uuid)
     # Do not extend sticky cache or PG session TTL on a strict server-inferred
-    # binding that is about to face the centralized caller-proof gate.
-    from src.mcp_handlers.context import get_session_proof_origin
-    from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
-
+    # binding governed by the centralized gate (handler_owned calls like
+    # process_agent_update and low-severity knowledge stores retain normal
+    # activity refresh, matching MCP parity).
     if not (
-        is_strict_identity_required()
+        _centralized_strict
         and get_session_proof_origin() == "server_inferred"
     ):
         _cache_http_resolution(consult, resolved, agent_uuid, session_key)

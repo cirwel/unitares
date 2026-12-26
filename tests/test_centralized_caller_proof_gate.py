@@ -14,10 +14,10 @@ Pins:
    session-TTL/anchor/sticky-cache reinforcement.
 3. ``kwargs``-wrapped action smuggling and REST unbound non-UUID ``agent_id``
    cannot bypass or downgrade policy.
-4. ``/mcp/`` ``X-Unitares-Operator`` parity (without sticky/anchor pollution)
-   and Streamable HTTP ``Mcp-Session-Id`` call #1/#2+ consistency (while still
-   refusing proofless subagents hitting a parent's ``explicit_client_session_id``
-   sticky binding).
+4. ``/mcp/`` ``X-Unitares-Operator`` parity for required tools (without
+   affecting ``pre_onboard`` reads or polluting sticky/anchor caches) and
+   shared ``Mcp-Session-Id`` sticky-hit refusal for proofless subagents after
+   parent ``start_session``.
 5. Prerequisite stale-``proof_origin`` and contextvar fixes: REST explicit-bind
    corroboration (token + CSID), REST request & nested-tool context cleanup
    (including ``_continuity_token_invalid`` & ``_unbound_resolution``),
@@ -766,14 +766,46 @@ async def test_mcp_operator_token_earns_caller_asserted_without_sticky_pollution
     # Operator identity must NEVER leak into the shared connection sticky cache
     assert identity_step._transport_identity_cache == {}
 
+    # Pre-onboard reads naming another agent must stay unbound when
+    # X-Unitares-Operator is present (never triggering inject_identity's
+    # identity_mismatch on target reads outside _OPERATOR_TARGET_CALLS).
+    read_spy = AsyncMock(return_value=success_response({"ok": True, "target": OTHER_UUID}))
+    monkeypatch.setitem(TOOL_HANDLERS, "knowledge", read_spy)
+    sig_tok2 = set_session_signals(signals)
+    try:
+        with (
+            patch(
+                "src.mcp_handlers.identity.operator.resolve_operator_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": OPERATOR_UUID,
+                        "session_key": "operator:abc123",
+                        "source": "operator_token",
+                    }
+                ),
+            ),
+            patch("src.tool_registration.record_tool_usage"),
+        ):
+            read_resp = await get_tool_wrapper("knowledge")(
+                action="get", agent_id=OTHER_UUID
+            )
+    finally:
+        reset_session_signals(sig_tok2)
+
+    assert read_resp["ok"] is True
+    assert read_resp["target"] == OTHER_UUID
+    assert read_spy.await_count == 1
+
 
 @pytest.mark.asyncio
-async def test_mcp_session_id_call1_and_call2_both_pass_while_subagent_sticky_refuses(
+async def test_shared_mcp_session_sticky_hit_after_start_session_refuses_proofless_subagent(
     monkeypatch, clean_proof_context
 ):
-    """Streamable HTTP /mcp/ caller using Mcp-Session-Id passes both call #1
-    and call #2; a proofless subagent hitting a parent's explicit_client_session_id
-    sticky entry on the same Mcp-Session-Id is still refused."""
+    """Regression: after a parent's start_session leaves a sticky binding with
+    session_key='mcp:<sid>' and original_session_source='mcp_session_id', a
+    proofless subagent sharing Mcp-Session-Id must still be stamped
+    server_inferred and refused; passing an explicit client_session_id bypasses
+    the sticky cache and passes."""
     from src.mcp_handlers import TOOL_HANDLERS
     from src.mcp_handlers.middleware import identity_step
     from src.mcp_handlers.response_base import success_response
@@ -785,56 +817,20 @@ async def test_mcp_session_id_call1_and_call2_both_pass_while_subagent_sticky_re
     spy_handler = AsyncMock(return_value=success_response({"ok": True}))
     monkeypatch.setitem(TOOL_HANDLERS, "outcome_event", spy_handler)
 
-    signals = SessionSignals(
-        transport="mcp",
-        ip_ua_fingerprint="127.0.0.1:mcp111",
-        mcp_session_id="stream-conn-1",
-    )
-    sig_tok = set_session_signals(signals)
-    try:
-        with (
-            patch(
-                "src.mcp_handlers.identity.handlers.resolve_session_identity",
-                AsyncMock(
-                    return_value={
-                        "agent_uuid": SIBLING_UUID,
-                        "persisted": False,
-                        "source": "redis",
-                    }
-                ),
-            ),
-            patch(
-                "src.mcp_handlers.identity.handlers._get_agent_status",
-                AsyncMock(return_value="active"),
-            ),
-            patch("src.tool_registration.record_tool_usage"),
-        ):
-            resp1 = await get_tool_wrapper("outcome_event")(outcome_type="task_completed")
-            # Call #2 hits sticky cache with the same Mcp-Session-Id header
-            resp2 = await get_tool_wrapper("outcome_event")(outcome_type="task_completed")
-    finally:
-        reset_session_signals(sig_tok)
-
-    assert resp1["ok"] is True
-    assert resp2["ok"] is True
-    assert spy_handler.await_count == 2
-
-    # Now simulate a parent who bound with explicit_client_session_id on a
-    # shared Mcp-Session-Id connection, followed by a proofless subagent:
-    identity_step._transport_identity_cache.clear()
+    # Seed the exact sticky state tool_dispatch_service leaves after start_session
     identity_step.update_transport_binding(
         "sticky:127.0.0.1:mcp111:shared-conn",
         SIBLING_UUID,
-        "parent-explicit-csid",
-        "redis",
-        original_session_source="explicit_client_session_id",
+        "mcp:shared-conn",
+        "post_handler:onboard",
+        original_session_source="mcp_session_id",
     )
-    sub_signals = SessionSignals(
+    shared_signals = SessionSignals(
         transport="mcp",
         ip_ua_fingerprint="127.0.0.1:mcp111",
         mcp_session_id="shared-conn",
     )
-    sig_tok2 = set_session_signals(sub_signals)
+    sig_tok = set_session_signals(shared_signals)
     try:
         with (
             patch(
@@ -845,24 +841,47 @@ async def test_mcp_session_id_call1_and_call2_both_pass_while_subagent_sticky_re
                 "src.mcp_handlers.identity_bootstrap.is_exempt_from_caller_proof",
                 AsyncMock(return_value=False),
             ),
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": OTHER_UUID,
+                        "persisted": False,
+                        "source": "redis",
+                    }
+                ),
+            ),
             patch("src.tool_registration.record_tool_usage"),
         ):
+            # 1) Proofless subagent on shared Mcp-Session-Id -> REFUSED
             sub_resp = await get_tool_wrapper("outcome_event")(
                 outcome_type="task_completed"
             )
-    finally:
-        reset_session_signals(sig_tok2)
+            assert sub_resp["status"] == "identity_required"
+            assert sub_resp["refused"] is True
+            assert spy_handler.await_count == 0
 
-    assert sub_resp["status"] == "identity_required"
-    assert sub_resp["refused"] is True
-    assert spy_handler.await_count == 2
+            # 2) Caller presenting its own explicit client_session_id -> PASSES
+            proven_resp = await get_tool_wrapper("outcome_event")(
+                outcome_type="task_completed",
+                client_session_id="subagent-own-csid",
+            )
+            assert proven_resp["ok"] is True
+            assert spy_handler.await_count == 1
+    finally:
+        reset_session_signals(sig_tok)
 
 
 @pytest.mark.asyncio
-async def test_refused_server_inferred_call_skips_ttl_anchor_and_sticky_writes(
+async def test_refused_server_inferred_call_skips_pin_resolver_ttl_anchor_and_sticky_writes(
     monkeypatch, clean_proof_context
 ):
+    """End-to-end persistence suppression through REAL derive_session_key and
+    REAL resolve_session_identity (both Redis-hit and PG-hit paths): refused
+    server-inferred calls must not refresh pin TTL, Redis TTL, PG activity,
+    Redis warm-back, identity anchors, or sticky bindings."""
     from src.mcp_handlers import TOOL_HANDLERS
+    from src.mcp_handlers.identity import resolution, session as id_session
     from src.mcp_handlers.middleware import identity_step
     from src.tool_registration import get_tool_wrapper
 
@@ -871,8 +890,22 @@ async def test_refused_server_inferred_call_skips_ttl_anchor_and_sticky_writes(
 
     spy_handler = AsyncMock(return_value=[])
     monkeypatch.setitem(TOOL_HANDLERS, "config", spy_handler)
+
+    pin_calls = []
+
+    async def _spy_lookup_pin(candidate, *, refresh_ttl=True):
+        pin_calls.append((candidate, refresh_ttl))
+        return "pinned-sid"
+
+    # Case A: PG hit inside real resolve_session_identity
+    fake_redis_miss = MagicMock()
+    fake_redis_miss.get = AsyncMock(return_value=None)
     fake_db = MagicMock()
+    fake_db.init = AsyncMock()
+    fake_db.get_session = AsyncMock(return_value=SimpleNamespace(agent_id=SIBLING_UUID))
     fake_db.update_session_activity = AsyncMock()
+    cache_session_spy = AsyncMock()
+    refresh_ttl_spy = AsyncMock()
     anchor_spy = MagicMock()
     sticky_spy = MagicMock()
 
@@ -883,35 +916,128 @@ async def test_refused_server_inferred_call_skips_ttl_anchor_and_sticky_writes(
     sig_tok = set_session_signals(signals)
     try:
         with (
-            patch(
-                "src.mcp_handlers.identity.session.lookup_onboard_pin",
-                AsyncMock(return_value="pinned-sid"),
-            ),
-            patch(
-                "src.mcp_handlers.identity.handlers.resolve_session_identity",
-                AsyncMock(
-                    return_value={
-                        "agent_uuid": SIBLING_UUID,
-                        "persisted": True,
-                        "created": False,
-                        "source": "postgres",
-                    }
-                ),
+            patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_lookup_pin),
+            patch.object(resolution, "_get_redis", return_value=fake_redis_miss),
+            patch.object(resolution, "get_db", return_value=fake_db),
+            patch.object(resolution, "_cache_session", cache_session_spy),
+            patch.object(resolution, "_refresh_session_ttl", refresh_ttl_spy),
+            patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
+            patch.object(resolution, "_get_agent_label", AsyncMock(return_value="Sibling")),
+            patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")),
+            patch.object(
+                resolution, "_soft_verify_trajectory", AsyncMock(return_value={"checked": False})
             ),
             patch("src.db.get_db", return_value=fake_db),
             patch.object(identity_step, "_anchor_resolved_identity", anchor_spy),
             patch.object(identity_step, "update_transport_binding", sticky_spy),
             patch("src.tool_registration.record_tool_usage"),
         ):
-            resp = await get_tool_wrapper("config")(action="set", thresholds={})
+            resp_pg = await get_tool_wrapper("config")(action="set", thresholds={})
+
+        assert resp_pg["status"] == "identity_required"
+        assert spy_handler.await_count == 0
+        assert pin_calls and all(refresh is False for _, refresh in pin_calls)
+        cache_session_spy.assert_not_awaited()
+        refresh_ttl_spy.assert_not_awaited()
+        fake_db.update_session_activity.assert_not_awaited()
+        anchor_spy.assert_not_called()
+        sticky_spy.assert_not_called()
+
+        # Case B: Redis PATH 1 hit inside real resolve_session_identity
+        pin_calls.clear()
+        fake_redis_hit = MagicMock()
+        fake_redis_hit.get = AsyncMock(
+            return_value={
+                "agent_id": SIBLING_UUID,
+                "display_agent_id": "Sibling",
+                "persisted": True,
+            }
+        )
+        with (
+            patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_lookup_pin),
+            patch.object(resolution, "_get_redis", return_value=fake_redis_hit),
+            patch.object(resolution, "_refresh_session_ttl", refresh_ttl_spy),
+            patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
+            patch.object(resolution, "_fingerprint_hijack_check", AsyncMock(return_value=False)),
+            patch.object(resolution, "_get_agent_label", AsyncMock(return_value="Sibling")),
+            patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")),
+            patch.object(
+                resolution, "_soft_verify_trajectory", AsyncMock(return_value={"checked": False})
+            ),
+            patch("src.db.get_db", return_value=fake_db),
+            patch.object(identity_step, "_anchor_resolved_identity", anchor_spy),
+            patch.object(identity_step, "update_transport_binding", sticky_spy),
+            patch("src.tool_registration.record_tool_usage"),
+        ):
+            resp_redis = await get_tool_wrapper("config")(action="set", thresholds={})
+
+        assert resp_redis["status"] == "identity_required"
+        assert spy_handler.await_count == 0
+        assert pin_calls and all(refresh is False for _, refresh in pin_calls)
+        refresh_ttl_spy.assert_not_awaited()
+        fake_db.update_session_activity.assert_not_awaited()
+        anchor_spy.assert_not_called()
+        sticky_spy.assert_not_called()
     finally:
         reset_session_signals(sig_tok)
 
-    assert resp["status"] == "identity_required"
-    assert spy_handler.await_count == 0
-    fake_db.update_session_activity.assert_not_awaited()
-    anchor_spy.assert_not_called()
-    sticky_spy.assert_not_called()
+
+@pytest.mark.asyncio
+async def test_rest_handler_owned_calls_keep_activity_refresh_while_centralized_calls_skip(
+    monkeypatch, clean_proof_context
+):
+    """REST parity with MCP: handler_owned calls (process_agent_update) retain
+    session-activity refresh on inferred bindings (e.g. exempt residents),
+    while centralized-gate calls (config(set)) suppress it."""
+    from src.http_routes import access
+    from src.mcp_handlers.identity import session as id_session
+
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+    signals = SessionSignals(transport="rest", ip_ua_fingerprint="127.0.0.1:fp7777")
+    touch_spy = AsyncMock()
+    cache_spy = MagicMock()
+    resolve_calls = []
+
+    async def _fake_resolve(session_key, **kwargs):
+        resolve_calls.append(kwargs)
+        return {"agent_uuid": SIBLING_UUID, "persisted": True, "source": "redis"}
+
+    ctx_tok = set_session_context(session_key="pinned-sid", client_session_id="pinned-sid")
+    try:
+        with (
+            patch.object(
+                id_session, "lookup_onboard_pin", AsyncMock(return_value="pinned-sid")
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                side_effect=_fake_resolve,
+            ),
+            patch.object(access, "_touch_http_session_activity", touch_spy),
+            patch.object(access, "_cache_http_resolution", cache_spy),
+        ):
+            # 1) handler_owned: process_agent_update retains activity & sticky write
+            set_csid_transport_injected(True)
+            await access._resolve_http_session_binding(
+                "process_agent_update", {"client_session_id": "pinned-sid"}, signals, None
+            )
+            assert touch_spy.await_count == 1
+            assert cache_spy.call_count == 1
+            assert resolve_calls[-1].get("refresh_activity", True) is True
+
+            # 2) centralized-gate: config(set) suppresses both resolver & outer refresh
+            touch_spy.reset_mock()
+            cache_spy.reset_mock()
+            await access._resolve_http_session_binding(
+                "config",
+                {"action": "set", "client_session_id": "pinned-sid"},
+                signals,
+                None,
+            )
+            assert touch_spy.await_count == 0
+            assert cache_spy.call_count == 0
+            assert resolve_calls[-1].get("refresh_activity") is False
+    finally:
+        reset_session_context(ctx_tok)
 
 
 # ---------------------------------------------------------------------------
@@ -1151,7 +1277,7 @@ async def test_starlette_http_call_tool_end_to_end_isolation_and_operator_parity
     monkeypatch, clean_proof_context
 ):
     """Full Starlette POST /v1/tools/call boundary test covering:
-    1) sequential isolation from stale server_inferred -> explicit CSID,
+    1) sequential isolation from pin-only server_inferred -> explicit CSID,
     2) X-Unitares-Operator passing reject_no_exempt config(set),
     3) corroborated agent_id + real continuity_token passing outcome_event,
     4) bare agent_id + onboard pin refused with neutral audit.
@@ -1272,3 +1398,21 @@ async def test_starlette_http_call_tool_end_to_end_isolation_and_operator_parity
             )
             assert r4.status_code == 200
             assert outcome_spy.await_count == 2
+
+            # 5) Bare agent_id (no token, no CSID) + active onboard pin -> refused with neutral audit
+            r5 = await client.post(
+                "/v1/tools/call",
+                json={
+                    "name": "outcome_event",
+                    "arguments": {
+                        "outcome_type": "task_completed",
+                        "agent_id": SIBLING_UUID,
+                    },
+                },
+            )
+            assert r5.status_code == 200
+            body5 = r5.json()["result"]
+            assert body5["status"] == "identity_required"
+            assert body5["refused"] is True
+            assert outcome_spy.await_count == 2
+            assert recorded[-1]["agent_id"] is None and recorded[-1]["actor_verified"] is False

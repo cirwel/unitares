@@ -949,44 +949,20 @@ def inferred_binding_policy_class(
     return "reject_no_exempt"
 
 
-async def inferred_binding_gate_refusal(
+def _resolve_effective_inferred_call(
     tool_name: str,
     arguments: dict | None,
-    *,
-    bound_agent_id: str | None,
-    transport_surface: str,
-) -> dict | None:
-    """Centralized strict-identity refusal for server-inferred bindings.
+) -> tuple[object, str, str | None, str | None, str] | None:
+    """Resolve the strictest non-``pre_onboard`` view and policy class across
+    every unwrapped ``kwargs`` depth.
 
-    Returns a single-sourced typed refusal payload when:
-      1. ``STRICT_IDENTITY_REQUIRED`` is active,
-      2. a binding exists (``bound_agent_id`` is truthy),
-      3. ``get_session_proof_origin() == "server_inferred"`` (conservative:
-         ``None``/unknown origins pass so unit tests and paths without
-         derivation are unaffected),
-      4. the call is not ``pre_onboard`` at any unwrapped ``kwargs`` depth,
-      5. the canonical call's policy class is ``reject_no_exempt``, or
-         ``reject`` and ``await is_exempt_from_caller_proof(bound_agent_id)``
-         is False.
-
-    Returns ``None`` when the call may proceed (or is ``handler_owned``).
+    Returns ``(effective_view, canonical_name, action, action_source,
+    policy_class)`` or ``None`` if every relevant view is ``pre_onboard``.
+    Single-sourced so both ``inferred_binding_gate_refusal`` and the
+    pre-refusal persistence suppression guard judge the exact same call.
     """
-    if not bound_agent_id or not is_strict_identity_required():
-        return None
-
-    from src.mcp_handlers.context import (
-        get_csid_injected_source,
-        get_session_proof_origin,
-        get_session_resolution_source,
-    )
-
-    proof_origin = get_session_proof_origin()
-    if proof_origin != "server_inferred":
-        return None
-
     from src.mcp_handlers.decorators import (
         get_call_identity_requirement,
-        resolve_call_operation,
         resolve_canonical_action_and_source,
     )
 
@@ -1033,11 +1009,81 @@ async def inferred_binding_gate_refusal(
             effective_source = cand_source
             policy_class = cand_policy
 
+    return (
+        effective_view,
+        effective_canonical,
+        effective_action,
+        effective_source,
+        policy_class,
+    )
+
+
+def is_centralized_inferred_gate_call(
+    tool_name: str,
+    arguments: dict | None,
+) -> bool:
+    """True when ``(tool_name, arguments)`` is governed by the centralized
+    server-inferred gate (i.e. non-``pre_onboard`` and not ``handler_owned``).
+    """
+    resolved = _resolve_effective_inferred_call(tool_name, arguments)
+    if resolved is None:
+        return False
+    return resolved[4] != "handler_owned"
+
+
+async def inferred_binding_gate_refusal(
+    tool_name: str,
+    arguments: dict | None,
+    *,
+    bound_agent_id: str | None,
+    transport_surface: str,
+) -> dict | None:
+    """Centralized strict-identity refusal for server-inferred bindings.
+
+    Returns a single-sourced typed refusal payload when:
+      1. ``STRICT_IDENTITY_REQUIRED`` is active,
+      2. a binding exists (``bound_agent_id`` is truthy),
+      3. ``get_session_proof_origin() == "server_inferred"`` (conservative:
+         ``None``/unknown origins pass so unit tests and paths without
+         derivation are unaffected),
+      4. the call is not ``pre_onboard`` at any unwrapped ``kwargs`` depth,
+      5. the canonical call's policy class is ``reject_no_exempt``, or
+         ``reject`` and ``await is_exempt_from_caller_proof(bound_agent_id)``
+         is False.
+
+    Returns ``None`` when the call may proceed (or is ``handler_owned``).
+    """
+    if not bound_agent_id or not is_strict_identity_required():
+        return None
+
+    from src.mcp_handlers.context import (
+        get_csid_injected_source,
+        get_session_proof_origin,
+        get_session_resolution_source,
+    )
+
+    proof_origin = get_session_proof_origin()
+    if proof_origin != "server_inferred":
+        return None
+
+    resolved = _resolve_effective_inferred_call(tool_name, arguments)
+    if resolved is None:
+        return None
+    (
+        effective_view,
+        effective_canonical,
+        effective_action,
+        effective_source,
+        policy_class,
+    ) = resolved
+
     if policy_class == "handler_owned":
         return None
 
     if policy_class == "reject" and await is_exempt_from_caller_proof(bound_agent_id):
         return None
+
+    from src.mcp_handlers.decorators import resolve_call_operation
 
     session_source = get_session_resolution_source()
     injected_source = get_csid_injected_source()

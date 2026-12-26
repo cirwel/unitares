@@ -860,6 +860,7 @@ async def derive_session_key(
     arguments: Optional[Dict[str, Any]] = None,
     *,
     stamp: bool = True,
+    refresh_pin_ttl: bool = True,
 ) -> str:
     """Resolve a session key from transport signals and call arguments.
 
@@ -877,7 +878,9 @@ async def derive_session_key(
     leaving ``proof_origin`` unset, which ``updates/phases.py`` passes through
     by design.
     """
-    key, _ = await derive_session_key_with_source(signals, arguments, stamp=stamp)
+    key, _ = await derive_session_key_with_source(
+        signals, arguments, stamp=stamp, refresh_pin_ttl=refresh_pin_ttl
+    )
     return key
 
 
@@ -886,6 +889,7 @@ async def derive_session_key_with_source(
     arguments: Optional[Dict[str, Any]] = None,
     *,
     stamp: bool = True,
+    refresh_pin_ttl: bool = True,
 ) -> "tuple[str, Optional[str]]":
     """Resolve a session key AND report which ladder source won.
 
@@ -909,7 +913,11 @@ async def derive_session_key_with_source(
     arguments = arguments or {}
     sink: Dict[str, Any] = {}
     resolved = await _derive_session_key_impl(
-        signals, arguments, stamp=stamp, sink=sink
+        signals,
+        arguments,
+        stamp=stamp,
+        sink=sink,
+        refresh_pin_ttl=refresh_pin_ttl,
     )
     source = sink.get("source")
     try:
@@ -1008,6 +1016,7 @@ async def _derive_session_key_impl(
     *,
     stamp: bool = True,
     sink: Optional[Dict[str, Any]] = None,
+    refresh_pin_ttl: bool = True,
 ) -> str:
     """Single source of truth for session key derivation.
 
@@ -1225,7 +1234,9 @@ async def _derive_session_key_impl(
                 # the pin to decide something about itself; it must not keep a
                 # slot alive. Refreshing here would let a caller that merely
                 # LOOKED at a foreign pin extend its 30-minute sliding window.
-                pinned = await lookup_onboard_pin(candidate, refresh_ttl=stamp)
+                pinned = await lookup_onboard_pin(
+                    candidate, refresh_ttl=(stamp and refresh_pin_ttl)
+                )
                 if pinned:
                     _mark("pinned_onboard_session")
                     if stamp:

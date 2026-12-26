@@ -668,6 +668,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         _operator_token
         and not force_new
         and not _has_explicit_session_proof
+        and not is_pre_onboard_read
         and canonical_name not in _IDENTITY_LIFECYCLE_TOOLS
     ):
         from ..identity.operator import resolve_operator_identity
@@ -771,26 +772,13 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
             set_session_proof_origin,
             update_context_agent_id,
         )
-        _mcp_sid = getattr(signals, "mcp_session_id", None) if signals else None
-        _same_mcp_session_owner = bool(
-            _mcp_sid
-            and cached.session_key == f"mcp:{_mcp_sid}"
-            and cached.original_session_source == "mcp_session_id"
-        )
-        if _same_mcp_session_owner:
-            # The caller presented the exact Mcp-Session-Id header that owns
-            # this cached session key (not a proofless subagent borrowing a
-            # parent's explicit_client_session_id sticky entry). Keep call #2+
-            # consistent with call #1's derive_session_key classification.
-            set_session_resolution_source("mcp_session_id")
-            set_session_proof_origin("caller_asserted")
-        else:
-            set_session_resolution_source(sticky_resolution_source(cached))
-            # Sticky-cache hit = fingerprint resolution with no per-call proof.
-            # Stamp server_inferred so the strict gate refuses it unless exempt
-            # (this early-return runs before _mark). Mirror of the REST sticky
-            # path in http_routes/access._consult_http_sticky_binding.
-            set_session_proof_origin("server_inferred")
+        set_session_resolution_source(sticky_resolution_source(cached))
+        # Sticky-cache hit = fingerprint/connection reuse with no per-call
+        # proof (including shared Mcp-Session-Id connections where subagents
+        # ride the parent's connection). Stamp server_inferred so strict gates
+        # always refuse proofless sticky hits unless explicitly exempt. Mirror
+        # of the REST sticky path in http_routes/access._consult_http_sticky_binding.
+        set_session_proof_origin("server_inferred")
         client_hint = arguments.get("client_hint") if arguments else None
         identity_result = {
             "agent_uuid": cached.agent_uuid,
@@ -823,7 +811,20 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     if force_new and transport_key:
         invalidate_transport_binding(transport_key)
 
-    session_key = await derive_session_key(signals, arguments)
+    from src.mcp_handlers.identity_bootstrap import (
+        is_centralized_inferred_gate_call,
+        is_strict_identity_required,
+    )
+    _centralized_strict = (
+        is_strict_identity_required()
+        and is_centralized_inferred_gate_call(name, arguments)
+    )
+    if _centralized_strict:
+        session_key = await derive_session_key(
+            signals, arguments, refresh_pin_ttl=False
+        )
+    else:
+        session_key = await derive_session_key(signals, arguments)
 
     logger.debug(
         "[SESSION] dispatch entry: tool=%s session_key_present=%s "
@@ -1123,12 +1124,30 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         # Middleware resolves the CURRENT session's binding (established by
         # onboard/identity earlier). resume=True is correct here — we are NOT
         # creating new identities, we are looking up the existing one.
-        identity_result = await resolve_session_identity(
-            session_key,
-            trajectory_signature=trajectory_sig,
-            resume=True,
-            token_agent_uuid=_token_agent_uuid,
+        # On strict centralized-gate calls with a server_inferred binding,
+        # suppress resolver-level Redis/PG TTL refreshes so refused traffic
+        # cannot prolong an inferred session.
+        from ..context import get_session_proof_origin as _get_pre_resolve_proof
+        _suppress_resolver_refresh = (
+            _centralized_strict
+            and _get_pre_resolve_proof() == "server_inferred"
+            and not _token_agent_uuid
         )
+        if _suppress_resolver_refresh:
+            identity_result = await resolve_session_identity(
+                session_key,
+                trajectory_signature=trajectory_sig,
+                resume=True,
+                token_agent_uuid=_token_agent_uuid,
+                refresh_activity=False,
+            )
+        else:
+            identity_result = await resolve_session_identity(
+                session_key,
+                trajectory_signature=trajectory_sig,
+                resume=True,
+                token_agent_uuid=_token_agent_uuid,
+            )
         # S21-a: PATH 2 now fail-closes when there is no PG session row, so
         # tools called without a prior onboard arrive here with a
         # session_resolve_miss instead of a silent PATH-3 ghost. Retry with
@@ -1347,17 +1366,9 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         # strict calls governed by the centralized gate so refused calls do not
         # extend an inferred session's TTL.
         from ..context import get_session_proof_origin as _get_proof_origin
-        from src.mcp_handlers.decorators import resolve_canonical_action_and_source as _resolve_call_action
-        from src.mcp_handlers.identity_bootstrap import (
-            inferred_binding_policy_class as _policy_class,
-            is_strict_identity_required as _is_strict,
-        )
-        _call_canon, _call_act, _ = _resolve_call_action(name, arguments)
         _skip_inferred_persistence = (
-            _is_strict()
-            and call_identity_requirement != "pre_onboard"
+            _centralized_strict
             and _get_proof_origin() == "server_inferred"
-            and _policy_class(_call_canon, _call_act) != "handler_owned"
         )
         if identity_result.get("persisted") and not _skip_inferred_persistence:
             for attempt in range(2):
@@ -1495,23 +1506,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # Invariant: anchor RESUMED identities only, and do not reinforce an anchor
     # or sticky binding from a strict server-inferred required call that is
     # about to face the centralized caller-proof gate.
-    from ..context import (
-        get_session_proof_origin as _get_final_proof_origin,
-        get_session_resolution_source as _get_final_res_source,
-    )
-    from src.mcp_handlers.decorators import (
-        resolve_canonical_action_and_source as _resolve_final_call_action,
-    )
-    from src.mcp_handlers.identity_bootstrap import (
-        inferred_binding_policy_class as _final_policy_class,
-        is_strict_identity_required as _is_strict_final,
-    )
-    _final_canon, _final_act, _ = _resolve_final_call_action(name, arguments)
+    from ..context import get_session_proof_origin as _get_final_proof_origin
     _skip_inferred_cache_writes = (
-        _is_strict_final()
-        and call_identity_requirement != "pre_onboard"
+        _centralized_strict
         and _get_final_proof_origin() == "server_inferred"
-        and _final_policy_class(_final_canon, _final_act) != "handler_owned"
     )
     if (
         bound_agent_id
@@ -1531,17 +1529,15 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # --- Populate sticky cache after successful resolution ---
     if transport_key and bound_agent_id and not _skip_inferred_cache_writes:
         source = identity_result.get("source", "unknown") if identity_result else "unknown"
-        # Record the actual derivation proof source (e.g. "mcp_session_id",
-        # "explicit_client_session_id") when available, falling back to the
-        # load source so S3 tier-decay and Mcp-Session-Id call #2+ parity see
-        # the true proof origin rather than storage provenance ("redis").
-        original_source = _get_final_res_source() or source
+        # identity_result.source IS the proof source the tier mapper consumes,
+        # so original_session_source mirrors it at mint time. On future cache
+        # hits the decay function reads this value and applies tier-decay.
         update_transport_binding(
             transport_key,
             bound_agent_id,
             session_key,
             source,
-            original_session_source=original_source,
+            original_session_source=source,
         )
 
     return name, arguments, ctx
