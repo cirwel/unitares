@@ -806,7 +806,10 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
     # 1. Confidence reliability — surface source for transparency
     conf_rel = response_data.get("confidence_reliability", {})
     if isinstance(conf_rel, dict):
-        if conf_rel.get("source") == "observed":
+        from src.confidence import STATEMENT_REPORTED_KEY
+        if conf_rel.get("source") == "observed" and not conf_rel.get(
+            STATEMENT_REPORTED_KEY
+        ):
             mirror_signals.append(
                 "No confidence reported — system derived from observed tool outcomes"
             )

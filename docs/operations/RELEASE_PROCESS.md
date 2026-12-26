@@ -65,6 +65,11 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
      (`pr-body-X.Y.Z.md`), and any uncited PR candidates (`uncited-prs-X.Y.Z.txt`)
      under `$(git rev-parse --git-dir)/release-prep/` so untracked `.md` files
      never trip `check_doc_sprawl.py`.
+
+   For a major release, also cut the previous major's entries from
+   `docs/CHANGELOG.md` and extend its "Earlier releases" list with a link to the
+   file at the last tag that holds them.
+
 3. **[Releasing agent] Resolve remaining release-seam items and compatibility prose.**
    - For every uncited PR listed by `changelog_coverage.py`, either fold a bullet
      into `## [X.Y.Z]` or add a reviewed one-line exemption comment

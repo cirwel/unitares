@@ -126,6 +126,49 @@ defmodule UnitaresLeasePlane.GovernedEffectIntegrationTest do
     assert parsed(resp)["error"] == "not_implemented"
   end
 
+  test "an execute file_write outside the allowed roots is a 422 that names the setting", ctx do
+    previous = %{
+      execute: Application.get_env(:lease_plane, :execute_file_write_enabled),
+      roots: Application.get_env(:lease_plane, :file_write_allowed_roots)
+    }
+
+    Application.put_env(:lease_plane, :execute_file_write_enabled, true)
+    Application.put_env(:lease_plane, :file_write_allowed_roots, [])
+
+    on_exit(fn ->
+      for {key, value} <- [
+            execute_file_write_enabled: previous.execute,
+            file_write_allowed_roots: previous.roots
+          ] do
+        if is_nil(value),
+          do: Application.delete_env(:lease_plane, key),
+          else: Application.put_env(:lease_plane, key, value)
+      end
+    end)
+
+    path =
+      Path.join(System.tmp_dir!(), "unitares-itest-roots-#{System.unique_integer([:positive])}")
+
+    {:ok, surface} = UnitaresLeasePlane.Canonicalize.canonicalize("file://" <> path)
+
+    resp =
+      post_json(
+        "/v1/effects",
+        effect_body(ctx.surface, %{
+          custody_mode: "execute",
+          surface: surface,
+          required_leases: [%{surface: surface, ttl_s: 300}],
+          payload: %{path: path, content: "x"},
+          proposer: %{agent_uuid: "00000000-0000-0000-0000-0000000000ab"}
+        })
+      )
+
+    assert resp.status == 422
+    assert parsed(resp)["error"] == "path_outside_allowed_roots"
+    assert parsed(resp)["reason"] =~ "UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS"
+    refute File.exists?(path)
+  end
+
   test "promotion with an unknown shadow fails 422 before execute dispatch", ctx do
     previous = Application.get_env(:lease_plane, :governed_effect_promotion_enabled)
     Application.put_env(:lease_plane, :governed_effect_promotion_enabled, true)
