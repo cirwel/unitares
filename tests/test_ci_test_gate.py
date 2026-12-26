@@ -86,7 +86,10 @@ def test_github_full_test_jobs_cover_every_test_file() -> None:
 
     assert "name: test (3.12)" in workflow
     assert "needs: [test_shard, macos-scope, macos-platform, native-bootstrap]" in workflow
-    assert "needs.native-bootstrap.result != 'success'" in workflow
+    assert (
+        "needs.native-bootstrap.result != 'success' && !(needs.macos-scope.outputs.python_sidecars == 'false'"
+        " && needs.native-bootstrap.result == 'skipped')"
+    ) in workflow
     assert "uses: ./.github/workflows/native-bootstrap.yml" in workflow
     assert "needs: resolve-native-bootstrap-image" in workflow
     assert "version=\"$(tr -d '[:space:]' < PUBLISHED_VERSION)\"" in workflow
