@@ -74,7 +74,7 @@ agy mcp add unitares -- uvx unitares
 Claude Code:
 
 ```bash
-claude mcp add unitares -- uvx unitares
+claude mcp add --scope user unitares -- uvx unitares
 ```
 
 Codex:
@@ -83,11 +83,11 @@ Codex:
 codex mcp add unitares -- uvx unitares
 ```
 
-The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
+The first start downloads about 100 MB and creates the database, and an agent may stop waiting for it (Claude Code does after 30 seconds), so on a slow connection type `uvx unitares` in a terminal once first. The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
 Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
 
-The [install guide](docs/manual/02-install.md) covers settings, updates, and running it on a server that other machines connect to.
+The [install guide](docs/manual/02-install.md) covers settings, updates, removing it, and running it on a server that other machines connect to.
 
 ## Connect your agent
 

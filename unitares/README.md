@@ -21,7 +21,7 @@ agy mcp add unitares -- uvx unitares
 Claude Code:
 
 ```bash
-claude mcp add unitares -- uvx unitares
+claude mcp add --scope user unitares -- uvx unitares
 ```
 
 Codex:
@@ -30,7 +30,7 @@ Codex:
 codex mcp add unitares -- uvx unitares
 ```
 
-The first agent starts the server and later ones share it, so what one agent saves, the next can find. Typed in a terminal, `uvx unitares` also prints the address of the dashboard. `uvx unitares status` shows where your data and settings are, and `uvx unitares stop` stops the server and keeps your data.
+The first start downloads about 100 MB and creates the database, so on a slow connection type `uvx unitares` in a terminal once before connecting an agent. The first agent starts the server and later ones share it, so what one agent saves, the next can find. Typed in a terminal, `uvx unitares` also prints the address of the dashboard. `uvx unitares status` shows where your data and settings are, and `uvx unitares stop` stops the server and keeps your data.
 
 - [Documentation and source](https://github.com/cirwel/unitares)
 - [Plugin that stops two agents editing the same file](https://github.com/cirwel/unitares-governance-plugin)

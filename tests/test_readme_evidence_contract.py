@@ -35,7 +35,7 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
     assert blocks == [
         "uvx unitares",
         "agy mcp add unitares -- uvx unitares",
-        "claude mcp add unitares -- uvx unitares",
+        "claude mcp add --scope user unitares -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
     ]
     pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
