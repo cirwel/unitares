@@ -811,6 +811,11 @@ def start_all_background_tasks(set_ready):
         _supervised_create_task(startup_auto_calibration(), name="auto_calibration")
     from src.calibration_delivery import calibration_delivery_task
     _supervised_create_task(calibration_delivery_task(), name="calibration_delivery")
+    from src.local_embedding_model import local_runtime_selected
+    if local_runtime_selected():
+        # Opening the store starts the model download, before anyone searches.
+        from src.knowledge_graph import get_knowledge_graph
+        _supervised_create_task(get_knowledge_graph(), name="local_search_start")
     # KG lifecycle temporarily disabled — AGE graph queries deadlock in anyio context
     # _supervised_create_task(startup_kg_lifecycle(), name="kg_lifecycle")
     logger.info("[KG_LIFECYCLE] Disabled — AGE query deadlock under investigation")

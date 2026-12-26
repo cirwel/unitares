@@ -391,8 +391,13 @@ async def get_knowledge_graph() -> Any:
 
         # PostgreSQL FTS backend (unified with main database)
         if backend in ("postgres", "auto"):
-            from src.storage.knowledge_graph import KnowledgeGraphPostgres
-            _graph_instance = KnowledgeGraphPostgres()
+            from src.local_embedding_model import local_runtime_selected
+            if local_runtime_selected():
+                from src.storage.knowledge_graph_local_search import KnowledgeGraphLocalSearch
+                _graph_instance = KnowledgeGraphLocalSearch()
+            else:
+                from src.storage.knowledge_graph import KnowledgeGraphPostgres
+                _graph_instance = KnowledgeGraphPostgres()
             await _graph_instance.load()
             logger.info("Using PostgreSQL FTS knowledge graph backend")
             return _graph_instance
@@ -475,4 +480,7 @@ def backend_supports_semantic_search() -> bool:
             return hasattr(KnowledgeGraphAGE, "semantic_search")
         except Exception:
             return False
+    if name == "postgres":
+        from src.local_embedding_model import local_runtime_selected
+        return local_runtime_selected()
     return False

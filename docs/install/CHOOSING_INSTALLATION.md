@@ -36,7 +36,7 @@ The tap still builds from source and does not publish bottles, so it remains a
 preview. Choose the path whose operating procedure fits your host.
 
 Installation method and optional capabilities are separate choices. Semantic
-search needs embeddings; model-assisted consultation needs a configured model.
+search needs embeddings, which only `uvx unitares` sets up by itself; model-assisted consultation needs a configured model.
 Neither capability appears merely by changing Docker to Homebrew. The manual's
 [capability table](../manual/03-running-the-server.md#38-parts-you-can-switch-on-or-off)
 names the defaults and the explicit setup for each feature.
