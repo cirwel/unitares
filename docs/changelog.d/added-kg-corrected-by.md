@@ -1,0 +1,1 @@
+- **knowledge:** search results, listings and `details` name the later entries stored as a correction of an entry that is still open, as `corrected_by`; before, only a fully superseded entry named its replacement. It does not say how much of the older entry still holds, and ranking and status are unchanged.

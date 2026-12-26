@@ -591,6 +591,10 @@ _HTTP_PREBIND_SKIP_TOOLS = {
     "list_tools",
     "describe_tool",
     "debug_request_context",
+    # These are not public tool names. Do not attach an inferred caller
+    # to their refusal. The registered admin actions still resolve proof.
+    "get_connection_status",
+    "server_info",
 }
 
 
@@ -716,9 +720,10 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
             )
 
         if not get_csid_transport_injected() and not is_canonical_prefix_form:
+            from src.mcp_handlers.identity.credential_issuance import is_inferred_session_key
             from src.mcp_handlers.identity.handlers import resolve_session_identity
 
-            if normalized:
+            if normalized and not is_inferred_session_key(normalized):
                 try:
                     resolved = await asyncio.wait_for(
                         resolve_session_identity(normalized, persist=False, resume=True),
@@ -847,6 +852,8 @@ def _preserve_explicit_target(arguments: dict, resolved_uuid: str) -> None:
     """
     if not arguments.get("agent_id"):
         arguments["agent_id"] = resolved_uuid
+        from src.mcp_handlers.context import mark_agent_id_middleware_injected
+        mark_agent_id_middleware_injected(True)
 
 
 async def _resolve_http_operator(arguments: dict, signals) -> str | None:
@@ -944,6 +951,9 @@ async def _touch_http_session_activity(
     session_key: str,
     agent_uuid: str,
 ) -> None:
+    from src.mcp_handlers.identity.session import oauth_bare_key_disallowed
+    if oauth_bare_key_disallowed(session_key):
+        return
     for attempt in range(2):
         try:
             from src.db import get_db
@@ -1167,7 +1177,7 @@ def _http_dispatch_views(arguments: dict):
 _DIAGNOSTIC_CALLS = call_set(
     "rest.diagnostic_credentials",
     tools={"health_check", "detect_stuck_agents", "use_tool"},
-    actions={("admin", "server_info")},
+    actions={("admin", "server_info"), ("admin", "connections")},
 )
 
 
@@ -1263,13 +1273,29 @@ async def _resolve_http_bound_agent(
             return await _resolve_http_bound_caller(arguments, signals, tool_name)
         finally:
             arguments.pop("agent_id", None)
+            from src.mcp_handlers.context import mark_agent_id_middleware_injected
+            mark_agent_id_middleware_injected(False)
     return await _resolve_http_bound_caller(arguments, signals, tool_name)
 
 
 async def _resolve_http_bound_caller(
     arguments: dict, signals, tool_name: str,
 ) -> str | None:
-    explicit_agent_id = await _bind_explicit_http_agent(arguments)
+    from src.mcp_handlers.context import get_csid_injected_source
+    from src.mcp_handlers.identity.session import transport_session_is_read_proof
+
+    # Explicit corroboration runs before the read gate below. Apply the
+    # same header rule to diagnostic reads without discarding token proof.
+    source = get_csid_injected_source()
+    claim = arguments
+    if (
+        source is not None
+        and not transport_session_is_read_proof(source)
+        and _is_http_diagnostic_call(tool_name, arguments)
+    ):
+        claim = arguments.copy()
+        claim.pop("client_session_id", None)
+    explicit_agent_id = await _bind_explicit_http_agent(claim)
     if explicit_agent_id:
         return explicit_agent_id
 

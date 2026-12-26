@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 from ..decorators import mcp_tool
 from ..utils import success_response, error_response
+from src.diagnostic_visibility import can_read_diagnostics, diagnostic_response
 from src.grounding.class_indicator import NON_REASONING_TAGS
 from src.logging_utils import get_logger
 from .recovery_policy import compute_recovery_margin, read_risk_authority, render_risk
@@ -1036,7 +1037,8 @@ async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
             logger.warning(
                 "[STUCK_AGENT_RECOVERY] auto_recover refused: caller is not an operator"
             )
-            return [error_response(
+            return [diagnostic_response(
+                error_response,
                 "auto_recover=true requires an operator caller "
                 "(X-Unitares-Operator token). To read the stuck set, call "
                 "detect_stuck_agents(client_session_id=...) without auto_recover. "
@@ -1050,10 +1052,9 @@ async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
                 },
             )]
     else:
-        from src.diagnostic_visibility import can_read_diagnostics
-
         if not can_read_diagnostics():
-            return [error_response(
+            return [diagnostic_response(
+                error_response,
                 "Fleet diagnostics require a bound session or authenticated dashboard. "
                 "Use your existing client_session_id.",
                 error_code="DIAGNOSTICS_RESTRICTED",

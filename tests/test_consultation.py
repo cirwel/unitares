@@ -223,6 +223,8 @@ async def test_standard_local_forces_ollama_and_preserves_resolved_identity(monk
     assert parsed["success"] is True
     assert parsed["schema"] == "unitares.consultation.v1"
     assert parsed["status"] == "completed"
+    # An answer says what the host was sent, so it is not read as checked.
+    assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
     assert "requester_uuid" not in parsed
     assert parsed["authority"] == {
         "class": "tool_evidence",
@@ -2572,6 +2574,7 @@ async def test_council_asks_each_host_once_and_records_each(monkeypatch, audit_s
     assert parsed["schema"] == "unitares.consultation_council.v1"
     assert parsed["status"] == "completed"
     assert (parsed["answered"], parsed["asked"]) == (2, 2)
+    assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
     assert sorted(calls) == ["antigravity:host-adapter", "codex:host-adapter"]
     members = parsed["members"]
     assert [m["host_id"] for m in members] == ["codex:host-adapter", "antigravity:host-adapter"]
@@ -2621,6 +2624,7 @@ async def test_council_returns_partial_answers_and_never_fails_over(monkeypatch,
     assert parsed["success"] is True
     assert parsed["status"] == "partial"
     assert parsed["answered"] == 1
+    assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
     # A member is pinned: codex's usage limit does not send its brief to claude.
     assert "claude:host-adapter" not in calls
     codex, agy = parsed["members"]
@@ -2641,6 +2645,10 @@ async def test_council_with_no_answer_fails_with_every_member(monkeypatch, audit
     assert parsed["success"] is False
     assert parsed["error_code"] == "CONSULT_COUNCIL_FAILED"
     assert len(parsed["members"]) == 2
+    # Nobody answered, so nothing is said about what an answer covered, and the
+    # standing note does not claim that members answered.
+    assert "coverage" not in parsed["guidance"]
+    assert "answered" not in parsed["guidance"]["council"]
     _, pg = await audit_sinks()
     assert len(pg) == 2
 
@@ -2668,6 +2676,7 @@ async def test_council_refusals_contact_no_host_and_leave_no_record(
     parsed = _payload(await co.handle_consult(_council_args(**overrides)))
     assert parsed["success"] is False
     assert parsed["error_code"] == code
+    assert "coverage" not in parsed.get("guidance", {})
     standard.assert_not_awaited()
     thorough.assert_not_awaited()
     _, pg = await audit_sinks()

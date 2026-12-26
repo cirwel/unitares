@@ -67,7 +67,12 @@ source_files:
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `4.0.0` on 2026-12-26.
+contract `3.7.0` on 2026-12-26.
+
+This minor security exception follows 2.5.0 to preserve 3.x negotiation.
+Without proof (`client_session_id`), `health_check` and `admin(action="server_info")`
+now return summaries, `admin(action="connections")` withholds identity and
+`detect_stuck_agents` refuses the scan. Connection replies omit session keys.
 
 1. **Keep process identity honest.** Call `start_session(force_new=true)` once
    per process; reuse its `client_session_id` only within that process. Restarts
@@ -97,22 +102,17 @@ contract `4.0.0` on 2026-12-26.
    forecast; each value can mint a scored prediction. Keep its `prediction_id`
    and pair it with the observed outcome. Do not report
    `task_completed` for a turn or local edit.
-6. **Discover conditionally.** Use advertised tools and schemas directly. Only
-   when one is absent or unclear, call `list_tools` (which also reports the
-   contract version), then `describe_tool`; use `use_tool` only when the target
-   is omitted from the initial listing.
+6. **Discover conditionally.** Use advertised schemas directly. For missing or
+   unclear tools call `list_tools` (includes contract version), then
+   `describe_tool`. Reserve `use_tool` for omitted tools.
 
-See the
-[two-process walkthrough](https://github.com/cirwel/unitares/blob/master/docs/guides/AGENT_SESSION_WALKTHROUGH.md)
-for clean exit and handoff; exceptions and recovery follow.
+[Clean exit and handoff](https://github.com/cirwel/unitares/blob/master/docs/guides/AGENT_SESSION_WALKTHROUGH.md)
 
 ## Primary Workflow Names
 
-Use primary task-verb tools by default; each wraps a raw tool and returns a
-normalized envelope (`next_action`, `state_summary`, `risk_summary`,
-`memory_suggestions`, `recovery_hint`). `sync_state` instead returns a receipt
-by default (`schema: "sync_state.receipt.v1"`); `response_mode="compact"` gets
-its envelope.
+Prefer workflow tools for normalized envelopes (`next_action`, `state_summary`,
+`risk_summary`, `memory_suggestions`, `recovery_hint`). `sync_state` defaults to
+`sync_state.receipt.v1`. Use `response_mode="compact"` for its envelope.
 
 | Task | Primary workflow tool | Raw implementation tool |
 |------|---------------|----------------|

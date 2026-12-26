@@ -3,15 +3,37 @@
 from __future__ import annotations
 
 
+def diagnostic_caller_id() -> str | None:
+    """Only a resolver-owned, non-inferred binding identifies the caller."""
+    from src.mcp_handlers.context import get_context_resolved_agent_id, get_session_proof_origin
+
+    if get_session_proof_origin() == "server_inferred":
+        return None
+    return get_context_resolved_agent_id()
+
+
+def diagnostic_response(formatter, *args, **kwargs):
+    """Keep the automatic response signature subject to the same proof rule."""
+    from src.mcp_handlers.context import get_context_agent_id, reset_session_context, set_session_context
+
+    if not get_context_agent_id() or diagnostic_caller_id():
+        return formatter(*args, **kwargs)
+    # A direct handler may inherit an asserted or inferred identity. Hide it
+    # only while formatting the reply, leaving the dispatch context intact.
+    token = set_session_context()
+    try:
+        return formatter(*args, **kwargs)
+    finally:
+        reset_session_context(token)
+
+
 def can_read_diagnostics() -> bool:
-    from src.mcp_handlers.context import (
-        get_context_resolved_agent_id, get_session_proof_origin, get_session_signals,
-    )
+    from src.mcp_handlers.context import get_session_signals
     from src.mcp_handlers.identity.operator import is_operator_caller
 
     signals = get_session_signals()
     return bool(
-        (get_context_resolved_agent_id() and get_session_proof_origin() != "server_inferred")
+        diagnostic_caller_id()
         or (signals and signals.diagnostic_reader is True)
         or is_operator_caller()
     )

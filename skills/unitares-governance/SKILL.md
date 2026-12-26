@@ -170,12 +170,12 @@ maturity. Pass
 lands. Use raw `process_agent_update()` when you need the unwrapped handler
 response.
 
-Check `refused: true` before `success` on the tool result. Strict identity
-refusals can carry `success: true`. A harness onboarding decline omits
-`success`. Stop, read `status` and `hint`, and follow `next_step`,
-`safe_options` and `do_not` when supplied. Never automatically mint a
-replacement. The target handler did not run, though the resolver may have
-recorded identity bookkeeping.
+Check `refused: true` before `success` on the tool result. Raw refusals
+can omit `success`. Wrapped refusals can carry `success: true`, including
+a harness onboarding decline. Stop, read `status` and `hint`, and follow
+`next_step`, `safe_options` and `do_not` when supplied. Never automatically
+mint a replacement. A dispatch refusal skips the target handler, though
+the resolver may have recorded identity bookkeeping.
 
 ## Knowledge Layer
 

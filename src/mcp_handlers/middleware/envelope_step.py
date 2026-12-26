@@ -424,6 +424,10 @@ def _append_more_results(
         row.update(
             _lift(item, "type", "status", "retrieval_tier", "imported_memory", "resolution_notes")
         )
+        # "open" alone would present a corrected row as current.
+        corrections = item.get("corrected_by")
+        if isinstance(corrections, list) and corrections:
+            row["corrected_by"] = str(corrections[0])
         # Who wrote it, as a label only: one line per row has no room for the
         # writer line or the identity, which the record's details read gives.
         by = item.get("by")
@@ -511,6 +515,10 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 successor = successor[0] if successor else None
             if successor:
                 suggestion["superseded_by"] = str(successor)
+            # Same rule for a row a later entry corrected but did not replace.
+            corrections = item.get("corrected_by")
+            if isinstance(corrections, list) and corrections:
+                suggestion["corrected_by"] = str(corrections[0])
             discovery_id = item.get("discovery_id") or item.get("id")
             if discovery_id is not None:
                 suggestion["discovery_id"] = discovery_id

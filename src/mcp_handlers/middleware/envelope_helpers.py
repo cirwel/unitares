@@ -2558,6 +2558,7 @@ def _truncate_search_projection(
             for key in (
                 "status",
                 "superseded_by",
+                "corrected_by",
                 "last_activity_days",
                 "last_written_on",
                 "imported_memory",

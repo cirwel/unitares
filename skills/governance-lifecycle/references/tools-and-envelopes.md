@@ -43,7 +43,7 @@ callable.
 - `identity(client_session_id=...)` — confirm runtime identity and continuity
   resolution; never call with no arguments, and pass `continuity_token` for
   proof-owned UUID rebinds.
-- `health_check()` — cached summary on MCP. Pass your `client_session_id`
+- `health_check()` returns a cached summary on MCP. Pass your `client_session_id`
   for component checks and `lite=false` for full detail. Invoke through
   `use_tool` under progressive advertisement. Process details from
   `admin(action="server_info")` and the `detect_stuck_agents` sweep also
@@ -73,8 +73,9 @@ callable.
   (`list_inference_hosts`): `effort="standard"` queries a local host, while
   `effort="thorough"` or `host_ids=[...]` (parallel 2–3 host council) requires
   `privacy="cloud_allowed"` and the opt-in CLI host-adapter extension. Cap at
-  one consult per design decision. A host sees only the brief, never your files
-  or repository: paste the diff, text and source excerpts in. A failure with
+  one consult per design decision. The server supplies only the brief. Include
+  relevant excerpts and verify claims about code or live state outside it.
+  A failure with
   `failure.upstream.hint` means the host ran but gave no usable answer, which is
   usually the brief, not an outage; follow `recovery.action`.
 - `dialectic()` — structured review router (`get`, `list`, `quick`, `request`,

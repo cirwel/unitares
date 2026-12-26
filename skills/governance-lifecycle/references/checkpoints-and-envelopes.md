@@ -81,11 +81,11 @@ finding writes):
   the behavioral baseline forms is permission to continue under current policy,
   not a validated all-clear.
 - **Typed identity refusals** carry `refused: true` and `status`. Check these
-  first. Strict identity refusals can carry `success: true` for SDK compatibility.
-  Follow `next_step`, `safe_options` and `do_not` when present. A harness decline
-  (`harness_onboarding_declined`) omits `success` and supplies `policy` and
-  `hint`. The target handler did not run, though the resolver may have recorded
-  identity bookkeeping.
+  first. The raw refusal can omit `success`. Wrapped refusals can carry
+  `success: true`, including `harness_onboarding_declined` with `policy` and
+  `hint`. Follow `next_step`, `safe_options` and `do_not` when present. A
+  dispatch refusal skips the target handler, though the resolver may have
+  recorded identity bookkeeping.
 
 ## Neutral Checkpoints and `state_persistence` Receipts
 

@@ -367,3 +367,120 @@ def test_unbound_health_drill_reports_only_public_fields(monkeypatch, capsys, su
     output = capsys.readouterr().out
     assert summary["status"] in output
     assert "checks: 0" not in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("transport", ["rest", "mcp"])
+@pytest.mark.parametrize("route", ["direct", "use_tool"])
+@pytest.mark.parametrize("target", ["server_info", "connections", "health_check", "detect_stuck_agents"])
+async def test_shared_principal_is_not_diagnostic_proof(monkeypatch, transport, route, target):
+    from src.mcp_handlers.lifecycle import stuck
+    from tests.helpers import read_transport as rt
+
+    name = "admin" if target in ("server_info", "connections") else target
+    args = {"action": target} if name == "admin" else {}
+    args["agent_id"] = rt.AGENT_UUID
+    snapshot = {"status": "healthy", "checks": {"db": "private"}}
+    info = {"version": "1", "current_pid": 42, "pid_file": "/private/server"}
+    with patch("src.services.health_snapshot.get_snapshot", return_value=(snapshot, 1, None)), \
+         patch("src.mcp_handlers.admin.handlers.build_server_info_payload", return_value=info), \
+         patch("src.services.http_tool_service.get_health_check_data", AsyncMock()) as deep, \
+         patch.object(stuck, "run_stuck_agent_sweep", AsyncMock()) as sweep:
+        if transport == "rest":
+            if route == "use_tool":
+                name, args = "use_tool", {"tool_name": name, "arguments": args}
+            result, _, resolve = await rt.rest_call(
+                monkeypatch, name, args, headers={"X-Client-Id": "shared-client"}, strict=True,
+            )
+            resolve.assert_not_awaited()
+        else:
+            signals = rt.signals(oauth_client_id="oauth:shared-client")
+            seen = await rt.mcp_call(monkeypatch, route, name, signals, target_arguments=args, strict=True)
+            assert not seen["resolve_calls"]
+            result = seen["result"]
+    deep.assert_not_awaited()
+    sweep.assert_not_awaited()
+    assert result.get("agent_signature", {}).get("uuid") is None
+    assert "shared-client" not in json.dumps(result)
+    if target == "connections":
+        if transport == "rest":
+            assert result["binding_status"] == "unchecked_without_session_proof"
+            assert result["session_bound"] is None
+        else:
+            assert result["binding_status"] == "unbound"
+            assert result["session_bound"] is False
+        assert result["resolved_agent_id"] is result["resolved_uuid"] is None
+    elif target == "server_info":
+        assert result["version"] == "1" and "current_pid" not in result and "pid_file" not in result
+    elif target == "health_check":
+        assert result["status"] == "healthy" and "checks" not in result
+    else:
+        assert result["error_code"] == "DIAGNOSTICS_RESTRICTED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inferred", [False, True])
+async def test_diagnostic_replies_omit_unproven_context_identity(monkeypatch, inferred):
+    from src.mcp_handlers.admin.handlers import handle_get_connection_status
+    from src.mcp_handlers.lifecycle.stuck import handle_detect_stuck_agents
+
+    if inferred:
+        context.update_context_agent_id("assertion")
+        monkeypatch.setattr(context, "get_session_proof_origin", lambda: "server_inferred")
+    args = {"agent_id": "assertion"}
+    with patch("src.services.health_snapshot.get_snapshot", return_value=({"status": "healthy"}, 1, None)), \
+         patch("src.mcp_handlers.admin.handlers.build_server_info_payload", return_value={"version": "1"}):
+        for handler in (handle_get_connection_status, handle_get_server_info,
+                        handle_health_check, handle_detect_stuck_agents):
+            result = json.loads((await handler(args))[0].text)
+            assert result["agent_signature"] == {"uuid": None}
+            assert result.get("resolved_uuid") is None
+            assert result.get("resolved_agent_id") is None
+            assert context.get_context_agent_id() == "assertion"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("route", ["direct", "use_tool"])
+async def test_connection_status_keeps_proven_binding_private_to_caller(monkeypatch, route):
+    from tests.helpers import read_transport as rt
+
+    args = {"action": "connections", "client_session_id": "process-session"}
+    signals = rt.signals(oauth_client_id="oauth:shared-client")
+    seen = await rt.mcp_call(monkeypatch, route, "admin", signals, target_arguments=args, strict=True)
+    name = "admin"
+    if route == "use_tool":
+        name, args = "use_tool", {"tool_name": name, "arguments": args}
+    rest, _, _ = await rt.rest_call(
+        monkeypatch, name, args, headers={"X-Client-Id": "shared-client"}, strict=True,
+    )
+    for result in (seen["result"], rest):
+        assert result["session_bound"] is True
+        assert result["resolved_uuid"] == rt.AGENT_UUID[:8] + "..."
+        assert "process-session" not in json.dumps(result)
+        assert "shared-client" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("target", ["get_server_info", "get_connection_status", "server_info"])
+async def test_legacy_diagnostic_names_do_not_disclose_identity(monkeypatch, target):
+    from tests.helpers import read_transport as rt
+
+    headers = {"X-Client-Id": "shared-client"}
+    with patch("src.mcp_handlers.admin.handlers.build_server_info_payload",
+               return_value={"version": "1", "current_pid": 42}):
+        direct, _, _ = await rt.rest_call(monkeypatch, target, {}, headers=headers, strict=True)
+        gateway, _, _ = await rt.rest_call(
+            monkeypatch, "use_tool", {"tool_name": target, "arguments": {}}, headers=headers, strict=True,
+        )
+        mcp = await rt.mcp_call(monkeypatch, "use_tool", target, rt.signals(oauth_client_id="oauth:shared-client"))
+    for reply in (direct, gateway, mcp["result"]):
+        assert reply.get("agent_signature", {}).get("uuid") is None
+        assert "resolved_agent_id" not in reply and "current_pid" not in reply
+        assert "shared-client" not in json.dumps(reply)
+    if target == "get_server_info":
+        assert direct["version"] == "1"
+    else:
+        assert direct.get("refused") or direct.get("error_code") == "TOOL_NOT_FOUND"

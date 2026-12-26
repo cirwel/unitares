@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `4.0.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.7.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -155,8 +155,9 @@ parameters through `describe_tool(tool_name=..., action=...)`.
 
 Adding a compatible capability increments the contract version. Renaming,
 removing, or changing the meaning of an existing capability requires a new
-major negotiated interface release or an explicit deprecation window. The
-document schema family changes only when the contract document’s shape breaks
+major negotiated interface release or an explicit deprecation window.
+The 3.7.0 entry documents a security exception for diagnostic access.
+The document schema family changes only when the contract document’s shape breaks
 compatibility, as distinguished below. Raw implementation
 names may remain callable for compatibility even when the preferred workflow
 alias is the documented integration name.
@@ -1638,11 +1639,26 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 - **Schema digests:** none move; no tool, argument or input schema changes.
 - **Client action:** none unless a client reads a dropped entry from a routine reply.
 
-## 4.0.0 (2026-12-26)
+## 3.5.0 (2026-12-23)
 
-This is a major release because the same unbound calls that returned
-diagnostics in 3.x now return summaries or a refusal. The document shape
-is unchanged, so the schema stays `unitares.interface-contract.v1`.
+A consult or council that was answered carries guidance.coverage saying its hosts were supplied only the brief; the council's standing note no longer says members answered when none did.
+
+- **Description:** the full description of `consult` says what its host is sent ("sent only the brief, not your files, repository, local paths or running system") rather than that it "cannot" open files or run commands, which the server does not observe. The short first line already says the same and is unchanged.
+- **Output:** `guidance.coverage` is added to a single consultation that was answered (completed or degraded) and to a council in which at least one member answered. It says each host was supplied only the brief and that what it says about code or live state the brief did not show should be checked before it is relied on. It states what was supplied because the server does not observe what a host did. A refusal, a failure and a council nobody answered do not carry it.
+- **Output:** `guidance.council` is reworded to the present tense ("Each member answers on its own...") because it is also returned when no member answered.
+- **Unchanged:** the schema names, `council_id`, the error codes, member entries (they never carried `guidance`) and everything recorded.
+- **Compatibility:** a minor release. One optional key is added inside `guidance` and one guidance string changes.
+- **Schema digests:** none move; no tool, argument or input schema changes.
+- **Client action:** none.
+
+## 3.7.0 (2026-12-26)
+
+This minor release makes an explicit security exception to the usual
+deprecation rule. Like the REST credential tightening shipped with 2.5.0,
+it narrows what an unproven caller receives. Health and process details,
+fleet scans and connection identity require proof. Keeping major 3 lets
+existing `unitares-resident` clients negotiate the contract. Tool names and
+the document schema `unitares.interface-contract.v1` stay the same.
 
 - **Compatibility:** Without diagnostic access, an unbound client loses
   `checks`, `operator_summary`, `redis_present`, `identity_continuity_mode`,
@@ -1651,6 +1667,10 @@ is unchanged, so the schema stays `unitares.interface-contract.v1`.
   build date, detailed tool counts, PIDs, uptime, process list, process
   limit and PID file details. `detect_stuck_agents({})` returns
   `DIAGNOSTICS_RESTRICTED` before scanning the fleet.
+  `admin(action='connections')` remains available before onboarding. It
+  reports the caller's identity only with a proven binding and never
+  returns session keys. Shared client or connection headers alone cannot
+  establish a binding.
   Where identity is required, unbound `request_review` calls over REST,
   `use_tool` or stdio return `identity_required` before selector validation.
   When validation runs, unsupported actions (including explicit null),
@@ -1662,9 +1682,9 @@ is unchanged, so the schema stays `unitares.interface-contract.v1`.
 
 The handshake records the existing identity refusal shape in
 `federation.lifecycle.refusal_envelope`. Check `refused: true`, `status` and
-`tool` on the tool result before checking `success`. Strict identity refusals
-can carry `success: true`. A harness onboarding decline omits `success`.
-Neither calls for a fresh mint.
+`tool` on the tool result before checking `success`. A refusal can omit
+`success` or carry `success: true`, including a harness onboarding decline
+wrapped by the server. Neither form calls for a fresh mint.
 On successful calls, a `continuity_token_invalid` warning now includes
 `bound` and reports `resolved_via: "unbound"` if no identity resolved.
 

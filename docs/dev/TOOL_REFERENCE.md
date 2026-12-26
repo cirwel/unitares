@@ -1241,11 +1241,11 @@ EXAMPLE REQUEST:
 PARAMS:
 - critical_margin_timeout_minutes (default 5)
 - tight_margin_timeout_minutes (default 15, effective floor 60)
-- min_updates (default 1) — agents below this are treated as orphans, not stuck
+- min_updates (default 1) excludes agents with fewer updates
 - include_pattern_detection (default true)
 - auto_recover (default false; operator only)
 - note_cooldown_minutes (default 120)
-- max_age_minutes — DEPRECATED, accepted but ignored (kept for API compatibility)
+- max_age_minutes is deprecated and ignored (kept for API compatibility)
 
 ### `observe`
 
@@ -1359,7 +1359,7 @@ Read accepts_host_id_from, not available, to learn which tool will take it. An u
 
 Ask 1-3 models about pasted text; supplied only the brief, not your files or live system (advisory; on-record: request_review).
 
-Send a brief, get back advisory model evidence, never a governed verdict. The host is supplied only the brief: it cannot open your files, repository or local paths, or run your commands, so paste the diff, text and any source excerpts into it. effort='thorough' asks a strong model (Claude, Codex or Antigravity) from a family other than the caller's, when detectable, unless host_id explicitly pins an existing host. Automatic selection follows consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE; without that order it requires exactly one eligible available peer. It needs privacy='cloud_allowed' and an operator extension a default install lacks (see list_inference_hosts); without both it fails unless automatic routing uses allow_degraded=true, which returns a local answer instead. Requires a bound identity. Audited as event_type='consultation', readable by bound agents: route and keyed hashes, never text (key: record.hash_key). Does not update your governance state. host_id pins a host and infers omitted effort (standard for Ollama/HF, thorough for CLI); an explicit effort must match. External hosts require cloud_allowed and pinned calls require allow_degraded=false. No host fallback or same-family exclusion applies to explicit selection. host_ids asks 2 or 3 CLI hosts the same brief in parallel: each answers separately under members, with its own record, and nothing combines the answers. model picks a local model (standard lane). Use delegate_inference for model or timeout control on a CLI host; consult takes no sampling control. Full diagnostics explain tokens_used: backend aggregate usage, not answer length or comparable billed cost.
+Send a brief, get back advisory model evidence, never a governed verdict. The host is sent only the brief, not your files, repository, local paths or running system, so paste the diff, text and any source excerpts into it. effort='thorough' asks a strong model (Claude, Codex or Antigravity) from a family other than the caller's, when detectable, unless host_id explicitly pins an existing host. Automatic selection follows consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE; without that order it requires exactly one eligible available peer. It needs privacy='cloud_allowed' and an operator extension a default install lacks (see list_inference_hosts); without both it fails unless automatic routing uses allow_degraded=true, which returns a local answer instead. Requires a bound identity. Audited as event_type='consultation', readable by bound agents: route and keyed hashes, never text (key: record.hash_key). Does not update your governance state. host_id pins a host and infers omitted effort (standard for Ollama/HF, thorough for CLI); an explicit effort must match. External hosts require cloud_allowed and pinned calls require allow_degraded=false. No host fallback or same-family exclusion applies to explicit selection. host_ids asks 2 or 3 CLI hosts the same brief in parallel: each answers separately under members, with its own record, and nothing combines the answers. model picks a local model (standard lane). Use delegate_inference for model or timeout control on a CLI host; consult takes no sampling control. Full diagnostics explain tokens_used: backend aggregate usage, not answer length or comparable billed cost.
 
 ### `call_model`
 
@@ -1717,20 +1717,20 @@ Returns the server-authored governance skill bundle, read fresh from disk on eve
 ### `admin`
 
 - **Tier** advanced · **operation** admin · **stability** beta
-- **Identity:** `required`; `pre_onboard` for `server_info`
+- **Identity:** `required`; `pre_onboard` for `connections`, `server_info`
 - **Timeout:** 20s for the router; some actions stop sooner (table below)
 - **Related:** `health_check`, `observe`, `config`
 
 Run a server-side diagnostic or maintenance operation; for cached subsystem health use health_check(client_session_id=...).
-Actions: server_info (public summary, process details with diagnostic access); connections, debug_context, workspace_health, telemetry, tool_usage, cleanup_locks, validate_path, reset_monitor (bound).
+Actions: server_info, connections (unbound); debug_context, workspace_health, telemetry, tool_usage, cleanup_locks, validate_path, reset_monitor (bound).
 telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true (fleet-wide cumulative state, not a window_hours slice).
 
-Runs one server-side diagnostic or maintenance operation named by action. Only server_info answers an unbound caller, with version, transport, tool count and health. Process details require a resolved identity or diagnostic credentials. Other actions need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; use health_check(client_session_id=...) for component checks. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
+Runs one server-side diagnostic or maintenance operation named by action. Only server_info and connections answer an unbound caller; the rest need a bound identity. server_info shows version, transport, tool count and health. Process details require a resolved identity or diagnostic credentials. connections reports transport and binding status without session keys. Pass client_session_id to verify your own binding. debug_context shows the identity-injection and registry detail behind a dispatch problem. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
 
 | Action | Identity | Timeout (at most) | Older names |
 |---|---|---|---|
 | `cleanup_locks` | required | 15s | — |
-| `connections` | required | 5s | — |
+| `connections` | pre_onboard | 5s | — |
 | `debug_context` | required | 5s | — |
 | `reset_monitor` | required | 10s | — |
 | `server_info` | pre_onboard | 10s | `get_server_info` |

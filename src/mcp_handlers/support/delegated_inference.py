@@ -588,6 +588,7 @@ async def run_delegated_inference(
         # Why model_used may be None (the CLI did not report one) and any
         # mid-run model switch the host observed; dropped here until 2026-09-26.
         "model_reporting_status": adapter_provenance.get("model_reporting_status"),
+        "model_substitution_status": adapter_provenance.get("model_substitution_status"),
         "model_reroutes": adapter_provenance.get("model_reroutes") or [],
         "model_requested": request.model,
         "task_type": request.task_type,

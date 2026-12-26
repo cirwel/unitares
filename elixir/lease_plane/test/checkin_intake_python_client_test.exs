@@ -369,13 +369,22 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClientTest do
 
       not_found = %{"result" => %{"success" => false, "error_code" => "CHECKPOINT_NOT_FOUND"}}
 
-      assert {:error, {:lookup_not_answered, "CHECKPOINT_NOT_FOUND"}} =
+      assert {:error, {:lookup_refused_first, "CHECKPOINT_NOT_FOUND"}} =
                PythonClient.read_lookup({:ok, 200, not_found})
 
       refused = %{"result" => %{"status" => "identity_required"}}
 
-      assert {:error, {:lookup_not_answered, "identity_required"}} =
+      # Named exactly as the classifier names the delivery's own refusal.
+      assert {:error, {:lookup_refused_first, "identity_required:unspecified"}} =
                PythonClient.read_lookup({:ok, 200, refused})
+
+      fault =
+        put_in(refused, ["result", "surface_context"], %{
+          "identity_resolution_failure" => "pg_lookup_exception"
+        })
+
+      assert {:error, {:lookup_not_answered, "identity_required"}} =
+               PythonClient.read_lookup({:ok, 200, fault})
     end
 
     test "a found receipt without an accepted checkpoint id is unrecognised" do

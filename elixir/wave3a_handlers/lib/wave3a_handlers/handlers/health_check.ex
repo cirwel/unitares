@@ -23,7 +23,7 @@ defmodule Wave3aHandlers.Handlers.HealthCheck do
   ## Handler contract
 
   Mirrors the Python `handle_health_check` diagnostic view in
-  `src/mcp_handlers/admin/handlers.py` — specifically the
+  `src/mcp_handlers/admin/handlers.py`, specifically the
   `lite` argument (default true) that strips per-check detail and the
   `_cache` block that summarizes snapshot age/staleness. The Python probe
   at `src/mcp_handlers/wave3a_probe.py::_health_snapshot` returns the FULL
@@ -50,7 +50,7 @@ defmodule Wave3aHandlers.Handlers.HealthCheck do
   ## §2.6 parity contract
 
   Before public filtering, the lite response mirrors the Python handler's
-  lite diagnostic payload — `status`, `version`,
+  lite diagnostic payload, including `status`, `version`,
   `redis_present`, `identity_continuity_mode`, `status_breakdown`,
   `operator_summary`, `timestamp`, `checks`, `_note`, `_cache`. Volatile
   fields (timestamps, `_cache.age_seconds`, `_cache.produced_at`) are

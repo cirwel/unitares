@@ -5,7 +5,8 @@
 # (`strict`), so every merge re-dirties every other open PR. GitHub's own merge
 # queue would handle this at the root, but it is unavailable on a user-owned
 # repo (verified 2026-08-02: the rulesets API 422s on the merge_queue rule
-# type), and conventions §4 records the CodeQL work it would need besides.
+# type); in `cirwel/unitares`, all seven required checks — including
+# `.github/workflows/codeql.yml` — now carry `merge_group` triggers.
 #
 # With auto-merge set, GitHub updates an armed PR's branch itself when the base
 # moves, but not reliably and not for every armed PR at once: on 2026-09-27 it
@@ -41,6 +42,12 @@
 #      leaves the retry unspent, up to PR_QUEUE_RERUN_TRIES ticks on one head;
 #      after that the label stays on, since each try adds two label events to
 #      the PR and past a few hundred GitHub stops showing it new ones (#3036).
+#      Positively classified unassigned macOS runner starvation
+#      (scripts/ops/classify_infra_failure.py) is handled in a separate
+#      exponential-backoff lane (up to PR_QUEUE_INFRA_RETRY_MAX unlabelled
+#      attempts per approval/declaration lineage, including recovery when the
+#      retried label is already present) and yields the slot while pending or
+#      backing off.
 #
 # The approval label is the merge decision. The authorized delivery owner applies
 # it when entering the queue, at readiness or after a later verified grant and
@@ -118,6 +125,7 @@
 #   - arming anything that does not carry the label, or that targets a branch
 #     other than PR_QUEUE_BASE (a stacked PR runs no CI; arming it merges it).
 set -uo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # The engine has no deployment selected. Host wrappers provide their own
 # repository/base and preserve any existing queue-state location.
@@ -142,6 +150,8 @@ held() {  # <pr-json> -> the hold label it carries, if any
 READY_HOLD_LABELS="${PR_QUEUE_READY_HOLD_LABELS-$HOLD_LABELS}"
 RETRIED_LABEL="${PR_QUEUE_RETRIED_LABEL:-merge-retried}"
 RERUN_TRIES="${PR_QUEUE_RERUN_TRIES:-3}"
+INFRA_RETRY_MAX="${PR_QUEUE_INFRA_RETRY_MAX:-4}"
+INFRA_RETRY_BACKOFF_MIN="${PR_QUEUE_INFRA_RETRY_BACKOFF_MIN:-20}"
 BASE_GRACE_MIN="${PR_QUEUE_BASE_GRACE_MIN:-3}"
 STALL_WARN_MIN="${PR_QUEUE_STALL_WARN_MIN:-90}"
 OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_OPAQUE_BLOCK_GRACE_MIN:-90}"
@@ -469,6 +479,12 @@ esac
 case "$ADOPT_MIN" in
   ''|*[!0-9]*) log "PR_QUEUE_ADOPT_MIN must be a whole number of minutes; nothing done"; exit 1 ;;
 esac
+case "$INFRA_RETRY_MAX" in
+  ''|0?*|*[!0-9]*) log "PR_QUEUE_INFRA_RETRY_MAX must be a whole number (no leading zero); nothing done"; exit 1 ;;
+esac
+case "$INFRA_RETRY_BACKOFF_MIN" in
+  ''|0?*|*[!0-9]*) log "PR_QUEUE_INFRA_RETRY_BACKOFF_MIN must be a whole number of minutes (no leading zero); nothing done"; exit 1 ;;
+esac
 
 READ_RETRY_DELAY="${PR_QUEUE_READ_RETRY_DELAY:-1}"
 gh_read_once_retry() {
@@ -498,6 +514,87 @@ clear_unreadable() {  # <slot>
   [ "$DRY_RUN" = "1" ] && return 0
   [ -f "$UNREADABLE_FILE" ] || return 0
   awk -v s="$1" '$1 != s' "$UNREADABLE_FILE" >"$UNREADABLE_FILE.tmp" 2>/dev/null && mv "$UNREADABLE_FILE.tmp" "$UNREADABLE_FILE" 2>/dev/null || true
+}
+
+# Spaced exponential backoff retries for positively-classified unassigned-runner
+# starvation: "<pr> <lineage-ts> <attempts> <next-retry-epoch>" per PR. Keyed to
+# the approval/declaration lineage (not per head) so base updates cannot reset
+# the budget, and kept separate from code-failure `merge-retried`.
+INFRA_RETRIES_FILE="$STATE_FILE.infra-retries"
+infra_retry_state() {  # <pr> <lineage-ts> -> "<attempts> <next-epoch>"; fails closed on unreadable/corrupt file
+  local row
+  if [ -e "$INFRA_RETRIES_FILE" ]; then
+    [ -f "$INFRA_RETRIES_FILE" ] && [ -r "$INFRA_RETRIES_FILE" ] || return 1
+  else
+    echo "0 0"
+    return 0
+  fi
+  row=$(awk -v n="$1" -v l="$2" '
+    $1 == n && $2 == l {
+      found = 1
+      if (NF >= 4 && $3 ~ /^(0|[1-9][0-9]*)$/ && $4 ~ /^(0|[1-9][0-9]*)$/) {
+        val = $3 " " $4
+      } else {
+        val = "BAD"
+      }
+    }
+    END { if (found) print val; else print "0 0" }
+  ' "$INFRA_RETRIES_FILE" 2>/dev/null) || return 1
+  [ "$row" != "BAD" ] && [ -n "$row" ] || return 1
+  echo "$row"
+}
+infra_backoff_seconds() {  # <attempt-number (1-based)> -> exponential backoff seconds (capped at 2^6x)
+  local exp=$(( $1 - 1 ))
+  [ "$exp" -lt 0 ] && exp=0
+  [ "$exp" -gt 6 ] && exp=6
+  echo $(( INFRA_RETRY_BACKOFF_MIN * 60 * (1 << exp) ))
+}
+record_infra_retry() {  # <pr> <lineage-ts> <attempts> <next-epoch>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$INFRA_RETRIES_FILE")" || return 1
+  tmp="$INFRA_RETRIES_FILE.tmp.$$"
+  if [ -f "$INFRA_RETRIES_FILE" ]; then
+    [ -r "$INFRA_RETRIES_FILE" ] || return 1
+    awk -v n="$1" '$1 != n' "$INFRA_RETRIES_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  else
+    : >"$tmp" || { rm -f "$tmp"; return 1; }
+  fi
+  echo "$1 $2 $3 $4" >>"$tmp" && mv "$tmp" "$INFRA_RETRIES_FILE" || { rm -f "$tmp"; return 1; }
+}
+clear_infra_retries() {  # <pr>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -f "$INFRA_RETRIES_FILE" ] || return 0
+  [ -r "$INFRA_RETRIES_FILE" ] || return 1
+  tmp="$INFRA_RETRIES_FILE.tmp.$$"
+  awk -v n="$1" '$1 != n' "$INFRA_RETRIES_FILE" >"$tmp" && mv "$tmp" "$INFRA_RETRIES_FILE" || { rm -f "$tmp"; return 1; }
+}
+# Prints the single Actions run ID when every failed check is strictly a subset
+# of {`macos platform tests`, `test (3.12)`}, `macos platform tests` concluded
+# CANCELLED, and every failed entry resolves to the same Actions run ID; returns
+# 1 otherwise with zero API calls.
+macos_runner_candidate_run() {  # <pr-json>
+  local run_id
+  run_id=$(q -r '
+    failed as $f
+    | if ($f | length) == 0 then empty
+      elif all($f[]; ((.name // .context // "") == "macos platform tests" or (.name // .context // "") == "test (3.12)"))
+           and any($f[]; (.name // .context // "") == "macos platform tests" and (.conclusion // "") == "CANCELLED")
+      then
+        [$f[] | (.detailsUrl // .targetUrl // "") | try (capture("/actions/runs/(?<id>[0-9]+)").id) catch null] as $ids
+        | if all($ids[]; . != null) and (($ids | unique | length) == 1) then $ids[0] else empty end
+      else empty end' <<<"$1" 2>/dev/null) || return 1
+  [ -n "$run_id" ] || return 1
+  echo "$run_id"
+}
+# Exit codes: 0=unassigned-runner (prints failure epoch on stdout),
+# 2=retry in flight/CI grace, 3=transient API/tool error (defer), 1=not starvation
+classify_infra_failure() {  # <run-id> <head-sha>
+  local classifier="$SCRIPT_DIR/classify_infra_failure.py"
+  [ -f "$classifier" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 "$classifier" --repo "$REPO" --run-id "$1" --head "$2"
 }
 
 # Pin the base before reading the PRs, so the rules, the diffs and the PRs'
@@ -1350,6 +1447,79 @@ while read -r pr; do
 
   others='[rollup[] | select((.name // .context) != "review")] as $o | {statusCheckRollup: $o}'
   if [ "$(q "$others | failed | length" <<<"$pr")" -gt 0 ]; then
+    if [ "$INFRA_RETRY_MAX" -gt 0 ] \
+       && [ "$(q "$others | pending | length" <<<"$pr")" -eq 0 ] \
+       && infra_run=$(macos_runner_candidate_run "$(q -c "$others" <<<"$pr")"); then
+      infra_rc=0
+      infra_failed_epoch=$(classify_infra_failure "$infra_run" "$head") || infra_rc=$?
+      case "$infra_failed_epoch" in ''|*[!0-9]*) infra_failed_epoch=0 ;; esac
+      if [ "$infra_rc" -eq 2 ]; then
+        clear_unreadable "declared-infra-$n"
+        log "#$n declared ready; unassigned-runner retry already in progress or in CI grace on run $infra_run; waiting"
+        continue
+      elif [ "$infra_rc" -ge 3 ]; then
+        if ! record_unreadable "declared-infra-$n" "$head"; then
+          log "#$n declared ready; unassigned-runner classification unreadable on run $infra_run, and state could not be recorded ($UNREADABLE_FILE); deferring"
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification temporarily unreadable" "$declared_last_act"
+          continue
+        fi
+        tries=$(unreadable_ticks "declared-infra-$n" "$head")
+        if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+          log "#$n declared ready; unassigned-runner classification unreadable on run $infra_run across $tries ticks; skipped"
+          notify "$n" declared-infra-unreadable "$head" "not promoted: \`macos platform tests\` failure on run \`$infra_run\` could not be classified across $tries consecutive checks. Re-run the workflow or check CI manually."
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification unreadable across $tries checks" "$declared_last_act"
+        else
+          log "#$n declared ready; unassigned-runner classification temporarily unreadable on run $infra_run ($tries of $UNREADABLE_TICKS); deferring"
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$declared_last_act"
+        fi
+        continue
+      elif [ "$infra_rc" -eq 0 ]; then
+        clear_unreadable "declared-infra-$n"
+        if ! infra_state=$(infra_retry_state "$n" "$declared_at"); then
+          log "#$n declared ready; infra retry state unreadable ($INFRA_RETRIES_FILE); skipping retry"
+          record_observation "$pr" declared automation_broken declared-unreadable "infra retry state unreadable" "$declared_last_act"
+          continue
+        fi
+        read -r infra_attempts infra_next_at <<<"$infra_state"
+        now_epoch=$(date -u +%s)
+        if [ "$infra_attempts" -ge "$INFRA_RETRY_MAX" ]; then
+          log "#$n declared ready; macOS runner starvation exhausted ($infra_attempts/$INFRA_RETRY_MAX) on run $infra_run; skipped"
+          notify "$n" declared-infra-exhausted "$head" "not promoted: \`macos platform tests\` exhausted $infra_attempts automatic macOS runner recovery attempt(s) (repeated runner unavailability or refused re-runs). Re-run the workflow once runners recover, or remove and re-add \`$READY_LABEL\` to reset retries."
+          record_observation "$pr" declared automation_broken declared-infra-exhausted "not promoted: macos platform tests exhausted $infra_attempts automatic recovery attempts" "$declared_last_act"
+          continue
+        fi
+        next_attempts=$((infra_attempts + 1))
+        wait_until="$infra_next_at"
+        if [ "$infra_failed_epoch" -gt 0 ]; then
+          cool_until=$(( infra_failed_epoch + $(infra_backoff_seconds "$next_attempts") ))
+          [ "$cool_until" -gt "$wait_until" ] && wait_until="$cool_until"
+        fi
+        if [ "$now_epoch" -lt "$wait_until" ]; then
+          rem_min=$(( (wait_until - now_epoch + 59) / 60 ))
+          log "#$n declared ready; macOS runner starvation on run $infra_run; backoff ${rem_min}m remaining (retry $next_attempts of $INFRA_RETRY_MAX)"
+          continue
+        fi
+        next_at=$(( now_epoch + $(infra_backoff_seconds $((next_attempts + 1))) ))
+        # Persist first: if state cannot be recorded, re-running would repeat forever.
+        if ! record_infra_retry "$n" "$declared_at" "$next_attempts" "$next_at"; then
+          log "#$n declared ready; could not record infra retry state ($INFRA_RETRIES_FILE); not re-running"
+          record_observation "$pr" declared automation_broken declared-unreadable "could not persist infra retry state" "$declared_last_act"
+          continue
+        fi
+        if infra_out=$(act gh run rerun "$infra_run" --failed -R "$REPO" 2>&1); then
+          [ -n "$infra_out" ] && echo "$infra_out"
+          log "#$n declared ready; macOS runner starvation on run $infra_run; started infra retry $next_attempts of $INFRA_RETRY_MAX"
+        elif grep -qiE "already running|already in progress|status is (in_progress|queued|waiting|pending|requested)" <<<"$infra_out"; then
+          record_infra_retry "$n" "$declared_at" "$infra_attempts" "$infra_next_at" || true
+          log "#$n declared ready; run $infra_run already in progress; waiting without burning infra retry"
+        else
+          log "#$n declared ready; infra rerun of $infra_run refused (counted as attempt $next_attempts of $INFRA_RETRY_MAX): $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
+        fi
+        continue
+      else
+        clear_unreadable "declared-infra-$n"
+      fi
+    fi
     failed_names=$(q -r "$others | failed | map(.name // .context) | unique | join(\", \")" <<<"$pr")
     log "#$n declared ready but checks failed on ${head:0:8}; skipped"
     notify "$n" declared-failing "$head" "not promoted: $failed_names failed on this head. Fix it, then renew the declaration (remove the \`$READY_LABEL\` label, then add it)."
@@ -1457,6 +1627,7 @@ while read -r pr; do
   # approval that cannot be pinned is withdrawn; the declaration then stands
   # and the next tick promotes it again.
   if at=$(latest_label_time "$n") && [ -n "$at" ] && pin "$n" "$head" "$at" "$declared_fp"; then
+    clear_infra_retries "$n" || true
     act gh pr edit "$n" -R "$REPO" --remove-label "$READY_LABEL" \
       || log "#$n queued; $READY_LABEL could not be removed and is retried next tick"
   else
@@ -1562,10 +1733,10 @@ clear_refused_arms() {  # <pr>
   awk -v n="$1" '$1 != n' "$ARM_REFUSALS_FILE" >"$ARM_REFUSALS_FILE.tmp" && mv "$ARM_REFUSALS_FILE.tmp" "$ARM_REFUSALS_FILE"
 }
 # A refusal is not always a check that is late or stuck: a required check may
-# never have started on the head at all. CodeQL default setup does not start
-# its analysis on a head Dependabot pushed itself, so branch protection waits
-# on `Analyze (...)` checks that will never come, and re-running a job cannot
-# help. From the PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS-th refusal on a head
+# never have started on the head at all — for example, `Analyze (...)` when a
+# branch predates the repository's CodeQL workflow or its `pull_request`
+# trigger did not run on that head, so re-running a job cannot help. From the
+# PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS-th refusal on a head
 # (default 3), the queue looks for required checks with no run and no status
 # on it and, if it finds any, says so on the PR. The required names are the
 # ones the fleet runner's pre-arm wrapper enforces, FLEET_QUEUE_REQUIRED_CHECKS
@@ -1607,7 +1778,7 @@ absent_checks_notice() {  # <names, one per line> -> what to tell the PR about t
     echo "queue found no run or status for $names on this head. Check the workflow trigger and prerequisite jobs."
     return 0
   fi
-  echo "$names never started on this head, so the queue cannot arm it. If Dependabot pushed this head itself, CodeQL default setup does not start its analysis; a push by the agents' GitHub App does (\`gh pr update-branch\` when the branch is behind its base, otherwise an empty commit). A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
+  echo "$names never started on this head, so the queue cannot arm it. Update the branch from \`$BASE\` (\`gh pr update-branch\` when behind, otherwise push an empty commit from the agents' GitHub App) so CodeQL analysis starts on this head. A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
 }
 armed_by_script() {  # <pr> <enabledAt>
   local at
@@ -2071,78 +2242,195 @@ while read -r labelled_at n head last_act; do
       record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
     fi
   fi
-  if [ "$failed" -gt 0 ] && { [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; }; then
+  infra_state_ok=1
+  infra_attempts=0
+  infra_next_at=0
+  if [ "$INFRA_RETRY_MAX" -gt 0 ]; then
+    if infra_state=$(infra_retry_state "$n" "$labelled_at"); then
+      read -r infra_attempts infra_next_at <<<"$infra_state"
+    else
+      infra_state_ok=0
+    fi
+  fi
+  pr_merge_state=$(jq -r .mergeStateStatus <<<"$pr")
+  infra_run=""
+  if [ "$failed" -gt 0 ] && [ "$INFRA_RETRY_MAX" -gt 0 ]; then
+    infra_run=$(macos_runner_candidate_run "$pr") || infra_run=""
+  fi
+  if [ "$failed" -gt 0 ] && { [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ] || [ "$infra_attempts" -gt 0 ] || [ "$infra_state_ok" -eq 0 ] || [ -n "$infra_run" ]; }; then
     # An unretried BEHIND PR is updated onto the fresh base first; once its
-    # retry is spent on this head (or an unrecorded pre-existing label) and
-    # checks still fail, base moves no longer re-update it.
+    # retry is spent on this head (or an unrecorded pre-existing label), or while
+    # an infra-retry lineage is in backoff (including initial cooldown) or
+    # exhausted, base moves do not loop it back into update-branch.
     if [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
       continue  # its run is still going; failed jobs can be re-run once it ends
     fi
-    if [ "$has_retried" -eq 1 ]; then
-      failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
-      mark_evaluated "$n"
-      if [ "$(refused_reruns "$n" "$head")" -ge "$RERUN_TRIES" ]; then
-        log "#$n: GitHub would not re-run its failed checks on ${head:0:8}; skipped until $RETRIED_LABEL is removed"
-        record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names; re-run/fix and remove $RETRIED_LABEL" "$last_act"
-        continue
-      fi
-      log "#$n: $failed check(s) still failing after one retry; skipped until $RETRIED_LABEL is removed"
-      notify "$n" failing "$head" "skipped: $failed_names still failing after one automatic re-run. Fix it, then remove the \`$RETRIED_LABEL\` label."
-      record_observation "$pr" queued needs_owner failing "skipped: $failed_names still failing after auto-retry; fix and remove $RETRIED_LABEL" "$last_act"
-      continue
-    fi
-    runs=$(q -r 'failed | [.[] | (.detailsUrl // .targetUrl // "")
-                           | capture("/actions/runs/(?<id>[0-9]+)") | .id]
-                 | unique | .[]' <<<"$pr") \
-      || { log "#$n could not read its failing checks; skipped"; continue; }
-    if [ -z "$runs" ]; then
-      log "#$n: $failed failing check(s) are not Actions runs; skipped"
-      mark_evaluated "$n"
-      record_observation "$pr" queued needs_owner failing "skipped: failing non-Actions check(s)" "$last_act"
-      continue
-    fi
-    # Mark first: if the marker cannot be applied, re-running would repeat forever.
-    act gh pr edit "$n" -R "$REPO" --add-label "$RETRIED_LABEL" \
-      || { log "#$n could not apply $RETRIED_LABEL; not re-running"; continue; }
-    record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
-    started=0
-    for run in $runs; do
-      if out=$(act gh run rerun "$run" --failed -R "$REPO" 2>&1); then
-        started=$((started + 1))
-        [ -n "$out" ] && echo "$out"
-      else
-        log "#$n: run $run did not re-run: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
-      fi
-    done
-    if [ "$started" -eq 0 ]; then
-      if ! record_refused_rerun "$n" "$head"; then
-        # Uncounted, the tries never run out: keep the marker rather than loop.
-        log "#$n: no re-run started, and the refusal could not be recorded ($RERUNS_FILE); leaving $RETRIED_LABEL on"
-        continue
-      fi
-      tries=$(refused_reruns "$n" "$head")
-      if [ "$tries" -ge "$RERUN_TRIES" ]; then
-        # Toggling the label every tick would bury the PR's timeline (#3036).
-        failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
-        log "#$n: no re-run started in $tries tries on ${head:0:8}; leaving $RETRIED_LABEL on"
-        notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $failed_names ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
+    if [ -n "$infra_run" ]; then
+      infra_rc=0
+      infra_failed_epoch=$(classify_infra_failure "$infra_run" "$head") || infra_rc=$?
+      case "$infra_failed_epoch" in ''|*[!0-9]*) infra_failed_epoch=0 ;; esac
+      if [ "$infra_rc" -eq 2 ]; then
+        clear_unreadable "queue-infra-$n"
+        log "#$n: unassigned-runner retry already in progress or in CI grace on run $infra_run; trying next PR"
         mark_evaluated "$n"
-        record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names ($tries tries)" "$last_act"
-      elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
-        clear_retried_head "$n" || true
-        log "#$n: no re-run started; retry not spent ($tries of $RERUN_TRIES)"
+        continue
+      elif [ "$infra_rc" -ge 3 ]; then
+        mark_evaluated "$n"
+        if ! record_unreadable "queue-infra-$n" "$head"; then
+          log "#$n: unassigned-runner classification unreadable on run $infra_run, and state could not be recorded ($UNREADABLE_FILE); deferring and trying next PR"
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification temporarily unreadable" "$last_act"
+          continue
+        fi
+        tries=$(unreadable_ticks "queue-infra-$n" "$head")
+        if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+          log "#$n: unassigned-runner classification unreadable on run $infra_run across $tries ticks; trying next PR"
+          notify "$n" infra-unreadable "$head" "skipped: \`macos platform tests\` failure on run \`$infra_run\` could not be classified across $tries consecutive checks. Re-run the workflow or check CI manually."
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification unreadable across $tries checks" "$last_act"
+        else
+          log "#$n: unassigned-runner classification temporarily unreadable on run $infra_run ($tries of $UNREADABLE_TICKS); deferring and trying next PR"
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$last_act"
+        fi
+        continue
+      elif [ "$infra_rc" -eq 0 ]; then
+        clear_unreadable "queue-infra-$n"
+        if [ "$infra_state_ok" -ne 1 ]; then
+          log "#$n: infra retry state unreadable ($INFRA_RETRIES_FILE); skipping retry"
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken state-unreadable "infra retry state unreadable" "$last_act"
+          continue
+        fi
+        now_epoch=$(date -u +%s)
+        if [ "$infra_attempts" -ge "$INFRA_RETRY_MAX" ]; then
+          log "#$n: macOS runner starvation exhausted ($infra_attempts/$INFRA_RETRY_MAX) on run $infra_run; skipped"
+          mark_evaluated "$n"
+          notify "$n" infra-exhausted "$head" "skipped: \`macos platform tests\` exhausted $infra_attempts automatic macOS runner recovery attempt(s) (repeated runner unavailability or refused re-runs). Re-run the workflow once runners recover, or remove and re-add \`$LABEL\` to reset retries."
+          record_observation "$pr" queued automation_broken infra-exhausted "skipped: macos platform tests exhausted $infra_attempts automatic recovery attempts" "$last_act"
+          continue
+        fi
+        next_attempts=$((infra_attempts + 1))
+        wait_until="$infra_next_at"
+        if [ "$infra_failed_epoch" -gt 0 ]; then
+          cool_until=$(( infra_failed_epoch + $(infra_backoff_seconds "$next_attempts") ))
+          [ "$cool_until" -gt "$wait_until" ] && wait_until="$cool_until"
+        fi
+        if [ "$now_epoch" -lt "$wait_until" ]; then
+          rem_min=$(( (wait_until - now_epoch + 59) / 60 ))
+          log "#$n: macOS runner starvation on run $infra_run; backoff ${rem_min}m remaining (retry $next_attempts of $INFRA_RETRY_MAX); trying next PR"
+          mark_evaluated "$n"
+          continue
+        fi
+        next_at=$(( now_epoch + $(infra_backoff_seconds $((next_attempts + 1))) ))
+        # Persist first: if state cannot be recorded, re-running would repeat forever.
+        if ! record_infra_retry "$n" "$labelled_at" "$next_attempts" "$next_at"; then
+          log "#$n: could not record infra retry state ($INFRA_RETRIES_FILE); not re-running"
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken state-unreadable "could not persist infra retry state" "$last_act"
+          continue
+        fi
+        if [ "$pr_merge_state" = "BEHIND" ]; then
+          log "#$n: macOS runner starvation backoff elapsed while BEHIND; updating onto $BASE (infra retry $next_attempts of $INFRA_RETRY_MAX)"
+          act gh pr update-branch "$n" -R "$REPO" || log "#$n: infra backoff update-branch failed (counted as attempt $next_attempts of $INFRA_RETRY_MAX)"
+          mark_evaluated "$n"
+          exit 0
+        fi
+        if infra_out=$(act gh run rerun "$infra_run" --failed -R "$REPO" 2>&1); then
+          [ -n "$infra_out" ] && echo "$infra_out"
+          log "#$n: macOS runner starvation on run $infra_run; started infra retry $next_attempts of $INFRA_RETRY_MAX (without $RETRIED_LABEL); trying next PR"
+        elif grep -qiE "already running|already in progress|status is (in_progress|queued|waiting|pending|requested)" <<<"$infra_out"; then
+          record_infra_retry "$n" "$labelled_at" "$infra_attempts" "$infra_next_at" || true
+          log "#$n: run $infra_run already in progress; trying next PR without burning infra retry"
+        else
+          log "#$n: infra rerun of $infra_run refused (counted as attempt $next_attempts of $INFRA_RETRY_MAX): $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
+        fi
+        mark_evaluated "$n"
+        continue
       else
-        log "#$n: no re-run started, and $RETRIED_LABEL could not be removed; remove it by hand to retry"
+        clear_unreadable "queue-infra-$n"
       fi
-    else
-      log "#$n: $failed failing check(s); re-ran $started run(s) once"
     fi
-    continue
+    if [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; then
+      if [ "$has_retried" -eq 1 ]; then
+        failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
+        mark_evaluated "$n"
+        if [ "$(refused_reruns "$n" "$head")" -ge "$RERUN_TRIES" ]; then
+          log "#$n: GitHub would not re-run its failed checks on ${head:0:8}; skipped until $RETRIED_LABEL is removed"
+          record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names; re-run/fix and remove $RETRIED_LABEL" "$last_act"
+          continue
+        fi
+        log "#$n: $failed check(s) still failing after one retry; skipped until $RETRIED_LABEL is removed"
+        notify "$n" failing "$head" "skipped: $failed_names still failing after one automatic re-run. Fix it, then remove the \`$RETRIED_LABEL\` label."
+        record_observation "$pr" queued needs_owner failing "skipped: $failed_names still failing after auto-retry; fix and remove $RETRIED_LABEL" "$last_act"
+        continue
+      fi
+      runs=$(q -r 'failed | [.[] | (.detailsUrl // .targetUrl // "")
+                             | capture("/actions/runs/(?<id>[0-9]+)") | .id]
+                   | unique | .[]' <<<"$pr") \
+        || { log "#$n could not read its failing checks; skipped"; continue; }
+      if [ -z "$runs" ]; then
+        log "#$n: $failed failing check(s) are not Actions runs; skipped"
+        mark_evaluated "$n"
+        record_observation "$pr" queued needs_owner failing "skipped: failing non-Actions check(s)" "$last_act"
+        continue
+      fi
+      # Mark first: if the marker cannot be applied, re-running would repeat forever.
+      act gh pr edit "$n" -R "$REPO" --add-label "$RETRIED_LABEL" \
+        || { log "#$n could not apply $RETRIED_LABEL; not re-running"; continue; }
+      record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
+      started=0
+      for run in $runs; do
+        if out=$(act gh run rerun "$run" --failed -R "$REPO" 2>&1); then
+          started=$((started + 1))
+          [ -n "$out" ] && echo "$out"
+        else
+          log "#$n: run $run did not re-run: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+        fi
+      done
+      if [ "$started" -eq 0 ]; then
+        if ! record_refused_rerun "$n" "$head"; then
+          # Uncounted, the tries never run out: keep the marker rather than loop.
+          log "#$n: no re-run started, and the refusal could not be recorded ($RERUNS_FILE); leaving $RETRIED_LABEL on"
+          continue
+        fi
+        tries=$(refused_reruns "$n" "$head")
+        if [ "$tries" -ge "$RERUN_TRIES" ]; then
+          # Toggling the label every tick would bury the PR's timeline (#3036).
+          failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
+          log "#$n: no re-run started in $tries tries on ${head:0:8}; leaving $RETRIED_LABEL on"
+          notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $failed_names ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names ($tries tries)" "$last_act"
+        elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+          clear_retried_head "$n" || true
+          log "#$n: no re-run started; retry not spent ($tries of $RERUN_TRIES)"
+        else
+          log "#$n: no re-run started, and $RETRIED_LABEL could not be removed; remove it by hand to retry"
+        fi
+      else
+        log "#$n: $failed failing check(s); re-ran $started run(s) once"
+      fi
+      continue
+    fi
   elif [ "$failed" -eq 0 ] && [ "$has_retried" -eq 1 ] && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
     log "#$n: checks passed; clearing stale $RETRIED_LABEL"
     act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL" \
       && { clear_retried_head "$n" || true; } \
       || log "#$n: could not remove $RETRIED_LABEL; retried next tick"
+  fi
+  # A PR with an active infra retry whose rollup now shows only pending checks
+  # (failed=0, pending>0) yields the slot rather than arming across a scarce
+  # macOS runner wait or replacing its in-flight head with update-branch.
+  if [ "$failed" -eq 0 ] && [ "$infra_attempts" -gt 0 ] && [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
+    log "#$n: infra retry $infra_attempts of $INFRA_RETRY_MAX still pending; trying next PR"
+    mark_evaluated "$n"
+    continue
+  fi
+  # Clear infra-retry budget only once the affected Tests checks actually
+  # concluded cleanly (`test (3.12)` SUCCESS and `macos platform tests` SUCCESS
+  # or SKIPPED) — never on an empty, review-only, or partial rollup.
+  if [ "$failed" -eq 0 ] \
+     && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ] \
+     && [ "$(q 'any(rollup[]; (.name // .context // "") == "test (3.12)" and ((.conclusion // .state // "") == "SUCCESS")) and any(rollup[]; (.name // .context // "") == "macos platform tests" and ((.conclusion // .state // "") == "SUCCESS" or (.conclusion // .state // "") == "SKIPPED"))' <<<"$pr")" = "true" ]; then
+    clear_infra_retries "$n" || true
   fi
 
   # A delegated sensitive PR needs `review` to have passed, stated here and

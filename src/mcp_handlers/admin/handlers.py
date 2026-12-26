@@ -10,7 +10,9 @@ from pathlib import Path
 from ..utils import success_response, error_response, require_registered_agent
 from ..decorators import mcp_tool
 from ..validators import validate_file_path_policy
-from src.diagnostic_visibility import can_read_diagnostics, visible_diagnostics
+from src.diagnostic_visibility import (
+    can_read_diagnostics, diagnostic_caller_id, diagnostic_response, visible_diagnostics,
+)
 from src.logging_utils import get_logger
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 
@@ -231,7 +233,8 @@ def build_server_info_payload() -> Dict[str, Any]:
 @mcp_tool("get_server_info", timeout=10.0, requires_identity="pre_onboard", register=False)
 async def handle_get_server_info(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Get MCP server version, process information, and health status"""
-    return success_response(visible_diagnostics("get_server_info", build_server_info_payload()))
+    payload = visible_diagnostics("get_server_info", build_server_info_payload())
+    return diagnostic_response(success_response, payload)
 
 @mcp_tool("check_continuity_health", timeout=15.0, register=False)
 async def handle_check_continuity_health(arguments: Dict[str, Any]) -> Sequence[TextContent]:
@@ -443,7 +446,8 @@ async def handle_health_check(arguments: Dict[str, Any]) -> Sequence[TextContent
     snapshot, age_seconds, produced_at = get_snapshot()
 
     if snapshot is None:
-        return error_response(
+        return diagnostic_response(
+            error_response,
             "Health snapshot not yet available — the deep health probe has "
             "not run. Try again in a few seconds.",
         )
@@ -454,7 +458,7 @@ async def handle_health_check(arguments: Dict[str, Any]) -> Sequence[TextContent
         public = visible_diagnostics("health_check", {
             **snapshot, "_cache": {"stale": is_stale(age_seconds)},
         })
-        return success_response(public)
+        return diagnostic_response(success_response, public)
     if lite:
         response = {
             "status": snapshot.get("status"),
@@ -492,7 +496,7 @@ async def handle_health_check(arguments: Dict[str, Any]) -> Sequence[TextContent
         "probe_interval_seconds": PROBE_INTERVAL_SECONDS,
         "staleness_threshold_seconds": STALENESS_THRESHOLD_SECONDS,
     }
-    return success_response(response)
+    return diagnostic_response(success_response, response)
 
 # register=False: this name is an `admin` alias, and resolve_alias rewrites it
 # before handler lookup -- see the "one name, one home" note in tool_stability.py.
@@ -884,14 +888,22 @@ async def handle_debug_request_context(arguments: Dict[str, Any]) -> Sequence[Te
         import traceback
         legacy_bindings = {"error": str(e), "traceback": traceback.format_exc()}
 
+    # Redact session keys (bearer credentials) into opaque references matching
+    # legacy_bindings above.
+    from ..identity.session import session_id_reference as _session_id_ref
+    redacted_session_key = _session_id_ref(session_key) if session_key else None
+    redacted_context_session_key = (
+        _session_id_ref(context_session_key) if context_session_key else None
+    )
+
     # SIMPLIFIED: Just show raw diagnostics - no complex logic
     result = {
         "success": True,
         "timestamp": datetime.now().isoformat(),
         "transport": transport,
         "session": {
-            "session_key": session_key,
-            "context_session_key": context_session_key,
+            "session_key": redacted_session_key,
+            "context_session_key": redacted_context_session_key,
             "context_agent_id": context_agent_id,
             "note": "context_agent_id is AUTHORITATIVE (from identity_v2). Use identity() to check your identity."
         },
@@ -997,7 +1009,7 @@ async def handle_validate_file_path(arguments: Dict[str, Any]) -> Sequence[TextC
 
 # register=False: this name is an `admin` alias, and resolve_alias rewrites it
 # before handler lookup -- see the "one name, one home" note in tool_stability.py.
-@mcp_tool("get_connection_status", timeout=5.0, register=False)
+@mcp_tool("get_connection_status", timeout=5.0, requires_identity="pre_onboard", register=False)
 async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
     Get MCP connection status and tool availability.
@@ -1020,36 +1032,96 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
     import src.mcp_handlers as _handlers
     tools_available = len(getattr(_handlers, 'TOOL_HANDLERS', {})) > 0
     
-    # Get current session identity if available
-    session_bound = False
+    # Get current session identity if available (never report a server-inferred
+    # binding as this caller's bound session, and never probe shared
+    # connection/client headers that #945 declined to bind).
+    session_bound: Optional[bool] = False
+    binding_status = "unbound"
+    binding_note: Optional[str] = None
     resolved_agent_id = None
     resolved_uuid = None
     try:
-        from ..context import get_context_agent_id
-        context_id = get_context_agent_id()
+        from ..context import (
+            get_csid_injected_source,
+            get_csid_transport_injected,
+            get_session_signals,
+            get_unbound_resolution,
+        )
+        context_id = diagnostic_caller_id()
         if context_id:
             session_bound = True
+            binding_status = "bound"
             resolved_uuid = context_id
-            # Try to get display name
             if context_id in mcp_server.agent_metadata:
                 meta = mcp_server.agent_metadata[context_id]
                 resolved_agent_id = getattr(meta, 'structured_id', None) or getattr(meta, 'label', None)
+        else:
+            # #945 skips pre_onboard resolution for connection/client-scoped
+            # headers (Mcp-Session-Id is shared with subagents; X-Client-Id is
+            # client-wide). When resolution did NOT run (no unbound resolution
+            # recorded and no explicit caller-supplied credential), report that
+            # binding was not checked rather than claiming session_bound=False
+            # or probing the shared header. On REST, _inject_http_client_session
+            # copies X-Client-Id into arguments["client_session_id"] and records
+            # get_csid_injected_source(), so exclude transport/header-injected
+            # copies here. When a caller DID supply proof that missed/expired,
+            # leave session_bound=False ("unbound").
+            from ..identity.credential_issuance import is_inferred_session_key
+
+            _arg_csid = (arguments or {}).get("client_session_id")
+            _csid_was_injected = bool(
+                get_csid_transport_injected() or get_csid_injected_source()
+            )
+            _caller_supplied_proof = bool(
+                (arguments or {}).get("continuity_token")
+                or (
+                    not _csid_was_injected
+                    and isinstance(_arg_csid, str)
+                    and _arg_csid.strip()
+                    and not is_inferred_session_key(_arg_csid.strip())
+                )
+            )
+            signals = get_session_signals()
+            if (
+                get_unbound_resolution() is None
+                and not _caller_supplied_proof
+                and signals
+                and (signals.mcp_session_id or signals.x_client_id)
+            ):
+                _has_shared_hdr = bool(
+                    signals.mcp_session_id
+                    or (
+                        signals.x_client_id
+                        and not is_inferred_session_key(str(signals.x_client_id).strip())
+                    )
+                )
+                if _has_shared_hdr:
+                    session_bound = None
+                    binding_status = "unchecked_without_session_proof"
+                    binding_note = (
+                        "Connection/client headers are not resolved on pre_onboard reads; "
+                        "pass client_session_id to verify this process's binding."
+                    )
     except Exception:
         pass
     
     status = "connected" if (server_available and tools_available) else "disconnected"
     
-    return success_response({
+    payload: Dict[str, Any] = {
         "status": status,
         "server_available": server_available,
         "tools_available": tools_available,
         "transport": transport,
         "session_bound": session_bound,
+        "binding_status": binding_status,
         "resolved_agent_id": resolved_agent_id,
         "resolved_uuid": (resolved_uuid[:8] + "...") if resolved_uuid else None,
         "message": "✅ Tools Connected" if status == "connected" else "❌ Tools Not Available",
         "recommendation": "You can use MCP tools" if status == "connected" else "Check MCP server connection and configuration"
-    }, arguments=arguments)
+    }
+    if binding_note:
+        payload["binding_note"] = binding_note
+    return diagnostic_response(success_response, payload, arguments=arguments)
 
 # REMOVED: quick_start - deprecated Dec 2025, identity auto-binds on first tool call
 # Mint with start_session(force_new=true); set a display name with

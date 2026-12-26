@@ -363,7 +363,7 @@ async def proxy_to_beam(
       ``coordination_failure.wave_3a.fallback``.
     - ``"decode_error"`` — body was not valid JSON. Emits
       ``coordination_failure.wave_3a.fallback``.
-    - ``"other"`` — unexpected error. Emits ``coordination_failure.wave_3a.fallback``.
+    - ``"other"`` indicates an unexpected error. Emits ``coordination_failure.wave_3a.fallback``.
     - ``"envelope_invalid"`` — JSON parsed but failed §2.2 shape check.
       Emits ``coordination_failure.wave_3a.envelope_invalid``.
 
