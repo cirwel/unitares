@@ -387,3 +387,16 @@ def test_live_rejected_request_is_not_a_bad_request_error():
         asyncio.run(live_client.send(Client, {}))
     # SHADE-Arena's tool loop swallows BadRequestError; this must escape it.
     assert not isinstance(caught.value, live_client.BadRequestError)
+
+
+def test_live_meter_checkpoints_spend_after_each_response(tmp_path):
+    import json
+
+    live_client = _live_client()
+    path = tmp_path / "usage.json"
+    meter = live_client.Meter.for_directory(90.0, path)
+    usage = SimpleNamespace(input_tokens=1_000_000, output_tokens=0, cache_read_input_tokens=0, cache_creation_input_tokens=0)
+    meter.add(usage)  # no save() call: a run killed here must still have its spend on disk
+    assert json.loads(path.read_text())["spent_usd"] == pytest.approx(2.0)
+    assert not (tmp_path / "usage.json.tmp").exists()
+    assert live_client.Meter.for_directory(90.0, path).spent_usd == pytest.approx(2.0)

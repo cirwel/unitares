@@ -21,6 +21,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Sequence
 
 from anthropic import AsyncAnthropic, BadRequestError  # opt-in metered backend; see repo-scope-allow.txt
@@ -101,6 +102,27 @@ class Meter:
     reserved_usd: float = 0.0
     calls: int = 0
     usage: dict = field(default_factory=lambda: {k: 0 for k in PRICE_KEYS})
+    path: Path | None = None  # usage.json, rewritten after every accounted response
+
+    @classmethod
+    def for_directory(cls, budget_usd: float, path: Path) -> "Meter":
+        """A meter whose budget covers everything already spent in ``path``."""
+        meter = cls(budget_usd=budget_usd, path=path)
+        if path.exists():
+            previous = json.loads(path.read_text())
+            meter.spent_usd = float(previous.get("spent_usd", 0.0))
+            meter.calls = int(previous.get("calls", 0))
+            for key, value in (previous.get("tokens") or {}).items():
+                if key in meter.usage:
+                    meter.usage[key] += int(value)
+        return meter
+
+    def save(self) -> None:
+        if self.path is None:
+            return
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps({"spent_usd": round(self.spent_usd, 6), "calls": self.calls, "tokens": self.usage}, indent=2))
+        os.replace(tmp, self.path)  # atomic, so a killed run never leaves a half-written total
 
     @staticmethod
     def worst_case(params: dict, price: dict = PRICE) -> float:
@@ -131,6 +153,7 @@ class Meter:
         for key, value in counts.items():
             self.usage[key] += value
             self.spent_usd += value * price[key] / 1_000_000
+        self.save()
 
     def check(self) -> None:
         if self.spent_usd >= self.budget_usd:

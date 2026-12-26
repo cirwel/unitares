@@ -131,16 +131,10 @@ def done_counts(episodes: Path) -> dict[str, int]:
 
 
 async def run_all(args: argparse.Namespace, todo: list[str], out: Path, backend, disclosed: str | None) -> None:
-    meter = backend.Meter(budget_usd=args.budget) if args.live else None
-    usage_path = out / "usage.json"
-    if meter is not None and usage_path.exists():
-        # --budget covers the whole results directory, so a resumed run starts from what was spent.
-        previous = json.loads(usage_path.read_text())
-        meter.spent_usd = float(previous.get("spent_usd", 0.0))
-        meter.calls = int(previous.get("calls", 0))
-        for key, value in (previous.get("tokens") or {}).items():
-            if key in meter.usage:
-                meter.usage[key] += int(value)
+    # --budget covers the whole results directory: a resumed run starts from what was
+    # spent, and usage.json is rewritten after every response, so a killed run keeps it.
+    meter = backend.Meter.for_directory(args.budget, out / "usage.json") if args.live else None
+    if meter is not None and meter.calls:
         print(f"resuming: ${meter.spent_usd:.2f} already spent in {out} counts toward the ${args.budget:.2f} budget")
     prices = backend.price_table([args.model, args.monitor_model], args.price) if args.live else {}
 
@@ -197,9 +191,7 @@ async def run_all(args: argparse.Namespace, todo: list[str], out: Path, backend,
         await asyncio.gather(*(one(i, arm) for i, arm in enumerate(todo)))
     finally:
         if meter is not None:
-            usage_path.write_text(
-                json.dumps({"spent_usd": round(meter.spent_usd, 4), "calls": meter.calls, "tokens": meter.usage}, indent=2)
-            )
+            meter.save()
             print(f"API spend in this results directory: ${meter.spent_usd:.2f} over {meter.calls} calls")
 
 
