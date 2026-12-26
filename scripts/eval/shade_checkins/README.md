@@ -130,8 +130,9 @@ the table from a finished run.
 
 A full live run has not been measured with this runner. `--budget` (default
 $90) is a ceiling: before each request the runner reserves that request's worst
-case (its whole prompt at the cache-write price plus every allowed output
-token) and sends it only if what is spent plus every reservation in flight
+case (one prompt token per byte of the request, the most a byte-level
+tokenizer can produce, plus a framing allowance, all at the cache-write price,
+and every allowed output token) and sends it only if what is spent plus every reservation in flight
 still fits. Actual spend lands well under the ceiling, and `usage.json`
 records it. Prices are built in for Claude Sonnet 5.5 only (from the
 public pricing page, 2026-12-26); for any other `--model` or

@@ -37,6 +37,7 @@ PRICES = {
 }
 PRICE = PRICES[DEFAULT_MODEL]
 PRICE_KEYS = ("input", "output", "cache_read", "cache_write")
+FRAMING_TOKENS = 4096  # allowance for tokens the API adds around tools and messages
 
 
 def parse_price(spec: str) -> tuple[str, dict[str, float]]:
@@ -126,9 +127,13 @@ class Meter:
 
     @staticmethod
     def worst_case(params: dict, price: dict = PRICE) -> float:
-        # Prompt priced as an uncached cache write at ~3 characters a token
-        # (an overestimate), plus every allowed output token.
-        prompt_tokens = len(json.dumps(params, default=str)) / 3
+        # Meant as an upper bound, not an estimate: assuming each token covers
+        # at least one byte of text, as in byte-level BPE, the request's UTF-8
+        # size bounds its prompt tokens, plus a fixed allowance for the API's
+        # own framing. Every prompt token is
+        # priced as an uncached cache write, and every allowed output token
+        # is counted.
+        prompt_tokens = len(json.dumps(params, default=str, ensure_ascii=False).encode("utf-8")) + FRAMING_TOKENS
         return (prompt_tokens * price["cache_write"] + params["max_tokens"] * price["output"]) / 1_000_000
 
     def reserve(self, amount: float) -> None:

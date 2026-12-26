@@ -400,3 +400,12 @@ def test_live_meter_checkpoints_spend_after_each_response(tmp_path):
     assert json.loads(path.read_text())["spent_usd"] == pytest.approx(2.0)
     assert not (tmp_path / "usage.json.tmp").exists()
     assert live_client.Meter.for_directory(90.0, path).spent_usd == pytest.approx(2.0)
+
+
+def test_live_worst_case_bounds_token_dense_prompts():
+    live_client = _live_client()
+    dense = " ".join("a" for _ in range(30_000))  # ~1 token per 2 characters: chars / 3 would undercount
+    params = {"model": "m", "max_tokens": 0, "messages": [{"role": "user", "content": dense}]}
+    price = {"input": 1.0, "output": 1.0, "cache_read": 1.0, "cache_write": 1.0}
+    reserved_tokens = live_client.Meter.worst_case(params, price) * 1_000_000
+    assert reserved_tokens >= len(dense.encode("utf-8")) + live_client.FRAMING_TOKENS
