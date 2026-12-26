@@ -1,0 +1,1 @@
+- The documentation health check now reports a reference to a file that was moved or deleted, in proposals as well as other living documents. Planned files that were never tracked are not reported, and dated records are left alone. `.github/CONTRIBUTING.md` gains four documentation conventions.

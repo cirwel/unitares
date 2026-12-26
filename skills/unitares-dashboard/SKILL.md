@@ -88,6 +88,8 @@ data. Follow `baseOptions` in `sections/eisv.js`. No date adapter is loaded, so
 
 `RELOAD` runs while the section is active, the tab is visible and no input has
 focus: by polling when the WebSocket is closed, and after an event when it is open.
+Activity and Timeline (1h and 6h windows) also refetch every 30 seconds while it is
+open, because some of their rows are audit-only and send no event.
 Expensive views stay out of it and offer a manual refresh.
 
 For each event, `NOTIFY` runs first for any section. Then `APPLY` runs for the

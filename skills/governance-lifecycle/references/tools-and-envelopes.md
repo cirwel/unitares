@@ -92,6 +92,8 @@ callable.
   them by design). Choose a local model via `consult(model=...)` from
   `list_inference_hosts` for `ollama:local`.
 - `observe()` — read governance observations and fleet diagnostics.
+  `observe(action="agent")` defaults to you; its `tool_outcomes` counts your
+  tool calls, host-marked errors and repeated failures over 24 hours, unscored.
 - `config()` — read or change runtime thresholds; writes are privileged.
 - `list_tools()` / `describe_tool()` — inspect the deployed catalog; default
   `list_tools()` is a name-only handshake, `list_tools(lite=false)` returns rich

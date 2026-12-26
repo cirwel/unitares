@@ -141,10 +141,10 @@ _SEARCH_MORE_SUMMARY_CHARS = 100
 _SEARCH_MORE_BY_CHARS = 40
 
 
-_START_SESSION_BUDGET_BYTES = 1_350
+_START_SESSION_BUDGET_BYTES = 1_420
 
 
-_START_SESSION_SIBLING_BUDGET_BYTES = 1_700
+_START_SESSION_SIBLING_BUDGET_BYTES = 1_770
 
 
 _START_SESSION_NOTICE_ALLOWANCE_BYTES = 300
@@ -1111,6 +1111,17 @@ def _metrics_state_summary(
             )
         if value is not None:
             state.setdefault(key, value)
+    # Per-axis provenance travels with the E/I/S/V it describes, so the tier
+    # that shows no E/I/S/V does not carry it.
+    axis_readings = payload.get("axis_readings")
+    if not operational_only and isinstance(axis_readings, dict) and axis_readings:
+        state.setdefault("axis_readings", axis_readings)
+    # The agent's own stated-confidence trace rides beside them, without the
+    # list of recent values.
+    from src.stated_confidence import compact_trace
+    stated_confidence = compact_trace(payload.get("stated_confidence"))
+    if not operational_only and stated_confidence:
+        state.setdefault("stated_confidence", stated_confidence)
     return state
 
 

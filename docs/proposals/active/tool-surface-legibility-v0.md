@@ -1,12 +1,16 @@
 # Tool-surface legibility v0 — what an agent sees at selection time
 
-Status: Draft v0, design-only, unreviewed
+Status: Built (partial). The routing-line checker
+(`scripts/dev/check_tool_descriptions.py`, report-only unless `--strict`) and
+the inference and shared-memory routing lines shipped (#2680, #2685, merged
+2026-10-06). Not built: the `summary`/`detail` split in
+`tool_descriptions.json` and the session-start orientation map.
 Date: 2026-08-29
 
 ## Problem
 
 An agent choosing a tool reads names and first lines, under time pressure, while
-already mid-task. The current advertised (lite) surface fails that reader in
+already mid-task. As of 2026-08-29 the advertised (lite) surface failed that reader in
 three ways, none of which is a missing capability:
 
 1. **Near-synonym clusters with no selection cue.** Five advertised tools mean
@@ -97,7 +101,8 @@ already-decided facade semantics:
 
 The remaining advertised tools get the same treatment mechanically; these
 eleven are the ones where the *content* of the line is a design decision.
-(`leave_note`'s exact wording should follow whatever #2006 lands.)
+(#2006, merged 2026-08-29, kept `leave_note` undeprecated; its routing line
+has since shipped.)
 
 ### 3. Orientation at session start
 
