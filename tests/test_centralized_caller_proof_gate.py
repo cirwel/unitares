@@ -433,10 +433,12 @@ async def test_substrate_exemption_applies_only_to_resident_allowlist(
 async def test_resolve_caller_proof_exemption_fails_closed_and_logs_on_timeout(
     monkeypatch, clean_proof_context, caplog
 ):
-    """The 0.5s lookup budget applies inside resolve_caller_proof_exemption
-    (centralized gate only), logs a warning, and fails closed without changing
-    is_exempt_from_caller_proof's existing behavior for handler-owned paths."""
+    """The 0.5s lookup budget and failure logging apply inside
+    resolve_caller_proof_exemption (centralized gate only), failing closed on
+    both timeouts and DB exceptions without changing is_exempt_from_caller_proof's
+    existing behavior for handler-owned paths."""
     import logging
+    from src.mcp_handlers.context import set_caller_proof_exemption
     from src.mcp_handlers.identity_bootstrap import resolve_caller_proof_exemption
 
     async def _slow_true(_agent_uuid):
@@ -458,6 +460,20 @@ async def test_resolve_caller_proof_exemption_fails_closed_and_logs_on_timeout(
         assert await is_exempt_from_caller_proof(SIBLING_UUID) is True
 
     assert any("timed out" in rec.message for rec in caplog.records)
+
+    # DB/predicate exceptions also log a warning before failing closed
+    caplog.clear()
+    set_caller_proof_exemption(None)
+    broken_db = MagicMock()
+    broken_db.is_substrate_earned = AsyncMock(side_effect=RuntimeError("pg down"))
+    with (
+        caplog.at_level(logging.WARNING, logger="src.mcp_handlers.identity_bootstrap"),
+        patch("src.db.get_db", return_value=broken_db),
+    ):
+        assert await resolve_caller_proof_exemption(SIBLING_UUID) is False
+        assert await is_exempt_from_caller_proof(SIBLING_UUID) is False
+
+    assert any("pg down" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -1043,6 +1059,67 @@ async def test_mcp_operator_token_earns_caller_asserted_without_sticky_pollution
 
     assert resident_resp["ok"] is True
     assert outcome_seen == [SIBLING_UUID, SIBLING_UUID]
+
+    # 4) Self-service `agent` actions (update, release_presence) and `export`
+    # MUST NOT bind to OPERATOR_UUID on an operator-header connection, while
+    # targeted operator `agent` actions (archive, resume, delete) DO bind.
+    agent_seen = []
+
+    async def _capture_agent(arguments):
+        agent_seen.append((arguments.get("action"), get_context_resolved_agent_id()))
+        return success_response({"ok": True})
+
+    export_spy = AsyncMock(return_value=success_response({"ok": True}))
+    monkeypatch.setitem(TOOL_HANDLERS, "agent", _capture_agent)
+    monkeypatch.setitem(TOOL_HANDLERS, "export", export_spy)
+    sig_tok7 = set_session_signals(signals)
+    try:
+        with (
+            patch(
+                "src.mcp_handlers.identity.operator.resolve_operator_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": OPERATOR_UUID,
+                        "session_key": "operator:abc123",
+                        "source": "operator_token",
+                    }
+                ),
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": SIBLING_UUID,
+                        "persisted": False,
+                        "source": "redis",
+                    }
+                ),
+            ),
+            patch("src.tool_registration.record_tool_usage"),
+        ):
+            update_resp = await get_tool_wrapper("agent")(
+                action="update", tags=["self"]
+            )
+            release_resp = await get_tool_wrapper("agent")(
+                action="release_presence"
+            )
+            export_resp = await get_tool_wrapper("export")(action="file")
+            archive_resp = await get_tool_wrapper("agent")(
+                action="archive", agent_id=OTHER_UUID
+            )
+            resume_resp = await get_tool_wrapper("agent")(
+                action="resume", agent_id=OTHER_UUID
+            )
+    finally:
+        reset_session_signals(sig_tok7)
+
+    assert update_resp["status"] == "identity_required"
+    assert release_resp["status"] == "identity_required"
+    assert export_resp["status"] == "identity_required"
+    assert export_spy.await_count == 0
+    assert archive_resp["ok"] is True
+    assert resume_resp["ok"] is True
+    assert agent_seen == [("archive", OPERATOR_UUID), ("resume", OPERATOR_UUID)]
 
 
 @pytest.mark.asyncio

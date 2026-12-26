@@ -719,6 +719,20 @@ def strict_identity_refusal_payload(
 _EXEMPTION_LOOKUP_TIMEOUT_SECONDS = 0.5
 
 
+async def _check_exempt_from_caller_proof(agent_uuid: str) -> bool:
+    """Unwrapped substrate-exemption lookup shared by handler-owned and
+    centralized-gate entry points. Raises on DB/predicate errors so
+    ``resolve_caller_proof_exemption`` can log them before failing closed."""
+    from src.db import get_db
+
+    if await get_db().is_substrate_earned(agent_uuid):
+        return True
+    from src.identity.substrate import verify_substrate_earned
+
+    result = await verify_substrate_earned(agent_uuid)
+    return bool((result.get("conditions") or {}).get("dedicated_substrate"))
+
+
 async def is_exempt_from_caller_proof(agent_uuid: str | None) -> bool:
     """True when the resolved agent is a substrate-earned resident eligible for
     inferred-binding exemption.
@@ -740,28 +754,21 @@ async def is_exempt_from_caller_proof(agent_uuid: str | None) -> bool:
     tenure bar is still exempt.
 
     Fails closed: no agent or any error from either predicate is not exempt.
-    The centralized gate applies its bounded lookup timeout inside
-    ``resolve_caller_proof_exemption`` so handler-owned check-ins and knowledge
-    writes keep their existing contract unchanged.
+    The centralized gate applies its bounded lookup timeout and failure logging
+    inside ``resolve_caller_proof_exemption`` so handler-owned check-ins and
+    knowledge writes keep their existing contract unchanged.
     """
     if not agent_uuid:
         return False
     try:
-        from src.db import get_db
-
-        if await get_db().is_substrate_earned(agent_uuid):
-            return True
-        from src.identity.substrate import verify_substrate_earned
-
-        result = await verify_substrate_earned(agent_uuid)
-        return bool((result.get("conditions") or {}).get("dedicated_substrate"))
+        return await _check_exempt_from_caller_proof(agent_uuid)
     except Exception:
         return False
 
 
 async def resolve_caller_proof_exemption(agent_uuid: str | None) -> bool:
-    """Evaluate ``is_exempt_from_caller_proof`` at most once per request for a
-    given ``agent_uuid`` on the centralized strict gate, bounded by
+    """Evaluate caller-proof exemption at most once per request for a given
+    ``agent_uuid`` on the centralized strict gate, bounded by
     ``_EXEMPTION_LOOKUP_TIMEOUT_SECONDS``.
 
     Both the admission-gated renewal branch (``identity_step.py`` /
@@ -769,7 +776,7 @@ async def resolve_caller_proof_exemption(agent_uuid: str | None) -> bool:
     (``inferred_binding_gate_refusal``) read this helper so renewal and
     enforcement can never diverge if a second lookup times out or errors.
     Timeouts and lookup errors are logged before failing closed so operators
-    can distinguish slow DB lookups from non-exempt callers.
+    can distinguish slow or failing DB lookups from non-exempt callers.
     """
     if not agent_uuid:
         return False
@@ -782,8 +789,14 @@ async def resolve_caller_proof_exemption(agent_uuid: str | None) -> bool:
     if cached is not None and cached[0] == agent_uuid:
         return cached[1]
     try:
+        # Delegate to is_exempt_from_caller_proof when patched in tests, else
+        # invoke the unwrapped helper so DB errors reach our warning log.
+        if is_exempt_from_caller_proof is _DEFAULT_IS_EXEMPT_FN:
+            coro = _check_exempt_from_caller_proof(agent_uuid)
+        else:
+            coro = is_exempt_from_caller_proof(agent_uuid)
         exempt = await asyncio.wait_for(
-            is_exempt_from_caller_proof(agent_uuid),
+            coro,
             timeout=_EXEMPTION_LOOKUP_TIMEOUT_SECONDS,
         )
     except asyncio.TimeoutError:
@@ -804,6 +817,9 @@ async def resolve_caller_proof_exemption(agent_uuid: str | None) -> bool:
         exempt = False
     set_caller_proof_exemption((agent_uuid, exempt))
     return exempt
+
+
+_DEFAULT_IS_EXEMPT_FN = is_exempt_from_caller_proof
 
 
 def _format_retry_call(

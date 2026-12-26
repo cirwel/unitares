@@ -67,9 +67,11 @@ derivation ignores both.
     `mcp_session_id` as unproven across both cold and warm states unless
     corroborated by a verified `continuity_token`. Clients calling
     centralized-gate tools (for example `config(action='set')`, `outcome_event`,
-    `dialectic`, `admin`) must send explicit per-process proof
-    (`client_session_id`, `continuity_token`, `X-Session-ID`, or
-    `X-Unitares-Operator` on operator/admin surfaces).
+    `dialectic`, `admin`) over a stateful MCP connection carrying
+    `Mcp-Session-Id` must send `client_session_id` or `continuity_token` (or
+    `X-Unitares-Operator` on operator/admin surfaces); `X-Session-ID` only
+    satisfies derivation when `Mcp-Session-Id` is absent because tier 3
+    outranks tier 4.
 - **`server_inferred`** — everything the server *derived* or inferred from a
   shared transport/client credential rather than a per-session proof:
   `oauth_client_id` (an OAuth application principal shared across chats under
@@ -77,10 +79,16 @@ derivation ignores both.
   fallbacks, an invalid token, and a `client_session_id` the transport injected
   on the caller's behalf. These can resolve a session for a write in non-strict
   deployments, and never answer a pre-onboard read. Under strict identity:
-  - Handler-owned check-ins (`process_agent_update`) and knowledge writes
-    (`leave_note`, non-`notices` `knowledge` actions) refuse `server_inferred`
-    bindings unless `is_exempt_from_caller_proof` holds for a substrate-earned
-    resident.
+  - Handler-owned check-ins (`process_agent_update`) and gated/high-severity
+    knowledge writes (`knowledge` `store`/`update` at `high`/`critical`
+    severity, plus `cleanup`, `synthesize`, `supersede`, `promote`, `audit`)
+    refuse non-exempt `server_inferred` bindings unless
+    `is_exempt_from_caller_proof` holds for a substrate-earned resident.
+    Low/medium-severity knowledge writes (`leave_note`,
+    `knowledge(action='note')`, and low/medium `store`/`update`) instead
+    substitute an anonymous `anonkg_*` writer identity for non-exempt inferred
+    bindings so the write is stored without attributing it to the inferred
+    agent.
   - Centralized-gate required tools default fail-closed to `reject_no_exempt`
     (unconditional refusal with **no** substrate-earned exemption — covering
     operator, admin, config, calibration, lifecycle, dialectic, export,

@@ -60,20 +60,18 @@ _IDENTITY_LIFECYCLE_TOOLS = frozenset({"identity", "onboard", "bind_session"})
 # Operator/admin surfaces eligible for /mcp/ X-Unitares-Operator identity
 # binding when no explicit per-process session proof is present. Agent-authored
 # writes and self-service calls (process_agent_update, leave_note, knowledge,
-# outcome_event, record_progress_pulse, mark_response_complete, dialectic
-# debate moves, self_recovery, delegate_inference, consult, etc.) are excluded
-# so an MCP client carrying X-Unitares-Operator never silently reattributes an
-# agent's own work (or overrides an exempt resident's sticky binding) onto the
-# operator UUID.
+# outcome_event, record_progress_pulse, mark_response_complete, agent(update),
+# agent(release_presence), export, dialectic debate moves, self_recovery,
+# delegate_inference, consult, etc.) are excluded so an MCP client carrying
+# X-Unitares-Operator never silently reattributes an agent's own work (or
+# overrides an exempt resident's sticky binding) onto the operator UUID.
 _MCP_OPERATOR_IDENTITY_TOOLS = frozenset({
     "admin",
-    "agent",
     "archive_old_test_agents",
     "archive_orphan_agents",
     "calibration",
     "config",
     "dashboard",
-    "export",
     "get_thresholds",
     "get_workspace_health",
     "list_process_bindings",
@@ -83,6 +81,9 @@ _MCP_OPERATOR_IDENTITY_TOOLS = frozenset({
 })
 
 _MCP_OPERATOR_IDENTITY_ACTIONS = frozenset({
+    ("agent", "archive"),
+    ("agent", "delete"),
+    ("agent", "resume"),
     ("dialectic", "reassign"),
     ("dialectic", "reconcile_effect"),
 })
@@ -91,18 +92,34 @@ _MCP_OPERATOR_IDENTITY_ACTIONS = frozenset({
 def _is_mcp_operator_identity_call(
     canonical_name: str, name: str, arguments: Optional[Dict[str, Any]]
 ) -> bool:
-    """True when ``(name, arguments)`` targets an operator/admin surface on /mcp/."""
+    """True when every unwrapped ``kwargs`` view targets an operator/admin
+    surface on /mcp/.
+
+    Checking every unwrapped view prevents a wrapped self-service action (e.g.
+    ``agent(action='archive', kwargs={'action': 'update'})``) from entering
+    the operator binding path.
+    """
     if canonical_name in _MCP_OPERATOR_IDENTITY_TOOLS:
         return True
     from src.mcp_handlers.decorators import resolve_canonical_action_and_source
+    from .params_step import unwrapped_views
 
-    resolved_canonical, action, _ = resolve_canonical_action_and_source(
-        name, arguments or {}
-    )
-    return resolved_canonical in _MCP_OPERATOR_IDENTITY_TOOLS or (
-        isinstance(action, str)
-        and (resolved_canonical, action) in _MCP_OPERATOR_IDENTITY_ACTIONS
-    )
+    views = unwrapped_views(arguments) if isinstance(arguments, dict) else [arguments or {}]
+    if not views:
+        return False
+    for view in views:
+        resolved_canonical, action, _ = resolve_canonical_action_and_source(
+            name, view
+        )
+        if not (
+            resolved_canonical in _MCP_OPERATOR_IDENTITY_TOOLS
+            or (
+                isinstance(action, str)
+                and (resolved_canonical, action) in _MCP_OPERATOR_IDENTITY_ACTIONS
+            )
+        ):
+            return False
+    return True
 
 def _hard_resume_refusal_response(
     tool_name: str,
