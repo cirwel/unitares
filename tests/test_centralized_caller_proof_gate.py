@@ -93,13 +93,16 @@ def clean_proof_context():
         clear_continuity_token_invalid,
         reset_caller_proof_exemption,
         reset_deferred_pin_refresh_candidate,
+        reset_verified_token_proof_uuid,
         set_caller_proof_exemption,
         set_deferred_pin_refresh_candidate,
+        set_verified_token_proof_uuid,
     )
 
     t_proof = set_session_proof_origin(None)
     t_src = set_session_resolution_source(None)
     t_cred = set_credential_proof_uuid(None)
+    t_vtok = set_verified_token_proof_uuid(None)
     t_pin = set_deferred_pin_refresh_candidate(None)
     t_ex = set_caller_proof_exemption(None)
     t_inv = clear_continuity_token_invalid()
@@ -117,6 +120,7 @@ def clean_proof_context():
         reset_continuity_token_invalid(t_inv)
         reset_caller_proof_exemption(t_ex)
         reset_deferred_pin_refresh_candidate(t_pin)
+        reset_verified_token_proof_uuid(t_vtok)
         reset_credential_proof_uuid(t_cred)
         reset_session_resolution_source(t_src)
         reset_session_proof_origin(t_proof)
@@ -909,6 +913,63 @@ async def test_mcp_operator_token_earns_caller_asserted_without_sticky_pollution
     assert both_resp["ok"] is True
     assert spy_handler.await_count == 2
 
+    # use_tool gateway with X-Unitares-Operator:
+    # 1) outer use_tool stays unbound so a caller with outer agent_id + nested
+    #    client_session_id resolves the inner target as that agent without
+    #    triggering params_step's identity_mismatch against OPERATOR_UUID.
+    # 2) without nested proof, the inner centralized-gate target still binds
+    #    to OPERATOR_UUID.
+    outcome_seen = []
+
+    async def _capture_outcome(arguments):
+        outcome_seen.append(get_context_resolved_agent_id())
+        return success_response({"ok": True})
+
+    monkeypatch.setitem(TOOL_HANDLERS, "outcome_event", _capture_outcome)
+    sig_tok5 = set_session_signals(signals)
+    try:
+        with (
+            patch(
+                "src.mcp_handlers.identity.operator.resolve_operator_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": OPERATOR_UUID,
+                        "session_key": "operator:abc123",
+                        "source": "operator_token",
+                    }
+                ),
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers.resolve_session_identity",
+                AsyncMock(
+                    return_value={
+                        "agent_uuid": SIBLING_UUID,
+                        "persisted": False,
+                        "source": "redis",
+                    }
+                ),
+            ),
+            patch("src.tool_registration.record_tool_usage"),
+        ):
+            nested_agent_resp = await get_tool_wrapper("use_tool")(
+                tool_name="outcome_event",
+                agent_id=SIBLING_UUID,
+                arguments={
+                    "outcome_type": "task_completed",
+                    "client_session_id": "sibling-nested-csid",
+                },
+            )
+            nested_op_resp = await get_tool_wrapper("use_tool")(
+                tool_name="outcome_event",
+                arguments={"outcome_type": "task_completed"},
+            )
+    finally:
+        reset_session_signals(sig_tok5)
+
+    assert nested_agent_resp["ok"] is True
+    assert nested_op_resp["ok"] is True
+    assert outcome_seen == [SIBLING_UUID, OPERATOR_UUID]
+
 
 @pytest.mark.asyncio
 async def test_shared_mcp_session_refuses_proofless_subagent_on_both_cold_and_warm_cache(
@@ -1453,14 +1514,28 @@ async def test_rest_single_exemption_decision_prevents_renewal_admission_diverge
 async def test_path1_matching_continuity_token_upgrades_proof_on_model_mismatch(
     monkeypatch, clean_proof_context
 ):
-    """When resolve_continuity_token returns None (e.g. model_type mismatch) so
-    derivation falls through to a pin, but proven_token_agent_uuid verified the
-    token for the same agent that PATH 1 resolves, resolution upgrades
-    proof_origin to caller_asserted so the proven caller is not refused."""
+    """When resolve_continuity_token returns None (e.g. model_type mismatch or
+    expired token in log mode) so derivation sets continuity_token_invalid and
+    falls through to another source, but proven_token_agent_uuid verified the
+    token for the same agent that PATH 1 resolves:
+    - proof_origin upgrades to caller_asserted and verified_token_proof_uuid
+      is stamped so the centralized gate admits the proven caller even on
+      pinned_onboard_session or mcp_session_id fallbacks;
+    - session_resolution_source preserves the real fallback so #1351
+      apply_identity_warnings never contradicts itself by claiming the call
+      "succeeded via 'continuity_token' instead".
+    """
+    import json
+    from mcp.types import TextContent
+    from src.mcp_handlers.context import (
+        clear_continuity_token_invalid,
+        get_verified_token_proof_uuid,
+        set_verified_token_proof_uuid,
+    )
     from src.mcp_handlers.identity import resolution
+    from src.mcp_handlers.middleware.identity_warning_step import apply_identity_warnings
 
-    set_session_proof_origin("server_inferred")
-    set_session_resolution_source("pinned_onboard_session")
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
 
     fake_redis = MagicMock()
     fake_redis.get = AsyncMock(
@@ -1470,6 +1545,70 @@ async def test_path1_matching_continuity_token_upgrades_proof_on_model_mismatch(
             "persisted": True,
         }
     )
+
+    for fallback_origin, fallback_source, session_key in (
+        ("caller_asserted", "explicit_client_session_id", "caller-real-csid"),
+        ("server_inferred", "pinned_onboard_session", "pinned-sid"),
+        ("caller_asserted", "mcp_session_id", "mcp:conn-tok-1"),
+    ):
+        set_session_proof_origin(fallback_origin)
+        set_session_resolution_source(fallback_source)
+        set_credential_proof_uuid(None)
+        set_verified_token_proof_uuid(None)
+        mark_continuity_token_invalid()
+
+        with (
+            patch.object(resolution, "_get_redis", return_value=fake_redis),
+            patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
+            patch.object(resolution, "_fingerprint_hijack_check", AsyncMock(return_value=False)),
+            patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=True)),
+            patch.object(resolution, "_get_agent_label", AsyncMock(return_value="Sibling")),
+            patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")),
+            patch.object(
+                resolution, "_soft_verify_trajectory", AsyncMock(return_value={"checked": False})
+            ),
+            patch.object(resolution, "_refresh_session_ttl", AsyncMock()),
+        ):
+            res = await resolution.resolve_session_identity(
+                session_key,
+                resume=True,
+                token_agent_uuid=SIBLING_UUID,
+                refresh_activity=False,
+            )
+
+        assert res["agent_uuid"] == SIBLING_UUID
+        assert get_session_proof_origin() == "caller_asserted"
+        assert get_session_resolution_source() == fallback_source
+        assert get_credential_proof_uuid() == SIBLING_UUID
+        assert get_verified_token_proof_uuid() == SIBLING_UUID
+        # Centralized gate admits because verified_token_proof_uuid matches
+        assert (
+            await inferred_binding_gate_refusal(
+                "outcome_event",
+                {"outcome_type": "task_completed"},
+                bound_agent_id=SIBLING_UUID,
+                transport_surface="mcp_dispatch",
+            )
+            is None
+        )
+        # #1351 post-execution warning names the real fallback, never 'continuity_token'
+        warned = await apply_identity_warnings(
+            "outcome_event",
+            {},
+            SimpleNamespace(original_name=None),
+            [TextContent(type="text", text=json.dumps({"success": True}))],
+        )
+        warned_payload = json.loads(warned[0].text)
+        (warning,) = warned_payload["identity_warnings"]
+        assert warning["code"] == "continuity_token_invalid"
+        assert warning["resolved_via"] == fallback_source
+
+    # Conversely, when continuity_token_invalid is False (valid token),
+    # session_resolution_source cleanly records "continuity_token".
+    clear_continuity_token_invalid()
+    set_session_proof_origin("server_inferred")
+    set_session_resolution_source("pinned_onboard_session")
+    set_verified_token_proof_uuid(None)
     with (
         patch.object(resolution, "_get_redis", return_value=fake_redis),
         patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
@@ -1482,17 +1621,13 @@ async def test_path1_matching_continuity_token_upgrades_proof_on_model_mismatch(
         ),
         patch.object(resolution, "_refresh_session_ttl", AsyncMock()),
     ):
-        res = await resolution.resolve_session_identity(
+        await resolution.resolve_session_identity(
             "pinned-sid",
             resume=True,
             token_agent_uuid=SIBLING_UUID,
             refresh_activity=False,
         )
-
-    assert res["agent_uuid"] == SIBLING_UUID
-    assert get_session_proof_origin() == "caller_asserted"
     assert get_session_resolution_source() == "continuity_token"
-    assert get_credential_proof_uuid() == SIBLING_UUID
 
 
 # ---------------------------------------------------------------------------

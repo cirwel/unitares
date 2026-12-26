@@ -1042,7 +1042,7 @@ def _resolve_effective_inferred_call(
     )
 
 
-def is_unproven_for_centralized_gate() -> bool:
+def is_unproven_for_centralized_gate(bound_agent_id: str | None = None) -> bool:
     """True when the current request lacks per-process caller proof for the
     centralized strict gate.
 
@@ -1050,16 +1050,27 @@ def is_unproven_for_centralized_gate() -> bool:
     injected CSID, sticky cache, bare OAuth client) AND connection-scoped
     ``session_resolution_source == "mcp_session_id"`` (shared across subagents
     on one MCP connection) so centralized-gate admission is consistent across
-    cold and warm sticky-cache states. ``handler_owned`` check-in/knowledge
+    cold and warm sticky-cache states. A verified continuity token matching
+    ``bound_agent_id`` (``verified_token_proof_uuid``) satisfies caller proof
+    even when ``session_resolution_source`` stays ``"mcp_session_id"`` for
+    #1351 invalid-token warning accuracy. ``handler_owned`` check-in/knowledge
     paths retain their existing ``proof_origin == "server_inferred"`` rules
     for stateful ``Mcp-Session-Id`` callers.
     """
     from src.mcp_handlers.context import (
         get_session_proof_origin,
         get_session_resolution_source,
+        get_verified_token_proof_uuid,
     )
 
-    if get_session_proof_origin() == "server_inferred":
+    proof_origin = get_session_proof_origin()
+    if (
+        bound_agent_id
+        and proof_origin == "caller_asserted"
+        and get_verified_token_proof_uuid() == bound_agent_id
+    ):
+        return False
+    if proof_origin == "server_inferred":
         return True
     return get_session_resolution_source() == "mcp_session_id"
 
@@ -1137,7 +1148,7 @@ async def inferred_binding_gate_refusal(
         get_session_resolution_source,
     )
 
-    if not is_unproven_for_centralized_gate():
+    if not is_unproven_for_centralized_gate(bound_agent_id):
         return None
 
     proof_origin = get_session_proof_origin()

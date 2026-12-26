@@ -1053,10 +1053,14 @@ async def _resolve_http_session_binding(
     # value read below is this derivation's, never one left by the
     # transport's own derivation in _inject_http_client_session. Also clear any
     # request-scoped exemption memo so each prebind computes a fresh decision.
-    from src.mcp_handlers.context import set_caller_proof_exemption
+    from src.mcp_handlers.context import (
+        set_caller_proof_exemption,
+        set_verified_token_proof_uuid,
+    )
 
     set_session_resolution_source(None)
     set_caller_proof_exemption(None)
+    set_verified_token_proof_uuid(None)
     if _centralized_policy is not None:
         session_key = await derive_session_key(
             signals, arguments, refresh_pin_ttl=False
@@ -1199,7 +1203,7 @@ async def _resolve_http_session_binding(
     # retain normal renewal unchanged.
     _skip_inferred_renewal = False
     if _centralized_policy is not None:
-        if not is_unproven_for_centralized_gate():
+        if not is_unproven_for_centralized_gate(agent_uuid):
             if _suppress_resolver_refresh:
                 from src.mcp_handlers.identity.resolution import (
                     refresh_resolved_session_activity,

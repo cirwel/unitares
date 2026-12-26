@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-26T07:32:20Z",
+  "verified_at": "2026-12-26T07:41:57Z",
   "verified_date": "2026-12-26",
-  "verifier": "gemini-4-neon-xhigh re-verified strict refusal no-handler-execution, single-decision admission-gated renewal, centralized-only operator binding, verified token proof upgrades, and PATH 2.75 caller-proof claims against identity_step.py",
+  "verifier": "gemini-4-neon-xhigh (Antigravity_20261225)",
   "source_digests": {
     "unitares/commands/closeout.md": "0055db80330890ec",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "3fa7fe00b64234c8",
@@ -26,7 +26,7 @@
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
     "unitares/src/mcp_handlers/lifecycle/self_recovery.py": "651e0542974372ec",
     "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
-    "unitares/src/mcp_handlers/middleware/identity_step.py": "fa76077b84220fd2",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "09530e4ba60c64b7",
     "unitares/src/mcp_handlers/support/agent_auth.py": "0e05c6f5d89fc7b3",
     "unitares/src/mcp_handlers/support/pause_ttl.py": "0b985c1dc11abdc4",
     "unitares/src/mcp_handlers/tool_stability.py": "75119fe183b94386",

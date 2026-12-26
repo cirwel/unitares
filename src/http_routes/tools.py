@@ -284,6 +284,7 @@ async def _execute_http_tool_in_context(
         reset_session_resolution_source,
         reset_session_signals,
         reset_unbound_resolution,
+        reset_verified_token_proof_uuid,
         set_caller_proof_exemption,
         set_credential_proof_uuid,
         set_deferred_pin_refresh_candidate,
@@ -292,6 +293,7 @@ async def _execute_http_tool_in_context(
         set_session_resolution_source,
         set_session_signals,
         set_unbound_resolution,
+        set_verified_token_proof_uuid,
     )
 
     signals = access._build_http_session_signals(request)
@@ -301,6 +303,7 @@ async def _execute_http_tool_in_context(
         get_session_resolution_source()
     )
     credential_proof_token = set_credential_proof_uuid(None)
+    verified_token_proof_token = set_verified_token_proof_uuid(None)
     deferred_pin_token = set_deferred_pin_refresh_candidate(
         get_deferred_pin_refresh_candidate()
     )
@@ -355,6 +358,7 @@ async def _execute_http_tool_in_context(
         reset_continuity_token_invalid(token_invalid_token)
         reset_caller_proof_exemption(exemption_token)
         reset_deferred_pin_refresh_candidate(deferred_pin_token)
+        reset_verified_token_proof_uuid(verified_token_proof_token)
         reset_credential_proof_uuid(credential_proof_token)
         reset_session_resolution_source(resolution_source_token)
         reset_session_proof_origin(proof_token)
@@ -494,6 +498,7 @@ async def http_call_tool(request):
             reset_session_proof_origin,
             reset_session_resolution_source,
             reset_unbound_resolution,
+            reset_verified_token_proof_uuid,
             set_caller_proof_exemption,
             set_credential_proof_uuid,
             set_csid_injected_source,
@@ -502,11 +507,13 @@ async def http_call_tool(request):
             set_session_proof_origin,
             set_session_resolution_source,
             set_unbound_resolution,
+            set_verified_token_proof_uuid,
         )
 
         proof_token = set_session_proof_origin(None)
         resolution_source_token = set_session_resolution_source(None)
         credential_proof_token = set_credential_proof_uuid(None)
+        verified_token_proof_token = set_verified_token_proof_uuid(None)
         deferred_pin_token = set_deferred_pin_refresh_candidate(None)
         exemption_token = set_caller_proof_exemption(None)
         token_invalid_token = clear_continuity_token_invalid()
@@ -531,6 +538,7 @@ async def http_call_tool(request):
             reset_continuity_token_invalid(token_invalid_token)
             reset_caller_proof_exemption(exemption_token)
             reset_deferred_pin_refresh_candidate(deferred_pin_token)
+            reset_verified_token_proof_uuid(verified_token_proof_token)
             reset_credential_proof_uuid(credential_proof_token)
             reset_session_resolution_source(resolution_source_token)
             reset_session_proof_origin(proof_token)

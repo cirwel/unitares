@@ -336,6 +336,30 @@ def get_credential_proof_uuid() -> Optional[str]:
     return _credential_proof_uuid.get()
 
 
+# The agent UUID proven specifically by a verified continuity token on this
+# request. Distinct from _credential_proof_uuid (which credential_issuance's
+# note_session_proof also sets for connection-scoped mcp_session_id) so the
+# centralized strict gate can distinguish a matching verified continuity token
+# from a bare Mcp-Session-Id fallback while preserving session_resolution_source
+# for #1351 invalid-token warnings.
+_verified_token_proof_uuid: ContextVar[Optional[str]] = ContextVar(
+    'verified_token_proof_uuid', default=None
+)
+
+
+def set_verified_token_proof_uuid(agent_uuid: Optional[str]) -> object:
+    return _verified_token_proof_uuid.set(agent_uuid)
+
+
+def reset_verified_token_proof_uuid(token: object) -> None:
+    """Reset verified continuity-token proof UUID."""
+    _verified_token_proof_uuid.reset(token)
+
+
+def get_verified_token_proof_uuid() -> Optional[str]:
+    return _verified_token_proof_uuid.get()
+
+
 # Set True when the caller PRESENTED a continuity_token that failed
 # verification, regardless of whether the call later succeeded via another
 # proof (client_session_id, fingerprint pin, ...). session_resolution_source

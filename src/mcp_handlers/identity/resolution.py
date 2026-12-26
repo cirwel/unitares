@@ -1018,16 +1018,28 @@ def _stamp_verified_token_proof(token_agent_uuid: str) -> None:
     """Upgrade request provenance when a verified continuity token matches the
     resolved agent UUID (whether via keyed/PATH 1/PATH 2 hit or PATH 2.8
     token_rebind).
+
+    When ``derive_session_key`` flagged ``continuity_token_invalid`` (e.g.
+    model-family mismatch or expired token under ``log`` mode) and fell through
+    to another source, preserve that fallback ``session_resolution_source`` so
+    ``apply_identity_warnings`` (#1351) still names the real fallback instead
+    of contradicting itself ("failed verification … succeeded via
+    'continuity_token' instead"). ``verified_token_proof_uuid`` +
+    ``caller_asserted`` still satisfy ``is_unproven_for_centralized_gate``.
     """
     try:
         from ..context import (
+            get_continuity_token_invalid,
             set_credential_proof_uuid,
             set_session_proof_origin,
             set_session_resolution_source,
+            set_verified_token_proof_uuid,
         )
         set_credential_proof_uuid(token_agent_uuid)
+        set_verified_token_proof_uuid(token_agent_uuid)
         set_session_proof_origin("caller_asserted")
-        set_session_resolution_source("continuity_token")
+        if not get_continuity_token_invalid():
+            set_session_resolution_source("continuity_token")
     except Exception:
         pass
 

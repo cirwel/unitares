@@ -203,11 +203,14 @@ STOP_PATHS: tuple[StopPath, ...] = (
         name="Strict identity",
         trigger=(
             "A required tool call whose identity the server inferred "
-            "(transport fingerprint, pin, injected session id) or derived from "
-            "a connection-scoped `Mcp-Session-Id` header instead of per-process "
-            "caller proof; an auto-mint path; or, on a check-in, an unreadable "
-            "agent registry. On by default; `STRICT_IDENTITY_REQUIRED` set to "
-            "0, false, no or off turns it off."
+            "(transport fingerprint, pin, injected session id), or a "
+            "centralized-gate required tool call whose identity was derived "
+            "from a connection-scoped `Mcp-Session-Id` header instead of "
+            "per-process caller proof (handler-owned check-ins and knowledge "
+            "writes check `proof_origin == \"server_inferred\"` and preserve "
+            "cold `Mcp-Session-Id` compatibility); an auto-mint path; or, on "
+            "a check-in, an unreadable agent registry. On by default; "
+            "`STRICT_IDENTITY_REQUIRED` set to 0, false, no or off turns it off."
         ),
         stops="That call, or the auto-mint. Pre-onboard reads are not affected.",
         under_observe="Enforced.",

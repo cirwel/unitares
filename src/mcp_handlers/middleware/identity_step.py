@@ -617,8 +617,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         set_credential_proof_uuid,
         set_deferred_pin_refresh_candidate,
         set_session_proof_origin,
+        set_verified_token_proof_uuid,
     )
     set_credential_proof_uuid(None)
+    set_verified_token_proof_uuid(None)
     set_session_proof_origin(None)
     set_deferred_pin_refresh_candidate(None)
     set_caller_proof_exemption(None)
@@ -666,13 +668,15 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
 
     # --- Operator-token identity parity on /mcp/ ---
     # Mirrors REST's _resolve_http_operator for calls governed by the
-    # centralized strict gate (skipping pre_onboard reads so operator target
-    # reads stay unbound, and skipping handler_owned check-ins/notes so an
-    # MCP client configured with X-Unitares-Operator never silently reattributes
-    # an agent's sync_state or leave_note onto the operator UUID). Also counts
-    # X-Session-ID as explicit proof only when Mcp-Session-Id will not outrank
-    # it in derive_session_key. Deliberately skips sticky cache and fingerprint
-    # anchor writes so operator identity never leaks onto shared connections.
+    # centralized strict gate (skipping pre_onboard calls — including outer
+    # `use_tool` so nested `client_session_id`/`agent_id` forward cleanly and
+    # operator binding applies on the inner target when appropriate — and
+    # skipping handler_owned check-ins/notes so an MCP client configured with
+    # X-Unitares-Operator never silently reattributes an agent's sync_state or
+    # leave_note onto the operator UUID). Also counts X-Session-ID as explicit
+    # proof only when Mcp-Session-Id will not outrank it in derive_session_key.
+    # Deliberately skips sticky cache and fingerprint anchor writes so operator
+    # identity never leaks onto shared connections.
     _operator_token = (
         getattr(signals, "unitares_operator_token", None) if signals else None
     )
@@ -689,6 +693,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     )
     if (
         _operator_token
+        and not is_pre_onboard_read
         and _centralized_policy is not None
         and not force_new
         and not _has_explicit_session_proof
@@ -1385,7 +1390,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         #   sticky cache ONLY if admitted.
         _skip_inferred_persistence = False
         if bound_agent_id and _centralized_policy is not None:
-            if not is_unproven_for_centralized_gate():
+            if not is_unproven_for_centralized_gate(bound_agent_id):
                 if _suppress_resolver_refresh and identity_result:
                     from ..identity.resolution import refresh_resolved_session_activity
 
@@ -1558,7 +1563,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     _skip_inferred_cache_writes = bool(
         bound_agent_id
         and _centralized_policy is not None
-        and is_unproven_for_centralized_gate()
+        and is_unproven_for_centralized_gate(bound_agent_id)
         and locals().get("_skip_inferred_persistence", False)
     )
     if (
