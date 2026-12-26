@@ -862,3 +862,98 @@ def test_help_lists_the_commands_a_user_can_type(capsys):
     assert "{status,stop}" in text
     assert "stop the server and keep your data" in " ".join(text.split())
     assert "serve" not in text.replace(",", " ").replace("{", " ").replace("}", " ").split()
+
+
+def test_interactive_startup_announces_once_and_non_tty_stays_quiet(monkeypatch, tmp_path, capsys):
+    # First run (no database dir yet): announces database creation once to stderr, nothing to stdout.
+    world = iter([NOBODY, WARMING, UP])
+    now: dict = {}
+
+    def running_port(home):
+        now["port"], now["ready"], now["held"] = next(world)
+        return now["port"]
+
+    monkeypatch.setattr(local_install, "server_home", lambda: tmp_path)
+    monkeypatch.setattr(local_install, "running_port", running_port)
+    monkeypatch.setattr(local_install, "_ready", lambda port: now["ready"])
+    monkeypatch.setattr(local_install, "_server_pid", lambda home: 1 if now["held"] else None)
+    monkeypatch.setattr(local_install, "_spawn", lambda home: _Started(None))
+    monkeypatch.setattr(local_install.time, "sleep", lambda seconds: None)
+
+    # Waiting on an already-starting server (e.g. Docker/Homebrew warming up) does not claim DB creation.
+    world = iter([WARMING, UP])
+    assert local_install.ensure_running(announce=True) == 7
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "Waiting for UNITARES to be ready...\n"
+
+    # First run (no database dir yet): announces database creation once to stderr, nothing to stdout.
+    world = iter([NOBODY, WARMING, UP])
+    assert local_install.ensure_running(announce=True) == 7
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "Starting UNITARES (creating database on first run)...\n"
+
+    # Warm start (database dir exists): shorter message, still once.
+    (tmp_path / "database").mkdir()
+    world = iter([NOBODY, WARMING, UP])
+    assert local_install.ensure_running(announce=True) == 7
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "Starting UNITARES...\n"
+
+    # Already running: no starting banner at all.
+    world = iter([UP])
+    assert local_install.ensure_running(announce=True) == 7
+    assert capsys.readouterr() == ("", "")
+
+    # Non-TTY (default announce=False, used by stdio MCP clients): completely silent.
+    world = iter([NOBODY, WARMING, UP])
+    assert local_install.ensure_running() == 7
+    assert capsys.readouterr() == ("", "")
+
+
+def test_long_pgdata_path_error_names_the_byte_limit(monkeypatch, tmp_path):
+    long_home = tmp_path / ("a" * 80)
+    expected_bytes = f"{len(os.fsencode(long_home / 'database'))} bytes"
+
+    # Spawned server: verify _spawn() itself writes _HOME_WAS_SET="0" or "1" into child env.
+    captured_envs: list[dict[str, str]] = []
+    monkeypatch.setattr(local_install, "_refuse_root_where_others_have_accounts", lambda: None)
+    monkeypatch.setattr(
+        local_install.subprocess,
+        "Popen",
+        lambda *args, **kwargs: captured_envs.append(kwargs["env"]) or "started",
+    )
+
+    monkeypatch.delenv("UNITARES_LOCAL_HOME", raising=False)
+    monkeypatch.delenv(local_install._HOME_WAS_SET, raising=False)
+    local_install._spawn(tmp_path)
+    assert captured_envs[-1][local_install._HOME_WAS_SET] == "0"
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", captured_envs[-1]["UNITARES_LOCAL_HOME"])
+    monkeypatch.setenv(local_install._HOME_WAS_SET, captured_envs[-1][local_install._HOME_WAS_SET])
+    with pytest.raises(local_install.LocalInstallError) as caught:
+        local_install._check_pgdata_path(long_home)
+    assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)
+    assert expected_bytes in str(caught.value) and "80" in str(caught.value)
+
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", str(long_home))
+    monkeypatch.delenv(local_install._HOME_WAS_SET, raising=False)
+    local_install._spawn(tmp_path)
+    assert captured_envs[-1][local_install._HOME_WAS_SET] == "1"
+    monkeypatch.setenv("UNITARES_LOCAL_HOME", captured_envs[-1]["UNITARES_LOCAL_HOME"])
+    monkeypatch.setenv(local_install._HOME_WAS_SET, captured_envs[-1][local_install._HOME_WAS_SET])
+    with pytest.raises(local_install.LocalInstallError) as caught:
+        local_install._check_pgdata_path(long_home)
+    assert "is too long; set UNITARES_LOCAL_HOME to a shorter one" in str(caught.value)
+    assert expected_bytes in str(caught.value) and "80" in str(caught.value)
+
+    # Hand-typed `serve` with no launcher marker falls back to whether UNITARES_LOCAL_HOME is set.
+    monkeypatch.delenv(local_install._HOME_WAS_SET)
+    with pytest.raises(local_install.LocalInstallError) as caught:
+        local_install._check_pgdata_path(long_home)
+    assert "is too long; set UNITARES_LOCAL_HOME to a shorter one" in str(caught.value)
+    monkeypatch.delenv("UNITARES_LOCAL_HOME")
+    with pytest.raises(local_install.LocalInstallError) as caught:
+        local_install._check_pgdata_path(long_home)
+    assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)

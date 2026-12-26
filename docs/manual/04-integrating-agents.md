@@ -223,7 +223,9 @@ belonging to other actions are still accepted and ignored.
 `memory_suggestions` retain ids, one-line summaries, lifecycle/type metadata,
 bounded tags, and one relevance score; detail previews and score maps are omitted.
 Where the AGE supersession edge exists, a superseded result names its
-replacement as `superseded_by`. An open result last written more than 60 days
+replacement as `superseded_by`. A result that a later entry corrected without
+replacing it names the newest correction as `corrected_by`: open that entry
+too, since only part of the older one may still hold. An open result last written more than 60 days
 ago carries `last_activity_days`, which `state_summary.staleness_note` explains
 once per response.
 `discovery_retrieval_options` shows how to open one record or deliberately

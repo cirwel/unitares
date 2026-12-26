@@ -1201,6 +1201,36 @@ class KnowledgeGraphMixin:
                     bucket.append(src)
         return out
 
+    async def kg_get_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each discovery id to the entries stored as a correction of it, newest first.
+
+        The link is the reply link the newer entry was written with. A
+        correction that was itself replaced or rejected no longer counts; one
+        that was resolved, archived or moved to cold by age still does.
+        """
+        if not discovery_ids:
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT response_to_id, id
+                FROM knowledge.discoveries
+                WHERE response_to_id = ANY($1::text[])
+                  AND response_type IN ('correction', 'supersedes')
+                  AND COALESCE(status, 'open') NOT IN ('superseded', 'disputed', 'wont_fix')
+                  AND id <> response_to_id
+                ORDER BY created_at DESC, id DESC
+                """,
+                discovery_ids,
+            )
+        out: Dict[str, List[str]] = {}
+        for row in rows:
+            out.setdefault(row["response_to_id"], []).append(row["id"])
+        return out
+
     async def kg_list_supersedes_with_targets(self) -> List[Dict[str, Any]]:
         """List SQL supersession edges alongside canonical older-target fields."""
         async with self.acquire() as conn:

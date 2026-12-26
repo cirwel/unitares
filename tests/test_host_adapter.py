@@ -1194,3 +1194,141 @@ def test_host_profiles_match_the_generator():
             if "pattern" in rule:
                 assert re.fullmatch(rule["pattern"], value), variable
         assert {v for v, rule in declared.items() if rule.get("required")} <= set(request["vars"])
+
+
+def test_claude_reporting_status_and_model_substitution_classification():
+    ans = json.dumps({
+        "schema": "unitares.terminal_answer.v1",
+        "status": "complete",
+        "answer": "ok",
+    })
+    single_claude = [json.dumps({
+        "subtype": "success",
+        "result": ans,
+        "usage": {"input_tokens": 3, "output_tokens": 4},
+        "modelUsage": {"claude-opus-5-5": {"inputTokens": 3, "outputTokens": 4}},
+    })]
+    _, meta = ha.extract_cli_result(single_claude, family="anthropic_claude")
+    assert meta["model_reporting_status"] == "reported_by_claude_json"
+
+    _, empty_meta = ha.extract_cli_result(
+        [json.dumps({"subtype": "success", "result": ans, "modelUsage": {}})],
+        family="anthropic_claude",
+    )
+    assert empty_meta["model_reporting_status"] == "unavailable_from_claude_json"
+
+    _, bad_meta = ha.extract_cli_result(["not json"], family="anthropic_claude")
+    assert bad_meta["model_reporting_status"] == "unavailable_from_unparseable_claude_output"
+
+    # Requested Opus 5.6, provider served Opus 5.5 -> observed_mismatch + warning
+    mismatch = ha._terminal_result(
+        "claude:host-adapter",
+        "anthropic_claude",
+        single_claude,
+        0,
+        provenance={"model_requested": "claude-opus-5-6"},
+        started=0.0,
+        execution_id="ex-sub",
+    )
+    assert mismatch["ok"] is True
+    assert mismatch["provenance"]["model_substitution_status"] == "observed_mismatch"
+    assert any(
+        "Requested model 'claude-opus-5-6' differed" in w
+        for w in mismatch["provenance"]["warnings"]
+    )
+
+    # Exact match -> none_observed, no extra warning
+    matched = ha._terminal_result(
+        "claude:host-adapter",
+        "anthropic_claude",
+        single_claude,
+        0,
+        provenance={"model_requested": "claude-opus-5-5"},
+        started=0.0,
+        execution_id="ex-match",
+    )
+    assert matched["provenance"]["model_substitution_status"] == "none_observed"
+    assert matched["provenance"]["warnings"] == []
+
+    # Multi-model alongside requested -> multi_model_with_requested
+    multi_claude = [json.dumps({
+        "subtype": "success",
+        "result": ans,
+        "modelUsage": {
+            "claude-opus-5-6": {"inputTokens": 10, "outputTokens": 20},
+            "claude-haiku-5-5": {"inputTokens": 2, "outputTokens": 3},
+        },
+    })]
+    multi = ha._terminal_result(
+        "claude:host-adapter",
+        "anthropic_claude",
+        multi_claude,
+        0,
+        provenance={"model_requested": "claude-opus-5-6"},
+        started=0.0,
+        execution_id="ex-multi",
+    )
+    assert multi["provenance"]["model_substitution_status"] == "multi_model_with_requested"
+
+    # Dated suffix variant, context bracket '[1m]', & coarse CLI aliases ('opus', 'fable')
+    assert ha.classify_model_substitution(
+        model_requested="claude-opus-5-5",
+        model_used="claude-opus-5-5-20261001",
+        models_used=["claude-opus-5-5-20261001"],
+    ) == ("none_observed", None)
+    # Two *different* explicit dated snapshots must report observed_mismatch
+    assert ha.classify_model_substitution(
+        model_requested="claude-opus-5-5-20261001",
+        model_used="claude-opus-5-5-20261101",
+        models_used=["claude-opus-5-5-20261101"],
+    )[0] == "observed_mismatch"
+    assert ha.classify_model_substitution(
+        model_requested="claude-opus-5-6[1m]",
+        model_used="claude-opus-5-6",
+        models_used=["claude-opus-5-6"],
+    ) == ("none_observed", None)
+    assert ha.classify_model_substitution(
+        model_requested="opus[1m]",
+        model_used="claude-opus-5-6-20261101",
+        models_used=["claude-opus-5-6-20261101"],
+    ) == ("alias_resolved", None)
+    assert ha.classify_model_substitution(
+        model_requested="fable",
+        model_used="claude-fable-5-2",
+        models_used=["claude-fable-5-2"],
+    ) == ("alias_resolved", None)
+    assert ha.classify_model_substitution(
+        model_requested="opus",
+        model_used="claude-opus-5-5-20261001",
+        models_used=["claude-opus-5-5-20261001"],
+    ) == ("alias_resolved", None)
+    assert ha.classify_model_substitution(
+        model_requested="opus",
+        model_used="claude-sonnet-4-5-20250929",
+        models_used=["claude-sonnet-4-5-20250929"],
+    )[0] == "observed_mismatch"
+
+    # Duplicate reported IDs deduplicate cleanly; selected vs effective mismatch catches empty models_used
+    assert ha.classify_model_substitution(
+        model_requested="gpt-5.6-sol",
+        models_used=["gpt-5.6-sol", "gpt-5.6-sol"],
+    ) == ("none_observed", None)
+    assert ha.classify_model_substitution(
+        model_requested=None,
+        models_used=[],
+        model_selected="gpt-5.6-sol",
+        model_effective="gpt-5.6-terra",
+    )[0] == "observed_mismatch"
+
+    # Explicit reroute + unobservable checks
+    assert ha.classify_model_substitution(
+        model_requested="gpt-5.6-sol",
+        model_used="gpt-5.6-terra",
+        models_used=["gpt-5.6-terra"],
+        model_reroutes=[{"fromModel": "gpt-5.6-sol", "toModel": "gpt-5.6-terra"}],
+    )[0] == "observed_reroute"
+    assert ha.classify_model_substitution(
+        model_requested="gemini-4-neon-high",
+        model_used=None,
+        models_used=[],
+    ) == ("unobservable", None)

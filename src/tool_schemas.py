@@ -195,12 +195,13 @@ def _validate_consolidated_tool_order(
 
 
 def first_line(s: str | None) -> str:
-    """The first non-empty line of a description, stripped.
+    """The first non-empty line (the routing line) of a description, stripped.
 
-    This is the description ``tools/list`` serves under the default short
-    verbosity, and since 2026-09-12 also the one full ``list_tools`` and the
-    compact ``describe_tool`` view serve for an advertised name. The lite
-    ``list_tools`` handshake is names-only.
+    Under the default short verbosity, ``tools/list`` serves the full summary
+    paragraph (Line 1 routing line plus optional compact Block 2 cues); full
+    ``list_tools`` and compact ``describe_tool`` serve this first line so every
+    discovery surface opens with the same routing line. The lite ``list_tools``
+    handshake is names-only.
     """
     if not s:
         return ""
@@ -346,7 +347,7 @@ def get_tool_definitions(
     field_description_mode = resolve_field_description_mode(field_descriptions)
     brief_budget = resolve_brief_budget()
 
-    from src.tool_descriptions import TOOL_DESCRIPTIONS
+    from src.tool_descriptions import TOOL_DESCRIPTIONS, TOOL_SUMMARIES, split_description
 
     schemas = get_pydantic_schemas()
     _validate_consolidated_tool_order(schemas)
@@ -387,7 +388,7 @@ def get_tool_definitions(
             if getattr(td, "hidden", False):
                 continue
 
-            desc = getattr(td, "description", None) or f"Tool: {tn}"
+            desc = TOOL_DESCRIPTIONS.get(tn) or getattr(td, "description", None) or f"Tool: {tn}"
 
             if getattr(td, "deprecated", False):
                 superseded_by = getattr(td, "superseded_by", None)
@@ -430,7 +431,10 @@ def get_tool_definitions(
             ),
         )
         if verbosity == "short":
-            t.description = first_line(t.description)
+            if t.name in TOOL_SUMMARIES and not (t.description or "").startswith("[DEPRECATED"):
+                t.description = TOOL_SUMMARIES[t.name]
+            else:
+                t.description = split_description(t.description)[0] or first_line(t.description)
         # The machine-readable half of the same statement the description
         # makes in prose (src/tool_annotations.py). Both Tool() sites above
         # funnel through this loop, so stdio, REST and the FastMCP registrar

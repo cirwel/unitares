@@ -98,6 +98,7 @@ _LEAN_DISCOVERY_FIELDS = (
     "tags",
     "superseded",
     "superseded_by",
+    "corrected_by",
     "staleness_warning",
     "last_activity_days",
     "last_written_on",
@@ -1230,9 +1231,9 @@ def _settle_abandoned_pass(task: asyncio.Task) -> None:
 
 
 async def _bounded_supersession_lookup(
-    graph, superseded_ids: list, deadline: float,
+    graph, superseded_ids: list, deadline: float, method: str = "get_superseded_by",
 ) -> Dict[str, list]:
-    """``get_superseded_by`` within what is left of the search budget.
+    """``get_superseded_by`` (or ``method``) within what is left of the search budget.
 
     An empty mapping when no time is left or the lookup overruns; the overrun
     task is stopped like an abandoned second pass. Cancelling the request
@@ -1242,7 +1243,7 @@ async def _bounded_supersession_lookup(
     if budget <= 0:
         logger.info("[KG_SEARCH] supersession lookup skipped: search budget spent")
         return {}
-    task = asyncio.create_task(graph.get_superseded_by(superseded_ids))
+    task = asyncio.create_task(getattr(graph, method)(superseded_ids))
     try:
         done, _ = await asyncio.wait({task}, timeout=budget)
     except asyncio.CancelledError:
@@ -1251,8 +1252,8 @@ async def _bounded_supersession_lookup(
     if not done:
         _abandon_archived_cold_pass(task)
         logger.warning(
-            "[KG_SEARCH] supersession lookup did not finish within %.1fs; "
-            "returning superseded rows without superseded_by", budget,
+            "[KG_SEARCH] %s did not finish within %.1fs; "
+            "returning rows without its ids", method, budget,
         )
         return {}
     return task.result()
@@ -1302,6 +1303,41 @@ async def _annotate_supersession(
             + (f"Current version: {newer[0]}. " if newer else "")
             + "Prefer the newer entry over this one."
         )
+
+
+async def _annotate_corrections(
+    discovery_list: list, graph, *, deadline: Optional[float] = None,
+) -> None:
+    """Name the later entries stored as a correction of a row still in use.
+
+    A correction often changes one part of an entry, so the entry stays open
+    and ``_annotate_supersession`` says nothing about it. ``corrected_by``
+    lists the correcting ids, newest first; it does not say how much of the
+    entry still holds. Superseded rows are skipped: they already name their
+    replacement. Mutates in place, within the search budget, and fail-soft.
+    """
+    ids = [
+        d["id"] for d in discovery_list
+        if d.get("id") and d.get("status") != "superseded"
+    ]
+    if not ids or not hasattr(graph, "get_corrected_by"):
+        return
+    try:
+        if deadline is None:
+            corrections = await graph.get_corrected_by(ids)
+        else:
+            corrections = await _bounded_supersession_lookup(
+                graph, ids, deadline, method="get_corrected_by",
+            )
+    except Exception as exc:  # noqa: BLE001 — advisory flag, never break search
+        logger.debug(f"[KG_SEARCH] correction lookup failed (non-fatal): {exc}")
+        return
+    if not isinstance(corrections, dict):
+        return
+    for d in discovery_list:
+        newer = corrections.get(d.get("id"))
+        if newer and d.get("status") != "superseded":
+            d["corrected_by"] = list(newer)
 
 
 def _abandon_archived_cold_pass(task: asyncio.Task) -> None:
