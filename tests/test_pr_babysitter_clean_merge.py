@@ -454,9 +454,10 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
     qmod.SCRIPT = script_copy
     try:
         for sub in (
-            "t1", "t2_transient", "t2_unreadable_policy", "t2_refused", "t2_proven", "t3_agent_clean",
-            "t3_agent_next_tick", "t3_agent_real_commit", "t4_declared", "t4_declared_next",
-            "t5_armed", "t5_armed_transient", "t5_armed_sneaky_push", "t5_step2_after_disarm", "t6_dry_run",
+            "t1", "t2_transient", "t2_unreadable_policy", "t2_refused", "t2_config_invalidates_neg",
+            "t2_proven", "t3_agent_clean", "t3_agent_next_tick", "t3_agent_real_commit",
+            "t4_declared", "t4_declared_next", "t5_armed", "t5_armed_transient",
+            "t5_armed_sneaky_push", "t5_step2_after_disarm", "t6_dry_run",
         ):
             (tmp_path / sub).mkdir()
 
@@ -514,9 +515,23 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         neg_file = state_file.parent / "approvals.merge-proof-neg"
         assert neg_file.exists() and "aaa bbb" in neg_file.read_text()
 
-        # Clearing negative cache to simulate a clean pair: approval carries forward with clean_merge provenance!
-        neg_file.unlink()
+        # Changing proof settings (e.g., PR_QUEUE_CLEAN_MERGE_MAX_HOPS=9) invalidates the old negative cache
+        # entry and re-invokes the verifier!
         allow_file.write_text("aaa bbb\n")
+        calls, out = qmod._run(
+            tmp_path / "t2_config_invalidates_neg",
+            [qmod._pr(1, head="bbb")],
+            timelines={1: tl_github},
+            compares={"bbb": qmod.CHANGE_B},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_CLEAN_MERGE_MAX_HOPS="9",
+        )
+        assert calls == [qmod._arm(1, "bbb")]
+        assert "clean base merge from aaa to bbb verified; carrying approval forward" in out
+
+        # Reset pin back to `aaa` and clear negative cache to verify default-hops carry-forward cleanly too.
+        state_file.write_text("\n".join(line for line in state_file.read_text().splitlines() if " bbb " not in line) + "\n")
+        neg_file.unlink()
         calls, out = qmod._run(
             tmp_path / "t2_proven",
             [qmod._pr(1, head="bbb")],

@@ -775,7 +775,7 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
   local -a args
   [ -f "$verifier" ] || return 1
   command -v python3 >/dev/null 2>&1 || return 1
-  cache_tag="${auth_state:-none}"
+  cache_tag=$(printf '%s\n%s\n%s\n%s\n' "$BASE" "$CLEAN_MERGE_MAX_HOPS" "${auth_state:-none}" "$auth_globs" | shasum -a 256 | cut -c1-16)
   if [ -f "$MERGE_PROOF_NEG_FILE" ] && [ -r "$MERGE_PROOF_NEG_FILE" ] \
      && awk -v a="$1" -v b="$2" -v c="$cache_tag" \
           '$1 == a && $2 == b && $3 == c { f = 1; exit } END { exit !f }' "$MERGE_PROOF_NEG_FILE" 2>/dev/null; then
