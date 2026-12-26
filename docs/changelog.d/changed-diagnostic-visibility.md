@@ -1,1 +1,1 @@
-- Interface contract 3.5.0: Check refused before success. Unbound diagnostic reads expose less detail, and the typed review shortcut rejects conflicting actions before dispatch.
+- Interface contract 3.6.0: Check refused before success. Diagnostic details require proof. request_review preserves list and get reads and rejects unsupported actions.

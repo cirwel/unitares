@@ -70,8 +70,11 @@ posture, policy recommendations never block writes. Prefer live tool output.
   or `UNITARES_PER_AGENT_I_CALIBRATION=0` restores their legacy terms).
 - **Unread axes stay held** (`UNITARES_HOLD_UNREAD_AXES=1`): check
   `reading_coverage` (`measured`, `defaulted`, `v_rests_on_defaults`). A
-  defaulted axis is a placeholder; after 10 unread check-ins it moves to
-  `behavioral.assessment.unscored_axes`.
+  held axis keeps its last reading. Never-read axes are unscored immediately.
+  By default, a previously read axis joins `behavioral.assessment.unscored_axes`
+  after 10 consecutive unread check-ins.
+  With `UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1=1` (off by default), passive
+  substrate ticks count as 0.25 toward expiry.
 - **Stages**: check-ins 1–5 use the Φ prior; 6–27 (`behavioral.confidence >= 0.3`)
   use behavioral thresholds (else `insufficient_reading`); 28+ enable Welford
   z-score baselines.

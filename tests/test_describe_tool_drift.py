@@ -584,6 +584,7 @@ async def test_alias_block_dates_a_consolidated_name_and_not_a_workflow_name():
     kept = json.loads((await handle_describe_tool({"tool_name": "get_server_info", "lite": False}))[0].text)
     assert kept["alias"]["role"] == "compatibility_alias"
     assert kept["alias"]["deprecated_since"]
+    assert "Process details require diagnostic access" in kept["tool"]["description"]
 
     workflow = json.loads((await handle_describe_tool({"tool_name": "sync_state", "lite": False}))[0].text)
     assert workflow["alias"]["role"] == "primary_agent_workflow"

@@ -1141,14 +1141,12 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
         # The schema default (DescribeToolParams.lite=False, the advertised
         # contract) decides on every validated Python route; this matches it
         # for in-process callers, which pass lite explicitly for the short
-        # form. Exception: with WAVE_3A_DESCRIBE_TOOL_ON_BEAM on, the wrappers
-        # hand raw arguments to BEAM, whose Wave 3a probe passes lite=True, so
-        # an unqualified call is served short there (pre-existing; the
-        # probe's pinned parity bytes depend on it).
+        # form. Only explicit, unfiltered lite reads can use the Wave 3a
+        # probe. The default and action-specific views run here.
         lite = arguments.get("lite", False)
 
         from ..tool_stability import (
-            expand_description_pointers,
+            alias_full_description,
             get_tool_stability,
             resolve_tool_alias,
         )
@@ -1216,7 +1214,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
 
             definition = get_tool_definition(tool_name)
             if definition is not None:
-                description = definition.description or TOOL_DESCRIPTIONS.get(tool_name) or f"Tool: {tool_name}"
+                description = TOOL_DESCRIPTIONS.get(tool_name) or definition.description or f"Tool: {tool_name}"
                 tool_schema = {
                     "type": "object",
                     "properties": {},
@@ -1276,7 +1274,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
             # advertised one.
             description = (
                 tool_catalog.TOOL_DESCRIPTION_OVERRIDES.get(requested_tool_name)
-                or expand_description_pointers(alias_info.migration_note)
+                or alias_full_description(alias_info)
                 or description
             )
             if requested_tool_name not in tool_catalog.TOOL_DESCRIPTION_OVERRIDES:

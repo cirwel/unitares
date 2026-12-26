@@ -61,6 +61,9 @@ class ContinuityMetrics:
     # derived_complexity/divergence. Those adjustments do not recompute E/I/S.
     # None means unavailable (e.g. an older/custom producer), never a default.
     input_derivation: Optional[dict] = None
+    # Observe only. A warm sensor can use this input on a later check-in (#3641).
+    automatic_or_rollup: Optional[bool] = None
+    question_only: Optional[bool] = None
 
     def to_dict(self) -> dict:
         """Serialize for storage and API responses."""
@@ -81,6 +84,8 @@ class ContinuityMetrics:
             'continuity_degenerate': self.continuity_degenerate,
             'template_divergence_excluded': self.template_divergence_excluded,
             'input_derivation': self.input_derivation,
+            'automatic_or_rollup': self.automatic_or_rollup,
+            'question_only': self.question_only,
         }
 
 
@@ -246,11 +251,10 @@ def compute_continuity_metrics(
     # bridge, a process harness, a tool-call-only turn) that is a constant, and
     # the divergence computed against it is an artifact of the template rather
     # than a miscalibration signal.
-    continuity_degenerate = (
+    no_other_structure = (
         not op.has_code_blocks
         and op.list_item_count == 0
         and op.paragraph_count <= 1
-        and op.question_count == 0
         and not op.mentioned_tools
     )
 
@@ -268,7 +272,8 @@ def compute_continuity_metrics(
         calibration_weight=calibration_weight,
         self_complexity_defaulted=self_complexity_defaulted,
         E_input_clipped=E_input_clipped,
-        continuity_degenerate=continuity_degenerate,
+        continuity_degenerate=no_other_structure and op.question_count == 0,
+        question_only=no_other_structure and op.question_count > 0,
         input_derivation={
             'schema': 'eisv.continuity_inputs.v1',
             'formula': 'src.dual_log.continuity.compute_continuity_metrics',
@@ -350,11 +355,12 @@ def should_exclude_template_divergence(
 
     Excludes ``complexity_divergence`` (and its derived ``I_input`` / ``S_input``)
     from feeding live behavioral sensor, ethical drift, and baseline statistics
-    when BOTH:
+    when the check-in is an automatic/non-authored check-in or runtime tool-count
+    rollup (`is_automatic_or_rollup_checkin`) AND either:
     1. ``continuity_metrics.continuity_degenerate`` is True (no code blocks,
-       list items, multi-paragraph structure, questions, or tool mentions), and
-    2. the check-in that produced ``continuity_metrics`` is an automatic/non-authored
-       check-in or a runtime tool-count rollup (`is_automatic_or_rollup_checkin`).
+       list items, multi-paragraph structure, questions, or tool mentions), OR
+    2. ``behavioral_sensor_repair_v1_enabled()`` is True (under sensor repair v1,
+       all automatic/rollup check-ins exclude synthetic complexity divergence).
 
     When ``response_text`` and ``epistemic_class`` are omitted (e.g. when reading
     ``monitor._last_continuity_metrics`` from a prior check-in in
@@ -368,20 +374,30 @@ def should_exclude_template_divergence(
     """
     if continuity_metrics is None:
         return False
+    from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+    repair_v1 = behavioral_sensor_repair_v1_enabled()
     if response_text is None and epistemic_class is None:
         if isinstance(continuity_metrics, dict):
+            if repair_v1 and bool(continuity_metrics.get("automatic_or_rollup", False)):
+                return True
             return bool(continuity_metrics.get("template_divergence_excluded", False))
+        if repair_v1 and bool(getattr(continuity_metrics, "automatic_or_rollup", False)):
+            return True
         return bool(getattr(continuity_metrics, "template_divergence_excluded", False))
+    is_auto = is_automatic_or_rollup_checkin(
+        response_text=response_text,
+        epistemic_class=epistemic_class,
+    )
+    if repair_v1:
+        return is_auto
     if isinstance(continuity_metrics, dict):
         degenerate = bool(continuity_metrics.get("continuity_degenerate", False))
     else:
         degenerate = bool(getattr(continuity_metrics, "continuity_degenerate", False))
     if not degenerate:
         return False
-    return is_automatic_or_rollup_checkin(
-        response_text=response_text,
-        epistemic_class=epistemic_class,
-    )
+    return is_auto
 
 
 def tool_usage_complexity(
@@ -584,6 +600,7 @@ class ContinuityLayer:
             metrics.complexity_divergence = complexity_roc
         self._prev_derived_complexity = metrics.derived_complexity
 
+        metrics.automatic_or_rollup = is_automatic_or_rollup_checkin(response_text, epistemic_class)
         metrics.template_divergence_excluded = should_exclude_template_divergence(
             metrics,
             response_text=response_text,

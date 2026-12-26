@@ -44,10 +44,17 @@ from src.services.tool_usage_recorder import (
     resolve_audit_agent_id,
     resolve_minted_agent_id,
 )
+from src.tool_call_sets import call_set
 from src.wave3a_beam_proxy import proxy_to_beam
 from src.wave3a_routing import get_route as wave3a_get_route, probe_supports_call
 
 ToolHandler = Callable[[Dict[str, Any]], Awaitable[Any]]
+
+_REST_PROBE_CALLS = call_set(
+    "rest.probe_arguments",
+    tools={"health_check", "describe_tool"},
+    actions={("admin", "server_info")},
+)
 
 
 # Envelope keys that are transport metadata — stripped before handing the
@@ -418,7 +425,7 @@ def _strict_identity_refusal_or_none(
 
 def _http_probe_arguments(tool_name: str, arguments: dict) -> dict | None:
     """Separate REST transport metadata from the request the probe understands."""
-    if tool_name not in ("health_check", "get_server_info", "describe_tool"):
+    if not _REST_PROBE_CALLS.matches(tool_name, arguments):
         return arguments
 
     from src.diagnostic_visibility import can_read_diagnostics

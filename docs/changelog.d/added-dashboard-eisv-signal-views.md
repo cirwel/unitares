@@ -1,0 +1,1 @@
+- **dashboard:** add a noise-floored `fit range` y-axis scale mode, pre-EMA behavioral innovation (`obs - prior_smoothed`) trajectory view, recent-agent selector on `#eisv`, and source-separated trajectory segments on `#agents` by projecting persisted `behavioral_innovation` in `summarize_eisv_telemetry` without altering `SH1` estimator values or verdicts.

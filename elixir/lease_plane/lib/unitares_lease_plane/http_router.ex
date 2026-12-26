@@ -51,6 +51,8 @@ defmodule UnitaresLeasePlane.HTTPRouter do
   # 422 / 415 schema_invalid responses instead of Bandit's default empty 400.
   plug(UnitaresLeasePlane.SafeParsers,
     parsers: [:json],
+    # The pre-1.21 Plug JSON default, kept explicit (Plug 1.21 lowers it to 1 MB).
+    length: 8_000_000,
     pass: ["application/json"],
     json_decoder: Jason,
     body_reader: {UnitaresLeasePlane.RawBodyReader, :read_body, []}
@@ -297,6 +299,15 @@ defmodule UnitaresLeasePlane.HTTPRouter do
           ok: false,
           error: Atom.to_string(reason),
           reason: "transient lease-plane error; nothing was committed"
+        })
+
+      {:error, :path_outside_allowed_roots} ->
+        json(conn, 422, %{
+          ok: false,
+          error: "path_outside_allowed_roots",
+          reason:
+            "the target is not under a directory listed in " <>
+              "UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS; nothing was written"
         })
 
       # Executor validation rejections — client errors (bad payload/path), not 500s.
@@ -687,8 +698,40 @@ defmodule UnitaresLeasePlane.HTTPRouter do
         warning: IdentityBinding.posture_warning(),
         proof_format: Application.get_env(:lease_plane, :identity_proof_format, :hybrid),
         metrics: UnitaresLeasePlane.IdentityMetrics.snapshot()
-      }
+      },
+      # Reported here, behind the bearer, because a stopped intake stays
+      # stopped until someone restarts it.
+      checkin_intake: UnitaresLeasePlane.CheckinIntake.status()
     })
+  end
+
+  # ---------- /v1/checkin-intake/submit ----------
+  # Stores a check-in in the intake's journal and answers once it is
+  # synced. 202: the report is held, and nothing is yet known about whether
+  # the Python server accepts it. Off unless UNITARES_CHECKIN_INTAKE=1.
+  post "/v1/checkin-intake/submit" do
+    alias UnitaresLeasePlane.CheckinIntake
+
+    if CheckinIntake.enabled?() do
+      case CheckinIntake.submit(conn.body_params) do
+        {:ok, receipt} ->
+          json(conn, 202, Map.put(receipt, :ok, true))
+
+        {:error, {:invalid, detail}} ->
+          json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
+
+        {:error, :too_large} ->
+          json(conn, 413, %{ok: false, error: "arguments_too_large"})
+
+        {:error, :key_conflict} ->
+          json(conn, 409, %{ok: false, error: "key_conflict"})
+
+        {:error, reason} when reason in [:full, :fenced, :not_running, :unavailable] ->
+          json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})
+      end
+    else
+      json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is off"})
+    end
   end
 
   # ---------- /v1/lease/status ----------

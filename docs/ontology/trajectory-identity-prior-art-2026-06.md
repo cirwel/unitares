@@ -85,9 +85,9 @@ with a novel DTW/attractor implementation.**
   peer-reviewed but modest-tier rapid-review journal.)*
 - **Why UNITARES is still distinct (implementation).** UNITARES scores identity
   via Dynamic Time Warping over per-dimension EISV series
-  (`_dtw_distance` / `_dtw_similarity`, `src/trajectory_identity.py:181-235`)
+  (`_dtw_distance` / `_dtw_similarity` in `src/trajectory_identity.py`)
   plus Bhattacharyya distance over Gaussian attractors
-  (`bhattacharyya_similarity`, `:40`) against a stored genesis signature. That
+  (`bhattacharyya_similarity`, same file) against a stored genesis signature. That
   is a behavioral-trajectory realization, *not* Lee's metric-space/topological
   one. The concept is prior-arted; the machinery is novel.
 - **Enactive prior art (anticipates the grading).** Di Paolo (2005),

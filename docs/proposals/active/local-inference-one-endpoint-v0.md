@@ -1,16 +1,19 @@
 # One local model endpoint (v0)
 
-Status: Proposed, design-only. The operator's decisions on the three open
-questions are recorded in section 7 (2026-09-27). Merging this document does
-not by itself authorize the build.
+Status: Built (partial). Step 1 shipped (#2571, merged 2026-10-02) and the
+implicit model default is gone (step 4; `MODEL_NOT_CONFIGURED`). Steps 2, 3
+and 5 (one client and key, discovery and fallback, contract change) are not
+built. The operator's decisions on the three open questions are recorded in
+section 7 (2026-09-27).
 
 Date: 2026-09-27
 
 ## 1. Problem
 
 UNITARES asks a model for help in several places, and a fresh install must be
-able to point all of them at the model it already has. Today that works only
-if the model is served by Ollama.
+able to point all of them at the model it already has. When this was written
+that worked only if the model was served by Ollama; step 1 (#2571) added one
+endpoint setting for any OpenAI-compatible server.
 
 Paths in the server that call a local model (all in `src/mcp_handlers/`):
 
@@ -28,7 +31,7 @@ Ollama base with a hard-coded `"ollama"` key: the orchestrated dialectic
 reviewer's `local` backend (`agents/dialectic_reviewer/reviewer.py`) and the
 local resident runner (`agents/local_resident/runner.py`).
 
-Out of scope: the Watcher resident (`agents/watcher/agent.py`) reads its own
+Out of scope: the Watcher resident (since moved out of this repository) reads its own
 `WATCHER_OLLAMA_URL` and `WATCHER_MODEL`, and a deployment pins the model it
 has self-tested Watcher with. It keeps its settings. Moving it onto the shared
 endpoint is a separate decision that needs its own self-test, so "every local-model path" below means the server and the
@@ -89,14 +92,15 @@ router all accept this shape.
 Old names are handled by one rule, so they cannot pile up across releases:
 
 - **A name that never shipped gets no alias.** Renaming anything not yet in a
-  published release is free. `UNITARES_OLLAMA_BASE` exists only on `master`
-  (#2495) and is renamed outright if step 1 lands before the next release;
-  otherwise it joins the table below.
+  published release is free. `UNITARES_OLLAMA_BASE` existed only on `master`
+  (#2495) when this was written; it joined the table below and was removed
+  with the other two names in v3.3.0.
 - **A shipped name gets an alias only through one table**, in
   `local_inference_env.py`, with three columns: old name, new name, and the
   release that removes it (the release after next). Code reads only the new
   names; the resolver consults the table once. v2.22.1 shipped two:
-  `UNITARES_LLM_MODEL` and `UNITARES_OLLAMA_BASE_URL`.
+  `UNITARES_LLM_MODEL` and `UNITARES_OLLAMA_BASE_URL`. Both expired in
+  v3.3.0, and the table is empty.
 - **CI enforces the date.** A test fails once `VERSION` reaches an entry's
   removal release, so the release cut removes the alias or a reviewed diff
   moves its date. No alias outlives its date silently.
@@ -253,9 +257,9 @@ not a router: nothing chooses between providers by cost or load.
 - The doctor gains a check that the endpoint answers and lists the configured
   model.
 - `unitares model` (`cmd_model` in `scripts/unitares`, backed by
-  `scripts/install/choose_model.py`, which today reads Ollama's `/api/tags`
-  and writes only the Ollama names) lists models from `{base}/models`, so it
-  works for any such server (step 1). Ollama instructions become one example
+  `scripts/install/choose_model.py`, which before step 1 read Ollama's
+  `/api/tags` and wrote only the Ollama names) lists models from
+  `{base}/models`, so it works for any such server (step 1, built). Ollama instructions become one example
   in the manual.
 
 ### 2.6 The agent processes follow, without carrying the key
@@ -382,7 +386,8 @@ release note says what to set first. One rule orders them: no step may let a req
    privacy class the classification produced, or a successful call to a
    non-Ollama endpoint is reported as a postcondition failure.
 4. **No implicit model.** Remove the `gemma4:latest` fallback (decision 7.2),
-   one release after step 1, whose doctor check warns when no model is named.
+   one release after step 1, whose doctor check warns when no model is named
+   (the fallback is gone after v3.4.0).
    After it, an install that names no model has consult and the local reviewer
    off, as the install manual already describes. Removing the fallback alone
    does not do that, so the same step adds an explicit not-configured state:
@@ -393,14 +398,15 @@ release note says what to set first. One rule orders them: no step may let a req
    reviewer whose backend is `local` without a model; and the reviewer and
    resident processes check for a model at start and report the same reason. The release notes say that
    deployments which relied on the implicit model must set `UNITARES_MODEL_ID`
-   (or the older `UNITARES_LLM_MODEL`) first, and that includes the original
+   (or the older `UNITARES_LLM_MODEL`, itself removed in v3.3.0) first, and that includes the original
    operator's deployment, which names none today. Agent processes that read
    the same resolver (the orchestrated reviewer's `local` backend, the local
    resident runner) follow the same rule.
 5. **Contract.** Accept `cloud_allowed` in `call_model`'s `privacy`, and add a
    `fallback` value to `provider` beside `hf`. This moves input-schema digests, so it
    waits for the next batched interface-contract release (see
-   `interface-contract-release-batching-v0.md`, PR #2515, if accepted).
+   `../archive/interface-contract-release-batching-v0.md`, PR #2515, archived
+   2026-11-23, if accepted).
 
 ## 5. Evidence required before each step ships
 

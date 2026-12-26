@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from tests.no_live_redis import no_live_redis  # noqa: F401
+
 from src.mcp_handlers.context import (
     SessionSignals,
     reset_session_signals,
@@ -109,6 +111,35 @@ async def test_bound_detect_only_still_works(sweep_mocks, args, monkeypatch, res
     assert data["success"] is True
     assert data["summary"]["total_stuck"] == 1
     assert data["recovered"] == []
+    sweep_mocks["archive"].assert_not_awaited()
+    sweep_mocks["recover"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+async def test_dashboard_session_can_read_stuck_rows_without_recovery(monkeypatch, sweep_mocks):
+    from src.http_routes import access
+    from tests.helpers import read_transport as rt
+
+    origin = "https://dashboard.example.org"
+    monkeypatch.setattr(access, "DASHBOARD_EXPECTED_ORIGIN", origin)
+    monkeypatch.setattr(access, "rest_strict_required", lambda: True)
+    request = rt.rest_request({"Origin": origin, "X-Unitares-Csrf": "1"})
+    request.state.dashboard_session = {"id": "validated"}
+    monkeypatch.setattr(rt, "rest_request", lambda headers: request)
+    row = {"public_agent_id": "agent-123", "agent_name": "Example",
+           "reason": "cadence_silence", "soft": True, "details": "Quiet"}
+    sweep_mocks["detect"].return_value = [dict(_STUCK_ENTRY, **row)]
+
+    result, _, _ = await rt.rest_call(monkeypatch, "detect_stuck_agents", {}, strict=True)
+    assert row.items() <= result["stuck_agents"][0].items()
+    assert result["summary"]["total_stuck"] == 1
+    assert result["recovered"] == []
+    result, _, _ = await rt.rest_call(
+        monkeypatch, "detect_stuck_agents", {"auto_recover": True}, strict=True,
+    )
+    assert result["error_code"] == "NOT_OPERATOR"
+    sweep_mocks["detect"].assert_called_once()
     sweep_mocks["archive"].assert_not_awaited()
     sweep_mocks["recover"].assert_not_awaited()
 

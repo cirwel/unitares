@@ -1,0 +1,1 @@
+- **dashboard:** the Timeline tab draws one mark per agent, pull request and commit for GitHub CI results, with failures counted first and every result listed when selected. Stored records and `/v1/timeline` are unchanged.

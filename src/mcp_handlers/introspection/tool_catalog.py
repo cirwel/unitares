@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Optional
 
 from src.tool_meta import tool_relationships
+from src.tool_descriptions import TOOL_DESCRIPTIONS
 from src.mcp_handlers.identity_bootstrap import SET_DISPLAY_NAME_CALL
 
 
@@ -272,7 +273,7 @@ TOOL_DESCRIPTION_OVERRIDES: Dict[str, str] = {
     # The one dispatch-only alias left after the 2026-09-28 cut (kept for the
     # Wave 3a BEAM route); without this it would describe itself with its
     # migration note.
-    "get_server_info": "ℹ️ Server version, PID, uptime, health",
+    "get_server_info": TOOL_DESCRIPTIONS["get_server_info"],
 }
 
 

@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.5.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.6.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -54,12 +54,11 @@ capabilities and their success, refusal and failure envelopes. Inspect the
 tool payload (on REST, the inner `result`) for `refused: true` **first**.
 This stops the operation even when `success` is true or absent. Use `status`
 and the supplied recovery guidance. Never mint a replacement automatically.
-The SDK treats a generic failure differently, so refusal remains a separate
-outcome. It guarantees the
-small stable seam a separate userland needs: successful lifecycle calls carry
-`success`, `tool`, and `next_action`; optional state, risk, recovery, memory,
-and raw-governance fields may be omitted when they have nothing to say. It does
-not freeze every diagnostic field returned by Core. A checkpoint-only
+
+Successful lifecycle calls carry `success`, `tool`, and `next_action`.
+Optional state, risk, recovery, memory and raw-governance fields may be
+omitted when they have nothing to say. The contract leaves other diagnostic
+fields open to change. A checkpoint-only
 acknowledgement keeps `next_action` as neutral evidence-handling guidance; it
 does not supply a new assessment or operational policy decision. The one
 exception is opt-in and listed under `success_envelope.opt_in_omissions`:
@@ -70,7 +69,7 @@ The contract deliberately does **not** imply that a
 client host installs lifecycle hooks, forwards edit or stop events, schedules
 check-ins, or honors a returned policy action outside UNITARES-governed writes.
 Those are host-integration capabilities, documented separately in the
-[client capability matrix](integration/CLIENT_CAPABILITY_MATRIX.md).
+[routes table](integration/MCP_CLIENTS.md#routes).
 
 ### Policy recommendation and actuation
 
@@ -679,7 +678,9 @@ job is set, which is the order the per-family peer table gave. Results:
   for the current closed set of reason codes. `skipped` appears only when a host
   was skipped and is omitted for `privacy="local"`.
 - New refusals: `INFERENCE_CONFIG_INVALID` (the hosts file does not load; the
-  standard lane is unaffected), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
+  standard lane still answers from an endpoint that classifies local, and refuses
+  the Hugging Face route and an external endpoint with
+  `INFERENCE_HOST_UNAVAILABLE`), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
   job was skipped; with `allow_degraded=true` the call answers locally
   instead, contacting no thorough host), `CONSULT_HOST_NOT_IN_JOB` and
   `CONSULT_HOST_DISABLED` for a pinned host. All are recorded.
@@ -1637,30 +1638,43 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 - **Schema digests:** none move; no tool, argument or input schema changes.
 - **Client action:** none unless a client reads a dropped entry from a routine reply.
 
-## 3.5.0 (2026-12-23)
+## 3.6.0 (2026-12-26)
 
-Check refused before success. Unbound diagnostic reads expose less detail, and the typed review shortcut rejects conflicting actions before dispatch.
+Check refused before success. Diagnostic details require proof. request_review preserves list and get reads and rejects unsupported actions.
 
-The handshake now describes the existing identity refusal in
-`federation.lifecycle.refusal_envelope`. The SDK can keep using its current
-branch order. A failed continuity proof reports whether a binding exists.
+The handshake records the existing identity refusal shape in
+`federation.lifecycle.refusal_envelope`. Check `refused: true`, `status` and
+`tool` on the tool result. Strict identity refusals can carry `success: true`.
+A harness onboarding decline omits `success`. Neither calls for a fresh mint.
+On successful calls, a `continuity_token_invalid` warning now includes
+`bound` and reports `resolved_via: "unbound"` if no identity resolved.
 
-Unbound `health_check` and `admin(action='server_info')` calls return summaries.
-`detect_stuck_agents` requires a resolved session or diagnostic credentials
-before it scans. A checked REST bearer or dashboard session and a valid
-operator token each authorize diagnostic reads. Recovery still requires the
-operator credential. Local network admission alone grants no tool detail.
+Without diagnostic access, `health_check` returns cached status, version,
+timestamp and `_cache.stale` when available. `admin(action='server_info')`
+and its compatibility alias return version, transport, tool count and health
+without process details. `detect_stuck_agents` returns `DIAGNOSTICS_RESTRICTED`
+before scanning. These limits also apply to BEAM shortcuts.
 
-The `health_check` description and `detect_stuck_agents` timeout and minimum
-update fields change those two input digests and the surface digest. Refresh
-cached schemas. The legacy timeout and auto-resolve inputs remain ignored.
+A resolved identity from caller proof, a validated REST bearer or dashboard
+session, or a valid operator token grants diagnostic access after transport
+admission. An inferred session or local network admission alone does not.
+Direct REST `health_check` calls with access run live checks. MCP reads the
+cached snapshot. Stuck-agent recovery still requires `X-Unitares-Operator`.
 
-On BEAM deployments, full and action-specific descriptions now use Python
-dispatch because the probe serves only the short view. The proxy replaces
-the probe's masked server time with the UTC response time.
+Refresh the surface digest and the input digests for `health_check` (the
+`lite` field description changed) and `detect_stuck_agents` (now advertises
+`critical_margin_timeout_minutes`, `tight_margin_timeout_minutes` and
+`min_updates`). The tight timeout has a 60-minute floor. The legacy
+`timeout_minutes` and `auto_resolve` inputs remain ignored.
 
-The typed `request_review` shortcut still advertises the opening request.
-It preserves explicit list and get calls and rejects unsupported actions.
-Schema-driven clients can call
+Only explicit, unfiltered `describe_tool(lite=true)` requests can use the
+short BEAM probe. Default, full and action-specific descriptions use Python.
+The proxy replaces the probe's masked server time with the UTC response time.
+
+`request_review` still advertises opening a review and defaults to
+`action='request'`. Explicit `list` and `get` actions keep their filters and
+return the session result directly. Leave `check_timeout` off for a read-only
+`get`. A bound caller who enables it can change session state. Unsupported
+actions, including explicit null, cannot open a review. Schema-driven clients can call
 `use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
 `{'action':'get','session_id':'…'}` to the same tool.
