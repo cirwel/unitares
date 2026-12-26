@@ -1035,6 +1035,7 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
             get_context_agent_id,
             get_session_proof_origin,
             get_session_signals,
+            get_unbound_resolution,
         )
         context_id = get_context_agent_id()
         if context_id and get_session_proof_origin() != "server_inferred":
@@ -1047,13 +1048,29 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
         elif context_id is None:
             # #945 skips pre_onboard resolution for connection/client-scoped
             # headers (Mcp-Session-Id is shared with subagents; X-Client-Id is
-            # client-wide). Report that binding was not checked rather than
-            # claiming session_bound=False (which misleads a bound caller) or
-            # probing the shared header (which would leak a parent binding to
-            # an unbound subagent and refresh session TTLs).
+            # client-wide). When resolution did NOT run (no unbound resolution
+            # recorded and no explicit session credential supplied), report that
+            # binding was not checked rather than claiming session_bound=False
+            # or probing the shared header. When a caller DID supply proof that
+            # missed/expired, leave session_bound=False ("unbound").
+            from ..identity.credential_issuance import is_inferred_session_key
+
+            _arg_csid = (arguments or {}).get("client_session_id")
+            _caller_supplied_proof = bool(
+                (arguments or {}).get("continuity_token")
+                or (
+                    isinstance(_arg_csid, str)
+                    and _arg_csid.strip()
+                    and not is_inferred_session_key(_arg_csid.strip())
+                )
+            )
             signals = get_session_signals()
-            if signals and (signals.mcp_session_id or signals.x_client_id):
-                from ..identity.credential_issuance import is_inferred_session_key
+            if (
+                get_unbound_resolution() is None
+                and not _caller_supplied_proof
+                and signals
+                and (signals.mcp_session_id or signals.x_client_id)
+            ):
                 _has_shared_hdr = bool(
                     signals.mcp_session_id
                     or (
@@ -1066,7 +1083,7 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
                     binding_status = "unchecked_without_session_proof"
                     binding_note = (
                         "Connection/client headers are not resolved on pre_onboard reads; "
-                        "pass client_session_id (or X-Session-ID) to verify this process's binding."
+                        "pass client_session_id to verify this process's binding."
                     )
     except Exception:
         pass

@@ -801,9 +801,10 @@ async def _fingerprint_hijack_check(
         and not _same_ua_hash(cached_bind_fp, current_fp)
     ):
         # Cross-User-Agent mismatch on a shared OAuth client (e.g. Claude.ai vs
-        # Grok authenticating through one legacy static client) always fails
-        # closed even in log mode; same-UA cloud egress IP rotation still
-        # follows _fp_mode in non-strict deployments.
+        # Grok authenticating through one legacy static client) fails closed
+        # even in log mode whenever a stored bind fingerprint is available
+        # (Redis hit or PG session_binding mirror); same-UA cloud egress IP
+        # rotation still follows _fp_mode in non-strict deployments.
         return True
 
     return _fp_mode == "strict"
@@ -1677,49 +1678,65 @@ async def resolve_session_identity(
                 if _sub_reject is not None:
                     return _sub_reject
 
-                label = await _get_agent_label(agent_uuid)
+                if session_key.startswith("oauth:"):
+                    _pg_bind_fp = None
+                    try:
+                        _pg_binding = await db.get_session_binding(session_key)
+                        if _pg_binding and str(_pg_binding.get("agent_uuid")) == agent_uuid:
+                            _pg_bind_fp = _pg_binding.get("bind_ip_ua")
+                    except Exception:
+                        pass
+                    if _pg_bind_fp and await _fingerprint_hijack_check(
+                        session_key, _pg_bind_fp, agent_uuid,
+                        path_label="path2_pg_session",
+                    ):
+                        resume = False
+                        resume_rejected_reason = "fingerprint_mismatch"
 
-                # Check archived status
-                agent_status = await _get_agent_status(agent_uuid)
-                is_archived = agent_status == "archived"
+                if resume:
+                    label = await _get_agent_label(agent_uuid)
 
-                # Soft trajectory verification (v2.8)
-                traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "postgres")
+                    # Check archived status
+                    agent_status = await _get_agent_status(agent_uuid)
+                    is_archived = agent_status == "archived"
 
-                # Warm Redis cache for next time (cache UUID + display agent_id)
+                    # Soft trajectory verification (v2.8)
+                    traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "postgres")
 
-                # This also resets the TTL to 24h (sliding window)
+                    # Warm Redis cache for next time (cache UUID + display agent_id)
 
-                await _cache_session(
-                    session_key, agent_uuid, display_agent_id=agent_id,
-                    trajectory_required=traj_result.get("checked", False),
-                )
+                    # This also resets the TTL to 24h (sliding window)
 
-
-
-                # Update DB last_active (non-blocking best effort)
-
-                try:
-
-                    await db.update_session_activity(session_key)
-
-                except Exception:
-
-                    pass
+                    await _cache_session(
+                        session_key, agent_uuid, display_agent_id=agent_id,
+                        trajectory_required=traj_result.get("checked", False),
+                    )
 
 
 
-                return _resumed_identity_result(
-                    agent_id=agent_id,
-                    agent_uuid=agent_uuid,
-                    label=label,
-                    persisted=True,  # Found in PostgreSQL = persisted
-                    is_archived=is_archived,
-                    agent_status=agent_status,
-                    source="postgres",
-                    traj_result=traj_result,
-                    session_key=session_key,
-                )
+                    # Update DB last_active (non-blocking best effort)
+
+                    try:
+
+                        await db.update_session_activity(session_key)
+
+                    except Exception:
+
+                        pass
+
+
+
+                    return _resumed_identity_result(
+                        agent_id=agent_id,
+                        agent_uuid=agent_uuid,
+                        label=label,
+                        persisted=True,  # Found in PostgreSQL = persisted
+                        is_archived=is_archived,
+                        agent_status=agent_status,
+                        source="postgres",
+                        traj_result=traj_result,
+                        session_key=session_key,
+                    )
 
         except Exception as e:
 

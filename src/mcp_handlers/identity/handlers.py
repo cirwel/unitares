@@ -1544,6 +1544,14 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # Mcp-Session-Id) can still resume and rename its bound agent through STEP 1.
     # Middleware-injected `agent_id` from a server_inferred sticky/fingerprint
     # binding does not count unless accompanied by an explicit header session.
+    from .credential_issuance import is_inferred_session_key
+
+    _raw_csid = arguments.get("client_session_id")
+    _usable_csid_proof = bool(
+        isinstance(_raw_csid, str)
+        and _raw_csid.strip()
+        and not is_inferred_session_key(_raw_csid.strip())
+    )
     _mw_res = arguments.get("_middleware_identity_result")
     _mw_bound_uuid = (
         _mw_res.get("agent_uuid")
@@ -1554,7 +1562,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     )
     _has_proof_signal = bool(
         arguments.get("continuity_token")
-        or arguments.get("client_session_id")
+        or _usable_csid_proof
         or arguments.get("agent_uuid")
         or (
             arguments.get("agent_id")
@@ -2400,16 +2408,24 @@ def _s13_freshness_gate(arguments: Dict[str, Any]):
     bare call; otherwise may set ``arguments["force_new"] = True`` in place
     and returns None.
     """
+    from .credential_issuance import is_inferred_session_key
+
+    _raw_csid = arguments.get("client_session_id")
+    _non_inferred_csid = bool(
+        isinstance(_raw_csid, str)
+        and _raw_csid.strip()
+        and not is_inferred_session_key(_raw_csid.strip())
+    )
     try:
         from ..context import get_csid_transport_injected
         _client_session_id_caller_asserted = (
-            bool(arguments.get("client_session_id"))
+            _non_inferred_csid
             and not get_csid_transport_injected()
         )
     except Exception:
         # Backward-compatible fallback: if the context side channel is
         # unavailable, preserve the legacy caller-supplied interpretation.
-        _client_session_id_caller_asserted = bool(arguments.get("client_session_id"))
+        _client_session_id_caller_asserted = _non_inferred_csid
 
     _mw_res = arguments.get("_middleware_identity_result")
     _mw_bound_uuid = (

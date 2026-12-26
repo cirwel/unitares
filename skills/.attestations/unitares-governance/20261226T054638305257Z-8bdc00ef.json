@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-12-26T05:40:45Z",
+  "verified_at": "2026-12-26T05:46:38Z",
   "verified_date": "2026-12-26",
-  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, envelope UUID suppression, sticky transport key preservation, and admin pre_onboard claims)",
+  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, envelope UUID suppression, PATH 2 PG UA guard, and admin pre_onboard claims)",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "93bfcabfe69a4929",
     "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
@@ -16,7 +16,7 @@
     "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
     "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
     "unitares/src/mcp_handlers/core.py": "6ad593a5b24d0842",
-    "unitares/src/mcp_handlers/identity/handlers.py": "a8175cc5d9d5b806",
+    "unitares/src/mcp_handlers/identity/handlers.py": "808d13324204b09c",
     "unitares/src/mcp_handlers/identity/session.py": "9ac2ba6659abe99e",
     "unitares/src/mcp_handlers/introspection/tool_introspection.py": "79356bb30d072c8b",
     "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",

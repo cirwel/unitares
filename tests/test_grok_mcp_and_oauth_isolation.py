@@ -2031,11 +2031,41 @@ async def test_admin_connections_reports_unchecked_for_shared_headers_and_bound_
             assert payload["binding_status"] == "unchecked_without_session_proof", sig_kwargs
             assert payload["resolved_uuid"] is None
             assert "client_session_id" in payload["binding_note"]
+            assert "X-Session-ID" not in payload["binding_note"]
             mock_resolve.assert_not_awaited()
         finally:
             if ctx is not None and ctx.context_token is not None:
                 reset_session_context(ctx.context_token)
             reset_session_signals(sig_tok)
+
+    # 1b. Caller with Mcp-Session-Id who DID pass a client_session_id whose
+    #     lookup missed: binding WAS checked and failed -> session_bound=False,
+    #     binding_status='unbound' (never 'unchecked_without_session_proof').
+    sig_tok = set_session_signals(
+        SessionSignals(transport="mcp", mcp_session_id="mcp-conn-miss-1")
+    )
+    ctx = None
+    try:
+        miss_record = {"resume_failed": True, "error": "session_resolve_miss"}
+        with patch(
+            "src.mcp_handlers.identity.handlers.resolve_session_identity",
+            AsyncMock(return_value=miss_record),
+        ):
+            _, args, ctx = await identity_step.resolve_identity(
+                "admin",
+                {"action": "connections", "client_session_id": "custom-missing-sid"},
+                DispatchContext(),
+            )
+            assert ctx.bound_agent_id is None
+            res = await handle_get_connection_status(args)
+        payload = json.loads(res[0].text)
+        assert payload["session_bound"] is False
+        assert payload["binding_status"] == "unbound"
+        assert "binding_note" not in payload
+    finally:
+        if ctx is not None and ctx.context_token is not None:
+            reset_session_context(ctx.context_token)
+        reset_session_signals(sig_tok)
 
     # 2. Per-process X-Session-ID proof resolves cleanly and reports session_bound=True.
     sig_tok = set_session_signals(
@@ -2074,3 +2104,110 @@ async def test_admin_connections_reports_unchecked_for_shared_headers_and_bound_
         if ctx is not None and ctx.context_token is not None:
             reset_session_context(ctx.context_token)
         reset_session_signals(sig_tok)
+
+
+@pytest.mark.asyncio
+async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_via_pg_binding_mirror(
+    monkeypatch,
+):
+    """Under STRICT_IDENTITY_REQUIRED=false, if Redis was evicted and PATH 2
+    resumes an active bare oauth:* PG session row while the PG session_binding
+    mirror records Claude's UA fingerprint, a Grok request must fail closed with
+    resume_rejected_hijack_guard and must NOT warm Redis with Grok's fingerprint."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
+    monkeypatch.setenv("UNITARES_FINGERPRINT_CHECK_MODE", "log")
+
+    from datetime import datetime, timedelta, timezone
+    from src.mcp_handlers.identity import resolution
+
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock()
+    fake_db.get_session = AsyncMock(
+        return_value=SimpleNamespace(
+            agent_id=OTHER_UUID,
+            is_active=True,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+    )
+    fake_db.get_session_binding = AsyncMock(
+        return_value={"agent_uuid": OTHER_UUID, "bind_ip_ua": "160.79.106.117:aaaaaa"}
+    )
+    mock_cache_session = AsyncMock()
+    sig_tok = set_session_signals(
+        _oauth_signals(
+            oauth_client_id="oauth:shared-static",
+            ip_ua_fingerprint="34.86.22.146:bbbbbb",
+            user_agent="grok-connectors-manager/0.1.0",
+        )
+    )
+    try:
+        with (
+            patch.object(resolution, "_get_redis", return_value=None),
+            patch.object(resolution, "get_db", return_value=fake_db),
+            patch.object(resolution, "_cache_session", mock_cache_session),
+            patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
+        ):
+            res = await resolution.resolve_session_identity(
+                "oauth:shared-static", resume=True, persist=False
+            )
+        assert res["resume_failed"] is True
+        assert res["error"] == "resume_rejected_hijack_guard"
+        assert res["reason"] == "fingerprint_mismatch"
+        mock_cache_session.assert_not_awaited()
+    finally:
+        reset_session_signals(sig_tok)
+
+
+@pytest.mark.asyncio
+async def test_rest_direct_identity_and_onboard_ignore_inferred_client_session_id(
+    monkeypatch,
+):
+    """Over REST (no middleware prebind), passing an inferred client_session_id
+    ('oauth:x' or '1.2.3.4:abcdef') must NOT count as proof in identity() or
+    onboard()'s S13 gate before derive_session_key pops it."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+
+    from src.mcp_handlers.identity.handlers import (
+        _s13_freshness_gate,
+        handle_identity_adapter,
+    )
+
+    for spoofed in ("oauth:shared-static", "1.2.3.4:abcdef"):
+        # onboard S13 gate must refuse without force_new.
+        refusal = _s13_freshness_gate({"client_session_id": spoofed})
+        assert refusal is not None
+        assert json.loads(refusal[0].text)["status"] == "lineage_declaration_required"
+
+        # identity() must default force_new=True instead of resuming a sibling pin.
+        captured_force_new: list[bool] = []
+
+        async def _fake_identity_v2(arguments, base_session_key, **kwargs):
+            captured_force_new.append(bool(arguments.get("force_new")))
+            return {
+                "agent_uuid": AGENT_UUID,
+                "agent_id": "Fresh_Agent",
+                "created": True,
+                "persisted": True,
+                "source": "created",
+            }
+
+        with (
+            patch(
+                "src.mcp_handlers.identity.handlers.derive_session_key",
+                AsyncMock(return_value="agent-sibling-pin"),
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers.handle_identity_v2",
+                side_effect=_fake_identity_v2,
+            ),
+            patch(
+                "src.mcp_handlers.identity.handlers._build_identity_diag_payload_for_request",
+                side_effect=lambda arguments, model_type, **kw: {
+                    "success": True,
+                    "uuid": kw.get("agent_uuid"),
+                    "agent_id": kw.get("agent_id"),
+                },
+            ),
+        ):
+            await handle_identity_adapter({"client_session_id": spoofed})
+        assert captured_force_new == [True]
