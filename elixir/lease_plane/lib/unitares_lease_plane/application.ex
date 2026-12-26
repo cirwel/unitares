@@ -223,7 +223,18 @@ defmodule UnitaresLeasePlane.Application do
       ] ++ worker_children() ++ http_children()
 
     opts = [strategy: :one_for_one, name: UnitaresLeasePlane.Supervisor]
-    Supervisor.start_link(children, opts)
+
+    # Before the HTTP listener is up: a submit that comes in ahead of the
+    # intake is told "not running" (503, try again), not "off" (404).
+    UnitaresLeasePlane.CheckinIntake.configure_from_env()
+
+    with {:ok, pid} <- Supervisor.start_link(children, opts) do
+      # After everything else is up, and never able to fail this start: the
+      # check-in intake is a temporary child that the lease plane can run
+      # without. Off unless UNITARES_CHECKIN_INTAKE=1.
+      UnitaresLeasePlane.CheckinIntake.start_under(pid)
+      {:ok, pid}
+    end
   end
 
   # Fail-closed boot guard for the file_write execute flags: turning ON the real
