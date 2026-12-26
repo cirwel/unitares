@@ -780,14 +780,13 @@ async def _fingerprint_hijack_check(
     if not _violation:
         return False
 
-    # session_key prefix rides the structured payload, not this clear-text
-    # warning (its name trips CodeQL's clear-text-logging heuristic); agent_uuid
-    # already identifies the subject.
+    # session_key and fingerprint prefixes ride the structured broadcast event,
+    # not this clear-text warning (DB-sourced fields from session/binding rows
+    # trip CodeQL py/clear-text-logging-sensitive-data); agent_uuid already
+    # identifies the subject.
     logger.warning(
-        "[PATH1_FINGERPRINT_MISMATCH] bound_fp=%s current_fp=%s reason=%s "
+        "[PATH1_FINGERPRINT_MISMATCH] reason=%s "
         "— suspected hijack of agent=%s... (mode=%s)",
-        (cached_bind_fp or "<none>")[:16],
-        (current_fp or "<none>")[:16],
         _violation,
         agent_uuid[:8],
         _fp_mode,
