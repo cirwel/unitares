@@ -38,6 +38,7 @@ import asyncpg  # noqa: E402
 
 from tests.test_db_utils import TEST_DB_URL, test_db_lock  # noqa: E402
 
+REPO = Path(__file__).resolve().parents[2]
 AGENTS = 4
 # Test runs elsewhere wait 180 s for the database lock this script holds.
 SETTLE_TIMEOUT_S = 120
@@ -212,12 +213,50 @@ async def two_sessions(load: Load):
         await load.send(agent, proof=token if n % 2 else None)
 
 
+async def expired_session(load: Load):
+    """A report arrives under a session the server does not know, with good
+    reports of the same agent behind it. It is parked in minutes, not held
+    in front of them, and is recorded once sent again under a good session."""
+    agent = next(iter(load.sessions))
+    stale = await load.send(agent, proof={"client_session_id": f"agent-{load.run}-unknown"})
+    behind = [await load.send(agent) for _ in range(3)]
+    if not (stale.acked and all(item.acked for item in behind)):
+        raise AssertionError("the intake did not store every report")
+
+    def parked():
+        state = load.rig.intake()
+        if state.get("receipt_lookup") == "not_supported":
+            raise AssertionError("this drill needs a server that declares receipt_only")
+        journal = state.get("journal")
+        return journal and journal["parked"] == 1 and journal["pending"] == 0
+
+    await load.rig.wait_for("the report to be parked and the queue to move on", parked, 150)
+    status, body = await asyncio.to_thread(load.rig.submit, agent, {
+        "response_text": stale.text, "complexity": 0.3,
+        "client_session_id": load.sessions[agent][0],
+        "idempotency_key": stale.text.replace(" ", "-"),
+    })
+    if status != 202 or not body.get("resubmitted"):
+        raise AssertionError(f"the parked report was not taken up again: {status} {body}")
+    stale.ordinal = body["ordinal"]
+
+
 DRILLS = {fn.__name__: fn for fn in (
     baseline, db_stall, db_cut, python_killed, intake_killed, reply_lost, caller_retry, two_sessions,
+    expired_session,
 )}
 
 # Drills whose fault also reaches a caller that posts straight to Python.
 DIRECT = ["baseline", "db_stall", "db_cut", "python_killed"]
+
+
+def default_drills(schemas: Path = REPO / "src/mcp_handlers/schemas/core.py") -> list[str]:
+    """Every drill the server in this checkout can take: `expired_session`
+    needs the receipt lookup."""
+    if "receipt_only: bool" in schemas.read_text():
+        return list(DRILLS)
+    print("not run: expired_session (this server does not declare receipt_only)", file=sys.stderr)
+    return [name for name in DRILLS if name != "expired_session"]
 
 
 # ── Verdict ──────────────────────────────────────────────────────────────
@@ -380,7 +419,7 @@ if __name__ == "__main__":
     if options.direct:
         if no_control := set(options.drills) - set(DIRECT):
             parser.error(f"no direct form, because they act on the intake: {', '.join(sorted(no_control))}")
-    names = options.drills or (DIRECT if options.direct else list(DRILLS))
+    names = options.drills or (DIRECT if options.direct else default_drills())
     workdir = Path(tempfile.mkdtemp(prefix="intake-drill-"))
     print(f"logs: {workdir}", flush=True)
     # Held throughout: a test run elsewhere truncates these tables.

@@ -448,3 +448,8 @@ architecture docs — a usability result carries no evidence about either.
   carries the winning name). Made while the enrollment ledger is empty,
   before any window start or lane-P access. No protocol version, threshold,
   seed, read ID, fixture rule, cohort, or command changed.
+- **Closed without enrollment, 2026-12-26.** Recorded by operator decision. No
+  valid phase-1 enrollment arrived by the 2026-11-30 firm date, which is the
+  [standing result](https://github.com/cirwel/unitares/issues/1607#issuecomment-7545042685).
+  Lanes U, P and C were not read. No protocol text above is changed. Reopening
+  enrollment takes a dated amendment.
