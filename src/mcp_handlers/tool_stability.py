@@ -349,7 +349,8 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "request_review": ToolAlias(
         old_name="request_review", new_name="dialectic", reason="intuitive_alias",
         migration_note=(
-            "Open a governed, on-record review with a bound identity. For advisory help use consult.\n"
+            "Request a governed, on-record review with reviewer provenance "
+            "(neither a consult nor a PR diff review; for advice use consult).\n"
             "issue_description is the thesis by default. Pass reviewed_work_author_agent_ids "
             "on proxy filings. For reads use dialectic list or get."
         ),

@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "d71d7dc356d7a0063a9a0c59bb7397eb87adff822d73da9a07f628e3048d3190",
+  "surface_sha256": "a8d6289455292e9e32c6f2c25ecf0b993bb056535f5eebf9f65b0d611e7a9852",
   "capabilities": [
     {
       "name": "start_session",
@@ -334,7 +334,7 @@
       "name": "consult",
       "implementation": "consult",
       "kind": "canonical_tool",
-      "input_schema_sha256": "223e7dd609e05829767142265c4ed0423fb39cb3a83e5168c44a110705da22a8",
+      "input_schema_sha256": "9274bc5881986d866cc2f0a2890d0b4f4fdc51efb8937fa2932dfd109a150ac3",
       "transport_names": {
         "mcp_streamable_http": "consult",
         "rest_v1_tools": "consult",

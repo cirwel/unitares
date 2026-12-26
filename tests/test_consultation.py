@@ -2625,6 +2625,12 @@ async def test_council_returns_partial_answers_and_never_fails_over(monkeypatch,
     assert parsed["status"] == "partial"
     assert parsed["answered"] == 1
     assert parsed["guidance"]["coverage"] == co._COVERAGE_GUIDANCE
+    # The reply must not let a caller take a consult for a council of reviewers.
+    assert parsed["message"] == (
+        "Consult: 1 of 2 models answered. Those that answered were given only "
+        "the brief, not the code or the running system."
+    )
+    assert "not a council" in parsed["guidance"]["council"]
     # A member is pinned: codex's usage limit does not send its brief to claude.
     assert "claude:host-adapter" not in calls
     codex, agy = parsed["members"]
@@ -2649,6 +2655,7 @@ async def test_council_with_no_answer_fails_with_every_member(monkeypatch, audit
     # standing note does not claim that members answered.
     assert "coverage" not in parsed["guidance"]
     assert "answered" not in parsed["guidance"]["council"]
+    assert parsed["message"] == "Consult: 0 of 2 models answered."
     _, pg = await audit_sinks()
     assert len(pg) == 2
 
@@ -3084,3 +3091,13 @@ def test_failover_attempt_budget_boundaries(monkeypatch, remaining_s, expected_p
 
     assert peer == expected_peer
     assert [item["host_id"] for item in passed] == expected_skips
+
+
+def test_request_review_says_it_is_not_a_diff_review_where_agents_read_it():
+    """tools/list serves the alias note, not TOOL_DESCRIPTIONS."""
+    from src.mcp_handlers.tool_stability import resolve_tool_alias
+    from src.tool_descriptions import TOOL_DESCRIPTIONS
+
+    _, alias = resolve_tool_alias("request_review")
+    assert "nor a PR diff review" in alias.migration_note
+    assert "nor a PR diff review" in TOOL_DESCRIPTIONS["request_review"]
