@@ -1282,10 +1282,14 @@ declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declare
 declared_deferred=0
 declared_worked=0
 turn_open=""  # "<pr> <head>" of the draft being worked, closed when the step moves on
-# Cap Step 0's own proof budget so slow drafts can never starve Step 1/Step 2.
+# Reserve one full proof out of the shared tick budget for Steps 1 and 2
+# whenever the tick budget fits two or more proofs, without resetting total spend.
 merge_proof_spent_sec=0
-merge_proof_budget_cap="$MERGE_PROOF_TIMEOUT_SEC"
-[ "$MERGE_PROOF_TICK_BUDGET_SEC" -lt "$merge_proof_budget_cap" ] && merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
+if [ "$MERGE_PROOF_TICK_BUDGET_SEC" -ge $(( MERGE_PROOF_TIMEOUT_SEC * 2 )) ]; then
+  merge_proof_budget_cap=$(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC ))
+else
+  merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
+fi
 while read -r pr; do
   [ -n "$pr" ] || continue
   [ -z "$turn_open" ] || { record_turn $turn_open; turn_open=""; }
@@ -1612,8 +1616,13 @@ done <<<"$declared"
 [ "$declared_deferred" -eq 0 ] \
   || log "$declared_deferred declared draft(s) left for the next tick: ${SECONDS}s in, past PR_QUEUE_DECLARED_DEADLINE_SEC=$DECLARED_DEADLINE_SEC, so the approved PRs keep their time"
 
-# Reset proof budget for approved/armed PRs in Steps 1 and 2.
-merge_proof_spent_sec=0
+# Unlock the reserved proof budget for Steps 1 and 2 while keeping total
+# Step 0 + Steps 1-2 proof spend bounded by MERGE_PROOF_TICK_BUDGET_SEC
+# (clamping any 1s timer overshoot from Step 0 so the reserved proof still fits).
+if [ "$MERGE_PROOF_TICK_BUDGET_SEC" -ge $(( MERGE_PROOF_TIMEOUT_SEC * 2 )) ] \
+   && [ "$merge_proof_spent_sec" -gt $(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC )) ]; then
+  merge_proof_spent_sec=$(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC ))
+fi
 merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
 
 # --- 1. tidy the slot -----------------------------------------------------------
