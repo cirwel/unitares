@@ -778,7 +778,7 @@ merge_proof_skip_strike=""  # "", "budget", or "policy"
 # 2=transient API/timeout/budget/unexpected error (never cached; Steps 0/2 defer
 # and escalate after UNREADABLE_TICKS, Step 1 disarms fail-closed while holding the slot).
 clean_base_merge_proof() {  # <pinned-sha> <head-sha>
-  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag rem required_sec t0
+  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag rem call_timeout shortened=0 t0
   local -a args
   merge_proof_skip_strike=""
   [ -f "$verifier" ] || return 1
@@ -789,15 +789,18 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
           '$1 == a && $2 == b && $3 == c { f = 1; exit } END { exit !f }' "$MERGE_PROOF_NEG_FILE" 2>/dev/null; then
     return 1
   fi
-  required_sec="$MERGE_PROOF_TIMEOUT_SEC"
-  [ "$merge_proof_budget_cap" -lt "$required_sec" ] && required_sec="$merge_proof_budget_cap"
   rem=$(( merge_proof_budget_cap - merge_proof_spent_sec ))
-  if [ "$rem" -lt "$required_sec" ]; then
+  if [ "$rem" -le 0 ]; then
     merge_proof_skip_strike="budget"
     return 2
   fi
+  call_timeout="$MERGE_PROOF_TIMEOUT_SEC"
+  if [ "$rem" -lt "$call_timeout" ]; then
+    call_timeout="$rem"
+    shortened=1
+  fi
   args=(--repo "$REPO" --base "$BASE" --pinned "$1" --head "$2"
-        --max-hops "$CLEAN_MERGE_MAX_HOPS" --timeout "$required_sec")
+        --max-hops "$CLEAN_MERGE_MAX_HOPS" --timeout "$call_timeout")
   if [ "$auth_state" = "ok" ]; then
     while IFS= read -r glob; do
       [ -n "$glob" ] && args+=(--forbid-overlap-glob "$glob")
@@ -812,6 +815,10 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
     0|1) ;;
     *) rc=2 ;;
   esac
+  if [ "$rc" -eq 2 ] && [ "$shortened" -eq 1 ]; then
+    merge_proof_skip_strike="budget"
+    return 2
+  fi
   if [ "$rc" -eq 1 ] && [ "$auth_state" = "unreadable" ]; then
     merge_proof_skip_strike="policy"
     return 2
