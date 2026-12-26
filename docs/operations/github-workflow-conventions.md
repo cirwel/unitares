@@ -1204,14 +1204,26 @@ Draft PRs cannot be queued, so mark ready first.
   addressed, required sensitive-path review coverage passing). The operator
   vetoes by removing it. A PR from a fork is the exception: the queue never
   arms it, and the operator merges it by hand. A governance-sensitive PR has
-  its own rule (next bullet). When the
-  queue first sees `approved-to-merge` (within 15 minutes of application), it
-  pins the head and a diff fingerprint (`master...<SHA>` added/removed lines or
-  blob SHA) and arms with `--match-head-commit`. A clean base update preserves
-  the fingerprint; a follow-up push or an unpinned label older than 15 minutes
-  is skipped until the label is removed and re-added. The pin catches honest
-  follow-up pushes or branch mutations after approval, not hostile actors
-  sharing the same credentials.
+  its own rule (next bullet). When the queue first sees `approved-to-merge`
+  (within 15 minutes of application), it pins the head and a diff fingerprint
+  (`master...<SHA>` added/removed lines or blob SHA) and arms with
+  `--match-head-commit`. A clean base update preserves the approval — either
+  directly on a GitHub base update when the fingerprint matches (with
+  `auth_path` still requiring a passing `review` on `second_family_paths`), or
+  across a stacked-parent landing (for a PR already targeting `master` and
+  pinned before its parent landed), overlapping merge, or agent-pushed clean
+  base merge verified statelessly by `scripts/ops/verify_clean_base_merge.py`
+  (two-parent merge commits onto `master` with zero manual edits, conflict
+  resolutions, or mode tampering; the verifier also refuses distinct-content
+  3-way overlaps on `second_family_paths`). Once an agent pushes a post-label
+  clean merge, subsequent head moves under that same label continue requiring a
+  clean-merge proof because the timeline contains a post-label non-updater
+  commit. A PR retargeted from a stacked parent branch onto `master` more than
+  15 minutes after labelling was never pinned on `master` and must be renewed;
+  likewise a follow-up push, manual conflict resolution, or unpinned label
+  older than 15 minutes is skipped until the label is removed and re-added.
+  The pin catches honest follow-up pushes or branch mutations after approval,
+  not hostile actors sharing the same credentials.
 - **Governance-sensitive PRs land after two-family review (operator rulings,
   2026-11-16 and 2026-11-29).** A PR labelled `governance-sensitive`, or whose
   diff matches the manifest in `docs/dev/GOVERNANCE_SENSITIVITY.md`, used to
@@ -1282,7 +1294,9 @@ Draft PRs cannot be queued, so mark ready first.
   null terminal state; the process UUID that happened to observe it is not
   treated as the owner.
 - **Updates: never armed across an unchecked head.** When the head of the
-  queue is `BEHIND`, the script updates it unarmed and holds its place; a
+  queue is `BEHIND`, the script updates it unarmed using
+  `PUT /pulls/<n>/update-branch` with `expected_head_sha` (so a concurrent push
+  fails safely instead of being silently merged on top of) and holds its place; a
   later tick arms the updated head once its content still matches the
   approval and its required checks pass. If a PR the script armed falls `BEHIND`
   later, the script disarms it at once, updates it, and re-arms it by the same
@@ -1297,7 +1311,8 @@ else, the script looks at every PR against `master` that carries
 
 - It pins the declared head and diff fingerprint, as it pins an approval, in
   its own state file. A commit dated after the label, or a diff that differs
-  from the pinned one by more than a base update, lapses the declaration until
+  from the pinned one without a clean base-merge proof from
+  `scripts/ops/verify_clean_base_merge.py`, lapses the declaration until
   the label is removed and re-added; so does a label the script first sees
   more than 15 minutes after it went on. A push that answers review findings
   therefore needs a fresh declaration.
@@ -1486,7 +1501,7 @@ this entirely).
 | Your PR is READY and you hold queue-entry authority (CI green, `review` passing) | `gh pr ready <n>`, then `gh pr edit <n> --add-label approved-to-merge`; the queue lands it (section 4) |
 | Your READY, labelled PR is governance-sensitive | Get `review` passing with two model families on the current head; the queue arms it (section 4). A diff touching the sensitivity manifest, its checker or its workflow is landed directly by an agent once CI is green and two families outside its authors have reviewed the current head |
 | You have readiness-only authority | Mark an unlabeled draft ready, leave it unlabeled, and wait for a separate verified queue-entry grant before revalidation and labeling |
-| You pushed again after labelling (or its stacked parent merged) | once validation passes again: `gh pr edit <n> --remove-label approved-to-merge`, then `gh pr edit <n> --add-label approved-to-merge` (a label already present records no new approval) |
+| You pushed again after labelling, retargeted a stacked PR from its parent branch to `master` >15m after labelling, or resolved a conflict / `second_family_paths` 3-way overlap | once validation passes again: `gh pr edit <n> --remove-label approved-to-merge`, then `gh pr edit <n> --add-label approved-to-merge` (a label already present records no new approval; clean base merges on PRs already pinned against `master` carry forward automatically) |
 | Tempted to stack a third PR on a stack | Fold it into the one below instead |
 | Tenth total cycle or later | Reassess scope and recurring findings; total count warns without blocking useful fix verification |
 | Docs/tests-only, knowingly skipping the PR | `./scripts/dev/ship.sh --direct "msg"` (the opt-out) |
