@@ -170,7 +170,10 @@ def test_hypothetical_null_cut_preserves_multi_type_unions():
 # Raised 2026-12-02 to 42,500 B: sync_state's opt-in response_mode='receipt'
 # (#3435) measures 42,415 B, adding the enum value and one cadence sentence
 # in the sync_state description on top of store_finding.supersedes.
-PROGRESSIVE_SURFACE_CEILING_BYTES = 42_500
+# Lowered 2026-12-25 to 37,600 B: tool-surface legibility v0 splits advertised
+# wire summaries (routing line + compact Block 2) from full detail served by
+# describe_tool(lite=False), cutting progressive tools/list to 37,118 B.
+PROGRESSIVE_SURFACE_CEILING_BYTES = 37_600
 # Two-sided: a cut this large that leaves the ceiling where it was would let
 # the surface grow back unnoticed, so the test asks for the ceiling to follow.
 PROGRESSIVE_SURFACE_SLACK_BYTES = 2_000
