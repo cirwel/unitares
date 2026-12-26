@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-12-26T05:57:00Z",
+  "verified_at": "2026-12-26T06:00:55Z",
   "verified_date": "2026-12-26",
-  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, client_info bind_ip_ua refresh, fail-closed PG lazy guard, and admin pre_onboard claims)",
+  "verifier": "gemini-4-neon-xhigh (verified OAuth principal isolation, client_info bind_ip_ua refresh, fail-closed PG mint/lazy guards, and admin pre_onboard claims)",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "93bfcabfe69a4929",
     "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",

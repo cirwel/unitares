@@ -2271,7 +2271,8 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
             assert res["reason"] == "fingerprint_mismatch"
             mock_cache_session.assert_not_awaited()
 
-            # 3a. Non-strict lazy retry with PG active owner -> caches under agent-*, not oauth:*.
+            # 3a. Non-strict lazy retry with PG active owner -> caches ONLY under
+            #     agent-*, never oauth:shared-static (check every call, not just last).
             retry_res = await resolution.resolve_session_identity(
                 "oauth:shared-static",
                 force_new=True,
@@ -2279,10 +2280,15 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
                 spawn_reason="dispatch_auto_mint",
             )
             assert retry_res["created"] is True
-            assert mock_cache_session.await_args.args[0].startswith("agent-")
+            mock_cache_session.assert_awaited_once()
+            assert all(
+                call.args[0] != "oauth:shared-static" and call.args[0].startswith("agent-")
+                for call in mock_cache_session.await_args_list
+            )
             assert "oauth:shared-static" not in _session_identities
 
-            # 3b. Non-strict lazy retry when PG get_session raises -> fails closed to agent-*.
+            # 3b. Non-strict lazy retry when PG get_session raises -> fails closed
+            #     to agent-* with ZERO cache writes under oauth:shared-static.
             mock_cache_session.reset_mock()
             fake_db.get_session = AsyncMock(side_effect=RuntimeError("pg down"))
             retry_err = await resolution.resolve_session_identity(
@@ -2292,8 +2298,27 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
                 spawn_reason="dispatch_auto_mint",
             )
             assert retry_err["created"] is True
-            assert mock_cache_session.await_args.args[0].startswith("agent-")
+            mock_cache_session.assert_awaited_once()
+            assert all(
+                call.args[0] != "oauth:shared-static" and call.args[0].startswith("agent-")
+                for call in mock_cache_session.await_args_list
+            )
             assert "oauth:shared-static" not in _session_identities
+
+            # 3c. Non-strict persisted force_new mint when PG get_session raises ->
+            #     also fails closed to agent-*, never caching under oauth:shared-static.
+            mock_cache_session.reset_mock()
+            persist_err = await resolution.resolve_session_identity(
+                "oauth:shared-static",
+                force_new=True,
+                persist=True,
+            )
+            assert persist_err["created"] is True
+            mock_cache_session.assert_awaited_once()
+            assert all(
+                call.args[0] != "oauth:shared-static" and call.args[0].startswith("agent-")
+                for call in mock_cache_session.await_args_list
+            )
     finally:
         fake_db.get_session = AsyncMock(side_effect=_get_session)
         reset_session_signals(sig_grok)

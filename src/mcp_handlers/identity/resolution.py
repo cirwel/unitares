@@ -2162,7 +2162,8 @@ async def resolve_session_identity(
                     if _existing_pg_owner and _existing_pg_owner != agent_uuid:
                         _pg_mint_conflict = True
                 except Exception:
-                    pass
+                    if isinstance(session_key, str) and session_key.startswith("oauth:"):
+                        _pg_mint_conflict = True
             from ..context import (
                 get_csid_injected_source,
                 get_csid_transport_injected,
