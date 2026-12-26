@@ -1,11 +1,13 @@
 name: Publish MCP Registry
 
 # Lists UNITARES in the official MCP Registry (registry.modelcontextprotocol.io)
-# as io.github.cirwel/unitares. The entry is metadata only: name, description,
-# repository and website, with no package. The install is the Compose stack in
-# the README, and the GHCR server image does not run on its own (it needs the
-# Compose Postgres with AGE and pgvector, and Redis), so a package entry would
-# tell a client to launch something that cannot start.
+# as io.github.cirwel/unitares. The entry is currently metadata only: name,
+# description, repository and website, with no package. The GHCR server image
+# does not run on its own (it needs the Compose Postgres with AGE and pgvector,
+# and Redis), so an OCI package entry would tell a client to launch something
+# that cannot start. A PyPI `packages` entry (for `uvx unitares`) can be added
+# to server.json once a published PyPI release carries the `mcp-name` ownership
+# marker in `unitares/README.md`.
 #
 # The registry version follows PUBLISHED_VERSION, the release the README's
 # install one-liner serves. It advances only when a promote-release PR merges,
