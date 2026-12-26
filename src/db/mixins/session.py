@@ -26,11 +26,11 @@ class SessionMixin:
         client_info: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """
-        Create a new session row.
+        Create a new session row (or reclaim an ended/expired row for the same session_id).
 
-        Returns True only when a new session is inserted. If the session_id
-        already exists, this method returns False and does not mutate existing
-        session state.
+        Returns True when a row is inserted or an inactive/expired row is
+        reclaimed. If an active, unexpired row for ``session_id`` already
+        exists, returns False without mutating it.
         """
         async with self.acquire() as conn:
             try:
@@ -38,7 +38,16 @@ class SessionMixin:
                     """
                     INSERT INTO core.sessions (session_id, identity_id, expires_at, client_type, client_info)
                     VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT (session_id) DO NOTHING
+                    ON CONFLICT (session_id) DO UPDATE
+                    SET identity_id = EXCLUDED.identity_id,
+                        created_at = now(),
+                        last_active = now(),
+                        expires_at = EXCLUDED.expires_at,
+                        client_type = EXCLUDED.client_type,
+                        client_info = EXCLUDED.client_info,
+                        is_active = TRUE
+                    WHERE core.sessions.is_active = FALSE
+                       OR core.sessions.expires_at <= now()
                     """,
                     session_id, identity_id, expires_at, client_type, json.dumps(client_info or {}),
                 )

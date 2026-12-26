@@ -804,6 +804,22 @@ UNDECLARED_DESTINATION_PROVENANCE = "undeclared_provenance"
 FOREIGN_STABLE_SESSION_ID = "foreign_stable_session_id"
 
 
+def oauth_bare_key_disallowed(session_key: Optional[str]) -> bool:
+    """True when bare ``oauth:<client_id>`` must never persist, bind, or resume.
+
+    An OAuth client_id names a shared application/connector principal rather
+    than a per-chat session. Under ``STRICT_IDENTITY_REQUIRED=true`` (the
+    default), persisting or resuming a durable binding on bare
+    ``oauth:<client_id>`` can never authorize a write and only creates a
+    cross-chat / cross-harness zombie identity trap.
+    """
+    if not isinstance(session_key, str) or not session_key.startswith("oauth:"):
+        return False
+    from ..identity_bootstrap import is_strict_identity_required
+
+    return is_strict_identity_required()
+
+
 def bind_destination_refusal(
     agent_uuid: str,
     session_key: Optional[str],
@@ -852,6 +868,9 @@ def bind_destination_refusal(
         return key_source
     if session_key and session_key.startswith("agent-"):
         return FOREIGN_STABLE_SESSION_ID
+    if session_key and session_key.startswith("oauth:"):
+        if key_source != "oauth_client_id" or oauth_bare_key_disallowed(session_key):
+            return "oauth_shared_principal"
     return None
 
 
@@ -1144,8 +1163,20 @@ async def _derive_session_key_impl(
     # 2. Explicit from arguments
     if arguments.get("client_session_id"):
         explicit = normalize_client_session_id_argument(arguments)
+        from .credential_issuance import is_inferred_session_key
+        from ..context import get_csid_transport_injected
         if not explicit:
             logger.warning("[SECURITY] Ignoring invalid client_session_id")
+        elif not get_csid_transport_injected() and is_inferred_session_key(explicit):
+            # Shared/inferred key shapes (oauth:<client>, IP:ua6, ua:...,
+            # stdio:...) identify a connector or network slot, never a
+            # caller-proven session. Popping and ignoring them prevents a caller
+            # from laundering oauth:<client> into caller_asserted proof or
+            # defeating #945 / S13 checks that read arguments["client_session_id"].
+            logger.warning(
+                "[SECURITY] Ignoring caller-supplied inferred key shape in client_session_id"
+            )
+            arguments.pop("client_session_id", None)
         else:
             # agent-{uuid} IDs are globally unique by construction — skip model-
             # family scoping.  Appending ":claude" creates a key mismatch between
@@ -1176,8 +1207,12 @@ async def _derive_session_key_impl(
 
     # 4. Explicit HTTP session header (stable, no pin needed)
     if signals and signals.x_session_id:
-        _mark("x_session_id")
-        return signals.x_session_id
+        from .credential_issuance import is_inferred_session_key
+        if is_inferred_session_key(signals.x_session_id):
+            logger.warning("[SECURITY] Ignoring inferred key shape in X-Session-ID header")
+        else:
+            _mark("x_session_id")
+            return signals.x_session_id
 
     # 5. OAuth client identity (shared client principal; check recent onboard pin first)
     if signals and signals.oauth_client_id:
@@ -1202,8 +1237,12 @@ async def _derive_session_key_impl(
 
     # 6. Explicit client ID header
     if signals and signals.x_client_id:
-        _mark("x_client_id")
-        return signals.x_client_id
+        from .credential_issuance import is_inferred_session_key
+        if is_inferred_session_key(signals.x_client_id):
+            logger.warning("[SECURITY] Ignoring inferred key shape in X-Client-Id header")
+        else:
+            _mark("x_client_id")
+            return signals.x_client_id
 
     # 7. IP:UA fingerprint with integrated pin lookup
     if signals and signals.ip_ua_fingerprint:

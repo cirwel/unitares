@@ -712,7 +712,8 @@ async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -
     from .stable_session import classify as _csid_kind, verifies_for as _csid_verifies
 
     own_session_key = make_client_session_id(agent_uuid)
-    if not session_key or session_key == own_session_key:
+    from .session import oauth_bare_key_disallowed
+    if not session_key or session_key == own_session_key or oauth_bare_key_disallowed(session_key):
         return own_session_key
 
     sk_entry = _session_identities.get(session_key)
@@ -746,8 +747,13 @@ async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -
     try:
         db = get_db()
         if db is not None:
+            from .resolution import _pg_session_is_resumable
             pg_sess = await db.get_session(session_key)
-            pg_owner = getattr(pg_sess, "agent_id", None) if pg_sess else None
+            pg_owner = (
+                getattr(pg_sess, "agent_id", None)
+                if _pg_session_is_resumable(pg_sess)
+                else None
+            )
             if pg_owner and pg_owner != agent_uuid:
                 sk_pg_conflict = True
     except Exception:
@@ -1274,8 +1280,9 @@ async def _try_resume_by_agent_uuid_direct(
     # owns the agent: a bare UUID claim (allowed outside strict mode) must not
     # leave the caller's key resolving to the agent on later calls.
     from .credential_issuance import credentials_issuable as _issuable
+    from .session import oauth_bare_key_disallowed
 
-    if _issuable(_direct_uuid)[0]:
+    if _issuable(_direct_uuid)[0] and not oauth_bare_key_disallowed(base_session_key):
         await _cache_session(base_session_key, _direct_uuid, display_agent_id=agent_id)
     try:
         from ..context import update_context_agent_id, set_session_resolution_source
@@ -1521,6 +1528,11 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # Mcp-Session-Id) can still resume and rename its bound agent through STEP 1.
     # Middleware-injected `agent_id` from a server_inferred sticky/fingerprint
     # binding does not count unless accompanied by an explicit header session.
+    _mw_bound_uuid = (
+        (arguments.get("_middleware_identity_result") or {}).get("agent_uuid")
+        if isinstance(arguments.get("_middleware_identity_result"), dict)
+        else None
+    )
     _has_proof_signal = bool(
         arguments.get("continuity_token")
         or arguments.get("client_session_id")
@@ -1529,7 +1541,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
             arguments.get("agent_id")
             and (_proof_origin != "server_inferred" or _has_header_session)
         )
-        or (arguments.get("name") and _has_header_session)
+        or (_has_header_session and (bool(arguments.get("name")) or bool(_mw_bound_uuid)))
     )
     # Coerced once, before the S13 default and like handle_identity_v2's
     # resolver call, so a string "false" is treated exactly as False here,
@@ -3093,8 +3105,15 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             )
 
             # Persist the identity we got from the persist=False call
+            from .session import oauth_bare_key_disallowed
+            from .shared import make_client_session_id
+            _captured_persist_key = (
+                make_client_session_id(agent_uuid)
+                if oauth_bare_key_disallowed(session_key)
+                else session_key
+            )
             newly_persisted = await ensure_agent_persisted(
-                agent_uuid, session_key,
+                agent_uuid, _captured_persist_key,
                 parent_agent_id=_parent_agent_id,
                 spawn_reason=_spawn_reason,
                 thread_id=_thread_id,
@@ -3116,9 +3135,10 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 schedule_fail_soft=False,
             )
 
-            # Cache with the adjusted session_key (may include model suffix)
+            # Cache with the adjusted session_key (may include model suffix),
+            # never binding bare oauth:<client_id> under strict identity.
             await _cache_session(
-                session_key,
+                _captured_persist_key,
                 agent_uuid,
                 display_agent_id=agent_id,
                 label=existing_identity.get("label"),
@@ -3432,6 +3452,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         if (
             arguments.get("spawn_reason")
             not in DISPATCHED_CHILD_PIN_NX_SPAWN_REASONS
+            and not str(base_fp or "").startswith("oauth:")
         ):
             from .session import set_identity_anchor
             await set_identity_anchor(

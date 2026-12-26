@@ -244,30 +244,41 @@ class TestStickyResolveIdentity:
 
     @pytest.mark.asyncio
     async def test_cache_bypass_on_force_new(self):
-        """force_new=True bypasses and invalidates the cache."""
+        """force_new=True invalidates the sticky cache and skips middleware pre-resolution."""
         update_transport_binding("sticky:192.168.1.1:abc", "uuid-old", "sk-old", "redis")
 
         signals = FakeSignals(ip_ua_fingerprint="192.168.1.1:abc")
         ctx = DispatchContext()
 
-        mock_identity = {
-            "agent_uuid": "uuid-new",
-            "created": True,
-            "persisted": False,
-            "source": "created",
-        }
-
+        mock_resolve = AsyncMock(return_value={"agent_uuid": "uuid-old", "created": False})
         with patch("src.mcp_handlers.context.get_session_signals", return_value=signals):
-            with patch("src.mcp_handlers.identity.handlers.derive_session_key", new_callable=AsyncMock, return_value="sk-derived"):
-                with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", new_callable=AsyncMock, return_value=mock_identity):
-                    with patch("src.mcp_handlers.context.set_session_context", return_value="tok"):
+            with patch("src.mcp_handlers.identity.handlers.derive_session_key", new_callable=AsyncMock, return_value="sk-derived") as mock_derive:
+                with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", mock_resolve):
+                    with patch("src.mcp_handlers.context.set_session_context", return_value="tok") as mock_set_ctx:
                         result = await resolve_identity("identity", {"force_new": True}, ctx)
 
                         _, _, out_ctx = result
-                        assert out_ctx.bound_agent_id == "uuid-new"
-                        # Old cache entry should be invalidated
-                        assert "sticky:192.168.1.1:abc" not in _transport_identity_cache or \
-                               _transport_identity_cache["sticky:192.168.1.1:abc"].agent_uuid == "uuid-new"
+                        assert out_ctx.bound_agent_id is None
+                        assert out_ctx.context_token == "tok"
+                        mock_set_ctx.assert_called_once()
+                        mock_derive.assert_not_awaited()
+                        mock_resolve.assert_not_awaited()
+                        # Old cache entry must be invalidated and not re-populated
+                        assert "sticky:192.168.1.1:abc" not in _transport_identity_cache
+
+    @pytest.mark.asyncio
+    async def test_force_new_string_false_does_not_bypass_cache(self):
+        """String force_new='false' must be coerced to False and reuse sticky cache."""
+        update_transport_binding("sticky:192.168.1.1:abc", "uuid-cached", "sk-cached", "redis")
+
+        signals = FakeSignals(ip_ua_fingerprint="192.168.1.1:abc")
+        ctx = DispatchContext()
+
+        with patch("src.mcp_handlers.context.get_session_signals", return_value=signals):
+            with patch("src.mcp_handlers.context.set_session_context", return_value="tok"):
+                with patch("src.mcp_handlers.context.update_context_agent_id"):
+                    _, _, out_ctx = await resolve_identity("identity", {"force_new": "false"}, ctx)
+                    assert out_ctx.bound_agent_id == "uuid-cached"
 
     @pytest.mark.asyncio
     async def test_cache_bypass_on_client_session_id(self):

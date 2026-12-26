@@ -878,14 +878,22 @@ async def handle_debug_request_context(arguments: Dict[str, Any]) -> Sequence[Te
         import traceback
         legacy_bindings = {"error": str(e), "traceback": traceback.format_exc()}
 
+    # Redact session keys (bearer credentials) into opaque references matching
+    # legacy_bindings above.
+    from ..identity.session import session_id_reference as _session_id_ref
+    redacted_session_key = _session_id_ref(session_key) if session_key else None
+    redacted_context_session_key = (
+        _session_id_ref(context_session_key) if context_session_key else None
+    )
+
     # SIMPLIFIED: Just show raw diagnostics - no complex logic
     result = {
         "success": True,
         "timestamp": datetime.now().isoformat(),
         "transport": transport,
         "session": {
-            "session_key": session_key,
-            "context_session_key": context_session_key,
+            "session_key": redacted_session_key,
+            "context_session_key": redacted_context_session_key,
             "context_agent_id": context_agent_id,
             "note": "context_agent_id is AUTHORITATIVE (from identity_v2). Use identity() to check your identity."
         },
@@ -991,7 +999,7 @@ async def handle_validate_file_path(arguments: Dict[str, Any]) -> Sequence[TextC
 
 # register=False: this name is an `admin` alias, and resolve_alias rewrites it
 # before handler lookup -- see the "one name, one home" note in tool_stability.py.
-@mcp_tool("get_connection_status", timeout=5.0, register=False)
+@mcp_tool("get_connection_status", timeout=5.0, requires_identity="pre_onboard", register=False)
 async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
     Get MCP connection status and tool availability.
@@ -1014,14 +1022,15 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
     import src.mcp_handlers as _handlers
     tools_available = len(getattr(_handlers, 'TOOL_HANDLERS', {})) > 0
     
-    # Get current session identity if available
+    # Get current session identity if available (never report a server-inferred
+    # binding as this caller's bound session).
     session_bound = False
     resolved_agent_id = None
     resolved_uuid = None
     try:
-        from ..context import get_context_agent_id
+        from ..context import get_context_agent_id, get_session_proof_origin
         context_id = get_context_agent_id()
-        if context_id:
+        if context_id and get_session_proof_origin() != "server_inferred":
             session_bound = True
             resolved_uuid = context_id
             # Try to get display name

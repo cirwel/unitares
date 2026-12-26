@@ -123,12 +123,13 @@ def _transport_cache_key(signals) -> Optional[str]:
     when available. This prevents multiple MCP sessions from the same host
     (e.g. parallel Claude Code processes) from collapsing onto one identity.
 
-    Returns None only for explicitly stable headers (x_session_id, x_client_id,
-    oauth_client_id) where caching adds no value.
+    Returns None for explicit session/client headers (x_session_id, x_client_id)
+    and shared OAuth application principals (oauth_client_id), where a
+    fingerprint sticky cache must not collapse distinct callers.
     """
     if not signals:
         return None
-    # Truly stable paths — client controls the session ID, no caching needed
+    # Explicit session/client headers or shared OAuth principals — never sticky-cached
     if signals.x_session_id or signals.x_client_id or signals.oauth_client_id:
         return None
     if not signals.ip_ua_fingerprint:
@@ -384,11 +385,13 @@ async def consult_sticky_binding(
     restart. The divergence is now an explicit parameter instead of a
     drifting copy.
     """
+    from ..support.coerce import coerce_bool
+
     transport_key = _transport_cache_key(signals)
     args = arguments if isinstance(arguments, dict) else {}
     cacheable = bool(
         transport_key
-        and not args.get("force_new")
+        and not coerce_bool(args.get("force_new"), default=False)
         and not args.get("client_session_id")
         and not args.get("continuity_token")
         and not has_explicit_uuid
@@ -520,8 +523,10 @@ async def _maybe_recover_via_x_agent_id(
         identity_result["created"] = False
         identity_result["persisted"] = True
         identity_result["source"] = "x_agent_id_recovery"
-        # Cache this session → UUID binding for future requests
-        await cache_session(session_key, x_agent_id_header)
+        # Cache this session → UUID binding for future requests (never bare oauth:* in strict mode)
+        from ..identity.session import oauth_bare_key_disallowed
+        if not oauth_bare_key_disallowed(session_key):
+            await cache_session(session_key, x_agent_id_header)
         return x_agent_id_header
     except Exception as e:
         logger.debug(f"[DISPATCH] X-Agent-Id recovery failed: {e}")
@@ -603,9 +608,11 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     from ..context import get_session_signals
     from ..identity.handlers import derive_session_key
 
+    from ..support.coerce import coerce_bool
+
     signals = get_session_signals()
     client_session_id = arguments.get("client_session_id")
-    force_new = arguments.get("force_new", False)
+    force_new = coerce_bool(arguments.get("force_new"), default=False)
     continuity_token = arguments.get("continuity_token")
     try:
         from ..tool_stability import resolve_tool_alias
@@ -628,17 +635,38 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         and canonical_name not in _IDENTITY_LIFECYCLE_TOOLS
     )
 
+    _direct_uuid = arguments.get("agent_uuid") if arguments else None
+    _resume_flag = coerce_bool(arguments.get("resume"), default=True)
+    # Self-resolving fresh-mint lifecycle calls without an explicit credential
+    # (start_session/onboard with force_new/resume=false/parent_agent_id, or
+    # identity with force_new) do not consume a middleware resume. Skipping
+    # sticky-cache lookup and pre-resolution avoids sliding TTLs on stale
+    # transport/oauth bindings and avoids re-populating the sticky cache that
+    # force_new just invalidated (while keeping forged client_session_id
+    # validation on force_new, identity(resume=false) schema reads, and
+    # bind_session parity intact).
+    _is_path0_passthrough = bool(_direct_uuid and name in ("identity", "onboard"))
+    _skip_lifecycle_preresolve = (
+        not _is_path0_passthrough
+        and not client_session_id
+        and not continuity_token
+        and canonical_name in _IDENTITY_LIFECYCLE_TOOLS
+        and canonical_name != "bind_session"
+        and (
+            force_new
+            or (
+                canonical_name == "onboard"
+                and (not _resume_flag or bool(arguments.get("parent_agent_id")))
+            )
+        )
+    )
+
     # --- Sticky transport binding: early return if cached ---
-    # Never for a pre_onboard read. A sticky binding is the server's
-    # inference: its key is the IP:UA fingerprint plus, on /mcp/, a
-    # client-sent Mcp-Session-Id, which Claude Code subagents share with
-    # their parent connection (over UDS it is the bare fingerprint). Consulted
-    # ahead of the #945 short-circuit, it answered a proof-less read with the
-    # state of whichever agent last resolved on that connection. A read that
-    # carries proof is not cacheable, so skipping the consult changes nothing
-    # for it; the raw key is still computed, so a proof-bearing read that
-    # resolves writes the binding back as before.
-    if is_pre_onboard_read:
+    # Never for a pre_onboard read or a fresh-mint lifecycle call. A sticky
+    # binding is the server's inference: its key is the IP:UA fingerprint plus,
+    # on /mcp/, a client-sent Mcp-Session-Id, which Claude Code subagents share
+    # with their parent connection (over UDS it is the bare fingerprint).
+    if is_pre_onboard_read or _skip_lifecycle_preresolve:
         consult = StickyConsult(_transport_cache_key(signals), None, False)
     else:
         consult = await consult_sticky_binding(
@@ -716,11 +744,38 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         )
         return name, arguments, ctx
 
-    # Invalidate cache on force_new
-    if force_new and transport_key:
+    # Invalidate cache on force_new or fresh-mint lifecycle bypass
+    if (force_new or _skip_lifecycle_preresolve) and transport_key:
         invalidate_transport_binding(transport_key)
 
+    if _skip_lifecycle_preresolve:
+        from ..context import set_session_context
+        client_hint = arguments.get("client_hint") if arguments else None
+        context_token = set_session_context(
+            session_key=client_session_id,
+            client_session_id=client_session_id,
+            agent_id=None,
+            client_hint=client_hint,
+            identity_result=None,
+        )
+        ctx.session_key = client_session_id
+        ctx.client_session_id = client_session_id
+        ctx.bound_agent_id = None
+        ctx.context_token = context_token
+        ctx.client_hint = client_hint
+        ctx.identity_result = None
+        ctx._transport_key = transport_key
+        _attach_middleware_identity(
+            arguments,
+            session_key=client_session_id,
+            identity_result=None,
+        )
+        return name, arguments, ctx
+
     session_key = await derive_session_key(signals, arguments)
+    # Re-read after derive_session_key, which pops caller-supplied inferred key
+    # shapes (oauth:*, IP:ua6, ua:*, stdio:*) so they cannot satisfy #945 below.
+    client_session_id = arguments.get("client_session_id")
 
     logger.debug(
         "[SESSION] dispatch entry: tool=%s session_key_present=%s "
@@ -974,15 +1029,21 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # the same predicate (identity/session.transport_session_is_read_proof),
     # so the two read gates cannot drift on which transport sources count.
     from ..context import get_session_resolution_source
+    from ..identity.credential_issuance import is_inferred_session_key
     from ..identity.session import transport_session_is_read_proof
     _header_session_proof = bool(
         signals
         and signals.x_session_id
         and transport_session_is_read_proof(get_session_resolution_source())
     )
+    _caller_csid = arguments.get("client_session_id") if arguments else None
+    _usable_csid_proof = bool(
+        _caller_csid
+        and not is_inferred_session_key(str(_caller_csid).strip())
+    )
     _has_identity_proof = bool(
         _token_agent_uuid
-        or (arguments and arguments.get("client_session_id"))
+        or _usable_csid_proof
         or _header_session_proof
     )
     if not _has_identity_proof and is_pre_onboard_read:
@@ -1240,8 +1301,9 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
             identity_result["created_via"] = "dispatch"
             logger.info(f"[DISPATCH] Ephemeral identity created (not persisted): {bound_agent_id[:8]}...")
 
-        # Update session TTL for persisted identities
-        if identity_result.get("persisted"):
+        # Update session TTL for persisted identities (never bump bare oauth:* in strict mode)
+        from ..identity.session import oauth_bare_key_disallowed
+        if identity_result.get("persisted") and not oauth_bare_key_disallowed(session_key):
             for attempt in range(2):
                 try:
                     from src.db import get_db

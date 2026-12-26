@@ -1712,20 +1712,20 @@ Returns the server-authored governance skill bundle, read fresh from disk on eve
 ### `admin`
 
 - **Tier** advanced · **operation** admin · **stability** beta
-- **Identity:** `required`; `pre_onboard` for `server_info`
+- **Identity:** `required`; `pre_onboard` for `connections`, `server_info`
 - **Timeout:** 20s for the router; some actions stop sooner (table below)
 - **Related:** `health_check`, `observe`, `config`
 
 Run a server-side diagnostic or maintenance operation; for cached subsystem health use health_check.
-Actions: server_info (unbound); connections, debug_context, workspace_health, telemetry, tool_usage, cleanup_locks, validate_path, reset_monitor (bound).
+Actions: server_info, connections (unbound); debug_context, workspace_health, telemetry, tool_usage, cleanup_locks, validate_path, reset_monitor (bound).
 telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true (fleet-wide cumulative state, not a window_hours slice).
 
-Runs one server-side diagnostic or maintenance operation named by action. Only server_info answers an unbound caller; the rest need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; neither grades subsystems, which is health_check. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
+Runs one server-side diagnostic or maintenance operation named by action. Only server_info and connections answer an unbound caller; the rest need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; neither grades subsystems, which is health_check. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
 
 | Action | Identity | Timeout (at most) | Older names |
 |---|---|---|---|
 | `cleanup_locks` | required | 15s | — |
-| `connections` | required | 5s | — |
+| `connections` | pre_onboard | 5s | — |
 | `debug_context` | required | 5s | — |
 | `reset_monitor` | required | 10s | — |
 | `server_info` | pre_onboard | 10s | `get_server_info` |
