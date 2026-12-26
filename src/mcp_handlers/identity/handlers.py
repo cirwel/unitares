@@ -1252,6 +1252,11 @@ async def _try_resume_by_agent_uuid_direct(
                 )
                 if _freshness is not None:
                     payload["continuity_token_freshness"] = _freshness
+            if _partc_owned and isinstance(base_session_key, str) and base_session_key.startswith("oauth:"):
+                from .session import oauth_bare_key_disallowed
+                if not oauth_bare_key_disallowed(base_session_key):
+                    from .persistence import schedule_attested_bind_fingerprint_refresh
+                    schedule_attested_bind_fingerprint_refresh(base_session_key, _direct_uuid)
             return _identity_success_for_request(arguments, payload, agent_uuid=_direct_uuid)
     except Exception:
         # Any fast-path failure falls through to the DB-backed slow path.
@@ -1282,9 +1287,14 @@ async def _try_resume_by_agent_uuid_direct(
     from .credential_issuance import credentials_issuable as _issuable
     from .session import oauth_bare_key_disallowed
 
-    if _issuable(_direct_uuid)[0] and not oauth_bare_key_disallowed(base_session_key):
+    _is_oauth_path0_key = isinstance(base_session_key, str) and base_session_key.startswith("oauth:")
+    if (
+        _issuable(_direct_uuid)[0]
+        and not oauth_bare_key_disallowed(base_session_key)
+        and (not _is_oauth_path0_key or _partc_owned)
+    ):
         await _cache_session(base_session_key, _direct_uuid, display_agent_id=agent_id)
-        if isinstance(base_session_key, str) and base_session_key.startswith("oauth:"):
+        if _is_oauth_path0_key:
             try:
                 from .session import attach_oauth_bind_ip_ua, maybe_refresh_oauth_bind_ip_ua
                 _path0_db = get_db()

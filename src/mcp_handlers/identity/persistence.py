@@ -355,6 +355,17 @@ async def _refresh_bind_fingerprint_stores(session_key: str, agent_uuid: str, fp
         await get_db().refresh_session_binding_fingerprint(session_key, agent_uuid, fp)
     except Exception as e:
         logger.debug(f"[IDENTITY] PG bind-fingerprint refresh skipped: {e}")
+    if isinstance(session_key, str) and session_key.startswith("oauth:"):
+        try:
+            from .session import maybe_refresh_oauth_bind_ip_ua
+            db = get_db()
+            ident = await db.get_identity(agent_uuid)
+            if ident:
+                await maybe_refresh_oauth_bind_ip_ua(
+                    db, session_key, ident.identity_id, {"bind_ip_ua": fp}
+                )
+        except Exception as e:
+            logger.debug(f"[IDENTITY] PG session client_info bind-fingerprint refresh skipped: {e}")
 
 
 async def _refresh_redis_bind_fingerprint(session_key: str, agent_uuid: str, fp: str) -> None:
