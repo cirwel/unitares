@@ -71,6 +71,7 @@ async def test_unbound_auto_recover_is_refused_without_mutation(sweep_mocks, val
 
     assert data["success"] is False
     assert data["error_code"] == "NOT_OPERATOR"
+    assert "client_session_id" in data["error"]
     sweep_mocks["archive"].assert_not_awaited()
     sweep_mocks["recover"].assert_not_awaited()
     sweep_mocks["server"].load_metadata_async.assert_not_awaited()

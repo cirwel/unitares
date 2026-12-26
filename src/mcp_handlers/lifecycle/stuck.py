@@ -1038,13 +1038,14 @@ async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
             )
             return [error_response(
                 "auto_recover=true requires an operator caller "
-                "(X-Unitares-Operator token). Call detect_stuck_agents without "
-                "auto_recover to read the stuck set; recovery of a named agent "
+                "(X-Unitares-Operator token). To read the stuck set, call "
+                "detect_stuck_agents(client_session_id=...) without auto_recover. "
+                "Recovery of a named agent "
                 "goes through operator_resume_agent or self_recovery.",
                 error_code="NOT_OPERATOR",
                 error_category="auth_error",
                 recovery={
-                    "action": "Retry without auto_recover, or present an operator token",
+                    "action": "Read with your client_session_id and no auto_recover, or present an operator token",
                     "related_tools": ["operator_resume_agent", "self_recovery"],
                 },
             )]

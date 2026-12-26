@@ -219,12 +219,12 @@ def _action_entries(
 
 
 def _rest_unbounded(definitions: dict) -> set[str]:
-    """Tools REST answers through a direct handler that skips the timeout wrapper.
+    """Tools REST can answer outside the timeout wrapper.
 
     ``/v1/tools/call`` short-circuits dispatch for the tools in
     ``_DIRECT_HTTP_TOOL_HANDLERS``. Where the mapped handler is the registered
     ``@mcp_tool`` wrapper the limit still applies; where it is a separate
-    function nothing wraps it in ``asyncio.wait_for``.
+    function it can still delegate to the wrapped handler for some calls.
     """
     from src.services.http_tool_service import _DIRECT_HTTP_TOOL_HANDLERS
 
@@ -458,7 +458,7 @@ def _timeout_line(tool: ToolEntry) -> str:
     if tool.routed and any(a.timeout != tool.timeout for a in tool.actions):
         text += " for the router; some actions stop sooner (table below)"
     if tool.rest_unbounded:
-        text += "; not applied to a REST call by this exact name (see Timeouts above)"
+        text += " · REST can skip this limit for this exact name (see Timeouts above)"
     return text
 
 
@@ -560,9 +560,9 @@ def render(reference: Reference) -> str:
         either = names[-1] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
         rest = (
             f"\n  REST `/v1/tools/call` answers a call by the exact name"
-            f"\n  {either} through a direct handler that"
-            "\n  skips that wrapper, so it runs with no server-side limit; the same"
-            "\n  tool called by another of its names keeps its limit."
+            f"\n  {either} through a direct handler that can skip the wrapper."
+            "\n  Live diagnostic checks skip it. The Python path for the public health summary"
+            "\n  uses the wrapped cache reader. The same tool called by another name keeps its limit."
         )
     no_limit = sorted(t.name for t in tools if t.timeout is None)
     forwarding = ""

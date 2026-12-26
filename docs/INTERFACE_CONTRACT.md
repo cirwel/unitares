@@ -1662,6 +1662,8 @@ continuity token or client session, including inside `use_tool`. A different
 agent's token cannot prove that UUID. On MCP, proof inside `kwargs` goes
 through identity resolution before diagnostic reads. A shared `Mcp-Session-Id`,
 an inferred session or local network admission alone grants no access.
+In the dashboard's Agents pane, sign in or add an operator token in Security
+to see stuck reasons, even on loopback. Refresh the pane after adding a token.
 Direct REST `health_check` calls with access run live checks. MCP reads the
 cached snapshot. Stuck-agent recovery still requires `X-Unitares-Operator`.
 
@@ -1681,6 +1683,8 @@ return the session result directly. Only `request` defaults `use_brief_as_thesis
 to true. Reads omit that default from `normalized_parameters`.
 Leave `check_timeout` off for a read-only `get`. A bound caller who enables it
 can change session state. Unsupported actions, including explicit null,
-cannot open a review. Schema-driven clients can call
+cannot open a review. If supplied, the router synonym `op` must match
+`action` (default `request`). A conflict returns `USE_DIALECTIC` before
+dispatch. Schema-driven clients can call
 `use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
 `{'action':'get','session_id':'…'}` to the same tool.

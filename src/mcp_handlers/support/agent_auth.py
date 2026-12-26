@@ -614,14 +614,14 @@ def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[T
         return None, error_response(
             f"Could not verify agent registration: {str(e)}",
             recovery={
-                "action": "System error checking agent registration. Try start_session() or health_check() first.",
+                "action": "Check server health before retrying registration.",
                 "related_tools": ["onboard", "health_check", "identity"],
                 "workflow": [
-                    "1. Call health_check() to verify system is healthy",
-                    "2. Call start_session() to create your identity",
+                    "1. If you have a session, call health_check(client_session_id=...)",
+                    "2. Only if you need a new identity, call start_session(force_new=true)",
                     "3. Save client_session_id and include it in future calls"
                 ],
-                "note": "Identity auto-creates on first tool call. Use start_session() for the best first-time experience."
+                "note": "Without a session, health_check() returns only the public summary."
             }
         )
 

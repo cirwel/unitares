@@ -28,9 +28,9 @@ The default progressive `tools/list` starts with 13 of them; `list_tools`,
   shipped defaults. On a running server these variables change some of them:
   `UNITARES_DIALECTIC_REVIEW_BUDGET`, `UNITARES_CALL_MODEL_TIMEOUT`.
   REST `/v1/tools/call` answers a call by the exact name
-  `get_governance_metrics` or `health_check` through a direct handler that
-  skips that wrapper, so it runs with no server-side limit; the same
-  tool called by another of its names keeps its limit.
+  `get_governance_metrics` or `health_check` through a direct handler that can skip the wrapper.
+  Live diagnostic checks skip it. The Python path for the public health summary
+  uses the wrapped cache reader. The same tool called by another name keeps its limit.
   `use_tool` sets no limit of its own: the call it forwards
   goes back through the same transport as a call to its target,
   with the limit a direct call to that tool has.
@@ -332,7 +332,7 @@ EISV FIELD CONTRACT:
 
 - **Tier** common · **operation** read · **stability** stable
 - **Identity:** `pre_onboard`
-- **Timeout:** 10s; not applied to a REST call by this exact name (see Timeouts above)
+- **Timeout:** 10s · REST can skip this limit for this exact name (see Timeouts above)
 - **Workflow alias:** `check_working_state`
 - **Related:** `process_agent_update`, `observe(action='agent')`, `export(action='history')`
 
@@ -1230,6 +1230,7 @@ RELATED TOOLS:
 ~~~text
 EXAMPLE REQUEST:
 {
+  "client_session_id": "<your client_session_id>",
   "critical_margin_timeout_minutes": 5,
   "tight_margin_timeout_minutes": 15,
   "min_updates": 1
@@ -1559,7 +1560,7 @@ System administration, health checks, and diagnostics
 
 - **Tier** essential · **operation** read · **stability** stable
 - **Identity:** `pre_onboard`
-- **Timeout:** 5s; not applied to a REST call by this exact name (see Timeouts above)
+- **Timeout:** 5s · REST can skip this limit for this exact name (see Timeouts above)
 - **Related:** `admin(action='server_info')`, `admin(action='telemetry')`
 
 Read server health. Without diagnostic access you see only cached status, version, timestamp and cache freshness.
@@ -1608,23 +1609,23 @@ RETURNS (with diagnostic access):
 
 SEE ALSO:
 - get_governance_metrics - Agent-specific metrics (EISV, risk, coherence)
-- admin(action='server_info') - Detailed server process information (PID, uptime, version)
+- admin(action='server_info', client_session_id=...) - Detailed server process information (PID, uptime, version)
 - admin(action='connections') - MCP connection status (transport-level)
 - get_workspace_health - Installation dependency and server-module checks
 
 ALTERNATIVES:
 - Want agent metrics? → Use get_governance_metrics() (agent-level, not system)
-- Want server details? → Use admin(action='server_info') (process info, PID, uptime)
+- Want server details? → Use admin(action='server_info', client_session_id=...) (process info, PID, uptime)
 - Want connection status? → Use admin(action='connections') (MCP transport health)
 - Want workspace health? → Use get_workspace_health() (installation dependencies and server-module availability)
 
 RELATED TOOLS:
-- admin(action='server_info'): Get detailed server process information
+- admin(action='server_info', client_session_id=...): Get detailed server process information
 - admin(action='telemetry'): Get detailed telemetry data
 
 ~~~text
 EXAMPLE REQUEST:
-{}
+{"client_session_id": "<your client_session_id>"}
 ~~~
 
 ~~~text
@@ -1719,11 +1720,11 @@ Returns the server-authored governance skill bundle, read fresh from disk on eve
 - **Timeout:** 20s for the router; some actions stop sooner (table below)
 - **Related:** `health_check`, `observe`, `config`
 
-Run a server-side diagnostic or maintenance operation; for cached subsystem health use health_check.
+Run a server-side diagnostic or maintenance operation; for cached subsystem health use health_check(client_session_id=...).
 Actions: server_info (public summary, process details with diagnostic access); connections, debug_context, workspace_health, telemetry, tool_usage, cleanup_locks, validate_path, reset_monitor (bound).
 telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true (fleet-wide cumulative state, not a window_hours slice).
 
-Runs one server-side diagnostic or maintenance operation named by action. Only server_info answers an unbound caller, with version, transport, tool count and health. Process details require a resolved identity or diagnostic credentials. Other actions need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; neither grades subsystems, which is health_check. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
+Runs one server-side diagnostic or maintenance operation named by action. Only server_info answers an unbound caller, with version, transport, tool count and health. Process details require a resolved identity or diagnostic credentials. Other actions need a bound identity. connections reports the transport and whether this client bound, and debug_context the identity-injection and registry detail behind a dispatch problem; use health_check(client_session_id=...) for component checks. workspace_health checks installed Python dependencies and server-module availability on the server, never the caller's machine; it does not discover desktop clients or require a development checkout. telemetry reads the bound caller's skip rate and confidence over window_hours; calibration is excluded unless include_calibration=true and is fleet-wide cumulative state, not a window_hours slice. tool_usage reads per-tool call counts over window_hours, where a zero means no call was recorded, not a capability nobody wanted. For one agent's EISV use check_working_state. cleanup_locks removes agent lock files that no process holds and that are older than max_age_seconds (dry_run previews), and never a held lock; validate_path only warns, never blocks; admin(action='reset_monitor') drops just the in-memory monitor, which rebuilds from persisted state.
 
 | Action | Identity | Timeout (at most) | Older names |
 |---|---|---|---|
@@ -1748,10 +1749,10 @@ Workspace health and file validation
 - **Timeout:** 20s
 - **Related:** `health_check`, `admin(action='server_info')`
 
-Check this server installation's Python dependencies and module availability; for running subsystems use health_check.
+Check installed Python dependencies and server modules. For component status use health_check(client_session_id=...).
 Headless-safe server check; never inspects the caller's machine or probes live responsiveness.
 
-Checks this server installation's Python dependencies and server-module availability. The default call works in headless, container, and packaged installs: it does not discover desktop clients, read personal configuration files, or require development-checkout documents. It never sees the caller's own machine and does not probe live server responsiveness. Use health_check for cached running-subsystem health.
+Checks this server installation's Python dependencies and server-module availability. The default call works in headless, container, and packaged installs: it does not discover desktop clients, read personal configuration files, or require development-checkout documents. It never sees the caller's own machine and does not probe live server responsiveness. Use health_check(client_session_id=...) for cached running-subsystem health.
 
 RETURNS:
 - health: healthy, moderate, unhealthy, or error; grades only the checks actually performed
@@ -1773,8 +1774,8 @@ EXAMPLE REQUEST:
 ~~~
 
 RELATED TOOLS:
-- health_check: Cached server subsystem health
-- admin(action='server_info'): Server process and version details
+- health_check(client_session_id=...): Cached server subsystem health
+- admin(action='server_info', client_session_id=...): Server process and version details
 - admin(action='connections'): MCP transport connections
 
 ## Dialectic

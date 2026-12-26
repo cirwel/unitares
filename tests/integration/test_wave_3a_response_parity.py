@@ -17,7 +17,8 @@ Strategy
 There are two viable approaches:
 
   1. Live round-trip — boot the Elixir listener via `mix run`, set the env
-     flag, drive the actual MCP transport, capture the response, mask, diff.
+     flag and verify public summary fields over MCP. Mask and compare the
+     authenticated handler response to the internal golden fixture.
   2. Wire-level simulation — call `Wave3aHandlers.HealthCheck` indirectly
      by exercising the same shape construction in Python (the BEAM handler
      and Python handler share the lite-filter algorithm and the §2.2
@@ -382,8 +383,7 @@ def _mix_available() -> bool:
     ),
 )
 def test_health_check_live_roundtrip():
-    """End-to-end round-trip: BEAM listener up → MCP routes `health_check`
-    via BEAM → response captured → masked → diffed against golden.
+    """Check public MCP routing and internal BEAM parity separately.
 
     SKIPPED by default — this is the operator-led drill per RFC §3 / §9.
     It runs against the real BEAM listener (not a mock) and depends on the
@@ -437,8 +437,10 @@ def test_health_check_live_roundtrip():
     pytest.skip(
         "live round-trip enabled and mix compile green; finish the drill "
         "by following RFC §9's operator checklist (load plist, set env "
-        "flag, restart MCP, cut a real health_check, masked-diff against "
-        "tests/fixtures/wave3a_response_golden/health_check.json)."
+        "flag, restart MCP, verify unbound health_check returns the public summary "
+        "with protocol_version and no checks. Compare the authenticated BEAM "
+        "handler response to tests/fixtures/wave3a_response_golden/health_check.json "
+        "after masking)."
     )
 
 

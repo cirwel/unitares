@@ -460,6 +460,10 @@ def test_the_server_info_the_docs_teach_is_callable():
     descriptions = json.loads(
         (Path(__file__).resolve().parents[1] / "src/tool_descriptions.json").read_text()
     )
+    for name in ("health_check", "get_workspace_health"):
+        assert "admin(action='server_info', client_session_id=" in descriptions[name]
+    for name in ("get_server_info", "get_workspace_health", "admin"):
+        assert "health_check(client_session_id=" in descriptions[name]
     naming = [k for k, v in descriptions.items() if "get_server_info" in v]
     assert not naming, f"descriptions still teach get_server_info: {naming}"
 

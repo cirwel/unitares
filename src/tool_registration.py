@@ -655,7 +655,7 @@ SELECTED_ARGUMENT_PASSTHROUGH_TOOLS: Dict[str, frozenset] = {
     # The advertised alias stays focused on opening a review. Explicit
     # reads must keep their selectors and filters through FastMCP as well.
     "request_review": frozenset({
-        "action", "session_id", "check_timeout", "fields", "status", "limit", "include_transcript",
+        "action", "op", "session_id", "check_timeout", "fields", "status", "limit", "include_transcript",
     }),
     "knowledge": _KG_WRITE_PROVENANCE_KEYS,
     "store_finding": _KG_WRITE_PROVENANCE_KEYS,

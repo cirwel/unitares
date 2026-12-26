@@ -330,11 +330,19 @@ def test_sync_state_still_passes_every_extra_end_to_end():
     assert "unknown_parameters" not in _payload(result)
 
 
-@pytest.mark.parametrize("action", [None, "thesis", "typo"])
-def test_review_action_cannot_fall_through_to_a_write(action):
+_INVALID_REVIEW_SELECTORS = [
+    {"action": None}, {"action": "thesis"}, {"action": "typo"},
+    {"op": "thesis"}, {"op": None}, {"op": "list"},
+    {"action": "request", "op": "get"}, {"action": "get", "op": "list"},
+    {"kwargs": {"op": "thesis"}}, {"kwargs": '{"op":"thesis"}'},
+]
+
+
+@pytest.mark.parametrize("selectors", _INVALID_REVIEW_SELECTORS)
+def test_review_action_cannot_fall_through_to_a_write(selectors):
     with patch("src.tool_registration.dispatch_tool", AsyncMock()) as dispatch:
         result = _run(_registered("request_review"), {
-            "action": action, "issue_description": "do not file", "session_id": "example",
+            **selectors, "issue_description": "do not file", "session_id": "example",
         })
     dispatch.assert_not_awaited()
     answer = _payload(result)
@@ -345,9 +353,13 @@ def test_review_action_cannot_fall_through_to_a_write(action):
 
 @pytest.mark.parametrize("query", [
     {"action": "get", "session_id": "abc", "check_timeout": False},
+    {"action": "list", "op": "list", "limit": 3},
+    {"action": "get", "op": "get", "session_id": "abc"},
+    {"action": "request", "op": "request", "issue_description": "example"},
+    {"op": "request", "issue_description": "example"},
     {"action": "list", "status": "resolved", "limit": 3, "include_transcript": False},
 ])
-def test_review_reads_keep_selectors_through_the_registered_wrapper(query):
+def test_review_keeps_agreeing_selectors_through_the_registered_wrapper(query):
     from src.mcp_handlers.schemas.dialectic import DialecticParams
     from src.tool_registration import SELECTED_ARGUMENT_PASSTHROUGH_TOOLS
 
@@ -394,16 +406,16 @@ async def test_shared_dispatch_rejects_wrapped_non_review_action(action):
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_live_redis")
 @pytest.mark.parametrize("transport", ["rest", "stdio", "use_tool"])
-@pytest.mark.parametrize("action", [None, "thesis"])
-async def test_review_shortcut_rejects_unsupported_actions_on_each_transport(
-    monkeypatch, transport, action,
-):
+@pytest.mark.parametrize("selectors", _INVALID_REVIEW_SELECTORS + [
+    {"op": "request"}, {"action": "list", "op": "list"}, {"action": "get", "op": "get"},
+])
+async def test_review_shortcut_selectors_on_each_transport(monkeypatch, transport, selectors):
     from src import mcp_handlers, mcp_server_std
     from tests.helpers import read_transport as rt
 
-    review = AsyncMock()
+    review = AsyncMock(return_value=[TextContent(type="text", text='{"success":true}')])
     monkeypatch.setitem(mcp_handlers.TOOL_HANDLERS, "dialectic", review)
-    args = {"action": action, "issue_description": "do not file", "client_session_id": rt.AGENT_SESSION}
+    args = {**selectors, "issue_description": "example", "client_session_id": rt.AGENT_SESSION}
     if transport == "rest":
         result, _, _ = await rt.rest_call(monkeypatch, "request_review", args, strict=True)
     elif transport == "use_tool":
@@ -416,5 +428,9 @@ async def test_review_shortcut_rejects_unsupported_actions_on_each_transport(
         with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", AsyncMock(return_value=rt.hit())), \
              patch("src.mcp_handlers.middleware.identity_step._lookup_core_agent_row_status", AsyncMock(return_value="active")):
             result = await mcp_server_std._call_local_tool("request_review", args)
-    review.assert_not_awaited()
-    assert _payload(result)["error_code"] == "USE_DIALECTIC"
+    if selectors in _INVALID_REVIEW_SELECTORS:
+        review.assert_not_awaited()
+        assert _payload(result)["error_code"] == "USE_DIALECTIC"
+    else:
+        review.assert_awaited_once()
+        assert review.await_args.args[0]["action"] == selectors["op"]

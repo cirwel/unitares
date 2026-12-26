@@ -27,7 +27,7 @@ If you are not using commands directly, the equivalent raw tool flow is:
 3. `sync_state()` only at a meaningful milestone when you also hold a judgment the substrate cannot infer
 4. Same live owner / proof-owned rebind only: `identity(agent_uuid=..., continuity_token=..., resume=true)`
 5. `check_working_state()` for read-only state checks
-6. `health_check()` only if the system itself may be part of the problem
+6. `health_check(client_session_id=<your client_session_id>)` for suspected system problems. Unbound calls omit component checks and `operator_summary`.
 
 Canonical/raw equivalents are `onboard(...)`, `process_agent_update(...)`, and
 `get_governance_metrics(...)`. Friendly alias calls return the agent-experience

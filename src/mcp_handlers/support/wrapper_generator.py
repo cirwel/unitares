@@ -197,6 +197,12 @@ def enable_extra_argument_passthrough(
         def model_dump_one_level(self) -> dict[str, Any]:
             values = super().model_dump_one_level()
             extras = dict(getattr(self, "__pydantic_extra__", None) or {})
+            # Preserve wrapped review selectors before filtering extras. Do
+            # not pass kwargs wholesale through the typed tool's allowlist.
+            if "kwargs" in extras and getattr(tool, "name", None) == "request_review":
+                from ..middleware.params_step import unwrapped_view
+
+                extras = unwrapped_view(extras)
             # A caller-sent copy of the reserved key is never passed on, even
             # by a full passthrough: the wrapper would read it as this model's
             # list and name arguments that were in fact read. It is dropped
@@ -362,11 +368,11 @@ def _build_annotated_type(
         return Annotated[Optional[base_type], Field(default=None, **field_kwargs)]
 
 def _handler_arguments(tool_name: str, kwargs: dict) -> dict:
-    # FastMCP fills omitted declared options with None. Review action is an
-    # extra, so a present null is explicit and must reach the write guard.
+    # FastMCP fills omitted declared options with None. Review selectors are
+    # extras, so a present null is explicit and must reach the write guard.
     return {
         k: v for k, v in kwargs.items()
-        if v is not None or (tool_name == "request_review" and k == "action")
+        if v is not None or (tool_name == "request_review" and k in ("action", "op"))
     }
 
 

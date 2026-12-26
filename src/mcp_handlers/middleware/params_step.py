@@ -318,8 +318,11 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
 
 def review_action_error(name: str, arguments: dict):
     """Apply the same shortcut contract on typed MCP and shared dispatch."""
-    if name == "request_review" and arguments.get("action", "request") not in (
-        "request", "list", "get",
+    # The alias injects request before the router reads action or op.
+    # Never silently override a different operation, even another read.
+    action = arguments.get("action", "request")
+    if name == "request_review" and (
+        action not in ("request", "list", "get") or arguments.get("op", action) != action
     ):
         return error_response(
             "No review was opened. For other actions, inspect "

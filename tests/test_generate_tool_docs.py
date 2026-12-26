@@ -371,9 +371,10 @@ def test_rest_direct_handlers_that_skip_the_wrapper_are_named(reference, markdow
     registry = get_tool_registry()
     bypass = {n for n, h in _DIRECT_HTTP_TOOL_HANDLERS.items() if registry.get(n) is not h}
     assert set(reference.rest_unbounded) == bypass
+    assert "public health summary" in _intro(markdown)
     for name in bypass:
         assert f"`{name}`" in _intro(markdown)
-        assert "not applied to a REST call by this exact name" in _field(
+        assert "REST can skip this limit for this exact name" in _field(
             _block(markdown, name), "Timeout"
         )
 

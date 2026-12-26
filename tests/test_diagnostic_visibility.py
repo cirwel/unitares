@@ -291,12 +291,15 @@ async def test_mcp_gateway_diagnostic_probe(monkeypatch, proof):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_live_redis")
-async def test_diagnose_health_call_can_read_operator_summary(monkeypatch):
+@pytest.mark.parametrize("guide", [
+    "commands/diagnose.md", "agents/governance-reviewer.md", "docs/guides/CODEX_START.md", "AGENTS.md",
+])
+async def test_diagnose_health_call_can_read_operator_summary(monkeypatch, guide):
     import re
     from pathlib import Path
     from tests.helpers import read_transport as rt
 
-    command = (Path(__file__).resolve().parents[1] / "commands/diagnose.md").read_text()
+    command = (Path(__file__).resolve().parents[1] / guide).read_text()
     call = re.search(r"`health_check\((.*?)\)`", command)
     args = {}
     assert call is not None
@@ -308,3 +311,34 @@ async def test_diagnose_health_call_can_read_operator_summary(monkeypatch):
     with patch("src.services.health_snapshot.get_snapshot", return_value=(snapshot, 1, None)):
         seen = await rt.mcp_call(monkeypatch, "direct", "health_check", rt.signals(), target_arguments=args)
     assert seen["result"]["operator_summary"] == summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+async def test_postgres_guide_requests_full_database_details(monkeypatch):
+    from pathlib import Path
+    from tests.helpers import read_transport as rt
+
+    guide = (Path(__file__).resolve().parents[1] / "db/postgres/README.md").read_text()
+    assert "health_check(client_session_id=<your client_session_id>, lite=false)" in guide
+    info = {"schema_version": 42, "missing_extensions": ["age"]}
+    snapshot = {"checks": {"primary_db": {"status": "warning", "info": info}}}
+    with patch("src.services.health_snapshot.get_snapshot", return_value=(snapshot, 1, None)):
+        seen = await rt.mcp_call(monkeypatch, "direct", "health_check", rt.signals(),
+                                 target_arguments={"client_session_id": rt.AGENT_SESSION, "lite": False})
+    assert seen["result"]["checks"]["primary_db"]["info"] == info
+
+
+@pytest.mark.parametrize("summary", [
+    {"success": True, "status": "healthy"},
+    {"ok": True, "protocol_version": "wave3a.v1", "status": "moderate"},
+])
+def test_unbound_health_drill_reports_only_public_fields(monkeypatch, capsys, summary):
+    from tests.drills import test_failure_modes as drills
+
+    reply = {"result": {"content": [{"text": json.dumps(summary)}]}}
+    monkeypatch.setattr(drills, "make_mcp_request", lambda *args: reply)
+    drills.TestGovernanceHealth().test_health_check_responds()
+    output = capsys.readouterr().out
+    assert summary["status"] in output
+    assert "checks: 0" not in output
