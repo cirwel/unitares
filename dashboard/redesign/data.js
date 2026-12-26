@@ -125,8 +125,11 @@
 
   async function callTool(name, args) {
     const body = JSON.stringify({ name, arguments: args || {} });
+    const headers = { "Content-Type": "application/json" };
+    const op = name === "detect_stuck_agents" && operatorToken();
+    if (op) headers["X-Unitares-Operator"] = op;
     const j = await authFetch("/v1/tools/call", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body,
+      method: "POST", headers, body,
     });
     return j.result !== undefined ? j.result : j;
   }
@@ -139,6 +142,9 @@
   async function withFallback(liveFn, snapFn) {
     try {
       const v = await liveFn();
+      if (v && v.error_code === "DIAGNOSTICS_RESTRICTED") {
+        return { source: "unavailable", data: null, restricted: true };
+      }
       if (v == null) throw new Error("empty");
       return { source: "live", data: v };
     } catch {
@@ -895,13 +901,12 @@
       );
     },
 
-    // Stuck detections on their own (one tool call). The Overview card gets its
-    // copy inside the coordinated stats() batch; the Agents pane calls this so a
-    // stuck row can name its REASON instead of a generic stale-observation tag.
+    // The Agents pane joins each detection to its row by public agent ID.
     // Read-only: auto_recover defaults false server-side.
     async stuckAgents() {
       return withFallback(async () => {
         const r = await callTool("detect_stuck_agents", {});
+        if (r && r.error_code === "DIAGNOSTICS_RESTRICTED") return r;
         if (!r || !Array.isArray(r.stuck_agents)) return null;
         return r.stuck_agents.map(mapStuck);
       }, () => (S().stats && S().stats.stuckList) || []);

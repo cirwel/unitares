@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.7.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.8.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -50,11 +50,15 @@ A contract capability is:
    under full advertisement, every transport listing.
 
 The `federation.lifecycle` section also names the product-facing lifecycle
-capabilities and their normalized success/failure envelope. It guarantees the
-small stable seam a separate userland needs: successful lifecycle calls carry
-`success`, `tool`, and `next_action`; optional state, risk, recovery, memory,
-and raw-governance fields may be omitted when they have nothing to say. It does
-not freeze every diagnostic field returned by Core. A checkpoint-only
+capabilities and their success, refusal and failure envelopes. Inspect the
+tool payload (on REST, the inner `result`) for `refused: true` **first**.
+This stops the operation even when `success` is true or absent. Use `status`
+and the supplied recovery guidance. Never mint a replacement automatically.
+
+Successful lifecycle calls carry `success`, `tool`, and `next_action`.
+Optional state, risk, recovery, memory and raw-governance fields may be
+omitted when they have nothing to say. The contract leaves other diagnostic
+fields open to change. A checkpoint-only
 acknowledgement keeps `next_action` as neutral evidence-handling guidance; it
 does not supply a new assessment or operational policy decision. The one
 exception is opt-in and listed under `success_envelope.opt_in_omissions`:
@@ -151,8 +155,9 @@ parameters through `describe_tool(tool_name=..., action=...)`.
 
 Adding a compatible capability increments the contract version. Renaming,
 removing, or changing the meaning of an existing capability requires a new
-major negotiated interface release or an explicit deprecation window. The
-document schema family changes only when the contract document’s shape breaks
+major negotiated interface release or an explicit deprecation window.
+The 3.7.0 entry documents a security exception for diagnostic access.
+The document schema family changes only when the contract document’s shape breaks
 compatibility, as distinguished below. Raw implementation
 names may remain callable for compatibility even when the preferred workflow
 alias is the documented integration name.
@@ -1658,7 +1663,83 @@ consult's text calls the hosts it asks models, not council members; wire names a
 - **Schema digests:** `consult`'s `input_schema_sha256` and `surface_sha256` move, because the `host_ids` description is part of the input schema. No argument, type or constraint changes.
 - **Client action:** none.
 
-## 3.7.0 (2026-12-25)
+## 3.7.0 (2026-12-26)
+
+This minor release makes an explicit security exception to the usual
+deprecation rule. Like the REST credential tightening shipped with 2.5.0,
+it narrows what an unproven caller receives. Health and process details,
+fleet scans and connection identity require proof. Keeping major 3 lets
+existing `unitares-resident` clients negotiate the contract. Tool names and
+the document schema `unitares.interface-contract.v1` stay the same.
+
+- **Compatibility:** Without diagnostic access, an unbound client loses
+  `checks`, `operator_summary`, `redis_present`, `identity_continuity_mode`,
+  `status_breakdown` and cache timing details from `health_check`.
+  `admin(action='server_info')` and its alias `get_server_info` omit the
+  build date, detailed tool counts, PIDs, uptime, process list, process
+  limit and PID file details. `detect_stuck_agents({})` returns
+  `DIAGNOSTICS_RESTRICTED` before scanning the fleet.
+  `admin(action='connections')` remains available before onboarding. It
+  reports the caller's identity only with a proven binding and never
+  returns session keys. Shared client or connection headers alone cannot
+  establish a binding.
+  Where identity is required, unbound `request_review` calls over REST,
+  `use_tool` or stdio return `identity_required` before selector validation.
+  When validation runs, unsupported actions (including explicit null),
+  a conflicting `op` or a typed MCP call with `kwargs` return
+  `USE_DIALECTIC`. No review opens on either refusal.
+- **Client action:** Pass the `client_session_id` from `start_session` on
+  diagnostic reads that need details or a fleet sweep. Pass `request_review`
+  parameters directly and use `action='request'`, `'list'` or `'get'`.
+
+The handshake records the existing identity refusal shape in
+`federation.lifecycle.refusal_envelope`. Check `refused: true`, `status` and
+`tool` on the tool result before checking `success`. A refusal can omit
+`success` or carry `success: true`, including a harness onboarding decline
+wrapped by the server. Neither form calls for a fresh mint.
+On successful calls, a `continuity_token_invalid` warning now includes
+`bound` and reports `resolved_via: "unbound"` if no identity resolved.
+
+The public `health_check` reply contains cached status, version,
+timestamp and `_cache.stale` when available. `admin(action='server_info')`
+and its compatibility alias return version, transport, tool count and health.
+These limits also apply to BEAM shortcuts.
+
+A resolved identity from caller proof, a validated REST bearer or dashboard
+session, or a valid operator token grants diagnostic access after transport
+admission. On REST, an explicit agent UUID can be corroborated by a matching
+continuity token or client session, including inside `use_tool`. Neither
+proof can corroborate a different UUID. REST resolves proof before unpacking
+`kwargs`. On MCP, `use_tool` resolves proof inside the target's `kwargs`.
+Direct typed diagnostic calls drop `kwargs` and report it in `unknown_parameters`.
+A shared `Mcp-Session-Id`, an inferred session or local network admission
+alone grants no access.
+In the dashboard's Agents pane, sign in or add an operator token in Security
+to see stuck reasons, even on loopback. Refresh the pane after adding a token.
+Direct REST `health_check` calls with access run live checks. MCP reads the
+cached snapshot. Stuck-agent recovery still requires `X-Unitares-Operator`.
+
+Refresh the surface digest and the input digests for `health_check` (the
+`lite` field description changed) and `detect_stuck_agents` (now advertises
+`critical_margin_timeout_minutes`, `tight_margin_timeout_minutes` and
+`min_updates`). The tight timeout has a 60-minute floor. The legacy
+`timeout_minutes` and `auto_resolve` inputs remain ignored.
+
+Only explicit, unfiltered `describe_tool(lite=true)` requests can use the
+short BEAM probe. Default, full and action-specific descriptions use Python.
+The proxy replaces the probe's masked server time with the UTC response time.
+
+`request_review` still advertises opening a review and defaults to
+`action='request'`. Explicit `list` and `get` actions keep their filters and
+return the session result directly. Only `request` defaults `use_brief_as_thesis`
+to true. Reads omit that default from `normalized_parameters`.
+Leave `check_timeout` off for a read-only `get`. A bound caller who enables it
+can change session state. If supplied, the router synonym `op` must match
+`action` (default `request`). Schema-driven clients can call
+`use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
+`{'action':'get','session_id':'…'}` to the same tool.
+
+## 3.8.0 (2026-12-26)
 
 process_agent_update and sync_state take receipt_only, which reports an existing check-in and accepts nothing
 
@@ -1667,6 +1748,6 @@ process_agent_update and sync_state take receipt_only, which reports an existing
 - **Output:** `receipt_only: true`, `success`, `checkpoint`, `assessment_repeated: false` and a `next_action` for that answer. `checkpoint.assessment.status` is the recorded status: `completed`, `failed`, `started`, `not_claimed`, or `not_requested` on a server with no assessor. There is no verdict, metric or prediction. `sync_state` returns the same reply with its own `tool` name, whatever the `response_mode`.
 - **Codes:** `CHECKPOINT_NOT_FOUND`, `CHECKPOINT_KEY_CONFLICT` (the key is bound to other content), `CHECKPOINT_LOOKUP_KEY_REQUIRED`, and `CHECKPOINT_LOOKUP_UNAVAILABLE` (the ledger could not be read, so nothing is known).
 - **Limits:** the caller's identity and proof are checked as for a check-in, and only its own checkpoints are reported. "Not found" says what is committed now: a check-in still being handled can be accepted afterwards. A lookup does not renew the agent's presence.
-- **Compatibility:** a minor release; the argument is optional and calls without it are unchanged. A server before 3.7.0 may ignore the argument and record a check-in, so read the contract version or the tool's schema first.
+- **Compatibility:** a minor release; the argument is optional and calls without it are unchanged. A server before 3.8.0 may ignore the argument and record a check-in, so read the contract version or the tool's schema first.
 - **Schema digests:** `input_schema_sha256` moves for `process_agent_update` and `sync_state`, and with them `surface_sha256`, because of the new property.
 - **Client action:** none.
