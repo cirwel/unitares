@@ -9,7 +9,7 @@ from src.logging_utils import get_logger
 from src.tool_call_sets import call_set
 from ..utils import error_response
 from ..shared import lazy_mcp_server as mcp_server
-from ..support.param_normalization import ALIAS_RESPONSE_MODE_KEY
+from ..support.param_normalization import ALIAS_RESPONSE_MODE_KEY, SYNC_STATE_ALIAS_KEY
 
 logger = get_logger(__name__)
 
@@ -116,6 +116,7 @@ _VALIDATION_CONTEXT_KEYS = frozenset({
     "_param_coercions",
     "_agent_uuid",
     ALIAS_RESPONSE_MODE_KEY,
+    SYNC_STATE_ALIAS_KEY,
 })
 
 
@@ -514,6 +515,8 @@ async def validate_params(name: str, arguments: Dict[str, Any], ctx) -> Any:
     alias_response_mode = getattr(ctx, "alias_response_mode", None)
     if alias_response_mode:
         trusted_context[ALIAS_RESPONSE_MODE_KEY] = alias_response_mode
+    if getattr(ctx, "original_name", None) == "sync_state":
+        trusted_context[SYNC_STATE_ALIAS_KEY] = True
 
     # Step 3: Pydantic model validation (structural + range + enum validation)
     try:

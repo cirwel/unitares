@@ -443,8 +443,9 @@ silence checks, `list_agents`, the `dashboard` tool, the manual archive sweeps)
 therefore see these agents as checking in. A keyed replay stops at acceptance
 and counts nothing. When the caller
 states a confidence, a prediction id linked to the checkpoint is minted in the
-monitor-free registry, so `record_result` can bind an outcome to the check-in;
-that registry is process-local, as above.
+monitor-free registry (and persisted to `core.tactical_predictions` once
+migration 087 is applied, 2026-12-25), so `record_result` can bind an outcome
+to the check-in across restarts within the prediction's TTL.
 
 A fresh acceptance replies `success`, `assessor: "none"`, the checkpoint
 receipt with `assessment: {"assessor": "none", "status": "not_requested",
@@ -484,6 +485,7 @@ for lack of EISV trajectories. `calibration_delivery` keeps draining
 outcome-to-calibration work, which reads no estimator state.
 
 Remaining limits: switching a deployment between `eisv` and `none` is not a
-migration path, and historical EISV rows are not reinterpreted. Prediction ids
-do not survive a restart. Nothing here changes the estimator, its era registry
-or the registered cutoff.
+migration path, and historical EISV rows are not reinterpreted. (Prediction ids
+were originally process-local here; migration 087 on 2026-12-25 persists them in
+`core.tactical_predictions` so they survive restarts within their TTL.) Nothing
+here changes the estimator, its era registry or the registered cutoff.
