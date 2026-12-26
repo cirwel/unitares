@@ -469,7 +469,14 @@ def _parse_single_store_request(
     is_anonymous_writer: bool,
 ) -> _KnowledgeStoreRequest:
     """Validate the fields needed before opening the graph backend."""
-    discovery_type = _normalize_discovery_type(arguments.get("discovery_type", "note"))
+    # params_step.model_dump() materializes omitted Optional fields as None, so
+    # .get("discovery_type", "note") returns None rather than the advertised
+    # default. Treat a missing or null type as note; invalid values still fail
+    # the enum check below.
+    raw_discovery_type = arguments.get("discovery_type")
+    if raw_discovery_type is None:
+        raw_discovery_type = "note"
+    discovery_type = _normalize_discovery_type(raw_discovery_type)
     if discovery_type not in VALID_DISCOVERY_TYPES:
         raise _StoreResponseError(
             _invalid_enum_response(
