@@ -1,1 +1,1 @@
-- Interface contract 3.5.0: consult's short description says its hosts get only the brief, and a consult or council that was answered carries guidance.coverage saying so; the council's standing note no longer says members answered when none did.
+- Interface contract 3.5.0: a consult or council that was answered carries guidance.coverage saying its hosts were supplied only the brief; the council's standing note no longer says members answered when none did.
