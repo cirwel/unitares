@@ -179,12 +179,13 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
     )
     try:
         subs = (
-            "t1_initial_backoff", "t1_initial_backoff_behind", "t1_retry1", "t2_backoff_behind",
-            "t3_exp_backoff_retry2", "t3c_pending_yields", "t3d_pending_behind_yields",
-            "t4_exhausted_behind", "t5_partial_rollup_keeps_budget", "t6_inprog_yields",
-            "t6b_403_refusal_counts", "t6c_already_in_progress_rollback", "t7_real_macos_failure",
-            "t8_retried_recovers_macos", "t9_corrupt_state", "t10_max_zero",
-            "t11_declared_with_review_fail", "t12_dry_run", "t13_clear_on_success", "t14_bad_octal",
+            "t1_initial_backoff", "t1_initial_backoff_behind", "t1_initial_backoff_behind_pending",
+            "t1_retry1", "t2_backoff_behind", "t3_exp_backoff_retry2", "t3c_pending_yields",
+            "t3d_pending_behind_yields", "t4_exhausted_behind", "t5_partial_rollup_keeps_budget",
+            "t6_inprog_yields", "t6b_403_refusal_counts", "t6c_already_in_progress_rollback",
+            "t7_real_macos_failure", "t8_retried_recovers_macos", "t9_corrupt_state",
+            "t10_max_zero", "t11_declared_with_review_fail", "t12_dry_run",
+            "t13_clear_on_success", "t14_bad_octal",
         )
         for sub in subs:
             (tmp_path / sub).mkdir()
@@ -226,6 +227,17 @@ def test_pr_babysitter_infra_retry_backoff_behind_guard_and_exhaustion(tmp_path:
         )
         assert calls == [qmod._arm(2)]
         assert "backoff" in out and "retry 1 of 3" in out
+
+        # Tick 1a-pending (BEHIND + 0 attempts + unrelated pending check): waits/yields instead of update-branch!
+        calls, _ = qmod._run(
+            tmp_path / "t1_initial_backoff_behind_pending",
+            [qmod._pr(1, state="BEHIND", checks=[*macos_cancel, qmod._check("other", "", status="IN_PROGRESS")]), qmod._pr(2)],
+            timelines={1: tl1, 2: tl2},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_INFRA_RETRY_MAX="3",
+            PR_QUEUE_INFRA_RETRY_BACKOFF_MIN="20",
+        )
+        assert calls == [qmod._arm(2)]
 
         # Tick 1b (failure >20m ago): persists attempt 1 (+40m fallback for retry 2), reruns WITHOUT merge-retried,
         # AND yields queue slot so #2 still arms.

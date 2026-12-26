@@ -2180,7 +2180,7 @@ while read -r labelled_at n head last_act; do
   fi
   pr_merge_state=$(jq -r .mergeStateStatus <<<"$pr")
   infra_run=""
-  if [ "$failed" -gt 0 ] && [ "$INFRA_RETRY_MAX" -gt 0 ] && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
+  if [ "$failed" -gt 0 ] && [ "$INFRA_RETRY_MAX" -gt 0 ]; then
     infra_run=$(macos_runner_candidate_run "$pr") || infra_run=""
   fi
   if [ "$failed" -gt 0 ] && { [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ] || [ "$infra_attempts" -gt 0 ] || [ "$infra_state_ok" -eq 0 ] || [ -n "$infra_run" ]; }; then
