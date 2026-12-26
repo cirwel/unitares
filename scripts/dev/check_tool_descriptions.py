@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lint the advertised tool descriptions against the routing-line contract.
 
-Implements the deterministic checker from docs/proposals/tool-surface-legibility-v0.md
+Implements the deterministic checker from docs/proposals/active/tool-surface-legibility-v0.md
 section 1. Each advertised description's first line must be a routing line:
 
   * at most ROUTING_LINE_MAX characters,
@@ -31,10 +31,10 @@ ROUTING_LINE_MAX = 140
 # is reported as unrecognised rather than waved through; a legitimate new verb is
 # added here, which is the review point for what a routing line may start with.
 _ROUTING_VERBS = frozenset({
-    "add", "append", "ask", "archive", "ask", "bind", "call", "check", "clear",
-    "close", "compare", "create", "declare", "delegate", "describe", "detect",
-    "disable", "discover", "end", "enumerate", "export", "fetch", "file", "find",
-    "get", "grade", "hand", "inspect", "leave", "list", "load", "log", "look",
+    "add", "analyze", "append", "archive", "ask", "bind", "call", "check", "clear",
+    "close", "compare", "correlate", "create", "declare", "delegate", "describe", "detect",
+    "disable", "discover", "end", "enumerate", "exchange", "export", "fetch", "file", "find",
+    "get", "grade", "hand", "inspect", "invoke", "leave", "list", "load", "log", "look",
     "manage", "mark", "mint", "open", "pause", "query", "read", "record",
     "register", "report", "request", "resolve", "restore", "resume", "return",
     "review", "revise", "run", "save", "search", "send", "set", "show", "simulate", "start",

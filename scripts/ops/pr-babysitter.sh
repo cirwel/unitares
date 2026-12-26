@@ -163,6 +163,18 @@ PIN_WINDOW_MIN="${PR_QUEUE_PIN_WINDOW_MIN:-15}"
 # old gate; note a NEUTRAL `review` conclusion means "unreviewed".
 # An auth-path diff needs `review` regardless (auth_path, below).
 REQUIRED_CHECKS="${PR_QUEUE_REQUIRED_CHECKS-}"
+# Fast preflight checks (space-separated, whitespace-free check names) that must
+# conclude SUCCESS before Step 0 adds `review-requested` to a declared draft
+# that does not already carry the label, preventing the shared review sweep from
+# starting on an unlabelled draft whose fast lint/freshness gate is still
+# pending. (Does not remove an already-present `review-requested` label across
+# later pushes, and does not gate ready/queued PRs, which review_gate.py sweeps
+# without `review-requested`.) Unset (default): waits on `smoke` whenever
+# `smoke` appears in REQUIRED_CHECKS, FLEET_QUEUE_REQUIRED_CHECKS (JSON array),
+# or the PR's check rollup. Set to "" to disable, or to explicit check names
+# (e.g. "smoke validate") to override.
+REVIEW_PREFLIGHT_CHECKS_SET="${PR_QUEUE_REVIEW_PREFLIGHT_CHECKS+set}"
+REVIEW_PREFLIGHT_CHECKS="${PR_QUEUE_REVIEW_PREFLIGHT_CHECKS-}"
 # PRs carrying any of these labels are never armed: the operator merges them
 # by hand. `governance-sensitive` is what CI applies to a PR touching an
 # enforcement constant. It is the one exception: while delegation is on
@@ -896,6 +908,36 @@ unmet_required_checks() {
   echo "${unmet# }"
 }
 
+# <pr-json> -> space-separated "<check>=<state>" for each fast preflight check
+# that has not concluded SUCCESS on this head; empty when review may be requested.
+unmet_review_preflight_checks() {
+  local check state unmet="" checks=""
+  if [ -n "$REVIEW_PREFLIGHT_CHECKS_SET" ]; then
+    checks="$REVIEW_PREFLIGHT_CHECKS"
+  else
+    case " $REQUIRED_CHECKS " in
+      *" smoke "*) checks="smoke" ;;
+      *)
+        if [ -n "${FLEET_QUEUE_REQUIRED_CHECKS:-}" ] \
+           && jq -e 'type == "array" and any(.[]; . == "smoke")' <<<"$FLEET_QUEUE_REQUIRED_CHECKS" >/dev/null 2>&1; then
+          checks="smoke"
+        elif q -e '[rollup[] | select((.name // .context) == "smoke")] | length > 0' <<<"$1" >/dev/null; then
+          checks="smoke"
+        fi ;;
+    esac
+  fi
+  while IFS= read -r check; do
+    [ -n "$check" ] || continue
+    state=$(q -r --arg c "$check" '[rollup[] | select((.name // .context) == $c)
+             | (.conclusion // .state // "") | if . == "" then "PENDING" else . end]
+             | if length == 0 then "MISSING" elif all(. == "SUCCESS") then "SUCCESS"
+               else map(select(. != "SUCCESS")) | .[0] end' <<<"$1")
+    [ "$state" = "SUCCESS" ] && continue
+    unmet+=" $check=$state"
+  done < <(printf '%s\n' "$checks" | tr ' \t' '\n')
+  echo "${unmet# }"
+}
+
 # A diff touching one of review_policy.json's second_family_paths (the auth
 # and identity surfaces) needs `review` to pass before the queue arms it, even
 # with review otherwise advisory: on those files the review gate is what
@@ -1494,24 +1536,34 @@ while read -r pr; do
         notify "$n" declared-review "$head" "not promoted: the \`review\` check needs action on this head (open findings, or a required model family still missing). Fix or dispose the findings; a push needs the declaration renewed (remove the \`$READY_LABEL\` label, then add it)."
         record_observation "$pr" declared needs_owner declared-review "not promoted: review=ACTION_REQUIRED (open findings or missing required family)" "$declared_last_act"
         # A missing second family reads as ACTION_REQUIRED too, and the shared
-        # sweep supplies it to a draft only on request.
+        # sweep supplies it to a draft only on request. Wait for fast preflight
+        # checks (such as `smoke`) before spending a shared-host review slot.
         if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
-          log "#$n declared ready; requesting the review it still needs"
-          act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-            || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+          if preflight_unmet=$(unmet_review_preflight_checks "$pr") && [ -n "$preflight_unmet" ]; then
+            log "#$n declared ready; deferring $REVIEW_REQUEST_LABEL until preflight passes ($preflight_unmet)"
+          else
+            log "#$n declared ready; requesting the review it still needs"
+            act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+              || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+          fi
         fi ;;
       *review=*)
         # Not reviewed yet. A draft is reviewed by the shared sweep only on
         # request, so the declaration carries the request: added once, and
-        # only while there is no passing review to wait for.
+        # only while there is no passing review to wait for and fast preflight
+        # checks (such as `smoke`) have passed.
         if q -e --arg h "$REVIEW_HOLD_LABEL" 'labelled($h)' <<<"$pr" >/dev/null; then
           log "#$n declared ready but labelled $REVIEW_HOLD_LABEL; no review is requested for it"
           notify "$n" declared-review-held "$head" "waiting: this PR carries both \`$READY_LABEL\` and \`$REVIEW_HOLD_LABEL\`. It is promoted only once its \`review\` check passes, and the hold stops the shared host reviewing it; remove one of the two, or record a review yourself."
           record_observation "$pr" declared needs_owner declared-review-held "waiting: carries both $READY_LABEL and $REVIEW_HOLD_LABEL" "$declared_last_act"
         elif ! q -e --arg a "$REVIEW_REQUEST_LABEL" 'labelled($a)' <<<"$pr" >/dev/null; then
-          log "#$n declared ready; requesting its review"
-          act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-            || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+          if preflight_unmet=$(unmet_review_preflight_checks "$pr") && [ -n "$preflight_unmet" ]; then
+            log "#$n declared ready; deferring $REVIEW_REQUEST_LABEL until preflight passes ($preflight_unmet)"
+          else
+            log "#$n declared ready; requesting its review"
+            act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+              || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+          fi
         fi ;;
     esac
     continue

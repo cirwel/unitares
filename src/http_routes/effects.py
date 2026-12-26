@@ -6,7 +6,9 @@ Split out of src/http_api.py (see that module for route registration).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import re
 import time
 
 from starlette.responses import JSONResponse
@@ -358,6 +360,136 @@ def _schedule_nonce_purge(db) -> None:
 # Identity lifecycle states that may not commit a governed effect. A pause holds
 # governed writes; archived/disabled/deleted identities are retired.
 _INACTIVE_IDENTITY_STATUSES = frozenset({"archived", "disabled", "deleted", "paused"})
+_MAX_VETO_AUDIT_LABEL_LEN = 128
+_EFFECT_VETO_AUDIT_TIMEOUT_S = 0.25
+_CREDENTIAL_MARKER_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9])v1\.[A-Za-z0-9_\-]{6,}|(?<![A-Za-z0-9])gnt\.v1\.|"
+    r"agent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}|\bbearer\s+|(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{8,})"
+)
+_SAFE_PROPOSER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@\-]{0,127}$")
+
+
+def _safe_audit_proposer_id(proposer: str) -> str:
+    """Return a credential-safe proposer identifier for logs and ``audit.events``.
+
+    If a buggy caller misroutes a continuity token (``v1....``), grant
+    (``gnt.v1....``), keyed ``client_session_id`` (``agent-<uuid12>-<tag>``),
+    or bearer header into ``proposer_agent_uuid`` / ``agent_id``, replace it
+    with a non-invertible prefix digest so credentials never reach logs or
+    audit storage (Invariant 7).
+    """
+    cleaned = proposer.strip()
+    if (
+        cleaned
+        and not _CREDENTIAL_MARKER_RE.search(cleaned)
+        and _SAFE_PROPOSER_ID_RE.fullmatch(cleaned)
+    ):
+        try:
+            from src.report_excerpt import scrub_credentials_with_counts
+
+            _, counts = scrub_credentials_with_counts(cleaned)
+            if not counts:
+                return cleaned
+        except Exception:
+            return cleaned
+    digest = hashlib.sha256(proposer.encode("utf-8", "replace")).hexdigest()[:12]
+    return f"redacted_invalid_id:{digest}"
+
+
+def _bounded_veto_audit_label(value: object) -> str | None:
+    """Sanitize optional surface/effect_type strings for best-effort audit logging.
+
+    Refuses oversized strings, control characters, and token/credential-shaped
+    substrings (``v1.``, ``gnt.v1.``, keyed ``agent-*-*`` session IDs,
+    ``Bearer``, or ``scrub_credentials_with_counts`` hits) to uphold Invariant 7.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > _MAX_VETO_AUDIT_LABEL_LEN:
+        return None
+    if _CREDENTIAL_MARKER_RE.search(cleaned) or any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in cleaned
+    ):
+        return None
+    try:
+        from src.report_excerpt import scrub_credentials_with_counts
+
+        _, counts = scrub_credentials_with_counts(cleaned)
+        if counts:
+            return None
+    except Exception:
+        pass
+    return cleaned
+
+
+async def _record_effect_veto_audit(
+    *,
+    proposer: str,
+    surface: object,
+    effect_type: object,
+    vetoed: bool,
+    state_present: bool,
+    identity_status: str | None,
+    verdict: str | None,
+    action: str | None,
+    risk_score: object,
+    tier: str,
+    tier_ok: bool,
+    binding_enforced: bool,
+    binding_ok: bool,
+    posture: str,
+    verdict_advisory: bool,
+    reason: str | None,
+) -> None:
+    """Best-effort, deadline-bounded append of an ``effect_veto`` receipt.
+
+    Bounded by ``_EFFECT_VETO_AUDIT_TIMEOUT_S`` so a slow audit partition after
+    grant-nonce consumption cannot stall the lease plane past its client
+    timeout. ``proposer_continuity_token`` is excluded and ``proposer`` is
+    scrubbed before persistence and logging (Invariant 7).
+    """
+    safe_proposer = _safe_audit_proposer_id(proposer)
+    try:
+        from src.audit_db import append_audit_event_async
+
+        ok = await asyncio.wait_for(
+            append_audit_event_async(
+                {
+                    "event_type": "effect_veto",
+                    "agent_id": safe_proposer,
+                    "confidence": 1.0,
+                    "details": {
+                        "proposer_agent_uuid": safe_proposer,
+                        "proposer_id_redacted": safe_proposer != proposer.strip(),
+                        "surface": _bounded_veto_audit_label(surface),
+                        "effect_type": _bounded_veto_audit_label(effect_type),
+                        "vetoed": bool(vetoed),
+                        "state_present": bool(state_present),
+                        "identity_status": identity_status,
+                        "verdict": verdict,
+                        "action": action,
+                        "risk_score": risk_score,
+                        "tier": tier,
+                        "tier_ok": bool(tier_ok),
+                        "binding_enforced": bool(binding_enforced),
+                        "binding_ok": bool(binding_ok),
+                        "posture": posture,
+                        "verdict_advisory": bool(verdict_advisory),
+                        "reason": reason,
+                    },
+                }
+            ),
+            timeout=_EFFECT_VETO_AUDIT_TIMEOUT_S,
+        )
+        if not ok:
+            logger.warning(
+                "effect-veto audit append returned False for %s", safe_proposer
+            )
+    except Exception as exc:  # noqa: BLE001 — audit append must not stall or 500 a computed veto
+        logger.warning(
+            "effect-veto audit append failed for %s: %s", safe_proposer, exc
+        )
 
 
 async def http_effect_veto(request):
@@ -456,7 +588,10 @@ async def http_effect_veto(request):
     # binding_ok is False and the effect is vetoed. Like §7, this gate applies
     # on EVERY exit path below.
     binding_ok, binding_reason = True, None
-    if _binding_enforced(body.get("effect_type")):
+    effect_type_raw = body.get("effect_type")
+    surface_raw = body.get("surface")
+    binding_enforced = _binding_enforced(effect_type_raw)
+    if binding_enforced:
         binding_ok, binding_reason = await _check_effect_binding(body, proposer)
 
     try:
@@ -467,7 +602,11 @@ async def http_effect_veto(request):
         async with db.acquire() as conn:
             row = await fetch_identity_effect_veto_state(conn, proposer)
     except Exception as e:  # noqa: BLE001 — governance read failed; let caller fail closed
-        logger.warning("effect-veto governance read failed for %s: %s", proposer, e)
+        logger.warning(
+            "effect-veto governance read failed for %s: %s",
+            _safe_audit_proposer_id(proposer),
+            e,
+        )
         return JSONResponse(
             {"ok": False, "error": "governance_unavailable",
              "detail": "could not read proposer governance state"},
@@ -501,15 +640,35 @@ async def http_effect_veto(request):
         # "a strong, never-flagged identity may spawn; a weak/unverified one
         # may not" — not an emergent property of the old early return.
         unknown_reasons = [r for r in (status_reason, tier_reason, binding_reason) if r]
+        unknown_vetoed = not (status_ok and tier_ok and binding_ok)
+        unknown_reason = " ; ".join(unknown_reasons) if unknown_reasons else "no_governance_state"
+        await _record_effect_veto_audit(
+            proposer=proposer,
+            surface=surface_raw,
+            effect_type=effect_type_raw,
+            vetoed=unknown_vetoed,
+            state_present=False,
+            identity_status=identity_status,
+            verdict=None,
+            action=None,
+            risk_score=None,
+            tier=tier,
+            tier_ok=tier_ok,
+            binding_enforced=binding_enforced,
+            binding_ok=binding_ok,
+            posture=posture,
+            verdict_advisory=False,
+            reason=unknown_reason,
+        )
         return JSONResponse({
             "ok": True,
-            "vetoed": not (status_ok and tier_ok and binding_ok),
+            "vetoed": unknown_vetoed,
             "verdict": None, "action": None, "risk_score": None,
             "tier": tier, "tier_ok": tier_ok,
             "binding_ok": binding_ok,
             "posture": posture,
             "verdict_advisory": False,
-            "reason": (" ; ".join(unknown_reasons) if unknown_reasons else "no_governance_state"),
+            "reason": unknown_reason,
         })
 
     verdict = row["verdict"]
@@ -537,6 +696,24 @@ async def http_effect_veto(request):
     else:
         reason = None
 
+    await _record_effect_veto_audit(
+        proposer=proposer,
+        surface=surface_raw,
+        effect_type=effect_type_raw,
+        vetoed=vetoed,
+        state_present=True,
+        identity_status=identity_status,
+        verdict=verdict,
+        action=action,
+        risk_score=risk_score,
+        tier=tier,
+        tier_ok=tier_ok,
+        binding_enforced=binding_enforced,
+        binding_ok=binding_ok,
+        posture=posture,
+        verdict_advisory=verdict_advisory,
+        reason=reason,
+    )
     return JSONResponse({
         "ok": True,
         "vetoed": vetoed,

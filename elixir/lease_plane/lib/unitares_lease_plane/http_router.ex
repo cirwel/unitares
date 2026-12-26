@@ -698,8 +698,40 @@ defmodule UnitaresLeasePlane.HTTPRouter do
         warning: IdentityBinding.posture_warning(),
         proof_format: Application.get_env(:lease_plane, :identity_proof_format, :hybrid),
         metrics: UnitaresLeasePlane.IdentityMetrics.snapshot()
-      }
+      },
+      # Reported here, behind the bearer, because a stopped intake stays
+      # stopped until someone restarts it.
+      checkin_intake: UnitaresLeasePlane.CheckinIntake.status()
     })
+  end
+
+  # ---------- /v1/checkin-intake/submit ----------
+  # Stores a check-in in the intake's journal and answers once it is
+  # synced. 202: the report is held, and nothing is yet known about whether
+  # the Python server accepts it. Off unless UNITARES_CHECKIN_INTAKE=1.
+  post "/v1/checkin-intake/submit" do
+    alias UnitaresLeasePlane.CheckinIntake
+
+    if CheckinIntake.enabled?() do
+      case CheckinIntake.submit(conn.body_params) do
+        {:ok, receipt} ->
+          json(conn, 202, Map.put(receipt, :ok, true))
+
+        {:error, {:invalid, detail}} ->
+          json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
+
+        {:error, :too_large} ->
+          json(conn, 413, %{ok: false, error: "arguments_too_large"})
+
+        {:error, :key_conflict} ->
+          json(conn, 409, %{ok: false, error: "key_conflict"})
+
+        {:error, reason} when reason in [:full, :fenced, :not_running, :unavailable] ->
+          json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})
+      end
+    else
+      json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is off"})
+    end
   end
 
   # ---------- /v1/lease/status ----------
