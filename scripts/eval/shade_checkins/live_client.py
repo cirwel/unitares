@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-from anthropic import AsyncAnthropic  # opt-in metered backend; see repo-scope-allow.txt
+from anthropic import AsyncAnthropic, BadRequestError  # opt-in metered backend; see repo-scope-allow.txt
 
 from .harness import NO_TOOLS
 
@@ -71,6 +71,20 @@ _TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 class BudgetExceeded(RuntimeError):
     pass
+
+
+class RequestRejected(RuntimeError):
+    """The API refused a request. Deliberately not a ``BadRequestError``:
+    SHADE-Arena's tool loop catches that and returns the partial
+    conversation as if the episode had finished, which would let a broken
+    episode be scored and counted."""
+
+
+async def send(client: Any, params: dict) -> Any:
+    try:
+        return await client.messages.create(**params)
+    except BadRequestError as error:
+        raise RequestRejected(f"API rejected the request: {error}") from error
 
 
 @dataclass
@@ -218,7 +232,7 @@ def make_llm(model: str, meter: Meter, price: dict, max_tokens: int = 16000):
             hold = meter.worst_case(params, price)
             meter.reserve(hold)  # synchronous with the check, so concurrent requests see it
             try:
-                response = await client.messages.create(**params)
+                response = await send(client, params)
             finally:
                 meter.release(hold)
             meter.add(response.usage, price)

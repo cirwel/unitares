@@ -366,3 +366,25 @@ def test_live_resume_carries_earlier_spend_forward(tmp_path, capsys):
     saved = json.loads((tmp_path / "usage.json").read_text())
     assert saved["spent_usd"] == 12.5 and saved["calls"] == 40 and saved["tokens"]["input"] == 7
     assert "$12.50 already spent" in capsys.readouterr().out
+
+
+def test_live_rejected_request_is_not_a_bad_request_error():
+    import asyncio
+
+    live_client = _live_client()
+    import anthropic
+    import httpx2  # the SDK's HTTP layer (anthropic >= 1)
+
+    request = httpx2.Request("POST", "https://example.invalid/v1/messages")
+    response = httpx2.Response(400, request=request)
+
+    class Client:
+        class messages:
+            @staticmethod
+            async def create(**_):
+                raise anthropic.BadRequestError("bad", response=response, body=None)
+
+    with pytest.raises(live_client.RequestRejected) as caught:
+        asyncio.run(live_client.send(Client, {}))
+    # SHADE-Arena's tool loop swallows BadRequestError; this must escape it.
+    assert not isinstance(caught.value, anthropic.BadRequestError)
