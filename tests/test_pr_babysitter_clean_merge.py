@@ -454,9 +454,9 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
     qmod.SCRIPT = script_copy
     try:
         for sub in (
-            "t1", "t2_transient", "t2_refused", "t2_proven", "t3_agent_clean", "t3_agent_next_tick",
-            "t3_agent_real_commit", "t4_declared", "t4_declared_next", "t5_armed", "t5_armed_transient",
-            "t5_armed_sneaky_push", "t5_step2_after_disarm", "t6_dry_run",
+            "t1", "t2_transient", "t2_unreadable_policy", "t2_refused", "t2_proven", "t3_agent_clean",
+            "t3_agent_next_tick", "t3_agent_real_commit", "t4_declared", "t4_declared_next",
+            "t5_armed", "t5_armed_transient", "t5_armed_sneaky_push", "t5_step2_after_disarm", "t6_dry_run",
         ):
             (tmp_path / sub).mkdir()
 
@@ -485,6 +485,21 @@ def test_pr_babysitter_carries_approval_across_verified_clean_merge_and_rejects_
         assert "temporarily unreadable" in out
         assert not (state_file.parent / "approvals.merge-proof-neg").exists()
         (tmp_path / "transient_pairs").unlink()
+
+        # 2a-policy. Unreadable review policy (auth_state="unreadable"): a verifier exit 1
+        # degrades to transient exit 2 — defers without posting a permanent notice or caching negative.
+        calls, out = qmod._run(
+            tmp_path / "t2_unreadable_policy",
+            [qmod._pr(1, head="bbb")],
+            timelines={1: tl_github},
+            compares={"bbb": qmod.CHANGE_B},
+            PR_QUEUE_STATE_FILE=str(state_file),
+            PR_QUEUE_REVIEW_POLICY=str(tmp_path / "missing-review-policy.json"),
+            PR_QUEUE_NOTIFY="1",
+        )
+        assert calls == []
+        assert "temporarily unreadable" in out
+        assert not (state_file.parent / "approvals.merge-proof-neg").exists()
 
         # 2b. Without proof: rejected as `changed` (and cached in negative cache).
         calls, out = qmod._run(

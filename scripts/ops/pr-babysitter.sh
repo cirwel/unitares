@@ -791,6 +791,9 @@ clean_base_merge_proof() {  # <pinned-sha> <head-sha>
     args+=(--forbid-overlap-glob "*")
   fi
   python3 "$verifier" "${args[@]}" >/dev/null || rc=$?
+  if [ "$rc" -eq 1 ] && [ "$auth_state" = "unreadable" ]; then
+    return 2
+  fi
   if [ "$rc" -eq 1 ] && [ "$DRY_RUN" != "1" ]; then
     mkdir -p "$(dirname "$MERGE_PROOF_NEG_FILE")" 2>/dev/null \
       && echo "$1 $2 $cache_tag" >>"$MERGE_PROOF_NEG_FILE" 2>/dev/null || true
