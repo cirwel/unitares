@@ -109,3 +109,13 @@ async def test_a_degraded_status_is_asked_for_again():
         wait_for = rig.Rig.wait_for
 
     assert await drills.settled(_Rig(), timeout=5) == full
+
+
+@pytest.mark.parametrize("schema, runs", [("receipt_only: bool = Field(", True), ("other: bool", False)])
+def test_the_expired_session_drill_runs_when_the_server_has_the_lookup(tmp_path, capsys, schema, runs):
+    schemas = tmp_path / "core.py"
+    schemas.write_text(schema)
+    names = drills.default_drills(schemas)
+    assert ("expired_session" in names) is runs
+    assert set(drills.DRILLS) - set(names) <= {"expired_session"}
+    assert ("not run: expired_session" in capsys.readouterr().err) is not runs

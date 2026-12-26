@@ -2476,6 +2476,20 @@ class KnowledgeGraphAGESearchMixin:
         return sql_res
 
 
+    async def get_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each id to the entries stored as a correction of it, newest first."""
+        if not discovery_ids:
+            return {}
+        try:
+            db = await self._get_db()
+            return await db.kg_get_corrected_by(discovery_ids)
+        except Exception as e:
+            logger.debug(f"get_corrected_by SQL read failed (non-fatal): {e}")
+            return {}
+
     async def get_superseded_by(
         self,
         discovery_ids: List[str],

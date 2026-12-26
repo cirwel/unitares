@@ -355,6 +355,17 @@ async def _refresh_bind_fingerprint_stores(session_key: str, agent_uuid: str, fp
         await get_db().refresh_session_binding_fingerprint(session_key, agent_uuid, fp)
     except Exception as e:
         logger.debug(f"[IDENTITY] PG bind-fingerprint refresh skipped: {e}")
+    if isinstance(session_key, str) and session_key.startswith("oauth:"):
+        try:
+            from .session import maybe_refresh_oauth_bind_ip_ua
+            db = get_db()
+            ident = await db.get_identity(agent_uuid)
+            if ident:
+                await maybe_refresh_oauth_bind_ip_ua(
+                    db, session_key, ident.identity_id, {"bind_ip_ua": fp}
+                )
+        except Exception as e:
+            logger.debug(f"[IDENTITY] PG session client_info bind-fingerprint refresh skipped: {e}")
 
 
 async def _refresh_redis_bind_fingerprint(session_key: str, agent_uuid: str, fp: str) -> None:
@@ -985,18 +996,29 @@ async def ensure_agent_persisted(
 
         # Create session binding once we have a durable identity row.
         if identity:
-            client_info = {"agent_id": agent_uuid, "agent_uuid": agent_uuid, "lazy_created": True}
+            from .session import attach_oauth_bind_ip_ua, oauth_bare_key_disallowed
+            from .shared import make_client_session_id
+            _persist_session_id = (
+                make_client_session_id(agent_uuid)
+                if oauth_bare_key_disallowed(session_key)
+                else session_key
+            )
+            client_info = attach_oauth_bind_ip_ua(
+                _persist_session_id,
+                {"agent_id": agent_uuid, "agent_uuid": agent_uuid, "lazy_created": True},
+            )
             if public_agent_id and public_agent_id != agent_uuid:
                 client_info["public_agent_id"] = public_agent_id
             created = await db.create_session(
-                session_id=session_key,
+                session_id=_persist_session_id,
                 identity_id=identity.identity_id,
                 expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                 client_type="mcp",
                 client_info=client_info,
             )
-            # create_session uses ON CONFLICT (session_id) DO NOTHING, so a
-            # False return means a row for this session_key already existed.
+            # create_session uses conditional ON CONFLICT (session_id) DO UPDATE
+            # (reclaiming only inactive or expired rows), so a False return means
+            # an active, unexpired row for _persist_session_id already existed.
             # That is benign when it maps to the same identity (a re-persist),
             # but a divergent identity is a PG-layer session collision — the
             # S21-a ghost-fork shape at the durable layer. The Redis guard
@@ -1007,7 +1029,7 @@ async def ensure_agent_persisted(
             # block is enforced). See redis-retirement-phase-1-plan.md.
             if not created:
                 try:
-                    existing = await db.get_session(session_key)
+                    existing = await db.get_session(_persist_session_id)
                     existing_uuid = getattr(existing, "agent_id", None) if existing else None
                     if existing_uuid and existing_uuid != agent_uuid:
                         # The identifying UUIDs go to the structured broadcast
