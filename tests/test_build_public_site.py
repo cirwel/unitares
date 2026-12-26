@@ -113,6 +113,8 @@ def test_build_renders_readonly_demo_from_journey_fixture(tmp_path):
     assert "{{" not in demo and "{fixture_blob}" not in demo
     # The page shows how the record fits alongside Git, GitHub, and handoffs, and links the evidence.
     assert "works alongside repository history, pull requests, and session handoff notes" in demo_text
+    assert "uvx unitares" in demo_text
+    assert "one-command trial" not in demo_text
     assert "docs/evaluations/accountability-journey/result-v0.md" in demo
     assert "docs/EVIDENCE_AND_LIMITS.md" in demo
     assert "docs/guides/AGENT_SESSION_WALKTHROUGH.md" in demo

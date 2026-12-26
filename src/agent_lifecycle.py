@@ -35,6 +35,10 @@ def get_or_create_monitor(agent_id: str) -> UNITARESMonitor:
         monitor = UNITARESMonitor(agent_id)
         prior_activity = int(getattr(meta, "total_updates", 0) or 0) > 0
 
+        # The stated-confidence history (display only) is restored from the
+        # latest durable row by ensure_hydrated, on either branch below.
+        monitor._needs_stated_confidence = prior_activity
+
         persisted_state = load_monitor_state(agent_id)
         if persisted_state is not None:
             monitor.state = persisted_state

@@ -889,7 +889,7 @@ Revisions land as `beam-footprint-roadmap-v0.1.md`, `v0.2.md`, etc.; full v1 whe
 |---|---|---|
 | `docs/ontology/beam-coordination-kernel.md` | Integration framing, non-goals (incl. "Do not rewrite UNITARES in Elixir"), OTP process shape, lease-plane Phase 0–4 sequence | Roadmap respects non-goals; expansion past lease plane sits *outside* its scope |
 | `docs/proposals/active/surface-lease-plane-v0.md` | Lease-plane contract spec, Phase A → Phase B gates | Roadmap's Wave 1 (Sentinel) is downstream of Phase A complete; not a Phase B item |
-| `docs/proposals/active/surface-lease-plane-phase-a-plan.md` | PR-by-PR Phase A breakdown with status; the Sentinel asyncpg CONCERN closed at line 347 | Source of truth for Wave 1's "asyncpg fixed" claim |
+| `docs/proposals/active/surface-lease-plane-phase-a-plan.md` | Points to the PR-by-PR Phase A build log in git history; the Sentinel asyncpg concern closed at line 347 of that version | Source of truth for Wave 1's "asyncpg fixed" claim |
 | `docs/proposals/active/plexus-scope.md` | Plexus product/boundary name; what Plexus v1 owns and does not own | Roadmap is about runtime substrate, not lease semantics; orthogonal |
 | `docs/proposals/anima-broker-beam-port-v0.md` (retired) | Pi-side BEAM port; retired with measured falsifications 2026-05-01 | Roadmap explicitly excludes Pi from scope |
 

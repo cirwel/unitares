@@ -73,7 +73,8 @@ This manual deliberately does not restate the deep references. Keep these open a
 - [`../EISV_COMPUTATION.md`](../EISV_COMPUTATION.md) — the exact formulas the running code computes.
 - [`../SCOPE_AND_THREAT_MODEL.md`](../SCOPE_AND_THREAT_MODEL.md) — who it's for, what anchors the signal, and what remains unproven.
 - [`../REVIEWER_GUIDE.md`](../REVIEWER_GUIDE.md) — the falsifiability harness you run yourself.
-- [`../integration/MCP_CLIENTS.md`](../integration/MCP_CLIENTS.md) — client wiring and remote-connector auth.
+- [`../integration/MCP_CLIENTS.md`](../integration/MCP_CLIENTS.md) — every way a client connects, in one table.
+- [`../integration/REMOTE_CONNECTORS.md`](../integration/REMOTE_CONNECTORS.md) — hosted connectors, tunnels and their auth.
 - [`../install/PLAYBOOK.md`](../install/PLAYBOOK.md) — the zero-assumption bare-metal install.
 - [`../operations/OPERATOR_RUNBOOK.md`](../operations/OPERATOR_RUNBOOK.md) — production operations.
 - [`../README.md`](../README.md) — the full map of the `docs/` tree.

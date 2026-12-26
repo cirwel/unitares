@@ -476,6 +476,9 @@ def _monitor_metrics(agent_id: str, meta: Any) -> tuple[str, Optional[dict]]:
         )
         return health_status.value, {
             "E": E, "I": I, "S": S, "V": V,
+            # These are the raw legacy-estimator state, not the primary
+            # vector; ``source`` below says live or restored, not this.
+            "eisv_source": "ode_state",
             "coherence": coherence_value,
             "coherence_source": metrics.get("coherence_source", "legacy_tanh_v"),
             "coherence_role": metrics.get("coherence_role", "ode_control_feedback"),

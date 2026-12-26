@@ -45,7 +45,7 @@ Why not the continuity token (Q1 a): every later record narrows it.
 `docs/ontology/s1-continuity-token-retirement.md` labels it a possession proof
 ("performative, narrowed"); clients stopped caching it on 2026-04-21; a token
 alone stopped resuming (#2465); #2681 (2026-10-06) made `client_session_id` a
-credential issued only on proof; #2995 stops teaching the token on ordinary
+credential issued only on proof; #2996 stopped teaching the token on ordinary
 calls. §7's sentence naming `recertify_strong_tier` predates #2681.
 
 Why not agents posting to the lease plane directly: they would need
@@ -79,7 +79,7 @@ An ordinary MCP call bound by `client_session_id` is labelled
 `proof_origin: caller_asserted`, which the update phases map to
 `tier: strong, caller_proven: true`. That label describes a bearer session key
 the client presents. It is not the attest route's bar: `recertify_strong_tier`
-(`src/mcp_handlers/identity/session.py:446`) requires an HMAC continuity token
+(`src/mcp_handlers/identity/session.py`) requires an HMAC continuity token
 whose `aid` matches the holder, valid for at most one hour (`_CONTINUITY_TTL`,
 `session.py:36`).
 
@@ -97,7 +97,7 @@ refreshes it hourly.
 
 `attestation-issuance-scope-v0.md` §4 says the presence site "keeps its two
 paths", `{heartbeat, acquire}`. The presence helper also mints for
-`POST /v1/lease/release` (`agent_presence_lease.py:503`). Its exemption covers
+`POST /v1/lease/release` (`agent_presence_lease.py`). Its exemption covers
 three bootstrap paths. The ratified model is unchanged; the enumerated set was
 incomplete, and a scope declaration built from the document would break
 presence release.
@@ -105,7 +105,7 @@ presence release.
 ## 3. What step 1 would build (blueprint, for sizing)
 
 - An exact-pair mint scope per site, replacing the `/v1/lease/` prefix check in
-  `validate_path` (`src/lease_attestation.py:176`), with a dedicated msg site
+  `validate_path` (`src/lease_attestation.py`), with a dedicated msg site
   scoped to `{POST /v1/msg/send}`.
 - A msg mint site gated on the decision in Q1, with the sender derived from the
   bound identity and caller-authored sender fields rejected.

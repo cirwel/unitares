@@ -47,7 +47,7 @@ To authorize a new MCP client, use the dashboard **Connectors** tab (or the
 operator-authenticated `/auth/connectors` REST surface). This is server
 administration, not an agent MCP tool or a model channel. It adds durable OAuth
 client registrations to the existing transport; it does not grant operator
-privileges to an agent identity. See [the setup steps](MCP_CLIENTS.md#add-a-connector-without-restarting).
+privileges to an agent identity. See [the setup steps](REMOTE_CONNECTORS.md#add-a-connector-without-restarting).
 
 ## Model calls
 
@@ -113,6 +113,12 @@ record**. Privacy narrows the first.
   excerpt is not advice and is omitted from the durable consultation audit.
   Malformed output remains a failure; an exit code of zero alone does not
   establish a complete answer or trigger peer failover.
+- **The hosts file can stop the two HTTP hosts.** With `enabled: false` on
+  `hf:router` or `ollama:local`, `consult` and `call_model` do not use it, by any
+  route, and discovery shows it unavailable. If the file does not load,
+  `hf:router` and a configured endpoint that classifies external are refused,
+  because the server cannot tell whether they were switched off. The local reviewer and other internal local callers do not read this
+  switch; unset `UNITARES_MODEL_ID` to stop those.
 - **HF availability is based on configuration and observed failures.** A token
   with no known cooldown makes `hf:router` eligible to try; this is not a live
   credit check. Observed HTTP 401, 402 and 429 responses start the existing
@@ -241,7 +247,8 @@ see (f). Raw model and timeout controls remain on hidden `delegate_inference`.
 
 Neither reports current work. `agent` returns registration and lifecycle:
 label, status, a declared `purpose`, update count and last-seen date.
-`observe` returns EISV state and verdict patterns. The server does not keep
+`observe` returns EISV state and verdict patterns, plus `tool_outcomes`:
+unscored tool-call counts from the host, not what the calls were. The server does not keep
 check-in text as history, and `cirs_protocol(protocol="state_announce")`
 carries EISV state and a trajectory signature, not a task description
 (`src/mcp_handlers/cirs/state.py`). The nearest thing to "what are they

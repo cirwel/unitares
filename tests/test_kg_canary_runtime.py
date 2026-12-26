@@ -178,9 +178,12 @@ def isolated_case(tmp_path, request):
     metadata.parent.mkdir()
     metadata.write_text("Metadata-Version: 2.1\nName: canary-fixture\nVersion: 1.0\n")
     command = [sys.executable, "-I", "-S", "-B", str(bootstrap)]
+    # A hang guard, not a speed target. seal hashes the whole standard library;
+    # the first call in a run reads it cold and takes 8-12s on CI, and a slow
+    # runner passed 30s on 2026-12-22 and turned master red.
     seal = subprocess.run([*command, "seal", "--repo", str(repo), "--site", str(site),
                            "--artifacts", str(artifacts), "--db-config", str(config)],
-                          text=True, capture_output=True, timeout=30)
+                          text=True, capture_output=True, timeout=180)
     assert seal.returncode == 0, seal.stderr
     return command, artifacts, config, repo, site
 

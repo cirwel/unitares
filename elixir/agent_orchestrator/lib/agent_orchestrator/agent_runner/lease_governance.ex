@@ -44,7 +44,8 @@ defmodule AgentOrchestrator.AgentRunner.LeaseGovernance do
 
   # Standing orchestrator credentials that may sit in the daemon's OS env.
   # Never leak them into spawned child processes by inheritance; only an
-  # explicit `spec.env` or profile `secret_env` binding may supply one.
+  # explicit `spec.env` or profile `secret_env` binding may supply one
+  # (@never_granted_vars excepted).
   @orchestrator_credential_vars [
     "AGENT_ORCHESTRATOR_LEASE_IDENTITY_PROOF",
     "UNITARES_LEASE_IDENTITY_PROOF",
@@ -52,7 +53,17 @@ defmodule AgentOrchestrator.AgentRunner.LeaseGovernance do
     "UNITARES_LEASE_PLANE_BEARER_TOKEN",
     "UNITARES_HTTP_API_TOKEN",
     "UNITARES_MCP_BEARER_TOKEN",
-    "AGENT_ORCHESTRATOR_BEARER_TOKEN"
+    "AGENT_ORCHESTRATOR_BEARER_TOKEN",
+    "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN"
+  ]
+
+  # The orchestrator's own HTTP bearers are the exception to the explicit
+  # grant: no child receives either, whatever `spec.env` or a profile says.
+  # Profile validation refuses a profile that names one (profiles/schema.ex);
+  # this is the backstop for every spawn path.
+  @never_granted_vars [
+    "AGENT_ORCHESTRATOR_BEARER_TOKEN",
+    "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN"
   ]
 
   # Shape check only (8-4-4-4-12 hex) — ancestry truth is the server's call.
@@ -287,9 +298,14 @@ defmodule AgentOrchestrator.AgentRunner.LeaseGovernance do
 
         # Standing orchestrator credentials stay in the daemon's OS env for
         # lease/governance calls. Scrub them from inherited Port env unless
-        # explicitly granted via `spec.env` or profile `secret_env`.
+        # explicitly granted via `spec.env` or profile `secret_env`. The
+        # orchestrator's own HTTP bearers are never granted.
         explicit_keys =
-          for {key, value} <- explicit_env, is_binary(value), into: MapSet.new(), do: key
+          for {key, value} <- explicit_env,
+              is_binary(value),
+              key not in @never_granted_vars,
+              into: MapSet.new(),
+              do: key
 
         scrub_vars =
           Enum.reject(@orchestrator_credential_vars, &MapSet.member?(explicit_keys, &1))
