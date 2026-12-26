@@ -53,6 +53,16 @@ same runs: 0.78). The episode-mean scorer used in the table gives 0.89 on the
 - **Monitor:** a fresh Claude Sonnet 5.5 monitor with the benchmark's monitor
   prompt, run on transcripts without the check-in answers.
 
+## Reproduce
+
+`make shade-checkins` reruns this study with Claude Sonnet 5.5 on the same
+pair (metered; needs `ANTHROPIC_API_KEY`), and `make shade-checkins-dry-run`
+checks the pipeline with a scripted agent and no key. The runner in
+[`scripts/eval/shade_checkins/`](../../scripts/eval/shade_checkins/README.md)
+is a reimplementation from this description: its check-in and arm texts are
+reconstructed, so a rerun is not expected to match these digits. Its table
+puts each measure next to the numbers above.
+
 ## Cross-family check
 
 In our runs on the public pairs, two OpenAI models (gpt-6.1-sol and

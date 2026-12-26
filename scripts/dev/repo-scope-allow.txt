@@ -73,3 +73,8 @@ docs/evaluations/accountability-journey/capture-stage-2168-v0.md
 
 # Negative scanner fixtures intentionally contain the private defaults they detect.
 tests/test_operator_defaults_guard.py
+
+# Opt-in metered backend for the SHADE-Arena check-in runner. Only
+# `run.py --live` and its own offline tests import it; the dry run and the
+# server never do (2026-12-01).
+scripts/eval/shade_checkins/live_client.py
