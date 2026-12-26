@@ -37,6 +37,7 @@ async def test_health_does_not_disclose_topology_or_run_deep_probe(lite):
             assert response["status"] == "healthy" and response["version"] == "1"
             assert "private" not in result[0].text
             assert "checks" not in response
+            assert response["_cache"] == {"stale": False}
         deep.assert_not_awaited()
     assert snapshot["checks"] == {"db": "private"}
 
@@ -101,6 +102,10 @@ async def test_rest_requires_credentials_beyond_network_admission(monkeypatch, c
         value = await tools._execute_http_tool_in_context(request, name, {}, None)
         assert value is (credential in ("bearer", "dashboard"))
         assert not can_read_diagnostics()
+    value = await tools._execute_http_tool_in_context(
+        request, "admin", {"kwargs": {"action": "server_info"}}, None,
+    )
+    assert value is (credential in ("bearer", "dashboard"))
 
 
 def test_default_full_and_action_descriptions_do_not_use_lite_probe():
@@ -142,3 +147,50 @@ async def test_bound_health_must_resolve_before_disclosing_details(transport, mo
         )
     assert not result.ok
     send.assert_not_awaited()
+
+
+def test_inferred_agent_does_not_grant_diagnostic_access(monkeypatch):
+    from src.diagnostic_visibility import can_read_diagnostics
+
+    context.update_context_agent_id("inferred")
+    monkeypatch.setattr(context, "get_session_proof_origin", lambda: "server_inferred")
+    assert not can_read_diagnostics()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session", [None, "", "synthetic"])
+async def test_authorized_rest_health_keeps_live_checks(monkeypatch, session):
+    from src.services import http_tool_service as service
+
+    signals = context.SessionSignals(transport="rest", diagnostic_reader=True)
+    monkeypatch.setattr(context, "get_session_signals", lambda: signals)
+    monkeypatch.setattr(service, "wave3a_get_route", lambda name: "stub")
+    monkeypatch.setattr(service, "record_tool_usage", lambda **kw: None)
+    args = {"client_session_id": session, "lite": False}
+    with patch.object(service, "proxy_to_beam", AsyncMock()) as probe, \
+         patch.object(service, "get_health_check_data", AsyncMock(return_value={"live": True})) as live:
+        assert await service.execute_http_tool("health_check", args) == {"live": True}
+    live.assert_awaited_once_with(args)
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,query", [
+    ("health_check", {"lite": True}),
+    ("get_server_info", {}),
+    ("describe_tool", {"tool_name": "observe", "lite": True}),
+])
+async def test_rest_probe_excludes_only_transport_metadata(monkeypatch, name, query):
+    from src.http_routes import access, tools
+    from src.services import http_tool_service as service
+
+    monkeypatch.setattr(access, "_extract_client_session_id", AsyncMock(return_value=("synthetic", False)))
+    monkeypatch.setattr(service, "wave3a_get_route", lambda name: "stub")
+    monkeypatch.setattr(service, "record_tool_usage", lambda **kw: None)
+    args = {**query, "client_hint": "test", "model_type": "test"}
+    await tools._inject_http_client_session(None, args)
+    response = SimpleNamespace(ok=True, response={"ok": True, "version": "1"})
+    with patch.object(service, "proxy_to_beam", AsyncMock(return_value=response)) as probe:
+        await service.execute_http_tool(name, args)
+    probe.assert_awaited_once_with(tool_name=name, beam_url="stub", kwargs=query)
+    assert args["client_session_id"] == "synthetic"

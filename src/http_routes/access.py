@@ -1031,9 +1031,7 @@ async def _resolve_http_session_binding(
     )
     proof_read = False
     if not token_agent_uuid:
-        from src.mcp_handlers.decorators import get_call_identity_requirement
-
-        if get_call_identity_requirement(tool_name, arguments) == "pre_onboard":
+        if _requires_http_read_proof(tool_name, arguments):
             # The REST form of the MCP middleware's rule (#945 section 1): a
             # pre_onboard read short-circuits only when the caller transmitted
             # proof of its own process session in this request. That is a
@@ -1147,6 +1145,23 @@ async def _resolve_http_session_binding(
 _DISPATCH_UNWRAP_DEPTH = 2
 
 
+def _http_dispatch_views(arguments: dict):
+    """Argument views reachable by the REST runner and fallback middleware."""
+    from src.mcp_handlers.middleware.params_step import unwrapped_views
+
+    return unwrapped_views(arguments, _DISPATCH_UNWRAP_DEPTH) if "kwargs" in arguments else (arguments,)
+
+
+def _requires_http_read_proof(tool_name: str, arguments: dict) -> bool:
+    """Protect every reachable read from sticky and inferred bindings."""
+    from src.mcp_handlers.decorators import get_call_identity_requirement
+
+    return any(
+        get_call_identity_requirement(tool_name, view) == "pre_onboard"
+        for view in _http_dispatch_views(arguments)
+    )
+
+
 async def _resolve_http_bound_agent(
     tool_name: str,
     arguments: dict,
@@ -1231,8 +1246,6 @@ async def _resolve_http_bound_agent(
 async def _resolve_http_bound_caller(
     arguments: dict, signals, tool_name: str,
 ) -> str | None:
-    from src.mcp_handlers.decorators import get_call_identity_requirement
-
     explicit_agent_id = await _bind_explicit_http_agent(arguments)
     if explicit_agent_id:
         return explicit_agent_id
@@ -1254,7 +1267,7 @@ async def _resolve_http_bound_caller(
     # session binding below writes no sticky entry for a pre_onboard read.
     # Writes are unchanged: their sticky binding is server_inferred, which
     # the strict write gate refuses unless the agent is substrate-earned.
-    if get_call_identity_requirement(tool_name, arguments) == "pre_onboard":
+    if _requires_http_read_proof(tool_name, arguments):
         consult = None
     else:
         cached_agent_id, consult = await _consult_http_sticky_binding(

@@ -22,6 +22,8 @@ import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.no_live_redis import no_live_redis  # noqa: F401
 from mcp.types import TextContent
 
 from src.mcp_compat import InternalTool as Tool
@@ -371,3 +373,45 @@ def test_registered_review_read_runs_the_read_handler_and_returns_its_payload(ac
         })
     read.assert_awaited_once()
     assert _payload(result)["sessions"] == ["example"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [None, "thesis", "quick"])
+async def test_shared_dispatch_rejects_wrapped_non_review_action(action):
+    from src.services.http_dispatch_fallback import execute_http_dispatch_fallback
+
+    with patch("src.mcp_handlers.TOOL_HANDLERS", {"dialectic": AsyncMock()}) as handlers:
+        result = await execute_http_dispatch_fallback(
+            "request_review", {"issue_description": "do not file", "kwargs": {"action": action}},
+        )
+    handlers["dialectic"].assert_not_awaited()
+    assert _payload(result)["error_code"] == "USE_DIALECTIC"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("transport", ["rest", "stdio", "use_tool"])
+@pytest.mark.parametrize("action", [None, "thesis"])
+async def test_review_shortcut_rejects_unsupported_actions_on_each_transport(
+    monkeypatch, transport, action,
+):
+    from src import mcp_handlers, mcp_server_std
+    from tests.helpers import read_transport as rt
+
+    review = AsyncMock()
+    monkeypatch.setitem(mcp_handlers.TOOL_HANDLERS, "dialectic", review)
+    args = {"action": action, "issue_description": "do not file", "client_session_id": rt.AGENT_SESSION}
+    if transport == "rest":
+        result, _, _ = await rt.rest_call(monkeypatch, "request_review", args, strict=True)
+    elif transport == "use_tool":
+        seen = await rt.mcp_call(
+            monkeypatch, "use_tool", "request_review", rt.signals(), target_arguments=args, strict=True,
+        )
+        result = seen["result"]
+    else:
+        monkeypatch.setattr(mcp_server_std, "record_tool_usage", lambda **kw: None)
+        with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", AsyncMock(return_value=rt.hit())), \
+             patch("src.mcp_handlers.middleware.identity_step._lookup_core_agent_row_status", AsyncMock(return_value="active")):
+            result = await mcp_server_std._call_local_tool("request_review", args)
+    review.assert_not_awaited()
+    assert _payload(result)["error_code"] == "USE_DIALECTIC"

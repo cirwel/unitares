@@ -451,8 +451,11 @@ async def handle_health_check(arguments: Dict[str, Any]) -> Sequence[TextContent
     # Lite filter operates on the cached copy — does not re-run checks
     lite = arguments.get("lite", True)
     if not can_read_diagnostics():
-        response = visible_diagnostics("health_check", snapshot)
-    elif lite:
+        public = visible_diagnostics("health_check", {
+            **snapshot, "_cache": {"stale": is_stale(age_seconds)},
+        })
+        return success_response(public)
+    if lite:
         response = {
             "status": snapshot.get("status"),
             "version": snapshot.get("version"),

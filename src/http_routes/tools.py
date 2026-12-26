@@ -259,7 +259,9 @@ async def _execute_http_tool_in_context(
     )
 
     signals = access._build_http_session_signals(request)
-    if agent_scope is None and _DIAGNOSTIC_CALLS.matches(tool_name, arguments):
+    if agent_scope is None and any(
+        _DIAGNOSTIC_CALLS.matches(tool_name, view) for view in access._http_dispatch_views(arguments)
+    ):
         from dataclasses import replace
 
         # A dashboard session or configured bearer can read diagnostics.

@@ -526,20 +526,11 @@ def _mcp_wire_handlers(get_handler):
         handler = get_handler(tool_name)
 
         async def wire_handler(**kwargs):
-            # Preserve the two session reads supported on other transports.
-            # Never turn a different router operation into a new request.
-            if tool_name == "request_review" and kwargs.get("action", "request") not in (
-                "request", "list", "get",
-            ):
-                return _mcp_wire_result({
-                    "success": False,
-                    "error_code": "USE_DIALECTIC",
-                    "error": (
-                        "No review was opened. For other actions, inspect "
-                        "describe_tool(tool_name='dialectic') and call "
-                        "use_tool(tool_name='dialectic', arguments={...})."
-                    ),
-                })
+            from src.mcp_handlers.middleware.params_step import review_action_error
+
+            error = review_action_error(tool_name, kwargs)
+            if error is not None:
+                return error
             return _mcp_wire_result(await handler(**kwargs))
 
         return wire_handler

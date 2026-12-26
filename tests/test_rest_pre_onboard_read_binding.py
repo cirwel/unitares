@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.no_live_redis import no_live_redis  # noqa: F401
+
 from src.http_api import _resolve_http_bound_agent
 
 AGENT_UUID = "e88b050b-73c5-58c5-9e93-0d6afda38186"
@@ -116,3 +118,41 @@ async def test_proof_read_stamps_no_target_and_leaves_no_cache(tool_name, argume
     assert "agent_id" not in _bind.last_arguments
     cache.assert_not_called()
     touch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [{"action": "server_info"}, '{"action":"server_info"}'])
+async def test_wrapped_admin_read_skips_sticky_and_inferred_resolution(monkeypatch, wrapped):
+    from src.http_routes import access
+
+    consult = AsyncMock()
+    monkeypatch.setattr(access, "_consult_http_sticky_binding", consult)
+    bound, resolve = await _bind("admin", "server_inferred", {"client_session_id": "", "kwargs": wrapped})
+    assert bound is None
+    consult.assert_not_awaited()
+    resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("wrapped", [
+    {"action": "server_info"},
+    {"kwargs": {"action": "server_info"}},
+    {"kwargs": '{"action":"server_info"}'},
+    '{"kwargs":{"action":"server_info"}}',
+    '{"kwargs":"{\\"action\\":\\"server_info\\"}"}',
+])
+@pytest.mark.parametrize("session", ["", None])
+async def test_wrapped_admin_returns_only_public_fields_with_sticky_session(monkeypatch, wrapped, session):
+    from tests.helpers import read_transport as rt
+
+    sticky = {f"sticky:{rt.REST_FINGERPRINT}": rt.sticky_binding()}
+    with patch("src.mcp_handlers.admin.handlers.build_server_info_payload",
+               return_value={"version": "1", "current_pid": 123}):
+        result, _, resolve = await rt.rest_call(
+            monkeypatch, "admin", {"client_session_id": session, "kwargs": wrapped},
+            sticky=sticky, strict=True,
+        )
+    resolve.assert_not_awaited()
+    assert result["version"] == "1"
+    assert "current_pid" not in result
