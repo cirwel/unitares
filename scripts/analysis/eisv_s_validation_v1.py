@@ -7,8 +7,8 @@ predictions in ``docs/proposals/registered/eisv-s-prediction-v1.md``:
 
 * Explicit ``RK1`` reconstruction at ``d2b3fac3d498eee9e93c31b9cb59a8a074348449``
   by stripping all ``UNITARES_*`` / ``GOVERNANCE_*`` environment variables and
-  pinning all seven post-``d2b3fac3d`` default-on flags (``SN1``, ``HU1``,
-  ``SD1``, ``SH1``) to ``"0"``, with runtime setup assertions before any stream;
+  pinning all eight post-``d2b3fac3d`` default-on flags (``SN1``, ``HU1``,
+  ``SD1``, ``SH1``, ``CI1``) to ``"0"``, with runtime setup assertions before any stream;
 * ``145`` check-ins per stream (baseline ``0-29``, intervention ``30-44``,
   recovery ``45-144``, fixed recovery window ``130-144``);
 * Step-30 deep monitor + ``AgentBaseline`` cloning and SHA-256 keyed common
@@ -62,7 +62,7 @@ PINNED_RK1_GOLDEN_SHA256 = "a3049d60caa8973127fdbf31b5ffb0cf820fdca195a966588b1a
 PINNED_RK1_COMPARABLE_SHA256 = "7ee365b8922bfadafd276b410ec8badb842ef92b5ac4f115c1430e49a0e11375"
 REGISTERED_PROTOCOL_PATH = REPO / "docs" / "proposals" / "registered" / "eisv-s-validation-v1.md"
 
-# Seven post-d2b3fac3d default-ON switches (SN1, HU1, SD1, SH1) pinned to "0"
+# Eight post-d2b3fac3d default-ON switches (SN1, HU1, SD1, SH1, CI1) pinned to "0"
 # to reconstruct exact RK1 behavior in both arms (§3).
 RK1_RECONSTRUCTION_FLAGS: Dict[str, str] = {
     "UNITARES_NEUTRALIZE_SENSOR_SELF_LOOPS": "0",
@@ -72,7 +72,16 @@ RK1_RECONSTRUCTION_FLAGS: Dict[str, str] = {
     "UNITARES_DROP_CONTINUITY_E_BLEND": "0",
     "UNITARES_DROP_UNIQUE_TOOLS_I_BLEND": "0",
     "UNITARES_ACTOR_WORK_TOOL_STATS": "0",
+    # Amendment 2026-12-24 (protocol, "Amendment 2026-12-24"): an eighth
+    # post-d2b3fac3d default-ON switch (CI1). It is read in src/confidence.py
+    # and applied in src/governance_monitor.py, outside S_PATH_SOURCE_FILES.
+    "UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT": "0",
 }
+# Reconstruction flags that are not read in S_PATH_SOURCE_FILES, so the S-path
+# env-flag inventory does not expect to find them there.
+RK1_FLAGS_OUTSIDE_S_PATH: frozenset[str] = frozenset({
+    "UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT",
+})
 
 S_PATH_SOURCE_FILES: Tuple[str, ...] = (
     "src/behavioral_sensor.py",
@@ -81,7 +90,9 @@ S_PATH_SOURCE_FILES: Tuple[str, ...] = (
     "src/monitor_regime.py",
     "src/dual_log/continuity.py",
 )
-S_PATH_ALLOWED_ENV_FLAGS: frozenset[str] = frozenset(RK1_RECONSTRUCTION_FLAGS) | {
+S_PATH_ALLOWED_ENV_FLAGS: frozenset[str] = (
+    frozenset(RK1_RECONSTRUCTION_FLAGS) - RK1_FLAGS_OUTSIDE_S_PATH
+) | {
     "UNITARES_OUTCOME_PROVENANCE_FILTER",
 }
 
@@ -450,7 +461,7 @@ def generate_step_input(
 
 def build_rk1_subprocess_env(base_environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     """Return a clean environment with all ``UNITARES_*``/``GOVERNANCE_*`` vars stripped
-    and the seven post-``d2b3fac3d`` switches pinned to ``"0"``."""
+    and the eight post-``d2b3fac3d`` switches pinned to ``"0"``."""
     from tests.eisv_preservation_driver import strip_config_env
 
     env = strip_config_env(dict(os.environ if base_environ is None else base_environ))
@@ -479,9 +490,11 @@ def assert_rk1_configuration(*, ablate_regime: bool) -> None:
     from governance_core.ethical_drift import EthicalDriftVector
     import src.behavioral_sensor as bs
     import src.eisv_instrument as inst
+    from src.confidence import confidence_statement_inert_enabled
 
     inst.reset_caches()
     checks = {
+        "confidence_statement_inert_enabled": confidence_statement_inert_enabled(),
         "neutralize_sensor_self_loops_enabled": bs.neutralize_sensor_self_loops_enabled(),
         "per_agent_i_calibration_enabled": bs.per_agent_i_calibration_enabled(),
         "hold_unread_axes_enabled": bs.hold_unread_axes_enabled(),
@@ -1950,6 +1963,7 @@ HARNESS_REL_PATH = Path("scripts/analysis/eisv_s_validation_v1.py")
 ESTIMATOR_DEPENDENCY_REL_PATHS: Tuple[Path, ...] = (
     Path("src/behavioral_sensor.py"),
     Path("src/behavioral_state.py"),
+    Path("src/confidence.py"),
     Path("src/governance_monitor.py"),
     Path("src/monitor_drift.py"),
     Path("src/monitor_regime.py"),

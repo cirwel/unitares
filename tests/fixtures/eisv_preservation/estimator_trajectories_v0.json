@@ -4,7 +4,7 @@
   "numpy": "2.4.0",
   "platform": "Darwin",
   "python": "3.14.8",
-  "recorded_from_commit": "7e7fe6e64581be952a04085b4da6f890bcbdb53d",
+  "recorded_from_commit": "99523b708338b56e36cdb7271c736508c4489da9",
   "working_tree_dirty": false
  },
  "schema": "unitares.eisv_preservation.estimator_trajectories.v0",
@@ -22,7 +22,7 @@
      "update_count": 1
     },
     "coherence": 0.49598972,
-    "confidence_source": "external",
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.5036,
      "I_input": 0.65184398,
@@ -39,18 +39,18 @@
     "verdict": "safe"
    },
    {
-    "E": 0.71769227,
-    "I": 0.79363983,
-    "S": 0.29196112,
-    "V": -0.01431988,
+    "E": 0.71768245,
+    "I": 0.7936402,
+    "S": 0.29193611,
+    "V": -0.01432034,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral",
      "update_count": 2
     },
-    "coherence": 0.49284055,
-    "confidence_source": "external",
+    "coherence": 0.49284032,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -58,18 +58,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.11345442,
+    "phi": 0.11382647,
     "regime": "CONVERGENCE",
-    "risk_score": 0.28327279,
+    "risk_score": 0.28308676,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.35148578,
-     "improvement": -0.00332977,
-     "norm_delta": 0.00332977,
+     "current_norm": 0.35044722,
+     "improvement": -0.00229121,
+     "norm_delta": 0.00229121,
      "prev_norm": 0.34815602,
      "prev_verdict": "proceed",
-     "quality": 0.49167635
+     "quality": 0.49427224
     },
     "verdict": "safe"
    },
@@ -84,8 +84,8 @@
      "obs_source": "behavioral",
      "update_count": 3
     },
-    "coherence": 0.49039761,
-    "confidence_source": "external",
+    "coherence": 0.49039628,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -93,18 +93,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.12008007,
+    "phi": 0.12125957,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.36076252,
-     "improvement": -0.00927674,
-     "norm_delta": 0.00927674,
-     "prev_norm": 0.35148578,
+     "current_norm": 0.35756259,
+     "improvement": -0.00711537,
+     "norm_delta": 0.00711537,
+     "prev_norm": 0.35044722,
      "prev_verdict": "proceed",
-     "quality": 0.47682477
+     "quality": 0.48221909
     },
     "verdict": "safe"
    },
@@ -119,8 +119,8 @@
      "obs_source": "behavioral",
      "update_count": 4
     },
-    "coherence": 0.48853391,
-    "confidence_source": "external",
+    "coherence": 0.48852972,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -128,18 +128,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.12358849,
+    "phi": 0.12578879,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.37421334,
-     "improvement": -0.01345082,
-     "norm_delta": 0.01345082,
-     "prev_norm": 0.36076252,
+     "current_norm": 0.36847583,
+     "improvement": -0.01091324,
+     "norm_delta": 0.01091324,
+     "prev_norm": 0.35756259,
      "prev_verdict": "proceed",
-     "quality": 0.46642355
+     "quality": 0.47274395
     },
     "verdict": "safe"
    },
@@ -154,8 +154,8 @@
      "obs_source": "behavioral",
      "update_count": 5
     },
-    "coherence": 0.48714542,
-    "confidence_source": "external",
+    "coherence": 0.48713589,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -163,18 +163,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.12422304,
+    "phi": 0.12743051,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.39126743,
-     "improvement": -0.01705409,
-     "norm_delta": 0.01705409,
-     "prev_norm": 0.37421334,
+     "current_norm": 0.38330288,
+     "improvement": -0.01482705,
+     "norm_delta": 0.01482705,
+     "prev_norm": 0.36847583,
      "prev_verdict": "proceed",
-     "quality": 0.45746782
+     "quality": 0.46300014
     },
     "verdict": "safe"
    },
@@ -189,8 +189,8 @@
      "obs_source": "behavioral",
      "update_count": 6
     },
-    "coherence": 0.4861442,
-    "confidence_source": "external",
+    "coherence": 0.48612644,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -198,18 +198,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.12301574,
+    "phi": 0.12631555,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.41128738,
-     "improvement": -0.02001995,
-     "norm_delta": 0.02001995,
-     "prev_norm": 0.39126743,
+     "current_norm": 0.40166046,
+     "improvement": -0.01835759,
+     "norm_delta": 0.01835759,
+     "prev_norm": 0.38330288,
      "prev_verdict": "proceed",
-     "quality": 0.45011663
+     "quality": 0.45423448
     },
     "verdict": "safe"
    },
@@ -224,8 +224,8 @@
      "obs_source": "behavioral",
      "update_count": 7
     },
-    "coherence": 0.48545625,
-    "confidence_source": "external",
+    "coherence": 0.48542845,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -233,18 +233,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.1297006,
+    "phi": 0.13159735,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40947135,
-     "improvement": 0.00181603,
-     "norm_delta": -0.00181603,
-     "prev_norm": 0.41128738,
+     "current_norm": 0.40165234,
+     "improvement": 8.13e-06,
+     "norm_delta": -8.13e-06,
+     "prev_norm": 0.40166046,
      "prev_verdict": "proceed",
-     "quality": 0.50453994
+     "quality": 0.50002031
     },
     "verdict": "safe"
    },
@@ -259,8 +259,8 @@
      "obs_source": "behavioral",
      "update_count": 8
     },
-    "coherence": 0.48501369,
-    "confidence_source": "external",
+    "coherence": 0.48497564,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -268,18 +268,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.13548229,
+    "phi": 0.13618671,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40798691,
-     "improvement": 0.00148444,
-     "norm_delta": -0.00148444,
-     "prev_norm": 0.40947135,
+     "current_norm": 0.40162983,
+     "improvement": 2.251e-05,
+     "norm_delta": -2.251e-05,
+     "prev_norm": 0.40165234,
      "prev_verdict": "proceed",
-     "quality": 0.50371103
+     "quality": 0.50005627
     },
     "verdict": "safe"
    },
@@ -294,8 +294,8 @@
      "obs_source": "behavioral",
      "update_count": 9
     },
-    "coherence": 0.48476083,
-    "confidence_source": "external",
+    "coherence": 0.48471332,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -303,18 +303,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.14048928,
+    "phi": 0.14016865,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40677449,
-     "improvement": 0.00121243,
-     "norm_delta": -0.00121243,
-     "prev_norm": 0.40798691,
+     "current_norm": 0.40161771,
+     "improvement": 1.212e-05,
+     "norm_delta": -1.212e-05,
+     "prev_norm": 0.40162983,
      "prev_verdict": "proceed",
-     "quality": 0.50303103
+     "quality": 0.50003031
     },
     "verdict": "safe"
    },
@@ -329,8 +329,8 @@
      "obs_source": "behavioral",
      "update_count": 10
     },
-    "coherence": 0.48465219,
-    "confidence_source": "external",
+    "coherence": 0.48459658,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -338,18 +338,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.14482914,
+    "phi": 0.14362826,
     "regime": "CONVERGENCE",
-    "risk_score": 0.0,
+    "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40578524,
-     "improvement": 0.00098924,
-     "norm_delta": -0.00098924,
-     "prev_norm": 0.40677449,
+     "current_norm": 0.40160327,
+     "improvement": 1.443e-05,
+     "norm_delta": -1.443e-05,
+     "prev_norm": 0.40161771,
      "prev_verdict": "proceed",
-     "quality": 0.50247309
+     "quality": 0.50003608
     },
     "verdict": "safe"
    },
@@ -364,8 +364,8 @@
      "obs_source": "behavioral",
      "update_count": 11
     },
-    "coherence": 0.48465097,
-    "confidence_source": "external",
+    "coherence": 0.48458865,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -373,18 +373,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.14665591,
+    "phi": 0.14663226,
     "regime": "CONVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40497903,
-     "improvement": 0.00080621,
-     "norm_delta": -0.00080621,
-     "prev_norm": 0.40578524,
+     "current_norm": 0.40158835,
+     "improvement": 1.492e-05,
+     "norm_delta": -1.492e-05,
+     "prev_norm": 0.40160327,
      "prev_verdict": "proceed",
-     "quality": 0.50201552
+     "quality": 0.50003731
     },
     "verdict": "safe"
    },
@@ -399,8 +399,8 @@
      "obs_source": "behavioral",
      "update_count": 12
     },
-    "coherence": 0.48472798,
-    "confidence_source": "external",
+    "coherence": 0.48465963,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -408,18 +408,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.14821299,
+    "phi": 0.14923717,
     "regime": "CONVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40432277,
-     "improvement": 0.00065626,
-     "norm_delta": -0.00065626,
-     "prev_norm": 0.40497903,
+     "current_norm": 0.40157416,
+     "improvement": 1.42e-05,
+     "norm_delta": -1.42e-05,
+     "prev_norm": 0.40158835,
      "prev_verdict": "proceed",
-     "quality": 0.50164063
+     "quality": 0.50003549
     },
     "verdict": "safe"
    },
@@ -434,8 +434,8 @@
      "obs_source": "behavioral",
      "update_count": 13
     },
-    "coherence": 0.48485952,
-    "confidence_source": "external",
+    "coherence": 0.48478533,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -443,18 +443,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.14953049,
+    "phi": 0.15149095,
     "regime": "CONVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40378921,
-     "improvement": 0.00053356,
-     "norm_delta": -0.00053356,
-     "prev_norm": 0.40432277,
+     "current_norm": 0.40156141,
+     "improvement": 1.275e-05,
+     "norm_delta": -1.275e-05,
+     "prev_norm": 0.40157416,
      "prev_verdict": "proceed",
-     "quality": 0.50133389
+     "quality": 0.50003187
     },
     "verdict": "safe"
    },
@@ -469,8 +469,8 @@
      "obs_source": "behavioral",
      "update_count": 14
     },
-    "coherence": 0.48502635,
-    "confidence_source": "external",
+    "coherence": 0.48494634,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -478,18 +478,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15063421,
+    "phi": 0.15343449,
     "regime": "DIVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40335591,
-     "improvement": 0.00043331,
-     "norm_delta": -0.00043331,
-     "prev_norm": 0.40378921,
+     "current_norm": 0.40155045,
+     "improvement": 1.095e-05,
+     "norm_delta": -1.095e-05,
+     "prev_norm": 0.40156141,
      "prev_verdict": "proceed",
-     "quality": 0.50108327
+     "quality": 0.50002739
     },
     "verdict": "safe"
    },
@@ -504,8 +504,8 @@
      "obs_source": "behavioral",
      "update_count": 15
     },
-    "coherence": 0.48521299,
-    "confidence_source": "external",
+    "coherence": 0.48512719,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -513,18 +513,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15154631,
+    "phi": 0.15510267,
     "regime": "DIVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40300439,
-     "improvement": 0.00035152,
-     "norm_delta": -0.00035152,
-     "prev_norm": 0.40335591,
+     "current_norm": 0.40154137,
+     "improvement": 9.08e-06,
+     "norm_delta": -9.08e-06,
+     "prev_norm": 0.40155045,
      "prev_verdict": "proceed",
-     "quality": 0.50087879
+     "quality": 0.50002271
     },
     "verdict": "safe"
    },
@@ -539,8 +539,8 @@
      "obs_source": "behavioral",
      "update_count": 16
     },
-    "coherence": 0.48540716,
-    "confidence_source": "external",
+    "coherence": 0.48531573,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -548,18 +548,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15172061,
+    "phi": 0.15652536,
     "regime": "DIVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.4027195,
-     "improvement": 0.00028489,
-     "norm_delta": -0.00028489,
-     "prev_norm": 0.40300439,
+     "current_norm": 0.40153406,
+     "improvement": 7.31e-06,
+     "norm_delta": -7.31e-06,
+     "prev_norm": 0.40154137,
      "prev_verdict": "proceed",
-     "quality": 0.50071222
+     "quality": 0.50001827
     },
     "verdict": "safe"
    },
@@ -574,8 +574,8 @@
      "obs_source": "behavioral",
      "update_count": 17
     },
-    "coherence": 0.4855994,
-    "confidence_source": "external",
+    "coherence": 0.48550246,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -583,18 +583,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15180509,
+    "phi": 0.1577282,
     "regime": "DIVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40248881,
-     "improvement": 0.0002307,
-     "norm_delta": -0.0002307,
-     "prev_norm": 0.4027195,
+     "current_norm": 0.40152835,
+     "improvement": 5.72e-06,
+     "norm_delta": -5.72e-06,
+     "prev_norm": 0.40153406,
      "prev_verdict": "proceed",
-     "quality": 0.50057674
+     "quality": 0.5000143
     },
     "verdict": "safe"
    },
@@ -609,8 +609,8 @@
      "obs_source": "behavioral",
      "update_count": 18
     },
-    "coherence": 0.48578235,
-    "confidence_source": "external",
+    "coherence": 0.48568014,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -618,18 +618,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15180451,
+    "phi": 0.15873329,
     "regime": "DIVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40230212,
-     "improvement": 0.00018669,
-     "norm_delta": -0.00018669,
-     "prev_norm": 0.40248881,
+     "current_norm": 0.40152398,
+     "improvement": 4.36e-06,
+     "norm_delta": -4.36e-06,
+     "prev_norm": 0.40152835,
      "prev_verdict": "proceed",
-     "quality": 0.50046671
+     "quality": 0.50001091
     },
     "verdict": "safe"
    },
@@ -644,8 +644,8 @@
      "obs_source": "behavioral",
      "update_count": 19
     },
-    "coherence": 0.48595035,
-    "confidence_source": "external",
+    "coherence": 0.48584334,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -653,18 +653,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15172329,
+    "phi": 0.15955969,
     "regime": "DIVERGENCE",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40215113,
-     "improvement": 0.00015099,
-     "norm_delta": -0.00015099,
-     "prev_norm": 0.40230212,
+     "current_norm": 0.40152073,
+     "improvement": 3.25e-06,
+     "norm_delta": -3.25e-06,
+     "prev_norm": 0.40152398,
      "prev_verdict": "proceed",
-     "quality": 0.50037748
+     "quality": 0.50000813
     },
     "verdict": "safe"
    },
@@ -679,8 +679,8 @@
      "obs_source": "behavioral",
      "update_count": 20
     },
-    "coherence": 0.48609918,
-    "confidence_source": "external",
+    "coherence": 0.48598809,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -688,18 +688,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15156554,
+    "phi": 0.16022395,
     "regime": "DIVERGENCE",
-    "risk_score": 0.1499,
+    "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40202906,
-     "improvement": 0.00012207,
-     "norm_delta": -0.00012207,
-     "prev_norm": 0.40215113,
+     "current_norm": 0.40151836,
+     "improvement": 2.37e-06,
+     "norm_delta": -2.37e-06,
+     "prev_norm": 0.40152073,
      "prev_verdict": "proceed",
-     "quality": 0.50030518
+     "quality": 0.50000593
     },
     "verdict": "safe"
    },
@@ -714,8 +714,8 @@
      "obs_source": "behavioral",
      "update_count": 21
     },
-    "coherence": 0.48622573,
-    "confidence_source": "external",
+    "coherence": 0.48611161,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -723,18 +723,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.1520634,
+    "phi": 0.16074044,
     "regime": "DIVERGENCE",
-    "risk_score": 0.15,
+    "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40193038,
-     "improvement": 9.867e-05,
-     "norm_delta": -9.867e-05,
-     "prev_norm": 0.40202906,
+     "current_norm": 0.40151667,
+     "improvement": 1.69e-06,
+     "norm_delta": -1.69e-06,
+     "prev_norm": 0.40151836,
      "prev_verdict": "proceed",
-     "quality": 0.50024668
+     "quality": 0.50000422
     },
     "verdict": "safe"
    },
@@ -749,8 +749,8 @@
      "obs_source": "behavioral",
      "update_count": 22
     },
-    "coherence": 0.48632767,
-    "confidence_source": "external",
+    "coherence": 0.48621209,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -758,18 +758,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.1524073,
+    "phi": 0.16112173,
     "regime": "DIVERGENCE",
-    "risk_score": 0.15,
+    "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40185064,
-     "improvement": 7.975e-05,
-     "norm_delta": -7.975e-05,
-     "prev_norm": 0.40193038,
+     "current_norm": 0.40151549,
+     "improvement": 1.18e-06,
+     "norm_delta": -1.18e-06,
+     "prev_norm": 0.40151667,
      "prev_verdict": "proceed",
-     "quality": 0.50019937
+     "quality": 0.50000294
     },
     "verdict": "safe"
    },
@@ -784,8 +784,8 @@
      "obs_source": "behavioral",
      "update_count": 23
     },
-    "coherence": 0.48640358,
-    "confidence_source": "external",
+    "coherence": 0.48628843,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -793,18 +793,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15261263,
+    "phi": 0.16137886,
     "regime": "DIVERGENCE",
-    "risk_score": 0.15,
+    "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40178619,
-     "improvement": 6.445e-05,
-     "norm_delta": -6.445e-05,
-     "prev_norm": 0.40185064,
+     "current_norm": 0.40151469,
+     "improvement": 8e-07,
+     "norm_delta": -8e-07,
+     "prev_norm": 0.40151549,
      "prev_verdict": "proceed",
-     "quality": 0.50016113
+     "quality": 0.50000201
     },
     "verdict": "safe"
    },
@@ -819,8 +819,8 @@
      "obs_source": "behavioral",
      "update_count": 24
     },
-    "coherence": 0.48645282,
-    "confidence_source": "external",
+    "coherence": 0.48634017,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -828,18 +828,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15269268,
+    "phi": 0.16152151,
     "regime": "DIVERGENCE",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40173409,
-     "improvement": 5.21e-05,
-     "norm_delta": -5.21e-05,
-     "prev_norm": 0.40178619,
+     "current_norm": 0.40151415,
+     "improvement": 5.4e-07,
+     "norm_delta": -5.4e-07,
+     "prev_norm": 0.40151469,
      "prev_verdict": "proceed",
-     "quality": 0.50013024
+     "quality": 0.50000134
     },
     "verdict": "safe"
    },
@@ -854,8 +854,8 @@
      "obs_source": "behavioral",
      "update_count": 25
     },
-    "coherence": 0.48647536,
-    "confidence_source": "external",
+    "coherence": 0.48636727,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -863,18 +863,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.1526589,
+    "phi": 0.1615583,
     "regime": "DIVERGENCE",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40169197,
-     "improvement": 4.212e-05,
-     "norm_delta": -4.212e-05,
-     "prev_norm": 0.40173409,
+     "current_norm": 0.4015138,
+     "improvement": 3.5e-07,
+     "norm_delta": -3.5e-07,
+     "prev_norm": 0.40151415,
      "prev_verdict": "proceed",
-     "quality": 0.5001053
+     "quality": 0.50000087
     },
     "verdict": "safe"
    },
@@ -889,8 +889,8 @@
      "obs_source": "behavioral",
      "update_count": 26
     },
-    "coherence": 0.48647161,
-    "confidence_source": "external",
+    "coherence": 0.48637015,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -898,18 +898,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15323753,
+    "phi": 0.16149695,
     "regime": "DIVERGENCE",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40165791,
-     "improvement": 3.406e-05,
-     "norm_delta": -3.406e-05,
-     "prev_norm": 0.40169197,
+     "current_norm": 0.40151358,
+     "improvement": 2.2e-07,
+     "norm_delta": -2.2e-07,
+     "prev_norm": 0.4015138,
      "prev_verdict": "proceed",
-     "quality": 0.50008514
+     "quality": 0.50000055
     },
     "verdict": "safe"
    },
@@ -924,8 +924,8 @@
      "obs_source": "behavioral",
      "update_count": 27
     },
-    "coherence": 0.48644214,
-    "confidence_source": "external",
+    "coherence": 0.48634947,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -933,18 +933,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15363798,
+    "phi": 0.16134436,
     "regime": "DIVERGENCE",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40163037,
-     "improvement": 2.754e-05,
-     "norm_delta": -2.754e-05,
-     "prev_norm": 0.40165791,
+     "current_norm": 0.40151345,
+     "improvement": 1.3e-07,
+     "norm_delta": -1.3e-07,
+     "prev_norm": 0.40151358,
      "prev_verdict": "proceed",
-     "quality": 0.50006885
+     "quality": 0.50000033
     },
     "verdict": "safe"
    },
@@ -959,8 +959,8 @@
      "obs_source": "behavioral",
      "update_count": 28
     },
-    "coherence": 0.48638781,
-    "confidence_source": "external",
+    "coherence": 0.48630606,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -968,18 +968,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.1538798,
+    "phi": 0.16110676,
     "regime": "DIVERGENCE",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.4016081,
-     "improvement": 2.227e-05,
-     "norm_delta": -2.227e-05,
-     "prev_norm": 0.40163037,
+     "current_norm": 0.40151337,
+     "improvement": 7e-08,
+     "norm_delta": -7e-08,
+     "prev_norm": 0.40151345,
      "prev_verdict": "proceed",
-     "quality": 0.50005568
+     "quality": 0.50000018
     },
     "verdict": "safe"
    },
@@ -994,8 +994,8 @@
      "obs_source": "behavioral",
      "update_count": 29
     },
-    "coherence": 0.48630982,
-    "confidence_source": "external",
+    "coherence": 0.48624089,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -1003,18 +1003,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15397975,
+    "phi": 0.16078975,
     "regime": "DIVERGENCE",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40159009,
-     "improvement": 1.801e-05,
-     "norm_delta": -1.801e-05,
-     "prev_norm": 0.4016081,
+     "current_norm": 0.40151335,
+     "improvement": 3e-08,
+     "norm_delta": -3e-08,
+     "prev_norm": 0.40151337,
      "prev_verdict": "proceed",
-     "quality": 0.50004502
+     "quality": 0.50000007
     },
     "verdict": "safe"
    },
@@ -1029,8 +1029,8 @@
      "obs_source": "behavioral",
      "update_count": 30
     },
-    "coherence": 0.48620951,
-    "confidence_source": "external",
+    "coherence": 0.48615499,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -1038,18 +1038,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.15395227,
+    "phi": 0.16039839,
     "regime": "DIVERGENCE",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40157554,
-     "improvement": 1.455e-05,
-     "norm_delta": -1.455e-05,
-     "prev_norm": 0.40159009,
+     "current_norm": 0.40151336,
+     "improvement": -1e-08,
+     "norm_delta": 1e-08,
+     "prev_norm": 0.40151335,
      "prev_verdict": "proceed",
-     "quality": 0.50003638
+     "quality": 0.49999998
     },
     "verdict": "safe"
    }
@@ -1067,7 +1067,7 @@
      "update_count": 1
     },
     "coherence": 0.49719032,
-    "confidence_source": "external",
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.5018,
      "I_input": 0.61519711,
@@ -1084,18 +1084,18 @@
     "verdict": "safe"
    },
    {
-    "E": 0.71333351,
-    "I": 0.79835484,
-    "S": 0.3113523,
-    "V": -0.01052686,
+    "E": 0.71333046,
+    "I": 0.79835492,
+    "S": 0.31134459,
+    "V": -0.01052695,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "continuity_fallback",
      "update_count": 2
     },
-    "coherence": 0.49473676,
-    "confidence_source": "external",
+    "coherence": 0.49473672,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1103,34 +1103,34 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.0926058,
+    "phi": 0.09277013,
     "regime": "CONVERGENCE",
-    "risk_score": 0.2936971,
+    "risk_score": 0.29361494,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.38729521,
-     "improvement": -0.00249232,
-     "norm_delta": 0.00249232,
+     "current_norm": 0.3868767,
+     "improvement": -0.00207381,
+     "norm_delta": 0.00207381,
      "prev_norm": 0.38480289,
      "prev_verdict": "proceed",
-     "quality": 0.49376952
+     "quality": 0.49481566
     },
     "verdict": "safe"
    },
    {
-    "E": 0.71947482,
-    "I": 0.79782641,
-    "S": 0.29691353,
-    "V": -0.01478982,
+    "E": 0.71946255,
+    "I": 0.79782686,
+    "S": 0.29688229,
+    "V": -0.01479038,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "continuity_fallback",
      "update_count": 3
     },
-    "coherence": 0.49260563,
-    "confidence_source": "external",
+    "coherence": 0.49260535,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1138,34 +1138,34 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.09769658,
+    "phi": 0.09821616,
     "regime": "CONVERGENCE",
-    "risk_score": 0.34189464,
+    "risk_score": 0.34166366,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.39446763,
-     "improvement": -0.00717242,
-     "norm_delta": 0.00717242,
-     "prev_norm": 0.38729521,
+     "current_norm": 0.39317227,
+     "improvement": -0.00629557,
+     "norm_delta": 0.00629557,
+     "prev_norm": 0.3868767,
      "prev_verdict": "proceed",
-     "quality": 0.48207663
+     "quality": 0.48426628
     },
     "verdict": "safe"
    },
    {
-    "E": 0.72534101,
-    "I": 0.79746642,
-    "S": 0.28408191,
-    "V": -0.0184678,
+    "E": 0.72531247,
+    "I": 0.79746786,
+    "S": 0.28400869,
+    "V": -0.01846959,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral_sensor",
      "update_count": 4
     },
-    "coherence": 0.49076715,
-    "confidence_source": "external",
+    "coherence": 0.49076625,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1173,34 +1173,34 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.10060255,
+    "phi": 0.1015693,
     "regime": "CONVERGENCE",
-    "risk_score": 0.33517029,
+    "risk_score": 0.3347388,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40552758,
-     "improvement": -0.01105994,
-     "norm_delta": 0.01105994,
-     "prev_norm": 0.39446763,
+     "current_norm": 0.40319157,
+     "improvement": -0.0100193,
+     "norm_delta": 0.0100193,
+     "prev_norm": 0.39317227,
      "prev_verdict": "proceed",
-     "quality": 0.47237829
+     "quality": 0.47497269
     },
     "verdict": "safe"
    },
    {
-    "E": 0.73097939,
-    "I": 0.79725494,
-    "S": 0.27277697,
-    "V": -0.02161328,
+    "E": 0.73092864,
+    "I": 0.79725827,
+    "S": 0.27264566,
+    "V": -0.02161746,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral_sensor",
      "update_count": 5
     },
-    "coherence": 0.48919504,
-    "confidence_source": "external",
+    "coherence": 0.48919295,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1208,18 +1208,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.10138132,
+    "phi": 0.10278895,
     "regime": "CONVERGENCE",
-    "risk_score": 0.3299099,
+    "risk_score": 0.32927885,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42009694,
-     "improvement": -0.01456936,
-     "norm_delta": 0.01456936,
-     "prev_norm": 0.40552758,
+     "current_norm": 0.41682838,
+     "improvement": -0.01363681,
+     "norm_delta": 0.01363681,
+     "prev_norm": 0.40319157,
      "prev_verdict": "proceed",
-     "quality": 0.46364089
+     "quality": 0.46596071
     },
     "verdict": "safe"
    },
@@ -1234,8 +1234,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 6
     },
-    "coherence": 0.48786442,
-    "confidence_source": "external",
+    "coherence": 0.48786044,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1243,18 +1243,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.10070654,
+    "phi": 0.10188195,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.43775993,
-     "improvement": -0.01766299,
-     "norm_delta": 0.01766299,
-     "prev_norm": 0.42009694,
+     "current_norm": 0.43377685,
+     "improvement": -0.01694848,
+     "norm_delta": 0.01694848,
+     "prev_norm": 0.41682838,
      "prev_verdict": "proceed",
-     "quality": 0.45595697
+     "quality": 0.45772995
     },
     "verdict": "safe"
    },
@@ -1269,8 +1269,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 7
     },
-    "coherence": 0.48675302,
-    "confidence_source": "external",
+    "coherence": 0.48674669,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1278,18 +1278,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.10754018,
+    "phi": 0.10781958,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.43701212,
-     "improvement": 0.00074781,
-     "norm_delta": -0.00074781,
-     "prev_norm": 0.43775993,
+     "current_norm": 0.4337828,
+     "improvement": -5.94e-06,
+     "norm_delta": 5.94e-06,
+     "prev_norm": 0.43377685,
      "prev_verdict": "proceed",
-     "quality": 0.50186951
+     "quality": 0.49998514
     },
     "verdict": "safe"
    },
@@ -1304,8 +1304,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 8
     },
-    "coherence": 0.48583746,
-    "confidence_source": "external",
+    "coherence": 0.48582865,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1313,18 +1313,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.11395185,
+    "phi": 0.11342898,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.43640204,
-     "improvement": 0.00061007,
-     "norm_delta": -0.00061007,
-     "prev_norm": 0.43701212,
+     "current_norm": 0.43378474,
+     "improvement": -1.94e-06,
+     "norm_delta": 1.94e-06,
+     "prev_norm": 0.4337828,
      "prev_verdict": "proceed",
-     "quality": 0.50152518
+     "quality": 0.49999515
     },
     "verdict": "safe"
    },
@@ -1339,8 +1339,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 9
     },
-    "coherence": 0.48509653,
-    "confidence_source": "external",
+    "coherence": 0.4850854,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1348,18 +1348,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.11998353,
+    "phi": 0.11874244,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.43590353,
-     "improvement": 0.00049852,
-     "norm_delta": -0.00049852,
-     "prev_norm": 0.43640204,
+     "current_norm": 0.43377299,
+     "improvement": 1.175e-05,
+     "norm_delta": -1.175e-05,
+     "prev_norm": 0.43378474,
      "prev_verdict": "proceed",
-     "quality": 0.50124629
+     "quality": 0.50002937
     },
     "verdict": "safe"
    },
@@ -1374,8 +1374,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 10
     },
-    "coherence": 0.48451105,
-    "confidence_source": "external",
+    "coherence": 0.48449789,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -1383,18 +1383,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.12567198,
+    "phi": 0.12377583,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.43549562,
-     "improvement": 0.00040791,
-     "norm_delta": -0.00040791,
-     "prev_norm": 0.43590353,
+     "current_norm": 0.43376913,
+     "improvement": 3.86e-06,
+     "norm_delta": -3.86e-06,
+     "prev_norm": 0.43377299,
      "prev_verdict": "proceed",
-     "quality": 0.50101977
+     "quality": 0.50000965
     },
     "verdict": "safe"
    },
@@ -1409,8 +1409,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 11
     },
-    "coherence": 0.48406289,
-    "confidence_source": "external",
+    "coherence": 0.48404801,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1418,18 +1418,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.1324773,
+    "phi": 0.13149555,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42818721,
-     "improvement": 0.00730841,
-     "norm_delta": -0.00730841,
-     "prev_norm": 0.43549562,
+     "current_norm": 0.42676539,
+     "improvement": 0.00700374,
+     "norm_delta": -0.00700374,
+     "prev_norm": 0.43376913,
      "prev_verdict": "proceed",
-     "quality": 0.51826291
+     "quality": 0.51750219
     },
     "verdict": "safe"
    },
@@ -1444,8 +1444,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 12
     },
-    "coherence": 0.48373592,
-    "confidence_source": "external",
+    "coherence": 0.48371939,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1453,18 +1453,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.13608706,
+    "phi": 0.13597556,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42790888,
-     "improvement": 0.00027833,
-     "norm_delta": -0.00027833,
-     "prev_norm": 0.42818721,
+     "current_norm": 0.42675687,
+     "improvement": 8.52e-06,
+     "norm_delta": -8.52e-06,
+     "prev_norm": 0.42676539,
      "prev_verdict": "proceed",
-     "quality": 0.50069582
+     "quality": 0.50002131
     },
     "verdict": "safe"
    },
@@ -1479,8 +1479,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 13
     },
-    "coherence": 0.48351643,
-    "confidence_source": "external",
+    "coherence": 0.48349807,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1488,18 +1488,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.13952822,
+    "phi": 0.14024454,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42768067,
-     "improvement": 0.00022821,
-     "norm_delta": -0.00022821,
-     "prev_norm": 0.42790888,
+     "current_norm": 0.42674731,
+     "improvement": 9.55e-06,
+     "norm_delta": -9.55e-06,
+     "prev_norm": 0.42675687,
      "prev_verdict": "proceed",
-     "quality": 0.50057053
+     "quality": 0.50002388
     },
     "verdict": "safe"
    },
@@ -1514,8 +1514,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 14
     },
-    "coherence": 0.4833919,
-    "confidence_source": "external",
+    "coherence": 0.48337141,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1523,18 +1523,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.14281523,
+    "phi": 0.14431887,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42749354,
-     "improvement": 0.00018713,
-     "norm_delta": -0.00018713,
-     "prev_norm": 0.42768067,
+     "current_norm": 0.42673739,
+     "improvement": 9.93e-06,
+     "norm_delta": -9.93e-06,
+     "prev_norm": 0.42674731,
      "prev_verdict": "proceed",
-     "quality": 0.50046781
+     "quality": 0.50002481
     },
     "verdict": "safe"
    },
@@ -1549,8 +1549,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 15
     },
-    "coherence": 0.48335099,
-    "confidence_source": "external",
+    "coherence": 0.48332797,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1558,18 +1558,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.14596088,
+    "phi": 0.14821341,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42734016,
-     "improvement": 0.00015338,
-     "norm_delta": -0.00015338,
-     "prev_norm": 0.42749354,
+     "current_norm": 0.4267276,
+     "improvement": 9.79e-06,
+     "norm_delta": -9.79e-06,
+     "prev_norm": 0.42673739,
      "prev_verdict": "proceed",
-     "quality": 0.50038345
+     "quality": 0.50002448
     },
     "verdict": "safe"
    },
@@ -1584,8 +1584,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 16
     },
-    "coherence": 0.48338342,
-    "confidence_source": "external",
+    "coherence": 0.48335744,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1593,18 +1593,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.14854338,
+    "phi": 0.15194168,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42721454,
-     "improvement": 0.00012562,
-     "norm_delta": -0.00012562,
-     "prev_norm": 0.42734016,
+     "current_norm": 0.42671832,
+     "improvement": 9.28e-06,
+     "norm_delta": -9.28e-06,
+     "prev_norm": 0.4267276,
      "prev_verdict": "proceed",
-     "quality": 0.50031406
+     "quality": 0.50002319
     },
     "verdict": "safe"
    },
@@ -1619,8 +1619,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 17
     },
-    "coherence": 0.48347991,
-    "confidence_source": "external",
+    "coherence": 0.48345052,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1628,18 +1628,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.1510326,
+    "phi": 0.15551594,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42711177,
-     "improvement": 0.00010277,
-     "norm_delta": -0.00010277,
-     "prev_norm": 0.42721454,
+     "current_norm": 0.42670982,
+     "improvement": 8.5e-06,
+     "norm_delta": -8.5e-06,
+     "prev_norm": 0.42671832,
      "prev_verdict": "proceed",
-     "quality": 0.50025692
+     "quality": 0.50002126
     },
     "verdict": "safe"
    },
@@ -1654,8 +1654,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 18
     },
-    "coherence": 0.48363211,
-    "confidence_source": "external",
+    "coherence": 0.48359882,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1663,18 +1663,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.15343529,
+    "phi": 0.15894738,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42702784,
-     "improvement": 8.394e-05,
-     "norm_delta": -8.394e-05,
-     "prev_norm": 0.42711177,
+     "current_norm": 0.42670225,
+     "improvement": 7.56e-06,
+     "norm_delta": -7.56e-06,
+     "prev_norm": 0.42670982,
      "prev_verdict": "proceed",
-     "quality": 0.50020984
+     "quality": 0.50001891
     },
     "verdict": "safe"
    },
@@ -1689,8 +1689,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 19
     },
-    "coherence": 0.48383241,
-    "confidence_source": "external",
+    "coherence": 0.48379481,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1698,18 +1698,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.15575749,
+    "phi": 0.16224618,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42695942,
-     "improvement": 6.841e-05,
-     "norm_delta": -6.841e-05,
-     "prev_norm": 0.42702784,
+     "current_norm": 0.42669571,
+     "improvement": 6.54e-06,
+     "norm_delta": -6.54e-06,
+     "prev_norm": 0.42670225,
      "prev_verdict": "proceed",
-     "quality": 0.50017103
+     "quality": 0.50001636
     },
     "verdict": "safe"
    },
@@ -1724,8 +1724,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 20
     },
-    "coherence": 0.48407395,
-    "confidence_source": "external",
+    "coherence": 0.48403173,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1733,18 +1733,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.15800462,
+    "phi": 0.16542161,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.4269038,
-     "improvement": 5.562e-05,
-     "norm_delta": -5.562e-05,
-     "prev_norm": 0.42695942,
+     "current_norm": 0.42669021,
+     "improvement": 5.5e-06,
+     "norm_delta": -5.5e-06,
+     "prev_norm": 0.42669571,
      "prev_verdict": "proceed",
-     "quality": 0.50013905
+     "quality": 0.50001376
     },
     "verdict": "safe"
    },
@@ -1759,8 +1759,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 21
     },
-    "coherence": 0.48435055,
-    "confidence_source": "external",
+    "coherence": 0.48430353,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1768,18 +1768,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.16018157,
+    "phi": 0.16848214,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42685872,
-     "improvement": 4.508e-05,
-     "norm_delta": -4.508e-05,
-     "prev_norm": 0.4269038,
+     "current_norm": 0.42668572,
+     "improvement": 4.49e-06,
+     "norm_delta": -4.49e-06,
+     "prev_norm": 0.42669021,
      "prev_verdict": "proceed",
-     "quality": 0.50011271
+     "quality": 0.50001122
     },
     "verdict": "safe"
    },
@@ -1794,8 +1794,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 22
     },
-    "coherence": 0.48465662,
-    "confidence_source": "external",
+    "coherence": 0.48460478,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1803,18 +1803,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.16229275,
+    "phi": 0.17143546,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42682231,
-     "improvement": 3.641e-05,
-     "norm_delta": -3.641e-05,
-     "prev_norm": 0.42685872,
+     "current_norm": 0.42668218,
+     "improvement": 3.54e-06,
+     "norm_delta": -3.54e-06,
+     "prev_norm": 0.42668572,
      "prev_verdict": "proceed",
-     "quality": 0.50009103
+     "quality": 0.50000884
     },
     "verdict": "safe"
    },
@@ -1829,8 +1829,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 23
     },
-    "coherence": 0.48498719,
-    "confidence_source": "external",
+    "coherence": 0.48493065,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1838,18 +1838,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.16434215,
+    "phi": 0.17428863,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42679302,
-     "improvement": 2.929e-05,
-     "norm_delta": -2.929e-05,
-     "prev_norm": 0.42682231,
+     "current_norm": 0.42667951,
+     "improvement": 2.67e-06,
+     "norm_delta": -2.67e-06,
+     "prev_norm": 0.42668218,
      "prev_verdict": "proceed",
-     "quality": 0.50007323
+     "quality": 0.50000667
     },
     "verdict": "safe"
    },
@@ -1864,8 +1864,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 24
     },
-    "coherence": 0.48533777,
-    "confidence_source": "external",
+    "coherence": 0.48527682,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1873,18 +1873,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.16633342,
+    "phi": 0.17704807,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42676956,
-     "improvement": 2.345e-05,
-     "norm_delta": -2.345e-05,
-     "prev_norm": 0.42679302,
+     "current_norm": 0.42667762,
+     "improvement": 1.9e-06,
+     "norm_delta": -1.9e-06,
+     "prev_norm": 0.42667951,
      "prev_verdict": "proceed",
-     "quality": 0.50005863
+     "quality": 0.50000474
     },
     "verdict": "safe"
    },
@@ -1899,8 +1899,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 25
     },
-    "coherence": 0.48570436,
-    "confidence_source": "external",
+    "coherence": 0.48563949,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1908,18 +1908,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.16826983,
+    "phi": 0.17971966,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42675088,
-     "improvement": 1.868e-05,
-     "norm_delta": -1.868e-05,
-     "prev_norm": 0.42676956,
+     "current_norm": 0.42667639,
+     "improvement": 1.23e-06,
+     "norm_delta": -1.23e-06,
+     "prev_norm": 0.42667762,
      "prev_verdict": "proceed",
-     "quality": 0.5000467
+     "quality": 0.50000307
     },
     "verdict": "safe"
    },
@@ -1934,8 +1934,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 26
     },
-    "coherence": 0.48608349,
-    "confidence_source": "external",
+    "coherence": 0.48601531,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.62310211,
@@ -1943,18 +1943,18 @@
      "complexity_divergence": 0.37689789,
      "derived_complexity": 0.12310211
     },
-    "phi": 0.17015446,
+    "phi": 0.18230882,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.42673609,
-     "improvement": 1.479e-05,
-     "norm_delta": -1.479e-05,
-     "prev_norm": 0.42675088,
+     "current_norm": 0.42667573,
+     "improvement": 6.6e-07,
+     "norm_delta": -6.6e-07,
+     "prev_norm": 0.42667639,
      "prev_verdict": "proceed",
-     "quality": 0.50003698
+     "quality": 0.50000165
     },
     "verdict": "safe"
    },
@@ -1969,8 +1969,8 @@
      "obs_source": "continuity_fallback",
      "update_count": 27
     },
-    "coherence": 0.49719612,
-    "confidence_source": "external",
+    "coherence": 0.49719611,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.5018,
      "I_input": 0.61519711,
@@ -1978,7 +1978,7 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.06466705,
+    "phi": 0.06468728,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
@@ -1997,8 +1997,8 @@
      "obs_source": "continuity_fallback",
      "update_count": 28
     },
-    "coherence": 0.4947587,
-    "confidence_source": "external",
+    "coherence": 0.49475868,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -2006,18 +2006,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.07296606,
+    "phi": 0.07298316,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.43382296,
-     "improvement": 0.00013484,
-     "norm_delta": -0.00013484,
-     "prev_norm": 0.4339578,
+     "current_norm": 0.43378471,
+     "improvement": 0.00012714,
+     "norm_delta": -0.00012714,
+     "prev_norm": 0.43391185,
      "prev_verdict": "proceed",
-     "quality": 0.5003371
+     "quality": 0.50031785
     },
     "verdict": "safe"
    },
@@ -2032,8 +2032,8 @@
      "obs_source": "continuity_fallback",
      "update_count": 29
     },
-    "coherence": 0.49265165,
-    "confidence_source": "external",
+    "coherence": 0.49265161,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -2041,18 +2041,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.08068606,
+    "phi": 0.08068652,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
      "current_norm": 0.43379366,
-     "improvement": 2.931e-05,
-     "norm_delta": -2.931e-05,
-     "prev_norm": 0.43382296,
+     "improvement": -8.96e-06,
+     "norm_delta": 8.96e-06,
+     "prev_norm": 0.43378471,
      "prev_verdict": "proceed",
-     "quality": 0.50007327
+     "quality": 0.49997761
     },
     "verdict": "safe"
    },
@@ -2067,8 +2067,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 30
     },
-    "coherence": 0.49084205,
-    "confidence_source": "external",
+    "coherence": 0.490842,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -2076,18 +2076,18 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.08791775,
+    "phi": 0.08791817,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.43377211,
-     "improvement": 2.155e-05,
-     "norm_delta": -2.155e-05,
+     "current_norm": 0.4337721,
+     "improvement": 2.156e-05,
+     "norm_delta": -2.156e-05,
      "prev_norm": 0.43379366,
      "prev_verdict": "proceed",
-     "quality": 0.50005388
+     "quality": 0.5000539
     },
     "verdict": "safe"
    },
@@ -2102,8 +2102,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 31
     },
-    "coherence": 0.48929992,
-    "confidence_source": "external",
+    "coherence": 0.48929986,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -2111,7 +2111,7 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.09470623,
+    "phi": 0.09470661,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
@@ -2120,7 +2120,7 @@
      "current_norm": 0.43375453,
      "improvement": 1.757e-05,
      "norm_delta": -1.757e-05,
-     "prev_norm": 0.43377211,
+     "prev_norm": 0.4337721,
      "prev_verdict": "proceed",
      "quality": 0.50004393
     },
@@ -2137,8 +2137,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 32
     },
-    "coherence": 0.48799622,
-    "confidence_source": "external",
+    "coherence": 0.48799617,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.61519711,
@@ -2146,7 +2146,7 @@
      "complexity_divergence": 0.38480289,
      "derived_complexity": 0.11519711
     },
-    "phi": 0.10169949,
+    "phi": 0.1010896,
     "regime": "EXPLORATION",
     "risk_score": 0.15,
     "status": "healthy",
@@ -2450,7 +2450,7 @@
      "update_count": 1
     },
     "coherence": 0.4972855,
-    "confidence_source": "external",
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.5,
      "I_input": 0.1,
@@ -2467,18 +2467,18 @@
     "verdict": "high-risk"
    },
    {
-    "E": 0.72516624,
-    "I": 0.79788897,
-    "S": 0.33519731,
-    "V": -0.00979569,
+    "E": 0.72511753,
+    "I": 0.79789019,
+    "S": 0.33507398,
+    "V": -0.00979719,
     "action": "pause",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "continuity_fallback",
      "update_count": 2
     },
-    "coherence": 0.49510231,
-    "confidence_source": "external",
+    "coherence": 0.49510156,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.1,
@@ -2486,34 +2486,34 @@
      "complexity_divergence": 0.9,
      "derived_complexity": 0.0
     },
-    "phi": -0.24666104,
+    "phi": -0.24403187,
     "regime": "CONVERGENCE",
     "risk_score": 1.0,
     "status": "critical",
     "sub_action": "cirs_block",
     "trajectory_validation": {
-     "current_norm": 0.90376119,
-     "improvement": -0.00376119,
-     "norm_delta": 0.00376119,
+     "current_norm": 0.90088861,
+     "improvement": -0.00088861,
+     "norm_delta": 0.00088861,
      "prev_norm": 0.9,
      "prev_verdict": "pause",
-     "quality": 0.49059812
+     "quality": 0.49777848
     },
     "verdict": "high-risk"
    },
    {
-    "E": 0.73634129,
-    "I": 0.79683442,
-    "S": 0.33131561,
-    "V": -0.01320819,
+    "E": 0.73614086,
+    "I": 0.79684179,
+    "S": 0.33080486,
+    "V": -0.01321725,
     "action": "pause",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "continuity_fallback",
      "update_count": 3
     },
-    "coherence": 0.49339629,
-    "confidence_source": "external",
+    "coherence": 0.49339176,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.1,
@@ -2521,34 +2521,34 @@
      "complexity_divergence": 0.9,
      "derived_complexity": 0.0
     },
-    "phi": -0.24959563,
+    "phi": -0.2410517,
     "regime": "CONVERGENCE",
     "risk_score": 1.0,
     "status": "critical",
     "sub_action": "cirs_block",
     "trajectory_validation": {
-     "current_norm": 0.91282155,
-     "improvement": -0.00906036,
-     "norm_delta": 0.00906036,
-     "prev_norm": 0.90376119,
+     "current_norm": 0.90358395,
+     "improvement": -0.00269534,
+     "norm_delta": 0.00269534,
+     "prev_norm": 0.90088861,
      "prev_verdict": "pause",
-     "quality": 0.47736459
+     "quality": 0.49326207
     },
     "verdict": "high-risk"
    },
    {
-    "E": 0.74675045,
-    "I": 0.79579447,
-    "S": 0.32833903,
-    "V": -0.01576179,
+    "E": 0.74628729,
+    "I": 0.79581794,
+    "S": 0.32714905,
+    "V": -0.0157909,
     "action": "pause",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral_sensor",
      "update_count": 4
     },
-    "coherence": 0.49211976,
-    "confidence_source": "external",
+    "coherence": 0.4921052,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.1,
@@ -2556,34 +2556,34 @@
      "complexity_divergence": 0.9,
      "derived_complexity": 0.0
     },
-    "phi": -0.25560254,
+    "phi": -0.23994329,
     "regime": "CONVERGENCE",
     "risk_score": 1.0,
     "status": "critical",
     "sub_action": "cirs_block",
     "trajectory_validation": {
-     "current_norm": 0.92468869,
-     "improvement": -0.01186714,
-     "norm_delta": 0.01186714,
-     "prev_norm": 0.91282155,
+     "current_norm": 0.90799332,
+     "improvement": -0.00440937,
+     "norm_delta": 0.00440937,
+     "prev_norm": 0.90358395,
      "prev_verdict": "pause",
-     "quality": 0.47036691
+     "quality": 0.48897837
     },
     "verdict": "high-risk"
    },
    {
-    "E": 0.75647528,
-    "I": 0.79477509,
-    "S": 0.32624472,
-    "V": -0.01754181,
+    "E": 0.75565615,
+    "I": 0.79482921,
+    "S": 0.32411982,
+    "V": -0.01760955,
     "action": "pause",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral_sensor",
      "update_count": 5
     },
-    "coherence": 0.49122999,
-    "confidence_source": "external",
+    "coherence": 0.49119614,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.1,
@@ -2591,18 +2591,18 @@
      "complexity_divergence": 0.9,
      "derived_complexity": 0.0
     },
-    "phi": -0.2634236,
+    "phi": -0.24074308,
     "regime": "CONVERGENCE",
     "risk_score": 1.0,
     "status": "critical",
     "sub_action": "cirs_block",
     "trajectory_validation": {
-     "current_norm": 0.93792913,
-     "improvement": -0.01324043,
-     "norm_delta": 0.01324043,
-     "prev_norm": 0.92468869,
+     "current_norm": 0.91413465,
+     "improvement": -0.00614133,
+     "norm_delta": 0.00614133,
+     "prev_norm": 0.90799332,
      "prev_verdict": "pause",
-     "quality": 0.46694719
+     "quality": 0.48465149
     },
     "verdict": "high-risk"
    },
@@ -2617,8 +2617,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 6
     },
-    "coherence": 0.49068696,
-    "confidence_source": "external",
+    "coherence": 0.4906222,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.1,
@@ -2626,18 +2626,18 @@
      "complexity_divergence": 0.9,
      "derived_complexity": 0.0
     },
-    "phi": -0.27234215,
+    "phi": -0.24346102,
     "regime": "EXPLORATION",
     "risk_score": 0.3847,
     "status": "healthy",
     "sub_action": "guide",
     "trajectory_validation": {
-     "current_norm": 0.95175348,
-     "improvement": -0.01382436,
-     "norm_delta": 0.01382436,
-     "prev_norm": 0.93792913,
+     "current_norm": 0.92198465,
+     "improvement": -0.00785,
+     "norm_delta": 0.00785,
+     "prev_norm": 0.91413465,
      "prev_verdict": "pause",
-     "quality": 0.46549404
+     "quality": 0.48038507
     },
     "verdict": "caution"
    }
@@ -2655,7 +2655,7 @@
      "update_count": 1
     },
     "coherence": 0.49718649,
-    "confidence_source": "external",
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.5036,
      "I_input": 0.65184398,
@@ -2672,18 +2672,18 @@
     "verdict": "safe"
    },
    {
-    "E": 0.71282909,
-    "I": 0.79833858,
-    "S": 0.31212804,
-    "V": -0.0105561,
+    "E": 0.71282604,
+    "I": 0.79833866,
+    "S": 0.31212034,
+    "V": -0.01055619,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "continuity_fallback",
      "update_count": 2
     },
-    "coherence": 0.49472215,
-    "confidence_source": "external",
+    "coherence": 0.4947221,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -2691,34 +2691,34 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.1053733,
+    "phi": 0.10553762,
     "regime": "CONVERGENCE",
-    "risk_score": 0.28731335,
+    "risk_score": 0.28723119,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.35090872,
-     "improvement": -0.0027527,
-     "norm_delta": 0.0027527,
+     "current_norm": 0.35044676,
+     "improvement": -0.00229074,
+     "norm_delta": 0.00229074,
      "prev_norm": 0.34815602,
      "prev_verdict": "proceed",
-     "quality": 0.49311868
+     "quality": 0.4942734
     },
     "verdict": "safe"
    },
    {
-    "E": 0.71874019,
-    "I": 0.79779075,
-    "S": 0.29802282,
-    "V": -0.01485252,
+    "E": 0.71872791,
+    "I": 0.79779121,
+    "S": 0.29799154,
+    "V": -0.01485308,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "continuity_fallback",
      "update_count": 3
     },
-    "coherence": 0.49257429,
-    "confidence_source": "external",
+    "coherence": 0.49257401,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -2726,34 +2726,34 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.1101576,
+    "phi": 0.11067784,
     "regime": "CONVERGENCE",
-    "risk_score": 0.33464235,
+    "risk_score": 0.33441107,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.35880413,
-     "improvement": -0.00789541,
-     "norm_delta": 0.00789541,
-     "prev_norm": 0.35090872,
+     "current_norm": 0.35737768,
+     "improvement": -0.00693092,
+     "norm_delta": 0.00693092,
+     "prev_norm": 0.35044676,
      "prev_verdict": "proceed",
-     "quality": 0.48027172
+     "quality": 0.48267963
     },
     "verdict": "safe"
    },
    {
-    "E": 0.74392629,
-    "I": 0.79718842,
-    "S": 0.24637031,
-    "V": -0.02875301,
+    "E": 0.74385117,
+    "I": 0.79719968,
+    "S": 0.24616556,
+    "V": -0.02876769,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral_sensor",
      "update_count": 4
     },
-    "coherence": 0.48562746,
-    "confidence_source": "external",
+    "coherence": 0.48562012,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -2761,34 +2761,34 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.13690121,
+    "phi": 0.13790944,
     "regime": "CONVERGENCE",
-    "risk_score": 0.42154939,
+    "risk_score": 0.42104528,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.37092986,
-     "improvement": -0.01212573,
-     "norm_delta": 0.01212573,
-     "prev_norm": 0.35880413,
+     "current_norm": 0.36837305,
+     "improvement": -0.01099538,
+     "norm_delta": 0.01099538,
+     "prev_norm": 0.35737768,
      "prev_verdict": "proceed",
-     "quality": 0.46972275
+     "quality": 0.47253922
     },
     "verdict": "safe"
    },
    {
-    "E": 0.74827704,
-    "I": 0.79740716,
-    "S": 0.23913492,
-    "V": -0.03034429,
+    "E": 0.74818903,
+    "I": 0.79742195,
+    "S": 0.23889182,
+    "V": -0.03036381,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral_sensor",
      "update_count": 5
     },
-    "coherence": 0.48483251,
-    "confidence_source": "external",
+    "coherence": 0.48482276,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -2796,18 +2796,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.1355817,
+    "phi": 0.13687449,
     "regime": "CONVERGENCE",
-    "risk_score": 0.29900148,
+    "risk_score": 0.29842275,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.38786799,
-     "improvement": -0.01693813,
-     "norm_delta": 0.01693813,
-     "prev_norm": 0.37092986,
+     "current_norm": 0.38471597,
+     "improvement": -0.01634292,
+     "norm_delta": 0.01634292,
+     "prev_norm": 0.36837305,
      "prev_verdict": "proceed",
-     "quality": 0.45775563
+     "quality": 0.4592334
     },
     "verdict": "safe"
    },
@@ -2822,8 +2822,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 6
     },
-    "coherence": 0.48419218,
-    "confidence_source": "external",
+    "coherence": 0.48417947,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.65184398,
@@ -2831,18 +2831,18 @@
      "complexity_divergence": 0.34815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.13190953,
+    "phi": 0.13494403,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.40602202,
-     "improvement": -0.01815403,
-     "norm_delta": 0.01815403,
-     "prev_norm": 0.38786799,
+     "current_norm": 0.40170552,
+     "improvement": -0.01698955,
+     "norm_delta": 0.01698955,
+     "prev_norm": 0.38471597,
      "prev_verdict": "proceed",
-     "quality": 0.45473915
+     "quality": 0.457628
     },
     "verdict": "safe"
    }
@@ -2860,7 +2860,7 @@
      "update_count": 1
     },
     "coherence": 0.49717824,
-    "confidence_source": "external",
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.5033,
      "I_input": 0.74710549,
@@ -2877,18 +2877,18 @@
     "verdict": "safe"
    },
    {
-    "E": 0.71183021,
-    "I": 0.7983947,
-    "S": 0.309299,
-    "V": -0.01061913,
+    "E": 0.71181802,
+    "I": 0.79839501,
+    "S": 0.30926817,
+    "V": -0.0106195,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "continuity_fallback",
      "update_count": 2
     },
-    "coherence": 0.49469063,
-    "confidence_source": "external",
+    "coherence": 0.49469045,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -2896,34 +2896,34 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.13442741,
+    "phi": 0.1350847,
     "regime": "CONVERGENCE",
-    "risk_score": 0.27278629,
+    "risk_score": 0.27245765,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.25855745,
-     "improvement": -0.00566293,
-     "norm_delta": 0.00566293,
+     "current_norm": 0.25603897,
+     "improvement": -0.00314446,
+     "norm_delta": 0.00314446,
      "prev_norm": 0.25289451,
      "prev_verdict": "proceed",
-     "quality": 0.48584645
+     "quality": 0.49213951
     },
     "verdict": "safe"
    },
    {
-    "E": 0.71736044,
-    "I": 0.79790936,
-    "S": 0.29404125,
-    "V": -0.01498748,
+    "E": 0.71731054,
+    "I": 0.79791119,
+    "S": 0.29391421,
+    "V": -0.01498974,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "continuity_fallback",
      "update_count": 3
     },
-    "coherence": 0.49250682,
-    "confidence_source": "external",
+    "coherence": 0.49250569,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -2931,34 +2931,34 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.13849935,
+    "phi": 0.14062129,
     "regime": "CONVERGENCE",
-    "risk_score": 0.32203368,
+    "risk_score": 0.32109039,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.27320755,
-     "improvement": -0.0146501,
-     "norm_delta": 0.0146501,
-     "prev_norm": 0.25855745,
+     "current_norm": 0.26547166,
+     "improvement": -0.00943269,
+     "norm_delta": 0.00943269,
+     "prev_norm": 0.25603897,
      "prev_verdict": "proceed",
-     "quality": 0.46344012
+     "quality": 0.47643574
     },
     "verdict": "safe"
    },
    {
-    "E": 0.72270517,
-    "I": 0.79760214,
-    "S": 0.28053085,
-    "V": -0.01880161,
+    "E": 0.72258962,
+    "I": 0.79760798,
+    "S": 0.2802345,
+    "V": -0.01880887,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral_sensor",
      "update_count": 4
     },
-    "coherence": 0.4906003,
-    "confidence_source": "external",
+    "coherence": 0.49059667,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -2966,34 +2966,34 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.14014789,
+    "phi": 0.14405081,
     "regime": "CONVERGENCE",
-    "risk_score": 0.31587902,
+    "risk_score": 0.31413689,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.29339233,
-     "improvement": -0.02018479,
-     "norm_delta": 0.02018479,
-     "prev_norm": 0.27320755,
+     "current_norm": 0.28009394,
+     "improvement": -0.01462228,
+     "norm_delta": 0.01462228,
+     "prev_norm": 0.26547166,
      "prev_verdict": "proceed",
-     "quality": 0.44970867
+     "quality": 0.46350928
     },
     "verdict": "safe"
    },
    {
-    "E": 0.72790239,
-    "I": 0.79744937,
-    "S": 0.26867264,
-    "V": -0.022108,
+    "E": 0.72769761,
+    "I": 0.79746285,
+    "S": 0.2681429,
+    "V": -0.0221249,
     "action": "proceed",
     "behavioral": {
      "is_baselined": false,
      "obs_source": "behavioral_sensor",
      "update_count": 5
     },
-    "coherence": 0.4889478,
-    "confidence_source": "external",
+    "coherence": 0.48893935,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -3001,18 +3001,18 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.13966955,
+    "phi": 0.14532947,
     "regime": "CONVERGENCE",
-    "risk_score": 0.31119437,
+    "risk_score": 0.30865675,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.31722552,
-     "improvement": -0.02383319,
-     "norm_delta": 0.02383319,
-     "prev_norm": 0.29339233,
+     "current_norm": 0.29938892,
+     "improvement": -0.01929498,
+     "norm_delta": 0.01929498,
+     "prev_norm": 0.28009394,
      "prev_verdict": "proceed",
-     "quality": 0.44069747
+     "quality": 0.45191166
     },
     "verdict": "safe"
    },
@@ -3027,8 +3027,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 6
     },
-    "coherence": 0.48752707,
-    "confidence_source": "external",
+    "coherence": 0.48751091,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -3036,18 +3036,18 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.13763617,
+    "phi": 0.14446549,
     "regime": "EXPLORATION",
-    "risk_score": 0.1499,
+    "risk_score": 0.1498,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.34348253,
-     "improvement": -0.02625701,
-     "norm_delta": 0.02625701,
-     "prev_norm": 0.31722552,
+     "current_norm": 0.32256743,
+     "improvement": -0.02317851,
+     "norm_delta": 0.02317851,
+     "prev_norm": 0.29938892,
      "prev_verdict": "proceed",
-     "quality": 0.43473202
+     "quality": 0.44231176
     },
     "verdict": "safe"
    },
@@ -3062,8 +3062,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 7
     },
-    "coherence": 0.48631765,
-    "confidence_source": "external",
+    "coherence": 0.48629134,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -3071,18 +3071,18 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.14521623,
+    "phi": 0.15043133,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.33961758,
-     "improvement": 0.00386495,
-     "norm_delta": -0.00386495,
-     "prev_norm": 0.34348253,
+     "current_norm": 0.32257749,
+     "improvement": -1.005e-05,
+     "norm_delta": 1.005e-05,
+     "prev_norm": 0.32256743,
      "prev_verdict": "proceed",
-     "quality": 0.50966118
+     "quality": 0.49997487
     },
     "verdict": "safe"
    },
@@ -3097,8 +3097,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 8
     },
-    "coherence": 0.48529723,
-    "confidence_source": "external",
+    "coherence": 0.48525943,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -3106,18 +3106,18 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.15219691,
+    "phi": 0.1560564,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.33645037,
-     "improvement": 0.00316721,
-     "norm_delta": -0.00316721,
-     "prev_norm": 0.33961758,
+     "current_norm": 0.32258231,
+     "improvement": -4.82e-06,
+     "norm_delta": 4.82e-06,
+     "prev_norm": 0.32257749,
      "prev_verdict": "proceed",
-     "quality": 0.50791736
+     "quality": 0.49998795
     },
     "verdict": "safe"
    },
@@ -3132,8 +3132,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 9
     },
-    "coherence": 0.48444569,
-    "confidence_source": "external",
+    "coherence": 0.48439587,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -3141,18 +3141,18 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.15865396,
+    "phi": 0.16137469,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.33385828,
-     "improvement": 0.0025921,
-     "norm_delta": -0.0025921,
-     "prev_norm": 0.33645037,
+     "current_norm": 0.32256767,
+     "improvement": 1.464e-05,
+     "norm_delta": -1.464e-05,
+     "prev_norm": 0.32258231,
      "prev_verdict": "proceed",
-     "quality": 0.50647988
+     "quality": 0.5000366
     },
     "verdict": "safe"
    },
@@ -3167,8 +3167,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 10
     },
-    "coherence": 0.48374485,
-    "confidence_source": "external",
+    "coherence": 0.48368311,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.74710549,
@@ -3176,18 +3176,18 @@
      "complexity_divergence": 0.25289451,
      "derived_complexity": 0.14710549
     },
-    "phi": 0.16465152,
+    "phi": 0.16640262,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.33173908,
-     "improvement": 0.00211919,
-     "norm_delta": -0.00211919,
-     "prev_norm": 0.33385828,
+     "current_norm": 0.32256446,
+     "improvement": 3.21e-06,
+     "norm_delta": -3.21e-06,
+     "prev_norm": 0.32256767,
      "prev_verdict": "proceed",
-     "quality": 0.50529778
+     "quality": 0.50000803
     },
     "verdict": "safe"
    },
@@ -3202,8 +3202,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 11
     },
-    "coherence": 0.48317803,
-    "confidence_source": "external",
+    "coherence": 0.48310486,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.75184398,
@@ -3211,18 +3211,18 @@
      "complexity_divergence": 0.24815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.17050508,
+    "phi": 0.17230442,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.32639096,
-     "improvement": 0.00534812,
-     "norm_delta": -0.00534812,
-     "prev_norm": 0.33173908,
+     "current_norm": 0.31885563,
+     "improvement": 0.00370883,
+     "norm_delta": -0.00370883,
+     "prev_norm": 0.32256446,
      "prev_verdict": "proceed",
-     "quality": 0.51336712
+     "quality": 0.509271
     },
     "verdict": "safe"
    },
@@ -3237,8 +3237,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 12
     },
-    "coherence": 0.48273034,
-    "confidence_source": "external",
+    "coherence": 0.48264635,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.75184398,
@@ -3246,18 +3246,18 @@
      "complexity_divergence": 0.24815602,
      "derived_complexity": 0.15184398
     },
-    "phi": 0.17487689,
+    "phi": 0.17678163,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.32496222,
-     "improvement": 0.00142875,
-     "norm_delta": -0.00142875,
-     "prev_norm": 0.32639096,
+     "current_norm": 0.31884535,
+     "improvement": 1.028e-05,
+     "norm_delta": -1.028e-05,
+     "prev_norm": 0.31885563,
      "prev_verdict": "proceed",
-     "quality": 0.50357181
+     "quality": 0.5000257
     },
     "verdict": "safe"
    },
@@ -3272,8 +3272,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 13
     },
-    "coherence": 0.48249595,
-    "confidence_source": "external",
+    "coherence": 0.48236616,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3281,18 +3281,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.20248077,
+    "phi": -0.07160915,
     "regime": "EXPLORATION",
     "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.92185118,
-     "improvement": -0.59688896,
-     "norm_delta": 0.59688896,
-     "prev_norm": 0.32496222,
+     "current_norm": 0.77447442,
+     "improvement": -0.45562907,
+     "norm_delta": 0.45562907,
+     "prev_norm": 0.31884535,
      "prev_verdict": "proceed",
-     "quality": 0.00255056
+     "quality": 0.01039181
     },
     "verdict": "safe"
    },
@@ -3307,8 +3307,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 14
     },
-    "coherence": 0.48254031,
-    "confidence_source": "external",
+    "coherence": 0.48231239,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3316,18 +3316,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.16082628,
+    "phi": -0.07081988,
     "regime": "EXPLORATION",
-    "risk_score": 0.1499,
+    "risk_score": 0.0,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.87132251,
-     "improvement": 0.05052867,
-     "norm_delta": -0.05052867,
-     "prev_norm": 0.92185118,
+     "current_norm": 0.77447477,
+     "improvement": -3.4e-07,
+     "norm_delta": 3.4e-07,
+     "prev_norm": 0.77447442,
      "prev_verdict": "proceed",
-     "quality": 0.62370091
+     "quality": 0.49999914
     },
     "verdict": "safe"
    },
@@ -3342,8 +3342,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 15
     },
-    "coherence": 0.48281306,
-    "confidence_source": "external",
+    "coherence": 0.4824577,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3351,18 +3351,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.14856821,
+    "phi": -0.06992715,
     "regime": "EXPLORATION",
-    "risk_score": 0.167,
+    "risk_score": 0.017,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.8537418,
-     "improvement": 0.01758071,
-     "norm_delta": -0.01758071,
-     "prev_norm": 0.87132251,
+     "current_norm": 0.77446097,
+     "improvement": 1.38e-05,
+     "norm_delta": -1.38e-05,
+     "prev_norm": 0.77447477,
      "prev_verdict": "proceed",
-     "quality": 0.54383891
+     "quality": 0.5000345
     },
     "verdict": "safe"
    },
@@ -3377,8 +3377,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 16
     },
-    "coherence": 0.4832773,
-    "confidence_source": "external",
+    "coherence": 0.48277689,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3386,18 +3386,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.13859443,
+    "phi": -0.06895904,
     "regime": "EXPLORATION",
-    "risk_score": 0.1847,
+    "risk_score": 0.0347,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.83924442,
-     "improvement": 0.01449738,
-     "norm_delta": -0.01449738,
-     "prev_norm": 0.8537418,
+     "current_norm": 0.77445333,
+     "improvement": 7.63e-06,
+     "norm_delta": -7.63e-06,
+     "prev_norm": 0.77446097,
      "prev_verdict": "proceed",
-     "quality": 0.5361801
+     "quality": 0.50001908
     },
     "verdict": "safe"
    },
@@ -3412,8 +3412,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 17
     },
-    "coherence": 0.48390075,
-    "confidence_source": "external",
+    "coherence": 0.48324683,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3421,18 +3421,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.13045555,
+    "phi": -0.06792188,
     "regime": "EXPLORATION",
-    "risk_score": 0.1997,
+    "risk_score": 0.0497,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.82731685,
-     "improvement": 0.01192757,
-     "norm_delta": -0.01192757,
-     "prev_norm": 0.83924442,
+     "current_norm": 0.77444607,
+     "improvement": 7.27e-06,
+     "norm_delta": -7.27e-06,
+     "prev_norm": 0.77445333,
      "prev_verdict": "proceed",
-     "quality": 0.52978363
+     "quality": 0.50001817
     },
     "verdict": "safe"
    },
@@ -3447,8 +3447,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 18
     },
-    "coherence": 0.48465516,
-    "confidence_source": "external",
+    "coherence": 0.48384636,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3456,18 +3456,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.1237972,
+    "phi": -0.06682565,
     "regime": "EXPLORATION",
-    "risk_score": 0.2125,
+    "risk_score": 0.0625,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.81752901,
-     "improvement": 0.00978784,
-     "norm_delta": -0.00978784,
-     "prev_norm": 0.82731685,
+     "current_norm": 0.77443966,
+     "improvement": 6.4e-06,
+     "norm_delta": -6.4e-06,
+     "prev_norm": 0.77444607,
      "prev_verdict": "proceed",
-     "quality": 0.52445009
+     "quality": 0.50001601
     },
     "verdict": "safe"
    },
@@ -3482,8 +3482,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 19
     },
-    "coherence": 0.48551582,
-    "confidence_source": "external",
+    "coherence": 0.48455621,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3491,18 +3491,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.11832559,
+    "phi": -0.06567912,
     "regime": "EXPLORATION",
-    "risk_score": 0.2234,
+    "risk_score": 0.2233,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.8095061,
-     "improvement": 0.00802291,
-     "norm_delta": -0.00802291,
-     "prev_norm": 0.81752901,
+     "current_norm": 0.77443445,
+     "improvement": 5.21e-06,
+     "norm_delta": -5.21e-06,
+     "prev_norm": 0.77443966,
      "prev_verdict": "proceed",
-     "quality": 0.52004652
+     "quality": 0.50001302
     },
     "verdict": "safe"
    },
@@ -3517,8 +3517,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 20
     },
-    "coherence": 0.48646112,
-    "confidence_source": "external",
+    "coherence": 0.48535883,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3526,18 +3526,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.11382384,
+    "phi": -0.06448994,
     "regime": "EXPLORATION",
     "risk_score": 0.2326,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.80295686,
-     "improvement": 0.00654924,
-     "norm_delta": -0.00654924,
-     "prev_norm": 0.8095061,
+     "current_norm": 0.77443062,
+     "improvement": 3.83e-06,
+     "norm_delta": -3.83e-06,
+     "prev_norm": 0.77443445,
      "prev_verdict": "proceed",
-     "quality": 0.51636725
+     "quality": 0.50000958
     },
     "verdict": "safe"
    },
@@ -3552,8 +3552,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 21
     },
-    "coherence": 0.49191312,
-    "confidence_source": "external",
+    "coherence": 0.4902734,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3561,18 +3561,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.11133538,
+    "phi": -0.05809585,
     "regime": "EXPLORATION",
-    "risk_score": 0.2405,
+    "risk_score": 0.2404,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.79761401,
-     "improvement": 0.00534285,
-     "norm_delta": -0.00534285,
-     "prev_norm": 0.80295686,
+     "current_norm": 0.77442822,
+     "improvement": 2.4e-06,
+     "norm_delta": -2.4e-06,
+     "prev_norm": 0.77443062,
      "prev_verdict": "proceed",
-     "quality": 0.51335396
+     "quality": 0.500006
     },
     "verdict": "safe"
    },
@@ -3587,8 +3587,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 22
     },
-    "coherence": 0.4930661,
-    "confidence_source": "external",
+    "coherence": 0.49135435,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3596,18 +3596,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.10798682,
+    "phi": -0.05684131,
     "regime": "EXPLORATION",
-    "risk_score": 0.2471,
+    "risk_score": 0.0971,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.79336279,
-     "improvement": 0.00425122,
-     "norm_delta": -0.00425122,
-     "prev_norm": 0.79761401,
+     "current_norm": 0.77453332,
+     "improvement": -0.0001051,
+     "norm_delta": 0.0001051,
+     "prev_norm": 0.77442822,
      "prev_verdict": "proceed",
-     "quality": 0.51062646
+     "quality": 0.49973725
     },
     "verdict": "safe"
    },
@@ -3622,8 +3622,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 23
     },
-    "coherence": 0.49421613,
-    "confidence_source": "external",
+    "coherence": 0.49244555,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3631,18 +3631,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.10502437,
+    "phi": -0.05542204,
     "regime": "EXPLORATION",
-    "risk_score": 0.2528,
+    "risk_score": 0.1028,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.78973677,
-     "improvement": 0.00362602,
-     "norm_delta": -0.00362602,
-     "prev_norm": 0.79336279,
+     "current_norm": 0.77444004,
+     "improvement": 9.328e-05,
+     "norm_delta": -9.328e-05,
+     "prev_norm": 0.77453332,
      "prev_verdict": "proceed",
-     "quality": 0.50906405
+     "quality": 0.5002332
     },
     "verdict": "safe"
    },
@@ -3657,8 +3657,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 24
     },
-    "coherence": 0.49535542,
-    "confidence_source": "external",
+    "coherence": 0.49353994,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3666,18 +3666,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.10256338,
+    "phi": -0.05407104,
     "regime": "EXPLORATION",
-    "risk_score": 0.2641,
+    "risk_score": 0.1141,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.78685915,
-     "improvement": 0.00287762,
-     "norm_delta": -0.00287762,
-     "prev_norm": 0.78973677,
+     "current_norm": 0.77444403,
+     "improvement": -3.99e-06,
+     "norm_delta": 3.99e-06,
+     "prev_norm": 0.77444004,
      "prev_verdict": "proceed",
-     "quality": 0.50719355
+     "quality": 0.49999004
     },
     "verdict": "safe"
    },
@@ -3692,8 +3692,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 25
     },
-    "coherence": 0.49647758,
-    "confidence_source": "external",
+    "coherence": 0.49463138,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3701,18 +3701,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.10045265,
+    "phi": -0.05271558,
     "regime": "EXPLORATION",
-    "risk_score": 0.2764,
+    "risk_score": 0.1264,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.78452122,
-     "improvement": 0.00233793,
-     "norm_delta": -0.00233793,
-     "prev_norm": 0.78685915,
+     "current_norm": 0.7744481,
+     "improvement": -4.07e-06,
+     "norm_delta": 4.07e-06,
+     "prev_norm": 0.77444403,
      "prev_verdict": "proceed",
-     "quality": 0.50584456
+     "quality": 0.49998983
     },
     "verdict": "safe"
    },
@@ -3727,8 +3727,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 26
     },
-    "coherence": 0.49757737,
-    "confidence_source": "external",
+    "coherence": 0.49571459,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3736,18 +3736,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.09862551,
+    "phi": -0.05135777,
     "regime": "EXPLORATION",
-    "risk_score": 0.2871,
+    "risk_score": 0.1371,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.78262289,
-     "improvement": 0.00189833,
-     "norm_delta": -0.00189833,
-     "prev_norm": 0.78452122,
+     "current_norm": 0.77445211,
+     "improvement": -4.01e-06,
+     "norm_delta": 4.01e-06,
+     "prev_norm": 0.7744481,
      "prev_verdict": "proceed",
-     "quality": 0.50474567
+     "quality": 0.49998996
     },
     "verdict": "safe"
    },
@@ -3762,8 +3762,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 27
     },
-    "coherence": 0.49865057,
-    "confidence_source": "external",
+    "coherence": 0.49678503,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3771,18 +3771,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.09702804,
+    "phi": -0.04999948,
     "regime": "EXPLORATION",
-    "risk_score": 0.2964,
+    "risk_score": 0.1465,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.78108222,
-     "improvement": 0.00154067,
-     "norm_delta": -0.00154067,
-     "prev_norm": 0.78262289,
+     "current_norm": 0.77445595,
+     "improvement": -3.84e-06,
+     "norm_delta": 3.84e-06,
+     "prev_norm": 0.77445211,
      "prev_verdict": "proceed",
-     "quality": 0.50385159
+     "quality": 0.49999039
     },
     "verdict": "safe"
    },
@@ -3797,8 +3797,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 28
     },
-    "coherence": 0.49969382,
-    "confidence_source": "external",
+    "coherence": 0.49783883,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3806,18 +3806,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.09561663,
+    "phi": -0.04864239,
     "regime": "EXPLORATION",
-    "risk_score": 0.2178,
+    "risk_score": 0.0678,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.77983226,
-     "improvement": 0.00124996,
-     "norm_delta": -0.00124996,
-     "prev_norm": 0.78108222,
+     "current_norm": 0.77445953,
+     "improvement": -3.58e-06,
+     "norm_delta": 3.58e-06,
+     "prev_norm": 0.77445595,
      "prev_verdict": "proceed",
-     "quality": 0.50312486
+     "quality": 0.49999106
     },
     "verdict": "safe"
    },
@@ -3832,8 +3832,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 29
     },
-    "coherence": 0.5007045,
-    "confidence_source": "external",
+    "coherence": 0.49887276,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3841,18 +3841,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.09576504,
+    "phi": -0.047288,
     "regime": "EXPLORATION",
-    "risk_score": 0.2213,
+    "risk_score": 0.0714,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.7788184,
-     "improvement": 0.00101386,
-     "norm_delta": -0.00101386,
-     "prev_norm": 0.77983226,
+     "current_norm": 0.77446277,
+     "improvement": -3.24e-06,
+     "norm_delta": 3.24e-06,
+     "prev_norm": 0.77445953,
      "prev_verdict": "proceed",
-     "quality": 0.50253463
+     "quality": 0.4999919
     },
     "verdict": "safe"
    },
@@ -3867,8 +3867,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 30
     },
-    "coherence": 0.50168066,
-    "confidence_source": "external",
+    "coherence": 0.4998841,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3876,18 +3876,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.09657914,
+    "phi": -0.04593765,
     "regime": "EXPLORATION",
-    "risk_score": 0.2242,
+    "risk_score": 0.0744,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.77799616,
-     "improvement": 0.00082224,
-     "norm_delta": -0.00082224,
-     "prev_norm": 0.7788184,
+     "current_norm": 0.77446561,
+     "improvement": -2.85e-06,
+     "norm_delta": 2.85e-06,
+     "prev_norm": 0.77446277,
      "prev_verdict": "proceed",
-     "quality": 0.50205559
+     "quality": 0.49999288
     },
     "verdict": "safe"
    },
@@ -3902,8 +3902,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 31
     },
-    "coherence": 0.5026209,
-    "confidence_source": "external",
+    "coherence": 0.50087064,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3911,18 +3911,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.09742078,
+    "phi": -0.04633384,
     "regime": "EXPLORATION",
     "risk_score": 0.077,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.77732936,
-     "improvement": 0.0006668,
-     "norm_delta": -0.0006668,
-     "prev_norm": 0.77799616,
+     "current_norm": 0.77446804,
+     "improvement": -2.42e-06,
+     "norm_delta": 2.42e-06,
+     "prev_norm": 0.77446561,
      "prev_verdict": "proceed",
-     "quality": 0.501667
+     "quality": 0.49999394
     },
     "verdict": "safe"
    },
@@ -3937,8 +3937,8 @@
      "obs_source": "behavioral_sensor",
      "update_count": 32
     },
-    "coherence": 0.5035243,
-    "confidence_source": "external",
+    "coherence": 0.50183064,
+    "confidence_source": "eisv_with_variance",
     "continuity": {
      "E_input": 0.3,
      "I_input": 0.25184398,
@@ -3946,18 +3946,18 @@
      "complexity_divergence": 0.74815602,
      "derived_complexity": 0.15184398
     },
-    "phi": -0.09826959,
+    "phi": -0.04691508,
     "regime": "EXPLORATION",
     "risk_score": 0.0791,
     "status": "healthy",
     "sub_action": "approve",
     "trajectory_validation": {
-     "current_norm": 0.77678859,
-     "improvement": 0.00054077,
-     "norm_delta": -0.00054077,
-     "prev_norm": 0.77732936,
+     "current_norm": 0.77447002,
+     "improvement": -1.98e-06,
+     "norm_delta": 1.98e-06,
+     "prev_norm": 0.77446804,
      "prev_verdict": "proceed",
-     "quality": 0.50135191
+     "quality": 0.49999504
     },
     "verdict": "safe"
    }

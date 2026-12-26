@@ -1190,14 +1190,17 @@ class UNITARESMonitor:
             agent_state: Agent state dict with parameters, ethical_drift, response_text, complexity
             confidence: Confidence level [0, 1] for this update. If None (default),
                         confidence is derived from the EISV state (I, S, C, V).
-                        Pass explicit value to override derivation.
+                        A stated value is recorded but does not replace the
+                        derived one, unless
+                        UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT is off.
             task_type: Task type context ("convergent", "divergent", "mixed").
                       Affects S=0 interpretation: convergent S=0 is healthy (standardization),
                       divergent S=0 may indicate lack of divergence.
 
         This is the main API method called by the MCP server.
 
-        Confidence derivation (when not explicitly provided):
+        Confidence derivation (every check-in; with
+        UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT off, only when none is stated):
             - Compatibility blend of I, S, |V| and legacy C(V_ODE)
             - C(V_ODE) retains 55% weight pending prospective deconfounding
             - That controller term is not independent confidence/health evidence;
@@ -1273,9 +1276,9 @@ class UNITARESMonitor:
         # and the audit row.
         self_confidence = confidence
         # What the estimator is allowed to see of it. Under
-        # UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT (default off) that is
-        # nothing: every estimator step below runs as it does when the caller
-        # omits a confidence. With the switch off it is the statement itself.
+        # UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT (default on, era CI1) that
+        # is nothing: every estimator step below runs as it does when the
+        # caller omits a confidence. With the switch off it is the statement.
         statement_inert = confidence_statement_inert_enabled()
         estimator_statement = None if statement_inert else confidence
         # A value a relay filled in for a caller that stated nothing (the

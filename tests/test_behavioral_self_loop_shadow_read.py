@@ -111,8 +111,10 @@ def test_resolve_era_window_single_eras_never_pool():
     sh1 = reader.resolve_era_window("SH1", as_of=as_of)
     assert sh1.start == datetime(2026, 11, 18, 8, 11, 3, tzinfo=UTC)
     assert sh1.end == as_of
-    assert sh1.stamp_era is None
-    assert eisv_eras.boundaries_crossed(sh1.start, sh1.end, stamp_filtered=False) == []
+    # CI1 is registered without a time until it deploys, so the SH1 window is
+    # separated from it by the row stamp, not by time.
+    assert sh1.stamp_era == "SH1"
+    assert eisv_eras.boundaries_crossed(sh1.start, sh1.end, stamp_filtered=True) == []
 
 
 def test_resolve_era_window_rejects_unknown_and_label_only():

@@ -1,0 +1,45 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "governance-fundamentals",
+  "verified_at": "2026-12-25T22:30:12Z",
+  "verified_date": "2026-12-25",
+  "verifier": "claude-opus-5-6: reread the estimator, stage and baseline claims against #3703; deviation(), Welford baselines and stage cutoffs are unchanged, the added EWMA shadow is measurement-only",
+  "source_digests": {
+    "unitares/config/governance_config.py": "6112deea9bd0c7e9",
+    "unitares/docs/EISV_COMPUTATION.md": "d78feeb519214c0a",
+    "unitares/governance_core/coherence.py": "ef819003ee72b388",
+    "unitares/governance_core/parameters.py": "e02c333c8772f9b0",
+    "unitares/skills/governance-fundamentals/references/eisv-and-calibration.md": "fa22cebe6a65b860",
+    "unitares/skills/governance-fundamentals/references/verdicts-and-margin.md": "1b0d37ff3ff55879",
+    "unitares/src/agent_loop_detection.py": "c913e5c9071dad0a",
+    "unitares/src/auto_ground_truth.py": "c17109cf5c18f2a4",
+    "unitares/src/behavioral_assessment.py": "c1da9970c7fd36d2",
+    "unitares/src/behavioral_sensor.py": "9344af87cc5fabaf",
+    "unitares/src/behavioral_state.py": "ebe020435fc27b85",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/cold_start_risk_confirmation.py": "5ccc450c9dfd9aa4",
+    "unitares/src/confidence.py": "6b42ebbfc084ea15",
+    "unitares/src/eisv_telemetry.py": "91a37941ac831da2",
+    "unitares/src/governance_glossary.py": "74fb0cd7c1716541",
+    "unitares/src/governance_monitor.py": "954d0387b8c7e219",
+    "unitares/src/mcp_handlers/dialectic/enforcement.py": "ca82f85aba03b159",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "37936ce1e6d19f48",
+    "unitares/src/mcp_handlers/observability/outcome_events.py": "2c8663f8a819335d",
+    "unitares/src/mcp_handlers/response_formatter.py": "ee0316edbd6df10c",
+    "unitares/src/mcp_handlers/tool_stability.py": "c85aa23f2b40a0a6",
+    "unitares/src/mcp_handlers/updates/context.py": "c0c18aab3fc69560",
+    "unitares/src/monitor_calibration.py": "5fc4932dd6e3f598",
+    "unitares/src/monitor_decision.py": "b8914ef89c56a94b",
+    "unitares/src/monitor_metrics.py": "2f76ac1a4ac2f300",
+    "unitares/src/monitor_result.py": "d70fcc404fdb186a",
+    "unitares/src/outcomes.py": "b725ba13501cec68",
+    "unitares/src/services/runtime_queries.py": "7ff584ade7bc8ea4"
+  },
+  "skill_digest": "08bede8e0f70b162",
+  "superseded_digests": {
+    "unitares/src/behavioral_state.py": [
+      "5189005e02808aa2"
+    ]
+  }
+}

@@ -171,9 +171,9 @@ posture*; it is not the live path.
   cache carried in the monitor snapshot; durable binding authority lives in the
   database.
 - **Omitted confidence and simulation**: do not reweight the legacy `C(V_ODE)`
-  omitted-confidence estimator without prospective outcome calibration because
-  confidence history can feed later entropy penalties. That derived estimate
-  stays internal: omitted confidence does not mint an agent tactical prediction
+  derived-confidence estimator without prospective outcome calibration because
+  it gates lambda1 on every check-in. It is not recorded into calibration history
+  and is never treated as the agent's forecast: omitted confidence does not mint an agent tactical prediction
   or become an agent-reported calibration observation. Earlier explicit
   predictions remain available for their eventual outcomes. Simulation restores
   prediction bookkeeping and does not write trajectory calibration observations.
