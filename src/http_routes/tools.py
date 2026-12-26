@@ -229,11 +229,11 @@ async def _inject_http_client_session(
     refresh_pin = True
     if tool_name is not None:
         from src.mcp_handlers.identity_bootstrap import (
-            is_centralized_inferred_gate_call,
             is_strict_identity_required,
+            is_unconditionally_refused_inferred_call,
         )
 
-        if is_strict_identity_required() and is_centralized_inferred_gate_call(
+        if is_strict_identity_required() and is_unconditionally_refused_inferred_call(
             tool_name, arguments
         ):
             refresh_pin = False

@@ -1200,7 +1200,9 @@ async def _derive_session_key_impl(
             include_unscoped_fallback=not bool(hint or model),
         )
         for candidate in oauth_candidates:
-            pinned = await lookup_onboard_pin(candidate, refresh_ttl=stamp)
+            pinned = await lookup_onboard_pin(
+                candidate, refresh_ttl=(stamp and refresh_pin_ttl)
+            )
             if pinned:
                 _mark("pinned_onboard_session")
                 if stamp:

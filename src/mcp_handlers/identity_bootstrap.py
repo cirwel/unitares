@@ -1018,17 +1018,36 @@ def _resolve_effective_inferred_call(
     )
 
 
-def is_centralized_inferred_gate_call(
+def is_unconditionally_refused_inferred_call(
     tool_name: str,
     arguments: dict | None,
+    *,
+    _depth: int = 0,
 ) -> bool:
-    """True when ``(tool_name, arguments)`` is governed by the centralized
-    server-inferred gate (i.e. non-``pre_onboard`` and not ``handler_owned``).
+    """True when ``(tool_name, arguments)`` is guaranteed to be refused on a
+    ``server_inferred`` binding under strict mode (``policy_class ==
+    "reject_no_exempt"``).
+
+    Unwraps ``use_tool(tool_name=..., arguments=...)`` so outer pin lookups on
+    gateway calls targeting a ``reject_no_exempt`` tool also suppress pin TTL
+    refresh. Returns ``False`` for ``pre_onboard``, ``handler_owned``, and
+    resident-exempt-eligible ``reject`` calls so accepted exempt resident
+    traffic (e.g. ``record_progress_pulse``, ``outcome_event``) retains normal
+    pin and session renewal.
     """
+    if tool_name == "use_tool" and isinstance(arguments, dict) and _depth < 2:
+        target_name = arguments.get("tool_name")
+        target_args = arguments.get("arguments")
+        if isinstance(target_name, str) and (
+            target_args is None or isinstance(target_args, dict)
+        ):
+            return is_unconditionally_refused_inferred_call(
+                target_name, target_args, _depth=_depth + 1
+            )
     resolved = _resolve_effective_inferred_call(tool_name, arguments)
     if resolved is None:
         return False
-    return resolved[4] != "handler_owned"
+    return resolved[4] == "reject_no_exempt"
 
 
 async def inferred_binding_gate_refusal(

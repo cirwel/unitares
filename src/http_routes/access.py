@@ -1037,20 +1037,20 @@ async def _resolve_http_session_binding(
     # identity"; the caller gets the no-id recovery, as for an omitted one.
     from src.mcp_handlers.identity_bootstrap import (
         caller_sent_usable_session_id,
-        is_centralized_inferred_gate_call,
         is_strict_identity_required,
+        is_unconditionally_refused_inferred_call,
     )
 
     caller_sent_session_id = caller_sent_usable_session_id(arguments)
-    _centralized_strict = (
+    _unconditionally_refused_strict = (
         is_strict_identity_required()
-        and is_centralized_inferred_gate_call(tool_name, arguments)
+        and is_unconditionally_refused_inferred_call(tool_name, arguments)
     )
     # The derivation stamps the source that won. Clear the slot first so the
     # value read below is this derivation's, never one left by the
     # transport's own derivation in _inject_http_client_session.
     set_session_resolution_source(None)
-    if _centralized_strict:
+    if _unconditionally_refused_strict:
         session_key = await derive_session_key(
             signals, arguments, refresh_pin_ttl=False
         )
@@ -1121,7 +1121,7 @@ async def _resolve_http_session_binding(
     from src.mcp_handlers.context import get_session_proof_origin
 
     _suppress_resolver_refresh = (
-        _centralized_strict
+        _unconditionally_refused_strict
         and get_session_proof_origin() == "server_inferred"
         and not token_agent_uuid
     )
@@ -1188,11 +1188,11 @@ async def _resolve_http_session_binding(
     # a resumed session binding identifies the caller, not the target.
     _preserve_explicit_target(arguments, agent_uuid)
     # Do not extend sticky cache or PG session TTL on a strict server-inferred
-    # binding governed by the centralized gate (handler_owned calls like
-    # process_agent_update and low-severity knowledge stores retain normal
-    # activity refresh, matching MCP parity).
+    # binding for an unconditionally refused (reject_no_exempt) call;
+    # resident-exempt-eligible (reject) and handler_owned calls retain normal
+    # activity refresh so accepted exempt resident traffic stays alive.
     if not (
-        _centralized_strict
+        _unconditionally_refused_strict
         and get_session_proof_origin() == "server_inferred"
     ):
         _cache_http_resolution(consult, resolved, agent_uuid, session_key)

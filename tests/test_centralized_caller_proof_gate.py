@@ -178,45 +178,71 @@ def test_policy_class_partitions_required_tools_and_fails_closed_no_exempt():
 
 
 def test_every_registered_required_tool_has_explicit_safe_policy():
-    """Exhaustive guard: no privileged/operator/egress tool is in the resident allowlist."""
+    """Exhaustive exact-set guard over every registered requires_identity='required'
+    tool and router action: any new resident-exempt or handler-owned entry
+    breaks exact equality, and every other required call MUST fail closed to
+    'reject_no_exempt'."""
     defs = get_registered_tool_definitions()
     routers = get_router_action_handlers()
-    forbidden_in_resident_allowlist = {
-        "admin",
-        "observe",
-        "calibration",
-        "config",
-        "set_thresholds",
-        "operator_resume_agent",
-        "archive_old_test_agents",
-        "archive_orphan_agents",
-        "get_workspace_health",
-        "dashboard",
-        "list_process_bindings",
-        "agent",
-        "dialectic",
-        "export",
-        "consult",
-        "delegate_inference",
-        "call_model",
-        "self_recovery",
-        "cirs_protocol",
+
+    expected_handler_owned = {
+        ("process_agent_update", None),
+        ("leave_note", None),
+        ("knowledge", "store"),
+        ("knowledge", "update"),
+        ("knowledge", "note"),
+        ("knowledge", "cleanup"),
+        ("knowledge", "synthesize"),
+        ("knowledge", "supersede"),
+        ("knowledge", "promote"),
+        ("knowledge", "audit"),
     }
-    assert not (_INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS & forbidden_in_resident_allowlist)
+    expected_resident_exempt = {
+        ("outcome_event", None),
+        ("record_progress_pulse", None),
+        ("mark_response_complete", None),
+        ("get_trajectory_status", None),
+        ("verify_trajectory_identity", None),
+        ("outcome_correlation", None),
+        ("simulate_update", None),
+    }
+
+    observed_handler_owned = set()
+    observed_resident_exempt = set()
+    observed_no_exempt = set()
 
     for tool_name, td in defs.items():
         if td.requires_identity == "pre_onboard":
             continue
         actions = routers.get(tool_name)
-        if actions:
-            for action in actions:
-                if td.pre_onboard_actions and action in td.pre_onboard_actions:
-                    continue
-                policy = inferred_binding_policy_class(tool_name, action)
-                assert policy in ("handler_owned", "reject", "reject_no_exempt")
-        else:
-            policy = inferred_binding_policy_class(tool_name, None)
-            assert policy in ("handler_owned", "reject", "reject_no_exempt")
+        entries = (
+            [
+                (tool_name, action)
+                for action in actions
+                if not (td.pre_onboard_actions and action in td.pre_onboard_actions)
+            ]
+            if actions
+            else [(tool_name, None)]
+        )
+        for entry in entries:
+            policy = inferred_binding_policy_class(entry[0], entry[1])
+            if policy == "handler_owned":
+                observed_handler_owned.add(entry)
+            elif policy == "reject":
+                observed_resident_exempt.add(entry)
+            else:
+                assert policy == "reject_no_exempt", f"Unexpected policy {policy!r} for {entry}"
+                observed_no_exempt.add(entry)
+
+    assert observed_handler_owned == expected_handler_owned
+    assert observed_resident_exempt == expected_resident_exempt
+    assert ("knowledge", "notices") in observed_no_exempt
+    assert ("observe", "telemetry") in observed_no_exempt
+    assert ("admin", "cleanup_locks") in observed_no_exempt
+    assert ("dashboard", None) in observed_no_exempt
+    assert ("delegate_inference", None) in observed_no_exempt
+    assert ("dialectic", "reassign") in observed_no_exempt
+    assert ("export", "file") in observed_no_exempt
 
 
 # ---------------------------------------------------------------------------
@@ -978,17 +1004,77 @@ async def test_refused_server_inferred_call_skips_pin_resolver_ttl_anchor_and_st
         fake_db.update_session_activity.assert_not_awaited()
         anchor_spy.assert_not_called()
         sticky_spy.assert_not_called()
+        # Case C: OAuth pin branch honors refresh_pin_ttl=False too
+        pin_calls.clear()
+        oauth_signals = SessionSignals(
+            transport="mcp",
+            oauth_client_id="oauth:connector-1",
+            ip_ua_fingerprint="127.0.0.1:oauth1",
+        )
+        sig_tok_oauth = set_session_signals(oauth_signals)
+        try:
+            with (
+                patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_lookup_pin),
+                patch.object(resolution, "_get_redis", return_value=fake_redis_hit),
+                patch.object(resolution, "_refresh_session_ttl", refresh_ttl_spy),
+                patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)),
+                patch.object(resolution, "_fingerprint_hijack_check", AsyncMock(return_value=False)),
+                patch.object(resolution, "_get_agent_label", AsyncMock(return_value="Sibling")),
+                patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")),
+                patch.object(
+                    resolution, "_soft_verify_trajectory", AsyncMock(return_value={"checked": False})
+                ),
+                patch("src.db.get_db", return_value=fake_db),
+                patch.object(identity_step, "_anchor_resolved_identity", anchor_spy),
+                patch.object(identity_step, "update_transport_binding", sticky_spy),
+                patch("src.tool_registration.record_tool_usage"),
+            ):
+                resp_oauth = await get_tool_wrapper("config")(action="set", thresholds={})
+        finally:
+            reset_session_signals(sig_tok_oauth)
+
+        assert resp_oauth["status"] == "identity_required"
+        assert pin_calls and all(refresh is False for _, refresh in pin_calls)
+        refresh_ttl_spy.assert_not_awaited()
+
+        # Case D: REST use_tool wrapping a reject_no_exempt tool also passes
+        # refresh_pin_ttl=False during outer _inject_http_client_session
+        pin_calls.clear()
+        from src.http_routes import access, tools
+
+        req = SimpleNamespace(
+            headers={"user-agent": "curl/8.7.1"},
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+        with (
+            patch.object(
+                access,
+                "_build_http_session_signals",
+                return_value=SessionSignals(
+                    transport="rest", ip_ua_fingerprint="127.0.0.1:fp9999"
+                ),
+            ),
+            patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_lookup_pin),
+        ):
+            injected = await tools._inject_http_client_session(
+                req,
+                {"tool_name": "config", "arguments": {"action": "set"}},
+                tool_name="use_tool",
+            )
+        assert injected == "pinned-sid"
+        assert pin_calls and all(refresh is False for _, refresh in pin_calls)
     finally:
         reset_session_signals(sig_tok)
 
 
 @pytest.mark.asyncio
-async def test_rest_handler_owned_calls_keep_activity_refresh_while_centralized_calls_skip(
+async def test_rest_handler_owned_and_resident_exempt_calls_keep_activity_refresh(
     monkeypatch, clean_proof_context
 ):
-    """REST parity with MCP: handler_owned calls (process_agent_update) retain
-    session-activity refresh on inferred bindings (e.g. exempt residents),
-    while centralized-gate calls (config(set)) suppress it."""
+    """REST parity with MCP: handler_owned calls (process_agent_update) AND
+    resident-exempt-eligible calls (record_progress_pulse) retain pin & session
+    renewal so exempt residents' steady traffic keeps bindings alive, while
+    unconditionally refused calls (config(set)) suppress renewal."""
     from src.http_routes import access
     from src.mcp_handlers.identity import session as id_session
 
@@ -997,6 +1083,11 @@ async def test_rest_handler_owned_calls_keep_activity_refresh_while_centralized_
     touch_spy = AsyncMock()
     cache_spy = MagicMock()
     resolve_calls = []
+    pin_refreshes = []
+
+    async def _spy_pin(_candidate, *, refresh_ttl=True):
+        pin_refreshes.append(refresh_ttl)
+        return "pinned-sid"
 
     async def _fake_resolve(session_key, **kwargs):
         resolve_calls.append(kwargs)
@@ -1005,9 +1096,7 @@ async def test_rest_handler_owned_calls_keep_activity_refresh_while_centralized_
     ctx_tok = set_session_context(session_key="pinned-sid", client_session_id="pinned-sid")
     try:
         with (
-            patch.object(
-                id_session, "lookup_onboard_pin", AsyncMock(return_value="pinned-sid")
-            ),
+            patch.object(id_session, "lookup_onboard_pin", side_effect=_spy_pin),
             patch(
                 "src.mcp_handlers.identity.handlers.resolve_session_identity",
                 side_effect=_fake_resolve,
@@ -1015,7 +1104,7 @@ async def test_rest_handler_owned_calls_keep_activity_refresh_while_centralized_
             patch.object(access, "_touch_http_session_activity", touch_spy),
             patch.object(access, "_cache_http_resolution", cache_spy),
         ):
-            # 1) handler_owned: process_agent_update retains activity & sticky write
+            # 1) handler_owned: process_agent_update retains renewal
             set_csid_transport_injected(True)
             await access._resolve_http_session_binding(
                 "process_agent_update", {"client_session_id": "pinned-sid"}, signals, None
@@ -1024,18 +1113,32 @@ async def test_rest_handler_owned_calls_keep_activity_refresh_while_centralized_
             assert cache_spy.call_count == 1
             assert resolve_calls[-1].get("refresh_activity", True) is True
 
-            # 2) centralized-gate: config(set) suppresses both resolver & outer refresh
+            # 2) resident-exempt-eligible (reject): record_progress_pulse retains renewal
             touch_spy.reset_mock()
             cache_spy.reset_mock()
+            pin_refreshes.clear()
+            await access._resolve_http_session_binding(
+                "record_progress_pulse", {}, signals, None
+            )
+            assert touch_spy.await_count == 1
+            assert cache_spy.call_count == 1
+            assert resolve_calls[-1].get("refresh_activity", True) is True
+            assert pin_refreshes and all(r is True for r in pin_refreshes)
+
+            # 3) unconditionally refused (reject_no_exempt): config(set) suppresses renewal
+            touch_spy.reset_mock()
+            cache_spy.reset_mock()
+            pin_refreshes.clear()
             await access._resolve_http_session_binding(
                 "config",
-                {"action": "set", "client_session_id": "pinned-sid"},
+                {"action": "set"},
                 signals,
                 None,
             )
             assert touch_spy.await_count == 0
             assert cache_spy.call_count == 0
             assert resolve_calls[-1].get("refresh_activity") is False
+            assert pin_refreshes and all(r is False for r in pin_refreshes)
     finally:
         reset_session_context(ctx_tok)
 

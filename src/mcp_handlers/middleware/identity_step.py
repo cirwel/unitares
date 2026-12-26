@@ -776,8 +776,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         # Sticky-cache hit = fingerprint/connection reuse with no per-call
         # proof (including shared Mcp-Session-Id connections where subagents
         # ride the parent's connection). Stamp server_inferred so strict gates
-        # always refuse proofless sticky hits unless explicitly exempt. Mirror
-        # of the REST sticky path in http_routes/access._consult_http_sticky_binding.
+        # always refuse proofless sticky hits unless explicitly exempt; cold
+        # derive_session_key preserves master's existing mcp_session_id
+        # classification for stateful Streamable HTTP clients. Mirror of the
+        # REST sticky path in http_routes/access._consult_http_sticky_binding.
         set_session_proof_origin("server_inferred")
         client_hint = arguments.get("client_hint") if arguments else None
         identity_result = {
@@ -812,14 +814,14 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         invalidate_transport_binding(transport_key)
 
     from src.mcp_handlers.identity_bootstrap import (
-        is_centralized_inferred_gate_call,
         is_strict_identity_required,
+        is_unconditionally_refused_inferred_call,
     )
-    _centralized_strict = (
+    _unconditionally_refused_strict = (
         is_strict_identity_required()
-        and is_centralized_inferred_gate_call(name, arguments)
+        and is_unconditionally_refused_inferred_call(name, arguments)
     )
-    if _centralized_strict:
+    if _unconditionally_refused_strict:
         session_key = await derive_session_key(
             signals, arguments, refresh_pin_ttl=False
         )
@@ -1124,12 +1126,14 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         # Middleware resolves the CURRENT session's binding (established by
         # onboard/identity earlier). resume=True is correct here — we are NOT
         # creating new identities, we are looking up the existing one.
-        # On strict centralized-gate calls with a server_inferred binding,
-        # suppress resolver-level Redis/PG TTL refreshes so refused traffic
-        # cannot prolong an inferred session.
+        # On strict unconditionally-refused (reject_no_exempt) calls with a
+        # server_inferred binding, suppress resolver-level Redis/PG TTL
+        # refreshes so refused traffic cannot prolong an inferred session;
+        # resident-exempt-eligible (reject) and handler_owned calls retain
+        # normal renewal so accepted exempt resident traffic stays alive.
         from ..context import get_session_proof_origin as _get_pre_resolve_proof
         _suppress_resolver_refresh = (
-            _centralized_strict
+            _unconditionally_refused_strict
             and _get_pre_resolve_proof() == "server_inferred"
             and not _token_agent_uuid
         )
@@ -1363,11 +1367,10 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
             logger.info(f"[DISPATCH] Ephemeral identity created (not persisted): {bound_agent_id[:8]}...")
 
         # Update session TTL for persisted identities — skip on server-inferred
-        # strict calls governed by the centralized gate so refused calls do not
-        # extend an inferred session's TTL.
+        # strict calls that will be unconditionally refused (reject_no_exempt).
         from ..context import get_session_proof_origin as _get_proof_origin
         _skip_inferred_persistence = (
-            _centralized_strict
+            _unconditionally_refused_strict
             and _get_proof_origin() == "server_inferred"
         )
         if identity_result.get("persisted") and not _skip_inferred_persistence:
@@ -1508,7 +1511,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # about to face the centralized caller-proof gate.
     from ..context import get_session_proof_origin as _get_final_proof_origin
     _skip_inferred_cache_writes = (
-        _centralized_strict
+        _unconditionally_refused_strict
         and _get_final_proof_origin() == "server_inferred"
     )
     if (
@@ -1548,11 +1551,11 @@ async def enforce_caller_proven_identity(
 ) -> Any:
     """Centralized strict gate for server-inferred bindings on /mcp/.
 
-    Runs immediately after ``resolve_identity`` (and before
-    ``verify_trajectory``, ``resolve_alias``, ``inject_identity``, and
-    ``validate_params``) so refused calls never mutate arguments, verify
-    trajectories, charge rate limits, or attribute audit rows to the
-    inferred agent.
+    Runs immediately after ``resolve_identity`` (and before the dispatch
+    ``verify_trajectory`` step, ``resolve_alias``, ``inject_identity``, and
+    ``validate_params``) so refused calls never run the dispatch
+    ``verify_trajectory`` step, mutate arguments, charge rate limits, or
+    attribute audit rows to the inferred agent.
     """
     from src.mcp_handlers.identity_bootstrap import inferred_binding_gate_refusal
 
