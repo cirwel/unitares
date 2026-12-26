@@ -1,0 +1,1 @@
+- **review gate:** a recorded GLM review counts as its own model family (`zhipu`), so it can supply a second-family review, and a GLM-authored change cannot be approved by GLM. `review.sh` does not run GLM; reviews are recorded by hand.

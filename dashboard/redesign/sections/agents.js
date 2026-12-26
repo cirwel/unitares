@@ -28,8 +28,13 @@
   let pageSize = 20;
   let selectedId = null;
   let histChart = null;
+  let histReqVersion = 0;
   let histMode = "recent"; // "recent" (raw events) | "all" (full lifespan, sampled)
+  let histScale = "full"; // "full" | "fit"
+  let histSignal = "smoothed"; // "smoothed" | "innovation"
   const histCache = {};
+  const MIN_STATE_FIT_SPAN = 0.08;
+  const MIN_INNOVATION_FIT_SPAN = 0.04;
   // Deep-link intent from the Overview's Stuck card. Consume-once: applied on
   // navigation, never re-asserted (see focus()).
   let pendingFocus = null;
@@ -114,8 +119,188 @@
     </div>`;
   }
 
+  const recordedSource = (s) => typeof s === "string" && s.length > 0 && !["unknown", "unknown_legacy"].includes(s);
+
+  function histProducer(point, dimension) {
+    const t = (point && point.telemetry) || {};
+    const legacy = t.schema === "eisv.telemetry.summary.legacy";
+    if (dimension === "coherence") {
+      const known = !legacy && recordedSource(t.coherence_source) && recordedSource(t.coherence_role);
+      return {
+        key: known ? JSON.stringify([t.coherence_source, t.coherence_role]) : "unrecorded",
+        known,
+        label: known ? (t.coherence_role === "ode_control_feedback" ? "ODE feedback" : t.coherence_source) : "source unrecorded",
+        detail: `Coherence: ${t.coherence_source || "unrecorded"} (${t.coherence_role || "unrecorded"})`,
+      };
+    }
+    const primary = t.primary_source, input = t.measurement_source;
+    const known = !legacy && recordedSource(primary) && recordedSource(input);
+    const label = !known ? "source unrecorded"
+      : primary === "ode_fallback" ? "ODE startup"
+      : primary === "behavioral" ? `Behavioral / ${input.replaceAll("_", " ")}`
+      : `${primary} / ${input}`;
+    return {
+      key: known ? JSON.stringify([primary, input]) : "unrecorded",
+      known,
+      label,
+      detail: `Estimator: ${primary || "unrecorded"} · source: ${input || "unrecorded"}${legacy ? " (legacy inference)" : ""}`,
+    };
+  }
+
+  function histAxisUnscored(point, dimension) {
+    if (dimension === "coherence") return false;
+    if (window.DATA && typeof window.DATA.isUnscoredBehavioralAxis === "function") {
+      return window.DATA.isUnscoredBehavioralAxis(point, dimension);
+    }
+    const readings = point && point.axis_readings;
+    if (!readings || readings.shown_from !== "behavioral" || !readings.axes) return false;
+    const unscored = (ax) => {
+      const entry = readings.axes[ax];
+      return !!(entry && (entry.status === "never_read" || entry.status === "stale"));
+    };
+    return dimension === "V" ? (unscored("V") || unscored("E") || unscored("I")) : unscored(dimension);
+  }
+
+  function histFormatTermShift(map) {
+    if (!map || typeof map !== "object") return "";
+    return Object.keys(map).filter((ax) => Array.isArray(map[ax]) && map[ax].length)
+      .map((ax) => `${ax}[${map[ax].join(", ")}]`).join(", ");
+  }
+
+  function histInflectionLines(point) {
+    const lines = [];
+    const t = (point && point.telemetry) || {};
+    const raw = t.behavioral_raw_observation;
+    if (t.primary_source === "behavioral" && raw && typeof raw === "object") {
+      const parts = ["E", "I", "S"].filter((ax) => typeof raw[ax] === "number" && Number.isFinite(raw[ax]))
+        .map((ax) => `${ax}=${raw[ax].toFixed(3)}`);
+      if (parts.length) lines.push(`Raw obs: ${parts.join(" · ")}`);
+    }
+    const readings = point && point.axis_readings;
+    if (readings && readings.axes && typeof readings.axes === "object") {
+      const tags = ["E", "I", "S", "V"].map((ax) => {
+        const entry = readings.axes[ax];
+        if (!entry) return null;
+        if (entry.status === "held" && entry.checkins_since_read != null) return `${ax}:held(${entry.checkins_since_read})`;
+        return `${ax}:${entry.status}`;
+      }).filter(Boolean);
+      if (tags.length) lines.push(`Axes: ${tags.join(" · ")}`);
+    }
+    const inf = point && point.inflection;
+    if (inf && Array.isArray(inf.causes)) {
+      if (inf.causes.includes("source_switch") && inf.source_change) {
+        lines.push(`Source switch: ${inf.source_change.from} → ${inf.source_change.to}`);
+      }
+      if (inf.causes.includes("instrument_change") && inf.instrument_change) {
+        lines.push(`Instrument: ${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"}`);
+      }
+      if (inf.causes.includes("composition_shift")) {
+        const added = histFormatTermShift(inf.added_terms);
+        const dropped = histFormatTermShift(inf.dropped_terms);
+        const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
+        lines.push(`Composition shift: ${parts || "active terms changed"}`);
+      } else if (inf.causes.includes("held_carry")) {
+        lines.push("Held carry (no new base reading)");
+      }
+    }
+    const gapInf = point && point.sampled_interval_inflection;
+    if (gapInf && Array.isArray(gapInf.causes) && gapInf.causes.length) {
+      const skipped = gapInf.skipped_observations || 1;
+      if (gapInf.causes.includes("source_switch") && gapInf.source_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): ${gapInf.source_change.from} → ${gapInf.source_change.to}`);
+      } else if (gapInf.causes.includes("source_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): source excursion`);
+      } else if (gapInf.causes.includes("unplotted_source_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded source transition`);
+      }
+      if (gapInf.causes.includes("instrument_change") && gapInf.instrument_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): instrument ${gapInf.instrument_change.from || "unrecorded"} → ${gapInf.instrument_change.to || "unrecorded"}`);
+      } else if (gapInf.causes.includes("instrument_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): instrument excursion`);
+      } else if (gapInf.causes.includes("unplotted_instrument_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded instrument transition`);
+      }
+      if (gapInf.causes.includes("composition_shift")) {
+        const added = histFormatTermShift(gapInf.added_terms);
+        const dropped = histFormatTermShift(gapInf.dropped_terms);
+        const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
+        lines.push(`Prior sampled gap (${skipped} unplotted): ${parts || "active terms changed"}`);
+      } else if (gapInf.causes.includes("composition_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): transient composition shift`);
+      } else if (gapInf.causes.includes("unplotted_composition_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded composition transition`);
+      }
+    }
+    const sc = point && point.stated_confidence;
+    if (sc && typeof sc === "object" && typeof sc.value === "number") {
+      const ref = typeof sc.reference === "number"
+        ? ` (median ${sc.reference.toFixed(2)}, Δ${sc.deviation >= 0 ? "+" : ""}${Number(sc.deviation || 0).toFixed(2)}, n=${sc.statements || "?"})`
+        : "";
+      lines.push(`Stated confidence: ${sc.value.toFixed(2)}${ref}`);
+    }
+    return lines;
+  }
+
+  function histInnovationAt(point, dimension) {
+    const t = (point && point.telemetry) || {};
+    if (t.schema === "eisv.telemetry.summary.legacy") return null;
+    if (t.primary_source !== "behavioral" || !recordedSource(t.measurement_source)) return null;
+    const inn = t.behavioral_innovation;
+    const val = inn && typeof inn === "object" ? inn[dimension] : null;
+    return typeof val === "number" && Number.isFinite(val) ? val : null;
+  }
+
+  function histYBounds(datasets, isInn) {
+    const digits = (histScale === "fit" || isInn) ? 3 : 2;
+    const tickFmt = (v) => Number(v).toFixed(digits);
+    const vals = [];
+    (datasets || []).forEach((d) => {
+      (d.data || []).forEach((v) => { if (typeof v === "number" && Number.isFinite(v)) vals.push(v); });
+    });
+    const fullMin = -1;
+    const fullMax = 1;
+    const domainMin = isInn ? -2 : -1;
+    const domainMax = isInn ? 2 : 1;
+    if (!vals.length) {
+      return { min: fullMin, max: fullMax, ticks: { callback: tickFmt } };
+    }
+    let lo = Math.min.apply(null, vals);
+    let hi = Math.max.apply(null, vals);
+    if (histScale !== "fit" && !isInn) {
+      return {
+        min: lo < fullMin ? Math.min(domainMin, lo) : fullMin,
+        max: hi > fullMax ? Math.max(domainMax, hi) : fullMax,
+        ticks: { callback: tickFmt },
+      };
+    }
+    if (isInn) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+    const minSpan = isInn ? MIN_INNOVATION_FIT_SPAN : MIN_STATE_FIT_SPAN;
+    const rawSpan = hi - lo;
+    const pad = Math.max(rawSpan * 0.15, (minSpan - rawSpan) / 2, 0.005);
+    const clampMin = Math.min(domainMin, lo);
+    const clampMax = Math.max(domainMax, hi);
+    let min = Math.min(lo, Math.max(clampMin, lo - pad));
+    let max = Math.max(hi, Math.min(clampMax, hi + pad));
+    if (max - min < minSpan) {
+      const deficit = minSpan - (max - min);
+      if (min - deficit / 2 >= clampMin && max + deficit / 2 <= clampMax) {
+        min -= deficit / 2; max += deficit / 2;
+      } else if (min <= clampMin) {
+        max = Math.min(clampMax, clampMin + minSpan);
+      } else {
+        min = Math.max(clampMin, clampMax - minSpan);
+      }
+    }
+    return {
+      min: Math.floor(min * 1000) / 1000,
+      max: Math.ceil(max * 1000) / 1000,
+      ticks: { callback: tickFmt },
+    };
+  }
+
   // EISV trajectory chart for the open agent (Chart.js, theme-aware token colours).
   async function renderHistory(id) {
+    const reqVersion = ++histReqVersion;
     if (histChart) { histChart.destroy(); histChart = null; }
     const canvas = document.getElementById("ag-hist");
     const meta = document.getElementById("ag-hist-meta");
@@ -124,12 +309,14 @@
     let entry = histCache[ck];
     if (!entry) { // fetch once per (agent, mode); re-renders (search/filter) reuse the cache
       const r = await DATA.agentHistory(id, { limit: 200, mode: histMode });
-      if (selectedId !== id || !document.getElementById("ag-hist")) return; // selection changed mid-fetch
+      if (reqVersion !== histReqVersion || selectedId !== id || !document.getElementById("ag-hist")) return;
       const d = r.data || {};
       entry = { pts: (d.points || []).filter(Boolean), total: d.total || 0,
         observationSummary: d.observationSummary || null };
       histCache[ck] = entry;
     }
+    if (reqVersion !== histReqVersion || selectedId !== id) return;
+    if (histChart) { histChart.destroy(); histChart = null; }
     const pts = entry.pts, total = entry.total, observationSummary = entry.observationSummary || {};
     if (!pts.length) { if (meta) meta.textContent = "· no recorded history yet"; return; }
     // Context-aware framing: how much of the agent's life is shown, and over what
@@ -138,11 +325,12 @@
     const spanMs = pts.length > 1 ? (Date.parse(pts[pts.length - 1].t) - Date.parse(pts[0].t)) : 0;
     const wideSpan = spanMs > 1.5 * 864e5; // > ~1.5 days ⇒ label by date, not clock
     const fmtSpan = (ms) => { const h = ms / 3.6e6; return h < 1 ? Math.round(ms / 6e4) + "m" : h < 48 ? h.toFixed(0) + "h" : (h / 24).toFixed(0) + "d"; };
+    const hasInn = pts.some((pt) => ["E", "I", "S", "V"].some((dim) => histInnovationAt(pt, dim) !== null));
     if (meta) {
       const span = spanMs ? " · spans " + fmtSpan(spanMs) : "";
       const ofTotal = total > pts.length ? " of " + total.toLocaleString() : "";
       const deep = total > pts.length || histMode === "all"; // more history than recent holds
-      const seg = (m, label) => `<button data-hmode="${m}" class="hmode${histMode === m ? " on" : ""}" style="font:inherit;cursor:pointer;background:none;border:none;padding:0 4px;color:${histMode === m ? "var(--ink-2)" : "var(--faint)"};text-decoration:${histMode === m ? "underline" : "none"}">${label}</button>`;
+      const btn = (cls, attr, val, active, label, title) => `<button data-${attr}="${val}" class="${cls}${active ? " on" : ""}"${title ? ` title="${esc(title)}"` : ""} style="font:inherit;cursor:pointer;background:none;border:none;padding:0 4px;color:${active ? "var(--ink-2)" : "var(--faint)"};text-decoration:${active ? "underline" : "none"}">${label}</button>`;
       const reports = observationSummary.agent_reports;
       const substrate = observationSummary.substrate_rows;
       const envelopes = observationSummary.telemetry_envelopes;
@@ -152,9 +340,17 @@
       const telemetry = typeof envelopes !== "number" ? ""
         : envelopes === 0 ? " · telemetry legacy/missing"
           : ` · ${envelopes}/${stateRows} telemetry`;
-      meta.innerHTML = "· " + pts.length + (histMode === "all" ? " sampled" : "") + " state observations" + ofTotal + span + provenance + telemetry
-        + (deep ? ` &nbsp; ${seg("recent", "recent")}${seg("all", "full lifespan")}` : "");
+      const innEmpty = histSignal === "innovation" && !hasInn ? " · no recorded behavioral innovation in window" : "";
+      const scaleControls = histSignal === "innovation"
+        ? ` &nbsp; <span title="Innovation always auto-fits around zero">auto-fit (±0)</span>`
+        : ` &nbsp; ${btn("hscale", "hscale", "full", histScale === "full", "full scale")}${btn("hscale", "hscale", "fit", histScale === "fit", "fit range", "Auto-fit y-axis with 0.08 noise floor")}`;
+      meta.innerHTML = "· " + pts.length + (histMode === "all" ? " sampled" : "") + " state observations" + ofTotal + span + provenance + telemetry + innEmpty
+        + (deep ? ` &nbsp; ${btn("hmode", "hmode", "recent", histMode === "recent", "recent")}${btn("hmode", "hmode", "all", histMode === "all", "full lifespan")}` : "")
+        + scaleControls
+        + ` &nbsp; ${btn("hsignal", "hsignal", "smoothed", histSignal === "smoothed", "smoothed")}${btn("hsignal", "hsignal", "innovation", histSignal === "innovation", "innovation", "Pre-EMA behavioral innovation (obs − prior smoothed)")}`;
       meta.querySelectorAll(".hmode").forEach((b) => { b.onclick = () => { if (b.dataset.hmode !== histMode) { histMode = b.dataset.hmode; renderHistory(selectedId); } }; });
+      meta.querySelectorAll(".hscale").forEach((b) => { b.onclick = () => { if (b.dataset.hscale !== histScale) { histScale = b.dataset.hscale; renderHistory(selectedId); } }; });
+      meta.querySelectorAll(".hsignal").forEach((b) => { b.onclick = () => { if (b.dataset.hsignal !== histSignal) { histSignal = b.dataset.hsignal; renderHistory(selectedId); } }; });
     }
     // Fall back the State bars to the agent's most recent state observation when
     // the live list-metrics are null — clearly labelled, so it never reads as
@@ -170,30 +366,125 @@
     const labels = pts.map((p) => wideSpan ? (p.t || "").slice(5, 10) : (p.t || "").slice(11, 16));
     // Event-based: each state observation is a discrete, hover-trackable point;
     // straight segments (no tension) reflect actual rows, not a smoothed
-    // interpolation. Markers shrink as the series gets denser.
+    // interpolation. Source changes break segments so ODE startup is never
+    // drawn as a behavioral drop.
     const pr = pts.length > 140 ? 1.3 : pts.length > 70 ? 1.8 : 2.6;
-    const ds = (label, key, color, dash) => ({
-      label, data: pts.map((p) => p[key]), borderColor: color, backgroundColor: color,
-      pointBackgroundColor: color, pointBorderColor: color,
-      borderWidth: 1.3, borderDash: dash || [], pointRadius: pr, pointHoverRadius: 5, tension: 0,
-    });
+    const isInn = histSignal === "innovation";
+    const buildDimDatasets = (dim, label, color, dash) => {
+      const producers = pts.map((p) => histProducer(p, dim));
+      const segField = dim === "coherence" ? "coherence" : "eisv";
+      const segAt = (idx) => (pts[idx].chart_segments || {})[segField];
+      if (isInn) {
+        const lanes = new Map();
+        producers.forEach((prod, idx) => {
+          if (histInnovationAt(pts[idx], dim) !== null) lanes.set(prod.key, prod);
+        });
+        if (!lanes.size) return [];
+        return Array.from(lanes.values()).map((lane) => ({
+          label: lanes.size > 1 ? `${label} · ${lane.label}` : label,
+          data: pts.map((p, idx) => producers[idx].key === lane.key ? histInnovationAt(p, dim) : null),
+          borderColor: color, backgroundColor: color,
+          pointBackgroundColor: color, pointBorderColor: color,
+          borderWidth: 1.3, borderDash: [],
+          pointRadius: Math.max(pr, 2.0), pointHoverRadius: 5,
+          fill: false, tension: 0, spanGaps: false, showLine: lane.known,
+          segment: { borderColor: (ctx) => Number.isInteger(segAt(ctx.p0DataIndex)) && segAt(ctx.p0DataIndex) === segAt(ctx.p1DataIndex) ? color : "transparent" },
+        }));
+      }
+      const lanes = new Map();
+      producers.forEach((prod, idx) => {
+        if (!histAxisUnscored(pts[idx], dim)) lanes.set(prod.key, prod);
+      });
+      const anyShift = pts.some((p) => p && p.inflection && Array.isArray(p.inflection.causes) && p.inflection.causes.includes("composition_shift"));
+      return Array.from(lanes.values()).map((lane) => {
+        const baseStyle = lane.known ? (lane.label === "ODE startup" ? "triangle" : "circle") : "crossRot";
+        const pointStyle = anyShift && lane.known && lane.label !== "ODE startup"
+          ? pts.map((p) => (p && p.inflection && Array.isArray(p.inflection.causes) && p.inflection.causes.includes("composition_shift")) ? "rect" : baseStyle)
+          : baseStyle;
+        return {
+          label: `${label} · ${lane.label}`,
+          data: pts.map((p, idx) => (
+            producers[idx].key === lane.key
+            && !histAxisUnscored(p, dim)
+            && typeof p[dim] === "number"
+            && Number.isFinite(p[dim])
+              ? p[dim]
+              : null
+          )),
+          borderColor: color, backgroundColor: color,
+          pointBackgroundColor: color, pointBorderColor: color,
+          borderWidth: 1.3,
+          borderDash: dash || (lane.label === "ODE startup" ? [5, 4] : []),
+          pointStyle,
+          pointRadius: lane.known ? pr : Math.max(pr, 2.2),
+          pointHoverRadius: 5,
+          fill: false, tension: 0, spanGaps: false, showLine: lane.known,
+          segment: { borderColor: (ctx) => Number.isInteger(segAt(ctx.p0DataIndex)) && segAt(ctx.p0DataIndex) === segAt(ctx.p1DataIndex) ? color : "transparent" },
+        };
+      });
+    };
+    const statedDatasets = [];
+    if (!isInn && pts.some((p) => p && p.stated_confidence && typeof p.stated_confidence.value === "number")) {
+      const accent = cv("--accent") || cv("--ink") || "#e2e8f0";
+      const mutedCol = cv("--muted") || "#94a3b8";
+      statedDatasets.push({
+        label: "stated conf (unscored)",
+        data: pts.map((p) => (p && p.stated_confidence && typeof p.stated_confidence.value === "number") ? p.stated_confidence.value : null),
+        borderColor: accent, backgroundColor: accent,
+        pointBackgroundColor: accent, pointBorderColor: accent,
+        pointStyle: "rectRot", pointRadius: Math.max(pr + 1.2, 3.5), pointHoverRadius: 5.5,
+        fill: false, tension: 0, spanGaps: false, showLine: false,
+      });
+      if (pts.some((p) => p && p.stated_confidence && typeof p.stated_confidence.reference === "number")) {
+        statedDatasets.push({
+          label: "stated conf median",
+          data: pts.map((p) => (p && p.stated_confidence && typeof p.stated_confidence.reference === "number") ? p.stated_confidence.reference : null),
+          borderColor: mutedCol, backgroundColor: mutedCol,
+          borderWidth: 1.1, borderDash: [2, 3], pointRadius: 0,
+          fill: false, tension: 0, spanGaps: true, showLine: true,
+        });
+      }
+    }
+    const datasets = isInn ? [
+      ...buildDimDatasets("E", "ΔE", cv("--eisv-e")),
+      ...buildDimDatasets("I", "ΔI", cv("--eisv-i")),
+      ...buildDimDatasets("S", "ΔS", cv("--eisv-s")),
+      ...buildDimDatasets("V", "ΔV", cv("--eisv-v")),
+    ] : [
+      ...buildDimDatasets("E", "E", cv("--eisv-e")),
+      ...buildDimDatasets("I", "I", cv("--eisv-i")),
+      ...buildDimDatasets("S", "S", cv("--eisv-s")),
+      ...buildDimDatasets("V", "V", cv("--eisv-v")),
+      ...buildDimDatasets("coherence", "coherence", cv("--eisv-c"), [4, 3]),
+      ...statedDatasets,
+    ];
+    if (canvas.parentElement) {
+      canvas.parentElement.style.height = `${Math.max(170, 130 + datasets.length * 16)}px`;
+    }
     const grid = cv("--line"), tick = cv("--muted");
+    const yScale = histYBounds(datasets, isInn);
     histChart = new window.Chart(canvas, {
       type: "line",
-      data: { labels, datasets: [
-        ds("E", "E", cv("--eisv-e")), ds("I", "I", cv("--eisv-i")),
-        ds("S", "S", cv("--eisv-s")), ds("V", "V", cv("--eisv-v")),
-        ds("coherence", "coherence", cv("--eisv-c"), [4, 3]),
-      ] },
+      data: { labels, datasets },
       options: {
         responsive: true, maintainAspectRatio: false, animation: { duration: 200 },
         interaction: { mode: "index", intersect: false },
         plugins: { legend: { display: true, position: "bottom", labels: { color: tick, font: { family: "Inter", size: 10 }, boxWidth: 9, boxHeight: 9, usePointStyle: true } },
           tooltip: { backgroundColor: cv("--surface"), borderColor: cv("--line-2"), borderWidth: 1, titleColor: cv("--ink"), bodyColor: tick, titleFont: { family: "Geist Mono" }, bodyFont: { family: "Geist Mono", size: 10 },
-            callbacks: { title: (its) => { const p = pts[its[0] && its[0].dataIndex]; return p && p.t ? new Date(p.t).toLocaleString() : ""; } } } },
+            callbacks: {
+              title: (its) => { const p = pts[its[0] && its[0].dataIndex]; return p && p.t ? new Date(p.t).toLocaleString() : ""; },
+              afterBody: (its) => {
+                const p = pts[its[0] && its[0].dataIndex];
+                if (!p) return [];
+                const lines = [histProducer(p, "E").detail];
+                if (isInn) lines.push("Pre-EMA innovation (obs − prior smoothed)");
+                else lines.push(histProducer(p, "coherence").detail);
+                return lines.concat(histInflectionLines(p));
+              },
+            } } },
         scales: {
           x: { grid: { color: grid, drawTicks: false }, ticks: { color: tick, font: { family: "Geist Mono", size: 9 }, maxRotation: 0, autoSkipPadding: 24 } },
-          y: { min: -0.6, max: 1, grid: { color: grid }, ticks: { color: tick, font: { family: "Geist Mono", size: 9 }, callback: (v) => v.toFixed(1) } },
+          y: { min: yScale.min, max: yScale.max, grid: { color: grid }, ticks: { color: tick, font: { family: "Geist Mono", size: 9 }, callback: yScale.ticks.callback } },
         },
       },
     });
@@ -542,5 +833,9 @@
     flushFocus(); // a deep-link that arrived before this section existed
   }
 
-  window.Agents = { load, select, focus };
+  function retheme() {
+    if (selectedId && document.getElementById("ag-hist") && window.Chart) renderHistory(selectedId);
+  }
+
+  window.Agents = { load, select, focus, retheme };
 })();

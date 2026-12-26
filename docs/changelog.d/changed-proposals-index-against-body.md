@@ -1,0 +1,1 @@
+- The proposals index guard now reports a row tagged Built whose document's own status line still says draft, proposed or design only. Archived records are left as written.

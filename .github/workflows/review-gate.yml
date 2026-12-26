@@ -73,4 +73,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
-        run: python3 scripts/dev/review_gate.py --pr "$PR" ci --repo "$GITHUB_REPOSITORY" --post-status
+        # -I: isolated mode. The script's directory is not on the import path,
+        # so the gate imports only the standard library, never a sibling file.
+        run: python3 -I scripts/dev/review_gate.py --pr "$PR" ci --repo "$GITHUB_REPOSITORY" --post-status

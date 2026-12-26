@@ -47,6 +47,9 @@ FRIENDLY_SEARCH_DETAILS_REQUESTED_KEY = "_friendly_search_details_requested"
 # (ToolAlias.default_response_mode); ranked below response_mode, the agent's
 # verbosity preference and the server-wide override.
 ALIAS_RESPONSE_MODE_KEY = "_alias_response_mode"
+# Marks calls dispatched through the sync_state alias (whose receipt envelope
+# omits E/I/S/V and axis_readings, unlike canonical process_agent_update).
+SYNC_STATE_ALIAS_KEY = "_sync_state_alias"
 
 
 def caller_response_mode(arguments: Any) -> Any:

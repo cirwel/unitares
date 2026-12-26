@@ -46,6 +46,7 @@ from src.local_inference_env import (
     model_not_configured_message,
     resolve_local_model,
 )
+from src import inference_config
 from src.logging_utils import get_logger
 from src.mcp_handlers.context import get_context_resolved_agent_id
 from .inference_outcome import InferenceOutcome, record_inference_call
@@ -358,6 +359,30 @@ def _hf_cooldown_failure(cooling: dict[str, Any]) -> InferenceOutcome:
     )
 
 
+def _switched_off_outcome(host_id: str) -> InferenceOutcome | None:
+    """The refusal when the operator's inference hosts file stops this host."""
+    why = inference_config.host_switched_off(host_id)
+    if why is None:
+        return None
+    return InferenceOutcome.failed(
+        f"Not sent: {why}",
+        code="INFERENCE_HOST_UNAVAILABLE",
+        category="system_error",
+        details={
+            "host_id": host_id,
+            "reason": "stopped_by_hosts_file",
+            "dispatch_phase": "preflight",
+        },
+        recovery={
+            "action": (
+                "Use another host, or have the operator change "
+                "UNITARES_INFERENCE_HOSTS_FILE."
+            ),
+            "related_tools": ["list_inference_hosts"],
+        },
+    )
+
+
 async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
     """Run one standard advisory inference without an MCP response envelope."""
     if not OPENAI_AVAILABLE:
@@ -425,6 +450,9 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                     "related_tools": ["list_inference_hosts", "delegate_inference"],
                 },
             )
+        switched_off = _switched_off_outcome(str(host_id))
+        if switched_off is not None:
+            return switched_off
         if not host.get("configured") or not host.get("available"):
             if host_id == "hf:router" and host.get("configured") and host.get("cooldown"):
                 return _hf_cooldown_failure(host["cooldown"])
@@ -502,6 +530,13 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
     # Set on the local route: where the configured endpoint sits (from its URL).
     local_endpoint = None
 
+    # The operator's hosts file can stop either host. Checked here for a route
+    # already decided; auto routing below checks each host as it considers it.
+    if provider == "ollama" or (privacy == "local" and not wants_hf) or wants_hf:
+        switched_off = _switched_off_outcome("hf:router" if wants_hf else "ollama:local")
+        if switched_off is not None:
+            return switched_off
+
     # Privacy routing: local unless the caller asked for a lane that is not.
     if provider == "ollama" or (privacy == "local" and not wants_hf):
         # Route to Ollama (local). Model names pass through verbatim so
@@ -560,7 +595,8 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # Auto-select: Try Ollama first (local, free), then HF.
         # Reuse the registry's cached probe instead of a second inline socket
         # connect — same source of truth, and it benefits from the TTL cache.
-        ollama_available = _ollama_available()
+        local_off = _switched_off_outcome("ollama:local")
+        ollama_available = local_off is None and _ollama_available()
         # The local route needs a model: the caller's, the configured one, or
         # the endpoint's only served one. With none, auto routing falls through
         # to the HF fallback.
@@ -581,8 +617,9 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         else:
             # Fallback: HF if a token is configured; otherwise give up.
             hf_token = os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_TOKEN")
+            hf_off = _switched_off_outcome("hf:router") if hf_token else None
 
-            if hf_token:
+            if hf_token and hf_off is None:
                 base_url = "https://router.huggingface.co/v1"
                 api_key = hf_token
                 model = "deepseek-ai/DeepSeek-R1:fastest" if model == "auto" else model
@@ -593,6 +630,10 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
             elif ollama_available:
                 # Reachable, but no model is named and no HF token to fall back on.
                 return _model_not_configured_outcome()
+            elif hf_off is not None or local_off is not None:
+                # Say what stopped the route instead of "start Ollama or set
+                # HF_TOKEN", which would not help.
+                return hf_off or local_off
             elif not await asyncio.to_thread(_configured_endpoint_is_ollama):
                 configured = display_url(model_base_url())
                 return InferenceOutcome.failed(

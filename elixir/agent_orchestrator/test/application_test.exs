@@ -128,4 +128,78 @@ defmodule AgentOrchestrator.ApplicationTest do
 
     assert Elixir.Application.get_env(:agent_orchestrator, :governance_rest_strict) == nil
   end
+
+  describe "configure_write_token/2" do
+    import ExUnit.CaptureLog
+
+    @variable "AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN"
+
+    setup do
+      saved = Elixir.Application.get_env(:agent_orchestrator, :write_bearer_token, :__unset__)
+
+      on_exit(fn ->
+        case saved do
+          :__unset__ -> Elixir.Application.delete_env(:agent_orchestrator, :write_bearer_token)
+          value -> Elixir.Application.put_env(:agent_orchestrator, :write_bearer_token, value)
+        end
+      end)
+
+      :ok
+    end
+
+    defp stored, do: Elixir.Application.get_env(:agent_orchestrator, :write_bearer_token)
+
+    test "unset, empty or blank stores nothing and warns once that the shared bearer suffices" do
+      for raw <- [nil, "", "   ", "\t\n"] do
+        Elixir.Application.put_env(:agent_orchestrator, :write_bearer_token, "stale")
+
+        log =
+          capture_log(fn -> assert :unset = Application.configure_write_token(raw, "shared") end)
+
+        assert stored() == nil
+        assert length(Regex.scan(~r/#{@variable} is not set/, log)) == 1
+        assert log =~ "write-capable launch profiles are startable with the shared bearer"
+      end
+    end
+
+    test "a value is stored trimmed, with no warning" do
+      log =
+        capture_log(fn ->
+          assert :set = Application.configure_write_token("  write-tok\n", "shared")
+        end)
+
+      assert stored() == "write-tok"
+      refute log =~ @variable
+    end
+
+    test "a value equal to the shared bearer is refused, naming both variables and no value" do
+      for {raw, shared} <- [{"same-value", "same-value"}, {" same-value ", "same-value\n"}] do
+        Elixir.Application.delete_env(:agent_orchestrator, :write_bearer_token)
+
+        error =
+          assert_raise ArgumentError, fn -> Application.configure_write_token(raw, shared) end
+
+        assert error.message =~ @variable
+        assert error.message =~ "AGENT_ORCHESTRATOR_BEARER_TOKEN"
+        refute error.message =~ "same-value"
+        assert stored() == nil
+      end
+    end
+
+    test "a value without a shared bearer is stored (the surface is 503 either way)" do
+      capture_log(fn -> assert :set = Application.configure_write_token("write-tok", nil) end)
+      assert stored() == "write-tok"
+    end
+
+    test "a value no header can carry is kept, so the profiles fail closed, and is warned about" do
+      for raw <- ["two words", "line\nbreak", "tab\there"] do
+        log =
+          capture_log(fn -> assert :set = Application.configure_write_token(raw, "shared") end)
+
+        assert stored() == raw
+        assert log =~ "holds whitespace or non-printing characters"
+        refute log =~ raw
+      end
+    end
+  end
 end

@@ -44,9 +44,12 @@ surface, it is treated as privileged:
 - **Multiply gated when enabled.** Every effect re-certifies **strong-tier identity**
   and passes a **per-effect governance veto** (`POST /v1/effect-veto`) on every path;
   the plane is bearer-gated and loopback-bound by default, with per-class payload
-  ceilings and content-hash reversibility/recovery.
+  ceilings and content-hash reversibility/recovery. A `file_write` must also land
+  under a directory listed in `UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`, which is
+  empty by default.
 - **In scope.** Bypassing any of those gates to commit an unsanctioned effect is a
-  security issue — please report it.
+  security issue — please report it. A `file_write` that lands outside the listed
+  directories counts.
 
 The maintainer's own dogfood deployment runs this plane **enabled** (it is off for
 everyone else by default, and reachable only via loopback + bearer token there).

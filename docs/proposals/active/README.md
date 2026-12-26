@@ -11,8 +11,8 @@ Files here are capped at 800 lines. Files already longer are listed with their c
 | Document | Status |
 |---|---|
 | [`plexus-scope.md`](plexus-scope.md) | **Built** · Active boundary name over the live Surface Lease Plane; Plexus Zero retained as manual fallback |
-| [`surface-lease-plane-v0.md`](surface-lease-plane-v0.md) | **Built (partial)** · The lease-plane RFC, v0.11+. Phase A shipped 2026-05-03 (PR #305); Phase B promotion window opened 2026-05-16; `resident` enforcement shipped (PR #476) |
-| [`surface-lease-plane-phase-a-plan.md`](surface-lease-plane-phase-a-plan.md) | **Built** · COMPLETE — Phase A execution plan, shipped with PR #305; retained here as the current PR-by-PR sequencing ledger cited by the BEAM roadmap and coordination kernel |
+| [`surface-lease-plane-v0.md`](surface-lease-plane-v0.md) | **Built (partial)** · Open items of the lease plane, and a map from the original section numbers. What is built is in [the reference](../../operations/lease-plane-reference.md) |
+| [`surface-lease-plane-phase-a-plan.md`](surface-lease-plane-phase-a-plan.md) | **Built** · Pointer to the completed Phase A build log in git history |
 
 ## BEAM footprint (substrate migration waves)
 

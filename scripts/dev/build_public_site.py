@@ -617,8 +617,9 @@ def build(out_dir: Path, cname: str | None) -> None:
 
     _write(
         "index.html",
-        title="UNITARES: accountability infrastructure for long-running AI agents",
+        title="UNITARES — open-source MCP server for shared agent memory & cross-model review",
         description=(
+            "Accountability infrastructure for long-running AI agents. "
             "One shared record for your AI coding agents: what each one found, "
             "what is still open, and which files are taken."
         ),

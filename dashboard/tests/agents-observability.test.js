@@ -157,4 +157,278 @@ describe("agents observability semantics", () => {
     expect(text).toContain("live");
     expect(text).not.toContain("not live · registry archived");
   });
+
+  it("separates startup source changes and supports fit-range and innovation views on agent trajectories", async () => {
+    const dom = new JSDOM('<div id="ag-mount"></div>', {
+      runScripts: "outside-only",
+      url: "https://governance.test/#agents",
+    });
+    const charts = [];
+    dom.window.DATA = {
+      agents: async () => ({
+        source: "live",
+        data: {
+          list: [{
+            agent_id: "ag-1",
+            label: "Active Worker",
+            status: "active",
+            tier: "emerging",
+            updates: 3,
+            last: "2026-12-24T12:03:00Z",
+            tags: [],
+            presence: { status: "live", signals: ["process_binding"] },
+            metrics: { E: 0.66, I: 0.50, S: 0.25, V: 0.0, coherence: 0.49, risk: 0.05, verdict: "safe" },
+          }],
+          summary: { total: 1, active: 1, observed: 1, unobserved: 0, live: 1, presenceUnknown: 0, presenceUnavailable: 0, archived: 0 },
+        },
+      }),
+      residentFreshness: async () => ({ source: "live", data: {} }),
+      stuckAgents: async () => ({ source: "live", data: [] }),
+      residentLiveness: () => "down",
+      agentHistory: async () => ({
+        source: "live",
+        data: {
+          total: 3,
+          observationSummary: { state_rows: 3, agent_reports: 3, substrate_rows: 0, other_rows: 0, telemetry_envelopes: 3 },
+          points: [
+            {
+              t: "2026-12-24T12:01:00Z", E: 0.72, I: 0.74, S: 0.20, V: -0.01, coherence: 0.50, risk: 0.05,
+              telemetry: {
+                primary_source: "ode_fallback", measurement_source: "ode_fallback",
+                coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback",
+                behavioral_innovation: { E: -0.10, I: null, S: 0.08, V: null },
+              },
+              chart_segments: { eisv: 1, coherence: 1 },
+            },
+            {
+              t: "2026-12-24T12:02:00Z", E: 0.68, I: 0.50, S: 0.24, V: 0.00, coherence: 0.49, risk: 0.05,
+              telemetry: {
+                primary_source: "behavioral", measurement_source: "behavioral_sensor",
+                coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback",
+                behavioral_innovation: { E: -0.055, I: null, S: 0.062, V: null },
+              },
+              chart_segments: { eisv: 2, coherence: 1 },
+            },
+            {
+              t: "2026-12-24T12:03:00Z", E: 0.66, I: 0.50, S: 0.25, V: -0.72, coherence: 0.49, risk: 0.05,
+              telemetry: {
+                primary_source: "behavioral", measurement_source: "behavioral_sensor",
+                coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback",
+                behavioral_innovation: { E: -0.021, I: null, S: 0.014, V: -1.20 },
+              },
+              chart_segments: { eisv: 2, coherence: 1 },
+            },
+          ],
+        },
+      }),
+    };
+    dom.window.Chart = class FakeChart {
+      constructor(canvas, config) {
+        if (canvas._activeChart) throw new Error("Canvas is already in use");
+        canvas._activeChart = this;
+        this.canvas = canvas;
+        this.data = config.data;
+        this.options = config.options;
+        charts.push(this);
+      }
+      destroy() {
+        if (this.canvas && this.canvas._activeChart === this) this.canvas._activeChart = null;
+      }
+    };
+
+    dom.window.eval(sectionSource);
+    await dom.window.Agents.load();
+    dom.window.document.querySelector(".ag-row").dispatchEvent(
+      new dom.window.Event("click", { bubbles: true }),
+    );
+    await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
+
+    // Startup ODE I=0.74 and behavioral I=0.50 are separated into distinct lanes instead of joined as a drop.
+    const smoothedChart = charts.at(-1);
+    const iSeries = smoothedChart.data.datasets.filter((d) => d.label.startsWith("I ·"));
+    expect(iSeries.map((d) => d.data)).toEqual([
+      [0.74, null, null],
+      [null, 0.50, 0.50],
+    ]);
+    // Coherence explicitly names ODE feedback in legend and tooltip, and V=-0.72 is not clipped in full scale.
+    const cohSeries = smoothedChart.data.datasets.find((d) => d.label.startsWith("coherence ·"));
+    expect(cohSeries.label).toContain("ODE feedback");
+    expect(smoothedChart.options.scales.y.min).toBe(-1);
+    expect(smoothedChart.options.plugins.tooltip.callbacks.afterBody([{ dataIndex: 1 }]).join(" "))
+      .toContain("Coherence: legacy_tanh_v (ode_control_feedback)");
+
+    // Toggle fit range: narrows y-axis to the observed band (including V=-0.72 < -0.6) with 3-decimal ticks.
+    dom.window.document.querySelector('[data-hscale="fit"]').click();
+    const fittedChart = charts.at(-1);
+    expect(fittedChart.options.scales.y.min).toBeLessThanOrEqual(-0.72);
+    expect(fittedChart.options.scales.y.max).toBeLessThan(0.99);
+    expect(fittedChart.options.scales.y.ticks.callback(0.6842)).toBe("0.684");
+
+    // Toggle innovation: plots behavioral-primary residuals only (point 0 stays null), handles |ΔV| > 1, and hides inert full/fit buttons.
+    dom.window.document.querySelector('[data-hsignal="innovation"]').click();
+    const innChart = charts.at(-1);
+    const deltaE = innChart.data.datasets.find((d) => d.label.startsWith("ΔE"));
+    expect(deltaE.data).toEqual([null, -0.055, -0.021]);
+    expect(innChart.options.scales.y.min).toBeLessThanOrEqual(-1.20);
+    expect(dom.window.document.querySelector('[data-hscale="full"]')).toBeNull();
+  });
+
+  it("drops stale out-of-order agentHistory responses without double-binding the canvas", async () => {
+    const dom = new JSDOM('<div id="ag-mount"></div>', {
+      runScripts: "outside-only",
+      url: "https://governance.test/#agents",
+    });
+    let resolveAll;
+    const charts = [];
+    dom.window.DATA = {
+      agents: async () => ({
+        source: "live",
+        data: {
+          list: [{
+            agent_id: "ag-race",
+            label: "Race Worker",
+            status: "active",
+            tier: "emerging",
+            updates: 300,
+            last: "2026-12-24T12:03:00Z",
+            tags: [],
+            presence: { status: "live", signals: ["process_binding"] },
+            metrics: { E: 0.7, I: 0.7, S: 0.2, V: 0, coherence: 0.5, risk: 0.05, verdict: "safe" },
+          }],
+          summary: { total: 1, active: 1, observed: 1, unobserved: 0, live: 1, presenceUnknown: 0, presenceUnavailable: 0, archived: 0 },
+        },
+      }),
+      residentFreshness: async () => ({ source: "live", data: {} }),
+      stuckAgents: async () => ({ source: "live", data: [] }),
+      residentLiveness: () => "down",
+      agentHistory: async (_id, opts) => {
+        if (opts.mode === "all") {
+          return new Promise((resolve) => { resolveAll = resolve; });
+        }
+        return {
+          source: "live",
+          data: {
+            total: 300,
+            points: [{ t: "2026-12-24T12:03:00Z", E: 0.71, I: 0.70, S: 0.20, V: 0.01, coherence: 0.50 }],
+          },
+        };
+      },
+    };
+    dom.window.Chart = class FakeChart {
+      constructor(canvas, config) {
+        if (canvas._activeChart) throw new Error("Canvas is already in use");
+        canvas._activeChart = this;
+        this.canvas = canvas;
+        this.data = config.data;
+        charts.push(this);
+      }
+      destroy() {
+        if (this.canvas && this.canvas._activeChart === this) this.canvas._activeChart = null;
+      }
+    };
+
+    dom.window.eval(sectionSource);
+    await dom.window.Agents.load();
+    dom.window.document.querySelector(".ag-row").dispatchEvent(
+      new dom.window.Event("click", { bubbles: true }),
+    );
+    await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
+
+    // Switch to uncached "all" (stays pending), then back to cached "recent" before "all" resolves.
+    dom.window.document.querySelector('[data-hmode="all"]').click();
+    dom.window.document.querySelector('[data-hmode="recent"]').click();
+    resolveAll({
+      source: "live",
+      data: {
+        total: 300,
+        points: [{ t: "2026-12-20T12:00:00Z", E: 0.22, I: 0.30, S: 0.60, V: -0.08, coherence: 0.45 }],
+      },
+    });
+    await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
+
+    // Active chart must remain the "recent" one (E=0.71), with no canvas collision error.
+    expect(charts.at(-1).data.datasets[0].data).toEqual([0.71]);
+  });
+
+  it("omits never-read behavioral axes from solid lines and renders sparse stated confidence + inflection tooltips", async () => {
+    const dom = new JSDOM('<div id="ag-mount"></div>', {
+      runScripts: "outside-only",
+      url: "https://governance.test/#agents",
+    });
+    const charts = [];
+    dom.window.DATA = {
+      agents: async () => ({
+        source: "live",
+        data: {
+          list: [{
+            agent_id: "ag-inf",
+            label: "Inflection Worker",
+            status: "active",
+            tier: "emerging",
+            updates: 3,
+            last: "2026-12-25T06:10:00Z",
+            tags: [],
+            presence: { status: "live", signals: ["process_binding"] },
+            metrics: { E: 0.77, I: 0.50, S: 0.17, V: 0.00, coherence: 0.50, risk: 0.08, verdict: "safe" },
+          }],
+          summary: { total: 1, active: 1, observed: 1, unobserved: 0, live: 1, presenceUnknown: 0, presenceUnavailable: 0, archived: 0 },
+        },
+      }),
+      residentFreshness: async () => ({ source: "live", data: {} }),
+      stuckAgents: async () => ({ source: "live", data: [] }),
+      residentLiveness: () => "down",
+      agentHistory: async () => ({
+        source: "live",
+        data: {
+          total: 2,
+          points: [
+            {
+              t: "2026-12-25T06:05:00Z", E: 0.74, I: 0.50, S: 0.18, V: 0.00, coherence: 0.50,
+              telemetry: { primary_source: "behavioral", measurement_source: "behavioral_sensor", coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback", behavioral_raw_observation: { E: 0.75, S: 0.17 } },
+              axis_readings: { shown_from: "behavioral", axes: { E: { status: "read" }, I: { status: "never_read" }, S: { status: "read" }, V: { status: "never_read" } } },
+              stated_confidence: { value: null, source: "not_stated", reference: 0.80, statements: 3 },
+              inflection: { causes: ["new_observation"], unscored_axes: ["I", "V"] },
+              chart_segments: { eisv: 1, coherence: 1 },
+            },
+            {
+              t: "2026-12-25T06:10:00Z", E: 0.77, I: 0.50, S: 0.17, V: 0.00, coherence: 0.50,
+              telemetry: { primary_source: "behavioral", measurement_source: "behavioral_sensor", coherence_source: "legacy_tanh_v", coherence_role: "ode_control_feedback", behavioral_raw_observation: { E: 0.79, S: 0.16 } },
+              axis_readings: { shown_from: "behavioral", axes: { E: { status: "read" }, I: { status: "never_read" }, S: { status: "read" }, V: { status: "never_read" } } },
+              stated_confidence: { value: 0.65, source: "stated", reference: 0.80, deviation: -0.15, statements: 4 },
+              inflection: { causes: ["composition_shift", "new_observation"], dropped_terms: { E: ["outcome_success"] }, unscored_axes: ["I", "V"] },
+              chart_segments: { eisv: 1, coherence: 1 },
+            },
+          ],
+        },
+      }),
+    };
+    dom.window.Chart = class FakeChart {
+      constructor(canvas, config) {
+        if (canvas._activeChart) throw new Error("Canvas is already in use");
+        canvas._activeChart = this;
+        this.canvas = canvas;
+        this.data = config.data;
+        this.options = config.options;
+        charts.push(this);
+      }
+      destroy() {
+        if (this.canvas && this.canvas._activeChart === this) this.canvas._activeChart = null;
+      }
+    };
+
+    dom.window.eval(sectionSource);
+    await dom.window.Agents.load();
+    dom.window.document.querySelector(".ag-row").dispatchEvent(new dom.window.Event("click", { bubbles: true }));
+    await new Promise((resolve) => dom.window.setTimeout(resolve, 0));
+
+    const chart = charts.at(-1);
+    expect(chart.data.datasets.some((d) => d.label.startsWith("I ·"))).toBe(false);
+    expect(chart.data.datasets.some((d) => d.label.startsWith("V ·"))).toBe(false);
+    const stated = chart.data.datasets.find((d) => d.label === "stated conf (unscored)");
+    expect(stated.showLine).toBe(false);
+    expect(stated.data).toEqual([null, 0.65]);
+    const tip = chart.options.plugins.tooltip.callbacks.afterBody([{ dataIndex: 1 }]).join(" ");
+    expect(tip).toContain("Composition shift: −E[outcome_success]");
+    expect(tip).toContain("Stated confidence: 0.65 (median 0.80, Δ-0.15, n=4)");
+  });
 });

@@ -71,6 +71,19 @@ class ToolAlias:
     # ranks below all three, so it is not an inject_default (which would
     # outrank the preference and be disclosed as a normalized parameter).
     default_response_mode: Optional[str] = None
+    # Deep documentation served by describe_tool(lite=False) while
+    # migration_note carries the compact advertised summary (routing line +
+    # optional Block 2 cues).
+    detail: Optional[str] = None
+
+
+def alias_full_description(alias: ToolAlias) -> str:
+    """Full description for ``describe_tool(lite=False)``: summary + detail."""
+    summary = (expand_description_pointers(alias.migration_note) or "").strip()
+    detail = (alias.detail or "").strip()
+    if summary and detail:
+        return f"{summary}\n\n{detail}"
+    return summary or detail
 
 @dataclass
 class ToolLifecycle:
@@ -164,38 +177,52 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "start_session": ToolAlias(
         old_name="start_session", new_name="onboard", reason="intuitive_alias",
         migration_note=(
-            "Register this process-instance and mint its agent identity; keep the "
-            "returned client_session_id for later calls. Call with force_new=true "
-            "— a bare call with no ownership proof is defaulted to force_new or "
-            "refused under strict identity, never resumed onto another process's "
-            "uuid. parent_agent_id claims succession from an EXITED predecessor: "
-            "naming a still-live parent is rejected as coincidental and the claim "
-            "cleared, unless spawn_reason marks a dispatched child or a "
-            "compaction continuation. Use identity to inspect or rename an "
-            "existing binding. onboard is the canonical twin; this name adds a "
-            "digest envelope. Read the uuid from agent_uuid; response_mode='full' "
-            "keeps the raw payload under raw_governance."
+            "Register this process-instance and mint its agent identity; pass "
+            "force_new=true and keep client_session_id for later calls.\n"
+            "Use identity to inspect or rename an existing binding; declare "
+            "parent_agent_id only for an exited predecessor or dispatched "
+            "child/compaction."
+        ),
+        detail=(
+            "Call with force_new=true — a bare call with no ownership proof is "
+            "defaulted to force_new or refused under strict identity, never "
+            "resumed onto another process's uuid. parent_agent_id claims "
+            "succession from an EXITED predecessor: naming a still-live parent "
+            "is rejected as coincidental and the claim cleared, unless "
+            "spawn_reason marks a dispatched child or a compaction continuation. "
+            "onboard is the canonical twin; this name adds a digest envelope. "
+            "Read the uuid from agent_uuid; response_mode='full' keeps the raw "
+            "payload under raw_governance."
         ),
         experience=True),
     "sync_state": ToolAlias(
         old_name="sync_state", new_name="process_agent_update", reason="intuitive_alias",
         migration_note=(
-            "Record a milestone check-in: save a checkpoint, preserve the raw "
-            "policy recommendation, and return the effective action. A server run "
-            "with UNITARES_CHECKIN_ASSESSOR=none returns only the checkpoint receipt, "
-            "with assessor none and no recommendation or action. Inferred pauses are observational "
-            "unless the operator enables actuation. A prediction_id — only when you pass "
-            "confidence — to grade that check-in later with record_result. The "
+            "Record a milestone check-in, save a checkpoint, and return a "
+            "receipt; to read without writing use check_working_state.\n"
+            "UNITARES_CHECKIN_ASSESSOR=none returns a checkpoint receipt with "
+            "no action. Pass confidence only for forecasts graded via "
+            "record_result; to preview without advancing state, call the "
+            "separate simulate_update tool."
+        ),
+        detail=(
+            "Saves a checkpoint, preserves the raw policy recommendation, and "
+            "returns the effective action. A server run with "
+            "UNITARES_CHECKIN_ASSESSOR=none returns only the checkpoint "
+            "receipt, with assessor none and no recommendation or action. "
+            "Inferred pauses are observational unless the operator enables "
+            "actuation. A prediction_id is minted only when you pass "
+            "confidence so record_result can grade that check-in later. The "
             "first call auto-binds an identity, except under strict identity, "
             "which refuses and points at start_session. Neither no-write path "
             "is a parameter of this tool: to preview a check-in without "
             "advancing state, call the separate simulate_update tool (it still "
             "appends an audit event); to read the current verdict without "
             "writing, call check_working_state. process_agent_update is the "
-            "canonical twin; "
-            "this name returns a receipt (a missing next_action means keep "
-            "your cadence); response_mode='compact' returns the digest "
-            "envelope, and 'full' adds the raw payload under raw_governance."
+            "canonical twin; this name returns a receipt (a missing "
+            "next_action means keep your cadence); response_mode='compact' "
+            "returns the digest envelope, and 'full' adds the raw payload "
+            "under raw_governance."
         ),
         param_normalizer=_CHECKIN_COMPLEXITY_NORMALIZER,
         experience=True,
@@ -203,8 +230,15 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "check_working_state": ToolAlias(
         old_name="check_working_state", new_name="get_governance_metrics", reason="intuitive_alias",
         migration_note=(
-            "Read your current governance state and verdict without running "
-            "a cycle, writing, or minting an identity; with "
+            "Read your current governance state and verdict without writing or "
+            "minting; to log work use sync_state.\n"
+            "Requires proof sent with the call (client_session_id, "
+            "X-Session-ID, or verified continuity_token); "
+            "UNITARES_CHECKIN_ASSESSOR=none returns identity, status, write "
+            "gate, and latest checkpoint."
+        ),
+        detail=(
+            "Runs no cycle, writes nothing, and mints no identity; with "
             "UNITARES_CHECKIN_ASSESSOR=none it reads identity, status, the "
             "write gate and the latest checkpoint instead. Only proof sent with "
             "the call reads your state (start_session's client_session_id, "
@@ -225,15 +259,19 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
         old_name="search_shared_memory", new_name="knowledge", reason="intuitive_alias",
         migration_note=(
             "Search shared memory (the knowledge graph) before you write; to "
-            "add a finding use store_finding.\n\n"
+            "add a finding use store_finding.\n"
+            "Serves unbound callers; set status or include_archived/"
+            "include_cold to include archived or cold rows."
+        ),
+        detail=(
             "Searches the cross-agent knowledge graph. Archived and cold rows "
             "appear only when you set status or include_archived / include_cold, "
             "or when a query finds under 3 other rows; resolved and closed ones "
             "always do. Each successful search appends a "
             "knowledge_read audit row (the reader and a redacted copy of the "
-            "query), so this tool is not annotated read-only. It serves unbound callers, so it works "
-            "before start_session, "
-            "unlike the writes: use store_finding to add a finding and "
+            "query), so this tool is not annotated read-only. It serves unbound "
+            "callers, so it works before start_session, unlike the writes: use "
+            "store_finding to add a finding and "
             "use_tool(tool_name='update_finding', ...) to revise one."
         ),
         inject_action="search",
@@ -253,7 +291,11 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
         old_name="store_finding", new_name="knowledge", reason="intuitive_alias",
         migration_note=(
             "Write a durable finding to the knowledge graph; search first, to "
-            "revise one use update_finding.\n\n"
+            "revise one use update_finding.\n"
+            "summary is required; every call mints a new discovery (budget "
+            "20/hour). For task or test outcomes use record_result."
+        ),
+        detail=(
             "Writes one new finding into the cross-agent knowledge graph "
             "and returns its discovery_id. summary is required; severity high or "
             "critical is refused unless the session is bound to a registered "
@@ -268,23 +310,30 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
         old_name="update_finding", new_name="knowledge", reason="intuitive_alias",
         migration_note=(
             "Revise a finding already in the knowledge graph; for a new one "
-            "use store_finding.\n\n"
+            "use store_finding.\n"
+            "discovery_id is required; summary and details replace stored text "
+            "while resolution_notes appends."
+        ),
+        detail=(
             "Revises a discovery already in the knowledge graph. discovery_id is "
-            "required; get "
-            "one from search_shared_memory. summary and details replace what was "
-            "there, while resolution_notes appends a timestamped block, so a "
-            "repeated call appends again. Editing at high or critical severity, "
-            "or raising a discovery into that band, needs a registered, "
-            "session-bound identity, and a non-owner may then only set status to "
-            "resolved, closed or wont_fix. Set status when the finding is "
-            "resolved or superseded."
+            "required; get one from search_shared_memory. summary and details "
+            "replace what was there, while resolution_notes appends a "
+            "timestamped block, so a repeated call appends again. Editing at "
+            "high or critical severity, or raising a discovery into that band, "
+            "needs a registered, session-bound identity, and a non-owner may "
+            "then only set status to resolved, closed or wont_fix. Set status "
+            "when the finding is resolved or superseded."
         ),
         inject_action="update", experience=True),
     "record_result": ToolAlias(
         old_name="record_result", new_name="outcome_event", reason="intuitive_alias",
         migration_note=(
-            "Record a measurable outcome so earlier predictions and check-ins "
-            "can be graded against what really happened. "
+            "Record a measurable outcome to grade earlier predictions and "
+            "check-ins; for durable knowledge use store_finding.\n"
+            "Pass prediction_id from sync_state to bind to that check-in's "
+            "confidence; requires a bound or explicit agent_id."
+        ),
+        detail=(
             "Pass the prediction_id from a sync_state reply to bind the outcome "
             "to that check-in's confidence; it is consumed on first use and "
             "TTL-bound (an hour by default). Needs a bound or explicit agent_id, "
@@ -300,13 +349,21 @@ _TOOL_ALIASES: Dict[str, ToolAlias] = {
     "request_review": ToolAlias(
         old_name="request_review", new_name="dialectic", reason="intuitive_alias",
         migration_note=(
-            "Open a governed, on-record review. issue_description is the thesis "
-            "by default; set use_brief_as_thesis=false for two calls. Proxy-filed "
-            "reviews should pass reviewed_work_author_agent_ids to recuse declared "
-            "authors. Requires a session-owned registered identity; refuses with "
-            "SESSION_EXISTS if one is active, and skips without a session while "
-            "waiting_input. dialectic advances the session; consult is advisory. "
-            "Not a PR diff review."
+            "Request a governed, on-record review with reviewer provenance "
+            "(neither a consult nor a PR diff review; for advice use consult).\n"
+            "issue_description is the thesis by default "
+            "(use_brief_as_thesis=false for two calls); pass "
+            "reviewed_work_author_agent_ids on proxy filings."
+        ),
+        detail=(
+            "Opens a governed, on-record review through the dialectic "
+            "lifecycle. issue_description is the thesis by default; set "
+            "use_brief_as_thesis=false for two calls. Proxy-filed reviews "
+            "should pass reviewed_work_author_agent_ids to recuse declared "
+            "authors. Requires a session-owned registered identity; refuses "
+            "with SESSION_EXISTS if one is active, and skips without a session "
+            "while waiting_input. dialectic advances the session; consult "
+            "returns advisory model evidence from pasted text only."
         ),
         inject_action="request", inject_defaults={"use_brief_as_thesis": True},
         experience=True),

@@ -3,7 +3,7 @@
 Guardrails verified here:
 1. `docs/proposals/registered/eisv-s-validation-v1.md` and `eisv-s-prediction-v1.md`
    are registered with the approved §7 margin and sample size;
-2. The seven `RK1_RECONSTRUCTION_FLAGS` reproduce the `d2b3fac3d` (`RK1`)
+2. The eight `RK1_RECONSTRUCTION_FLAGS` reproduce the `d2b3fac3d` (`RK1`)
    instrument-preservation golden bit-for-bit, and `assert_rk1_configuration`
    fails closed if any post-`RK1` switch leaks in;
 3. Seeds `< 10,000` (and unscored `S`/`ΔS` output before registration) fail
@@ -94,6 +94,10 @@ def test_rk1_flag_pins_reproduce_d2b3fac3d_preservation_golden_exactly():
         assert hashlib.sha256(raw_ref.encode("utf-8")).hexdigest() == v1.PINNED_RK1_GOLDEN_SHA256
         expected = driver.comparable(json.loads(raw_ref))
         assert driver.first_difference(expected, actual) is None
+
+
+def test_the_registration_gate_binds_the_file_that_reads_the_eighth_flag():
+    assert Path("src/confidence.py") in v1.ESTIMATOR_DEPENDENCY_REL_PATHS
 
 
 @pytest.mark.parametrize("leaked_flag", tuple(v1.RK1_RECONSTRUCTION_FLAGS.keys()))

@@ -228,6 +228,7 @@ _SAFE_PROVENANCE_FIELDS = (
     "configured_by",
     "warnings",
     "model_reporting_status",
+    "model_substitution_status",
     "model_reroutes",
 )
 
@@ -567,9 +568,9 @@ def _safe_provenance(
 
 
 # A host that ran to completion but gave no usable answer is not an outage.
-# Before these hints, every such failure on a pinned host (every council
-# member) carried "inspect the selected host ... retry when it is ready",
-# which steered callers to treat a brief the host could not act on (one that
+# Before these hints, every such failure on a pinned host (every member of a
+# multi-model consult) carried "inspect the selected host ... retry when it
+# is ready", which steered callers to treat a brief the host could not act on (one that
 # pointed at local files it cannot see) as the host being down. The hint is a
 # closed, server-assigned code read from the adapter's structured status,
 # never from backend text; its guidance is fixed server-authored prose. The
@@ -577,18 +578,18 @@ def _safe_provenance(
 _HINT_RECOVERY = {
     "host_needs_input": (
         "The host ran and answered that information it needs is missing. A "
-        "host sees only the brief, not your files, repository or local paths: "
+        "host is sent only the brief, not your files, repository or local paths: "
         "paste the diff, text or excerpts into the brief and retry. "
         "response_mode='full' shows the host's reply."
     ),
     "host_declined": (
         "The host ran and declined to answer this brief. Rephrase it, or paste "
-        "in material it could not reach (a host sees only the brief). "
+        "in material it could not reach (a host is sent only the brief). "
         "response_mode='full' shows the host's reply."
     ),
     "host_no_answer": (
         "The host ran but returned no usable answer. This is usually the brief, "
-        "not an outage: a host sees only the brief, so if it asked the host to "
+        "not an outage: a host is sent only the brief, so if it asked the host to "
         "open files, run commands or fetch URLs, paste that material in and "
         "retry. response_mode='full' shows the host's output."
     ),
@@ -803,8 +804,11 @@ async def _run_standard(
 ) -> InferenceOutcome:
     # Under privacy='local' an endpoint that classifies external is not asked
     # for its model list either: run_model_inference refuses it from the URL
-    # alone, before any request.
-    may_ask = not force_local or classify_endpoint().is_local
+    # alone, before any request. Nor is one the hosts file switched off.
+    may_ask = (
+        (not force_local or classify_endpoint().is_local)
+        and inference_config.host_switched_off("ollama:local") is None
+    )
     if request.model is not None and may_ask:
         # The agent's choice is bounded by what the endpoint serves. When the
         # list cannot be read, the call goes ahead and the endpoint answers.
@@ -1093,6 +1097,12 @@ def _success(
             else "Advisory consultation completed."
         ),
     })
+    if data["completion"]["state"] == "truncated":
+        # "completed" is about the call; say that the answer itself is partial.
+        data["message"] += (
+            " The answer was cut off at the output limit, so treat it as "
+            "incomplete; a narrower question may fit."
+        )
     if degradation is not None:
         data["degradation"] = degradation
     if provenance.get("family"):
@@ -1168,6 +1178,11 @@ def _recovery_for_upstream(
             "Choose a model the local endpoint serves"
             + (f" ({', '.join(served)})" if served else "")
             + ", or omit model to use the default."
+        )
+    if failure.details.get("reason") == "stopped_by_hosts_file":
+        return (
+            "The operator's inference hosts file stops this host. Name another "
+            "host, or have the operator change the file."
         )
     if failure.code in {
         "INFERENCE_HOST_NOT_FOUND",
@@ -1518,6 +1533,7 @@ _RECORD_ROUTE_FIELDS = (
     "latency_ms",
     "tokens_used",
     "model_reporting_status",
+    "model_substitution_status",
     "model_reroutes",
     "family",
 )
@@ -1707,7 +1723,7 @@ def _hosts_file_refusal(error: Any, *, council: bool = False) -> tuple[str, str,
         f"The inference hosts file does not load, so the thorough lane refuses: {error}",
         f"The operator fixes the file named by {inference_config.HOSTS_FILE_ENV}; "
         "the doctor's inference_hosts_file check names the line or field."
-        + ("" if council else " Standard effort still works."),
+        + ("" if council else " Standard effort still works when the model endpoint is local."),
     )
 
 

@@ -45,7 +45,6 @@ def test_kg_query_accepts_created_after():
 # ─── Duration formatter tests ─────────────────────────────────────
 
 import asyncio
-import time
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock
@@ -383,34 +382,35 @@ async def test_temporal_phase_2_reads_run_concurrently():
 
     Under N-way concurrent enrichment, sequential awaits serialize through
     the shared executor thread and turn a ~5ms enricher into a ~500ms one
-    (post-lock enrichment profile, 2026-05-28). This regression test
-    inserts a 50ms sleep on each mocked read; if they run sequentially the
-    total is ~200ms, if concurrently it's ~50ms. Allows ~120ms of headroom
-    for asyncio scheduling and slow CI.
+    (post-lock enrichment profile, 2026-05-28). Counts how many reads are in
+    flight at once rather than timing them: a garbage-collection pause late in
+    a long test run is enough to break a wall-clock limit.
     """
     now = datetime.now(timezone.utc)
 
     db = AsyncMock()
     db.get_identity.return_value = MagicMock(identity_id=1)
 
-    async def _slow(*args, **kwargs):
-        await asyncio.sleep(0.05)
+    in_flight = 0
+    peak = 0
+
+    async def _read(*args, **kwargs):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)  # let every other scheduled read start
+        in_flight -= 1
         return []
 
-    db.get_active_sessions_for_identity.side_effect = _slow
-    db.get_last_inactive_session.side_effect = _slow
-    db.get_latest_agent_state.side_effect = _slow
-    db.get_agent_state_history.side_effect = _slow
+    db.get_active_sessions_for_identity.side_effect = _read
+    db.get_last_inactive_session.side_effect = _read
+    db.get_latest_agent_state.side_effect = _read
+    db.get_agent_state_history.side_effect = _read
     db.kg_query.return_value = []
 
-    start = time.perf_counter()
     await build_temporal_context("test-uuid", db, now=now)
-    elapsed = time.perf_counter() - start
 
-    assert elapsed < 0.170, (
-        f"phase 2 reads serialized; elapsed {elapsed:.3f}s suggests "
-        f"sequential awaits instead of asyncio.gather"
-    )
+    assert peak == 4, f"phase 2 reads serialized; at most {peak} ran at once"
 
 
 @pytest.mark.asyncio

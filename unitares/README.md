@@ -4,6 +4,20 @@ One shared record for the AI coding agents on your machine: what each one found,
 
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), on macOS or Linux (on Windows, inside WSL).
 
+Any MCP client, as a local (stdio) server command:
+
+```bash
+uvx unitares
+```
+
+Or register it directly from a supported CLI:
+
+Antigravity CLI:
+
+```bash
+agy mcp add unitares -- uvx unitares
+```
+
 Claude Code:
 
 ```bash
@@ -14,12 +28,6 @@ Codex:
 
 ```bash
 codex mcp add unitares -- uvx unitares
-```
-
-Any other MCP client, as a local (stdio) server command:
-
-```bash
-uvx unitares
 ```
 
 The first agent starts the server and later ones share it, so what one agent saves, the next can find. Typed in a terminal, `uvx unitares` also prints the address of the dashboard. `uvx unitares status` shows where your data and settings are, and `uvx unitares stop` stops the server and keeps your data.

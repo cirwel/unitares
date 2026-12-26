@@ -50,6 +50,7 @@ from .post_update_helpers import (
     _COMPLETION_SIGNAL_RE,  # noqa: F401
     _FAILURE_SIGNAL_RE,  # noqa: F401
     _post_update_auto_outcome,
+    _persist_tactical_prediction_durable,
 )
 from ..identity_bootstrap import (
     CALLER_PROOF_REMEDY as _CALLER_PROOF_REMEDY,
@@ -410,6 +411,8 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
         if ctx.identity_assurance.get("tier") != "strong":
             return [error_response(
                 "process_agent_update requires strong identity assurance for this call",
+                error_code="STRONG_IDENTITY_REQUIRED",
+                error_category="auth_error",
                 details={
                     "identity_assurance": ctx.identity_assurance,
                     "hint": (
@@ -472,6 +475,7 @@ async def resolve_identity_and_guards(ctx: UpdateContext) -> Optional[Sequence[T
                 return [error_response(
                     "Agent is paused - check-ins and new shared-memory entries are refused",
                     error_code="AGENT_PAUSED",
+                    error_category="state_error",
                     details={
                         "agent_id": ctx.agent_uuid[:12],
                         "paused_at": meta.paused_at,
@@ -675,6 +679,8 @@ async def handle_onboarding_and_resume(ctx: UpdateContext) -> Optional[Sequence[
             from ..support.pause_ttl import describe_write_gate
             return [error_response(
                 f"Agent '{agent_id}' is archived and cannot be updated.",
+                error_code="AGENT_ARCHIVED",
+                error_category="state_error",
                 recovery={
                     "action": describe_write_gate(meta)["held"],
                     "related_tools": ["start_session"],
@@ -692,6 +698,8 @@ async def handle_onboarding_and_resume(ctx: UpdateContext) -> Optional[Sequence[
             recovery["related_tools"] = ["get_governance_metrics", "self_recovery"]
             return [error_response(
                 f"Agent '{agent_id}' is paused - check-ins and new shared-memory entries are refused.",
+                error_code="AGENT_PAUSED",
+                error_category="state_error",
                 recovery=recovery,
                 context={
                     "agent_id": agent_id,
@@ -703,6 +711,8 @@ async def handle_onboarding_and_resume(ctx: UpdateContext) -> Optional[Sequence[
         elif meta.status == "deleted":
             return [error_response(
                 f"Agent '{agent_id}' is deleted and cannot be used.",
+                error_code="AGENT_DELETED",
+                error_category="state_error",
                 recovery={
                     "action": "Cannot recover deleted agents",
                     "related_tools": ["agent"],
@@ -794,6 +804,22 @@ def transform_inputs(ctx: UpdateContext) -> Optional[Sequence[TextContent]]:
         raw_epistemic_class = "agent_report"
     ctx.epistemic_class = raw_epistemic_class
 
+    from src.confidence import confidence_statement_inert_enabled
+    from src.stated_confidence import DEFAULTED_SOURCES
+
+    _relay_marker = ctx.arguments.get("confidence_source")
+    ctx.confidence_defaulted = (
+        ctx.confidence is not None
+        and isinstance(_relay_marker, str)
+        and _relay_marker in DEFAULTED_SOURCES
+    )
+    # Under the stated-confidence switch a relay default is an omission. It is
+    # cleared here, before anything reads it, so no path (the monitor, the
+    # checkpoint-only prediction, evidence recording, the cap below) treats the
+    # stand-in as the caller's claim. The trace still names it as defaulted.
+    if ctx.confidence_defaulted and confidence_statement_inert_enabled():
+        ctx.confidence = None
+
     # Low-assurance identity should not drive high-confidence updates.
     if ctx.identity_assurance.get("tier") == "weak" and ctx.confidence is not None:
         original_confidence = ctx.confidence
@@ -851,6 +877,7 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
         neutralize_sensor_self_loops_enabled,
         populate_behavioral_sensor_state,
     )
+    from src.runtime_observations import ensure_host_execution_sibling_trace_async
 
     if actor_work_tool_stats_enabled():
         from src.audit_db import ensure_actor_work_tool_stats_async
@@ -859,6 +886,7 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
 
     if "sensor_eisv" in ctx.agent_state:
         return
+    await ensure_host_execution_sibling_trace_async(ctx.agent_id, ctx.agent_state)
     try:
         from src.dual_log.continuity import should_exclude_template_divergence
         from src.mcp_handlers.updates.context import get_mean_calibration_error
@@ -931,9 +959,12 @@ async def _prepare_behavioral_sensor_inputs(ctx: UpdateContext, mcp_server: Any)
         if outcome_hist is not None:
             ctx.agent_state["_outcome_history"] = outcome_hist
 
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
         monitor = mcp_server.monitors.get(ctx.agent_id)
         monitor_warm = (
-            monitor is not None
+            not behavioral_sensor_repair_v1_enabled()
+            and monitor is not None
             and getattr(monitor, "_needs_hydration", False) is not True
             and (
                 getattr(monitor, "_last_drift_vector", None) is not None
@@ -1019,6 +1050,8 @@ async def prepare_unlocked_inputs(ctx: UpdateContext) -> None:
         "complexity": ctx.complexity,
         "epistemic_class": ctx.epistemic_class,
         "confidence_dampened": ctx.confidence_dampened,
+        # A relay's stand-in (the gateway's 0.7) is not the caller's statement.
+        "confidence_defaulted": ctx.confidence_defaulted,
     }
     ctx.submitted_afferents = None
     try:
@@ -1387,9 +1420,9 @@ async def execute_locked_checkpoint_only(ctx: UpdateContext) -> Optional[Sequenc
     EISV monitor, baseline or state row. After acceptance it advances the
     same check-in accounting the assessed path does (last_update, the recent
     update history loop detection reads, total_updates and last_activity_at).
-    When the caller states a confidence, it mints a process-local prediction
-    id linked to the checkpoint, so record_result can bind an outcome to this
-    check-in.
+    When the caller states a confidence, it mints a prediction id linked to the
+    checkpoint (persisted durably in PostgreSQL when available), so
+    record_result can bind an outcome to this check-in across restarts.
     """
     early_exit = await _ensure_registered_agent(ctx)
     if early_exit:
@@ -1424,12 +1457,29 @@ async def execute_locked_checkpoint_only(ctx: UpdateContext) -> Optional[Sequenc
 
     if ctx.confidence is not None:
         try:
-            from src.monitor_prediction import register_agent_prediction
+            from src.monitor_prediction import (
+                DEFAULT_PREDICTION_TTL_SECONDS,
+                get_agent_predictions,
+                lookup_prediction,
+                register_agent_prediction,
+            )
 
             ctx.checkpoint_prediction_id = register_agent_prediction(
                 ctx.agent_id,
                 float(ctx.confidence),
                 checkpoint_id=ctx.checkpoint_receipt.checkpoint_id,
+            )
+            open_preds = get_agent_predictions(ctx.agent_id, None) or {}
+            minted_rec = lookup_prediction(open_preds, ctx.checkpoint_prediction_id) or {}
+            await _persist_tactical_prediction_durable(
+                agent_id=ctx.agent_id,
+                prediction_id=ctx.checkpoint_prediction_id,
+                confidence=float(ctx.confidence),
+                decision_action=None,
+                checkpoint_id=ctx.checkpoint_receipt.checkpoint_id,
+                ttl_seconds=DEFAULT_PREDICTION_TTL_SECONDS,
+                created_at_epoch=minted_rec.get("created_at_epoch"),
+                prediction_role="advertised",
             )
         except Exception as exc:
             # The checkpoint is committed; an outcome can still be recorded
@@ -1568,6 +1618,48 @@ async def execute_locked_update(ctx: UpdateContext) -> Optional[Sequence[TextCon
 
     # Cache monitor reference for Phase 5 and Phase 6 (guaranteed to exist post-ODE)
     ctx.monitor = mcp_server.monitors.get(ctx.agent_id)
+    if ctx.confidence is not None and ctx.monitor is not None:
+        minted_pid = (ctx.result or {}).get("prediction_id") or getattr(
+            ctx.monitor, "_last_prediction_id", None
+        )
+        if minted_pid:
+            minted_rec = (
+                ctx.monitor.lookup_prediction(str(minted_pid))
+                if callable(getattr(ctx.monitor, "lookup_prediction", None))
+                else None
+            ) or {}
+            cp_id = minted_rec.get("checkpoint_id") or getattr(
+                getattr(ctx, "checkpoint_receipt", None), "checkpoint_id", None
+            )
+            decision_action = minted_rec.get("decision_action") or (
+                (ctx.result or {}).get("decision") or {}
+            ).get("action")
+            raw_ttl = getattr(ctx.monitor, "_prediction_ttl_seconds", None)
+            ttl_s = (
+                float(raw_ttl)
+                if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
+                else 3600.0
+            )
+            raw_rec_conf = minted_rec.get("confidence") if isinstance(minted_rec, dict) else None
+            pred_conf = (
+                float(raw_rec_conf)
+                if isinstance(raw_rec_conf, (int, float)) and not isinstance(raw_rec_conf, bool)
+                else float(ctx.confidence)
+            )
+            await _persist_tactical_prediction_durable(
+                agent_id=ctx.agent_id,
+                prediction_id=str(minted_pid),
+                confidence=pred_conf,
+                decision_action=decision_action if isinstance(decision_action, str) else None,
+                checkpoint_id=cp_id if isinstance(cp_id, str) else None,
+                ttl_seconds=ttl_s,
+                created_at_epoch=(
+                    minted_rec.get("created_at_epoch")
+                    if isinstance(minted_rec, dict)
+                    else None
+                ),
+                prediction_role="advertised",
+            )
 
     # Auto-infer purpose from response_text if agent has none.
     # In-memory mutation stays inside the lock (cheap); PG persist moves
@@ -1858,10 +1950,12 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
         # #1320: disclose what happens to the evidence. "recorded" rows still
         # carry verification_source="agent_reported_tool_result" downstream —
         # recorded means graded-and-stored, not independently verified.
-        ctx.result["evidence_status"] = (
+        base_status = (
             "recorded:shadow" if evidence_mode == "shadow" else "recorded"
         )
-        for evidence in ctx.recent_tool_results:
+        recorded_count = 0
+        failed_count = 0
+        for row_idx, evidence in enumerate(ctx.recent_tool_results):
             try:
                 outcome_type, is_bad = _derive_outcome(evidence)
                 detail = {
@@ -1873,7 +1967,35 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
                 }
                 if evidence_mode == "shadow":
                     detail["shadow_write"] = True
-                await record_outcome({
+                had_explicit_pid = bool(evidence.get("prediction_id"))
+                ev_prediction_id = _prediction_id_for_phase5_evidence(ctx, evidence)
+                if not had_explicit_pid and ev_prediction_id and ctx.confidence is not None:
+                    cp_id = getattr(
+                        getattr(ctx, "checkpoint_receipt", None), "checkpoint_id", None
+                    )
+                    decision_action = ((ctx.result or {}).get("decision") or {}).get("action")
+                    raw_ttl = getattr(ctx.monitor, "_prediction_ttl_seconds", None)
+                    ttl_s = (
+                        float(raw_ttl)
+                        if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
+                        else 3600.0
+                    )
+                    from src.monitor_prediction import get_agent_predictions, lookup_prediction
+
+                    ev_open = get_agent_predictions(ctx.agent_id, ctx.monitor) or {}
+                    ev_rec = lookup_prediction(ev_open, str(ev_prediction_id)) or {}
+                    await _persist_tactical_prediction_durable(
+                        agent_id=ctx.agent_id,
+                        prediction_id=str(ev_prediction_id),
+                        confidence=float(ctx.confidence),
+                        decision_action=decision_action if isinstance(decision_action, str) else None,
+                        checkpoint_id=cp_id if isinstance(cp_id, str) else None,
+                        ttl_seconds=ttl_s,
+                        created_at_epoch=ev_rec.get("created_at_epoch"),
+                        prediction_role="evidence_row",
+                        evidence_row_index=row_idx,
+                    )
+                res = await record_outcome({
                     # Deliberately NOT vouched (no _trusted_ingestion). The
                     # items are the agent's own recent_tool_results, the same
                     # agent-written shapes the public path caps, so they take
@@ -1881,18 +2003,40 @@ async def _post_update_phase5_evidence(ctx: UpdateContext) -> None:
                     # calibration, whatever UNITARES_PHASE5_EVIDENCE_WRITE says.
                     "outcome_type": outcome_type,
                     "is_bad": is_bad,
-                    "prediction_id": _prediction_id_for_phase5_evidence(ctx, evidence),
+                    "prediction_id": ev_prediction_id,
                     "confidence": ctx.confidence,
                     "verification_source": "agent_reported_tool_result",
                     "detail": detail,
                     "agent_id": ctx.agent_id,
                     "client_session_id": ctx.arguments.get("client_session_id"),
                 })
+                if isinstance(res, dict) and res.get("error"):
+                    failed_count += 1
+                    err_msg = res.get("error")
+                    ctx.warnings.append(
+                        f"evidence record failed for tool={evidence.get('tool', '?')}: {err_msg}"
+                    )
+                    logger.warning(
+                        "Phase-5 evidence record returned error for tool=%s: %s",
+                        evidence.get("tool", "?"),
+                        err_msg,
+                    )
+                else:
+                    recorded_count += 1
             except Exception as e:
+                failed_count += 1
                 ctx.warnings.append(
                     f"evidence record failed for tool={evidence.get('tool', '?')}: {e}"
                 )
                 logger.debug("Phase-5 evidence record failed: %s", e, exc_info=True)
+        if failed_count == 0:
+            ctx.result["evidence_status"] = base_status
+        elif recorded_count > 0:
+            ctx.result["evidence_status"] = f"{base_status}:partial"
+        else:
+            ctx.result["evidence_status"] = (
+                "failed:shadow" if evidence_mode == "shadow" else "failed"
+            )
     elif ctx.recent_tool_results:
         # Default off: log per-item count only, per spec §8.
         logger.info(

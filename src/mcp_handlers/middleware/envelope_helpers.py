@@ -141,10 +141,10 @@ _SEARCH_MORE_SUMMARY_CHARS = 100
 _SEARCH_MORE_BY_CHARS = 40
 
 
-_START_SESSION_BUDGET_BYTES = 1_350
+_START_SESSION_BUDGET_BYTES = 1_420
 
 
-_START_SESSION_SIBLING_BUDGET_BYTES = 1_700
+_START_SESSION_SIBLING_BUDGET_BYTES = 1_770
 
 
 _START_SESSION_NOTICE_ALLOWANCE_BYTES = 300
@@ -2558,6 +2558,7 @@ def _truncate_search_projection(
             for key in (
                 "status",
                 "superseded_by",
+                "corrected_by",
                 "last_activity_days",
                 "last_written_on",
                 "imported_memory",

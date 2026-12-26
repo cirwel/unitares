@@ -141,9 +141,29 @@ def set_session_context(
         'session_key': session_key or client_session_id,
         'client_session_id': client_session_id,
         'agent_id': agent_id,
+        'agent_id_middleware_injected': False,
         **extra
     }
     return _session_context.set(ctx)
+
+def mark_agent_id_middleware_injected(value: bool = True) -> None:
+    """Record whether params_step.inject_identity copied agent_id into arguments.
+
+    Stored inside the per-request session context dict so it resets
+    automatically with ``reset_session_context``. ``compute_agent_signature``
+    reads this flag so middleware-injected ``arguments["agent_id"]`` does not
+    masquerade as a caller-supplied explicit identity and defeat the
+    ``server_inferred`` UUID suppression guard.
+    """
+    ctx = _session_context.get()
+    if ctx is None:
+        return
+    _session_context.set({**ctx, 'agent_id_middleware_injected': bool(value)})
+
+def is_agent_id_middleware_injected() -> bool:
+    """True when params_step.inject_identity wrote arguments['agent_id']."""
+    ctx = _session_context.get()
+    return bool(ctx.get('agent_id_middleware_injected')) if ctx else False
 
 def reset_session_context(token: object) -> None:
     """Reset session context using token from set_session_context."""

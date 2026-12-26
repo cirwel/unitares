@@ -668,8 +668,9 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
        refusal as a match.
 
     The ``continuity_token`` branch needs the matching discipline for the
-    same reason: `extract_token_agent_uuid_safe` performs the HMAC
-    signature verification single-sourced in `identity/session.py`, but a
+    same reason: `proven_token_agent_uuid` performs the HMAC signature
+    verification single-sourced in `identity/session.py` and applies the one
+    freshness rule (`UNITARES_EXPIRED_TOKENS`), but a
     token only corroborates when it ALSO verifies AND the uuid it embeds
     matches the ``agent_id`` being claimed — otherwise a caller could
     corroborate agent A's uuid with a valid token for agent B. It has no
@@ -712,9 +713,10 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
             )
 
         if not get_csid_transport_injected() and not is_canonical_prefix_form:
+            from src.mcp_handlers.identity.credential_issuance import is_inferred_session_key
             from src.mcp_handlers.identity.handlers import resolve_session_identity
 
-            if normalized:
+            if normalized and not is_inferred_session_key(normalized):
                 try:
                     resolved = await asyncio.wait_for(
                         resolve_session_identity(normalized, persist=False, resume=True),
@@ -735,9 +737,9 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
                     return "csid"
     continuity_token = arguments.get("continuity_token")
     if isinstance(continuity_token, str) and continuity_token:
-        from src.mcp_handlers.identity.session import extract_token_agent_uuid_safe
+        from src.mcp_handlers.identity.session import proven_token_agent_uuid
 
-        token_agent_uuid = extract_token_agent_uuid_safe(continuity_token)
+        token_agent_uuid = proven_token_agent_uuid(continuity_token, route="http_claim")
         if token_agent_uuid and token_agent_uuid == claimed_agent_id:
             return "token"
     return "none"
@@ -842,6 +844,8 @@ def _preserve_explicit_target(arguments: dict, resolved_uuid: str) -> None:
     """
     if not arguments.get("agent_id"):
         arguments["agent_id"] = resolved_uuid
+        from src.mcp_handlers.context import mark_agent_id_middleware_injected
+        mark_agent_id_middleware_injected(True)
 
 
 async def _resolve_http_operator(arguments: dict, signals) -> str | None:
@@ -939,6 +943,9 @@ async def _touch_http_session_activity(
     session_key: str,
     agent_uuid: str,
 ) -> None:
+    from src.mcp_handlers.identity.session import oauth_bare_key_disallowed
+    if oauth_bare_key_disallowed(session_key):
+        return
     for attempt in range(2):
         try:
             from src.db import get_db
@@ -1009,7 +1016,7 @@ async def _resolve_http_session_binding(
         derive_session_key,
         resolve_session_identity,
     )
-    from src.mcp_handlers.identity.session import extract_token_agent_uuid_safe
+    from src.mcp_handlers.identity.session import proven_token_agent_uuid
 
     # Whether the caller itself sent a usable client_session_id. One that
     # normalizes to nothing (blank, whitespace, symbols only) is dropped by
@@ -1024,8 +1031,8 @@ async def _resolve_http_session_binding(
     set_session_resolution_source(None)
     session_key = await derive_session_key(signals, arguments)
     derived_source = get_session_resolution_source()
-    token_agent_uuid = extract_token_agent_uuid_safe(
-        arguments.get("continuity_token")
+    token_agent_uuid = proven_token_agent_uuid(
+        arguments.get("continuity_token"), route="path2_8_http"
     )
     proof_read = False
     if not token_agent_uuid:
@@ -1223,6 +1230,8 @@ async def _resolve_http_bound_agent(
             return await _resolve_http_bound_caller(arguments, signals, tool_name)
         finally:
             arguments.pop("agent_id", None)
+            from src.mcp_handlers.context import mark_agent_id_middleware_injected
+            mark_agent_id_middleware_injected(False)
     return await _resolve_http_bound_caller(arguments, signals, tool_name)
 
 

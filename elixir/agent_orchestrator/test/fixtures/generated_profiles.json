@@ -44,7 +44,8 @@
           "pattern": "/srv/state/pr\\-adopt/runs/[A-Za-z0-9._-]+",
           "required": true
         }
-      }
+      },
+      "write_capable": true
     },
     "build.claude": {
       "args": [
@@ -83,7 +84,8 @@
           "max_bytes": 128,
           "pattern": "[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}"
         }
-      }
+      },
+      "write_capable": true
     },
     "council.agy": {
       "args": [

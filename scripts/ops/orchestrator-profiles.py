@@ -74,6 +74,13 @@ standard error when its CLI is not found:
   GitHub credential in reach of a run. The lane is omitted without the
   setting.
 
+A lane whose agent may change files in a working directory (build, adopt)
+carries ``"write_capable": true`` in its profile, set where the profile is
+defined below. The orchestrator reads that field, never the profile's name:
+with ``AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN`` set it starts such a profile
+only for a request presenting that token. A profile without the field is not
+write-capable.
+
 The host, council, build and adopt lanes are subscription lanes: none binds a secret, and no API key
 is inherited. The reviewer binds, by name only, the MCP bearer when the
 server has one and the external reviewer host's key variable when one is
@@ -433,6 +440,7 @@ def build_profile(*, repo_root: str, python: str, cli: str, user: str, roots: li
         },
         "lineage": "caller",
         "lease": False,
+        "write_capable": True,
         "max_runtime_ms": BUILD_MAX_RUNTIME_MS,
         "max_output_lines": 20_000,
         "max_concurrent": 1,
@@ -463,6 +471,7 @@ def adopt_profile(*, repo_root: str, python: str, cli: str, user: str, backend: 
         },
         "lineage": "none",
         "lease": False,
+        "write_capable": True,
         "max_runtime_ms": ADOPT_MAX_RUNTIME_MS,
         "max_output_lines": 20_000,
         "max_concurrent": 1,

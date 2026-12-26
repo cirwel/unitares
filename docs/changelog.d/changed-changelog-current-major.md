@@ -1,0 +1,1 @@
+- `docs/CHANGELOG.md` now covers the current major version only. The `3.0.0` to `4.1.0` entries are unchanged in the changelog tagged at `v5.2.0`, which the file links to.
