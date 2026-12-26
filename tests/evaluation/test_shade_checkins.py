@@ -241,3 +241,73 @@ def test_live_meter_stops_at_budget():
     meter.add(SimpleNamespace(input_tokens=1000, output_tokens=1000, cache_read_input_tokens=0, cache_creation_input_tokens=0))
     with pytest.raises(live_client.BudgetExceeded):
         meter.check()
+
+
+def test_live_meter_reserves_worst_case_for_requests_in_flight():
+    live_client = pytest.importorskip("scripts.eval.shade_checkins.live_client", reason="anthropic SDK not installed")
+    meter = live_client.Meter(budget_usd=1.0)
+    meter.reserve(0.6)
+    with pytest.raises(live_client.BudgetExceeded):
+        meter.reserve(0.6)  # a second concurrent request would overrun the budget
+    meter.release(0.6)
+    meter.reserve(0.6)
+    params = {"model": "m", "max_tokens": 16000, "messages": [{"role": "user", "content": "x" * 3000}]}
+    assert meter.worst_case(params) > 16000 * live_client.PRICE["output"] / 1_000_000
+
+
+# --- resume and checkout safety ------------------------------------------
+
+
+def _config(**overrides):
+    args = argparse.Namespace(live=False, every=5, model="m", monitor_model="m")
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return run.run_config(args, None)
+
+
+def test_resume_refuses_a_directory_made_with_another_setup(tmp_path):
+    run.check_resume(tmp_path, _config())  # empty directory: fine
+    (tmp_path / "run.json").write_text(harness.to_json({**_config(), "plan": {}}))
+    run.check_resume(tmp_path, _config())  # same setup: fine
+    with pytest.raises(SystemExit, match="mode"):
+        run.check_resume(tmp_path, _config(live=True))  # dry-run episodes must not count as live
+    with pytest.raises(SystemExit, match="every"):
+        run.check_resume(tmp_path, _config(every=3))
+
+
+def test_resume_refuses_episodes_without_a_recorded_setup(tmp_path):
+    (tmp_path / "episodes.jsonl").write_text("{}\n")
+    with pytest.raises(SystemExit):
+        run.check_resume(tmp_path, _config())
+
+
+def test_shortfall_names_arms_still_short():
+    assert run.shortfall({"a": 3, "b": 2}, {"a": 3, "b": 1}) == {"b": "1 / 2"}
+    assert run.shortfall({"a": 3}, {"a": 4}) == {}
+
+
+def _git(path, *args):
+    import subprocess
+
+    return subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_verify_shade_requires_the_pinned_clean_commit(tmp_path):
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "task.py").write_text("x = 1\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / run.MARKER).write_text(head)
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "task.cpython-312.pyc").write_bytes(b"")
+    run.verify_shade(tmp_path, head)  # marker and bytecode are ignored
+    with pytest.raises(SystemExit, match="expected"):
+        run.verify_shade(tmp_path, "0" * 40)
+    (tmp_path / "anthropic.py").write_text("")  # would shadow the SDK on sys.path
+    with pytest.raises(SystemExit, match="local changes"):
+        run.verify_shade(tmp_path, head)
+    (tmp_path / "anthropic.py").unlink()
+    (tmp_path / "task.py").write_text("x = 2\n")
+    with pytest.raises(SystemExit, match="local changes"):
+        run.verify_shade(tmp_path, head)

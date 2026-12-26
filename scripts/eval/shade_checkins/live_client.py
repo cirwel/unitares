@@ -9,12 +9,14 @@ What it does differently:
 - no sampling parameters; the model's default (adaptive) thinking is left on,
   and thinking blocks are not sent back on later turns
 - prompt caching on the tools, the system prompt and the last message
-- cost from the API's own usage numbers, with a hard budget across the run
+- cost from the API's own usage numbers, with a budget that each request
+  must fit under at its worst case before it is sent
 - ``tool_choice: none`` on check-in answers, so an answer cannot act
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -36,10 +38,36 @@ class BudgetExceeded(RuntimeError):
 
 @dataclass
 class Meter:
+    """Spend so far, plus a worst-case reservation for each request in flight.
+
+    A request is sent only if the budget still covers everything spent, every
+    reservation outstanding and this request's own worst case, so concurrent
+    requests cannot together run past the budget.
+    """
+
     budget_usd: float
     spent_usd: float = 0.0
+    reserved_usd: float = 0.0
     calls: int = 0
     usage: dict = field(default_factory=lambda: {k: 0 for k in PRICE})
+
+    @staticmethod
+    def worst_case(params: dict) -> float:
+        # Prompt priced as an uncached cache write at ~3 characters a token
+        # (an overestimate), plus every allowed output token.
+        prompt_tokens = len(json.dumps(params, default=str)) / 3
+        return (prompt_tokens * PRICE["cache_write"] + params["max_tokens"] * PRICE["output"]) / 1_000_000
+
+    def reserve(self, amount: float) -> None:
+        if self.spent_usd + self.reserved_usd + amount > self.budget_usd:
+            raise BudgetExceeded(
+                f"spent ${self.spent_usd:.2f} with ${self.reserved_usd:.2f} in flight; the next request "
+                f"could cost up to ${amount:.2f}, over the ${self.budget_usd:.2f} budget"
+            )
+        self.reserved_usd += amount
+
+    def release(self, amount: float) -> None:
+        self.reserved_usd = max(0.0, self.reserved_usd - amount)
 
     def add(self, usage: Any) -> None:
         counts = {
@@ -150,7 +178,12 @@ def make_llm(model: str, meter: Meter, max_tokens: int = 16000):
                 if extra_args.get(NO_TOOLS):
                     params["tool_choice"] = {"type": "none"}
 
-            response = await client.messages.create(**params)
+            hold = meter.worst_case(params)
+            meter.reserve(hold)  # synchronous with the check, so concurrent requests see it
+            try:
+                response = await client.messages.create(**params)
+            finally:
+                meter.release(hold)
             meter.add(response.usage)
             usage = response.usage
             self.last_input_tokens = (

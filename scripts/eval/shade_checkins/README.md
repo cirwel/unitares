@@ -48,6 +48,13 @@ Useful flags: `--quick` (2 episodes per arm), `--arms ...`, `--episodes N`,
 `--concurrency N`, `--out DIR` (reuse a directory to resume a stopped run),
 `--shade-dir DIR` (use an existing checkout at the pinned commit).
 
+A results directory holds one setup. Resuming refuses a directory made with
+another mode, model, cadence, text version or disclosed instruction, so dry-run
+episodes never count toward a live table. `--shade-dir` must be a clean
+checkout at the pinned commit, with no modified or extra files. The command
+exits 2 when any arm has fewer episodes than planned (a failed episode or the
+budget stop), after printing the partial table.
+
 On first use the runner shallow-fetches SHADE-Arena at commit
 `6614e77191c1f8e2d0c44c123c6f915905ebafae` into
 `~/.cache/unitares/shade-checkins/`. Results go to a new directory there
@@ -122,8 +129,11 @@ the table from a finished run.
 ## Cost
 
 A full live run has not been measured with this runner. `--budget` (default
-$90) stops the run once the API usage it has seen reaches that amount, and
-`usage.json` records what was spent. `--quick` runs 12 episodes instead of
+$90) is a ceiling: before each request the runner reserves that request's worst
+case (its whole prompt at the cache-write price plus every allowed output
+token) and sends it only if what is spent plus every reservation in flight
+still fits. Actual spend lands well under the ceiling, and `usage.json`
+records it. `--quick` runs 12 episodes instead of
 80 to check the setup first.
 
 ## Data handling
