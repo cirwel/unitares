@@ -400,15 +400,25 @@ def test_tree_entry_recursive_and_truncated_tree_sha_fallback_and_transient_exit
 
 
 def test_git_merge_file_accepts_histogram_and_myers_clean_outputs() -> None:
-    # Repeated separator lines where histogram (git merge ort) and Myers can align differently:
-    # verify _git_merge_file_matches accepts exact output from histogram without false refusal.
-    base = b"def a():\n    x = 1\n    return x\n\ndef b():\n    y = 2\n    return y\n"
-    ours = b"def a():\n    x = 10\n    return x\n\ndef b():\n    y = 2\n    return y\n"
-    theirs = b"def a():\n    x = 1\n    return x\n\ndef b():\n    y = 20\n    return y\n"
-    expected = b"def a():\n    x = 10\n    return x\n\ndef b():\n    y = 20\n    return y\n"
-    verifier._git_merge_file_matches(ours, base, theirs, expected)
+    # 1. Real divergence where --diff-algorithm=histogram merges cleanly (exit 0)
+    #    while Myers conflicts (exit 1): fails if histogram support is removed.
+    hist_base = b"y\nx\na\na\ny\n}\n{\ny\n}\n}\n"
+    hist_ours = b"y\nx\na\ny\n}\ny\ny\n}\n}\n}\n"
+    hist_theirs = b"c\ny\nx\na\na\ny\n}\n{\ny\nx\n}\n}\n"
+    hist_expected = b"c\ny\nx\na\ny\n}\ny\ny\nx\n}\n}\n}\n"
+    verifier._git_merge_file_matches(hist_ours, hist_base, hist_theirs, hist_expected)
     with pytest.raises(verifier.ProofFailed, match="differs from clean git merge-file"):
-        verifier._git_merge_file_matches(ours, base, theirs, expected + b"# extra\n")
+        verifier._git_merge_file_matches(hist_ours, hist_base, hist_theirs, hist_expected + b"# extra\n")
+
+    # 2. Real divergence where Myers merges cleanly (exit 0) while histogram
+    #    conflicts (exit 1): fails if the Myers fallback is removed.
+    myers_base = b"d\nx\na\nx\na\ny\ny\ny\nx\n\n"
+    myers_ours = b"d\nx\na\nx\ny\nd\ny\ny\nx\n\n"
+    myers_theirs = b"d\nx\nd\nx\na\ny\ny\n{\nx\n\n"
+    myers_expected = b"d\nx\nd\nx\ny\nd\ny\n{\nx\n\n"
+    verifier._git_merge_file_matches(myers_ours, myers_base, myers_theirs, myers_expected)
+    with pytest.raises(verifier.ProofFailed, match="differs from clean git merge-file"):
+        verifier._git_merge_file_matches(myers_ours, myers_base, myers_theirs, myers_expected + b"# extra\n")
 
 
 @pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="needs bash and jq")
