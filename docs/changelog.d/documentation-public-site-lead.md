@@ -1,0 +1,1 @@
+- **docs:** tighten `docs/public-site/index.md` above the fold to a plain-language MCP server overview (owned by `index.md`), move the verbatim `docs/PRODUCT_DEFINITION.md` definition below the fold to `In precise terms` (matching `cirwel.org`), and pair `UNITARES` with its category in `index.html`'s `<title>`.

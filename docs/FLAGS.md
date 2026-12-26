@@ -293,7 +293,7 @@ ordinary install does not need them.
 | `UNITARES_TOOL_SCHEMA_NULL_DEFAULTS` | `''` | Resolve what the advertised schema does with ``default: null`` | src/schema_brief.py |
 | `UNITARES_TOOL_SCHEMA_PROPERTY_TITLES` | `''` | Resolve what the advertised schema does with ``title`` keywords | src/schema_brief.py |
 | `UNITARES_TOOL_SCHEMA_STRIP_FIELD_DESCRIPTIONS` | `'0'` | Resolve the advertised field-description mode | src/schema_brief.py |
-| `UNITARES_TOOL_SCHEMA_VERBOSITY` | `'short'` | Apply per-session check-in wording to ``tools/list`` or ``GET /v1/tools`` items | src/checkin_experiment.py, src/tool_schemas.py |
+| `UNITARES_TOOL_SCHEMA_VERBOSITY` | `'short'` | Apply per-session check-in wording to ``tools/list`` or ``GET /v1/tools`` items | src/checkin_experiment.py, src/interface_contract.py, src/tool_schemas.py |
 | `UNITARES_TOOL_USAGE_LOG` | `None (no reader fallback)` | read by __init__() | src/tool_usage_tracker.py |
 | `UNITARES_TRACEMALLOC` | `''` | — | src/mcp_server.py |
 | `UNITARES_TRACEMALLOC_FRAMES` | `'5'` | — | src/mcp_server.py |
