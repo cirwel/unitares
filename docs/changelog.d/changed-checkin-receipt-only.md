@@ -1,0 +1,1 @@
+- Interface contract 3.7.0: `process_agent_update` and `sync_state` take `receipt_only`. Sent with a check-in's own `idempotency_key` and content, it reports whether that check-in was already accepted, with its recorded assessment status, and accepts nothing. A caller that lost a reply can now find out even when a retry would be refused.
