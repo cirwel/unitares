@@ -8,6 +8,7 @@ Each task runs as an asyncio coroutine, started during server initialization.
 import asyncio
 import gzip
 import shutil
+import time
 from datetime import datetime, timezone  # noqa: F401
 from pathlib import Path
 from typing import Optional  # noqa: F401
@@ -378,6 +379,42 @@ async def server_warmup_task(set_ready):
     await asyncio.sleep(2.0)
     set_ready()
     logger.info("[WARMUP] Server ready to accept requests (warmup complete)")
+
+
+async def search_model_warmup_task():
+    """Load the embedding model before the first search needs it.
+
+    A cold load costs seconds, which the first search after a restart paid out
+    of its own time budget. Only for an operator who named a model on a backend
+    that searches with it: the load takes memory other installs should not
+    spend. A search that arrives mid-load waits on the same load, and a failure
+    here leaves the load to the first search, as before.
+    """
+    from src.embeddings import (
+        embedding_model_requested,
+        embeddings_available,
+        get_embeddings_service,
+    )
+    from src.knowledge_graph import backend_supports_semantic_search
+
+    if not (
+        embedding_model_requested()
+        and embeddings_available()
+        and backend_supports_semantic_search()
+    ):
+        return
+    await asyncio.sleep(3.0)  # Let server_warmup_task mark the server ready first.
+    started = time.monotonic()
+    try:
+        service = await get_embeddings_service()
+        # Encode once: the first encode is slow even with the model loaded.
+        await service.embed("warmup")
+    except Exception as exc:
+        logger.warning(
+            "[WARMUP] Search model did not load; the first search will retry: %s", exc
+        )
+        return
+    logger.info("[WARMUP] Search model ready in %.1fs", time.monotonic() - started)
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +888,7 @@ def start_all_background_tasks(set_ready):
     )
     logger.info("[DIALECTIC_SWEEP] Started stuck dialectic-session sweep (every 10m)")
     _supervised_create_task(server_warmup_task(set_ready), name="server_warmup")
+    _supervised_create_task(search_model_warmup_task(), name="search_model_warmup")
     _supervised_create_task(restore_host_cooldowns(), name="host_cooldown_restore")
     _supervised_create_task(deep_health_probe_task(), name="deep_health_probe")
     logger.info("[HEALTH_PROBE] Deep health probe started (cached snapshots for health_check handler)")

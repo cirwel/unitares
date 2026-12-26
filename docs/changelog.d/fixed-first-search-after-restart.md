@@ -1,0 +1,1 @@
+- The first search after a restart no longer waits for the embedding model to load. A server with `UNITARES_EMBEDDING_MODEL` set and the AGE backend loads it in the background at startup; other installs still load nothing until a search needs it.
