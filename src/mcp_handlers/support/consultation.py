@@ -228,6 +228,7 @@ _SAFE_PROVENANCE_FIELDS = (
     "configured_by",
     "warnings",
     "model_reporting_status",
+    "model_substitution_status",
     "model_reroutes",
 )
 
@@ -1532,6 +1533,7 @@ _RECORD_ROUTE_FIELDS = (
     "latency_ms",
     "tokens_used",
     "model_reporting_status",
+    "model_substitution_status",
     "model_reroutes",
     "family",
 )
