@@ -523,7 +523,9 @@ def _check_ws_read_auth(websocket, *, http_api_token: str | None) -> bool:
     return _read_only_token_valid(token)
 
 
-async def _extract_client_session_id(request) -> tuple[str, bool]:
+async def _extract_client_session_id(
+    request, *, refresh_pin_ttl: bool = True
+) -> tuple[str, bool]:
     """
     Stable per-client session id for HTTP callers, plus whether the CALLER
     actually asserted it.
@@ -556,7 +558,10 @@ async def _extract_client_session_id(request) -> tuple[str, bool]:
     x_session_id = signals.x_session_id
     ip_ua_fp = signals.ip_ua_fingerprint
 
-    result = await derive_session_key(signals)
+    if refresh_pin_ttl:
+        result = await derive_session_key(signals)
+    else:
+        result = await derive_session_key(signals, refresh_pin_ttl=False)
     is_caller_asserted = get_session_proof_origin() == "caller_asserted"
 
     # If derive_session_key returned the raw IP:UA fingerprint (no pin found),
@@ -821,9 +826,23 @@ async def _bind_explicit_http_agent(arguments: dict) -> str | None:
         # identity_required refusal.
         return None
 
-    from src.mcp_handlers.context import update_context_agent_id
+    from src.mcp_handlers.context import (
+        get_csid_injected_source,
+        set_credential_proof_uuid,
+        set_session_proof_origin,
+        set_session_resolution_source,
+        update_context_agent_id,
+    )
 
     update_context_agent_id(explicit_agent_id)
+    set_session_proof_origin("caller_asserted")
+    if corroboration == "token":
+        set_session_resolution_source("continuity_token")
+        set_credential_proof_uuid(explicit_agent_id)
+    else:
+        set_session_resolution_source(
+            get_csid_injected_source() or "explicit_client_session_id"
+        )
     return explicit_agent_id
 
 
@@ -1016,14 +1035,38 @@ async def _resolve_http_session_binding(
     # normalizes to nothing (blank, whitespace, symbols only) is dropped by
     # the derivation and never looked up, so it is not "an id that names no
     # identity"; the caller gets the no-id recovery, as for an omitted one.
-    from src.mcp_handlers.identity_bootstrap import caller_sent_usable_session_id
+    from src.mcp_handlers.identity_bootstrap import (
+        caller_sent_usable_session_id,
+        centralized_inferred_gate_policy,
+        is_strict_identity_required,
+        is_unproven_for_centralized_gate,
+        resolve_caller_proof_exemption,
+    )
 
     caller_sent_session_id = caller_sent_usable_session_id(arguments)
+    _centralized_policy = (
+        centralized_inferred_gate_policy(tool_name, arguments)
+        if is_strict_identity_required()
+        else None
+    )
     # The derivation stamps the source that won. Clear the slot first so the
     # value read below is this derivation's, never one left by the
-    # transport's own derivation in _inject_http_client_session.
+    # transport's own derivation in _inject_http_client_session. Also clear any
+    # request-scoped exemption memo so each prebind computes a fresh decision.
+    from src.mcp_handlers.context import (
+        set_caller_proof_exemption,
+        set_verified_token_proof_uuid,
+    )
+
     set_session_resolution_source(None)
-    session_key = await derive_session_key(signals, arguments)
+    set_caller_proof_exemption(None)
+    set_verified_token_proof_uuid(None)
+    if _centralized_policy is not None:
+        session_key = await derive_session_key(
+            signals, arguments, refresh_pin_ttl=False
+        )
+    else:
+        session_key = await derive_session_key(signals, arguments)
     derived_source = get_session_resolution_source()
     token_agent_uuid = proven_token_agent_uuid(
         arguments.get("continuity_token"), route="path2_8_http"
@@ -1086,14 +1129,29 @@ async def _resolve_http_session_binding(
                 return None
             proof_read = True
 
-    resolved = await resolve_session_identity(
-        session_key,
-        persist=False,
-        model_type=arguments.get("model_type"),
-        client_hint=arguments.get("client_hint"),
-        resume=True,
-        token_agent_uuid=token_agent_uuid,
+    _suppress_resolver_refresh = (
+        _centralized_policy is not None
+        and is_unproven_for_centralized_gate()
     )
+    if _suppress_resolver_refresh:
+        resolved = await resolve_session_identity(
+            session_key,
+            persist=False,
+            model_type=arguments.get("model_type"),
+            client_hint=arguments.get("client_hint"),
+            resume=True,
+            token_agent_uuid=token_agent_uuid,
+            refresh_activity=False,
+        )
+    else:
+        resolved = await resolve_session_identity(
+            session_key,
+            persist=False,
+            model_type=arguments.get("model_type"),
+            client_hint=arguments.get("client_hint"),
+            resume=True,
+            token_agent_uuid=token_agent_uuid,
+        )
     # A resolver refusal can still carry the UUID it refused (for example,
     # ``_substrate_http_reject``).  That UUID is diagnostic context, not a
     # usable binding.  Treat every refusal/error shape as terminal here just
@@ -1137,8 +1195,59 @@ async def _resolve_http_session_binding(
     # Third and last prebind path, same rule (see _preserve_explicit_target):
     # a resumed session binding identifies the caller, not the target.
     _preserve_explicit_target(arguments, agent_uuid)
-    _cache_http_resolution(consult, resolved, agent_uuid, session_key)
-    await _touch_http_session_activity(session_key, agent_uuid)
+    # Admission-gated renewal: for strict centralized-gate calls, if PATH 1/2
+    # or PATH 2.8 upgraded the binding to caller-proven, apply deferred
+    # resolver session renewal and proceed; otherwise renew pin TTL, resolver
+    # activity, sticky cache, and PG session activity ONLY when the single
+    # request-scoped exemption decision admits the call. handler_owned calls
+    # retain normal renewal unchanged.
+    _skip_inferred_renewal = False
+    if _centralized_policy is not None:
+        if not is_unproven_for_centralized_gate(agent_uuid):
+            if _suppress_resolver_refresh:
+                from src.mcp_handlers.identity.resolution import (
+                    refresh_resolved_session_activity,
+                )
+
+                await refresh_resolved_session_activity(
+                    session_key,
+                    agent_uuid=agent_uuid,
+                    display_agent_id=resolved.get("agent_id"),
+                    from_postgres=(resolved.get("source") == "postgres"),
+                    trajectory_required=bool(
+                        resolved.get("trajectory_checked", False)
+                    ),
+                )
+        elif _centralized_policy == "reject_no_exempt":
+            _skip_inferred_renewal = True
+        else:
+            _exempt_admitted = await resolve_caller_proof_exemption(agent_uuid)
+            if _exempt_admitted:
+                from src.mcp_handlers.context import get_deferred_pin_refresh_candidate
+                from src.mcp_handlers.identity.resolution import (
+                    refresh_resolved_session_activity,
+                )
+                from src.mcp_handlers.identity.session import refresh_onboard_pin_ttl
+
+                _deferred_pin = get_deferred_pin_refresh_candidate()
+                if _deferred_pin:
+                    await refresh_onboard_pin_ttl(_deferred_pin)
+                if _suppress_resolver_refresh:
+                    await refresh_resolved_session_activity(
+                        session_key,
+                        agent_uuid=agent_uuid,
+                        display_agent_id=resolved.get("agent_id"),
+                        from_postgres=(resolved.get("source") == "postgres"),
+                        trajectory_required=bool(
+                            resolved.get("trajectory_checked", False)
+                        ),
+                    )
+            else:
+                _skip_inferred_renewal = True
+
+    if not _skip_inferred_renewal:
+        _cache_http_resolution(consult, resolved, agent_uuid, session_key)
+        await _touch_http_session_activity(session_key, agent_uuid)
     return agent_uuid
 
 

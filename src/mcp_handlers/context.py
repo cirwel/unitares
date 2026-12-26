@@ -187,6 +187,19 @@ def update_context_agent_id(agent_id: str) -> None:
     _session_context.set({**ctx, 'agent_id': agent_id, 'agent_id_resolved': True})
 
 
+def clear_context_agent_id() -> None:
+    """Clear any resolved agent_id from the current session context.
+
+    Used when a pre-dispatch gate refuses an inferred binding so response
+    signing and audit telemetry never attribute the refusal to the inferred
+    agent.
+    """
+    ctx = _session_context.get()
+    if ctx is None:
+        return
+    _session_context.set({**ctx, 'agent_id': None, 'agent_id_resolved': False})
+
+
 def get_context_resolved_agent_id() -> Optional[str]:
     """Return the context agent_id ONLY when identity resolution wrote it.
 
@@ -287,9 +300,14 @@ def get_session_resolution_source() -> Optional[str]:
 _session_proof_origin: ContextVar[Optional[str]] = ContextVar('session_proof_origin', default=None)
 
 
-def set_session_proof_origin(origin: str) -> object:
-    """Set proof origin ('caller_asserted' | 'server_inferred') for this request."""
+def set_session_proof_origin(origin: Optional[str]) -> object:
+    """Set proof origin ('caller_asserted' | 'server_inferred' | None) for this request."""
     return _session_proof_origin.set(origin)
+
+
+def reset_session_proof_origin(token: object) -> None:
+    """Reset proof origin using token from set_session_proof_origin."""
+    _session_proof_origin.reset(token)
 
 
 def get_session_proof_origin() -> Optional[str]:
@@ -309,8 +327,37 @@ def set_credential_proof_uuid(agent_uuid: Optional[str]) -> object:
     return _credential_proof_uuid.set(agent_uuid)
 
 
+def reset_credential_proof_uuid(token: object) -> None:
+    """Reset credential proof UUID using token from set_credential_proof_uuid."""
+    _credential_proof_uuid.reset(token)
+
+
 def get_credential_proof_uuid() -> Optional[str]:
     return _credential_proof_uuid.get()
+
+
+# The agent UUID proven specifically by a verified continuity token on this
+# request. Distinct from _credential_proof_uuid (which credential_issuance's
+# note_session_proof also sets for connection-scoped mcp_session_id) so the
+# centralized strict gate can distinguish a matching verified continuity token
+# from a bare Mcp-Session-Id fallback while preserving session_resolution_source
+# for #1351 invalid-token warnings.
+_verified_token_proof_uuid: ContextVar[Optional[str]] = ContextVar(
+    'verified_token_proof_uuid', default=None
+)
+
+
+def set_verified_token_proof_uuid(agent_uuid: Optional[str]) -> object:
+    return _verified_token_proof_uuid.set(agent_uuid)
+
+
+def reset_verified_token_proof_uuid(token: object) -> None:
+    """Reset verified continuity-token proof UUID."""
+    _verified_token_proof_uuid.reset(token)
+
+
+def get_verified_token_proof_uuid() -> Optional[str]:
+    return _verified_token_proof_uuid.get()
 
 
 # Set True when the caller PRESENTED a continuity_token that failed
@@ -333,6 +380,11 @@ def mark_continuity_token_invalid() -> object:
 def clear_continuity_token_invalid() -> object:
     """Clear the invalid-token flag (call at request entry)."""
     return _continuity_token_invalid.set(False)
+
+
+def reset_continuity_token_invalid(token: object) -> None:
+    """Restore the invalid-token flag using token from mark/clear."""
+    _continuity_token_invalid.reset(token)
 
 
 def get_continuity_token_invalid() -> bool:
@@ -417,6 +469,11 @@ def set_unbound_resolution(result: Optional[Dict[str, Any]]) -> object:
     return _unbound_resolution.set(result)
 
 
+def reset_unbound_resolution(token: object) -> None:
+    """Restore the previous unbound-resolution record."""
+    _unbound_resolution.reset(token)
+
+
 def get_unbound_resolution() -> Optional[Dict[str, Any]]:
     """Why this call's identity resolution bound nothing, or None when none ran."""
     return _unbound_resolution.get()
@@ -443,6 +500,53 @@ def reset_pin_match_scope(token: object) -> None:
 def get_pin_match_scope() -> Optional[str]:
     """Get pin match scope for current request, or None if no pin matched."""
     return _pin_match_scope.get()
+
+
+# Candidate key for an onboard pin matched while ``refresh_pin_ttl=False`` so
+# an admitted resident-exempt call can renew the pin AFTER the exemption check
+# succeeds, while refused calls never extend the pin's sliding TTL.
+_deferred_pin_refresh_candidate: ContextVar[Optional[str]] = ContextVar(
+    'deferred_pin_refresh_candidate', default=None
+)
+
+
+def set_deferred_pin_refresh_candidate(candidate: Optional[str]) -> object:
+    """Record a matched pin candidate whose TTL refresh was deferred."""
+    return _deferred_pin_refresh_candidate.set(candidate)
+
+
+def reset_deferred_pin_refresh_candidate(token: object) -> None:
+    """Restore the deferred pin refresh candidate."""
+    _deferred_pin_refresh_candidate.reset(token)
+
+
+def get_deferred_pin_refresh_candidate() -> Optional[str]:
+    """Return the deferred pin candidate key, if any."""
+    return _deferred_pin_refresh_candidate.get()
+
+
+# Request-scoped memo of ``(agent_uuid, is_exempt)`` from
+# ``identity_bootstrap.resolve_caller_proof_exemption`` so pre-dispatch renewal
+# and the final centralized gate always act on ONE exemption decision instead
+# of querying the DB twice and risking disagreeing outcomes.
+_caller_proof_exemption: ContextVar[Optional[tuple[str, bool]]] = ContextVar(
+    'caller_proof_exemption', default=None
+)
+
+
+def set_caller_proof_exemption(decision: Optional[tuple[str, bool]]) -> object:
+    """Record the request-scoped caller-proof exemption decision."""
+    return _caller_proof_exemption.set(decision)
+
+
+def reset_caller_proof_exemption(token: object) -> None:
+    """Restore the request-scoped caller-proof exemption decision."""
+    _caller_proof_exemption.reset(token)
+
+
+def get_caller_proof_exemption() -> Optional[tuple[str, bool]]:
+    """Return the cached ``(agent_uuid, is_exempt)`` decision for this request."""
+    return _caller_proof_exemption.get()
 
 
 # Shadow pin lookup observation. Set by derive_session_key after-hook when a

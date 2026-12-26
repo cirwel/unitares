@@ -57,6 +57,70 @@ _MIDDLEWARE_IDENTITY_ARG_KEYS = (
 # still receive the dispatch-threaded resolution they rely on.
 _IDENTITY_LIFECYCLE_TOOLS = frozenset({"identity", "onboard", "bind_session"})
 
+# Operator/admin surfaces eligible for /mcp/ X-Unitares-Operator identity
+# binding when no explicit per-process session proof is present. Agent-authored
+# writes and self-service calls (process_agent_update, leave_note, knowledge,
+# outcome_event, record_progress_pulse, mark_response_complete, agent(update),
+# agent(release_presence), export, dialectic debate moves, self_recovery,
+# delegate_inference, consult, etc.) are excluded so an MCP client carrying
+# X-Unitares-Operator never silently reattributes an agent's own work (or
+# overrides an exempt resident's sticky binding) onto the operator UUID.
+_MCP_OPERATOR_IDENTITY_TOOLS = frozenset({
+    "admin",
+    "archive_old_test_agents",
+    "archive_orphan_agents",
+    "calibration",
+    "config",
+    "dashboard",
+    "get_thresholds",
+    "get_workspace_health",
+    "list_process_bindings",
+    "observe",
+    "operator_resume_agent",
+    "set_thresholds",
+})
+
+_MCP_OPERATOR_IDENTITY_ACTIONS = frozenset({
+    ("agent", "archive"),
+    ("agent", "delete"),
+    ("agent", "resume"),
+    ("dialectic", "reassign"),
+    ("dialectic", "reconcile_effect"),
+})
+
+
+def _is_mcp_operator_identity_call(
+    canonical_name: str, name: str, arguments: Optional[Dict[str, Any]]
+) -> bool:
+    """True when every unwrapped ``kwargs`` view targets an operator/admin
+    surface on /mcp/.
+
+    Checking every unwrapped view prevents a wrapped self-service action (e.g.
+    ``agent(action='archive', kwargs={'action': 'update'})``) from entering
+    the operator binding path.
+    """
+    if canonical_name in _MCP_OPERATOR_IDENTITY_TOOLS:
+        return True
+    from src.mcp_handlers.decorators import resolve_canonical_action_and_source
+    from .params_step import unwrapped_views
+
+    views = unwrapped_views(arguments) if isinstance(arguments, dict) else [arguments or {}]
+    if not views:
+        return False
+    for view in views:
+        resolved_canonical, action, _ = resolve_canonical_action_and_source(
+            name, view
+        )
+        if not (
+            resolved_canonical in _MCP_OPERATOR_IDENTITY_TOOLS
+            or (
+                isinstance(action, str)
+                and (resolved_canonical, action) in _MCP_OPERATOR_IDENTITY_ACTIONS
+            )
+        ):
+            return False
+    return True
+
 def _hard_resume_refusal_response(
     tool_name: str,
     identity_result: Dict[str, Any],
@@ -520,6 +584,23 @@ async def _maybe_recover_via_x_agent_id(
         identity_result["created"] = False
         identity_result["persisted"] = True
         identity_result["source"] = "x_agent_id_recovery"
+        # Ownership was proven via verified continuity token or accepted UDS
+        # substrate attestation; upgrade proof_origin so downstream strict
+        # gates recognize caller proof even if the initial session key was
+        # server-inferred.
+        try:
+            from ..context import (
+                set_credential_proof_uuid,
+                set_session_proof_origin,
+                set_session_resolution_source,
+            )
+            set_session_proof_origin("caller_asserted")
+            set_credential_proof_uuid(x_agent_id_header)
+            set_session_resolution_source(
+                "continuity_token" if _token_proof else "agent_uuid_direct"
+            )
+        except Exception:
+            pass
         # Cache this session → UUID binding for future requests
         await cache_session(session_key, x_agent_id_header)
         return x_agent_id_header
@@ -595,9 +676,18 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # one request. A reused dispatch task must not carry an earlier call's
     # proof of an agent into a later call that only infers it. The proof
     # origin is cleared with it; this request's derivation stamps it again.
-    from ..context import set_credential_proof_uuid, set_session_proof_origin
+    from ..context import (
+        set_caller_proof_exemption,
+        set_credential_proof_uuid,
+        set_deferred_pin_refresh_candidate,
+        set_session_proof_origin,
+        set_verified_token_proof_uuid,
+    )
     set_credential_proof_uuid(None)
+    set_verified_token_proof_uuid(None)
     set_session_proof_origin(None)
+    set_deferred_pin_refresh_candidate(None)
+    set_caller_proof_exemption(None)
 
     # Unified session key derivation via SessionSignals + derive_session_key()
     from ..context import get_session_signals
@@ -627,6 +717,101 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         call_identity_requirement == "pre_onboard"
         and canonical_name not in _IDENTITY_LIFECYCLE_TOOLS
     )
+
+    from src.mcp_handlers.identity_bootstrap import (
+        centralized_inferred_gate_policy,
+        is_strict_identity_required,
+        is_unproven_for_centralized_gate,
+        resolve_caller_proof_exemption,
+    )
+    _centralized_policy = (
+        centralized_inferred_gate_policy(name, arguments)
+        if is_strict_identity_required()
+        else None
+    )
+
+    # --- Operator-token identity parity on /mcp/ ---
+    # Mirrors REST's _resolve_http_operator strictly for operator/admin
+    # surfaces (`_MCP_OPERATOR_IDENTITY_TOOLS` / `_MCP_OPERATOR_IDENTITY_ACTIONS`
+    # under `reject_no_exempt`). Skips pre_onboard reads (including outer
+    # `use_tool` so nested identity arguments forward cleanly), handler_owned
+    # check-ins/notes, resident-routine (`reject`) tools, and agent-authored
+    # calls (`outcome_event`, `dialectic(request)`, `self_recovery`, etc.) so
+    # an MCP client carrying X-Unitares-Operator never silently reattributes an
+    # agent's own work or overrides an exempt resident's sticky binding onto
+    # the operator UUID. Counts X-Session-ID as explicit proof only when
+    # Mcp-Session-Id will not outrank it in derive_session_key. Deliberately
+    # skips sticky cache and fingerprint anchor writes so operator identity
+    # never leaks onto shared connections.
+    _operator_token = (
+        getattr(signals, "unitares_operator_token", None) if signals else None
+    )
+    _x_session_id_wins = bool(
+        signals
+        and getattr(signals, "x_session_id", None)
+        and not getattr(signals, "mcp_session_id", None)
+    )
+    _has_explicit_session_proof = bool(
+        client_session_id
+        or continuity_token
+        or (arguments and arguments.get("agent_uuid"))
+        or _x_session_id_wins
+    )
+    if (
+        _operator_token
+        and not is_pre_onboard_read
+        and _centralized_policy == "reject_no_exempt"
+        and _is_mcp_operator_identity_call(canonical_name, name, arguments)
+        and not force_new
+        and not _has_explicit_session_proof
+        and canonical_name not in _IDENTITY_LIFECYCLE_TOOLS
+    ):
+        from ..identity.operator import resolve_operator_identity
+
+        try:
+            _operator_identity = await resolve_operator_identity(signals)
+        except Exception as _op_exc:
+            logger.warning("[OPERATOR-MCP] identity resolution failed: %s", _op_exc)
+            _operator_identity = None
+        if _operator_identity:
+            _op_uuid = _operator_identity["agent_uuid"]
+            _op_session_key = _operator_identity["session_key"]
+            from ..context import (
+                set_session_context,
+                set_session_proof_origin,
+                set_session_resolution_source,
+                update_context_agent_id,
+            )
+
+            set_session_resolution_source("operator_token")
+            set_session_proof_origin("caller_asserted")
+            client_hint = arguments.get("client_hint") if arguments else None
+            _op_result = {
+                "agent_uuid": _op_uuid,
+                "source": "operator_token",
+                "core_agent_row_status": "active",
+            }
+            context_token = set_session_context(
+                session_key=_op_session_key,
+                client_session_id=client_session_id,
+                agent_id=_op_uuid,
+                client_hint=client_hint,
+                identity_result=_op_result,
+            )
+            update_context_agent_id(_op_uuid)
+            ctx.session_key = _op_session_key
+            ctx.client_session_id = client_session_id
+            ctx.bound_agent_id = _op_uuid
+            ctx.context_token = context_token
+            ctx.client_hint = client_hint
+            ctx.identity_result = _op_result
+            ctx._transport_key = None
+            _attach_middleware_identity(
+                arguments,
+                session_key=_op_session_key,
+                identity_result=_op_result,
+            )
+            return name, arguments, ctx
 
     # --- Sticky transport binding: early return if cached ---
     # Never for a pre_onboard read. A sticky binding is the server's
@@ -683,10 +868,11 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
             update_context_agent_id,
         )
         set_session_resolution_source(sticky_resolution_source(cached))
-        # Sticky-cache hit = fingerprint resolution with no per-call proof. Stamp
-        # server_inferred so the strict write gate refuses it unless the resolved
-        # agent is substrate-earned (this early-return runs before _mark). Mirror
-        # of the REST sticky path in http_api._resolve_http_bound_agent.
+        # Sticky-cache hit = fingerprint/connection reuse with no per-call
+        # proof (including shared Mcp-Session-Id connections where subagents
+        # ride the parent's connection). Stamp server_inferred so strict gates
+        # always refuse proofless sticky hits unless explicitly exempt. Mirror
+        # of the REST sticky path in http_routes/access._consult_http_sticky_binding.
         set_session_proof_origin("server_inferred")
         client_hint = arguments.get("client_hint") if arguments else None
         identity_result = {
@@ -720,7 +906,12 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     if force_new and transport_key:
         invalidate_transport_binding(transport_key)
 
-    session_key = await derive_session_key(signals, arguments)
+    if _centralized_policy is not None:
+        session_key = await derive_session_key(
+            signals, arguments, refresh_pin_ttl=False
+        )
+    else:
+        session_key = await derive_session_key(signals, arguments)
 
     logger.debug(
         "[SESSION] dispatch entry: tool=%s session_key_present=%s "
@@ -1020,12 +1211,29 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         # Middleware resolves the CURRENT session's binding (established by
         # onboard/identity earlier). resume=True is correct here — we are NOT
         # creating new identities, we are looking up the existing one.
-        identity_result = await resolve_session_identity(
-            session_key,
-            trajectory_signature=trajectory_sig,
-            resume=True,
-            token_agent_uuid=_token_agent_uuid,
+        # On strict centralized-gate calls (both reject and reject_no_exempt)
+        # with an unproven binding, defer resolver-level Redis/PG TTL refreshes
+        # until admission is known (even if a continuity_token was supplied,
+        # since a mismatched/rejected token must not prolong an inferred row).
+        _suppress_resolver_refresh = (
+            _centralized_policy is not None
+            and is_unproven_for_centralized_gate()
         )
+        if _suppress_resolver_refresh:
+            identity_result = await resolve_session_identity(
+                session_key,
+                trajectory_signature=trajectory_sig,
+                resume=True,
+                token_agent_uuid=_token_agent_uuid,
+                refresh_activity=False,
+            )
+        else:
+            identity_result = await resolve_session_identity(
+                session_key,
+                trajectory_signature=trajectory_sig,
+                resume=True,
+                token_agent_uuid=_token_agent_uuid,
+            )
         # S21-a: PATH 2 now fail-closes when there is no PG session row, so
         # tools called without a prior onboard arrive here with a
         # session_resolve_miss instead of a silent PATH-3 ghost. Retry with
@@ -1240,8 +1448,56 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
             identity_result["created_via"] = "dispatch"
             logger.info(f"[DISPATCH] Ephemeral identity created (not persisted): {bound_agent_id[:8]}...")
 
-        # Update session TTL for persisted identities
-        if identity_result.get("persisted"):
+        # Admission-gated renewal for strict centralized-gate calls:
+        # - if PATH 1/2/2.75/2.8 upgraded the binding to caller-proven, apply
+        #   deferred resolver session renewal and proceed normally;
+        # - reject_no_exempt + unproven: never renew (refusal guaranteed);
+        # - reject + unproven: evaluate the ONE request-scoped exemption
+        #   decision and renew pin, resolver TTL, PG activity, anchor, and
+        #   sticky cache ONLY if admitted.
+        _skip_inferred_persistence = False
+        if bound_agent_id and _centralized_policy is not None:
+            if not is_unproven_for_centralized_gate(bound_agent_id):
+                if _suppress_resolver_refresh and identity_result:
+                    from ..identity.resolution import refresh_resolved_session_activity
+
+                    await refresh_resolved_session_activity(
+                        session_key,
+                        agent_uuid=bound_agent_id,
+                        display_agent_id=identity_result.get("agent_id"),
+                        from_postgres=(identity_result.get("source") == "postgres"),
+                        trajectory_required=bool(
+                            identity_result.get("trajectory_checked", False)
+                        ),
+                    )
+            elif _centralized_policy == "reject_no_exempt":
+                _skip_inferred_persistence = True
+            else:
+                _exempt_admitted = await resolve_caller_proof_exemption(bound_agent_id)
+                if _exempt_admitted:
+                    from ..context import get_deferred_pin_refresh_candidate
+                    from ..identity.resolution import refresh_resolved_session_activity
+                    from ..identity.session import refresh_onboard_pin_ttl
+
+                    _deferred_pin = get_deferred_pin_refresh_candidate()
+                    if _deferred_pin:
+                        await refresh_onboard_pin_ttl(_deferred_pin)
+                    if _suppress_resolver_refresh and identity_result:
+                        await refresh_resolved_session_activity(
+                            session_key,
+                            agent_uuid=bound_agent_id,
+                            display_agent_id=identity_result.get("agent_id"),
+                            from_postgres=(identity_result.get("source") == "postgres"),
+                            trajectory_required=bool(
+                                identity_result.get("trajectory_checked", False)
+                            ),
+                        )
+                else:
+                    _skip_inferred_persistence = True
+
+        # Update session TTL for persisted identities — skip when the call will
+        # be refused by the centralized gate.
+        if identity_result.get("persisted") and not _skip_inferred_persistence:
             for attempt in range(2):
                 try:
                     from src.db import get_db
@@ -1374,9 +1630,21 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # the onboard pin expired. The anchor fills that gap under the pin's own
     # scoping rules, and is read only at the pre-mint moment.
     #
-    # Invariant: anchor RESUMED identities only. Anchoring a freshly minted
-    # UUID would make a phantom sticky — strictly worse than the bug.
-    if bound_agent_id and identity_result and not identity_result.get("created"):
+    # Invariant: anchor RESUMED identities only, and do not reinforce an anchor
+    # or sticky binding from a strict server-inferred required call that is
+    # about to face the centralized caller-proof gate.
+    _skip_inferred_cache_writes = bool(
+        bound_agent_id
+        and _centralized_policy is not None
+        and is_unproven_for_centralized_gate(bound_agent_id)
+        and locals().get("_skip_inferred_persistence", False)
+    )
+    if (
+        bound_agent_id
+        and identity_result
+        and not identity_result.get("created")
+        and not _skip_inferred_cache_writes
+    ):
         _anchor_resolved_identity(
             signals,
             bound_agent_id,
@@ -1387,7 +1655,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         )
 
     # --- Populate sticky cache after successful resolution ---
-    if transport_key and bound_agent_id:
+    if transport_key and bound_agent_id and not _skip_inferred_cache_writes:
         source = identity_result.get("source", "unknown") if identity_result else "unknown"
         # identity_result.source IS the proof source the tier mapper consumes,
         # so original_session_source mirrors it at mint time. On future cache
@@ -1401,3 +1669,44 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
         )
 
     return name, arguments, ctx
+
+
+async def enforce_caller_proven_identity(
+    name: str, arguments: Dict[str, Any], ctx
+) -> Any:
+    """Centralized strict gate for server-inferred bindings on /mcp/.
+
+    Runs immediately after ``resolve_identity`` (and before the dispatch
+    ``verify_trajectory`` step, ``resolve_alias``, ``inject_identity``, and
+    ``validate_params``) so refused calls never run the dispatch
+    ``verify_trajectory`` step, mutate arguments, charge rate limits, or
+    attribute audit rows to the inferred agent.
+    """
+    from src.mcp_handlers.identity_bootstrap import inferred_binding_gate_refusal
+
+    refusal = await inferred_binding_gate_refusal(
+        name,
+        arguments,
+        bound_agent_id=ctx.bound_agent_id,
+        transport_surface="mcp_dispatch",
+    )
+    if refusal is None:
+        return name, arguments, ctx
+
+    logger.info(
+        "[DISPATCH] STRICT refusing %s on server-inferred binding "
+        "(policy=%s, source=%s)",
+        name,
+        (refusal.get("surface_context") or {}).get("policy_class"),
+        (refusal.get("surface_context") or {}).get("session_resolution_source"),
+    )
+    _clear_middleware_identity(arguments)
+    ctx.bound_agent_id = None
+    try:
+        from ..context import clear_context_agent_id
+        clear_context_agent_id()
+    except Exception:
+        pass
+    from src.mcp_handlers.response_base import success_response
+
+    return success_response(refusal)

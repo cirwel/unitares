@@ -1014,6 +1014,36 @@ def _validate_session_key(session_key: str) -> str:
     return session_key
 
 
+def _stamp_verified_token_proof(token_agent_uuid: str) -> None:
+    """Upgrade request provenance when a verified continuity token matches the
+    resolved agent UUID (whether via keyed/PATH 1/PATH 2 hit or PATH 2.8
+    token_rebind).
+
+    When ``derive_session_key`` flagged ``continuity_token_invalid`` (e.g.
+    model-family mismatch or expired token under ``log`` mode) and fell through
+    to another source, preserve that fallback ``session_resolution_source`` so
+    ``apply_identity_warnings`` (#1351) still names the real fallback instead
+    of contradicting itself ("failed verification … succeeded via
+    'continuity_token' instead"). ``verified_token_proof_uuid`` +
+    ``caller_asserted`` still satisfy ``is_unproven_for_centralized_gate``.
+    """
+    try:
+        from ..context import (
+            get_continuity_token_invalid,
+            set_credential_proof_uuid,
+            set_session_proof_origin,
+            set_session_resolution_source,
+            set_verified_token_proof_uuid,
+        )
+        set_credential_proof_uuid(token_agent_uuid)
+        set_verified_token_proof_uuid(token_agent_uuid)
+        set_session_proof_origin("caller_asserted")
+        if not get_continuity_token_invalid():
+            set_session_resolution_source("continuity_token")
+    except Exception:
+        pass
+
+
 async def _refresh_session_ttl(session_key: str) -> None:
     """SLIDING TTL: refresh the Redis session expiry on every cache hit (v2.5.5).
 
@@ -1034,6 +1064,42 @@ async def _refresh_session_ttl(session_key: str) -> None:
     except Exception:
 
         pass
+
+
+async def refresh_resolved_session_activity(
+    session_key: str,
+    *,
+    agent_uuid: str,
+    display_agent_id: Optional[str] = None,
+    from_postgres: bool = False,
+    trajectory_required: bool = False,
+) -> None:
+    """Apply deferred resolver-level Redis/PG renewal once an exempt call is admitted.
+
+    Used when ``resolve_session_identity(..., refresh_activity=False)`` ran
+    ahead of the resident-exemption check so refused calls never prolong
+    inferred sessions while admitted exempt residents keep full sliding TTLs.
+    """
+    try:
+        if from_postgres:
+            await _cache_session(
+                session_key,
+                agent_uuid,
+                display_agent_id=display_agent_id,
+                trajectory_required=trajectory_required,
+            )
+        else:
+            await _refresh_session_ttl(session_key)
+    except Exception:
+        pass
+    if from_postgres:
+        try:
+            db = get_db()
+            if hasattr(db, "init"):
+                await db.init()
+            await db.update_session_activity(session_key)
+        except Exception:
+            pass
 
 
 async def _decode_stored_identity(
@@ -1119,6 +1185,7 @@ def _resumed_identity_result(
         "identity_resolution_outcome": "resumed",
 
         "trajectory_verified": traj_result.get("verified"),
+        "trajectory_checked": bool(traj_result.get("checked", False)),
 
         "trajectory_warning": traj_result.get("warning"),
 
@@ -1154,6 +1221,8 @@ async def resolve_session_identity(
     onboard_origin: Optional[OnboardOrigin] = None,
 
     onboard_origin_basis: Optional[OnboardOriginBasis] = None,
+
+    refresh_activity: bool = True,
 
 ) -> Dict[str, Any]:
 
@@ -1366,7 +1435,10 @@ async def resolve_session_identity(
         if _kind == "keyed" and resume and _keyed_uuid:
             # Sliding TTL, as on a PATH 1 hit: the binding keeps its recorded
             # fingerprint, which the strict check above compares against.
-            await _refresh_session_ttl(session_key)
+            if token_agent_uuid and token_agent_uuid == _keyed_uuid:
+                _stamp_verified_token_proof(token_agent_uuid)
+            if refresh_activity:
+                await _refresh_session_ttl(session_key)
             _keyed_status = await _get_agent_status(_keyed_uuid)
             return _resumed_identity_result(
                 agent_id=await _get_agent_id_from_metadata(_keyed_uuid) or _keyed_uuid,
@@ -1505,8 +1577,12 @@ async def resolve_session_identity(
                             # Soft trajectory verification (v2.8)
                             traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "redis")
 
+                            if token_agent_uuid and token_agent_uuid == agent_uuid:
+                                _stamp_verified_token_proof(token_agent_uuid)
+
                             # SLIDING TTL: Refresh Redis expiry on every hit (v2.5.5)
-                            await _refresh_session_ttl(session_key)
+                            if refresh_activity:
+                                await _refresh_session_ttl(session_key)
 
 
 
@@ -1610,26 +1686,22 @@ async def resolve_session_identity(
                 # Soft trajectory verification (v2.8)
                 traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "postgres")
 
-                # Warm Redis cache for next time (cache UUID + display agent_id)
+                if token_agent_uuid and token_agent_uuid == agent_uuid:
+                    _stamp_verified_token_proof(token_agent_uuid)
 
-                # This also resets the TTL to 24h (sliding window)
+                if refresh_activity:
+                    # Warm Redis cache for next time (cache UUID + display agent_id)
+                    # This also resets the TTL to 24h (sliding window)
+                    await _cache_session(
+                        session_key, agent_uuid, display_agent_id=agent_id,
+                        trajectory_required=traj_result.get("checked", False),
+                    )
 
-                await _cache_session(
-                    session_key, agent_uuid, display_agent_id=agent_id,
-                    trajectory_required=traj_result.get("checked", False),
-                )
-
-
-
-                # Update DB last_active (non-blocking best effort)
-
-                try:
-
-                    await db.update_session_activity(session_key)
-
-                except Exception:
-
-                    pass
+                    # Update DB last_active (non-blocking best effort)
+                    try:
+                        await db.update_session_activity(session_key)
+                    except Exception:
+                        pass
 
 
 
@@ -1787,12 +1859,11 @@ async def resolve_session_identity(
                         f"[TOKEN_REBIND] Rebound {token_agent_uuid[:8]}... via direct agent lookup "
                         f"(session binding had expired)"
                     )
-                    # A verified token named this agent: proof for credential issuance.
-                    try:
-                        from ..context import set_credential_proof_uuid
-                        set_credential_proof_uuid(token_agent_uuid)
-                    except Exception:
-                        pass
+                    # A verified token named this agent: proof for credential
+                    # issuance and for caller-proven write gates on both MCP
+                    # and REST (the underlying session key may have been
+                    # server-inferred before PATH 2.8 token_rebind took over).
+                    _stamp_verified_token_proof(token_agent_uuid)
                     return {
                         "agent_id": agent_id,
                         "public_agent_id": agent_id,

@@ -8,7 +8,11 @@ and the rollout becomes a per-path negotiation instead of a single switch.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 
 
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -712,13 +716,34 @@ def strict_identity_refusal_payload(
 # way, so the rule lives here once.
 
 
+_EXEMPTION_LOOKUP_TIMEOUT_SECONDS = 0.5
+
+
+async def _check_exempt_from_caller_proof(agent_uuid: str) -> bool:
+    """Unwrapped substrate-exemption lookup shared by handler-owned and
+    centralized-gate entry points. Raises on DB/predicate errors so
+    ``resolve_caller_proof_exemption`` can log them before failing closed."""
+    from src.db import get_db
+
+    if await get_db().is_substrate_earned(agent_uuid):
+        return True
+    from src.identity.substrate import verify_substrate_earned
+
+    result = await verify_substrate_earned(agent_uuid)
+    return bool((result.get("conditions") or {}).get("dedicated_substrate"))
+
+
 async def is_exempt_from_caller_proof(agent_uuid: str | None) -> bool:
-    """True when the resolved agent may write on a server-inferred binding.
+    """True when the resolved agent is a substrate-earned resident eligible for
+    inferred-binding exemption.
 
     Substrate-earned residents legitimately re-resolve a stable identity
-    across restarts by fingerprint or sticky binding, so their binding is
-    server-inferred by design. The exemption is keyed on the RESOLVED agent,
-    so a colliding sibling cannot borrow it.
+    across restarts by fingerprint or sticky binding, so their binding can be
+    server-inferred by design. On the centralized strict gate, this exemption is
+    restricted strictly to the narrow ``_INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS``
+    allowlist — never to operator, admin, config, calibration, lifecycle,
+    dialectic, export, or external-egress tools — while ``core.substrate_claims``
+    residents are additionally rejected over HTTP by ``substrate_http_reject``.
 
     Exempt when ``is_substrate_earned`` holds (core.substrate_claims and the
     Pi allowlist), or when ``verify_substrate_earned`` reports
@@ -728,21 +753,87 @@ async def is_exempt_from_caller_proof(agent_uuid: str | None) -> bool:
     R4 ``earned`` so a freshly restarted resident that has not yet met the
     tenure bar is still exempt.
 
-    Fails closed: no agent, or any error from either predicate, is not exempt.
+    Fails closed: no agent or any error from either predicate is not exempt.
+    The centralized gate applies its bounded lookup timeout and failure logging
+    inside ``resolve_caller_proof_exemption`` so handler-owned check-ins and
+    knowledge writes keep their existing contract unchanged.
     """
     if not agent_uuid:
         return False
     try:
-        from src.db import get_db
-
-        if await get_db().is_substrate_earned(agent_uuid):
-            return True
-        from src.identity.substrate import verify_substrate_earned
-
-        result = await verify_substrate_earned(agent_uuid)
-        return bool((result.get("conditions") or {}).get("dedicated_substrate"))
+        return await _check_exempt_from_caller_proof(agent_uuid)
     except Exception:
         return False
+
+
+async def resolve_caller_proof_exemption(agent_uuid: str | None) -> bool:
+    """Evaluate caller-proof exemption at most once per request for a given
+    ``agent_uuid`` on the centralized strict gate, bounded by
+    ``_EXEMPTION_LOOKUP_TIMEOUT_SECONDS``.
+
+    Both the admission-gated renewal branch (``identity_step.py`` /
+    ``http_routes/access.py``) and the final centralized gate
+    (``inferred_binding_gate_refusal``) read this helper so renewal and
+    enforcement can never diverge if a second lookup times out or errors.
+    Timeouts and lookup errors are logged before failing closed so operators
+    can distinguish slow or failing DB lookups from non-exempt callers.
+    """
+    if not agent_uuid:
+        return False
+    from src.mcp_handlers.context import (
+        get_caller_proof_exemption,
+        set_caller_proof_exemption,
+    )
+
+    cached = get_caller_proof_exemption()
+    if cached is not None and cached[0] == agent_uuid:
+        return cached[1]
+    try:
+        # Delegate to is_exempt_from_caller_proof when patched in tests, else
+        # invoke the unwrapped helper so DB errors reach our warning log.
+        if is_exempt_from_caller_proof is _DEFAULT_IS_EXEMPT_FN:
+            coro = _check_exempt_from_caller_proof(agent_uuid)
+        else:
+            coro = is_exempt_from_caller_proof(agent_uuid)
+        exempt = await asyncio.wait_for(
+            coro,
+            timeout=_EXEMPTION_LOOKUP_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[IDENTITY_GATE] caller-proof exemption lookup timed out after %.2fs "
+            "for agent %s...; failing closed (not exempt)",
+            _EXEMPTION_LOOKUP_TIMEOUT_SECONDS,
+            agent_uuid[:12],
+        )
+        exempt = False
+    except Exception as exc:
+        logger.warning(
+            "[IDENTITY_GATE] caller-proof exemption lookup failed for agent %s...: "
+            "%s; failing closed (not exempt)",
+            agent_uuid[:12],
+            exc,
+        )
+        exempt = False
+    set_caller_proof_exemption((agent_uuid, exempt))
+    return exempt
+
+
+_DEFAULT_IS_EXEMPT_FN = is_exempt_from_caller_proof
+
+
+def _format_retry_call(
+    retry_call: str,
+    *,
+    action: str | None = None,
+    session_placeholder: str = "<from start_session>",
+) -> str:
+    if action:
+        return (
+            f"{retry_call}(action='{action}', ..., "
+            f"client_session_id={session_placeholder})"
+        )
+    return f"{retry_call}(..., client_session_id={session_placeholder})"
 
 
 def inferred_binding_refusal_payload(
@@ -753,13 +844,18 @@ def inferred_binding_refusal_payload(
     identity_assurance: dict | None,
     surface_context: dict | None,
     read_only_option: dict | None = None,
+    operation_noun: str = "write",
+    action: str | None = None,
 ) -> dict:
-    """The strict refusal for a write that resolved by transport inference.
+    """The strict refusal for a required call that resolved by transport inference.
 
     ``retry_call`` is the tool the caller retries with its client_session_id
     (``sync_state`` for a check-in) and ``retry_label`` how the next step
-    names the write. ``read_only_option`` replaces the default read-only
-    route (a state read, which suits a check-in) with the read that suits the
+    names the operation. ``action`` inserts ``action='<action>'`` into router
+    retry examples. ``operation_noun`` defaults to ``"write"`` for backward
+    compatibility with existing callers and can be ``"call"`` for non-write
+    required tools. ``read_only_option`` replaces the default read-only route
+    (a state read, which suits a check-in) with the read that suits the
     refused tool. Every route leads back to this process's own
     client_session_id. continuity_token appears only inside identity(), and a
     mint is offered last and only to a process that never called
@@ -767,18 +863,31 @@ def inferred_binding_refusal_payload(
     co-located sibling); nothing here tells a process that already holds an
     identity to mint a second one.
     """
+    retry_with_csid = _format_retry_call(
+        retry_call, action=action, session_placeholder="<from start_session>"
+    )
+    retry_after_rebind = _format_retry_call(
+        retry_call, action=action, session_placeholder="<from identity>"
+    )
+    default_read_only_when = (
+        "You want to read state without writing. Without the "
+        "client_session_id the read returns unbound."
+        if operation_noun == "write"
+        else "You want a read-only working-state check instead. Without the "
+        "client_session_id the read returns unbound."
+    )
     return strict_identity_refusal_payload(
         tool_name,
         hint=(
-            "This write resolved an identity by transport inference "
+            f"This {operation_noun} resolved an identity by transport inference "
             "(fingerprint, pin or injected session id), not by a proof "
-            "you supplied, and under strict identity a write needs a "
+            f"you supplied, and under strict identity a {operation_noun} needs a "
             "caller-proven binding. To retry, "
             + CALLER_PROOF_REMEDY
             + "."
         ),
         next_step=(
-            f"Retry this write ({retry_label}) "
+            f"Retry this {operation_noun} ({retry_label}) "
             "with the client_session_id your start_session() "
             "returned. If you no longer have it, "
             + REBIND_RETURNS_SESSION_ID
@@ -789,7 +898,7 @@ def inferred_binding_refusal_payload(
         safe_options=[
             {
                 "action": "retry_with_client_session_id",
-                "call": f"{retry_call}(..., client_session_id=<from start_session>)",
+                "call": retry_with_csid,
                 "when": (
                     "This process called start_session and still has "
                     "the client_session_id it returned."
@@ -799,8 +908,7 @@ def inferred_binding_refusal_payload(
                 "action": "rebind_then_retry",
                 "call": (
                     "identity(agent_uuid=<uuid>, continuity_token=<token>, "
-                    f"resume=true), then {retry_call}(..., "
-                    "client_session_id=<from identity>)"
+                    f"resume=true), then {retry_after_rebind}"
                 ),
                 "when": (
                     "You lost the client_session_id but still hold this "
@@ -810,20 +918,16 @@ def inferred_binding_refusal_payload(
             dict(read_only_option) if read_only_option is not None else {
                 "action": "stay_read_only",
                 "call": "check_working_state(client_session_id=<from start_session>)",
-                "when": (
-                    "You want to read state without writing. Without the "
-                    "client_session_id the read returns unbound."
-                ),
+                "when": default_read_only_when,
             },
             {
                 "action": "start_session_first",
                 "call": (
-                    f"start_session(force_new=true), then {retry_call}(..., "
-                    "client_session_id=<from start_session>)"
+                    f"start_session(force_new=true), then {retry_with_csid}"
                 ),
                 "when": (
                     "This process never called start_session; the "
-                    "identity this write resolved to is not its own."
+                    f"identity this {operation_noun} resolved to is not its own."
                 ),
             },
         ],
@@ -833,4 +937,343 @@ def inferred_binding_refusal_payload(
         ],
         identity_assurance=identity_assurance,
         surface_context=surface_context,
+    )
+
+
+# ─── Centralized strict server-inferred binding gate (#425 parity) ───
+#
+# Every ``requires_identity="required"`` call whose identity was
+# ``proof_origin == "server_inferred"`` passes through one shared async policy
+# on both /mcp/ (``enforce_caller_proven_identity`` in PRE_DISPATCH_STEPS) and
+# REST (``_inferred_binding_refusal_or_none`` in ``execute_http_tool``):
+#
+#   - ``handler_owned``: handlers that implement bespoke server-inferred
+#     semantics (process_agent_update bespoke identity_assurance refusal, and
+#     knowledge/leave_note severity-tiered anonymous downgrade + per-action
+#     writer guards). ``knowledge(action="notices")`` is deliberately excluded
+#     so it receives a typed #425 refusal instead of a generic error.
+#   - ``reject`` (narrow explicit allowlist): non-privileged resident-routine
+#     tools where substrate-earned residents may continue on a server-inferred
+#     binding (``await is_exempt_from_caller_proof(bound_agent_id)``).
+#   - ``reject_no_exempt`` (fail-closed default for EVERY other required tool
+#     and any future required tool): refuses server-inferred bindings
+#     unconditionally with NO substrate-resident exemption — covering operator,
+#     admin, observe, calibration, config, lifecycle, dialectic, export,
+#     external-egress/delegation, dashboard, and process-binding surfaces.
+_INFERRED_BINDING_HANDLER_OWNED_TOOLS = frozenset({
+    "process_agent_update",
+    "leave_note",
+})
+
+_INFERRED_BINDING_HANDLER_OWNED_ACTIONS = frozenset({
+    ("knowledge", "store"),
+    ("knowledge", "update"),
+    ("knowledge", "note"),
+    ("knowledge", "cleanup"),
+    ("knowledge", "synthesize"),
+    ("knowledge", "supersede"),
+    ("knowledge", "promote"),
+    ("knowledge", "audit"),
+})
+
+_INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS = frozenset({
+    "outcome_event",
+    "record_progress_pulse",
+    "mark_response_complete",
+    "get_trajectory_status",
+    "verify_trajectory_identity",
+    "outcome_correlation",
+    "simulate_update",
+})
+
+_POLICY_SEVERITY = {
+    "handler_owned": 0,
+    "reject": 1,
+    "reject_no_exempt": 2,
+}
+
+
+def inferred_binding_policy_class(
+    canonical_name: str, action: str | None
+) -> str:
+    """Classify how the centralized strict gate handles a server-inferred call.
+
+    Fails closed to ``"reject_no_exempt"`` so operator, privileged, cross-agent,
+    external-egress, and future required tools never inherit substrate-resident
+    exemption by default.
+    """
+    if canonical_name in _INFERRED_BINDING_HANDLER_OWNED_TOOLS:
+        return "handler_owned"
+    if isinstance(action, str) and (canonical_name, action) in _INFERRED_BINDING_HANDLER_OWNED_ACTIONS:
+        return "handler_owned"
+    if canonical_name in _INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS:
+        return "reject"
+    return "reject_no_exempt"
+
+
+def _resolve_effective_inferred_call(
+    tool_name: str,
+    arguments: dict | None,
+) -> tuple[object, str, str | None, str | None, str] | None:
+    """Resolve the strictest non-``pre_onboard`` view and policy class across
+    every unwrapped ``kwargs`` depth.
+
+    Returns ``(effective_view, canonical_name, action, action_source,
+    policy_class)`` or ``None`` if every relevant view is ``pre_onboard``.
+    Single-sourced so both ``inferred_binding_gate_refusal`` and the
+    pre-refusal persistence suppression guard judge the exact same call.
+    """
+    from src.mcp_handlers.decorators import (
+        get_call_identity_requirement,
+        resolve_canonical_action_and_source,
+    )
+
+    views = [arguments]
+    if isinstance(arguments, dict):
+        from src.mcp_handlers.middleware.params_step import unwrapped_views
+
+        views = unwrapped_views(arguments)
+
+    def _is_pre_onboard(view) -> bool:
+        return get_call_identity_requirement(tool_name, view) == "pre_onboard"
+
+    explicit_views = [
+        view
+        for view in views
+        if resolve_canonical_action_and_source(tool_name, view)[2]
+        in ("explicit", "alias_injected")
+    ]
+    if _is_pre_onboard(views[-1]) and all(_is_pre_onboard(v) for v in explicit_views):
+        return None
+
+    candidate_views = [
+        view for view in (views[-1], *explicit_views) if not _is_pre_onboard(view)
+    ]
+    if not candidate_views:
+        return None
+
+    effective_view = candidate_views[0]
+    effective_canonical, effective_action, effective_source = (
+        resolve_canonical_action_and_source(tool_name, effective_view)
+    )
+    policy_class = inferred_binding_policy_class(
+        effective_canonical, effective_action
+    )
+    for view in candidate_views[1:]:
+        cand_canonical, cand_action, cand_source = resolve_canonical_action_and_source(
+            tool_name, view
+        )
+        cand_policy = inferred_binding_policy_class(cand_canonical, cand_action)
+        if _POLICY_SEVERITY[cand_policy] > _POLICY_SEVERITY[policy_class]:
+            effective_view = view
+            effective_canonical = cand_canonical
+            effective_action = cand_action
+            effective_source = cand_source
+            policy_class = cand_policy
+
+    return (
+        effective_view,
+        effective_canonical,
+        effective_action,
+        effective_source,
+        policy_class,
+    )
+
+
+def is_unproven_for_centralized_gate(bound_agent_id: str | None = None) -> bool:
+    """True when the current request lacks per-process caller proof for the
+    centralized strict gate.
+
+    Covers both ``proof_origin == "server_inferred"`` (fingerprint, pin,
+    injected CSID, sticky cache, bare OAuth client) AND connection-scoped
+    ``session_resolution_source == "mcp_session_id"`` (shared across subagents
+    on one MCP connection) so centralized-gate admission is consistent across
+    cold and warm sticky-cache states. A verified continuity token matching
+    ``bound_agent_id`` (``verified_token_proof_uuid``) satisfies caller proof
+    even when ``session_resolution_source`` stays ``"mcp_session_id"`` for
+    #1351 invalid-token warning accuracy. ``handler_owned`` check-in/knowledge
+    paths retain their existing ``proof_origin == "server_inferred"`` rules
+    for stateful ``Mcp-Session-Id`` callers.
+    """
+    from src.mcp_handlers.context import (
+        get_session_proof_origin,
+        get_session_resolution_source,
+        get_verified_token_proof_uuid,
+    )
+
+    proof_origin = get_session_proof_origin()
+    if (
+        bound_agent_id
+        and proof_origin == "caller_asserted"
+        and get_verified_token_proof_uuid() == bound_agent_id
+    ):
+        return False
+    if proof_origin == "server_inferred":
+        return True
+    return get_session_resolution_source() == "mcp_session_id"
+
+
+def centralized_inferred_gate_policy(
+    tool_name: str,
+    arguments: dict | None,
+    *,
+    _depth: int = 0,
+) -> str | None:
+    """Return the centralized gate policy class (``"reject_no_exempt"`` or
+    ``"reject"``) for ``(tool_name, arguments)``, or ``None`` if the call is
+    ``pre_onboard`` or ``handler_owned``.
+
+    Unwraps ``use_tool(tool_name=..., arguments=...)`` across all ``kwargs``
+    depths (matching REST pre-dispatch) so wrapped gateway calls targeting a
+    centralized-gate tool suppress pin TTL refresh until admission succeeds.
+    """
+    if tool_name == "use_tool" and isinstance(arguments, dict) and _depth < 2:
+        from src.mcp_handlers.middleware.params_step import unwrapped_views
+
+        strictest: str | None = None
+        for view in unwrapped_views(arguments):
+            if not isinstance(view, dict):
+                continue
+            target_name = view.get("tool_name")
+            target_args = view.get("arguments")
+            if isinstance(target_name, str) and (
+                target_args is None or isinstance(target_args, dict)
+            ):
+                cand = centralized_inferred_gate_policy(
+                    target_name, target_args, _depth=_depth + 1
+                )
+                if cand is not None and (
+                    strictest is None
+                    or _POLICY_SEVERITY[cand] > _POLICY_SEVERITY[strictest]
+                ):
+                    strictest = cand
+        return strictest
+
+    resolved = _resolve_effective_inferred_call(tool_name, arguments)
+    if resolved is None or resolved[4] == "handler_owned":
+        return None
+    return resolved[4]
+
+
+async def inferred_binding_gate_refusal(
+    tool_name: str,
+    arguments: dict | None,
+    *,
+    bound_agent_id: str | None,
+    transport_surface: str,
+) -> dict | None:
+    """Centralized strict-identity refusal for unproven bindings.
+
+    Returns a single-sourced typed refusal payload when:
+      1. ``STRICT_IDENTITY_REQUIRED`` is active,
+      2. a binding exists (``bound_agent_id`` is truthy),
+      3. ``is_unproven_for_centralized_gate()`` holds (``proof_origin ==
+         "server_inferred"`` or connection-scoped ``session_resolution_source
+         == "mcp_session_id"``; ``None``/unknown origins pass conservatively),
+      4. the call is not ``pre_onboard`` at any unwrapped ``kwargs`` depth,
+      5. the canonical call's policy class is ``reject_no_exempt``, or
+         ``reject`` and ``await is_exempt_from_caller_proof(bound_agent_id)``
+         is False.
+
+    Returns ``None`` when the call may proceed (or is ``handler_owned``).
+    """
+    if not bound_agent_id or not is_strict_identity_required():
+        return None
+
+    from src.mcp_handlers.context import (
+        get_csid_injected_source,
+        get_session_proof_origin,
+        get_session_resolution_source,
+    )
+
+    if not is_unproven_for_centralized_gate(bound_agent_id):
+        return None
+
+    proof_origin = get_session_proof_origin()
+    resolved = _resolve_effective_inferred_call(tool_name, arguments)
+    if resolved is None:
+        return None
+    (
+        effective_view,
+        effective_canonical,
+        effective_action,
+        effective_source,
+        policy_class,
+    ) = resolved
+
+    if policy_class == "handler_owned":
+        return None
+
+    if policy_class == "reject" and await resolve_caller_proof_exemption(bound_agent_id):
+        return None
+
+    from src.mcp_handlers.decorators import resolve_call_operation
+
+    session_source = get_session_resolution_source()
+    injected_source = get_csid_injected_source()
+    if injected_source and session_source in (
+        None,
+        "explicit_client_session_id",
+        "explicit_client_session_id_scoped",
+    ):
+        session_source = injected_source
+
+    effective_proof_origin = (
+        proof_origin if proof_origin == "server_inferred" else "server_inferred"
+    )
+    from src.services.identity_payloads import identity_assurance_from_source
+
+    identity_assurance = identity_assurance_from_source(
+        session_source or "server_inferred",
+        proof_origin=effective_proof_origin,
+    )
+
+    call_op = resolve_call_operation(tool_name, effective_view)
+    operation_noun = "call" if call_op.operation == "read" else "write"
+
+    is_alias = tool_name != effective_canonical
+    if is_alias and effective_action and effective_source == "explicit":
+        retry_call = effective_canonical
+        retry_action = effective_action
+        retry_label = f"{effective_canonical}(action='{effective_action}')"
+    elif is_alias:
+        retry_call = tool_name
+        retry_action = None
+        if effective_action and effective_source == "alias_injected":
+            retry_label = (
+                f"{tool_name} / {effective_canonical}(action='{effective_action}')"
+            )
+        else:
+            retry_label = f"{tool_name} / {effective_canonical}"
+    elif effective_action:
+        retry_call = effective_canonical
+        retry_action = effective_action
+        retry_label = f"{effective_canonical}(action='{effective_action}')"
+    else:
+        retry_call = effective_canonical
+        retry_action = None
+        retry_label = effective_canonical
+
+    surface_context = {
+        "transport_surface": transport_surface,
+        "session_resolution_source": session_source,
+        "proof_origin": (
+            "connection_scoped"
+            if session_source == "mcp_session_id" and proof_origin != "server_inferred"
+            else effective_proof_origin
+        ),
+        "policy_class": policy_class,
+        "lifecycle_automation": "not_confirmed",
+    }
+    if effective_action is not None:
+        surface_context["action"] = effective_action
+
+    return inferred_binding_refusal_payload(
+        tool_name,
+        retry_call=retry_call,
+        retry_label=retry_label,
+        identity_assurance=identity_assurance,
+        surface_context=surface_context,
+        operation_noun=operation_noun,
+        action=retry_action,
     )
