@@ -1,0 +1,1 @@
+- **Dialectic:** when reviewer hosts are configured, automatic recovery of a paused agent no longer accepts the local model's approval. The local model can still object; its approval is recorded as withheld (`approval_withheld`) and the session waits for facilitation. Installs with no reviewer hosts are unchanged.

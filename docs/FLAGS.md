@@ -100,7 +100,7 @@ for someone running a server.
 | `UNITARES_HTTP_CORS_EXTRA_ORIGINS` | `[] (via split_csv_env)` | Optional extra CORS origins from UNITARES_HTTP_CORS_EXTRA_ORIGINS | src/mcp_listen_config.py |
 | `UNITARES_HUB_CALLBACK_URL` | `''` | Read the hub sign-in handoff settings; unset or invalid means every hub route answers 404 | src/dashboard_auth.py |
 | `UNITARES_HUB_TOKEN` | `''` | Read the hub sign-in handoff settings; unset or invalid means every hub route answers 404 | src/dashboard_auth.py |
-| `UNITARES_IDENTITY_STRICT` | varies: `'strict'` (config/governance_config.py:1660); `IDENTITY_STRICT_MODE` (config/governance_config.py:1669) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
+| `UNITARES_IDENTITY_STRICT` | varies: `'strict'` (config/governance_config.py:1681); `IDENTITY_STRICT_MODE` (config/governance_config.py:1690) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_INFERENCE_HOSTS_FILE` | `None (no reader fallback)` | Load the operator's inference hosts file, or the shipped defaults when none is named | src/inference_config.py |
 | `UNITARES_I_DYNAMICS` | `'linear'` | Returns the I-channel dynamics mode | governance_core/parameters.py |
 | `UNITARES_KNOWLEDGE_BACKEND` | `'auto'` | Get global knowledge graph instance (singleton) | src/knowledge_graph.py |
@@ -171,6 +171,7 @@ ordinary install does not need them.
 | `UNITARES_AUTOSELECT_REVIEWER` | `''` | Gate for reviewer auto-selection | src/mcp_handlers/dialectic/reviewer.py |
 | `UNITARES_AUTO_DIALECTIC_RECOVERY` | `'1'` | Execute assessment and existing effects after internal admission | src/agent_loop_detection.py |
 | `UNITARES_BASELINE_CACHE_MAXLEN` | `'1000'` | — | governance_core/ethical_drift.py |
+| `UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1` | `'0'` | Whether the v1 behavioral sensor defect repairs are active (UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1) | config/governance_config.py |
 | `UNITARES_CALIBRATION_ALLOW_SCRAPED_CONFIDENCE` | `''` | Record a validated outcome and return its canonical acknowledgement | src/outcomes.py |
 | `UNITARES_CALIBRATION_BACKEND` | `'postgres'` | Initialize calibration checker with confidence bins | src/calibration.py, src/calibration_delivery.py |
 | `UNITARES_CALIBRATION_INSTRUMENT_ID` | `None (no reader fallback)` | read by delivery_target() | src/calibration_delivery.py |
@@ -219,6 +220,7 @@ ordinary install does not need them.
 | `UNITARES_EMBEDDED_DATABASE` | `''` | True when src/local_install.py started this server on its own database | src/db/postgres_backend.py |
 | `UNITARES_EMBEDDING_DEVICE` | `''` | read by _load_model() | src/embeddings.py |
 | `UNITARES_ENABLE_AUTO_AGENT_ARCHIVAL` | `''` | Return whether automated agent archival may mutate lifecycle state | src/agent_lifecycle.py |
+| `UNITARES_EXPIRED_TOKENS` | `'log'` | ``UNITARES_EXPIRED_TOKENS``: ``log`` (default) or ``refuse`` | src/mcp_handlers/identity/session.py |
 | `UNITARES_FINDINGS_AGENT_TOKEN` | `''` | Optional per-agent findings-scoped bearer for POST /api/findings; falls back to HTTP/MCP env tokens when unset. | agents/common/findings.py |
 | `UNITARES_FINDINGS_URL` | `'http://localhost:8767/api/findings'` | — | agents/common/findings.py |
 | `UNITARES_FIRST_RUN` | `None (no reader fallback)` | Identity resolution: UUID lookup | agents/sdk/src/unitares_sdk/agent.py |
@@ -239,7 +241,7 @@ ordinary install does not need them.
 | `UNITARES_IMAGE_BUILD_SHA` | `''` | Best-effort short commit SHA of the running build (``git rev-parse``) | src/versioning.py |
 | `UNITARES_INCLUDE_API_KEY_IN_RESPONSES` | `None (no reader fallback)` | Include onboarding guidance, API key hints, welcome message. | src/mcp_handlers/updates/enrichments.py |
 | `UNITARES_INTEGRATOR` | `'rk4'` | Returns the ODE integration method | governance_core/parameters.py |
-| `UNITARES_IPUA_PIN_CHECK` | varies: `'strict'` (config/governance_config.py:1782); `IPUA_PIN_CHECK_MODE` (config/governance_config.py:1793) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
+| `UNITARES_IPUA_PIN_CHECK` | varies: `'strict'` (config/governance_config.py:1803); `IPUA_PIN_CHECK_MODE` (config/governance_config.py:1814) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_KG_FTS_FALLBACK_TIMEOUT_S` | `'0.5'` | — | src/mcp_handlers/updates/enrichment_helpers.py |
 | `UNITARES_KG_PROACTIVE_EVERY` | `'0'` | Add a cadence gate to explicit check-in KG recall; never enable it alone | src/mcp_handlers/updates/enrichment_helpers.py |
 | `UNITARES_KG_SEARCH_TIMEOUT_S` | `'1.0'` | — | src/mcp_handlers/updates/enrichment_helpers.py |
@@ -263,7 +265,7 @@ ordinary install does not need them.
 | `UNITARES_PARAMS_PROFILE` | `'default'` | Returns the active parameters profile name | governance_core/parameters.py |
 | `UNITARES_PARENT_AGENT_ID` | `None (no reader fallback)` | read by main() | agents/dialectic_reviewer/reviewer.py, agents/local_resident/runner.py |
 | `UNITARES_PAUSE_AUTO_EXPIRE_SECONDS` | `str(72 * 3600)` | — | config/governance_config.py |
-| `UNITARES_PREFIX_BIND_FINGERPRINT` | varies: `'off'` (config/governance_config.py:1744); `PREFIX_BIND_FINGERPRINT_MODE` (config/governance_config.py:1753) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
+| `UNITARES_PREFIX_BIND_FINGERPRINT` | varies: `'off'` (config/governance_config.py:1765); `PREFIX_BIND_FINGERPRINT_MODE` (config/governance_config.py:1774) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_PROCESS_DIR` | `None (no reader fallback)` | — | src/process_cleanup.py |
 | `UNITARES_PROGRESS_FLAT_PROBE_INTERVAL_SECONDS` | `None (no reader fallback)` | Resident-progress telemetry probe | src/background_resident_monitors.py |
 | `UNITARES_PROXY_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
@@ -278,8 +280,9 @@ ordinary install does not need them.
 | `UNITARES_SEQUENTIAL_CALIBRATION_STATE` | `None (no reader fallback)` | — | src/sequential_calibration.py |
 | `UNITARES_SERVER_LOCK_FILE` | `'.mcp_server.lock'` | Resolve the server PID/lock path or use the repo-local data path | src/process_management.py |
 | `UNITARES_SERVER_PID_FILE` | `'.mcp_server.pid'` | Resolve the server PID/lock path or use the repo-local data path | src/process_management.py |
-| `UNITARES_SESSION_FINGERPRINT_CHECK` | varies: `'log'` (config/governance_config.py:1696); `SESSION_FINGERPRINT_CHECK_MODE` (config/governance_config.py:1707) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
+| `UNITARES_SESSION_FINGERPRINT_CHECK` | varies: `'log'` (config/governance_config.py:1717); `SESSION_FINGERPRINT_CHECK_MODE` (config/governance_config.py:1728) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_SESSION_MIRROR_APPLY` | `''` | Whether the resolver READS the PostgreSQL session mirror as a source of truth (UNITARES_SESSION_MIRROR_APPLY) | config/governance_config.py |
+| `UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT` | `'0'` | Return True when a caller-stated confidence is kept out of the estimator | src/confidence.py |
 | `UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN` | varies: `''` (src/local_install.py); `None (no reader fallback)` (src/mcp_server_std.py) | For joining a server that asks for a token, as the stdio bridge does. | src/local_install.py, src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_HTTP_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_SSE_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
@@ -291,7 +294,7 @@ ordinary install does not need them.
 | `UNITARES_TOOL_SCHEMA_NULL_DEFAULTS` | `''` | Resolve what the advertised schema does with ``default: null`` | src/schema_brief.py |
 | `UNITARES_TOOL_SCHEMA_PROPERTY_TITLES` | `''` | Resolve what the advertised schema does with ``title`` keywords | src/schema_brief.py |
 | `UNITARES_TOOL_SCHEMA_STRIP_FIELD_DESCRIPTIONS` | `'0'` | Resolve the advertised field-description mode | src/schema_brief.py |
-| `UNITARES_TOOL_SCHEMA_VERBOSITY` | `'short'` | Apply per-session check-in wording to ``tools/list`` or ``GET /v1/tools`` items | src/checkin_experiment.py, src/tool_schemas.py |
+| `UNITARES_TOOL_SCHEMA_VERBOSITY` | `'short'` | Apply per-session check-in wording to ``tools/list`` or ``GET /v1/tools`` items | src/checkin_experiment.py, src/interface_contract.py, src/tool_schemas.py |
 | `UNITARES_TOOL_USAGE_LOG` | `None (no reader fallback)` | read by __init__() | src/tool_usage_tracker.py |
 | `UNITARES_TRACEMALLOC` | `''` | — | src/mcp_server.py |
 | `UNITARES_TRACEMALLOC_FRAMES` | `'5'` | — | src/mcp_server.py |

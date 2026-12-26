@@ -674,7 +674,9 @@ job is set, which is the order the per-family peer table gave. Results:
   for the current closed set of reason codes. `skipped` appears only when a host
   was skipped and is omitted for `privacy="local"`.
 - New refusals: `INFERENCE_CONFIG_INVALID` (the hosts file does not load; the
-  standard lane is unaffected), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
+  standard lane still answers from an endpoint that classifies local, and refuses
+  the Hugging Face route and an external endpoint with
+  `INFERENCE_HOST_UNAVAILABLE`), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
   job was skipped; with `allow_degraded=true` the call answers locally
   instead, contacting no thorough host), `CONSULT_HOST_NOT_IN_JOB` and
   `CONSULT_HOST_DISABLED` for a pinned host. All are recorded.
@@ -1634,9 +1636,9 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 
 ## 3.5.0 (2026-12-23)
 
-consult's short description says its hosts get only the brief, and a consult or council that was answered carries guidance.coverage saying so; the council's standing note no longer says members answered when none did.
+A consult or council that was answered carries guidance.coverage saying its hosts were supplied only the brief; the council's standing note no longer says members answered when none did.
 
-- **Description:** the first line of `consult`, the only text the progressive tool list shows, now reads "Ask 1-3 models about pasted text; they get only the brief, not your files or live system (no review record; on-record: request_review)." The limit was already in the full description; the short one named a "council" and left it out.
+- **Description:** the full description of `consult` says what its host is sent ("sent only the brief, not your files, repository, local paths or running system") rather than that it "cannot" open files or run commands, which the server does not observe. The short first line already says the same and is unchanged.
 - **Output:** `guidance.coverage` is added to a single consultation that was answered (completed or degraded) and to a council in which at least one member answered. It says each host was supplied only the brief and that what it says about code or live state the brief did not show should be checked before it is relied on. It states what was supplied because the server does not observe what a host did. A refusal, a failure and a council nobody answered do not carry it.
 - **Output:** `guidance.council` is reworded to the present tense ("Each member answers on its own...") because it is also returned when no member answered.
 - **Unchanged:** the schema names, `council_id`, the error codes, member entries (they never carried `guidance`) and everything recorded.

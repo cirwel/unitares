@@ -1281,7 +1281,7 @@ async def fetch_agent_history_rows(
         return []
     return await conn.fetch(
         """
-        WITH numbered AS (
+        WITH base AS (
             SELECT s.state_id, s.recorded_at,
                    (s.state_json->>'E')::real AS e,
                    s.integrity AS i, s.entropy AS s_entropy, s.volatility AS v,
@@ -1298,11 +1298,50 @@ async def fetch_agent_history_rows(
                        s.state_json #>> '{eisv_telemetry,measurement,coherence,role}'
                    ) AS coherence_producer,
                    s.state_json->'eisv_instrument'->>'id' AS instrument_id,
+                   count(s.state_json->'eisv_instrument'->>'id') OVER (
+                       ORDER BY s.recorded_at, s.state_id
+                   ) AS inst_grp,
                    coalesce(s.state_json #>>
                        '{eisv_telemetry,policy_evaluation,maturity_gate,measurement_phase}',
                        s.state_json #>>
                        '{eisv_telemetry,measurement,behavioral,warmup,phase}',
                        'unknown') AS maturity_phase,
+                   CASE WHEN s.state_json #>> '{eisv_telemetry,derivation,kind}' = 'behavioral_sensor'
+                             AND jsonb_typeof(s.state_json #> '{eisv_telemetry,derivation,components,dimensions}') = 'object'
+                             AND jsonb_typeof(s.state_json #> '{eisv_telemetry,derivation,components,dimensions,E,components}') = 'array'
+                             AND jsonb_typeof(s.state_json #> '{eisv_telemetry,derivation,components,dimensions,I,components}') = 'array'
+                             AND jsonb_typeof(s.state_json #> '{eisv_telemetry,derivation,components,dimensions,S,components}') = 'array'
+                        THEN jsonb_build_object(
+                            'E', COALESCE((
+                                SELECT jsonb_agg(elem->>'name')
+                                FROM jsonb_array_elements(
+                                    s.state_json #> '{eisv_telemetry,derivation,components,dimensions,E,components}'
+                                ) elem
+                                WHERE elem->'observed' = 'true'::jsonb
+                                  AND (elem->>'name') IS NOT NULL
+                                  AND (elem->>'name') <> ''
+                            ), '[]'::jsonb),
+                            'I', COALESCE((
+                                SELECT jsonb_agg(elem->>'name')
+                                FROM jsonb_array_elements(
+                                    s.state_json #> '{eisv_telemetry,derivation,components,dimensions,I,components}'
+                                ) elem
+                                WHERE elem->'observed' = 'true'::jsonb
+                                  AND (elem->>'name') IS NOT NULL
+                                  AND (elem->>'name') <> ''
+                            ), '[]'::jsonb),
+                            'S', COALESCE((
+                                SELECT jsonb_agg(elem->>'name')
+                                FROM jsonb_array_elements(
+                                    s.state_json #> '{eisv_telemetry,derivation,components,dimensions,S,components}'
+                                ) elem
+                                WHERE elem->'observed' = 'true'::jsonb
+                                  AND (elem->>'name') IS NOT NULL
+                                  AND (elem->>'name') <> ''
+                            ), '[]'::jsonb)
+                        )
+                        ELSE NULL
+                   END AS active_terms_fp,
                    row_number() OVER (ORDER BY s.recorded_at, s.state_id) AS rn,
                    count(*) OVER () AS total,
                    count(*) FILTER (
@@ -1320,17 +1359,65 @@ async def fetch_agent_history_rows(
             FROM core.agent_state s
             WHERE s.identity_id = ANY($1::bigint[]) AND s.synthetic = false
         ),
+        filled AS (
+            SELECT base.*,
+                first_value(instrument_id) OVER (
+                    PARTITION BY inst_grp ORDER BY rn
+                ) AS effective_instrument_id
+            FROM base
+        ),
+        numbered AS (
+            -- Capture each row's immediate unsampled predecessor BEFORE window
+            -- slicing or mode=all decimation so stated-confidence reconstruction
+            -- and observation-level inflection causes never misattribute a change
+            -- from an unreturned row onto the next sampled row.
+            SELECT filled.*,
+                CASE WHEN primary_source = 'behavioral' THEN
+                    coalesce(state_json #>>
+                        '{eisv_telemetry,measurement,behavioral,observation_source}',
+                        state_json #>>
+                        '{eisv_telemetry,measurement,submitted_sensor,source}',
+                        primary_source)
+                    ELSE primary_source END AS measurement_source,
+                CASE WHEN lag(state_id) OVER w_all IS NULL THEN NULL ELSE
+                    jsonb_build_object(
+                        'recorded_at', lag(recorded_at) OVER w_all,
+                        'primary_source', lag(primary_source) OVER w_all,
+                        'measurement_source', lag(
+                            CASE WHEN primary_source = 'behavioral' THEN
+                                coalesce(state_json #>>
+                                    '{eisv_telemetry,measurement,behavioral,observation_source}',
+                                    state_json #>>
+                                    '{eisv_telemetry,measurement,submitted_sensor,source}',
+                                    primary_source)
+                            ELSE primary_source END
+                        ) OVER w_all,
+                        'instrument_id', lag(instrument_id) OVER w_all,
+                        'effective_instrument_id', lag(effective_instrument_id) OVER w_all,
+                        'telemetry_available', lag(telemetry_available) OVER w_all,
+                        'behavioral_eisv', lag(state_json->'behavioral_eisv') OVER w_all,
+                        'sensor_eisv_source', lag(state_json->>'sensor_eisv_source') OVER w_all,
+                        'derivation_kind', lag(
+                            state_json #>> '{eisv_telemetry,derivation,kind}'
+                        ) OVER w_all,
+                        'derivation_dimensions', lag(
+                            state_json #> '{eisv_telemetry,derivation,components,dimensions}'
+                        ) OVER w_all,
+                        'stated_tail', lag(
+                            CASE WHEN jsonb_typeof(state_json #> '{stated_confidence,history}') = 'array'
+                                 THEN (state_json #> '{stated_confidence,history}') -> -1
+                                 ELSE NULL END
+                        ) OVER w_all
+                    )
+                END AS unsampled_prev
+            FROM filled
+            WINDOW w_all AS (ORDER BY rn)
+        ),
         requested AS (
             -- Select the requested observation window BEFORE sampling.
             -- For mode=all, chart decimation must not enlarge cadence
             -- gaps or remove observations from the regression.
-            SELECT *, CASE WHEN primary_source = 'behavioral' THEN
-                coalesce(state_json #>>
-                    '{eisv_telemetry,measurement,behavioral,observation_source}',
-                    state_json #>>
-                    '{eisv_telemetry,measurement,submitted_sensor,source}',
-                    primary_source)
-                ELSE primary_source END AS measurement_source
+            SELECT *
             FROM numbered
             WHERE $3 = 'all' OR rn > total - $2
         ),
@@ -1344,13 +1431,18 @@ async def fetch_agent_history_rows(
                 lag(measurement_source) OVER w AS previous_measurement_source,
                 lag(coherence_producer) OVER w AS previous_coherence_producer,
                 lag(instrument_id) OVER w AS previous_instrument_id,
-                lag(maturity_phase) OVER w AS previous_maturity_phase
+                lag(effective_instrument_id) OVER w AS previous_effective_instrument_id,
+                lag(maturity_phase) OVER w AS previous_maturity_phase,
+                lag(telemetry_available) OVER w AS previous_telemetry_available,
+                lag(active_terms_fp) OVER w AS previous_active_terms_fp,
+                min(rn) OVER () AS first_requested_rn
             FROM requested
             WINDOW w AS (ORDER BY rn)
         ),
-        segmented AS (
+        segmented_runs AS (
             -- Count boundaries BEFORE decimation: an A -> B -> A
-            -- excursion must still break the line if B is not plotted.
+            -- excursion must still break the line or surface on the
+            -- sampled-interval record if B is not plotted.
             -- IDs are local to this response, not instrument identities.
             SELECT *,
                 sum(CASE WHEN primary_source IS DISTINCT FROM previous_primary_source
@@ -1359,8 +1451,34 @@ async def fetch_agent_history_rows(
                     THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS eisv_segment,
                 sum(CASE WHEN coherence_producer IS DISTINCT FROM previous_coherence_producer
                     OR instrument_id IS DISTINCT FROM previous_instrument_id
-                    THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS coherence_segment
+                    THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS coherence_segment,
+                sum(CASE WHEN rn > first_requested_rn
+                    AND telemetry_available
+                    AND previous_telemetry_available
+                    AND (primary_source IS DISTINCT FROM previous_primary_source
+                         OR measurement_source IS DISTINCT FROM previous_measurement_source)
+                    THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS source_run,
+                sum(CASE WHEN rn > first_requested_rn
+                    AND effective_instrument_id IS NOT NULL
+                    AND previous_effective_instrument_id IS NOT NULL
+                    AND effective_instrument_id <> previous_effective_instrument_id
+                    THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS instrument_run,
+                sum(CASE WHEN rn > first_requested_rn
+                    AND primary_source = 'behavioral'
+                    AND previous_primary_source = 'behavioral'
+                    AND measurement_source IS NOT DISTINCT FROM previous_measurement_source
+                    AND active_terms_fp IS NOT NULL
+                    AND previous_active_terms_fp IS NOT NULL
+                    AND active_terms_fp IS DISTINCT FROM previous_active_terms_fp
+                    THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS composition_run
             FROM timed
+        ),
+        segmented AS (
+            SELECT *,
+                lag(source_run) OVER (ORDER BY rn) AS prev_obs_source_run,
+                lag(instrument_run) OVER (ORDER BY rn) AS prev_obs_instrument_run,
+                lag(composition_run) OVER (ORDER BY rn) AS prev_obs_composition_run
+            FROM segmented_runs
         ),
         trajectory AS (
             SELECT jsonb_build_object(
@@ -1408,7 +1526,10 @@ async def fetch_agent_history_rows(
         SELECT segmented.recorded_at, e, i, s_entropy, v, coherence, risk_score,
                state_json, epistemic_class, telemetry_available, total,
                agent_report_total, substrate_total, telemetry_total,
-               trajectory_stats, eisv_segment, coherence_segment
+               trajectory_stats, eisv_segment, coherence_segment,
+               rn, instrument_id, effective_instrument_id, unsampled_prev,
+               source_run, instrument_run, composition_run,
+               prev_obs_source_run, prev_obs_instrument_run, prev_obs_composition_run
         FROM segmented CROSS JOIN trajectory
         WHERE CASE WHEN $3 = 'all'
                    THEN (rn % GREATEST(1, (total / $2)::int) = 0 OR rn = 1 OR rn = total)
