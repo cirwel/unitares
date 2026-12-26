@@ -595,6 +595,17 @@ def _check_pgdata_path(home: Path) -> Path:
     return pgdata
 
 
+def _start_database(package: Any, pgdata: Path) -> Any:
+    """Start the database, or take over one that a crash left running.
+
+    The package stops it only when the last process on its list lets go. The
+    caller holds this home's lock, so any process still listed was killed, and
+    would keep the database running after every later stop.
+    """
+    (pgdata / ".handle_pids.json").unlink(missing_ok=True)
+    return package.get_server(pgdata)
+
+
 def _database_package(home: Path) -> Any:
     """The database package, with its lock file in this home.
 
@@ -640,7 +651,7 @@ def serve() -> int:
         program = install_program(home)
         if stopping:
             return 0
-        database = pixeltable_pgserver.get_server(pgdata)
+        database = _start_database(pixeltable_pgserver, pgdata)
         try:
             if not stopping:
                 # A stop that arrives during this waits for it: half a migration

@@ -681,6 +681,20 @@ def private_database(short_home):
     server.cleanup()
 
 
+def test_stop_ends_the_database_even_after_an_earlier_crash(short_home):
+    pytest.importorskip("pixeltable_pgserver")
+    package = local_install._database_package(short_home)
+    pgdata = short_home / "database"
+    pgdata.mkdir()
+    killed = subprocess.Popen([sys.executable, "-c", ""])
+    killed.wait()
+    (pgdata / ".handle_pids.json").write_text(json.dumps([killed.pid]))
+    server = local_install._start_database(package, pgdata)
+    assert (pgdata / "postmaster.pid").exists()
+    server.cleanup()
+    assert not (pgdata / "postmaster.pid").exists()
+
+
 def test_database_is_created_once_updated_with_a_backup_and_never_replaced(private_database, short_home):
     root = short_home / "sql"
     shutil.copytree(SQL, root)
