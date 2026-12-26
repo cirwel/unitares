@@ -779,7 +779,7 @@ def auto_register_all_tools(mcp, *, only_missing: bool = False):
         if advertised is not None and tool_name not in advertised:
             unadvertised_count += 1
 
-        description = tool.description.split("\n")[0] if tool.description else f"Tool: {tool_name}"
+        description = tool.description or f"Tool: {tool_name}"
         input_schema = get_tool_input_schema(tool, {}) or {}
         inject_session = TOOLS_NEEDING_SESSION_INJECTION.matches(tool_name)
 

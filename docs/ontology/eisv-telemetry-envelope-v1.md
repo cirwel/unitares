@@ -96,7 +96,8 @@ not inferred.
     "policy_applied": false,
     "confidence_reported": 0,
     "confidence_effective": 0,
-    "confidence_dampened": false
+    "confidence_dampened": false,
+    "confidence_statement_source": "stated"
   }
 }
 ```
@@ -120,7 +121,10 @@ present only when the server computed the behavioral sensor on that check-in.
 No policy reads them.
 
 `self_report` records what the agent stated on the check-in: its confidence as
-reported and as used after identity-assurance dampening. It is measurement-only.
+reported, as used after identity-assurance dampening, and
+`confidence_statement_source` (`"stated"`, `"capped"`, `"defaulted"` when a
+relay default supplied the numeric value rather than the caller, or
+`"not_stated"` when confidence was omitted). It is measurement-only.
 It exists so a calibration referent can pair stated confidence with outcomes
 something else verified; before it, confidence survived only on self-reported
 outcome rows, too sparse to pair (contract ledger row 48). `null` means the
