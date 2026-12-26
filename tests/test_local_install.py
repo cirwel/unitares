@@ -58,6 +58,13 @@ def answering_server():
         server.server_close()
 
 
+def _fake_package(server):
+    """Stands in for pixeltable_pgserver: one server, and the lock it is given."""
+    return types.SimpleNamespace(
+        get_server=lambda path: server, PostgresServer=types.SimpleNamespace(_lock=Path("shared"))
+    )
+
+
 @pytest.fixture(autouse=True)
 def _no_real_server(monkeypatch):
     """Never find, join or start a server this machine is really running."""
@@ -550,7 +557,7 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
             return 0
 
     handlers = {}
-    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", types.SimpleNamespace(get_server=lambda path: Database()))
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", _fake_package(Database()))
     monkeypatch.setattr(local_install.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler))
     monkeypatch.setattr(local_install.subprocess, "Popen", Child)
     monkeypatch.setattr(local_install, "server_home", lambda: Path("/tmp") / f"uni-stop-{os.getpid()}")
@@ -568,6 +575,24 @@ def test_a_stop_during_startup_is_never_lost(tmp_path, monkeypatch, moment):
         assert local_install._server_pid(local_install.server_home()) is None
     finally:
         shutil.rmtree(local_install.server_home(), ignore_errors=True)
+
+
+def test_the_database_lock_is_in_this_home_not_shared_by_every_user(tmp_path):
+    """In the shared temporary directory it belongs to whoever ran UNITARES
+    first on the machine, and no other user's database could start."""
+    pytest.importorskip("pixeltable_pgserver")
+    probe = (
+        "import sys, pathlib; from src.local_install import _database_package\n"
+        "server = _database_package(pathlib.Path(sys.argv[1])).PostgresServer\n"
+        "with server._lock: pass\n"
+    )
+    shared_tmp = tmp_path / "tmp"
+    shared_tmp.mkdir()
+    (shared_tmp / ".lockfile").mkdir()  # Cannot be opened, whoever runs this test.
+    env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"} | {"TMPDIR": str(shared_tmp)}
+    ran = subprocess.run([sys.executable, "-c", probe, str(tmp_path)], cwd=REPO, env=env, capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr
+    assert (tmp_path / "database.lock").is_file()
 
 
 def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
@@ -593,7 +618,7 @@ def test_a_server_never_outlives_its_database(tmp_path, monkeypatch):
 
     home = Path("/tmp") / f"uni-full-{os.getpid()}"
     database = types.SimpleNamespace(get_uri=lambda name: name, cleanup=lambda: events.append("database stopped"))
-    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", types.SimpleNamespace(get_server=lambda path: database))
+    monkeypatch.setitem(sys.modules, "pixeltable_pgserver", _fake_package(database))
     monkeypatch.setattr(local_install.signal, "signal", lambda *args: None)
     monkeypatch.setattr(local_install.subprocess, "Popen", Child)
     monkeypatch.setattr(local_install, "server_home", lambda: home)
@@ -623,8 +648,8 @@ def short_home():
 
 @pytest.fixture
 def private_database(short_home):
-    pgserver = pytest.importorskip("pixeltable_pgserver")
-    server = pgserver.get_server(short_home / "database")
+    pytest.importorskip("pixeltable_pgserver")
+    server = local_install._database_package(short_home).get_server(short_home / "database")
     yield server
     server.cleanup()
 

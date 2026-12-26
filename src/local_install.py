@@ -573,6 +573,20 @@ def _check_pgdata_path(home: Path) -> Path:
     return pgdata
 
 
+def _database_package(home: Path) -> Any:
+    """The database package, with its lock file in this home.
+
+    On Linux the package keeps one lock for the whole machine in the shared
+    temporary directory. The file belongs to whoever started a database first,
+    and nobody else may open it, so theirs would never start.
+    """
+    import pixeltable_pgserver
+
+    shared = pixeltable_pgserver.PostgresServer
+    shared._lock = type(shared._lock)(home / "database.lock")
+    return pixeltable_pgserver
+
+
 def serve() -> int:
     """Run the database and the server until told to stop."""
     _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
@@ -597,8 +611,7 @@ def serve() -> int:
         # PGPORT, PGSSLMODE and the like are for the person's own databases.
         for name in [name for name in os.environ if name.startswith("PG")]:
             del os.environ[name]
-        import pixeltable_pgserver
-
+        pixeltable_pgserver = _database_package(home)
         home.chmod(0o700)
         pgdata = _check_pgdata_path(home)
         settings = read_settings(home)  # Before anything is started for a file that cannot be read.
