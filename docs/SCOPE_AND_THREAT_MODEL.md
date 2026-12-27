@@ -364,8 +364,10 @@ binding, per-class payload ceilings, content-hash reversibility, and for
 (`UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`) that is empty until the operator
 fills it. That list limits `file_write` only, and a listed directory should
 hold data, never code, hooks, service definitions or credentials: a write
-into any of those is still host execution. `agent_spawn` is limited
-separately, by launch profiles. Under the
+into any of those is still host execution. An
+`agent_spawn` that names a launch profile is forwarded only when
+`UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES` lists the profile; unset, the list is
+`dialectic.reviewer` alone. Under the
 default `observe` posture the veto refuses on identity tier, lifecycle status,
 effect binding and a pause action; a stored `high-risk` verdict is returned as
 advice (`verdict_advisory`) and refuses only under `enforce`, because before
