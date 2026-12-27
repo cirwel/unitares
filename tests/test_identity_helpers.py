@@ -302,7 +302,10 @@ class TestTokenPayloadAccessors:
             payload = _decode_token_payload(token)
             assert isinstance(payload, dict)
             assert payload["aid"] == self.AGENT_UUID
-            assert payload["sid"] == self.SESSION_ID
+            # The session id is sealed: readable only through resolve.
+            assert "sid" not in payload
+            assert self.SESSION_ID not in str(payload)
+            assert isinstance(payload["esid"], str) and payload["esid"]
             assert isinstance(payload["iat"], int)
             assert isinstance(payload["exp"], int)
             assert payload["exp"] > payload["iat"]

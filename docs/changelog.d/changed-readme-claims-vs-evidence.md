@@ -1,0 +1,1 @@
+- **docs:** the README bullet on recorded results now says that an agent's report about its own result is kept as a claim, and that only a result the server observed or one from outside the agent is treated as evidence.

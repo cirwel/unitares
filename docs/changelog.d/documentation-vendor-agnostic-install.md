@@ -1,0 +1,1 @@
+- **docs:** lead the root README, PyPI package README, manual install guide, and MCP client table with the client-agnostic `uvx unitares` command before CLI-specific registration snippets (`agy`, `claude`, `codex`), and keep cross-model consult wording vendor-neutral.

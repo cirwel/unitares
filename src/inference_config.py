@@ -1,10 +1,11 @@
 """Inference hosts and jobs from one operator file: vocabulary and parser.
 
-Design: ``docs/proposals/active/inference-hosts-config-v0.md``. This module is
-step 1 of that design. It defines the closed vocabularies every inference
-caller will share and parses the operator file named by
-``UNITARES_INFERENCE_HOSTS_FILE``. It does not route anything yet: the registry
-reads only ``family`` from it, and the doctor shows what the server would load.
+Reference: ``docs/operations/inference-hosts-reference.md``. It defines the
+closed vocabularies inference callers share and parses the operator file named
+by ``UNITARES_INFERENCE_HOSTS_FILE``. ``consult`` and ``delegate_inference`` read
+the ``consult.thorough`` job, and the orchestrated reviewer reads
+``dialectic_reviewer``. The ``pr_review`` job and declared hosts are validated
+but nothing uses them yet.
 
 Loading fails closed. A file that does not load is reported as an error, and
 callers must refuse the jobs it would configure rather than fall back to the
@@ -48,6 +49,7 @@ JOB_MODES: Mapping[str, str] = {
 JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
+    "cannot_read_project",
 )
 
 # Builtins stay in code (proposal 2.2); the file may switch one off, set its
@@ -82,7 +84,7 @@ _CREDENTIAL_VALUE = re.compile(
     r"sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[a-z]-|A[KS]IA[0-9A-Z]{16}"
     r"|hf_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN[A-Z ]*PRIVATE KEY-----"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
-_TOP_LEVEL = {"version", "hosts", "jobs"}
+_TOP_LEVEL = {"version", "hosts", "jobs", "projects"}
 
 
 def is_family(value: Any) -> bool:
@@ -121,6 +123,8 @@ class InferenceConfig:
     jobs: Mapping[str, JobEntry]
     source: str  # the file path, or "defaults"
     digest: str | None  # sha256 of the file bytes; None for defaults
+    #: Projects a consult host may read (support/project_access.py); none by default.
+    projects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -308,6 +312,27 @@ def _parse_job(name: str, raw: Any, hosts: Mapping[str, HostEntry]) -> JobEntry:
     return JobEntry(name, mode, tuple(prefer))
 
 
+def _parse_projects(raw: Any) -> tuple[str, ...]:
+    """The listed projects. Whether each is a git checkout is checked when one
+    is read, so a project that was moved does not invalidate the whole file."""
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
+        raise InferenceConfigError("projects", "must be a list of absolute paths")
+    home = os.path.realpath(os.path.expanduser("~"))
+    found: list[str] = []
+    for index, entry in enumerate(raw):
+        where = f"projects[{index}]"
+        path = os.path.expanduser(entry)
+        real = os.path.realpath(path)
+        # The launch profile joins the resolved paths with this character.
+        if not os.path.isabs(path) or os.pathsep in real:
+            raise InferenceConfigError(where, f"must be an absolute path without {os.pathsep!r}")
+        if os.path.commonpath([real, home]) == real:
+            raise InferenceConfigError(where, "is / or contains the home directory")
+        if real not in found:
+            found.append(real)
+    return tuple(found)
+
+
 def parse_text(text: str, *, source: str = "<text>") -> InferenceConfig:
     data = _yaml_load(text)
     top = _require_mapping(data, "file")
@@ -322,7 +347,8 @@ def parse_text(text: str, *, source: str = "<text>") -> InferenceConfig:
     jobs = {name: _parse_job(name, raw, hosts)
             for name, raw in _require_mapping(top.get("jobs", {}), "jobs").items()}
     digest = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return InferenceConfig(hosts=hosts, jobs=jobs, source=source, digest=digest)
+    return InferenceConfig(hosts=hosts, jobs=jobs, source=source, digest=digest,
+                           projects=_parse_projects(top.get("projects", [])))
 
 
 def _check_private(path: Path) -> None:
@@ -380,6 +406,29 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
     return result
 
 
+def host_switched_off(host_id: str) -> str | None:
+    """Why the operator's file stops this host from being called, or None.
+
+    A file that does not load cannot say which hosts are off. Where a call would
+    leave the operator's machines (``hf:router``, or a configured endpoint that
+    classifies external) that is a refusal: guessing "on" could send text where
+    the operator had switched it off. An endpoint that classifies local still
+    answers. The reason names no path or detail, because unauthenticated
+    discovery shows it; the doctor reports what is wrong with the file.
+    """
+    result = load()
+    if result.config is None:
+        from src.local_inference_env import classify_endpoint
+
+        if host_id == "ollama:local" and classify_endpoint().is_local:
+            return None
+        return f"the inference hosts file does not load, so {host_id} is not called"
+    entry = result.config.hosts.get(host_id)
+    if entry is not None and not entry.enabled:
+        return f"{host_id} is switched off in the inference hosts file"
+    return None
+
+
 def host_family(host_id: str, environ: Mapping[str, str] | None = None) -> str | None:
     """A host's declared family, or its builtin default when the file did not load.
 
@@ -408,5 +457,11 @@ def describe(result: LoadResult) -> list[str]:
         lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
-    lines.append("routing does not read this file yet (inference-hosts-config-v0 step 2)")
+    lines.append("projects listed for consult hosts to read: " + (", ".join(
+        path if os.path.exists(os.path.join(path, ".git")) else f"{path} (not a git checkout, cannot be read)"
+        for path in config.projects) or "none"))
+    if "pr_review" in config.jobs:
+        lines.append("note: nothing reads the pr_review job yet")
+    if any(host.kind != "builtin" for host in config.hosts.values()):
+        lines.append("note: declared (external:) hosts cannot be called yet; jobs skip them")
     return lines

@@ -35,6 +35,7 @@ PROGRESSIVE_MODE_TOOLS: Set[str] = {
     "request_review",
     "consult",
     "self_recovery",
+    "file_claim",
     "list_tools",
     "describe_tool",
     "use_tool",

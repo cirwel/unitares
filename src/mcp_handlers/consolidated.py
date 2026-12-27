@@ -112,68 +112,85 @@ def _has_bound_observe_operator_identity() -> bool:
 
 
 def _observe_operator_refusal(
-    action: str, arguments: Dict[str, Any]
+    action: str,
+    arguments: Dict[str, Any],
+    *,
+    tool_name: str = "observe",
 ) -> Sequence[TextContent]:
     from .identity_bootstrap import strict_identity_refusal_payload
 
+    stay_read_only = (
+        {
+            "action": "stay_read_only",
+            "call": "use_tool(tool_name='admin', arguments={'action': 'server_info'})",
+            "when": "You need pre-onboard server status or connectivity info only.",
+        }
+        if tool_name == "admin"
+        else {
+            "action": "stay_read_only",
+            "call": "use_tool(tool_name='observe', arguments={'action': 'aggregate'})",
+            "when": "You need pre-onboard fleet-level read data only.",
+        }
+    )
+    safe_options = [
+        {
+            "action": "retry_with_client_session_id",
+            "call": (
+                f"use_tool(tool_name='{tool_name}', arguments={{'action': '{action}', "
+                "'client_session_id': '<your client_session_id>'})"
+            ),
+            "when": (
+                "This process already called start_session(); pass its "
+                "client_session_id instead of minting a second identity."
+            ),
+        },
+        {
+            "action": "start_fresh",
+            "call": "start_session(force_new=true)",
+            "when": "This is a new process-instance with no causal predecessor.",
+        },
+        {
+            "action": "declare_lineage",
+            "call": (
+                "start_session(force_new=true, parent_agent_id=<prior UUID>, "
+                "spawn_reason='explicit')"
+            ),
+            "when": "A finished predecessor explicitly handed this work to you.",
+        },
+        stay_read_only,
+    ]
+    if tool_name == "observe":
+        # Not offered as read-only: an anomaly scan records each newly
+        # detected anomaly as an `anomaly_detected` audit row (deduped
+        # per change, handle_detect_anomalies). It still serves unbound,
+        # so it stays on the list, labeled for what it does.
+        safe_options.append(
+            {
+                "action": "scan_anomalies",
+                "call": "use_tool(tool_name='observe', arguments={'action': 'anomalies'})",
+                "when": (
+                    "You need pre-onboard fleet anomaly data. Not read-only: "
+                    "newly detected anomalies are recorded to the audit trail."
+                ),
+            }
+        )
+
     return success_response(
         strict_identity_refusal_payload(
-            "observe",
+            tool_name,
             hint=(
-                f"observe(action='{action}') is an operator observability "
+                f"{tool_name}(action='{action}') is an operator observability "
                 "surface and requires a bound governance identity before "
                 "returning telemetry or audit evidence."
             ),
             next_step=(
                 "Pass your existing client_session_id if already bound, or call "
-                "start_session(force_new=true) and retry via use_tool(tool_name='observe', ...) "
+                f"start_session(force_new=true) and retry via use_tool(tool_name='{tool_name}', ...) "
                 "with the returned client_session_id."
             ),
-            safe_options=[
-                {
-                    "action": "retry_with_client_session_id",
-                    "call": (
-                        f"use_tool(tool_name='observe', arguments={{'action': '{action}', "
-                        "'client_session_id': '<your client_session_id>'})"
-                    ),
-                    "when": (
-                        "This process already called start_session(); pass its "
-                        "client_session_id instead of minting a second identity."
-                    ),
-                },
-                {
-                    "action": "start_fresh",
-                    "call": "start_session(force_new=true)",
-                    "when": "This is a new process-instance with no causal predecessor.",
-                },
-                {
-                    "action": "declare_lineage",
-                    "call": (
-                        "start_session(force_new=true, parent_agent_id=<prior UUID>, "
-                        "spawn_reason='explicit')"
-                    ),
-                    "when": "A finished predecessor explicitly handed this work to you.",
-                },
-                {
-                    "action": "stay_read_only",
-                    "call": "use_tool(tool_name='observe', arguments={'action': 'aggregate'})",
-                    "when": "You need pre-onboard fleet-level read data only.",
-                },
-                # Not offered as read-only: an anomaly scan records each newly
-                # detected anomaly as an `anomaly_detected` audit row (deduped
-                # per change, handle_detect_anomalies). It still serves unbound,
-                # so it stays on the list, labeled for what it does.
-                {
-                    "action": "scan_anomalies",
-                    "call": "use_tool(tool_name='observe', arguments={'action': 'anomalies'})",
-                    "when": (
-                        "You need pre-onboard fleet anomaly data. Not read-only: "
-                        "newly detected anomalies are recorded to the audit trail."
-                    ),
-                },
-            ],
+            safe_options=safe_options,
             surface_context={
-                "tool": "observe",
+                "tool": tool_name,
                 "action": action,
                 "requirement": "operator_observability_identity",
             },
@@ -185,12 +202,14 @@ def _observe_operator_refusal(
 def _observe_operator_action(
     action: str,
     handler: Callable[[Dict[str, Any]], Awaitable[Sequence[TextContent]]],
+    *,
+    tool_name: str = "observe",
 ) -> Callable[[Dict[str, Any]], Awaitable[Sequence[TextContent]]]:
     @wraps(handler)
     async def guarded(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         if _has_bound_observe_operator_identity():
             return await handler(arguments)
-        return _observe_operator_refusal(action, arguments)
+        return _observe_operator_refusal(action, arguments, tool_name=tool_name)
 
     return guarded
 
@@ -388,19 +407,25 @@ handle_admin = action_router(
         "connections": handle_get_connection_status,
         "workspace_health": handle_get_workspace_health,
         "tool_usage": handle_get_tool_usage_stats,
-        "telemetry": handle_get_telemetry_metrics,
-        "debug_context": handle_debug_request_context,
+        "telemetry": _observe_operator_action(
+            "telemetry", handle_get_telemetry_metrics, tool_name="admin"
+        ),
+        "debug_context": _observe_operator_action(
+            "debug_context", handle_debug_request_context, tool_name="admin"
+        ),
         "validate_path": handle_validate_file_path,
-        "reset_monitor": handle_reset_monitor,
+        "reset_monitor": _observe_operator_action(
+            "reset_monitor", handle_reset_monitor, tool_name="admin"
+        ),
         "cleanup_locks": handle_cleanup_stale_locks,
     },
     timeout=20.0,
     description="Unified admin/diagnostics operations",
-    # #425 action-level identity: only the cheap protocol-inspection read
-    # (server_info — the standalone get_server_info is pre_onboard) serves
-    # unbound. Every other diagnostic/maintenance action stays identity-gated,
-    # preserving each standalone tool's current requirement.
-    pre_onboard_actions={"server_info"},
+    # #425 action-level identity: only the cheap protocol/connectivity reads
+    # (server_info and connections) serve unbound. Every other diagnostic/
+    # maintenance action stays identity-gated, preserving each standalone
+    # tool's current requirement.
+    pre_onboard_actions={"server_info", "connections"},
     examples=[
         "admin(action='server_info')",
         "admin(action='workspace_health')",

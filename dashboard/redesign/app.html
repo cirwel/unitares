@@ -250,6 +250,7 @@ themeBtn.onclick = () => {
   syncThemeLabel();
   if (window.EISV && window.EISV.retheme) window.EISV.retheme();
   if (window.Risk && window.Risk.retheme) window.Risk.retheme();
+  if (window.Agents && window.Agents.retheme) window.Agents.retheme();
   Object.values(EXT).forEach((x) => { if (typeof x.mod.retheme === "function") x.mod.retheme(); });
 };
 

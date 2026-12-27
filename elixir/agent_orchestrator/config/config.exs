@@ -112,6 +112,8 @@ config :agent_orchestrator,
   # plane (Bandit does not bind ::1, so the dotted-quad is intentional). The
   # bearer is read from AGENT_ORCHESTRATOR_BEARER_TOKEN at boot (see
   # application.ex); absent → HTTPAuth returns 503 (fail closed, never open).
+  # AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN is read there too: optional, and
+  # when set the only bearer that starts a write_capable launch profile.
   # start_http is OFF under :test so the unit suite never binds a socket; the
   # router is exercised in-process via Plug.Test.
   start_http: config_env() != :test,

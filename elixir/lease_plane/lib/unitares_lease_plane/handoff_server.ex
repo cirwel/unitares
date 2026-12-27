@@ -54,11 +54,22 @@ defmodule UnitaresLeasePlane.HandoffServer do
   def offer(lease_id, to_holder_agent_uuid, ttl_s, opts \\ [])
       when is_binary(lease_id) and is_binary(to_holder_agent_uuid) and is_integer(ttl_s) and
              ttl_s > 0 and is_list(opts) do
-    GenServer.call(
-      __MODULE__,
-      {:offer, lease_id, to_holder_agent_uuid, ttl_s, opts},
-      call_timeout_ms()
-    )
+    # Checked in the caller. `Repo.uuid_to_binary/1` raises on a malformed UUID,
+    # and raising inside this process would drop every pending offer.
+    cond do
+      not uuid?(to_holder_agent_uuid) ->
+        {:error, :invalid_recipient}
+
+      not uuid?(lease_id) ->
+        {:error, :not_found}
+
+      true ->
+        GenServer.call(
+          __MODULE__,
+          {:offer, lease_id, to_holder_agent_uuid, ttl_s, opts},
+          call_timeout_ms()
+        )
+    end
   end
 
   @spec accept(binary(), principal() | nil) :: :ok | {:error, term()}
@@ -225,6 +236,15 @@ defmodule UnitaresLeasePlane.HandoffServer do
   defp expired?(%Pending{expires_at: expires_at}) do
     DateTime.compare(DateTime.utc_now(), expires_at) != :lt
   end
+
+  defp uuid?(
+         <<a::binary-size(8), ?-, b::binary-size(4), ?-, c::binary-size(4), ?-, d::binary-size(4),
+           ?-, e::binary-size(12)>>
+       ) do
+    match?({:ok, _}, Base.decode16(a <> b <> c <> d <> e, case: :mixed))
+  end
+
+  defp uuid?(_), do: false
 
   defp uuid4 do
     <<a::32, b::16, c::16, d::16, e::48>> = :crypto.strong_rand_bytes(16)

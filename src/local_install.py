@@ -66,7 +66,8 @@ _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", "tests
 #   pg_trgm, uuid-ossp  nothing in the schema uses them
 #   pgcrypto            only two API-key functions, which nothing here calls
 #   age                 graph traversal; the postgres knowledge backend has none
-#   vector              semantic search, which also needs an embedding model
+#   vector              search by meaning, which compares its vectors in memory
+#                       here (src/storage/knowledge_graph_local_search.py)
 # Named, not matched as a class: a migration that asks for another one must fail
 # until someone has checked what needs it.
 _DONE_WITHOUT = ("age", "pgcrypto", "pg_trgm", "uuid-ossp", "vector")
@@ -83,6 +84,7 @@ _VECTOR_INDEX = re.compile(
 # Tells the server process that the person chose UNITARES_LOCAL_HOME; it is
 # always set there, so that both processes use the same directory.
 _HOME_WAS_SET = "_UNITARES_LOCAL_HOME_CHOSEN"
+_MAX_PGDATA_BYTES = 80
 
 
 class LocalInstallError(RuntimeError):
@@ -247,7 +249,7 @@ def _psql(server: Any, sql: str, *, database: str = DATABASE, label: str = "") -
 def _bundled_sql(path: Path) -> str:
     sql = _CREATE_EXTENSION.sub("-- not in the private database", path.read_text(encoding="utf-8"))
     sql = _VECTOR_INDEX.sub("-- not in the private database", sql)
-    # The table stays, so that the schema keeps its shape; nothing fills it here.
+    # Search by meaning keeps its vectors in this table as plain numbers.
     sql = _VECTOR_COLUMN.sub("real[]", sql)
     # Function bodies that name an absent extension are stored, not checked.
     return "SET check_function_bodies = off;\n" + sql
@@ -342,8 +344,8 @@ def prepare_database(server: Any, sql_root: Path, home: Path) -> None:
     building = f"{DATABASE}_building"
     _psql(server, f'DROP DATABASE IF EXISTS "{building}";', database="postgres")
     _psql(server, f'CREATE DATABASE "{building}";', database="postgres")
-    # Without embeddings_schema.sql and embeddings_bge_m3_schema.sql: semantic
-    # search only, and all pgvector.
+    # Without embeddings_schema.sql and embeddings_bge_m3_schema.sql: all
+    # pgvector, and search by meaning here uses only the table in schema.sql.
     steps = [sql_root / name for name in ("schema.sql", "knowledge_schema.sql")]
     steps += [path for version, path in migrations if 3 <= version <= 30]
     steps.append(sql_root / "partitions.sql")
@@ -432,6 +434,11 @@ _SWITCHES = {
         True, "Score each agent's check-ins over time (EISV).",
         "UNITARES_CHECKIN_ASSESSOR", "eisv", "none",
     ),
+    "search_by_meaning": _Switch(
+        True, "Find saved findings by meaning, not only by the same words.\n"
+        "# The first start downloads the model from huggingface.co in the background, about 91 MB, once.",
+        "UNITARES_EMBEDDING_RUNTIME", "numpy", "none",
+    ),
 }
 
 
@@ -471,6 +478,9 @@ def server_environment(db_url: str, settings: dict[str, str]) -> dict[str, str]:
         **settings,
         "UNITARES_DIALECTIC_BEAM_RESOLUTION": "0",
         "UNITARES_LEASE_IDENTITY_BINDING": "off",
+        # Results by meaning and by words together: names and error codes need the words.
+        "UNITARES_ENABLE_HYBRID": "1",
+        "UNITARES_EMBEDDING_MODEL_DIR": str(server_home() / "models"),
     }.items():
         env.setdefault(name, value)
     env.update({
@@ -481,7 +491,10 @@ def server_environment(db_url: str, settings: dict[str, str]) -> dict[str, str]:
         "UNITARES_EMBEDDED_DATABASE": "1",
         "UNITARES_HOST_ADAPTER_DIRECT": "1",
     })
-    for name in ("UNITARES_TRIAL_MODE", "UNITARES_PROXY_URL", "UNITARES_STDIO_PROXY_HTTP_URL", "PYTHONPATH"):
+    for name in (
+        "UNITARES_TRIAL_MODE", "UNITARES_PROXY_URL", "UNITARES_STDIO_PROXY_HTTP_URL", "PYTHONPATH",
+        "UNITARES_EMBEDDING_MODEL",  # This install has one model, and its table fits only that.
+    ):
         env.pop(name, None)
     return env
 
@@ -553,6 +566,25 @@ def _server_pid(home: Path) -> int | None:
     return None
 
 
+def _check_pgdata_path(home: Path) -> Path:
+    pgdata = home / "database"
+    size = len(os.fsencode(pgdata))
+    if size > _MAX_PGDATA_BYTES:
+        # A longer path does not fit a socket address, and the package would
+        # then put the socket in a shared temporary directory.
+        chosen = os.environ.get(_HOME_WAS_SET)
+        if chosen is not None:
+            user_set_local_home = chosen == "1"
+        else:
+            user_set_local_home = bool(os.environ.get("UNITARES_LOCAL_HOME", "").strip())
+        setting = "UNITARES_LOCAL_HOME" if user_set_local_home else "XDG_DATA_HOME"
+        raise LocalInstallError(
+            f"the path {pgdata} is too long; set {setting} to a shorter one "
+            f"({size} bytes; PostgreSQL sockets allow at most {_MAX_PGDATA_BYTES})"
+        )
+    return pgdata
+
+
 def serve() -> int:
     """Run the database and the server until told to stop."""
     _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
@@ -580,12 +612,7 @@ def serve() -> int:
         import pixeltable_pgserver
 
         home.chmod(0o700)
-        pgdata = home / "database"
-        if len(os.fsencode(pgdata)) > 80:
-            # A longer path does not fit a socket address, and the package would
-            # then put the socket in a shared temporary directory.
-            setting = "UNITARES_LOCAL_HOME" if _HOME_WAS_SET in os.environ else "XDG_DATA_HOME"
-            raise LocalInstallError(f"the path {pgdata} is too long; set {setting} to a shorter one")
+        pgdata = _check_pgdata_path(home)
         settings = read_settings(home)  # Before anything is started for a file that cannot be read.
         program = install_program(home)
         if stopping:
@@ -669,8 +696,7 @@ def _spawn(home: Path) -> subprocess.Popen[bytes]:
     _refuse_root_where_others_have_accounts()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = {**os.environ, "UNITARES_LOCAL_HOME": str(home)}
-    if os.environ.get("UNITARES_LOCAL_HOME", "").strip():
-        env[_HOME_WAS_SET] = "1"
+    env[_HOME_WAS_SET] = "1" if os.environ.get("UNITARES_LOCAL_HOME", "").strip() else "0"
     # In an installed package `src` is found only from here. Named on the path,
     # since PYTHONSAFEPATH keeps the working directory off it.
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PACKAGE_ROOT), os.environ.get("PYTHONPATH", ""))))
@@ -682,7 +708,7 @@ def _spawn(home: Path) -> subprocess.Popen[bytes]:
         )
 
 
-def ensure_running() -> int:
+def ensure_running(*, announce: bool = False) -> int:
     """Port of a server that is ready to answer, starting one if there is none.
 
     Several agents can be here at once, and a server can be starting, stopping
@@ -691,6 +717,7 @@ def ensure_running() -> int:
     """
     home = server_home()
     started: subprocess.Popen[bytes] | None = None
+    announced = False
     deadline = time.monotonic() + START_TIMEOUT_S
     while time.monotonic() < deadline:
         port = running_port(home)
@@ -705,6 +732,14 @@ def ensure_running() -> int:
             # A held lock is a server on its way up or down; wait for it.
             if _server_pid(home) is None:
                 started = _spawn(home)
+        if announce and not announced:
+            announced = True
+            if port is not None:
+                print("Waiting for UNITARES to be ready...", file=sys.stderr, flush=True)
+            elif not (home / "database").exists():
+                print("Starting UNITARES (creating database on first run)...", file=sys.stderr, flush=True)
+            else:
+                print("Starting UNITARES...", file=sys.stderr, flush=True)
         time.sleep(0.2)
     raise LocalInstallError(f"the server was not ready after {START_TIMEOUT_S:.0f}s; see {home / 'server.log'}")
 
@@ -843,8 +878,9 @@ def cli_main(argv: list[str] | None = None) -> int:
             return _show_status(server_home())
         if args.command == "stop":
             return _stop(server_home())
-        port = ensure_running()
-        if sys.stdin.isatty():
+        interactive = sys.stdin.isatty()
+        port = ensure_running(announce=True) if interactive else ensure_running()
+        if interactive:
             return _show_status(server_home())
         import anyio
 

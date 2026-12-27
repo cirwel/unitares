@@ -1,0 +1,1 @@
+- **ci:** Added `.github/workflows/codeql.yml` (CodeQL advanced setup with `merge_group`, `pull_request`, `push`, and weekly `schedule` triggers; `actions`, `javascript-typescript`, and `python` matrix; full-SHA pinned actions) to replace CodeQL default setup and unblock native merge-queue checks (`Analyze (actions)`, `Analyze (python)`).

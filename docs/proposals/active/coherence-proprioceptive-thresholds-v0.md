@@ -1,6 +1,6 @@
 # Proprioceptive coherence thresholds — derivation (v0)
 
-> **Status:** proposal. Changes no deployed behaviour. The measurements are live-DB reads
+> **Status:** Built (partial): the default-off coherence-gate shadow and its soak reader are built; the threshold change itself is not, and changes no deployed behaviour. The measurements are live-DB reads
 > (2026-08-10); the threshold *form* is argued, the constant `k` is a stated tolerance and
 > is flagged as such rather than dressed up as derived.
 >

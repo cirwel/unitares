@@ -32,6 +32,7 @@ source_files:
   - unitares/src/storage/knowledge_graph_age.py
   - unitares/src/storage/knowledge_graph_age_search.py
   - unitares/src/storage/knowledge_graph_postgres.py
+  - unitares/src/storage/knowledge_graph_local_search.py
   - unitares/src/db/mixins/knowledge_graph.py
   - unitares/skills/knowledge-graph/references/authority-and-synthesis.md
   - unitares/skills/knowledge-graph/references/search-and-notices.md
@@ -44,7 +45,7 @@ source_files:
 Shared institutional memory across all agents, backed by PostgreSQL (canonical
 rows) with Apache AGE (graph edges under `UNITARES_KNOWLEDGE_BACKEND=age`,
 required by the server either way except under the `unitares` command; native installs default to `postgres`
-full-text search). Discoveries persist across sessions for every agent.
+full-text search, and the `unitares` command also searches by meaning, without AGE). Discoveries persist across sessions for every agent.
 
 ## Search Before Creating
 
@@ -73,8 +74,8 @@ search_shared_memory(query="description of what you're looking for", tags=["rele
   or `created_after`/`created_before` (ISO 8601) for newest-first reads, or
   `recency_half_life_days` to weight relevance by age.
 - **Verify before relying**: before treating a finding as an operating rule,
-  open its full `details`, inspect `superseded_by` and `resolution_notes`, and
-  check canonical evidence. A summary or recent timestamp is not verification.
+  open its full `details`, inspect `superseded_by`, `corrected_by` (open
+  that newer entry too) and `resolution_notes`, and check canonical evidence. A summary or recent timestamp is not verification.
 
 When a search returns `more_results`, `archived_cold_fallback`, `imported_omitted`,
 `resolution_notes` offsets, or `staleness_warning`, read

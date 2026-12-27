@@ -90,7 +90,77 @@ the caller:
 - never send the request's text to the orchestrator or into the brief.
 
 The orchestrator's bearer is held by the caller, never by the requester, and
-never reaches the child.
+never reaches the child. That holds for both of the orchestrator's bearers
+and for every spawn: the runner removes `AGENT_ORCHESTRATOR_BEARER_TOKEN` and
+`AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN` from each child's environment, and a
+profiles file in which a profile names either one (as an inherited, fixed,
+secret or caller variable, or as the source of a secret) does not load.
+
+## The write token
+
+The generator marks this profile `"write_capable": true`, because its agent
+changes files in the build directory. The orchestrator reads that attribute,
+never the profile's name, and an optional second bearer,
+`AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN`, decides who may start such a profile:
+
+| `AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN` | Starting a write-capable profile |
+|---|---|
+| unset or blank (the default) | the shared bearer, `AGENT_ORCHESTRATOR_BEARER_TOKEN`, as before; the orchestrator logs one warning at boot saying so, and the doctor's `orchestrator_profiles` check reports it while such a profile is loaded |
+| set | only a request whose bearer is the write token; the shared bearer gets `403 write_profile_requires_write_token`, before admission and before a keyed retry is replayed |
+
+A caller of this lane sends the write token when it has one and the shared
+bearer otherwise, so the same caller works against either setting:
+
+```sh
+ORCHESTRATOR_BEARER="${AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN:-$AGENT_ORCHESTRATOR_BEARER_TOKEN}"
+```
+
+To turn the control on, set the variable in the orchestrator's environment
+and in the environment of each caller of a write-capable profile, then
+restart the orchestrator. Change both together: an orchestrator that does not
+have the variable yet answers `401` to the write token, and one that has it
+answers `403` to the shared bearer on these profiles.
+
+An execution keeps, from the moment it starts, the attribute its profile had
+then; a later change to the profiles file does not alter it. With the write
+token set, the same rule covers that execution afterwards:
+
+| Route | Shared bearer, write-capable execution | Write token |
+|---|---|---|
+| `GET /v1/executions/:id` (read, with captured output) | `404 not_found` | answered |
+| `POST /v1/executions/:id/await` | `404 not_found`, at once | answered |
+| `DELETE /v1/executions/:id` | `404 not_found`; the execution keeps running | stopped |
+| `GET /v1/executions` (list) | left out of the ids, the details and `count` | listed |
+
+The `/v1/agents/:id` and `GET /v1/agents` aliases follow the same rule. The
+refusal is the answer an unknown id gets, so it does not say whether the
+execution exists. This covers a finished execution's retained result too,
+and an execution started before the variable was set. Executions that are
+not write-capable, and every execution while the variable is unset, are
+answered as before. `GET /v1/health` (`active_agents`) and `GET /v1/metrics`
+still count every execution for either bearer.
+
+The write token is accepted on every route the shared bearer is (health,
+listing, reading, awaiting and stopping executions, the other profiles), so
+a caller needs only one of the two, and a caller that starts a write-capable
+profile follows and stops its execution with the write token. The token
+gates profile spawns and the executions they start. Raw
+spawns are governed by `AGENT_ORCHESTRATOR_RAW_SPAWN`, which defaults to
+`deny` whenever a profiles file is configured. A raw spawn is never
+write-capable and never needs the write token, so the write token separates
+callers only while raw spawns are denied: do not rely on it on an
+installation that sets `AGENT_ORCHESTRATOR_RAW_SPAWN=allow`. The two tokens must differ: the
+orchestrator refuses to start when they are equal. `GET /v1/health` reports
+`write_token` (`set` or `unset`) and, under `profiles`, the names of the
+loaded `write_capable` profiles.
+
+The attribute travels in the profiles file, so the generator and the
+orchestrator are updated together: an orchestrator that predates the
+attribute does not load a file that carries it. Restart the orchestrator
+when its checkout is updated.
+
+Each profile spawn's `started` log line ends with `profile=<name>`, so starts
+can be counted per profile from the orchestrator's log.
 
 ## Operating it
 
@@ -117,7 +187,7 @@ Starting a build:
 
 ```sh
 curl -s -X POST http://127.0.0.1:8789/v1/agents \
-  -H "Authorization: Bearer $AGENT_ORCHESTRATOR_BEARER_TOKEN" \
+  -H "Authorization: Bearer ${AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN:-$AGENT_ORCHESTRATOR_BEARER_TOKEN}" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: build:<request>:<commit>" \
   -d '{"profile": "build.claude", "vars": {"BUILD_DIR": "/path/to/worktrees/job"},
