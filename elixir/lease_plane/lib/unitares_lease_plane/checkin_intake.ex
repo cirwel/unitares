@@ -39,7 +39,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   require Logger
 
-  alias UnitaresLeasePlane.CheckinIntake.{Forwarder, Journal, PythonClient}
+  alias UnitaresLeasePlane.CheckinIntake.{Compactor, Forwarder, Journal, PythonClient}
 
   @supervisor __MODULE__.Supervisor
   @journal __MODULE__.JournalServer
@@ -151,8 +151,6 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     use Supervisor
 
     alias UnitaresLeasePlane.CheckinIntake
-    alias UnitaresLeasePlane.CheckinIntake.{Compactor, Forwarder, Journal, PythonClient}
-
     @impl true
     def init(opts) do
       case PythonClient.ensure_profile() do
@@ -216,6 +214,15 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   with; the same key with different content is a conflict. Without one, a
   second send is a new report.
 
+  A report that was parked is the exception: sending it again makes it
+  pending again with the arguments just sent, and the receipt says
+  `resubmitted`. A report parked because its session had expired is
+  rescued this way, by the same key and content under a current session.
+
+  The arguments must carry the caller's own proof, `client_session_id` or
+  `continuity_token`. Without one the Python server would infer the caller
+  from the connection, which here is the intake's and not the agent's.
+
   Content is compared as sent, apart from proof and reply format. The
   Python server fills in its defaults first, so a field left out once and
   sent as its default the next time is a conflict here and a replay there.
@@ -231,6 +238,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   def submit(params) when is_map(params) do
     with {:ok, queue_key} <- queue_key(params),
          {:ok, arguments} <- arguments(params),
+         :ok <- check_proof(arguments),
          {:ok, key, origin} <- effective_key(arguments),
          {:ok, canonical} <- canonical(arguments),
          :ok <- check_size(canonical),
@@ -261,23 +269,23 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   defp append(attrs, origin, retry? \\ true) do
     case Journal.append(@journal, attrs) do
       {:ok, ordinal} ->
-        {:ok, receipt(attrs, origin, ordinal, false)}
+        {:ok, receipt(attrs, origin, ordinal, :new)}
 
-      {:ok, :duplicate, ordinal} ->
-        {:ok, receipt(attrs, origin, ordinal, true)}
+      {:ok, known, ordinal} when known in [:duplicate, :resubmitted] ->
+        {:ok, receipt(attrs, origin, ordinal, known)}
 
       {:error, :id_conflict} ->
         {:error, :key_conflict}
 
       {:error, :full} ->
-        # Full may mean full of settled history. Take that out and try
-        # once more before refusing a report there is room for. With
-        # nothing settled a rewrite frees nothing and only holds the
-        # journal up, so none is made.
-        if retry? and Journal.stats(@journal).settled_held > 0 and
-             Journal.compact(@journal) == :ok,
-           do: append(attrs, origin, false),
-           else: {:error, :full}
+        # Full may mean full of history. Take that out and try once more
+        # before refusing a report there is room for. With no history a
+        # rewrite frees nothing and only holds the journal up, so none is
+        # made; the second try still is, because no history now can mean
+        # that another caller's rewrite has just made the room.
+        if retry? and make_room() == :ok,
+          do: append(attrs, origin, false),
+          else: {:error, :full}
 
       {:error, :integrity} ->
         {:error, :fenced}
@@ -290,13 +298,21 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     :exit, _reason -> {:error, :unavailable}
   end
 
-  defp receipt(attrs, origin, ordinal, duplicate?) do
+  # The count waits as long as a rewrite may take: it can queue behind one.
+  defp make_room do
+    if Compactor.history?(Journal.stats(@journal, 60_000)),
+      do: Journal.compact(@journal),
+      else: :ok
+  end
+
+  defp receipt(attrs, origin, ordinal, arrival) do
     %{
       intake_id: attrs.id,
       idempotency_key: attrs.key,
       key_origin: origin,
       ordinal: ordinal,
-      duplicate: duplicate?,
+      duplicate: arrival != :new,
+      resubmitted: arrival == :resubmitted,
       stored: true,
       accepted_by_server: "not_yet_known"
     }
@@ -315,9 +331,21 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   defp arguments(%{"arguments" => arguments}) when is_map(arguments), do: {:ok, arguments}
   defp arguments(_params), do: {:error, {:invalid, "arguments must be an object"}}
 
+  defp check_proof(arguments) do
+    if Enum.any?(~w(client_session_id continuity_token), &text?(arguments[&1])),
+      do: :ok,
+      else: {:error, {:invalid, "arguments must carry client_session_id or continuity_token"}}
+  end
+
+  defp text?(value), do: is_binary(value) and String.valid?(value) and String.trim(value) != ""
+
+  # The Python server refuses a blank key, so one is refused here first.
   defp effective_key(%{"idempotency_key" => key})
-       when is_binary(key) and key != "" and byte_size(key) <= @max_key_bytes,
-       do: {:ok, key, :caller}
+       when is_binary(key) and byte_size(key) <= @max_key_bytes do
+    if text?(key),
+      do: {:ok, key, :caller},
+      else: {:error, {:invalid, "idempotency_key must not be blank"}}
+  end
 
   defp effective_key(%{"idempotency_key" => _other}),
     do: {:error, {:invalid, "idempotency_key must be a string of 1 to #{@max_key_bytes} bytes"}}

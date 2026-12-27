@@ -41,6 +41,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   """
 
   @profile :unitares_checkin_intake
+  alias UnitaresLeasePlane.CheckinIntake.Classifier
+
   @tool "process_agent_update"
   @default_timeout_ms 75_000
   @default_connect_timeout_ms 2_000
@@ -205,8 +207,12 @@ defmodule UnitaresLeasePlane.CheckinIntake.PythonClient do
   def read_lookup({:ok, 200, %{"result" => result}}) when is_map(result) do
     # Either the server does not know `receipt_only`, or the request was
     # refused before the lookup ran. Neither says anything about the
-    # checkpoint.
-    {:error, {:lookup_not_answered, reply_code(result)}}
+    # checkpoint. A refusal is named as the delivery's own would be, so
+    # that the forwarder can tell the same refusal from a passing fault.
+    case Classifier.classify({:ok, 200, %{"success" => true, "result" => result}}) do
+      {:park, reason} -> {:error, {:lookup_refused_first, reason}}
+      _other -> {:error, {:lookup_not_answered, reply_code(result)}}
+    end
   end
 
   def read_lookup({:ok, status, _body}) when is_integer(status),

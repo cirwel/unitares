@@ -19,9 +19,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+
+from tests.no_live_redis import no_live_redis  # noqa: F401
 from mcp.types import TextContent
 
 from src.mcp_compat import InternalTool as Tool
@@ -326,3 +328,158 @@ def test_sync_state_still_passes_every_extra_end_to_end():
 
     assert dispatch.await_args.args[1]["harness_type"] == "r6"
     assert "unknown_parameters" not in _payload(result)
+
+
+@pytest.mark.parametrize("selectors", [
+    {"op": None}, {"op": "thesis"}, {"action": "typo"}, {"action": "request", "op": "get"},
+    {"kwargs": None}, {"kwargs": '{"op":"thesis"}'}, {"kwargs": {"op": "thesis"}},
+])
+def test_review_action_cannot_fall_through_to_a_write(selectors):
+    with patch("src.tool_registration.dispatch_tool", AsyncMock()) as dispatch, \
+         patch("src.tool_registration.record_tool_usage") as record:
+        result = _run(_registered("request_review"), {
+            **selectors, "issue_description": "do not file", "session_id": "example",
+        })
+    dispatch.assert_not_awaited()
+    record.assert_called_once()
+    assert _payload(result)["error_code"] == "USE_DIALECTIC"
+
+
+@pytest.mark.parametrize("query", [
+    {"action": "get", "session_id": "abc", "check_timeout": False},
+    {"action": "list", "op": "list", "limit": 3},
+    {"action": "get", "op": "get", "session_id": "abc"},
+    {"action": "request", "op": "request", "issue_description": "example"},
+    {"op": "request", "issue_description": "example"},
+    {"action": "list", "status": "resolved", "limit": 3, "include_transcript": False},
+])
+def test_review_keeps_agreeing_selectors_through_the_registered_wrapper(query):
+    from src.mcp_handlers.schemas.dialectic import DialecticParams
+    from src.tool_registration import SELECTED_ARGUMENT_PASSTHROUGH_TOOLS
+
+    for action in ("list", "get"):
+        assert set(DialecticParams.ACTION_FIELDS[action]) <= SELECTED_ARGUMENT_PASSTHROUGH_TOOLS["request_review"]
+    reply = [TextContent(type="text", text='{"success":true,"sessions":[]}')]
+    with patch("src.tool_registration.dispatch_tool", AsyncMock(return_value=reply)) as dispatch:
+        result = _run(_registered("request_review"), query)
+    assert dispatch.await_args.args == ("request_review", query)
+    assert _payload(result) == {"success": True, "sessions": []}
+
+
+@pytest.mark.parametrize("action", ["get", "list"])
+def test_registered_review_read_runs_the_read_handler_and_returns_its_payload(action):
+    from src.mcp_handlers.dialectic import handlers
+
+    reply = [TextContent(type="text", text='{"success":true,"sessions":["example"]}')]
+    target = "_handle_list_dialectic_sessions" if action == "list" else "_handle_get_dialectic_session"
+    with patch.object(handlers, target, AsyncMock(return_value=reply)) as read, \
+         patch("src.tool_registration.record_tool_usage"):
+        result = _run(_registered("request_review"), {
+            "action": action, **({"session_id": "example"} if action == "get" else {"limit": 2}),
+        })
+    read.assert_awaited_once()
+    payload = _payload(result)
+    assert payload["sessions"] == ["example"]
+    assert "use_brief_as_thesis" not in payload.get("normalized_parameters", {})
+    assert read.await_args.args[0].get("use_brief_as_thesis") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [None, "thesis", "quick"])
+async def test_shared_dispatch_rejects_wrapped_non_review_action(action):
+    from src.services.http_dispatch_fallback import execute_http_dispatch_fallback
+
+    with patch("src.mcp_handlers.TOOL_HANDLERS", {"dialectic": AsyncMock()}) as handlers:
+        result = await execute_http_dispatch_fallback(
+            "request_review", {"issue_description": "do not file", "kwargs": {"action": action}},
+        )
+    handlers["dialectic"].assert_not_awaited()
+    assert _payload(result)["error_code"] == "USE_DIALECTIC"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+@pytest.mark.parametrize("transport,bound", [
+    ("typed", True),
+    *[
+        pytest.param(transport, bound, id=f"{transport}-{'bound' if bound else 'unbound'}")
+        for transport in ("use_tool", "rest", "nested_rest", "stdio")
+        for bound in (True, False)
+    ],
+])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["flat", "kwargs"])
+@pytest.mark.parametrize("op", ["absent", "agreeing", "conflicting"])
+@pytest.mark.parametrize("action,expected", [
+    ("absent", "request"), ("request", "request"), ("list", "list"), ("get", "get"),
+    ("thesis", "USE_DIALECTIC"), (None, "USE_DIALECTIC"),
+])
+async def test_review_shortcut_selectors_on_each_transport(
+    monkeypatch, transport, bound, wrapped, op, action, expected,
+):
+    from src import mcp_handlers, mcp_server_std
+    from tests.helpers import read_transport as rt
+
+    review = AsyncMock(return_value=[TextContent(type="text", text='{"success":true}')])
+    monkeypatch.setitem(mcp_handlers.TOOL_HANDLERS, "dialectic", review)
+    record = Mock()
+    args = {"issue_description": "example", "session_id": "example"}
+    if action != "absent":
+        args["action"] = action
+    if op == "agreeing":
+        args["op"] = "request" if action == "absent" else action
+    elif op == "conflicting":
+        args["op"] = "get" if action == "list" else "list"
+        expected = "USE_DIALECTIC"
+    if wrapped:
+        args = {"kwargs": args}
+    resolution = rt.hit() if bound else {}
+    if not bound:
+        # REST also checks the outer alias (default request) before unwrapping.
+        # Explicit null suppresses alias injection and the router defaults to list.
+        if action not in ("list", "get", None) or (wrapped and transport in ("rest", "nested_rest")):
+            expected = "identity_required"
+    elif wrapped and transport == "typed":
+        args["kwargs"]["client_session_id"] = rt.AGENT_SESSION
+        expected = "USE_DIALECTIC"
+    else:
+        args["client_session_id"] = rt.AGENT_SESSION
+    name = "request_review"
+    if transport in ("rest", "nested_rest"):
+        if transport == "nested_rest":
+            name, args = "use_tool", {"tool_name": name, "arguments": args}
+        result, _, _ = await rt.rest_call(
+            monkeypatch, name, args, strict=True, resolve_result=resolution, record_usage=record,
+        )
+    elif transport in ("typed", "use_tool"):
+        seen = await rt.mcp_call(
+            monkeypatch, "direct" if transport == "typed" else "use_tool", name, rt.signals(),
+            target_arguments=args, strict=True, resolve_result=resolution, record_usage=record,
+        )
+        result = seen["result"]
+    else:
+        monkeypatch.setattr(mcp_server_std, "record_tool_usage", record)
+        monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+        with patch("src.mcp_handlers.identity.handlers.resolve_session_identity", AsyncMock(return_value=resolution)), \
+             patch("src.mcp_handlers.middleware.identity_step._lookup_core_agent_row_status", AsyncMock(return_value="active")):
+            result = await mcp_server_std._call_local_tool(name, args)
+    if expected == "identity_required":
+        review.assert_not_awaited()
+        answer = _payload(result)
+        assert answer["refused"] is True and answer["status"] == expected
+    elif expected == "USE_DIALECTIC":
+        review.assert_not_awaited()
+        answer = _payload(result)
+        assert answer["success"] is False and answer["error_code"] == expected
+        if wrapped and transport == "typed":
+            assert "pass the parameters directly" in answer["error"]
+            assert answer["unknown_parameters"]["names"] == ["kwargs"]
+        else:
+            assert "use_tool(tool_name='dialectic'" in answer["error"]
+        record.assert_called_once()
+        assert record.call_args.kwargs["tool_name"] == "request_review"
+        assert record.call_args.kwargs["success"] is False
+    else:
+        review.assert_awaited_once()
+        assert review.await_args.args[0]["action"] == expected
+        if not bound:
+            assert expected in ("list", "get")

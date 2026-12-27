@@ -124,7 +124,7 @@ consumer, no contested claim. Cite it as a neighbor rather than a head-to-head,
 and **disambiguate "harness" on first use** — NeoHorse's harness looks down at a
 model pool, ours looks across an agent's trajectory. Do not import its
 recursive-self-improvement banner; the protocol that would license such a claim
-here is preregistered and unread
+here was stopped as infeasible before any run
 (`../proposals/registered/self-improvement-loop-evaluation-v0.md`).
 (Full triage: `archive/neohorse-1-triage-2026-09.md`.)
 
