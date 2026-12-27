@@ -23,6 +23,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Observer do
   * `accepted_unassessed`: the ledger has the check-in and its assessment
     did not complete, so its caller may have been told of an error.
     `codes_after_acceptance` says which. This is the case the intake is for.
+  * `results.lookup`: calls that asked for an earlier check-in's receipt.
+    They are in `arrival` and the sizes, since only the handler can tell.
   * `results.refused` includes failures of the server. Read `codes`.
   * `missing`: jumps in a sender's numbers since this run first heard it.
     `unacknowledged` is what those senders gave up on in the same time, and
@@ -66,7 +68,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.Observer do
   @max_expired_per_tick 100
 
   @bounds_ms [1, 2, 5, 10, 20, 50, 100, 250, 500, 1_000, 5_000, 30_000, 65_000]
-  @results ~w(accepted replayed unconfirmed refused raised cancelled)
+  @results ~w(accepted replayed unconfirmed refused raised cancelled lookup)
 
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name)
@@ -297,6 +299,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.Observer do
         end
     end
   end
+
+  defp count_end(state, %{result: "lookup"}), do: state
 
   defp count_end(state, %{accepted: nil} = notice) do
     %{

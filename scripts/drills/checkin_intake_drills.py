@@ -163,6 +163,8 @@ async def python_killed(load: Load):
     load.rig.start_python()
     await stream
     await load.rig.wait_for("python server", load.rig.python_health)
+    # So that the new server has handled some, however long it took to start.
+    await load.stream(2)
 
 
 async def intake_killed(load: Load):
@@ -420,7 +422,10 @@ async def observe_verdict(load: Load, status: dict, name: str) -> dict:
         expect("arrivals", counts["arrival"], told["sent"])
         expect("outcomes", counts["outcome"], told["sent"])
         expect("missing", counts["missing"] + seen["unacknowledged"] + seen["unacknowledged_before_run"], 0)
-        expect("accepted, against the ledger", accepted, told["recorded"])
+        # A cut connection can lose the database's answer to a commit.
+        unsure = seen["results"].get("unconfirmed", 0)
+        if not accepted <= told["recorded"] <= accepted + unsure:
+            problems.append(f"{accepted} accepted and {unsure} unconfirmed; the ledger holds {told['recorded']}")
     if name == "db_stall":
         waited = ("le_30000", "le_65000", "more")
         slow = sum(seen[kind].get(bound, 0) for kind in ("reply_ms", "reply_ms_not_accepted") for bound in waited)

@@ -186,6 +186,17 @@ defmodule UnitaresLeasePlane.CheckinIntakeObserverTest do
       assert CheckinIntake.status().observed.codes == %{"AGENT_ARCHIVED" => 1, "other" => 1}
     end
 
+    test "a receipt lookup is counted as one, and as nothing else", %{parent: parent, dir: dir} do
+      observe(parent, dir)
+      send!([arrival("a", 1), accepted("a", 2, 0, %{"result" => "lookup"})])
+
+      assert %{results: results, codes: codes, reply_ms: reply, reply_ms_not_accepted: other} =
+               CheckinIntake.status().observed
+
+      assert {results, codes, reply, other} == {%{"lookup" => 1}, %{}, %{}, %{}}
+      assert CheckinIntake.status().journal.pending == 0
+    end
+
     test "malformed notices are refused and counted nowhere", %{parent: parent, dir: dir} do
       observe(parent, dir)
 

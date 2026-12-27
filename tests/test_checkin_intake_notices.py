@@ -17,6 +17,7 @@ ARGUMENTS = {"response_text": "private words", "client_session_id": "s3cret"}
 
 
 def _ctx(**fields):
+    fields.setdefault("arguments", {})
     return SimpleNamespace(agent_uuid="agent-credential", **fields)
 
 
@@ -118,10 +119,6 @@ def test_what_is_raised_is_reported_and_still_raised(sent, raised, result):
 
 
 @pytest.mark.parametrize("name, arguments", [
-    ("process_agent_update", {"receipt_only": True}),
-    ("process_agent_update", {"receipt_only": "true"}),
-    ("process_agent_update", {"kwargs": {"receipt_only": True}}),
-    ("sync_state", {"kwargs": '{"receipt_only": true}', "receipt_only": False}),
     ("check_working_state", {}),
     ("use_tool", {"tool_name": "sync_state"}),
     ("no_such_tool", {}),
@@ -131,13 +128,15 @@ def test_what_is_not_a_check_in_is_not_reported(sent, name, arguments):
     assert sent == []
 
 
-@pytest.mark.parametrize("arguments", [
-    {"receipt_only": False}, {"receipt_only": True, "kwargs": {"receipt_only": False}},
-    {"kwargs": "not json"}, None,
+@pytest.mark.parametrize("handled, result", [
+    (None, "accepted"), (False, "accepted"), (True, "lookup"),
 ])
-def test_what_is_a_check_in_is_reported(sent, arguments):
-    _run(_ctx(), reply=_reply(), arguments=arguments)
-    assert len(sent) == 2
+def test_the_handler_says_whether_it_was_a_lookup(sent, handled, result):
+    """Whatever the caller wrapped: these arguments say the opposite."""
+    ctx = _ctx(checkpoint_receipt=_receipt(), arguments={"receipt_only": handled})
+    _run(ctx, reply=_reply(), arguments={"kwargs": {"receipt_only": not handled}})
+    assert [n["kind"] for n in sent] == ["arrival", "outcome"]
+    assert sent[1]["result"] == result
 
 
 def test_a_refusal_the_rest_route_raises_is_a_refusal(sent):

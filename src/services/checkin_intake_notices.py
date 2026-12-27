@@ -175,28 +175,10 @@ def _size(value: Any) -> int:
     return len(str(value))
 
 
-def _is_check_in(name: str, arguments: Any) -> bool:
+def _is_check_in(name: str) -> bool:
     from src.mcp_handlers.tool_stability import resolve_tool_alias
 
-    if resolve_tool_alias(name)[0] != "process_agent_update":
-        return False
-    return not _is_receipt_lookup(arguments)
-
-
-def _is_receipt_lookup(arguments: Any) -> bool:
-    """Whether the call only asks for a receipt, which is not a check-in."""
-    if not isinstance(arguments, dict):
-        return False
-    wrapped = arguments.get("kwargs")
-    if isinstance(wrapped, str):
-        try:
-            wrapped = json.loads(wrapped)
-        except ValueError:
-            wrapped = None
-    # Dispatch unwraps these over the outer arguments.
-    asked = {**arguments, **wrapped} if isinstance(wrapped, dict) else arguments
-    # The values the tool's schema reads as true.
-    return str(asked.get("receipt_only")).strip().lower() in {"true", "1", "yes", "on", "t", "y"}
+    return resolve_tool_alias(name)[0] == "process_agent_update"
 
 
 def _error_code(reply: Any) -> Optional[str]:
@@ -211,6 +193,10 @@ def _error_code(reply: Any) -> Optional[str]:
 
 
 def _outcome(ctx: Any, reply: Any, raised: Optional[BaseException]) -> Dict[str, Any]:
+    # The same tool also looks receipts up. Only the arguments its handler was
+    # given say which this was, since dispatch unwraps and converts them first.
+    if ctx is not None and ctx.arguments.get("receipt_only") is True:
+        return {"result": "lookup"}
     receipt = getattr(ctx, "checkpoint_receipt", None)
     assessed = getattr(ctx, "checkpoint_assessment_status", None) == "completed"
     if raised is not None:
@@ -251,16 +237,16 @@ def _send(build: Callable[[], Dict[str, Any]]) -> None:
         logger.debug("check-in notice not built: %s", type(exc).__name__)
 
 
-def _starts_check_in(name: str, arguments: Any) -> bool:
+def _starts_check_in(name: str) -> bool:
     try:
-        return notices_enabled() and _current.get() is None and _is_check_in(name, arguments)
+        return notices_enabled() and _current.get() is None and _is_check_in(name)
     except Exception:
         return False
 
 
 async def with_notices(name: str, arguments: Any, answer: Callable[[], Awaitable[Any]]) -> Any:
     """Return ``answer()``, sending notices around it when it is a check-in."""
-    if not _starts_check_in(name, arguments):
+    if not _starts_check_in(name):
         return await answer()
 
     current = _CheckIn()
