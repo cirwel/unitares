@@ -37,7 +37,8 @@ name they were never given a schema for.
 | Ask another model for advice | `consult` | see [Model calls](#model-calls) |
 | Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (`get`, `list`, `thesis`, `antithesis`, `synthesis`, `reassign`); operators use `reconcile_effect` only when a terminal decision's runtime effect needs inspection or repair |
 | Lift a pause on yourself | `self_recovery` (`check`, then `quick` or `review`) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
-| Coordinate with live agents | `cirs_protocol` *(hidden)* | in-memory, process-local buffers; anything durable goes to `store_finding`. No lease or surface-claim tool is in the catalog |
+| Say which files you are working on, or see who else is | `file_claim` (`check`, `claim`, `release`) | Informs other agents; blocks no edit. The plugin's per-edit leases are separate and automatic |
+| Coordinate with live agents | `cirs_protocol` *(hidden)* | in-memory, process-local buffers; anything durable goes to `store_finding`. For files, use `file_claim` |
 | Look at other agents or the fleet | `observe` *(hidden)* | `agent(action="list" \| "get")`, `dashboard`, `detect_stuck_agents`, `export` *(all hidden)* |
 | Operate the server | `health_check` *(hidden)* | `admin`, `get_workspace_health`, `config`, `set_thresholds`, `archive_orphan_agents`, `archive_old_test_agents` *(all hidden; several need operator authority)* |
 

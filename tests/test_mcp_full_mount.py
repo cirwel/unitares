@@ -179,7 +179,7 @@ async def test_mcp_default_mount_serves_progressive_surface_within_budget():
             introspection = await session.call_tool("list_tools", {"lite": True})
 
     names = {tool.name for tool in listed.tools}
-    assert len(listed.tools) == 13
+    assert len(listed.tools) == 14
     assert names == PROGRESSIVE_MODE_TOOLS
     assert init.instructions == build_server_instructions("progressive")
 
@@ -192,8 +192,8 @@ async def test_mcp_default_mount_serves_progressive_surface_within_budget():
 
     payload = json.loads(introspection.content[0].text)
     assert payload["advertisement"]["mode"] == "progressive"
-    assert payload["advertisement"]["direct_count"] == 13
-    assert payload["total_available"] == 51
+    assert payload["advertisement"]["direct_count"] == 14
+    assert payload["total_available"] == 52
 
 
 @pytest.mark.asyncio
@@ -202,7 +202,7 @@ async def test_mcp_full_routes_serve_complete_catalog_and_full_instructions(path
     expected_full_names = {
         tool.name for tool in get_public_tool_definitions("full")
     }
-    assert len(expected_full_names) == 51
+    assert len(expected_full_names) == 52
 
     async with _mounted_mcp_app() as app:
         async with _open_mcp_session(app, path) as session:
@@ -212,13 +212,13 @@ async def test_mcp_full_routes_serve_complete_catalog_and_full_instructions(path
             rich_res = await session.call_tool("list_tools", {"lite": False})
 
     names = {tool.name for tool in listed.tools}
-    assert len(listed.tools) == 51
+    assert len(listed.tools) == 52
     assert names == expected_full_names
     assert init.instructions == build_server_instructions("full")
 
     lite_payload = json.loads(lite_res.content[0].text)
     assert lite_payload["advertisement"]["mode"] == "full"
-    assert lite_payload["advertisement"]["direct_count"] == 51
+    assert lite_payload["advertisement"]["direct_count"] == 52
 
     rich_payload = json.loads(rich_res.content[0].text)
     assert rich_payload["not_advertised"]["mode"] == "full"
@@ -239,24 +239,24 @@ async def test_mcp_progressive_override_narrows_when_process_default_is_full(
             listed = await session.list_tools()
             lite_res = await session.call_tool("list_tools", {"lite": True})
 
-    assert len(listed.tools) == 13
+    assert len(listed.tools) == 14
     assert {tool.name for tool in listed.tools} == PROGRESSIVE_MODE_TOOLS
     assert init.instructions == build_server_instructions("progressive")
     lite_payload = json.loads(lite_res.content[0].text)
     assert lite_payload["advertisement"]["mode"] == "progressive"
-    assert lite_payload["advertisement"]["direct_count"] == 13
+    assert lite_payload["advertisement"]["direct_count"] == 14
 
 
 def test_identity_tool_mode_info_reflects_request_advertisement_mode():
     assert _build_tool_mode_info(verbose=True)["current_mode"] == "progressive"
-    assert _build_tool_mode_info(verbose=True)["visible_tools"] == 13
+    assert _build_tool_mode_info(verbose=True)["visible_tools"] == 14
 
     token = set_request_advertisement_mode("full")
     try:
         info = _build_tool_mode_info(verbose=True)
         assert info["current_mode"] == "full"
-        assert info["visible_tools"] == 51
-        assert info["total_tools"] == 51
+        assert info["visible_tools"] == 52
+        assert info["total_tools"] == 52
     finally:
         reset_request_advertisement_mode(token)
 
@@ -324,7 +324,7 @@ async def test_auth_gate_parity_across_mcp_routes(monkeypatch):
         ) as authed_session:
             await authed_session.initialize()
             listed = await authed_session.list_tools()
-            assert len(listed.tools) == 51
+            assert len(listed.tools) == 52
 
 
 @pytest.mark.asyncio
@@ -389,11 +389,11 @@ async def test_concurrent_requests_isolate_advertisement_mode_contextvar():
     assert len(results) == 12
     for expected_mode, count, instructions, reported_mode in results:
         if expected_mode == "progressive":
-            assert count == 13
+            assert count == 14
             assert instructions == build_server_instructions("progressive")
             assert reported_mode == "progressive"
         else:
-            assert count == 51
+            assert count == 52
             assert instructions == build_server_instructions("full")
             assert reported_mode == "full"
 
@@ -442,7 +442,7 @@ async def test_wave3a_list_tools_on_beam_bypasses_beam_on_request_mode_override(
             response={
                 "success": True,
                 "served_by": "beam_stub",
-                "advertisement": {"mode": "progressive", "direct_count": 13},
+                "advertisement": {"mode": "progressive", "direct_count": 14},
             },
             fallback_reason=None,
         )
@@ -475,7 +475,7 @@ async def test_wave3a_list_tools_on_beam_bypasses_beam_on_request_mode_override(
             assert len(beam_calls) == 1
             assert "served_by" not in full_payload
             assert full_payload["advertisement"]["mode"] == "full"
-            assert full_payload["advertisement"]["direct_count"] == 51
+            assert full_payload["advertisement"]["direct_count"] == 52
     finally:
         wave3a_routing.clear_routes()
         for name, url in prior_routes.items():

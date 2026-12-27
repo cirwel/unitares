@@ -20,7 +20,7 @@ wired). See
 [`dormant-capability-registry.md`](../operations/dormant-capability-registry.md)
 for the false-positive history this avoids.
 
-**43 registered tools · 8 consolidated (57 actions) · 9 aliases.**
+**44 registered tools · 9 consolidated (60 actions) · 9 aliases.**
 
 ## Content-addressed snapshots
 
@@ -47,12 +47,12 @@ removal authority.
 
 | Mode | Declared | Advertised | Declared only | Advertised only |
 |---|---:|---:|---|---|
-| `progressive` | 13 | 13 | — | — |
-| `minimal` | 51 | 51 | — | — |
-| `lite` | 51 | 51 | — | — |
-| `operator_readonly` | 51 | 51 | — | — |
-| `operator_recovery` | 51 | 51 | — | — |
-| `full` | 51 | 51 | — | — |
+| `progressive` | 14 | 14 | — | — |
+| `minimal` | 52 | 52 | — | — |
+| `lite` | 52 | 52 | — | — |
+| `operator_readonly` | 52 | 52 | — | — |
+| `operator_recovery` | 52 | 52 | — | — |
+| `full` | 52 | 52 | — | — |
 
 ### Workflow alias views
 
@@ -110,6 +110,7 @@ edits that changed no edge.
 | `detect_stuck_agents` | `src/mcp_handlers/lifecycle/stuck.py handle_detect_stuck_agents` | `src/mcp_handlers/schemas/lifecycle.py DetectStuckAgentsParams` | 15s | identity=pre_onboard |
 | `dialectic` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/dialectic.py DialecticParams` | 115s | — |
 | `export` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/export.py ExportParams` | 45s | — |
+| `file_claim` | `src/mcp_handlers/support/file_claim.py action_router` | `src/mcp_handlers/schemas/file_claim.py FileClaimParams` | 15s | — |
 | `get_governance_metrics` | `src/mcp_handlers/core.py handle_get_governance_metrics` | `src/mcp_handlers/schemas/core.py GetGovernanceMetricsParams` | 10s | identity=pre_onboard |
 | `get_thresholds` | `src/mcp_handlers/admin/config.py handle_get_thresholds` | `src/mcp_handlers/schemas/admin.py GetThresholdsParams` | 10s | — |
 | `get_trajectory_status` | `src/mcp_handlers/identity/handlers.py handle_get_trajectory_status` | `src/mcp_handlers/schemas/identity.py GetTrajectoryStatusParams` | 10s | — |
@@ -207,6 +208,14 @@ runs (`from→to`, filled only when the destination is absent).
 |---|---|---|
 | `file` | `src/mcp_handlers/introspection/export.py handle_export_to_file` | — |
 | `history` | `src/mcp_handlers/introspection/export.py handle_get_system_history` | — |
+
+### `file_claim` · default `check`
+
+| Action | Delegate | Remaps |
+|---|---|---|
+| `check` | `src/mcp_handlers/support/file_claim.py handle_check_file_claims` | — |
+| `claim` | `src/mcp_handlers/support/file_claim.py handle_claim_files` | — |
+| `release` | `src/mcp_handlers/support/file_claim.py handle_release_file_claims` | — |
 
 ### `knowledge`
 
