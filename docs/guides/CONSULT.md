@@ -168,7 +168,7 @@ consult(brief="...", purpose="critique", host_id="codex:host-adapter",
   `host_ids`, it answers from the brief.
 
 Each consultation's audit record says whether the host had the `brief` or a
-`project`, and which one. A call refused before any host was asked says `brief`.
+`project`, and which one. A call in which no host was started says `brief`.
 
 If you call `consult` with `effort="thorough"` and name no host, the server
 picks for you and skips models from the caller's own company. With more than one

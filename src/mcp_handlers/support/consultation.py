@@ -265,6 +265,9 @@ class ConsultRequest:
     # handler sees them on every path, cancellation included, and the audit
     # record names each host the brief reached.
     failover_trace: list[dict[str, str]] = field(default_factory=list, compare=False)
+    # Hosts started, or possibly started, with the project open. Shared across
+    # dataclasses.replace copies, like failover_trace.
+    project_readers: list[str | None] = field(default_factory=list, compare=False)
     # Hosts the thorough lane passed over, in the operator's order, before the
     # one that served (failover hops add to it): each with a closed reason code
     # (inference_config.SKIP_REASONS) and a sentence. Shared across
@@ -965,7 +968,10 @@ async def _run_thorough(
     request: ConsultRequest,
     prompt: str,
 ) -> InferenceOutcome:
-    return await run_delegated_inference(DelegatedInferenceRequest(
+    if request.project_dir:
+        # Before the call, so a cancelled one still counts as possibly read.
+        request.project_readers.append(request.thorough_host_id)
+    outcome = await run_delegated_inference(DelegatedInferenceRequest(
         prompt=prompt,
         requesting_agent_uuid=request.requester_uuid,
         host_id=request.thorough_host_id,
@@ -973,6 +979,12 @@ async def _run_thorough(
         timeout_s=_attempt_timeout_s(request, request.thorough_host_id),
         project_dir=request.project_dir,
     ))
+    failure = outcome.failure
+    if request.project_dir and failure is not None and not (
+        failure.execution_started or failure.possibly_running
+    ):
+        request.project_readers.pop()
+    return outcome
 
 
 async def _run_thorough_with_failover(
@@ -1701,10 +1713,12 @@ def _consultation_record(
         "status": data.get("status"),
         "request": {
             **(data.get("request") or {}),
-            # What the call allowed a host to see, on every record.
-            "access": "project" if request.project_dir else "brief",
+            # What a host was given, on every record.
+            "access": "project" if request.project_readers else "brief",
         },
     }
+    if not request.project_readers:
+        record["request"].pop("project", None)
     if request.council_id is not None:
         record["council_id"] = request.council_id
     if data.get("status") == "cancelled" or not delivered:
@@ -2346,9 +2360,8 @@ async def handle_consult(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     )
     outcome = _argument_refusal(request)
     if outcome is None:
-        # After the caller is known, and only where a host would be contacted.
-        if (arguments.get("project_dir") is not None
-                and policy_refusal is None and not request.thorough_blocked):
+        # Only once the caller is known.
+        if arguments.get("project_dir") is not None and policy_refusal is None:
             request = await _with_project(request, arguments["project_dir"])
         try:
             outcome = await run_consultation(request)

@@ -180,13 +180,14 @@ def test_mcp_transport_records_it(oauth, expected):
 @pytest.fixture
 def ask(repo, monkeypatch):
     sent = []
+    answer = [InferenceOutcome.failed("no", code="DELEGATED_INFERENCE_FAILED", category="system_error",
+                                      details={"dispatch_phase": "terminal", "exit_status": 1},
+                                      execution_started=True)]
     records = []
 
     async def delegate(request):
         sent.append(request)
-        return InferenceOutcome.failed("no", code="DELEGATED_INFERENCE_FAILED", category="system_error",
-                                       details={"dispatch_phase": "terminal", "exit_status": 1},
-                                       execution_started=True)
+        return answer[0]
 
     config = _parse([str(repo)])
     monkeypatch.setattr(codex_app_server_client, "TEMP_ROOTS", ())
@@ -207,6 +208,7 @@ def ask(repo, monkeypatch):
                 "brief": "q", "project_dir": str(repo), "privacy": "cloud_allowed", **arguments})
         return json.loads(result[0].text), list(sent), list(records)
 
+    call.answer = answer
     return call
 
 
@@ -291,6 +293,19 @@ async def test_a_call_that_reached_no_host_is_not_recorded_as_a_project_read(ask
                         lambda *a, **k: consultation.ThoroughPlan(peers=(), skipped=()))
     _, sent, records = await ask(effort="thorough")
     assert sent == [] and records[0]["request"]["access"] == "brief"
+    assert "project" not in records[0]["request"]
+    # Incompatible options are refused even when no host can be chosen.
+    reply, sent, _ = await ask(effort="thorough", allow_degraded=True)
+    assert sent == [] and reply["error_code"] == "CONSULT_POLICY_UNSATISFIED"
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_never_started_is_not_recorded_as_reading(ask):
+    ask.answer[0] = InferenceOutcome.failed(
+        "no", code="INFERENCE_HOST_UNAVAILABLE", category="system_error",
+        details={"dispatch_phase": "preflight"}, execution_started=False)
+    _, sent, records = await ask(host_id=CODEX)
+    assert len(sent) == 1 and records[0]["request"]["access"] == "brief"
     assert "project" not in records[0]["request"]
 
 
