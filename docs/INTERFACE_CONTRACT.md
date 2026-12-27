@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.9.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.10.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1752,7 +1752,25 @@ process_agent_update and sync_state take receipt_only, which reports an existing
 - **Schema digests:** `input_schema_sha256` moves for `process_agent_update` and `sync_state`, and with them `surface_sha256`, because of the new property.
 - **Client action:** none.
 
-## 3.9.0 (2026-12-27)
+## 3.9.0 (2026-12-26)
+
+Adds `file_claim`, a router with the actions `check` (the default), `claim` and
+`release`. An agent uses it to say which files it is working on, and to see what
+others have claimed. A claim informs other agents and blocks no edit.
+
+- `claim` and `release` need an identity the caller proves on the call. `check`
+  answers an unproven caller only about paths it names, with whether each is
+  claimed and until when.
+- A conflict is a successful reply with `claimed: false` and `conflicts`. Check
+  `claimed` before relying on a claim.
+- A server whose database lacks migration 088 answers with
+  `FILE_CLAIMS_UNAVAILABLE`.
+
+The tool is in the default progressive `tools/list` and in the session-start
+orientation map. The surface digest moves because a tool was added; no existing
+tool's input schema or reply changes, and 3.x clients need no action.
+
+## 3.10.0 (2026-12-27)
 
 consult can let a host read a project.
 

@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.9.0",
+  "version": "3.10.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "c55f3fe4e5f8680fe4217a10392d2e55b855499de34dd90b4ef70f2e76ee6ee1",
+  "surface_sha256": "3925c6ee0fbb2933753014a80ad70c9e0f0b688d55aa7f389793a42500910768",
   "capabilities": [
     {
       "name": "start_session",
@@ -460,6 +460,17 @@
         "mcp_streamable_http": "cirs_protocol",
         "rest_v1_tools": "cirs_protocol",
         "stdio": "cirs_protocol"
+      }
+    },
+    {
+      "name": "file_claim",
+      "implementation": "file_claim",
+      "kind": "canonical_tool",
+      "input_schema_sha256": "b24c21b6d0b0097b2823db9a4cdb8bd995acfff67c1bc804c17436c89c5874ac",
+      "transport_names": {
+        "mcp_streamable_http": "file_claim",
+        "rest_v1_tools": "file_claim",
+        "stdio": "file_claim"
       }
     },
     {

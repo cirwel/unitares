@@ -30,7 +30,7 @@ SESSION_START_ORIENTATION_MAP = (
     "- record_result — grade a prior prediction_id or record an external outcome\n"
     "- search_shared_memory / store_finding — search shared memory before writing a finding\n"
     "- consult — ask 1-3 models about pasted text, or one listed project (advisory only)\n"
-    "- request_review / self_recovery — open a governed, on-record review, or recover if paused\n"
+    "- request_review / self_recovery / file_claim — open an on-record review, recover if paused, or declare files you are changing\n"
     "- list_tools / describe_tool / use_tool — discover, inspect, and invoke the rest"
 )
 

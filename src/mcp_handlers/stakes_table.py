@@ -146,6 +146,11 @@ _BASELINE: frozenset[tuple[str, Optional[str]]] = frozenset({
     ("knowledge", "audit"),
     # Own delivery receipts/mute only; no KG or another agent's state changes.
     ("knowledge", "notices"),
+    # file_claim blocks nothing. override ends another agent's claim, which is
+    # recorded and leaves that agent free to claim or edit as before.
+    ("file_claim", "check"),
+    ("file_claim", "claim"),
+    ("file_claim", "release"),
     # agent reads
     ("agent", "list"),
     ("agent", "get"),
