@@ -249,14 +249,10 @@ PUBLIC_POSITIONING_CHECKS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
             ("advertising a tool does not establish dependency readiness",),
         ),
     ],
-    "pyproject.toml": [
-        PRODUCT_CATEGORY,
-        SINGLE_OPERATOR_SCOPE,
-        ("claims and evidence", ("claims and evidence",)),
-        ("review", ("review",)),
-        ("outcomes", ("outcomes",)),
-        ("reconstruction", ("reconstruction",)),
-    ],
+    # PyPI's short package summary is a front-door surface like README.md:
+    # plain language with the canonical tagline; the technical category noun
+    # lives on docs/PRODUCT_DEFINITION.md.
+    "pyproject.toml": [CANONICAL_TAGLINE],
     "docs/deployment/glama.md": [
         ("self-hostable product", ("self-hostable, single-operator federation kernel",)),
         ("provider-hosted deployment", ("private provider-hosted deployment",)),
