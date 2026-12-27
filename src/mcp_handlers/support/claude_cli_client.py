@@ -13,7 +13,8 @@ command line, so no caller text can become an option:
   Erlang port cannot half-close it); this client can, and closes it, which
   is also what keeps ``claude -p`` from waiting for more input.
 * **Fixed flags.** ``--safe-mode`` (no hooks, plugins, MCP servers or project
-  instructions), ``--tools ""`` (none), ``--no-session-persistence`` and
+  instructions), ``--restricted`` (no file outside the working directory),
+  ``--tools ""`` (none), ``--no-session-persistence`` and
   ``--output-format json``, which the host adapter's parser reads unchanged
   (``host_adapter.extract_cli_result``). The model is the only option a
   caller chooses, and only when it matches ``MODEL_PATTERN``.
@@ -59,6 +60,8 @@ KILL_GRACE_S = 5
 FIXED_FLAGS = (
     "--safe-mode",
     "-p",
+    # Confines the CLI's file access to the empty working directory.
+    "--restricted",
     "--tools", "",
     "--no-session-persistence",
     "--output-format", "json",
