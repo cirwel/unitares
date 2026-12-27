@@ -20,7 +20,7 @@ One shared record for your AI coding agents: what each one found, what is still 
 
 ## The problem
 
-AI coding agents such as Claude Code, Codex, Gemini CLI, and Hermes each keep their own conversation and their own private memory. When you run more than one, or the same one across many sessions:
+AI coding agents — Claude Code, Codex, Antigravity, Gemini CLI, Hermes, or custom MCP/HTTP clients — each keep their own conversation and their own private memory. When you run more than one, or the same one across many sessions:
 
 - Two sessions edit the same file at once.
 - A new session chases a bug that an earlier one already ruled out.
@@ -34,7 +34,7 @@ UNITARES is a server you run yourself. Your agents write to it and read from it,
 - **File claims.** The [plugin](#connect-your-agent) for Claude Code, Codex and Antigravity blocks an edit to a file that another cooperating session has claimed.
 - **Reviews that last.** Objections and open conditions stay attached to the work across restarts.
 - **Second opinions.** Before committing to a plan, an agent can [ask a different model](#ask-another-model) what is wrong with it.
-- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them. What an agent says about its own result is kept as a claim; only a result the server observed itself, or one that arrived from outside the agent, is treated as evidence.
+- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them.
 
 A new session can look up what earlier ones found, what is still open, and how things turned out. UNITARES speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
 
@@ -43,11 +43,21 @@ A new session can look up what earlier ones found, what is still open, and how t
   <img src="docs/assets/dashboard-preview-light.png" alt="The UNITARES dashboard listing findings from several agents, each marked open or resolved, with who found it and when (made-up example data)">
 </picture>
 
+## Reports are graded, not trusted
+
+An agent can say its work succeeded and be wrong. UNITARES keeps what an agent says apart from what was checked.
+
+- **A claim stays a claim.** When an agent reports its own result, the record says so and gives it little weight, even with references attached. The higher grades are for results the server observed itself, or that arrived from outside the agent. An agent cannot give itself one.
+- **Writing takes an identity.** By default, the server refuses a write it cannot tie to a registered agent, so nothing goes on record without an author.
+- **Self-rated drift is not scored.** An agent can report how far it thinks it has drifted. The number is noted, but it does not enter the agent's score.
+
+[Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) says what this does and does not protect against.
+
 ## Ask another model
 
 A different model may catch what yours missed. With `consult`, whichever agent you are using can put a plan, a diff or an assumption in front of another model and get its critique back in the same session.
 
-- **Ask one, or two or three at once.** Codex can check Claude's design, or Claude can check Codex's. Each model answers separately and nothing blends the answers, so you see where they disagree.
+- **Ask one, or two or three at once.** Any connected agent can put a design in front of a different model, through Claude, Codex, Antigravity, or a local model. Each model answers separately and nothing blends the answers, so you see where they disagree.
 - **Private by default.** Questions go to a model you run yourself unless the agent explicitly allows an outside one.
 - **Uses what you already have.** A local model, or your existing Claude, Codex and Antigravity plans (calls count toward their limits).
 
@@ -56,6 +66,20 @@ A different model may catch what yours missed. With `consult`, whichever agent y
 ## Install
 
 One command, on macOS or Linux (on Windows, inside WSL). You need [uv](https://docs.astral.sh/uv/getting-started/installation/), which fetches the right Python for you.
+
+Any MCP client, as a local (stdio) server command:
+
+```bash
+uvx unitares
+```
+
+Or register it directly from a supported CLI:
+
+Antigravity CLI:
+
+```bash
+agy mcp add unitares -- uvx unitares
+```
 
 Claude Code:
 
@@ -69,13 +93,7 @@ Codex:
 codex mcp add unitares -- uvx unitares
 ```
 
-Any other MCP client, as a local (stdio) server command:
-
-```bash
-uvx unitares
-```
-
-The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
+The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. The first start also downloads a small search model, about 91 MB, in the background ([how to turn it off](docs/manual/02-install.md)). Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
 Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
 
@@ -85,7 +103,7 @@ The [install guide](docs/manual/02-install.md) covers settings, updates, and run
 
 | You use | Start here |
 |---|---|
-| Claude Code, Codex, Antigravity, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds advisory per-file edit leases for Claude Code and Codex, and for Antigravity |
+| Claude Code, Codex, Antigravity, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds advisory per-file edit leases for Claude Code, Codex, and Antigravity |
 | Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) |
 | Any other MCP client | [MCP setup](docs/integration/MCP_CLIENTS.md) |
 | Your own Python agent | [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) |

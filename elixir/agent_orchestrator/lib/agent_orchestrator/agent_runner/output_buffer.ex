@@ -152,6 +152,7 @@ defmodule AgentOrchestrator.AgentRunner.OutputBuffer do
       presence: state.presence,
       lineage: state.lineage,
       profile: state.profile,
+      write_capable: state.write_capable,
       exit_status: state.exit_status,
       running: state.exit_status == nil
     }

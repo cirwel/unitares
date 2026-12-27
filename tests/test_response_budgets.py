@@ -19,11 +19,14 @@ start_session budgets per mint class, measured on the real handler
 which adds 49 B to every class: 21 characters in the id and its base64
 share of the continuity token, so each base budget rose by 50 B; re-measured
 2026-10-17 after next_action gained the ~94 B note that a fresh mint's tier
-describes the minting call only, so each base budget rose by 100 B):
+describes the minting call only, so each base budget rose by 100 B;
+re-measured 2026-12-22 after the continuity token sealed its session id
+(esid, AES-GCM nonce and tag), which lengthens the token from 281 to 350
+characters, so each base budget rose by 70 B):
 
-- anonymous, thread position 1: 1,295 B against 1,350.
+- anonymous, thread position 1: 1,364 B against 1,420.
 - sibling_locus (a fresh uuid on a thread earlier process-instances
-  occupied): 1,573 B against 1,700. It adds predecessor_uuid,
+  occupied): 1,642 B against 1,770. It adds predecessor_uuid,
   episode_fork_kind and the ~210 B sentence saying co-location does not
   establish lineage. That sentence is kept, not trimmed to fit: it is what
   stops the earlier node's uuid being read as this process's parent.
@@ -32,8 +35,8 @@ describes the minting call only, so each base budget rose by 100 B):
   (the status plus a short detail: what it costs, that this identity cannot
   gain the tags, and the roster -> restart -> fresh-mint fix) and 70-81 B for
   the other statuses; a written bootstrap ack is
-  224 B. Named at position 1: 1,577 B against 1,650; named sibling_locus:
-  1,855 B against 2,000.
+  224 B. Named at position 1: 1,646 B against 1,720; named sibling_locus:
+  1,924 B against 2,070.
 """
 
 from __future__ import annotations
@@ -59,8 +62,8 @@ if str(SDK_SRC) not in sys.path:
 from unitares_sdk._checkin_fields import resolve_checkin_fields  # noqa: E402
 
 # start_session, per mint class; see the module docstring.
-START_SESSION_BUDGET = 1_350
-START_SESSION_SIBLING_BUDGET = 1_700
+START_SESSION_BUDGET = 1_420
+START_SESSION_SIBLING_BUDGET = 1_770
 START_SESSION_NOTICE_ALLOWANCE = 300
 # Raised from 900 in #2448: the margin now carries its scope (~75 B), which
 # is the cost of an honest "comfortable" on the normal live decision.

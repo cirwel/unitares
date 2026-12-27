@@ -171,6 +171,25 @@ class ResidentRegistrationRefused(GovernanceError):
     server, then bootstrap again."""
 
 
+class AgentArchivedError(GovernanceError):
+    """Raised when the server says the agent this anchor names is archived.
+
+    ``identity(resume=true, client_session_id=...)`` answers an archived agent
+    with ``archived: true`` and does not resume it. Falling back to the
+    agent_uuid path would either hide that answer behind a token refusal or,
+    from a stale in-memory monitor, resume an agent the server just called
+    archived. So the SDK stops here instead.
+
+    Fix: unarchive the agent on the server if it should keep running, or
+    bootstrap a new identity deliberately (UNITARES_FIRST_RUN=1)."""
+
+    def __init__(self, agent_uuid: str | None):
+        self.agent_uuid = agent_uuid
+        super().__init__(
+            f"agent {agent_uuid or '?'} is archived on the server; identity() did not resume it"
+        )
+
+
 class IdentityBootstrapRefused(GovernanceError):
     """Raised when a resident agent's anchor is missing and the agent was
     configured with refuse_fresh_onboard=True (the default for Vigil,

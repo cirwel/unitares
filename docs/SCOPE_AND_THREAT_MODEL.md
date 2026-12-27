@@ -48,7 +48,9 @@ once `behavioral.confidence >= 0.3`, and self-relative scoring starts at check-i
 28 against a 30-read baseline target (later if intermediate check-ins carry no
 reading; `1–2`, `3–24`, and `25` when `UNITARES_HOLD_UNREAD_AXES=0`). Absolute
 safety floors apply in every stage **for scored dimensions** — under `HU1`, an
-unscored dimension (never read, or no reading in the last 10 check-ins) trips no
+unscored dimension (never read, or no reading in the last 10 check-ins — or 40
+passive `substrate_interpretation`/`substrate_observation` ticks when
+`UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1=1`) trips no
 safety floor. An agent doing dozens of units of work — over an hour or a week —
 reaches self-relative scoring; one that does three and exits does not.
 
@@ -97,7 +99,9 @@ unread axes are held (`UNITARES_HOLD_UNREAD_AXES=1`), check-ins that carry no
 sensor-observed base input leave every behavioral axis unread (`E`/`S` receive
 no `complexity_divergence`, no `>= 3` non-echo outcomes exist for `E`/`I`, and no
 recent admissible per-agent calibration exists for `I`/`S`; similarly if every
-previously read axis goes stale after 10 check-ins without a reading). Note that
+previously read axis goes stale after 10 check-ins without a reading, or after
+40 passive `substrate_interpretation`/`substrate_observation` ticks when
+`UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1=1`). Note that
 omitting `complexity` on repeated authored check-ins does *not* by itself leave
 axes unread: the MCP handler coerces missing or `None` `complexity` to `0.5`
 so `ContinuityLayer.process_update()` measures `|derived_complexity - 0.5|`
@@ -105,8 +109,10 @@ so `ContinuityLayer.process_update()` measures `|derived_complexity - 0.5|`
 `0.2` initially and derived rate-of-change divergence thereafter), so `E` and
 `S` still record readings and reach confidence `0.3` (`behavioral_assessment`)
 at check-in 6 unless `should_exclude_template_divergence` excludes
-`complexity_divergence` on degenerate automatic/rollup check-ins (when both
-`continuity_degenerate` and `is_automatic_or_rollup_checkin` hold) or the
+`complexity_divergence` on automatic/rollup check-ins (when both
+`continuity_degenerate` and `is_automatic_or_rollup_checkin` hold by default, or
+unconditionally across `is_automatic_or_rollup_checkin` when
+`UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1=1`) or the
 caller bypasses continuity metrics.
 When all axes remain unread (or go stale), check-ins 1–5 are decided by the Φ
 cold-start prior; from check-in 6 onward, rather than letting the Φ prior decide
@@ -353,7 +359,13 @@ surface, so it is the place a motivated attacker would aim. It is **off by defau
 a fail-closed boot guard blocks commit-without-dispatch), and when an operator enables
 it every effect is gated by strong-tier identity re-certification, a per-effect
 governance veto (`POST /v1/effect-veto`) on every path, a bearer token, loopback
-binding, per-class payload ceilings, and content-hash reversibility. Under the
+binding, per-class payload ceilings, content-hash reversibility, and for
+`file_write` a list of allowed directories
+(`UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`) that is empty until the operator
+fills it. That list limits `file_write` only, and a listed directory should
+hold data, never code, hooks, service definitions or credentials: a write
+into any of those is still host execution. `agent_spawn` is limited
+separately, by launch profiles. Under the
 default `observe` posture the veto refuses on identity tier, lifecycle status,
 effect binding and a pause action; a stored `high-risk` verdict is returned as
 advice (`verdict_advisory`) and refuses only under `enforce`, because before

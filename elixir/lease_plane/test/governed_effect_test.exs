@@ -307,6 +307,67 @@ defmodule UnitaresLeasePlane.GovernedEffectTest do
     end
   end
 
+  describe "file_write execute outside the allowed roots" do
+    setup do
+      previous = Application.get_env(:lease_plane, :file_write_allowed_roots)
+      on_exit(fn -> restore(:file_write_allowed_roots, previous) end)
+      :ok
+    end
+
+    defp roots_body(path, surface, key) do
+      base(%{
+        "idempotency_key" => key,
+        "custody_mode" => "execute",
+        "surface" => surface,
+        "required_leases" => [%{"surface" => surface, "ttl_s" => 300}],
+        "payload" => %{"path" => path, "content" => "kept\n"},
+        "proposer" => %{"agent_uuid" => "00000000-0000-0000-0000-0000000000ab"}
+      })
+    end
+
+    test "agreeing surface, lease and path are refused by name, not as a mismatch" do
+      path =
+        Path.join(System.tmp_dir!(), "unitares-ge-roots-#{System.unique_integer([:positive])}")
+
+      surface = "file://#{path}"
+      on_exit(fn -> LeaseTestHelpers.cleanup_surface(canonical(surface)) end)
+      set_file_write_flags(true)
+      Application.put_env(:lease_plane, :file_write_allowed_roots, [])
+
+      assert {:error, :path_outside_allowed_roots} =
+               GovernedEffect.handle(roots_body(path, surface, tracked_key()))
+
+      refute File.exists?(path)
+      assert lease_rows(surface) == []
+    end
+
+    test "a retry of a committed write still returns its record after the roots are narrowed" do
+      path =
+        Path.join(System.tmp_dir!(), "unitares-ge-roots-#{System.unique_integer([:positive])}")
+
+      surface = "file://#{path}"
+
+      on_exit(fn ->
+        File.rm(path)
+        LeaseTestHelpers.cleanup_surface(canonical(surface))
+      end)
+
+      set_file_write_flags(true)
+      key = tracked_key()
+
+      assert {:ok, first} = GovernedEffect.handle(roots_body(path, surface, key))
+      assert File.read!(path) == "kept\n"
+
+      Application.put_env(:lease_plane, :file_write_allowed_roots, [])
+
+      assert {:ok, again} = GovernedEffect.handle(roots_body(path, surface, key))
+      assert again.effect_id == first.effect_id
+
+      assert {:error, :path_outside_allowed_roots} =
+               GovernedEffect.handle(roots_body(path, surface, tracked_key()))
+    end
+  end
+
   describe "record_only result" do
     test "no leases → recorded, uuid effect_id, empty observations, no pending custody" do
       assert {:ok, body} = GovernedEffect.handle(tracked_base())
@@ -1256,7 +1317,10 @@ defmodule UnitaresLeasePlane.GovernedEffectTest do
 
     test "a same-key retry after a pre-admission request crash acquires fresh custody and commits (#2620)" do
       path =
-        Path.join(System.tmp_dir!(), "unitares-ge-crash2620-#{System.unique_integer([:positive])}")
+        Path.join(
+          System.tmp_dir!(),
+          "unitares-ge-crash2620-#{System.unique_integer([:positive])}"
+        )
 
       surface = "file://#{path}"
       proposer = "00000000-0000-0000-0000-0000000000b1"
@@ -1650,7 +1714,9 @@ defmodule UnitaresLeasePlane.GovernedEffectTest do
   end
 
   defp wait_until_released(surface, attempts \\ 200)
-  defp wait_until_released(_surface, 0), do: flunk("pre-admission lease was not released after crash")
+
+  defp wait_until_released(_surface, 0),
+    do: flunk("pre-admission lease was not released after crash")
 
   defp wait_until_released(surface, attempts) do
     case UnitaresLeasePlane.Repo.status(canonical(surface)) do

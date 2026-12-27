@@ -38,6 +38,9 @@ class UpdateContext:
     # True when the server clamped the caller's confidence (weak identity), so
     # the value recorded is no longer the caller's own claim.
     confidence_dampened: bool = False
+    # True when a relay filled the confidence in for a caller that stated none
+    # (the gateway's default). Read from the relay's marker, not from the trace.
+    confidence_defaulted: bool = False
     # This check-in's confidence as the caller sent it, with where it came
     # from (src/stated_confidence.py), and the trace built from it. Display
     # only: nothing that computes state, risk or a verdict reads either.
@@ -87,8 +90,9 @@ class UpdateContext:
     # Operator selection (UNITARES_CHECKIN_ASSESSOR), captured once per
     # check-in by the workflow; never read from the request.
     checkin_assessor: str = "eisv"
-    # Process-local prediction id the no-assessor path mints for a stated
-    # confidence, linked to the accepted checkpoint.
+    # Tactical prediction id the no-assessor path mints for a stated
+    # confidence, persisted to core.tactical_predictions and linked to the
+    # accepted checkpoint.
     checkpoint_prediction_id: str | None = None
 
     # ── Response accumulator (Phase 6) ─────────────────────────────

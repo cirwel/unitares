@@ -8,6 +8,11 @@
 # override via AGENT_ORCHESTRATOR_HTTP_PORT or the :agent_orchestrator runtime
 # config (see application.ex / config.exs).
 #
+# AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN, from the same file, is optional: set,
+# a launch profile marked write_capable starts only for a request presenting
+# it; unset, the shared bearer starts every profile. It must differ from the
+# shared bearer (docs/operations/agent-orchestrator-build-lane.md).
+#
 # Manual invocation: `./elixir/agent_orchestrator/scripts/start.sh`
 #
 # Fail-closed posture: if secrets.env is missing or the bearer is unset, the

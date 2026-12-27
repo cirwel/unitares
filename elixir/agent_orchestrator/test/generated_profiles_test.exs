@@ -185,6 +185,11 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       assert profile.lease == false
     end
 
+    # The lanes whose agent may change files carry the attribute; the
+    # orchestrator reads it, so the expected set is stated here, not there.
+    assert for({name, %{write_capable: true}} <- profiles, do: name) |> Enum.sort() ==
+             Enum.sort([@build | @adopt])
+
     for {name, profile} <- profiles, not String.starts_with?(name, "dialectic.") do
       assert profile.lineage == if(name == @build, do: "caller", else: "none")
       assert profile.env.secrets == %{}
@@ -558,7 +563,7 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       assert echoed["result"] == prompt
 
       assert echoed["argv"] ==
-               ~w(--safe-mode -p --tools) ++
+               ~w(--safe-mode -p --restricted --tools) ++
                  ["", "--no-session-persistence", "--output-format", "json"] ++
                  ~w(--model claude-opus-5-5)
 

@@ -34,6 +34,9 @@ class IdentityResult(_GovModel):
     client_session_id: str
     uuid: str
     continuity_token: str | None = None
+    # Set when the session maps to an archived agent, which identity() does
+    # not resume (it answers with a warning and resumed=False).
+    archived: bool | None = None
     resolution_source: str | None = Field(
         default=None,
         validation_alias=AliasChoices("resolution_source", "session_resolution_source"),
@@ -276,7 +279,7 @@ class ConsultResult(_GovModel):
     governed verdict. A refusal raises GovernanceToolRefused in call_tool and
     never reaches this model.
 
-    A council (``host_ids``) has no top-level ``advice``: each host's answer,
+    A consult of several models (``host_ids``) has no top-level ``advice``: each host's answer,
     consultation id and record are in ``members``, and ``answered`` of
     ``asked`` hosts replied (``status`` partial when some did not).
     """

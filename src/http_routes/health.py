@@ -109,6 +109,7 @@ async def http_health(request):
         "endpoints": {
             "list_tools": "GET /v1/tools",
             "call_tool": "POST /v1/tools/call",
+            "check_file_claims": "POST /v1/file-claims/check",
             "health": "GET /health",
             "metrics": "GET /metrics",
             "dashboard": "GET /dashboard"

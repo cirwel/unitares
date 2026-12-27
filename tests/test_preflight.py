@@ -498,6 +498,27 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     assert "Pre-push refused: pushed ref refs/heads/feat" in non_head_run.stderr
     assert "differs from checked-out HEAD" in non_head_run.stderr
 
+    # (a2) A recovery snapshot of a non-HEAD commit has no delivery to validate, even
+    #      while the tree is dirty. The exemption is the exact namespace on the REMOTE
+    #      ref, and a branch pushed beside a snapshot is still refused.
+    snapshot = f"{doc_sha} {doc_sha} refs/wip-backup/v2/worktrees/{setup_sha} {'0' * 40}\n"
+    branch = f"refs/heads/feat {doc_sha} refs/heads/feat {setup_sha}\n"
+    (repo / "docs" / "FLAGS.md").write_text("# Unfinished edit\n")
+    for stdin, expected in [
+        (snapshot, 0),
+        (snapshot.replace("/worktrees/", "/branches/"), 0),
+        (snapshot + branch, 1),
+        (branch + snapshot, 1),
+        (snapshot.replace("refs/wip-backup/v2/worktrees/", "refs/heads/"), 1),
+        (snapshot.replace("/worktrees/", "/other/"), 1),
+        (f"refs/wip-backup/v2/worktrees/{setup_sha} {doc_sha} refs/heads/feat {setup_sha}\n", 1),
+    ]:
+        run = subprocess.run(
+            ["bash", str(pp_local)], cwd=repo, env=env, input=stdin, text=True, capture_output=True
+        )
+        assert run.returncode == expected, (stdin, run.stderr + run.stdout)
+    _git(repo, "checkout", "-q", "--", "docs/FLAGS.md")
+
     # (b) Unstaged edit on docs/FLAGS.md (outside diff doc_sha..code_sha)
     (repo / "docs" / "FLAGS.md").write_text("# Unstaged edit\n")
     unstaged_run = subprocess.run(
@@ -540,6 +561,15 @@ def test_install_git_hooks_and_pre_push_fast_exits_and_dirty_tree_guard(temp_git
     )
     assert clean_run.returncode == 0, clean_run.stderr + clean_run.stdout
     assert "Running smoke tests" in clean_run.stdout
+
+    # (e) A snapshot beside a valid branch is left out of what preflight sees, and the
+    #     branch is still checked: the push reaches the smoke tests.
+    for stdin in (snapshot + code_stdin, code_stdin + snapshot):
+        mixed_run = subprocess.run(
+            ["bash", str(pp_local)], cwd=repo, env=env, input=stdin, text=True, capture_output=True
+        )
+        assert mixed_run.returncode == 0, mixed_run.stderr + mixed_run.stdout
+        assert "Running smoke tests" in mixed_run.stdout
 
     # 5) Annotated tags (whose <lsha> is a tag object, not a commit object):
     #    (a) annotated tag on HEAD passes both preflight.py --stdin-pre-push and pre-push-local.sh!

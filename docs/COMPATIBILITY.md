@@ -38,6 +38,13 @@ would remove them.
 
 ## Compatibility policy
 
+- Interface contract 3.7.0 makes a security exception for diagnostic reads.
+  As with the REST credential changes shipped with 2.5.0, a minor release
+  tightens access while preserving negotiation for existing clients.
+  `unitares-resident` accepts interface majors through 3. Without proof,
+  callers now get summaries from `health_check` and `admin(action="server_info")`,
+  no caller identity from `admin(action="connections")` and a refusal from
+  `detect_stuck_agents`. Pass a valid `client_session_id` for details.
 - v5.2.0 keeps interface contract 3.3.0, adds no server database migrations
   and keeps Python support. A new `uvx unitares` install now starts with
   check-in scores on, so a check-in returns a policy action and risk fields
@@ -263,7 +270,7 @@ would remove them.
   and injected its action (`list_agents`, `observe_agent`,
   `request_dialectic_review`, `store_knowledge_graph`, `check_calibration`,
   `get_system_history`, `get_connection_status`, and 30 more; the full list and
-  replacements are in the [changelog entry](CHANGELOG.md)); each now returns
+  replacements are in the [changelog entry](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md#320---2026-10-04)); each now returns
   `tool_not_found_error`, and the same router call with that action replaces it
   (#2593). The eight advertised workflow aliases and `get_server_info` remain,
   and the advertised surface digest is unchanged. These names were not
@@ -292,7 +299,7 @@ would remove them.
   unadvertised aliases that only redirected a guessed or pre-consolidation
   name to one that keeps its own (`status`, `start`, `checkin`, `hello`,
   `get_agent_api_key`, and 20 more; the full list and replacements are in the
-  [changelog entry](CHANGELOG.md)); each now returns `tool_not_found_error`
+  [changelog entry](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md#310---2026-09-28)); each now returns `tool_not_found_error`
   (#2576). The eight advertised workflow aliases, the complete catalog, and
   the interface contract's advertised surface digest are unchanged. The HTTP
   adjudication surface (`/v1/sentinel/adjudication-queue`, `/adjudicate`,

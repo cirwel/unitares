@@ -73,6 +73,7 @@ def compute_agent_signature(
             get_context_client_hint,
             get_session_proof_origin,
             get_session_resolution_source,
+            is_agent_id_middleware_injected,
         )
         from ..shared import get_mcp_server
         from src.services.identity_payloads import build_identity_signature_payload
@@ -80,10 +81,18 @@ def compute_agent_signature(
 
         context_bound_id = get_context_agent_id()
         proof_origin = get_session_proof_origin()
+        raw_arg_agent_id = (arguments or {}).get("agent_id")
+        caller_supplied_agent_id = (
+            bool(raw_arg_agent_id)
+            and not is_agent_id_middleware_injected()
+            and (
+                not context_bound_id
+                or str(raw_arg_agent_id) == str(context_bound_id)
+            )
+        )
         has_explicit_identity = bool(
             agent_id
-            or (arguments or {}).get("agent_id")
-            or (arguments or {}).get("_agent_uuid")
+            or caller_supplied_agent_id
         )
         if proof_origin == "server_inferred" and not has_explicit_identity:
             return {"uuid": None}
@@ -295,12 +304,13 @@ def require_agent_id(arguments: Dict[str, Any]) -> Tuple[str, Optional[TextConte
     # FALLBACK 1: Check session-bound identity
     if not agent_id:
         try:
-            from ..context import get_context_agent_id
+            from ..context import get_context_agent_id, mark_agent_id_middleware_injected
             bound_id = get_context_agent_id()
             if bound_id:
                 agent_id = bound_id
                 logger.debug("Using session-bound identity UUID")
                 arguments["agent_id"] = agent_id
+                mark_agent_id_middleware_injected(True)
         except Exception as e:
             logger.debug(
                 "Could not retrieve session-bound identity: %s",
@@ -614,14 +624,14 @@ def require_registered_agent(arguments: Dict[str, Any]) -> Tuple[str, Optional[T
         return None, error_response(
             f"Could not verify agent registration: {str(e)}",
             recovery={
-                "action": "System error checking agent registration. Try start_session() or health_check() first.",
+                "action": "Check server health before retrying registration.",
                 "related_tools": ["onboard", "health_check", "identity"],
                 "workflow": [
-                    "1. Call health_check() to verify system is healthy",
-                    "2. Call start_session() to create your identity",
+                    "1. If you have a session, call health_check(client_session_id=...)",
+                    "2. Only if you need a new identity, call start_session(force_new=true)",
                     "3. Save client_session_id and include it in future calls"
                 ],
-                "note": "Identity auto-creates on first tool call. Use start_session() for the best first-time experience."
+                "note": "Without a session, health_check() returns only the public summary."
             }
         )
 

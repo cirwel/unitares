@@ -55,6 +55,7 @@ from .session import (
     create_continuity_token,
     resolve_continuity_token,
     extract_token_agent_uuid,
+    proven_token_agent_uuid,
     extract_token_iat,
     normalize_client_session_id,
     normalize_client_session_id_argument,
@@ -711,7 +712,8 @@ async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -
     from .stable_session import classify as _csid_kind, verifies_for as _csid_verifies
 
     own_session_key = make_client_session_id(agent_uuid)
-    if not session_key or session_key == own_session_key:
+    from .session import oauth_bare_key_disallowed
+    if not session_key or session_key == own_session_key or oauth_bare_key_disallowed(session_key):
         return own_session_key
 
     sk_entry = _session_identities.get(session_key)
@@ -745,8 +747,13 @@ async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -
     try:
         db = get_db()
         if db is not None:
+            from .resolution import _pg_session_is_resumable
             pg_sess = await db.get_session(session_key)
-            pg_owner = getattr(pg_sess, "agent_id", None) if pg_sess else None
+            pg_owner = (
+                getattr(pg_sess, "agent_id", None)
+                if _pg_session_is_resumable(pg_sess)
+                else None
+            )
             if pg_owner and pg_owner != agent_uuid:
                 sk_pg_conflict = True
     except Exception:
@@ -985,8 +992,10 @@ def _observe_path0_token_accept(
 ) -> Optional[Dict[str, Any]]:
     """Record and surface the age of the token that proved a PATH 0 resume.
 
-    Observation only: acceptance is unchanged, and an expired-but-signed token
-    still proves ownership here (PR #42). Returns the caller-facing
+    Observation only: it never changes acceptance. Whether an expired-but-signed
+    token still proves ownership here is decided by ``proven_token_agent_uuid``
+    (accepted and logged under ``UNITARES_EXPIRED_TOKENS=log``, refused under
+    ``refuse``). Returns the caller-facing
     ``continuity_token_freshness`` block, or None when no token proved
     ownership (substrate attestation, or no token at all).
     """
@@ -1057,7 +1066,9 @@ async def _try_resume_by_agent_uuid_direct(
     # whose `aid` claim matches the requested UUID.
     _partc_token_aid = None
     if arguments.get("continuity_token"):
-        _partc_token_aid = extract_token_agent_uuid(str(arguments["continuity_token"]))
+        _partc_token_aid = proven_token_agent_uuid(
+            str(arguments["continuity_token"]), route="path0_handler"
+        )
     _partc_owned = _partc_token_aid == _direct_uuid
 
     # S19 substrate-attestation gate (PR3e): when the resume request arrives
@@ -1138,7 +1149,31 @@ async def _try_resume_by_agent_uuid_direct(
     if not _partc_owned:
         from config.governance_config import identity_strict_mode
         _partc_mode = identity_strict_mode()
+        from .session import (
+            EXPIRED_TOKEN_REFUSAL_HINT,
+            EXPIRED_TOKEN_REFUSAL_MESSAGE,
+            EXPIRED_TOKEN_REFUSAL_REASON,
+            token_expired_for_agent,
+        )
+        _expired_own_token = token_expired_for_agent(
+            arguments.get("continuity_token"), _direct_uuid,
+        )
         if _partc_mode == "strict":
+            if _expired_own_token:
+                # The token is this agent's and verifies, but it has expired
+                # and UNITARES_EXPIRED_TOKENS=refuse. A new token comes from
+                # resuming by the saved client_session_id, not from the
+                # anchor's old token. This is the agent's own stale proof,
+                # not a hijack attempt, so no identity_hijack_suspected event
+                # (the middleware's expired-own-token branch does the same).
+                return error_response(
+                    EXPIRED_TOKEN_REFUSAL_MESSAGE,
+                    recovery={
+                        "reason": EXPIRED_TOKEN_REFUSAL_REASON,
+                        "agent_uuid": _direct_uuid,
+                        "hint": EXPIRED_TOKEN_REFUSAL_HINT,
+                    },
+                )
             await _emit_identity_hijack_event(_direct_uuid, "strict", _partc_token_aid)
             return error_response(
                 (
@@ -1154,6 +1189,15 @@ async def _try_resume_by_agent_uuid_direct(
                         "anchor file and pass it on every identity() call."
                     ),
                 },
+            )
+        elif _partc_mode == "log" and _expired_own_token:
+            # The caller's own token, expired under refuse mode: stale proof,
+            # not a hijack attempt, so no hijack broadcast.
+            logger.warning(
+                "[IDENTITY_STRICT] Would reject PATH 0: agent_uuid=%s... presented "
+                "an expired continuity_token. Resume by the saved client_session_id "
+                "to get a fresh one.",
+                _direct_uuid[:8],
             )
         elif _partc_mode == "log":
             logger.warning(
@@ -1208,6 +1252,11 @@ async def _try_resume_by_agent_uuid_direct(
                 )
                 if _freshness is not None:
                     payload["continuity_token_freshness"] = _freshness
+            if _partc_owned and isinstance(base_session_key, str) and base_session_key.startswith("oauth:"):
+                from .session import oauth_bare_key_disallowed
+                if not oauth_bare_key_disallowed(base_session_key):
+                    from .persistence import schedule_attested_bind_fingerprint_refresh
+                    schedule_attested_bind_fingerprint_refresh(base_session_key, _direct_uuid)
             return _identity_success_for_request(arguments, payload, agent_uuid=_direct_uuid)
     except Exception:
         # Any fast-path failure falls through to the DB-backed slow path.
@@ -1236,9 +1285,27 @@ async def _try_resume_by_agent_uuid_direct(
     # owns the agent: a bare UUID claim (allowed outside strict mode) must not
     # leave the caller's key resolving to the agent on later calls.
     from .credential_issuance import credentials_issuable as _issuable
+    from .session import oauth_bare_key_disallowed
 
-    if _issuable(_direct_uuid)[0]:
+    _is_oauth_path0_key = isinstance(base_session_key, str) and base_session_key.startswith("oauth:")
+    if (
+        _issuable(_direct_uuid)[0]
+        and not oauth_bare_key_disallowed(base_session_key)
+        and (not _is_oauth_path0_key or _partc_owned)
+    ):
         await _cache_session(base_session_key, _direct_uuid, display_agent_id=agent_id)
+        if _is_oauth_path0_key:
+            try:
+                from .session import attach_oauth_bind_ip_ua, maybe_refresh_oauth_bind_ip_ua
+                _path0_db = get_db()
+                _path0_ident = await _path0_db.get_identity(_direct_uuid)
+                if _path0_ident:
+                    _path0_info = attach_oauth_bind_ip_ua(base_session_key, {})
+                    await maybe_refresh_oauth_bind_ip_ua(
+                        _path0_db, base_session_key, _path0_ident.identity_id, _path0_info
+                    )
+            except Exception:
+                pass
     try:
         from ..context import update_context_agent_id, set_session_resolution_source
         update_context_agent_id(_direct_uuid)
@@ -1429,6 +1496,26 @@ async def _try_resume_by_session_key(
     return _identity_success_for_request(arguments, payload, agent_uuid=agent_uuid), existing_identity
 
 
+def _has_valid_header_session(signals: Any) -> bool:
+    """True when the request carries a non-inferred X-Session-ID or Mcp-Session-Id.
+
+    Mirrors ``derive_session_key``, which ignores inferred shapes (``oauth:*``,
+    IP:UA fingerprints, ``ua:*``, ``stdio:*``) in ``X-Session-ID`` so a spoofed
+    header cannot elevate a ``server_inferred`` sibling pin into caller header
+    proof.
+    """
+    from .credential_issuance import is_inferred_session_key
+    from ..context import get_mcp_session_id
+
+    x_sid = getattr(signals, "x_session_id", None) if signals else None
+    if isinstance(x_sid, str) and x_sid.strip() and not is_inferred_session_key(x_sid.strip()):
+        return True
+    mcp_sid = (getattr(signals, "mcp_session_id", None) if signals else None) or get_mcp_session_id()
+    if isinstance(mcp_sid, str) and mcp_sid.strip() and not is_inferred_session_key(mcp_sid.strip()):
+        return True
+    return False
+
+
 @mcp_tool("identity", timeout=10.0, requires_identity="pre_onboard")
 async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
@@ -1463,14 +1550,10 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
 
     from ..context import (
         get_session_signals,
-        get_mcp_session_id,
         get_session_proof_origin,
     )
     signals = get_session_signals()
-    _has_header_session = bool(
-        (signals and (signals.x_session_id or signals.mcp_session_id))
-        or get_mcp_session_id()
-    )
+    _has_header_session = _has_valid_header_session(signals)
     _proof_origin = get_session_proof_origin()
 
     # S13 v2-ontology gate: arg-less identity() from a fresh process-instance
@@ -1483,15 +1566,35 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # Mcp-Session-Id) can still resume and rename its bound agent through STEP 1.
     # Middleware-injected `agent_id` from a server_inferred sticky/fingerprint
     # binding does not count unless accompanied by an explicit header session.
+    from .credential_issuance import is_inferred_session_key
+
+    _raw_csid = arguments.get("client_session_id")
+    _usable_csid_proof = bool(
+        isinstance(_raw_csid, str)
+        and _raw_csid.strip()
+        and not is_inferred_session_key(_raw_csid.strip())
+    )
+    _mw_res = arguments.get("_middleware_identity_result")
+    _mw_bound_uuid = (
+        _mw_res.get("agent_uuid")
+        if isinstance(_mw_res, dict)
+        and not _mw_res.get("resume_failed")
+        and not _mw_res.get("created")
+        else None
+    )
     _has_proof_signal = bool(
         arguments.get("continuity_token")
-        or arguments.get("client_session_id")
+        or _usable_csid_proof
         or arguments.get("agent_uuid")
         or (
             arguments.get("agent_id")
             and (_proof_origin != "server_inferred" or _has_header_session)
         )
-        or (arguments.get("name") and _has_header_session)
+        or (
+            _mw_bound_uuid
+            and (_proof_origin == "caller_asserted" or _has_header_session)
+        )
+        or (_has_header_session and bool(arguments.get("name")))
     )
     # Coerced once, before the S13 default and like handle_identity_v2's
     # resolver call, so a string "false" is treated exactly as False here,
@@ -1539,7 +1642,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # If session bindings expired, this allows rebinding without forking.
     _token_agent_uuid = None
     if _id_caller_token:
-        _token_agent_uuid = extract_token_agent_uuid(_id_caller_token)
+        _token_agent_uuid = proven_token_agent_uuid(_id_caller_token, route="identity_handler")
 
     # STEP 1: Check for existing identity under BASE key first (unless force_new).
     session_key = base_session_key
@@ -1839,17 +1942,24 @@ async def _perform_session_bind(
             await db.init()
         identity_record = await db.get_identity(agent_uuid)
         if identity_record:
-            client_info = {"agent_uuid": agent_uuid, "bound_via": source}
+            from .session import attach_oauth_bind_ip_ua, maybe_refresh_oauth_bind_ip_ua
+            client_info = attach_oauth_bind_ip_ua(
+                session_key, {"agent_uuid": agent_uuid, "bound_via": source}
+            )
             if display_agent_id and display_agent_id != agent_uuid:
                 client_info["public_agent_id"] = display_agent_id
                 client_info["agent_id"] = display_agent_id
-            await db.create_session(
+            _bind_created = await db.create_session(
                 session_id=session_key,
                 identity_id=identity_record.identity_id,
                 expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
                 client_type="mcp",
                 client_info=client_info,
             )
+            if not _bind_created:
+                await maybe_refresh_oauth_bind_ip_ua(
+                    db, session_key, identity_record.identity_id, client_info
+                )
             bound_info["postgres"] = True
     except Exception as e:
         logger.debug(f"[{source}] PostgreSQL session binding failed (non-fatal): {e}")
@@ -2327,16 +2437,49 @@ def _s13_freshness_gate(arguments: Dict[str, Any]):
     bare call; otherwise may set ``arguments["force_new"] = True`` in place
     and returns None.
     """
+    from .credential_issuance import is_inferred_session_key
+
+    _raw_csid = arguments.get("client_session_id")
+    _non_inferred_csid = bool(
+        isinstance(_raw_csid, str)
+        and _raw_csid.strip()
+        and not is_inferred_session_key(_raw_csid.strip())
+    )
     try:
         from ..context import get_csid_transport_injected
         _client_session_id_caller_asserted = (
-            bool(arguments.get("client_session_id"))
+            _non_inferred_csid
             and not get_csid_transport_injected()
         )
     except Exception:
         # Backward-compatible fallback: if the context side channel is
         # unavailable, preserve the legacy caller-supplied interpretation.
-        _client_session_id_caller_asserted = bool(arguments.get("client_session_id"))
+        _client_session_id_caller_asserted = _non_inferred_csid
+
+    _mw_res = arguments.get("_middleware_identity_result")
+    _mw_bound_uuid = (
+        _mw_res.get("agent_uuid")
+        if isinstance(_mw_res, dict)
+        and not _mw_res.get("resume_failed")
+        and not _mw_res.get("created")
+        else None
+    )
+    try:
+        from ..context import (
+            get_session_proof_origin,
+            get_session_signals,
+        )
+        _proof_origin = get_session_proof_origin()
+        _signals = get_session_signals()
+        _has_header_session = _has_valid_header_session(_signals)
+    except Exception:
+        _proof_origin = None
+        _has_header_session = False
+
+    _has_transport_bound_session = bool(
+        _mw_bound_uuid
+        and (_proof_origin == "caller_asserted" or _has_header_session)
+    )
 
     _has_proof_signal = bool(
         arguments.get("continuity_token")
@@ -2344,6 +2487,7 @@ def _s13_freshness_gate(arguments: Dict[str, Any]):
         or arguments.get("agent_uuid")
         or arguments.get("agent_id")
         or arguments.get("name")
+        or _has_transport_bound_session
     )
     _force_new_requested = coerce_bool(arguments.get("force_new"), default=False)
     if arguments.get("parent_agent_id") and not _force_new_requested:
@@ -2788,7 +2932,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             token_str=_caller_token_for_resume,
         )
     if _caller_token_for_resume:
-        _token_agent_uuid = extract_token_agent_uuid(_caller_token_for_resume)
+        _token_agent_uuid = proven_token_agent_uuid(_caller_token_for_resume, route="onboard_handler")
 
     middleware_identity = _middleware_identity_for_session(arguments, base_session_key)
 
@@ -2804,7 +2948,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # not proof of identity. Callers who previously relied on
         # `onboard(name=X, resume=true)` must now pass agent_uuid or
         # continuity_token, or accept a fresh identity via force_new=true.
-        if middleware_identity is not None:
+        if middleware_identity is not None and resume:
             existing_identity = middleware_identity
         elif _token_agent_uuid and resume:
             existing_identity = await resolve_session_identity(
@@ -3055,8 +3199,15 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             )
 
             # Persist the identity we got from the persist=False call
+            from .session import oauth_bare_key_disallowed
+            from .shared import make_client_session_id
+            _captured_persist_key = (
+                make_client_session_id(agent_uuid)
+                if oauth_bare_key_disallowed(session_key)
+                else session_key
+            )
             newly_persisted = await ensure_agent_persisted(
-                agent_uuid, session_key,
+                agent_uuid, _captured_persist_key,
                 parent_agent_id=_parent_agent_id,
                 spawn_reason=_spawn_reason,
                 thread_id=_thread_id,
@@ -3078,9 +3229,10 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 schedule_fail_soft=False,
             )
 
-            # Cache with the adjusted session_key (may include model suffix)
+            # Cache with the adjusted session_key (may include model suffix),
+            # never binding bare oauth:<client_id> under strict identity.
             await _cache_session(
-                session_key,
+                _captured_persist_key,
                 agent_uuid,
                 display_agent_id=agent_id,
                 label=existing_identity.get("label"),
@@ -3394,6 +3546,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         if (
             arguments.get("spawn_reason")
             not in DISPATCHED_CHILD_PIN_NX_SPAWN_REASONS
+            and not str(base_fp or "").startswith("oauth:")
         ):
             from .session import set_identity_anchor
             await set_identity_anchor(

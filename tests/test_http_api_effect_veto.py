@@ -314,3 +314,113 @@ def test_identity_without_state_keeps_unknown_proposer_semantics():
     body = r.json()
     assert body["vetoed"] is False
     assert body["reason"] == "no_governance_state"
+
+
+# ── audit.events receipts & Invariant 7 token hygiene ─────────────────────────
+
+def test_effect_veto_emits_audit_receipt_and_never_logs_continuity_token(monkeypatch, caplog):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    recorded: list[dict] = []
+
+    async def _capture(entry, raw_hash=None):
+        recorded.append(entry)
+        return True
+
+    tok = _token()
+    grant_like = "gnt.v1.secret-grant-payload.signature"
+    monkeypatch.setattr("src.audit_db.append_audit_event_async", AsyncMock(side_effect=_capture))
+    monkeypatch.setenv("UNITARES_POLICY_ACTUATION", "enforce")
+
+    # 1. Allowed proposer with clean state — words ending in 'sk-' (task-notification) are preserved
+    r_allow = _post(
+        {**_CLEAN, "identity_status": "active", "state_present": True},
+        body={
+            "proposer_agent_uuid": PROPOSER,
+            "proposer_continuity_token": tok,
+            "surface": "file:///repo/docs/task-notification.md",
+            "effect_type": "file_write",
+        },
+    )
+    assert r_allow.status_code == 200 and r_allow.json()["vetoed"] is False
+    assert len(recorded) == 1
+    first = recorded[0]
+    assert first["event_type"] == "effect_veto"
+    assert first["agent_id"] == PROPOSER
+    assert first["details"]["vetoed"] is False
+    assert first["details"]["proposer_id_redacted"] is False
+    assert first["details"]["surface"] == "file:///repo/docs/task-notification.md"
+    assert first["details"]["effect_type"] == "file_write"
+    assert first["details"]["state_present"] is True
+    assert first["details"]["tier"] == "strong"
+    assert tok not in repr(first)
+    from src.http_routes.effects import _safe_audit_proposer_id
+
+    assert _safe_audit_proposer_id("task-dispatcher-1") == "task-dispatcher-1"
+    assert _safe_audit_proposer_id("_sk-ant-api03-secretToken0123456789").startswith("redacted_invalid_id:")
+
+    # 2. Vetoed proposer under enforce + misrouted Bearer/grant tokens in labels are scrubbed
+    r_veto = _post(
+        {"verdict": "high-risk", "action": "approve", "risk_score": 0.91,
+         "identity_status": "active", "state_present": True},
+        body={
+            "proposer_agent_uuid": PROPOSER,
+            "proposer_continuity_token": tok,
+            "surface": f"Bearer {tok}",
+            "effect_type": grant_like,
+        },
+    )
+    assert r_veto.status_code == 200 and r_veto.json()["vetoed"] is True
+    assert len(recorded) == 2
+    second = recorded[1]
+    assert second["details"]["vetoed"] is True
+    assert second["details"]["surface"] is None
+    assert second["details"]["effect_type"] is None
+    assert "verdict=high-risk" in second["details"]["reason"]
+    assert tok not in repr(second) and grant_like not in repr(second)
+
+    # 3. Token / embedded keyed session ID misrouted into proposer_agent_uuid & surface + False return + DB error log hygiene
+    keyed_csid = "session_agent-0616dbdd-5fe-abcdefghijklmnopqrst_old"
+    false_mock = AsyncMock(return_value=False)
+    monkeypatch.setattr("src.audit_db.append_audit_event_async", false_mock)
+    caplog.clear()
+    r_misrouted = _post(
+        row=None,
+        body={"proposer_agent_uuid": tok, "proposer_continuity_token": tok},
+    )
+    assert r_misrouted.status_code == 200 and r_misrouted.json()["vetoed"] is True
+    assert tok not in caplog.text
+    assert "redacted_invalid_id:" in caplog.text
+
+    caplog.clear()
+    r_csid = _post(
+        row=None,
+        body={"proposer_agent_uuid": keyed_csid, "surface": keyed_csid},
+    )
+    assert r_csid.status_code == 200 and r_csid.json()["vetoed"] is True
+    assert keyed_csid not in caplog.text
+    csid_audit_entry = false_mock.await_args_list[-1].args[0]
+    assert csid_audit_entry["details"]["proposer_id_redacted"] is True
+    assert csid_audit_entry["details"]["surface"] is None
+    assert "agent-0616dbdd-5fe-abcdefghijklmnopqrst" not in repr(csid_audit_entry)
+
+    caplog.clear()
+    r_db_err = _post(
+        raise_exc=RuntimeError("db down"),
+        body={"proposer_agent_uuid": tok},
+    )
+    assert r_db_err.status_code == 503
+    assert tok not in caplog.text
+
+    # 4. Hanging audit append times out quickly without turning an allowed effect into 500
+    async def _slow_append(entry, raw_hash=None):
+        await asyncio.sleep(5.0)
+        return True
+
+    monkeypatch.setattr("src.audit_db.append_audit_event_async", _slow_append)
+    t0 = time.monotonic()
+    r_slow = _post({**_CLEAN, "identity_status": "active", "state_present": True})
+    elapsed = time.monotonic() - t0
+    assert r_slow.status_code == 200 and r_slow.json()["vetoed"] is False
+    assert elapsed < 1.5

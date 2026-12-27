@@ -1,0 +1,1 @@
+- **install:** `uvx unitares` now prints a startup notice on interactive terminals instead of sitting silent during first-run database creation, reports the 80-byte PostgreSQL socket cap when `UNITARES_LOCAL_HOME`/`XDG_DATA_HOME` is too long, and logs the specific port or invalid value when the local file-claims listener cannot bind.

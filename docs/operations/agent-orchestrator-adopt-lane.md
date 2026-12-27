@@ -347,7 +347,7 @@ request and its head:
 
 ```sh
 curl -s -X POST http://127.0.0.1:8789/v1/agents \
-  -H "Authorization: Bearer $AGENT_ORCHESTRATOR_BEARER_TOKEN" \
+  -H "Authorization: Bearer ${AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN:-$AGENT_ORCHESTRATOR_BEARER_TOKEN}" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: adopt:<owner>/<repo>#<pr>@<head sha>" \
   -d '{"profile": "adopt.codex",
@@ -356,6 +356,12 @@ curl -s -X POST http://127.0.0.1:8789/v1/agents \
                 "ADOPT_BLOCKER": "behind"},
        "max_runtime_ms": 1800000}'
 ```
+
+The profile is marked `write_capable`, so with
+`AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN` set in the orchestrator the broker
+must present that token, on this request and on the ones that read, list
+or stop the run; without it the shared bearer does all of these, as
+before ([the write token](agent-orchestrator-build-lane.md#the-write-token)).
 
 The orchestrator's bearer is held by the broker and never reaches the child.
 `POST /v1/executions/:id/await` clamps its timeout to 120 s and a finished

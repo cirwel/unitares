@@ -46,6 +46,8 @@ class DelegatedInferenceRequest:
     model: str | None = None
     task_type: str = "reasoning"
     timeout_s: int = DELEGATE_INFERENCE_DEFAULT_TIMEOUT_S
+    # Set by consult only, already checked (consultation._project_refusal).
+    project_dir: str | None = None
 
 
 # Bookkeeping that outlived its call's deadline, held so it is not garbage
@@ -423,6 +425,7 @@ async def run_delegated_inference(
         sandbox="read-only",
         model=request.model,
         deadline=deadline,
+        **({"project_dir": request.project_dir} if request.project_dir else {}),
     )
     adapter_provenance = adapter_result.get("provenance") or {}
     terminal_answer = adapter_provenance.get("terminal_answer")
@@ -588,6 +591,7 @@ async def run_delegated_inference(
         # Why model_used may be None (the CLI did not report one) and any
         # mid-run model switch the host observed; dropped here until 2026-09-26.
         "model_reporting_status": adapter_provenance.get("model_reporting_status"),
+        "model_substitution_status": adapter_provenance.get("model_substitution_status"),
         "model_reroutes": adapter_provenance.get("model_reroutes") or [],
         "model_requested": request.model,
         "task_type": request.task_type,

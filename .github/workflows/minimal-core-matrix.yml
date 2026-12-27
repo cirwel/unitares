@@ -2,21 +2,25 @@ name: Minimal Core Matrix
 
 # Measures which parts of the default stack are actually required, by running
 # the server with each optional part removed and recording what still works.
-# It is a measurement, not a gate: probes record outcomes and the legs pass
-# unless the harness itself breaks. The table lands in the run summary.
+# The probe is a measurement, not a gate: it records outcomes and the table lands
+# in the run summary. The setup loss check after it is a gate: a leg fails when
+# its setup loses an ability that scripts/ci/setup_losses.json does not accept.
 #
 # Configurations (overrides live in .github/minimal-core/, except minimal-core,
 # which is the shipped opt-in profile docker-compose.core.yml):
 #   full                stock docker-compose.yml (the baseline)
 #   no-redis            Redis service off, REDIS_ENABLED=0
-#   no-lease-plane      lease plane off, its bearer empty
+#   no-lease-plane      lease plane off, its bearer empty, reviews written to PostgreSQL
 #   no-age-stock-init   plain pgvector Postgres, stock init script (records how init fails)
-#   no-age              plain pgvector Postgres, init skipping only graph_schema.sql
+#   no-age              plain pgvector Postgres, init skipping only graph_schema.sql,
+#                       findings in the PostgreSQL store
 #   minimal-core        docker-compose.core.yml: server + Postgres (Redis and lease plane off)
 #   minimal-floor       minimal-core on plain pgvector Postgres
 #
 # Built from this checkout, so it measures the code a change would ship.
-# Path-filtered to its own files; run by hand with workflow_dispatch.
+# Path-filtered to its own files and the ones that set a setup apart; run by hand
+# with workflow_dispatch. The `unitares` command, which has neither Redis nor AGE,
+# gets the same check on every pull request (tests.yml, server-package).
 
 on:
   pull_request:
@@ -25,7 +29,14 @@ on:
       - '.github/workflows/minimal-core-matrix.yml'
       - '.github/minimal-core/**'
       - 'docker-compose.core.yml'
+      - 'db/postgres/**'
+      - 'docker-compose.yml'
       - 'scripts/ci/minimal_core_probe.py'
+      - 'scripts/ci/setup_loss*'
+      - 'src/cache/**'
+      - 'src/db/**'
+      - 'src/knowledge_flow.py'
+      - 'src/storage/**'
   workflow_dispatch:
 
 permissions:
@@ -104,6 +115,21 @@ jobs:
           if docker compose -f docker-compose.yml ${{ matrix.files }} ps -a --format '{{.Service}}' | grep -qxE 'lease-plane|redis'; then
             echo "::error::a plain up on the core profile started Redis or the lease plane"; exit 1
           fi
+
+      # Stock init without AGE is there to record how init fails, so it is not held
+      # to anything.
+      - name: Nothing is lost that is not listed
+        if: matrix.config != 'no-age-stock-init'
+        run: |
+          set -euo pipefail
+          compose() { docker compose -f docker-compose.yml ${{ matrix.files }} "$@"; }
+          check() { python3 scripts/ci/setup_loss_check.py --url http://127.0.0.1:8767 --setup "${{ matrix.config }}" --state "$RUNNER_TEMP/setup-loss.json" "$@"; }
+          lost=0
+          check || lost=1
+          compose restart governance-mcp
+          compose up -d --wait --wait-timeout 300
+          check --after-restart || lost=1
+          exit "$lost"
 
       - name: Collect logs
         if: always()
