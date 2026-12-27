@@ -101,6 +101,10 @@ New servers return `checkpoint` when neutral acceptance is known:
   identity is a different scope. Current identity, lifecycle, and cooldown gates
   still apply to retries. A receipt-only replay carries no fresh policy action
   or prediction — do not infer operational permission from its `success: true`.
+- To ask without retrying, send the same key and content with
+  `receipt_only=true`. It records nothing and answers even when a pause or
+  cooldown would refuse the retry. `CHECKPOINT_NOT_FOUND` means not committed
+  yet; a check-in still being handled can be accepted afterwards.
 - Acceptance `status: unconfirmed` may follow a committed record whose
   acknowledgement was lost; without an explicit key, another call can create a
   new record.

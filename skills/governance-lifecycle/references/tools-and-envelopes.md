@@ -74,8 +74,9 @@ callable.
   (`list_inference_hosts`): `effort="standard"` queries a local host, while
   `effort="thorough"` or `host_ids=[...]` (2–3 hosts in parallel) requires
   `privacy="cloud_allowed"` and the opt-in CLI host-adapter extension. Cap at
-  one consult per design decision. A host is given only the brief, never your files
-  or repository: paste the diff, text and source excerpts in. A failure with
+  one consult per design decision. A host is given only the brief: paste the diff,
+  text and source excerpts in. With `project_dir` the Claude and Codex hosts can
+  also read one project the operator listed, but not its git history. A failure with
   `failure.upstream.hint` means the host ran but gave no usable answer, which is
   usually the brief, not an outage; follow `recovery.action`.
 - `dialectic()` — structured review router (`get`, `list`, `quick`, `request`,

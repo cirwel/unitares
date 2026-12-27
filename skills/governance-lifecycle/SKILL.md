@@ -62,14 +62,14 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-12-26
+**Last Updated:** 2026-12-27
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.7.0` on 2026-12-26.
+contract `3.9.0` on 2026-12-27.
 
-This minor security exception follows 2.5.0 to preserve 3.x negotiation.
+The minor security exception in 3.7.0 follows 2.5.0 to preserve 3.x negotiation.
 Without proof (`client_session_id`), `health_check` and `admin(action="server_info")`
 now return summaries, `admin(action="connections")` withholds identity and
 `detect_stuck_agents` refuses the scan. Connection replies omit session keys.

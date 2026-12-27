@@ -325,3 +325,26 @@ def test_budget_pressure_does_not_remove_checkpoint(monkeypatch):
     envelope = build_experience_envelope("sync_state", "process_agent_update", source, {"response_mode": "compact"})
     assert envelope["checkpoint"] == source["checkpoint"]
     assert "_response_size" in envelope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, "compact", "full"])
+@pytest.mark.parametrize("reply", [
+    {"success": True, "checkpoint": {"checkpoint_id": "c", "status": "accepted",
+                                     "assessment": {"status": "started"}}},
+    {"success": False, "checkpoint": None, "error_code": "CHECKPOINT_NOT_FOUND", "error": "none"},
+])
+async def test_a_receipt_lookup_reaches_a_sync_state_caller_whole(mode, reply):
+    from types import SimpleNamespace
+
+    from mcp.types import TextContent
+
+    from src.mcp_handlers.middleware.envelope_step import apply_experience_envelope
+
+    payload = {"receipt_only": True, "assessment_repeated": False, **reply}
+    arguments = {"receipt_only": True, **({"response_mode": mode} if mode else {})}
+    served = await apply_experience_envelope(
+        "process_agent_update", arguments, SimpleNamespace(original_name="sync_state"),
+        [TextContent(type="text", text=json.dumps(payload))],
+    )
+    assert json.loads(served[0].text) == {**payload, "tool": "sync_state"}
