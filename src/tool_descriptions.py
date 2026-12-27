@@ -29,7 +29,7 @@ SESSION_START_ORIENTATION_MAP = (
     "- check_working_state — read current governance state without writing\n"
     "- record_result — grade a prior prediction_id or record an external outcome\n"
     "- search_shared_memory / store_finding — search shared memory before writing a finding\n"
-    "- consult — ask 1-3 models about pasted text (advisory only, supplied only the brief)\n"
+    "- consult — ask 1-3 models about pasted text, or one listed project (advisory only)\n"
     "- request_review / self_recovery — open a governed, on-record review, or recover if paused\n"
     "- list_tools / describe_tool / use_tool — discover, inspect, and invoke the rest"
 )
@@ -258,11 +258,13 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "governance update."
     ),
     "consult": (
-        "Ask 1-3 models about pasted text; supplied only the brief, not your "
-        "files or live system (advisory; on-record: request_review).\n\n"
+        "Ask 1-3 models about pasted text; supplied only the brief unless you "
+        "pass project_dir (advisory; on-record: request_review).\n\n"
         "Send a brief, get back advisory model evidence, never a governed "
         "verdict. Paste the diff, text and any source excerpts into the "
-        "brief. effort='thorough' asks a strong model (Claude, Codex or "
+        "brief. project_dir also lets Claude or Codex read one project the "
+        "operator listed, never its git history or your live system. "
+        "effort='thorough' asks a strong model (Claude, Codex or "
         "Antigravity) from a family other than the caller's, when detectable, "
         "unless host_id explicitly pins an existing host. Automatic selection "
         "follows consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE; "

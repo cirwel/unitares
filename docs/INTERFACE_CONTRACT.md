@@ -1768,5 +1768,7 @@ consult can let a host read a project.
 - **Output:** `request.project` names the project and `guidance.coverage` says
   what the host could read. Audit records carry `request.access`, `brief` or
   `project`. An attempt that failed carries a closed `reason`.
+- **Descriptions:** `consult`'s description and the session-start tool list mention
+  `project_dir`.
 - **Compatibility:** additive, and off until the operator lists a project. A
   call without `project_dir` is unchanged apart from `reason`.
