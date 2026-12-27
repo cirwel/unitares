@@ -51,7 +51,7 @@ deploy_lib_nudge_lease_plane "$TAG" "deploy-dialectic-live.sh" "$DEPLOY"
 roll_back() {
   echo "[deploy] FAILED — $1" >&2
   echo "[deploy] Rolling the worktree back to ${PREV:0:8} and restarting." >&2
-  git -C "$DEPLOY" reset --hard "$PREV"
+  _deploy_lib_with_tree_lock "$DEPLOY" git -C "$DEPLOY" reset --hard "$PREV"
   # PREV may predate build-assets.sh; fall back to the plain alias there.
   ( cd "$DEPLOY/elixir/dialectic_live" && export MIX_ENV=prod && mix compile \
       && if [ -x scripts/build-assets.sh ]; then scripts/build-assets.sh --strict; else mix assets.deploy; fi ) || \

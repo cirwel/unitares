@@ -8,6 +8,7 @@
 # Each case runs in a subshell so exits inside lib functions don't kill the
 # harness. Invoked by scripts/dev/check-deploy-lib.sh (CI smoke job).
 set -u
+export UNITARES_DEPLOY_TREE_LOCK=none
 LIB="$(cd "$(dirname "$0")/../ops" && pwd)/deploy-lib.sh"
 SB="$(mktemp -d)"
 pass=0; fail=0
@@ -777,17 +778,23 @@ else bad "restart_service: sidecar-write failure tolerance (rc=$rc8)"; fi
 (
   set -euo pipefail
   ORIGIN_RO="$SB/origin_ro.git"; REPO_RO="$SB/repo_ro"; DEP_RO="$SB/dep_ro"
-  STUB="$SB/stub-tree-lock"
+  STUB="$SB/stub-tree-lock"; LOG_CALLS="$SB/stub-calls.log"
   cat > "$STUB" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 [ "$1" = "run" ] || exit 64
 tree="$2"; shift 2
 [ "${1:-}" = "--" ] && shift
+printf 'unlock:%s:%s\n' "$tree" "$*" >> "${STUB_CALL_LOG}"
 chmod u+w "$tree/f" 2>/dev/null || true
 rc=0
 "$@" || rc=$?
+printf 'relock:%s\n' "$tree" >> "${STUB_CALL_LOG}"
 chmod a-w "$tree/f" 2>/dev/null || true
+if [ "${STUB_FAIL_RELOCK_ONCE:-0}" = "1" ] && [ ! -f "${STUB_FAIL_RELOCK_SENTINEL:-}" ]; then
+  : > "${STUB_FAIL_RELOCK_SENTINEL}"
+  exit 75
+fi
 exit "$rc"
 SH
   chmod +x "$STUB"
@@ -795,14 +802,30 @@ SH
   git init -q -b master "$REPO_RO"
   ( cd "$REPO_RO" && echo v1 > f && git add f && git commit -qm c1 && git remote add origin "$ORIGIN_RO" && git push -q origin master && git checkout -qb dev )
   export UNITARES_DEPLOY_TREE_LOCK="$STUB"
+  export STUB_CALL_LOG="$LOG_CALLS"
   . "$LIB"
   deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1
   chmod a-w "$DEP_RO/f"
+  : > "$LOG_CALLS"
   ( cd "$REPO_RO" && echo v2 > f && git add f && git commit -qm c2 && git push -q origin HEAD:master )
   deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1
   [[ "$(cat "$DEP_RO/f")" == "v2" ]] || exit 31
   [[ ! -w "$DEP_RO/f" ]] || exit 32
-) && ok "ff_worktree unlocks and relocks read-only deploy tree via UNITARES_DEPLOY_TREE_LOCK" \
+  grep -q "^unlock:$DEP_RO:git -C $DEP_RO merge --ff-only " "$LOG_CALLS" || exit 33
+  grep -q "^relock:$DEP_RO$" "$LOG_CALLS" || exit 34
+
+  # Relock failure after merge moved HEAD must roll HEAD back to PREV.
+  PREV_V2="$(git -C "$DEP_RO" rev-parse HEAD)"
+  ( cd "$REPO_RO" && echo v3 > f && git add f && git commit -qm c3 && git push -q origin HEAD:master )
+  export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-failed-once"
+  if deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1; then exit 35; fi
+  unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 36
+
+  # Misconfigured explicit override must fail closed (never silently fall back to bare git).
+  export UNITARES_DEPLOY_TREE_LOCK="$SB/does-not-exist-lock"
+  if deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1; then exit 37; fi
+) && ok "ff_worktree unlocks, relocks, rolls back on relock failure, and fails closed on bad override" \
   || bad "ff_worktree read-only deploy tree lock wrapper"
 
 echo; echo "passed=$pass failed=$fail"
