@@ -247,6 +247,9 @@ def send(database, monkeypatch, no_live_redis):
         AsyncMock(return_value={"agent_uuid": AMY, "created": False, "persisted": False, "source": "session_binding"}),
     )
 
+    # A background audit write that outlives its test breaks whichever file runs next.
+    monkeypatch.setattr("src.audit_log._spawn_pg_audit_task", lambda loop, coro: coro.close())
+
     async def _send(arguments, *, tool_name="file_claim", **headers):
         token = set_session_signals(SessionSignals(
             ip_ua_fingerprint="127.0.0.1:abc", user_agent="x", transport="mcp", **headers))
