@@ -93,6 +93,9 @@ PROJECT_FLAGS = (
     "--output-format", "json",
 )
 
+#: Shared scratch no lane is given; the same roots as the codex client's.
+TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")
+
 #: The CLI otherwise puts git status and recent commit subjects in its prompt.
 PROJECT_ENV = {"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1"}
 
@@ -140,9 +143,13 @@ def project_dir(environ: dict[str, str]) -> str | None:
     spec.loader.exec_module(access)
     allowed = [entry for entry in environ.get("HA_PROJECTS", "").split(os.pathsep) if entry]
     try:
-        return access.resolve_project_dir(raw, allowed)[0]
+        found = access.resolve_project_dir(raw, allowed)[0]
     except access.ProjectRefusal as refusal:
         raise Refusal(str(refusal)) from None
+    if any(os.path.commonpath([found, os.path.realpath(root)]) == os.path.realpath(root)
+           for root in TEMP_ROOTS):
+        raise Refusal("project_dir is under a shared temporary directory")
+    return found
 
 
 def command(environ: dict[str, str], project: str | None = None) -> list[str]:

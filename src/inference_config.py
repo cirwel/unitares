@@ -457,7 +457,7 @@ def describe(result: LoadResult) -> list[str]:
         lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
-    lines.append("projects consult hosts may read: " + (", ".join(
+    lines.append("projects listed for consult hosts to read: " + (", ".join(
         path if os.path.exists(os.path.join(path, ".git")) else f"{path} (not a git checkout, cannot be read)"
         for path in config.projects) or "none"))
     if "pr_review" in config.jobs:

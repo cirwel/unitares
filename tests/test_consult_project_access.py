@@ -190,6 +190,7 @@ def ask(repo, monkeypatch):
 
     config = _parse([str(repo)])
     monkeypatch.setattr(codex_app_server_client, "TEMP_ROOTS", ())
+    monkeypatch.setattr(consultation, "project_reading_available", lambda: True)
     monkeypatch.setattr(inference_config, "load", lambda environ=None: inference_config.LoadResult("loaded", config))
     monkeypatch.setattr(consultation, "run_delegated_inference", delegate)
     monkeypatch.setattr(consultation, "host_adapter_available", lambda host: True)
@@ -256,6 +257,15 @@ async def test_a_project_under_a_shared_temporary_directory_is_refused(ask, repo
     assert sent == [] and reply["error_code"] == "CONSULT_PROJECT_REFUSED"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{"host_id": CODEX}, {"host_ids": [CODEX, AGY]}])
+async def test_without_launch_profiles_no_host_is_contacted(ask, monkeypatch, arguments):
+    monkeypatch.setattr(consultation, "project_reading_available", host_adapter.project_reading_available)
+    monkeypatch.setenv("UNITARES_ORCHESTRATOR_PROFILES", "0")
+    reply, sent, _ = await ask(**arguments)
+    assert sent == [] and "CONSULT_PROJECT_REFUSED" in json.dumps(reply)
+
+
 def test_the_next_host_starts_only_if_a_project_read_still_fits():
     for project_dir, expected in ((None, CODEX), ("/p", None)):
         request = consultation.ConsultRequest(
@@ -281,7 +291,9 @@ async def test_automatic_choice_skips_a_host_that_cannot_read(ask):
     assert [r.host_id for r in sent] == [CODEX]
 
 
-def test_claude_client_reads_only_an_allowed_project(repo, tmp_path):
+def test_claude_client_reads_only_an_allowed_project(repo, tmp_path, monkeypatch):
+    assert claude_cli_client.TEMP_ROOTS == codex_app_server_client.TEMP_ROOTS
+    monkeypatch.setattr(claude_cli_client, "TEMP_ROOTS", ())
     cli = tmp_path / "claude"
     cli.write_text("#!/bin/sh\npwd\necho git-instructions=$CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS\nprintf '%s\\n' \"$@\"\n")
     cli.chmod(0o755)
@@ -302,6 +314,9 @@ def test_claude_client_reads_only_an_allowed_project(repo, tmp_path):
     for bad in ({"HA_PROJECT_DIR": str(tmp_path), "HA_PROJECTS": str(repo)}, {"HA_PROJECT_DIR": str(repo)}):
         code, lines, err = run(**bad)
         assert code == 2 and lines == [] and "project" in err
+    monkeypatch.setattr(claude_cli_client, "TEMP_ROOTS", (str(repo.parent),))
+    code, lines, err = run(HA_PROJECT_DIR=str(repo), HA_PROJECTS=str(repo))
+    assert code == 2 and lines == [] and "temporary" in err
 
 
 def test_codex_client_opens_only_the_project(repo, monkeypatch):

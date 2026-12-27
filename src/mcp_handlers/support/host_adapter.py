@@ -305,6 +305,11 @@ def host_adapter_enabled() -> bool:
     )
 
 
+def project_reading_available() -> bool:
+    """Whether hosts start from launch profiles, which fix the projects they may read."""
+    return orchestrator_profiles_enabled() and not direct_runner.runs_directly()
+
+
 def orchestrator_profiles_enabled() -> bool:
     """Whether spawns go out as the orchestrator's launch profiles. Default
     OFF until the orchestrator serves the generated profiles file."""
@@ -1178,12 +1183,7 @@ async def invoke_host_adapter(
             "dispatch_phase": dispatch_phase,
             "error": f"host adapters run read-only only, not sandbox={sandbox!r}",
         }
-    if project_dir and (
-        host_id not in PROJECT_READING_HOSTS
-        or direct_runner.runs_directly()
-        or not orchestrator_profiles_enabled()
-    ):
-        # The launch profile is what fixes which projects a host may read.
+    if project_dir and (host_id not in PROJECT_READING_HOSTS or not project_reading_available()):
         return {
             "ok": False,
             "host_id": host_id,

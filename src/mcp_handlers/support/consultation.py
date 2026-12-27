@@ -41,6 +41,7 @@ from .host_adapter import (
     host_adapter_available,
     host_adapter_disabled_hosts,
     host_adapter_lane_configured,
+    project_reading_available,
 )
 from . import host_availability
 from .inference_outcome import InferenceFailure, InferenceOutcome
@@ -1809,6 +1810,12 @@ async def _project_access(
         return (
             "CONSULT_PROJECT_REFUSED",
             "project_dir is accepted only from a caller the server can tell is on its own machine",
+            "Omit project_dir and paste the relevant files or diff in brief.",
+        )
+    if not project_reading_available():
+        return (
+            "CONSULT_PROJECT_REFUSED",
+            "this server does not start hosts from launch profiles, which project_dir needs",
             "Omit project_dir and paste the relevant files or diff in brief.",
         )
     loaded = inference_config.load()
