@@ -96,6 +96,30 @@ def test_home_and_a_project_without_its_own_git_are_refused(repo, monkeypatch):
     assert _reason(repo.parent / "app-topic", [child]) == "project_not_listed"
 
 
+def test_git_data_under_another_name_is_refused(tmp_path):
+    root = tmp_path / "bare-layout"
+    root.mkdir()
+    _git(tmp_path, "init", "-q", f"--separate-git-dir={root}/.store", str(root))
+    assert _reason(root, [root]) == "project_dir_protected"
+
+
+def test_listing_one_working_copy_does_not_open_the_others(repo):
+    copy = repo.parent / "app-topic"
+    _git(repo, "worktree", "add", "-q", "-b", "other", str(repo.parent / "app-other"))
+    assert resolve_project_dir(str(copy), [str(copy)])[0] == os.path.realpath(copy)
+    for path in (repo, repo.parent / "app-other"):
+        assert _reason(path, [copy]) == "project_not_listed"
+
+
+def test_a_listed_directory_that_is_not_a_checkout_only_disables_itself(repo):
+    gone = str(repo.parent / "gone")
+    config = _parse([gone, str(repo.parent), str(repo)])
+    assert resolve_project_dir(str(repo), config.projects)[1] == os.path.realpath(repo)
+    assert _reason(repo.parent, config.projects) == "project_not_listed"
+    assert "cannot be read" in "\n".join(inference_config.describe(
+        inference_config.LoadResult("loaded", config)))
+
+
 def _parse(projects):
     return inference_config.parse_text(json.dumps({"version": 1, "projects": projects}))
 
@@ -103,7 +127,7 @@ def _parse(projects):
 def test_hosts_file_lists_single_projects_only(repo):
     assert inference_config.default_config().projects == ()
     assert _parse([str(repo), str(repo)]).projects == (os.path.realpath(repo),)
-    for bad in (["app"], ["/"], [os.path.expanduser("~")], [str(repo.parent)], [str(repo / "sub")],
+    for bad in (["app"], ["/"], [os.path.expanduser("~")],
                 [f"{repo}:/etc"], [7], "x"):
         with pytest.raises(inference_config.InferenceConfigError):
             _parse(bad)

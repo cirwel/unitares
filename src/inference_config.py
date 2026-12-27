@@ -313,6 +313,8 @@ def _parse_job(name: str, raw: Any, hosts: Mapping[str, HostEntry]) -> JobEntry:
 
 
 def _parse_projects(raw: Any) -> tuple[str, ...]:
+    """The listed projects. Whether each is a git checkout is checked when one
+    is read, so a project that was moved does not invalidate the whole file."""
     if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
         raise InferenceConfigError("projects", "must be a list of absolute paths")
     home = os.path.realpath(os.path.expanduser("~"))
@@ -326,9 +328,6 @@ def _parse_projects(raw: Any) -> tuple[str, ...]:
             raise InferenceConfigError(where, f"must be an absolute path without {os.pathsep!r}")
         if os.path.commonpath([real, home]) == real:
             raise InferenceConfigError(where, "is / or contains the home directory")
-        # One project, not a folder of projects: a .git of its own.
-        if not os.path.exists(os.path.join(real, ".git")):
-            raise InferenceConfigError(where, "is not the top of a git checkout")
         if real not in found:
             found.append(real)
     return tuple(found)
@@ -458,7 +457,9 @@ def describe(result: LoadResult) -> list[str]:
         lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
-    lines.append("projects consult hosts may read: " + (", ".join(config.projects) or "none"))
+    lines.append("projects consult hosts may read: " + (", ".join(
+        path if os.path.exists(os.path.join(path, ".git")) else f"{path} (not a git checkout, cannot be read)"
+        for path in config.projects) or "none"))
     if "pr_review" in config.jobs:
         lines.append("note: nothing reads the pr_review job yet")
     if any(host.kind != "builtin" for host in config.hosts.values()):

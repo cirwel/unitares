@@ -51,15 +51,25 @@ def _pointer(path: str, prefix: str = "") -> str | None:
     return os.path.realpath(os.path.join(os.path.dirname(path), line.removeprefix(prefix).strip()))
 
 
-def _git_store(checkout: str) -> str | None:
-    """The shared git directory of a checkout, read from its own ``.git``."""
+def _git_store(checkout: str) -> tuple[str | None, bool]:
+    """(the checkout's shared git directory, whether it is a linked working
+    copy), read from its own ``.git``."""
     dot_git = os.path.join(checkout, ".git")
     if os.path.isdir(dot_git):
-        return os.path.realpath(dot_git)
+        return os.path.realpath(dot_git), False
     entry = _pointer(dot_git, "gitdir:")
     if entry is None or not os.path.isdir(entry):
-        return None
-    return _pointer(os.path.join(entry, "commondir")) or entry
+        return None, False
+    shared = _pointer(os.path.join(entry, "commondir"))
+    return shared or entry, shared is not None
+
+
+def _exposes_store(real: str) -> bool:
+    """Whether the git store sits inside the directory under another name than
+    ``.git``, where the lanes' deny rules would miss it."""
+    store = _git_store(real)[0]
+    return (store is not None and store != os.path.join(real, ".git")
+            and os.path.commonpath([real, store]) == real)
 
 
 def _is_working_copy(real: str, project: str) -> bool:
@@ -68,9 +78,10 @@ def _is_working_copy(real: str, project: str) -> bool:
     ``git worktree list`` is not enough: it also lists entries whose directory
     was removed, so whatever later stood at that path would be accepted.
     """
-    store = _git_store(project)
+    store, linked = _git_store(project)
     entry = _pointer(os.path.join(real, ".git"), "gitdir:")
-    if store is None or entry is None:
+    # Listing one linked working copy does not list its siblings.
+    if store is None or linked or entry is None:
         return False
     return (os.path.dirname(entry) == os.path.join(store, "worktrees")
             and _pointer(os.path.join(entry, "gitdir")) == os.path.join(real, ".git")
@@ -97,9 +108,12 @@ def resolve_project_dir(raw: str, projects: Sequence[str]) -> tuple[str, str]:
         raise ProjectRefusal("project_dir_unsafe_name", "project_dir has a name the lanes cannot confine")
     if any(_protected(part) for part in real.split(os.sep)):
         raise ProjectRefusal("project_dir_protected", "project_dir is inside a protected directory")
+    if _exposes_store(real):
+        raise ProjectRefusal("project_dir_protected",
+                             "project_dir holds its git data under another name than .git")
     roots = [os.path.realpath(project) for project in projects]
     if not _holds_home(real):
-        if real in roots and _git_store(real):
+        if real in roots and _git_store(real)[0]:
             return real, real
         for root in roots:
             if _is_working_copy(real, root):
