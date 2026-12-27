@@ -33,18 +33,19 @@ challenge, a correction, and a new agent that rebuilds the story.
 </div>
 <div markdown="1">
 
-### [Glossary](glossary.html)
+### [Case study](decision-retrieval.html)
 
-What each UNITARES term means, defined by the question it answers. You can also
-[search it](glossary-viewer.html).
+Can a new agent tell what you decided? Ten fresh sessions with Claude or
+Gemini searched T3 Code conversations or UNITARES shared memory.
 
 </div>
 <div markdown="1">
 
-### [Drift audit](drift-audit.html)
+### [Glossary](glossary.html)
 
-The latest check of the glossary against the code, and what had to be
-corrected.
+What each UNITARES term means, defined by the question it answers.
+[Search the glossary](glossary-viewer.html) or read the latest
+[drift audit](drift-audit.html).
 
 </div>
 </div>

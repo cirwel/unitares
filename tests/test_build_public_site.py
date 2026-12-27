@@ -77,6 +77,23 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     assert "docs/public-site/index.md" in landing
 
 
+def test_decision_case_study_is_linked_and_renders_the_comparison(tmp_path):
+    build(tmp_path, None)
+    landing = (tmp_path / "index.html").read_text(encoding="utf-8")
+    study = (tmp_path / "decision-retrieval.html").read_text(encoding="utf-8")
+    assert 'href="decision-retrieval.html"' in landing.split("<main", 1)[1]
+    assert 'href="decision-retrieval.html" class="active">Case study</a>' in study
+    assert "docs/public-site/decision-retrieval.md" in study
+    assert "<th>T3 conversation search</th>" in study
+    assert "<th>UNITARES graph search</th>" in study
+    assert study.count("<td>Supported on page 2</td>") == 4
+    assert study.count("<td>Supported in record 1</td>") == 5
+    assert study.count("<td>Unknown</td>") == 1
+    assert 'id="study-limits"' in study
+    assert "t3-thread://" not in study
+    assert "/Users/" not in study
+
+
 def test_build_renders_readonly_demo_from_journey_fixture(tmp_path):
     import html
     import json
@@ -325,7 +342,7 @@ def test_build_generates_viewer_from_glossary_markdown(tmp_path):
     # Viewer and generated pages share the CIRWEL house register (light cream +
     # oxblood, dark bistre + verdigris) and the shared cirwel-impression toggle,
     # rather than the retired GitHub-dark blue palette.
-    for page_name in ("index.html", "demo.html", "glossary.html", "glossary-viewer.html"):
+    for page_name in ("index.html", "demo.html", "decision-retrieval.html", "glossary.html", "glossary-viewer.html"):
         html_doc = (tmp_path / page_name).read_text(encoding="utf-8")
         assert "245 241 232" in html_doc, page_name
         assert "122 31 31" in html_doc, page_name
@@ -404,7 +421,8 @@ def test_every_internal_link_and_image_resolves(tmp_path):
         pages[path.name] = Page()
         pages[path.name].feed(text)
     assert set(pages) == {
-        "index.html", "demo.html", "glossary.html", "glossary-viewer.html", "drift-audit.html",
+        "index.html", "demo.html", "decision-retrieval.html",
+        "glossary.html", "glossary-viewer.html", "drift-audit.html",
     }
     for name, page in pages.items():
         # The brand goes to this site's own front page, not off-site.

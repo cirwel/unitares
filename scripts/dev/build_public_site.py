@@ -2,6 +2,7 @@
 """Build the public UNITARES site from canonical repository markdown.
 
 Single-source by construction: this renders ``docs/public-site/index.md``,
+``docs/public-site/decision-retrieval.md``,
 ``docs/public-site/demo.md`` (filled from the accountability-journey test
 fixture), ``docs/ontology/glossary.md``, and the latest
 ``glossary-drift-audit-*.md`` directly to HTML, and generates the interactive glossary viewer from a
@@ -235,7 +236,7 @@ def page(*, title: str, description: str, nav: str, source_path: str, body: str)
         "SOURCE_PATH": source_path,
         "SOURCE_URL": f"{REPO_URL}/blob/master/{source_path}",
     }
-    for section in ("home", "demo", "glossary"):
+    for section in ("home", "demo", "study", "glossary"):
         values[f"NAV_{section.upper()}"] = ' class="active"' if section == nav else ""
     for key, value in values.items():
         text = text.replace(f"__{key}__", value)
@@ -626,6 +627,18 @@ def build(out_dir: Path, cname: str | None) -> None:
         nav="home",
         source_path="docs/public-site/index.md",
         body=render((SITE / "index.md").read_text(encoding="utf-8"), source_dir=SITE),
+    )
+
+    _write(
+        "decision-retrieval.html",
+        title="UNITARES shared memory — Can a new agent tell what you decided?",
+        description=(
+            "An internal case study of ten Claude and Gemini sessions using T3 Code "
+            "conversation search or UNITARES shared memory to recover past decisions."
+        ),
+        nav="study",
+        source_path="docs/public-site/decision-retrieval.md",
+        body=render((SITE / "decision-retrieval.md").read_text(encoding="utf-8"), source_dir=SITE),
     )
 
     # Read-only demo: one incident from the tested fixture, nothing to install.
