@@ -829,9 +829,17 @@ SH
   deploy_lib_restore_reviewed_worktree t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 38
   [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 39
 
-  # Misconfigured explicit override must fail closed (never silently fall back to bare git).
+  # Misconfigured explicit override must fail closed (never silently fall back to bare git),
+  # including inside deploy_lib_reset_worktree_hard even when HEAD already equals PREV.
   export UNITARES_DEPLOY_TREE_LOCK="$SB/does-not-exist-lock"
   if deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1; then exit 37; fi
+  if deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1; then exit 40; fi
+
+  # Hard reset with relock-only failure (rc=75 after git reset succeeded) returns 0 so caller restarts PREV.
+  export UNITARES_DEPLOY_TREE_LOCK="$STUB"
+  export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-hard-once"
+  deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 41
+  unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
 ) && ok "ff_worktree unlocks, relocks, rolls back on relock failure, and fails closed on bad override" \
   || bad "ff_worktree read-only deploy tree lock wrapper"
 

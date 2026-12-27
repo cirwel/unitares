@@ -240,6 +240,30 @@ deploy_lib_restore_reviewed_worktree() {
   fi
 }
 
+# Hard rollback helper for deploy scripts that rebuild and restart PREV after a
+# failed compile/restart. Uses a sentinel written only after `git reset --hard`
+# succeeds inside the unlocked window so a relock-only failure (e.g. rc=75)
+# warns and lets recovery restart PREV, while a wrapper refusal (rc=126) or
+# failed reset stops immediately — even when HEAD already equaled PREV.
+deploy_lib_reset_worktree_hard() {
+  local tag="$1" deploy="$2" ref="$3" sentinel rc=0
+  sentinel="$(mktemp "${TMPDIR:-/tmp}/deploy-reset-ok.XXXXXX")"
+  rm -f "$sentinel"
+  _deploy_lib_with_tree_lock "$deploy" \
+    sh -c 'git -C "$1" reset --hard "$2" && : > "$3"' _ "$deploy" "$ref" "$sentinel" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    rm -f "$sentinel"
+    return 0
+  fi
+  if [[ -f "$sentinel" ]]; then
+    rm -f "$sentinel"
+    echo "[$tag] WARNING: rollback reset reached ${ref:0:8} but relock failed (rc=$rc) — continuing recovery." >&2
+    return 0
+  fi
+  echo "[$tag] RECOVERY REQUIRED: rollback reset to ${ref:0:8} failed (rc=$rc) — reconcile $deploy before restarting." >&2
+  return "$rc"
+}
+
 # ── Fetch + worktree-create-if-missing + ff-only ─────────────────────────────
 # Never a destructive reset: ff-only refuses if it would lose work. Publishes
 # DEPLOY_LIB_PREV (the rollback target) and DEPLOY_LIB_FRESH (worktree was just
