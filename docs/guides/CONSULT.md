@@ -162,7 +162,8 @@ consult(brief="...", purpose="critique", host_id="codex:host-adapter",
   relay that adds no forwarding header, such as an SSH tunnel or a default nginx
   `proxy_pass`, looks local. A stdio bridge must forward to a running server.
 - **Not under `/tmp` or `/var/tmp`.** Hosts are never given those.
-- **No git history.** Paste the diff if the question is about a change.
+- **No git history.** Paste the diff if the question is about a change. A project
+  that contains a bare repository or a separate git directory is refused.
 - **Antigravity cannot read a project.** Asked alongside the others in
   `host_ids`, it answers from the brief.
 

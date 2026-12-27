@@ -96,11 +96,20 @@ def test_home_and_a_project_without_its_own_git_are_refused(repo, monkeypatch):
     assert _reason(repo.parent / "app-topic", [child]) == "project_not_listed"
 
 
-def test_git_data_under_another_name_is_refused(tmp_path):
-    root = tmp_path / "bare-layout"
-    root.mkdir()
-    _git(tmp_path, "init", "-q", f"--separate-git-dir={root}/.store", str(root))
-    assert _reason(root, [root]) == "project_dir_protected"
+@pytest.mark.parametrize("where", ["", "child", "deep/er/child"])
+def test_git_data_under_another_name_is_refused(repo, where):
+    inner = repo / where
+    inner.mkdir(parents=True, exist_ok=True)
+    assert resolve_project_dir(str(repo), [str(repo)])
+    _git(repo.parent, "init", "-q", f"--separate-git-dir={inner}/.store", str(inner))
+    assert _reason(repo, [repo]) == "project_dir_protected"
+
+
+def test_a_bare_repository_inside_is_refused_and_an_ordinary_nested_one_is_not(repo):
+    _git(repo, "init", "-q", "vendor")
+    assert resolve_project_dir(str(repo), [str(repo)])
+    _git(repo, "init", "-q", "--bare", "mirror")
+    assert _reason(repo, [repo]) == "project_dir_protected"
 
 
 def test_listing_one_working_copy_does_not_open_the_others(repo):

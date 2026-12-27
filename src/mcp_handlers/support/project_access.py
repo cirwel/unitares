@@ -23,6 +23,8 @@ from collections.abc import Sequence
 #: local governance cache (it holds session proof).
 DENIED_NAMES = (".git", ".unitares")
 _POINTER_BYTES = 4096
+#: What every git store holds, whatever its directory is called.
+_STORE_ENTRIES = {"HEAD", "objects", "refs"}
 
 
 class ProjectRefusal(ValueError):
@@ -65,11 +67,28 @@ def _git_store(checkout: str) -> tuple[str | None, bool]:
 
 
 def _exposes_store(real: str) -> bool:
-    """Whether the git store sits inside the directory under another name than
-    ``.git``, where the lanes' deny rules would miss it."""
-    store = _git_store(real)[0]
-    return (store is not None and store != os.path.join(real, ".git")
-            and os.path.commonpath([real, store]) == real)
+    """Whether any directory a host could read is a git store.
+
+    The lanes block git data by the name ``.git``. A bare repository or a
+    ``--separate-git-dir`` store, here or in a nested checkout, has another
+    name, so it is recognised by what git keeps in it.
+    """
+    pending = [real]
+    while pending:
+        directory = pending.pop()
+        names, inner = set(), []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    names.add(entry.name)
+                    if entry.is_dir(follow_symlinks=False) and not _protected(entry.name):
+                        inner.append(entry.path)
+        except OSError:
+            continue  # a host runs as the same user and cannot read it either
+        if _STORE_ENTRIES <= names:
+            return True
+        pending += inner
+    return False
 
 
 def _is_working_copy(real: str, project: str) -> bool:
@@ -108,16 +127,15 @@ def resolve_project_dir(raw: str, projects: Sequence[str]) -> tuple[str, str]:
         raise ProjectRefusal("project_dir_unsafe_name", "project_dir has a name the lanes cannot confine")
     if any(_protected(part) for part in real.split(os.sep)):
         raise ProjectRefusal("project_dir_protected", "project_dir is inside a protected directory")
-    if _exposes_store(real):
-        raise ProjectRefusal("project_dir_protected",
-                             "project_dir holds its git data under another name than .git")
     roots = [os.path.realpath(project) for project in projects]
     if not _holds_home(real):
-        if real in roots and _git_store(real)[0]:
-            return real, real
-        for root in roots:
-            if _is_working_copy(real, root):
-                return real, root
+        found = real if real in roots and _git_store(real)[0] else next(
+            (root for root in roots if _is_working_copy(real, root)), None)
+        if found and _exposes_store(real):
+            raise ProjectRefusal("project_dir_protected",
+                                 "project_dir contains git data under another name than .git")
+        if found:
+            return real, found
     raise ProjectRefusal(
         "project_not_listed",
         "project_dir is not a project the operator listed, nor a git working copy of one",
