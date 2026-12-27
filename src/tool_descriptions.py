@@ -296,7 +296,7 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "Opens a governed review through the dialectic lifecycle. The response "
         "identifies the actual reviewer path and provenance. This is "
         "categorically different from consult, which returns advisory model "
-        "evidence from pasted text only. For proxy filing, declare author "
+        "evidence and no verdict. For proxy filing, declare author "
         "UUIDs to recuse them."
     ),
     "dialectic": (
