@@ -90,7 +90,7 @@ The [interface contract](INTERFACE_CONTRACT.md) maps workflow names to canonical
 tools. Discover names with `list_tools(lite=true)` and schemas with
 `describe_tool`; use `use_tool` for tools omitted from the initial progressive
 listing. Legacy aliases have transport-specific support. Full-text search is
-the default (semantic search requires `docker-compose.full.yml`); the `age`
+the Docker default (semantic search there requires `docker-compose.full.yml`; `uvx unitares` includes it); the `age`
 knowledge backend (on by default in Compose; `postgres` when unset on source or
 Glama installs) provides replacement-link and response-chain traversal. Neither
 a tool listing nor a successful review request proves a complete deployment.

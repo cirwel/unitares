@@ -181,6 +181,15 @@ def test_write_actions_never_in_exemption_sets():
             "reconcile_effect",
         },
         "observe": {"telemetry", "audit_events", "outcome_evidence", "bridge"},  # operator surfaces, kept gated
+        "admin": {
+            "debug_context",
+            "workspace_health",
+            "telemetry",
+            "tool_usage",
+            "cleanup_locks",
+            "validate_path",
+            "reset_monitor",
+        },
     }
     for tool, write_set in writes.items():
         td = get_tool_definition(tool)
@@ -198,6 +207,7 @@ def test_exemption_sets_match_declared_inventory():
         "config": {"get"},
         "observe": {"agent", "compare", "similar", "anomalies", "aggregate"},
         "dialectic": {"get", "list"},
+        "admin": {"server_info", "connections"},
     }
     for tool, actions in expected.items():
         td = get_tool_definition(tool)
