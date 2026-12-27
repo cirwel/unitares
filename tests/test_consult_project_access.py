@@ -256,7 +256,7 @@ def test_claude_client_reads_only_an_allowed_project(repo, tmp_path):
     assert "--restricted" in lines and "Read,Grep,Glob" in lines and "Read(./**/.git/**)" in lines
     assert "git-instructions=1" in lines
     code, lines, _ = run()
-    assert code == 0 and "--restricted" not in lines and lines[0] != os.path.realpath(repo)
+    assert code == 0 and "Read,Grep,Glob" not in lines and lines[0] != os.path.realpath(repo)
     for bad in ({"HA_PROJECT_DIR": str(tmp_path), "HA_PROJECTS": str(repo)}, {"HA_PROJECT_DIR": str(repo)}):
         code, lines, err = run(**bad)
         assert code == 2 and lines == [] and "project" in err
