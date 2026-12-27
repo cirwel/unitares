@@ -2,10 +2,9 @@
 
 UNITARES inherits the CIRWEL house register rather than carrying a brand of its
 own: cream paper, oxblood ink, hairline rules, and Bodoni Moda for display. The
-mark is wordless so that it survives copy changes. The GitHub social preview
-card carries the site display headline "Many agents, one record."; the README
-tagline stays in markdown. Four hero banners between April and September 2026
-each died when the sentence baked into them moved.
+mark is wordless so that it survives copy changes; every tagline lives in
+markdown text, not in an image. Four hero banners between April and September
+2026 each died when the sentence baked into them moved.
 
 ## The mark
 
@@ -39,12 +38,11 @@ readout, not the product.
 
 `social-preview.png` (1280×640) is the card GitHub shows when the repo is linked
 on X, LinkedIn, Slack, or Discord. **It is a repository setting, not part of the
-README**: Settings → General → Social preview → Edit → Upload an image. It is a
-two-column CIRWEL cream card: the lockup, the site display headline
-"Many agents, one record.", a plain-language subline, the one-command install
-(`uvx unitares`), `github.com/cirwel/unitares`, and a shared-record findings
-panel. It carries no counts, because a count on a card is wrong the day after
-it is rendered.
+README**: Settings → General → Social preview → Edit → Upload an image. It
+carries the mark, the README's current tagline, the plain-language summary, the
+repo URL, the one-command install (`uvx unitares`), and the site URL. It
+carries no counts, because a count on a card is wrong the day after it is
+rendered.
 
 Regenerate after a copy or palette change, from `scripts/dev/brand/`:
 
@@ -57,9 +55,8 @@ python3 render_dashboard_preview.py                                  # light/dar
 `glyphs.py` downloads Bodoni Moda from the google/fonts repository on first use
 into the gitignored `fonts/` directory, licence alongside. The renderer builds the card page around
 `unitares-lockup.svg`, needs Google Chrome and Pillow, and is a maintainer tool,
-not part of any install path. The headline it prints is a constant at the top of
-`render_social_preview.py` (`HEADLINE_LINE_1` / `HEADLINE_LINE_2`); change it
-there when the site headline changes.
+not part of any install path. The tagline it prints is a constant at the top of
+`render_social_preview.py`; change it there when the README's changes.
 
 ## Asset inventory
 
