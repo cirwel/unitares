@@ -301,6 +301,55 @@ async def session_cleanup_task(interval_hours: float = 6.0):
             )
 
 
+async def _tactical_prediction_cleanup_pass(retention_hours: float = 168.0) -> int:
+    """Delete unconsumed expired tactical predictions older than ``retention_hours``."""
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        prune_fn = getattr(db, "prune_expired_tactical_predictions", None)
+        if not callable(prune_fn):
+            return 0
+        deleted = await prune_fn(retention_hours=retention_hours)
+        return int(deleted or 0)
+    except Exception as e:
+        logger.warning(f"[TACTICAL_PREDICTION_CLEANUP] PG cleanup failed: {e}")
+        return 0
+
+
+async def tactical_prediction_cleanup_task(
+    interval_hours: float = 6.0,
+    retention_hours: float = 168.0,
+):
+    """Periodically prune aged unconsumed rows from ``core.tactical_predictions``.
+
+    Runs on both assessed and ``UNITARES_CHECKIN_ASSESSOR=none`` servers, with
+    one startup pass after 120s so short-uptime processes still retire expired
+    unconsumed forecasts older than 7 days.
+    """
+    try:
+        await asyncio.sleep(120.0)
+    except asyncio.CancelledError:
+        return
+    while True:
+        try:
+            deleted = await _tactical_prediction_cleanup_pass(
+                retention_hours=retention_hours
+            )
+            if deleted:
+                logger.info(
+                    f"[TACTICAL_PREDICTION_CLEANUP] Pruned {deleted} expired unconsumed tactical prediction(s)"
+                )
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.warning(f"[TACTICAL_PREDICTION_CLEANUP] Sweep failed: {e}")
+        try:
+            await asyncio.sleep(interval_hours * 3600)
+        except asyncio.CancelledError:
+            break
+
+
 # ---------------------------------------------------------------------------
 # perf_monitor snapshot persistence
 # ---------------------------------------------------------------------------

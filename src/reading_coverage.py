@@ -309,15 +309,26 @@ def axis_readings_for_stored_state(state_json: Any) -> tuple[str | None, dict[st
     return source, axis_readings(state_json.get("behavioral_eisv"), source)
 
 
-def mark_source_change(readings: dict[str, Any], previous_shown_from: Any) -> dict[str, Any]:
-    """Add ``source_changed`` when the shown source differs from the previous check-in's.
+def mark_source_change(
+    readings: dict[str, Any],
+    previous_shown_from: Any,
+    *,
+    after_receipt: bool = False,
+) -> dict[str, Any]:
+    """Add ``source_changed`` when the shown source differs from the last source shown.
 
-    ``previous_shown_from`` is the ``shown_from`` of the same agent's previous
-    check-in response; anything but a string (the first check-in) adds nothing.
+    ``previous_shown_from`` is the ``shown_from`` of the same agent's last
+    check-in response that published ``axis_readings``; anything but a string
+    (no prior shown vector in this process) adds nothing. ``after_receipt``
+    records that one or more ``sync_state`` receipt replies intervened without
+    showing ``E/I/S/V``.
     """
     current = readings.get("shown_from")
     if isinstance(previous_shown_from, str) and previous_shown_from != current:
-        readings["source_changed"] = {"from": previous_shown_from, "to": current}
+        notice: dict[str, Any] = {"from": previous_shown_from, "to": current}
+        if after_receipt:
+            notice["after_receipt"] = True
+        readings["source_changed"] = notice
     return readings
 
 
@@ -334,8 +345,9 @@ def source_change_line(readings: Any) -> str | None:
         return None
     to = _SOURCE_NAMES.get(changed.get("to"), str(changed.get("to")))
     source = _SOURCE_NAMES.get(changed.get("from"), str(changed.get("from")))
+    when = "when last shown" if changed.get("after_receipt") else "last check-in"
     return (
-        f"The E, I, S and V shown now come from {to}; last check-in they came "
+        f"The E, I, S and V shown now come from {to}; {when} they came "
         f"from {source}, so a jump between the two is a change of source, not "
         "of state."
     )
