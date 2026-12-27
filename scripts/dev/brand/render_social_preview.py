@@ -44,7 +44,7 @@ PAGE = """<!doctype html>
   .row {{ display:flex; align-items:center; gap:24px; }}
   .mid {{ display:flex; flex-direction:column; align-items:center; gap:26px; }}
   .tag {{ font-size:42px; line-height:1.2; text-align:center; white-space:nowrap; }}
-  .sub {{ font-size:27px; line-height:1.42; text-align:center; color:#4A433B; font-style:italic; }}
+  .sub {{ font-size:27px; line-height:1.42; text-align:center; color:#5C544A; font-style:italic; }}
   .foot {{ display:grid; grid-template-columns:1fr auto 1fr; align-items:baseline; }}
   .foot > :last-child {{ text-align:right; }}
   .foot .mono {{ letter-spacing:.08em; text-transform:none; }}
