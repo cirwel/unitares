@@ -113,6 +113,25 @@ def test_gemini_auth_marker_aborts_immediately(env):
     assert (receipt["status"], receipt["class"]) == ("auth_failure", "infrastructure")
 
 
+def test_google_fast_exit_inspects_silent_auth_log(env, monkeypatch):
+    # Force the stub to finish before the first poll, without a stderr auth marker.
+    popen = lanes.subprocess.Popen
+
+    def exited(argv, **kwargs):
+        proc = popen(argv, **kwargs)
+        if argv[0] == str(env["stub"]):
+            proc.wait(timeout=10)
+            logs = Path(kwargs["env"]["HOME"]) / ".gemini/antigravity-cli/log"
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / "cli-fast.log").write_text("Print mode: silent auth failed\n")
+        return proc
+
+    set_plan(env["plan"], {"google": {"review": "crash"}})
+    monkeypatch.setattr(lanes.subprocess, "Popen", exited)
+    outcome = call(env, "google")
+    assert outcome.raw.auth_abort and outcome.receipt["status"] == "auth_failure"
+
+
 def test_gemini_normal_call(env):
     outcome = call(env, "google")
     assert outcome.receipt["status"] == "valid"

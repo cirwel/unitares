@@ -230,7 +230,7 @@ def in_window_rows(archive: Archive, frame: Frame) -> list[dict[str, Any]]:
     return [archive.rows[pr] for pr in sorted(archive.rows) if pr in window_prs]
 
 
-def _patch_sections(data: bytes) -> dict[str, list[gitsrc.Hunk]]:
+def _patch_sections(data: bytes, selected: str) -> dict[str, list[gitsrc.Hunk]]:
     sections: dict[str, list[gitsrc.Hunk]] = {}
     chunks = re.split(rb"(?m)^(?=diff --git )", data)
     for chunk in chunks:
@@ -248,6 +248,8 @@ def _patch_sections(data: bytes) -> dict[str, list[gitsrc.Hunk]]:
             if path_bytes is None:
                 raise StudyError("patch section names no path")
             path = path_bytes.decode("utf-8")
+        if path != selected:
+            continue  # Git can emit both deletion and creation for an unrelated type change.
         if path in sections:
             raise StudyError(f"patch names {path} twice")
         sections[path] = gitsrc.parse_hunks(chunk)
@@ -268,7 +270,7 @@ def archive_check(repo: str, archive: Archive, row: Mapping[str, Any] | None, *,
         return {"state": "patch_conflict", "reason": f"inventory:{status}"}
     data = (archive.root / archive.inventory[locator]["path"]).read_bytes()
     try:
-        sections = _patch_sections(data)
+        sections = _patch_sections(data, path)
     except (StudyError, UnicodeDecodeError) as exc:
         return {"state": "patch_conflict", "reason": f"unparseable:{exc}"}
     if path not in sections:

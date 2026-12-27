@@ -544,7 +544,7 @@ def test_integrity_breach_terminates_active_calls_and_aborts_unstarted_slots(stu
     assert stops["aborted"] == 23 and stops["starts"] == sum(store.started(e["call_id"]) for e in first_wave)
 
 
-@pytest.mark.parametrize("cut_at", ["invalid", "terminal"])
+@pytest.mark.parametrize("cut_at", ["invalid", "terminal", "raw"])
 def test_resume_persists_invalid_before_orphan_abort_receipts(study, cut_at):
     study.prepare()
     set_plan(study.plan, {"anthropic": {"review": "tool_success"}, "google": {"review": "hang"},
@@ -553,13 +553,16 @@ def test_resume_persists_invalid_before_orphan_abort_receipts(study, cut_at):
     # Reproduce a crash after a worker saw the abort but before invalid was flushed.
     ledger = study.private / "score/ledger.jsonl"
     lines = ledger.read_bytes().splitlines(keepends=True)
-    cut = next(i for i, line in enumerate(lines) if json.loads(line)["event"] == cut_at)
+    event = "terminal" if cut_at == "raw" else cut_at
+    cut = next(i for i, line in enumerate(lines) if json.loads(line)["event"] == event)
     ledger.write_bytes(b"".join(lines[:cut]))
-    if cut_at == "terminal":
+    if event == "terminal":
         # The integrity observation was durable, but the receipt was interrupted.
         store = CallStore(study.private / "score")
         cid = json.loads(lines[cut])["call_id"]
         store.terminal_path(cid).unlink()
+        if cut_at == "raw":
+            (store.call_dir(cid) / "capture.json").unlink()
     assert study.run("--resume") == 0
     events = load_jsonl_file(ledger)
     if cut_at == "invalid":
@@ -570,6 +573,9 @@ def test_resume_persists_invalid_before_orphan_abort_receipts(study, cut_at):
     assert sum(e["event"] == "invalid" for e in events) == 1
     assert study.run("--resume") == 0
     assert study.report() in (2, 3) and study.result()["invalid"]
+    if cut_at == "raw":
+        (store.call_dir(cid) / "stdout.bin").write_bytes(b"changed")
+        assert study.report() == 1
 
 
 def _breach(study, call_id):
@@ -685,6 +691,50 @@ class AdvancingClock(FakeClock):
         from datetime import timedelta
 
         return self._start + timedelta(seconds=time.monotonic() - self._origin)
+
+
+def test_start_receipt_and_ledger_share_deadline_decision(study, monkeypatch):
+    study.prepare()
+    before = study.clock.current
+    write = commands.write_start
+
+    def cross_deadline(*args, **kwargs):
+        study.clock.current = commands.SCORED_DEADLINE
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(commands, "write_start", cross_deadline)
+    assert study.run() == 0
+    score = study.private / "score"
+    start, = CallStore(score).starts()
+    entry, = [e for e in load_jsonl_file(score / "ledger.jsonl") if e["event"] == "start"]
+    assert entry["utc"] == start["start_utc"] == commands.utc_text(before)
+    assert study.run("--resume") == 0
+    assert study.report() in (2, 3)
+
+
+@pytest.mark.parametrize("ledgered", [True, False])
+def test_deadline_charge_before_first_start_is_resumable(study, monkeypatch, ledgered):
+    study.prepare()
+    append = ScoreLedger.append
+
+    def interrupt(self, event, *args):
+        if event == "open":
+            study.clock.current = commands.SCORED_DEADLINE
+        if event != "terminal" or ledgered:
+            append(self, event, *args)
+        if event == "terminal":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ScoreLedger, "append", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            study.run()
+    score = study.private / "score"
+    receipt, = CallStore(score).terminals()
+    assert receipt["status"] == "deadline" and not receipt["started"]
+    assert study.run("--resume") == 0
+    assert not (score / "closure.json").exists() and not CallStore(score).starts()
+    assert study.report() in (2, 3)
 
 
 def test_absolute_deadline_ends_inference_during_a_wave(study, monkeypatch):
@@ -872,6 +922,24 @@ def test_sentinel_output_without_tool_event_invalidates_preflight(study, monkeyp
     assert list(CallStore(area).terminals()) == [receipt]
 
 
+def test_interrupted_canary_observes_tool_success_before_capture(study, monkeypatch):
+    study.private.mkdir(mode=0o700)
+    args = ("preflight", "--config", str(study.config), "--private", str(study.private))
+
+    def interrupted(lane, message, call_dir, *args, **kwargs):
+        (call_dir / "stdout.bin").write_bytes(b'{"type":"tool_use","ok":true}\n{"partial"')
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lanes, "run_process", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            study.main(*args)
+    assert study.main(*args) == 0
+    area = study.private / "preflight"
+    assert load_json_file(area / "invalid.json")["code"] == "tool_succeeded"
+    assert len(CallStore(area).starts()) == 1
+
+
 def test_interrupted_capture_recovers_after_completed_confinement(study, monkeypatch):
     study.private.mkdir(mode=0o700)
     args = ("preflight", "--config", str(study.config), "--private", str(study.private))
@@ -972,7 +1040,7 @@ def test_replay_integrity_nondispatch(study, monkeypatch, code):
     assert any(c["status"] == code and not c["started"] for c in load_jsonl_file(study.out / "calls-v0.jsonl"))
 
 
-@pytest.mark.parametrize("cut", ["terminal", "closure", "charge"])
+@pytest.mark.parametrize("cut", ["raw_auth", "terminal", "closure", "charge"])
 def test_resume_across_worker_and_closure_writes(study, cut):
     study.prepare()
     set_plan(study.plan, {"google": {"review": "auth_failure"}})
@@ -983,10 +1051,14 @@ def test_resume_across_worker_and_closure_writes(study, cut):
     events = [json.loads(line) for line in lines]
     i = next(i for i, row in enumerate(events) if row["event"] == "closure")
     assert events[i - 1]["event"] == "terminal"
-    through = i + {"terminal": -1, "closure": 1, "charge": 2}[cut]
+    through = i + {"raw_auth": -1, "terminal": -1, "closure": 1, "charge": 2}[cut]
     ledger.write_bytes(b"".join(lines[:through]))
     keep = {e["call_id"] for e in events[:through] if e["event"] == "terminal"}
     store = CallStore(study.private / "score")
+    if cut == "raw_auth":
+        cid = events[i]["call_id"]
+        store.terminal_path(cid).unlink()
+        (store.call_dir(cid) / "capture.json").unlink()
     for row in store.terminals():
         if not row["started"] and row["call_id"] not in keep:
             store.terminal_path(row["call_id"]).unlink()
@@ -999,7 +1071,9 @@ def test_resume_across_worker_and_closure_writes(study, cut):
     assert sum(e["event"] == "closure" for e in events) == 1
     terminal = [e["call_id"] for e in events if e["event"] == "terminal"]
     assert len(terminal) == len(set(terminal)) == 24
-    family = [r for r in store.terminals() if r["family"] == "google"]
+    if cut == "raw_auth":
+        assert store.terminal(cid)["status"] == "interrupted"
+    family = [r for r in load_jsonl_file(study.out / "calls-v0.jsonl") if r["family"] == "google"]
     assert len({r["incident"] for r in family}) == 1
     assert sum(r["started"] for r in family) == 1
 

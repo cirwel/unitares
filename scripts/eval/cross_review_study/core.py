@@ -490,13 +490,22 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    pending = memoryview(data)
+    while pending:
+        written = os.write(fd, pending)
+        if not written:
+            raise OSError("write made no progress")
+        pending = pending[written:]
+
+
 def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, mode: int = 0o600) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
-        os.write(fd, data)
+        _write_all(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -519,7 +528,7 @@ def exclusive_write_json(path: str | os.PathLike[str], value: Any) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.write(fd, (J(value) + "\n").encode("utf-8"))
+        _write_all(fd, (J(value) + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -531,7 +540,7 @@ def append_jsonl(path: str | os.PathLike[str], row: Any) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
-        os.write(fd, (J(row) + "\n").encode("utf-8"))
+        _write_all(fd, (J(row) + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
         os.close(fd)

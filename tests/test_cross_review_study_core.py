@@ -20,6 +20,24 @@ def protocol_text() -> str:
     return PROTOCOL.read_text(encoding="utf-8")
 
 
+def test_writers_finish_short_writes_and_reject_zero_progress(tmp_path, monkeypatch):
+    write = core.os.write
+    data = {"message": "partial writes"}
+    with monkeypatch.context() as patch:
+        patch.setattr(core.os, "write", lambda fd, buf: write(fd, buf[:3]))
+        core.atomic_write_bytes(tmp_path / "blob", b"original")
+        core.exclusive_write_json(tmp_path / "start", data)
+        core.append_jsonl(tmp_path / "events", data)
+    assert (tmp_path / "blob").read_bytes() == b"original"
+    assert core.load_json_file(tmp_path / "start") == data
+    assert core.load_jsonl_file(tmp_path / "events") == [data]
+    with monkeypatch.context() as patch:
+        patch.setattr(core.os, "write", lambda fd, buf: 0)
+        with pytest.raises(OSError):
+            core.atomic_write_bytes(tmp_path / "blob", b"replacement")
+    assert (tmp_path / "blob").read_bytes() == b"original"
+
+
 def test_protocol_file_is_the_registered_text_as_amended():
     # Section 1: the registration stays at its commit and file digest; the checkout holds the
     # text in force, which the last recorded amendment commit left.

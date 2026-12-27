@@ -158,7 +158,13 @@ def test_archive_check_states(tmp_path):
     side = repo.commit({"src/core.py": lines_with(BASE, 5, ["added = 1"]) + "# side\n"}, "side",
                        when="2026-10-02T01:00:00+00:00")
     repo.git("checkout", "-q", "main")
+    typechange = (b"diff --git a/link b/link\ndeleted file mode 120000\n--- a/link\n+++ /dev/null\n"
+                  b"@@ -1 +0,0 @@\n-target\ndiff --git a/link b/link\nnew file mode 100644\n"
+                  b"--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+text\n")
     cases = {
+        "unrelated_typechange": (archive_row(40, intro, patch_locator="40.diff"), landed + typechange,
+                                 "changed_lines_only"),
+        "selected_twice": (archive_row(40, intro, patch_locator="40.diff"), landed + landed, "patch_conflict"),
         "agree_no_objects": (archive_row(40, intro, patch_locator="40.diff"), landed, "changed_lines_only"),
         "agree_with_objects": (archive_row(40, intro, patch_locator="40.diff", base_oid=base, head_oid=intro),
                                landed, "changed_lines_and_blobs"),

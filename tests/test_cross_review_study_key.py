@@ -338,7 +338,8 @@ def test_pin_mismatch_on_a_key_check_invalidates_the_cohort_and_stops_key_dispat
     assert not (out / "enrollment-v0.json").exists()
 
 
-def test_interruption_after_capture_preserves_key_invalidation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("captured", [True, False])
+def test_interruption_preserves_key_invalidation(tmp_path, monkeypatch, captured):
     from scripts.eval.cross_review_study import ledger
 
     repo, _ = pairs_repo(tmp_path / "repo", 2)
@@ -349,6 +350,8 @@ def test_interruption_after_capture_preserves_key_invalidation(tmp_path, monkeyp
 
     def interrupt(store, receipt):
         if receipt["status"] == "pin_mismatch":
+            if not captured:
+                (store.call_dir(receipt["call_id"]) / "capture.json").unlink()
             raise KeyboardInterrupt
         write(store, receipt)
 

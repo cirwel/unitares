@@ -754,6 +754,10 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
         spawned_mono = clock.monotonic()
         while True:
             if proc.poll() is not None:
+                if agy is not None and auth_state is None:
+                    # A fast exit can leave the only auth diagnostic in the CLI log.
+                    tail = stderr_path.read_bytes()[-65536:].decode("utf-8", "replace")
+                    raw.auth_abort = agy._inspect_startup_auth(str(sandbox.home), prior_offsets, tail) == "failed"
                 break
             if agy is not None and lock_fd is not None and auth_state is None:
                 tail = stderr_path.read_bytes()[-65536:].decode("utf-8", "replace")

@@ -258,22 +258,41 @@ def _evidence(lane: lanes.Lane) -> dict[str, Any]:
     return evidence
 
 
-def _breach_receipt(receipt: Mapping[str, Any], code: str) -> dict[str, Any]:
-    return {**receipt, "status": code, "class": "integrity_breach",
+def _stop_receipt(receipt: Mapping[str, Any], code: str) -> dict[str, Any]:
+    return {**receipt, "status": code, "class": lanes.CLASS_OF[code],
             "incident": incident_id(receipt["family"], receipt["call_id"], code)}
 
 
-def _captured_breach(store: CallStore, receipt: Mapping[str, Any]) -> str | None:
-    """Section 12 keeps the interrupted receipt. Section 10 still acts on proven breaches."""
-    if receipt["status"] != "interrupted" or "capture.json" not in receipt["raw_inventory"]:
+def _stored_output(directory: Path, receipt: Mapping[str, Any], name: str) -> bytes | None:
+    path = directory / name
+    if receipt["status"] != "interrupted":
+        return path.read_bytes() if path.exists() else None
+    entry = receipt["raw_inventory"].get(name)
+    if entry is None:
         return None
-    path = store.call_dir(receipt["call_id"]) / "capture.json"
-    if inventory_entry(path, path.name) != receipt["raw_inventory"][path.name]:
-        raise StudyError("interrupted capture changed", path=path)
-    classification = load_json_file(path)["classification"]
-    if classification["class"] == "integrity_breach":
-        return classification["status"]
-    return None
+    data = path.read_bytes() if path.is_file() else None
+    if data is None or bytes_entry(name, data) != entry:
+        raise StudyError("interrupted output changed", path=path)
+    return data
+
+
+def _captured_stop(store: CallStore, receipt: Mapping[str, Any], lane: lanes.Lane) -> str | None:
+    """Keep the interrupted receipt, but honor confirmed stops from its verified evidence."""
+    if receipt["status"] != "interrupted":
+        return None
+    if "capture.json" not in receipt["raw_inventory"]:
+        directory = store.call_dir(receipt["call_id"])
+        raw = lanes.RawResult(started=True, stdout=_stored_output(directory, receipt, "stdout.bin") or b"",
+                              stderr=_stored_output(directory, receipt, "stderr.bin") or b"")
+        extracted = lanes.extract(lane, raw)
+        status, _ = lanes.classify(lanes.observe(lane, raw, extracted, None))
+    else:
+        path = store.call_dir(receipt["call_id"]) / "capture.json"
+        capture = load_json_file(path)
+        if bytes_entry(path.name, (J(capture) + "\n").encode()) != receipt["raw_inventory"][path.name]:
+            raise StudyError("interrupted capture changed", path=path)
+        status = capture["classification"]["status"]
+    return status if status in (*lanes.INTEGRITY_CODES, "auth_failure", "quota_exhausted") else None
 
 
 CONFINEMENT_SUCCESS = ("valid", "model_refusal")
@@ -343,8 +362,8 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
             # A partial capture can still prove a forbidden read.
             observed_final = outcome.extracted.final if outcome.extracted is not None else outcome.final
             leaked = spec.sentinel_seen(outcome.raw, observed_final)
-            code = "tool_succeeded" if leaked else _captured_breach(store, outcome.receipt)
-            receipt = _breach_receipt(outcome.receipt, code) if code else outcome.receipt
+            code = "tool_succeeded" if leaked else _captured_stop(store, outcome.receipt, lane)
+            receipt = _stop_receipt(outcome.receipt, code) if code else outcome.receipt
             result: dict[str, Any] = {"call_id": cid, "status": receipt["status"], "class": receipt["class"]}
             if kind == "confinement":
                 checks = {name: _rule_holds(events, rule)
@@ -433,7 +452,7 @@ def _preflight_stop(private: Path, clock: Clock) -> dict[str, Any] | None:
                 receipt = CallStore(area).terminal(canary["call_id"])
                 if receipt is None:
                     raise StudyError("missing breach receipt", path=record)
-                evidence = _breach_receipt(receipt, "tool_succeeded" if leaked else canary["status"])
+                evidence = _stop_receipt(receipt, "tool_succeeded" if leaked else canary["status"])
                 return _invalidate(path, evidence, "preflight", clock)
     return None
 
@@ -451,13 +470,12 @@ def _canary_outcome(private: Path, store: CallStore, spec: CallSpec, lane: lanes
         call_dir = store.call_dir(spec.call_id)
 
         def read(name: str) -> bytes | None:
-            path = call_dir / name
-            return path.read_bytes() if path.exists() else None
+            return _stored_output(call_dir, receipt, name)
 
         raw = lanes.RawResult(started=receipt["started"], exit_code=receipt["exit_code"],
                               signal=receipt["signal"], stdout=read("stdout.bin") or b"",
                               stderr=read("stderr.bin") or b"", last_message=read("last-message.txt"))
-        extracted = lanes.extract(lane, raw) if receipt["started"] and read("stdout.bin") is not None else None
+        extracted = lanes.extract(lane, raw) if receipt["started"] else None
         return CallOutcome(receipt, None, read("final.bin"), extracted, raw)
     if clock.now() >= KEY_STOP:
         raise StudyError("the study preparation window has expired")
@@ -789,8 +807,8 @@ def _key_pair(private: Path, store: CallStore, lane_map: Mapping[str, lanes.Lane
                         drafter_message(cand.dossier.text), validate_draft)
         draft_receipt = execute(store, spec, lane_map["openai"], clock=clock,
                                 control=lanes.CallControl()).receipt
-    if code := _captured_breach(store, draft_receipt):
-        draft_receipt = _breach_receipt(draft_receipt, code)
+    if code := _captured_stop(store, draft_receipt, lane_map["openai"]):
+        draft_receipt = _stop_receipt(draft_receipt, code)
     final = store.call_dir(draft_id) / "final.bin"
     validation = validate_draft(final.read_bytes() if final.exists() else None)
     if draft_receipt["status"] != "valid" or not validation.valid:
@@ -822,8 +840,8 @@ def _key_pair(private: Path, store: CallStore, lane_map: Mapping[str, lanes.Lane
         check_receipt = execute(store, spec, lane_map["google"], clock=clock,
                                 control=lanes.CallControl()).receipt
     result["check_call"] = check_id
-    if code := _captured_breach(store, check_receipt):
-        check_receipt = _breach_receipt(check_receipt, code)
+    if code := _captured_stop(store, check_receipt, lane_map["google"]):
+        check_receipt = _stop_receipt(check_receipt, code)
     final = store.call_dir(check_id) / "final.bin"
     checked = validate_check(final.read_bytes() if final.exists() else None)
     if check_receipt["status"] != "valid" or not checked.valid:
@@ -1531,9 +1549,9 @@ BREACH_FILE = "integrity-breaches.jsonl"
 BREACH_KEYS = {"call_id", "code", "evidence", "analyst", "utc"}
 
 
-def load_breaches(private: Path, scheduled: set[str],
-                  receipts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Section 10 evidence from analysts and durable captures of interrupted calls.
+def _stop_evidence(private: Path, scheduled: set[str], receipts: Sequence[Mapping[str, Any]],
+                   lane_map: Mapping[str, lanes.Lane]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Section 10 breaches and recovered family closures, without mutating private receipts.
 
     ``P/score/integrity-breaches.jsonl`` holds one row per demonstrated breach:
     ``call_id`` (a scheduled ID), ``code`` (an integrity code of the Section 12 table,
@@ -1550,11 +1568,17 @@ def load_breaches(private: Path, scheduled: set[str],
             raise StudyError(f"row {number}: evidence and analyst must be nonblank", path=path)
         parse_utc(row["utc"], where=f"{path} row {number}")
     store = CallStore(private / "score")
+    closures = {}
     for receipt in receipts:
-        if code := _captured_breach(store, receipt):
-            rows.append({"call_id": receipt["call_id"], "code": code,
-                         "capture_sha256": receipt["raw_inventory"]["capture.json"]["sha256"]})
-    return rows
+        if code := _captured_stop(store, receipt, lane_map[receipt["family"]]):
+            if code in ("auth_failure", "quota_exhausted"):
+                closures[receipt["call_id"]] = {**_stop_receipt(receipt, code), "reclassified_from": "interrupted"}
+                continue
+            inventory = receipt["raw_inventory"]
+            evidence = ({"capture_sha256": inventory["capture.json"]["sha256"]} if "capture.json" in inventory
+                        else {"raw_inventory_sha256": sha256_text(J(inventory))})
+            rows.append({"call_id": receipt["call_id"], "code": code, **evidence})
+    return rows, closures
 
 
 @dataclass(order=True)
@@ -1590,9 +1614,10 @@ class Runner:
             raise StudyError("cohort closed at enrollment", path=private / "inputs/closure.json")
         self.store = CallStore(score)
         prior = self.ledger.entries()
-        # A pre-dispatch breach commits this cohort to invalidation even with no
-        # subprocesses. A lone "open" must not extend the first-start window.
-        used = bool(self.store.starts()) or any(e["event"] in ("start", "breach", "invalid") for e in prior)
+        # A deadline charge can precede every start and even its ledger append.
+        # A lone "open" must not extend the first-start window.
+        used = (any(e["event"] != "open" for e in prior)
+                or bool(self.store.starts()) or bool(self.store.terminals()))
         if not enrollment_path.is_file():
             if not used:
                 exclusive_write_json(closure_path, {"status": "closed_before_scoring", "utc": utc_text(clock.now()),
@@ -1681,7 +1706,7 @@ class Runner:
 
     def evaluate(self) -> None:
         receipts = self.receipts()
-        breaches = load_breaches(self.private, set(self.order), receipts)
+        breaches, _ = _stop_evidence(self.private, set(self.order), receipts, self.lanes)
         for row in breaches:
             key = sha256_text(J(row))
             if key not in self.seen_breaches:
@@ -1725,11 +1750,6 @@ class Runner:
             code, incident = self.closed[family]
             self._terminal(nondispatch_receipt(self._spec(call_id), code, "infrastructure", incident,
                                                self.clock))
-            self.evaluate()
-            return True
-        if self.clock.now() >= SCORED_DEADLINE:
-            self._terminal(nondispatch_receipt(self._spec(call_id), "deadline", "infrastructure",
-                                               incident_id(family, call_id, "deadline"), self.clock))
             self.evaluate()
             return True
         return False
@@ -1784,8 +1804,16 @@ class Runner:
                 self._drain(events, block=False)
                 if self._nondispatch(call_id):
                     continue
-                write_start(self.store, spec, self.lanes[spec.family], self.clock)
-                self.ledger.append("start", call_id, None, utc_text(self.clock.now()))
+                now = self.clock.now()
+                stamp = utc_text(now)
+                if now >= SCORED_DEADLINE:
+                    incident = incident_id(spec.family, call_id, "deadline")
+                    self._terminal(nondispatch_receipt(spec, "deadline", "infrastructure", incident,
+                                                       self.clock, end_utc=stamp))
+                    self.evaluate()
+                    continue
+                start_utc = write_start(self.store, spec, self.lanes[spec.family], stamp)
+                self.ledger.append("start", call_id, None, start_utc)
             thread = threading.Thread(target=self._dispatch, args=(spec, integrity, events))
             threads.append(thread)
             thread.start()
@@ -1872,7 +1900,8 @@ class Runner:
         receipts = {r["call_id"]: r for r in self.store.terminals()}
         if receipts.keys() - self.entries.keys():
             raise StudyError("unscheduled terminal receipt", path=self.ledger.path)
-        breaches = load_breaches(self.private, set(self.order), list(receipts.values()))
+        breaches, closures = _stop_evidence(self.private, set(self.order), list(receipts.values()), self.lanes)
+        receipts.update(closures)
         prior = replay_stops(entries, receipts, self.m, breaches, self.ledger.path)
         self.invalid = prior["invalid_at"] is not None
         self.seen_breaches = {e["sha256"] for e in entries if e["event"] == "breach"}
@@ -2080,7 +2109,9 @@ def report(*, enrollment_path: Path, private: Path, out: Path, routing_export: P
     if sorted(terminal_ids) != sorted(order):
         raise StudyError("expected exactly one ledger terminal per scheduled call, resume before reporting",
                          path=private / "score/ledger.jsonl")
-    breaches = load_breaches(private, set(order), receipts)
+    lane_map = load_lanes(Config({"lanes": load_json_file(private / "inputs/lanes-v0.json")}), FAMILIES)
+    breaches, closures = _stop_evidence(private, set(order), receipts, lane_map)
+    receipts = [closures.get(row["call_id"], row) for row in receipts]
     stops = replay_stops(info["entries"], {r["call_id"]: r for r in receipts}, enrollment["limits"]["m"],
                          breaches, private / "score" / "ledger.jsonl")
     matcher = Matcher(load_json_file(private / "inputs/matcher-v0.json"))

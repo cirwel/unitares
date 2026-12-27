@@ -123,8 +123,8 @@ def terminal_receipt(spec: CallSpec, *, started: bool, start_utc: str | None, en
 
 
 def nondispatch_receipt(spec: CallSpec, status: str, klass: str, incident: str | None,
-                        clock: Clock) -> dict[str, Any]:
-    now = utc_text(clock.now())
+                        clock: Clock, *, end_utc: str | None = None) -> dict[str, Any]:
+    now = end_utc or utc_text(clock.now())
     return terminal_receipt(spec, started=False, start_utc=None, end_utc=now, elapsed_ms=None,
                             exit_code=None, signal=None, status=status, klass=klass,
                             incident=incident, input_sha256=None, raw_inventory={},
@@ -148,9 +148,8 @@ class CallOutcome:
     raw: lanes.RawResult | None
 
 
-def write_start(store: CallStore, spec: CallSpec, lane: lanes.Lane, clock: Clock) -> str:
-    """Write and flush the exclusive start receipt (before any process is created)."""
-    start_utc = utc_text(clock.now())
+def write_start(store: CallStore, spec: CallSpec, lane: lanes.Lane, start_utc: str) -> str:
+    """Flush the exclusive receipt with the timestamp that authorized the start."""
     exclusive_write_json(store.start_path(spec.call_id), {
         "call_id": spec.call_id, "role": spec.role, "family": spec.family,
         "artifact_id": spec.artifact_id, "repeat": spec.repeat, "start_utc": start_utc,
@@ -204,7 +203,7 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
     if start_written:
         start_utc = load_json_file(store.start_path(spec.call_id))["start_utc"]
     else:
-        start_utc = write_start(store, spec, lane, clock)
+        start_utc = write_start(store, spec, lane, utc_text(clock.now()))
         if on_start is not None:
             on_start()
     atomic_write_bytes(call_dir / "message.txt", message_bytes)
