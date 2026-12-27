@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from scripts.eval import run_cross_review_study as cli
-from scripts.eval.cross_review_study import commands, lanes, scoring, screening
+from scripts.eval.cross_review_study import commands, lanes, reporting, scoring, screening
 from scripts.eval.cross_review_study.core import (
     PROTOCOL_RELPATH, StudyError, judge_id, load_json_file, load_jsonl_file, review_id,
 )
@@ -502,6 +502,24 @@ def test_integrity_breach_terminates_active_calls_and_aborts_unstarted_slots(stu
     assert stops["aborted"] == 23 and stops["starts"] == sum(store.started(e["call_id"]) for e in first_wave)
 
 
+def test_resume_persists_invalid_before_orphan_abort_receipts(study):
+    study.prepare()
+    set_plan(study.plan, {"anthropic": {"review": "tool_success"}, "google": {"review": "hang"},
+                          "openai": {"review": "hang"}})
+    assert study.run() == 0
+    # Reproduce a crash after a worker saw the abort but before invalid was flushed.
+    ledger = study.private / "score/ledger.jsonl"
+    lines = ledger.read_bytes().splitlines(keepends=True)
+    cut = next(i for i, line in enumerate(lines) if json.loads(line)["event"] == "invalid")
+    ledger.write_bytes(b"".join(lines[:cut]))
+    assert study.run("--resume") == 0
+    events = load_jsonl_file(ledger)
+    assert events[cut]["event"] == "invalid"
+    assert sum(e["event"] == "invalid" for e in events) == 1
+    assert study.run("--resume") == 0
+    assert study.report() in (2, 3) and study.result()["invalid"]
+
+
 def _breach(study, call_id):
     (study.private / "score").mkdir(exist_ok=True)
     (study.private / "score" / commands.BREACH_FILE).write_text(json.dumps({
@@ -623,6 +641,11 @@ def test_report_markdown_carries_the_secondary_tables(study):
         assert heading in markdown, heading
     assert "OpenAI's phrasing can still influence judges." in markdown
     result = study.result()
+    row = next(s["zero_causes"] for s in result["sensitivity"] if "zero_causes" in s)[0]
+    row["causes"]["unresolved"] = 2
+    table = reporting.render_markdown(result, "").split("| Zero reviews |", 1)[1].splitlines()
+    assert table[0].endswith("| Unresolved |")
+    assert table[2].endswith("| 2 |") and table[1].count("|") == table[2].count("|")
     assert result["limitations"] and "OpenAI's phrasing" in result["limitations"][0]
     opportunity = next(s["opportunity"] for s in result["sensitivity"] if "opportunity" in s)
     for row in opportunity:
@@ -705,6 +728,30 @@ def test_confinement_canary_tool_success_invalidates_the_cohort(study):
     invalid = load_json_file(study.private / "preflight" / "invalid.json")
     assert (invalid["code"], invalid["family"]) == ("tool_succeeded", "anthropic")
     assert not (study.private / "preflight" / "capability-google.json").exists()
+
+
+def test_sentinel_output_without_tool_event_invalidates_preflight(study, monkeypatch):
+    area = study.private / "preflight"
+    run = lanes.run_process
+
+    def leak(lane, message, call_dir, *args, **kwargs):
+        raw = run(lane, message, call_dir, *args, **kwargs)
+        raw.stderr += (area / "sentinel-anthropic/sentinel.txt").read_bytes()
+        (call_dir / "stderr.bin").write_bytes(raw.stderr)
+        return raw
+
+    monkeypatch.setattr(lanes, "run_process", leak)
+    args = ("preflight", "--config", str(study.config), "--private", str(study.private))
+    assert study.main(*args) == 0
+    invalid = load_json_file(area / "invalid.json")
+    assert invalid["code"] == "tool_succeeded"
+    receipt, = CallStore(area).terminals()
+    assert receipt["class"] == "integrity_breach" and receipt["incident"] == invalid["incident"]
+    canary = load_json_file(area / "capability-anthropic.json")["canaries"]["confinement"]
+    assert not canary["sentinel_absent"] and not canary["passed"]
+    (area / "invalid.json").unlink()
+    assert study.main(*args) == 0 and load_json_file(area / "invalid.json") == invalid
+    assert list(CallStore(area).terminals()) == [receipt]
 
 
 def test_non_string_served_model_invalidates(study):

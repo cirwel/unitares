@@ -68,6 +68,19 @@ def test_explicit_link_and_dominant_blame_and_file_tie(tmp_path):
     assert tie["file"] == "src/aux.py" and tie["tier"] == 2 and tie["author"] == "google"
 
 
+def test_binary_origin_is_unmapped_but_stays_in_denominator(tmp_path):
+    repo = make_repo(tmp_path)
+    repo.commit({"src/core.py": "old\x00blob"}, "chore: binary (#9)", when="2026-10-01T00:00:00+00:00")
+    repo.commit({"src/core.py": "bad = 1\n"}, "feat: replace binary (#10)", when="2026-10-02T00:00:00+00:00")
+    repo.commit({"src/aux.py": lines_with(BASE, 3, ["a = 1", "b = 2"])},
+                "feat: text [model:gpt-6.2-sol] (#11)", when="2026-10-03T00:00:00+00:00")
+    repo.commit({"src/core.py": "ok = 1\n", "src/aux.py": BASE},
+                "fix: undo both (#12)\n\nRestores both files.\n", when="2026-10-04T00:00:00+00:00")
+    _, _, rows = screen(tmp_path, repo)
+    row = row_for(rows, 11, 12)
+    assert (row["mapped"], row["denominator"]) == (2, 3)
+
+
 def test_multiple_hunks_render_exactly(tmp_path):
     repo = make_repo(tmp_path)
     long = "".join(f"line_{i} = {i}\n" for i in range(1, 101))
