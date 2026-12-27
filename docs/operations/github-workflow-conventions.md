@@ -417,8 +417,9 @@ sequence of model invocations. Choose the review that helps the change:
 
 <a id="review-words"></a>**Words.** Each names what the reviewer is given:
 
-- **consult:** one or more other models judge pasted text and are given
-  nothing else. Asking several is still a consult.
+- **consult:** one or more other models judge pasted text, or one project the
+  operator listed when the caller passes `project_dir`. They never see git
+  history or the live system. Asking several is still a consult.
 - **council:** several fresh reviewers examine the work itself, usually with
   different questions (code, frame, live system).
 - **fact check:** a fresh agent re-derives the claims a plan rests on from

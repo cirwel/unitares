@@ -150,6 +150,7 @@ class TestConsultSchema:
             "host_id",
             "host_ids",
             "model",
+            "project_dir",
         }
         with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
             ConsultParams(brief="help", provider="hf")
