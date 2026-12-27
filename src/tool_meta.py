@@ -243,6 +243,9 @@ TOOL_META: Tuple[ToolMeta, ...] = (
     # Multi-agent coordination protocol state
     ToolMeta("cirs_protocol", category="core", tier="advanced", operation="write", stability=BETA,
              related_to=('dialectic', 'self_recovery')),
+    # Router: check reads; claim / release write the caller's own claims
+    ToolMeta("file_claim", category="core", tier="essential", operation="write", stability=BETA,
+             related_to=('store_finding', 'cirs_protocol')),
     # Router: check reads; quick / review resume. STABLE: review / quick / check all were
     ToolMeta("self_recovery", category="core", tier="common", operation="write", stability=STABLE,
              related_to=('request_review', 'check_working_state'),
@@ -328,6 +331,7 @@ ACTION_OPERATIONS: Dict[Tuple[str, str], str] = {
     # and this table is keyed on (tool, action) only, so it stays write.
     ("dialectic", "list"): "read",
     ("export", "history"): "read",
+    ("file_claim", "check"): "read",
     ("knowledge", "details"): "read",
     ("knowledge", "get"): "read",
     ("knowledge", "list"): "read",

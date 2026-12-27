@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from starlette.responses import JSONResponse
 
@@ -243,6 +243,7 @@ async def _execute_http_tool_in_context(
     arguments: dict,
     client_session_id: str | None,
     agent_scope: str | None = None,
+    execute: Callable[[str, dict], Awaitable[Any]] | None = None,
 ):
     from src.mcp_handlers.context import (
         reset_session_context,
@@ -303,7 +304,7 @@ async def _execute_http_tool_in_context(
                     },
                     status_code=403,
                 )
-        return await execute_http_tool(tool_name, arguments)
+        return await (execute or execute_http_tool)(tool_name, arguments)
     finally:
         reset_session_context(context_token)
         reset_session_signals(signals_token)
