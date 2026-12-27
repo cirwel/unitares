@@ -8,6 +8,7 @@
 # Each case runs in a subshell so exits inside lib functions don't kill the
 # harness. Invoked by scripts/dev/check-deploy-lib.sh (CI smoke job).
 set -u
+export UNITARES_DEPLOY_TREE_LOCK=none
 LIB="$(cd "$(dirname "$0")/../ops" && pwd)/deploy-lib.sh"
 SB="$(mktemp -d)"
 pass=0; fail=0
@@ -772,6 +773,117 @@ else bad "restart_service: sidecar-write failure tolerance (rc=$rc8)"; fi
   grep -q 'deploy_lib_log_grep_since "$LOG" "$LOG_OFFSET"' "$DO"
 ) && ok "[guard] deploy-orchestrator.sh warns when the new boot logs an idempotency problem" \
   || bad "deploy-orchestrator.sh idempotency log guard"
+
+# ── deploy_lib_ff_worktree unlocks/relocks read-only deploy trees via hook ──
+(
+  set -euo pipefail
+  ORIGIN_RO="$SB/origin_ro.git"; REPO_RO="$SB/repo_ro"; DEP_RO="$SB/dep_ro"
+  STUB="$SB/stub-tree-lock"; LOG_CALLS="$SB/stub-calls.log"
+  cat > "$STUB" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = "run" ] || exit 64
+tree="$2"; shift 2
+[ "${1:-}" = "--" ] && shift
+printf 'unlock:%s:%s\n' "$tree" "$*" >> "${STUB_CALL_LOG}"
+chmod u+w "$tree/f" 2>/dev/null || true
+rc=0
+"$@" || rc=$?
+printf 'relock:%s\n' "$tree" >> "${STUB_CALL_LOG}"
+chmod a-w "$tree/f" 2>/dev/null || true
+if [ "${STUB_FAIL_RELOCK_ONCE:-0}" = "1" ] && [ ! -f "${STUB_FAIL_RELOCK_SENTINEL:-}" ]; then
+  : > "${STUB_FAIL_RELOCK_SENTINEL}"
+  exit 75
+fi
+exit "$rc"
+SH
+  chmod +x "$STUB"
+  git init -q --bare "$ORIGIN_RO"
+  git init -q -b master "$REPO_RO"
+  ( cd "$REPO_RO" && echo v1 > f && git add f && git commit -qm c1 && git remote add origin "$ORIGIN_RO" && git push -q origin master && git checkout -qb dev )
+  export UNITARES_DEPLOY_TREE_LOCK="$STUB"
+  export STUB_CALL_LOG="$LOG_CALLS"
+  . "$LIB"
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1
+  chmod a-w "$DEP_RO/f"
+  : > "$LOG_CALLS"
+  ( cd "$REPO_RO" && echo v2 > f && git add f && git commit -qm c2 && git push -q origin HEAD:master )
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1
+  [[ "$(cat "$DEP_RO/f")" == "v2" ]] || exit 31
+  [[ ! -w "$DEP_RO/f" ]] || exit 32
+  grep -q "^unlock:$DEP_RO:git -C $DEP_RO merge --ff-only " "$LOG_CALLS" || exit 33
+  grep -q "^relock:$DEP_RO$" "$LOG_CALLS" || exit 34
+
+  # Relock failure after merge moved HEAD must roll HEAD back to PREV even across
+  # a ctime second boundary (index refresh inside unlock prevents reset --keep refusal).
+  PREV_V2="$(git -C "$DEP_RO" rev-parse HEAD)"
+  ( cd "$REPO_RO" && echo v3 > f && git add f && git commit -qm c3 && git push -q origin HEAD:master )
+  export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-failed-once"
+  if deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1; then exit 35; fi
+  unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 36
+
+  # Direct restore across a >1s ctime boundary must succeed (not abort with "not uptodate").
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1 || exit 42
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" != "$PREV_V2" ]] || exit 43
+  sleep 1.1
+  deploy_lib_restore_reviewed_worktree t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 38
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 39
+
+  # Restore with relock-only failure (rc=75 after reset --keep succeeded) returns 0 so callers restart PREV.
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1 || exit 44
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" != "$PREV_V2" ]] || exit 45
+  export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-keep-once"
+  deploy_lib_restore_reviewed_worktree t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 46
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 47
+  unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
+
+  # Misconfigured explicit override must fail closed (never silently fall back to bare git),
+  # including inside deploy_lib_reset_worktree_hard even when HEAD already equals PREV.
+  export UNITARES_DEPLOY_TREE_LOCK="$SB/does-not-exist-lock"
+  if deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1; then exit 37; fi
+  if deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1; then exit 40; fi
+
+  # Hard reset with relock-only failure (rc=75 after git reset succeeded) moves HEAD back to PREV
+  # and returns 0 so caller restarts PREV; an unwritable TMPDIR also works when relock succeeds.
+  export UNITARES_DEPLOY_TREE_LOCK="$STUB"
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1 || exit 53
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" != "$PREV_V2" ]] || exit 54
+  [[ "$(cat "$DEP_RO/f")" == "v3" ]] || exit 55
+  export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-hard-once"
+  deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 41
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 56
+  [[ "$(cat "$DEP_RO/f")" == "v2" ]] || exit 57
+  unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
+
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1 || exit 58
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" != "$PREV_V2" ]] || exit 59
+  TMPDIR="$SB/no-such-tmp-dir" deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 48
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 60
+  [[ "$(cat "$DEP_RO/f")" == "v2" ]] || exit 61
+
+  # Unwritable TMPDIR with a failing reset + relock error (rc=75) must fail closed (no sentinel proof).
+  export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-no-tmp-once"
+  if TMPDIR="$SB/no-such-tmp-dir" deploy_lib_reset_worktree_hard t "$DEP_RO" "0000000000000000000000000000000000000000" >/dev/null 2>&1; then exit 52; fi
+  unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
+
+  # Reassigning HOME after sourcing deploy-lib.sh (as deploy-lease-plane.sh does) still resolves
+  # the operator's deploy-tree-lock binary captured at source time.
+  OP_HOME="$SB/op_home"
+  mkdir -p "$OP_HOME/.local/bin"
+  cp "$STUB" "$OP_HOME/.local/bin/deploy-tree-lock"
+  chmod +x "$OP_HOME/.local/bin/deploy-tree-lock"
+  (
+    unset UNITARES_DEPLOY_TREE_LOCK
+    HOME="$OP_HOME"
+    . "$LIB"
+    HOME="$SB/plist_home"
+    : > "$LOG_CALLS"
+    deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 49
+    grep -q "^unlock:$DEP_RO:" "$LOG_CALLS" || exit 50
+  ) || exit 51
+) && ok "ff_worktree unlocks, relocks, rolls back on relock failure, and fails closed on bad override" \
+  || bad "ff_worktree read-only deploy tree lock wrapper"
 
 echo; echo "passed=$pass failed=$fail"
 rm -rf "$SB"

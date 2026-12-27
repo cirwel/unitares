@@ -191,15 +191,99 @@ deploy_lib_verify_migration_sources() {
   fi
 }
 
+# Run a git mutation against a deployment worktree, unlocking tracked files via
+# deploy-tree-lock when installed so OS-level read-only hardening works below
+# IDE hooks. Falls back transparently when deploy-tree-lock is absent (CI,
+# fresh hosts) or explicitly disabled (UNITARES_DEPLOY_TREE_LOCK=none|0).
+# A configured non-executable override fails closed instead of silently
+# bypassing the lock wrapper.
+# Capture the operator's HOME at library source time so callers like
+# deploy-lease-plane.sh that temporarily override HOME still resolve the
+# operator's deploy-tree-lock binary on refusal/restore paths.
+_DEPLOY_LIB_OPERATOR_HOME="${HOME:-}"
+
+_deploy_lib_with_tree_lock() {
+  local deploy="$1" lock_bin=""
+  shift
+  if [[ -n "${UNITARES_DEPLOY_TREE_LOCK:-}" ]]; then
+    if [[ "$UNITARES_DEPLOY_TREE_LOCK" == "none" || "$UNITARES_DEPLOY_TREE_LOCK" == "0" ]]; then
+      "$@"
+      return $?
+    fi
+    if [[ ! -x "$UNITARES_DEPLOY_TREE_LOCK" ]]; then
+      echo "[deploy-lib] REFUSING: UNITARES_DEPLOY_TREE_LOCK=$UNITARES_DEPLOY_TREE_LOCK is not executable" >&2
+      return 126
+    fi
+    "$UNITARES_DEPLOY_TREE_LOCK" run "$deploy" -- "$@"
+    return $?
+  fi
+  for lock_bin in \
+    "${_DEPLOY_LIB_OPERATOR_HOME}/scripts/bin/deploy-tree-lock" \
+    "${_DEPLOY_LIB_OPERATOR_HOME}/.local/bin/deploy-tree-lock" \
+    "$HOME/scripts/bin/deploy-tree-lock" \
+    "$HOME/.local/bin/deploy-tree-lock"
+  do
+    if [[ -n "$lock_bin" && -x "$lock_bin" ]]; then
+      "$lock_bin" run "$deploy" -- "$@"
+      return $?
+    fi
+  done
+  "$@"
+}
+
+# Run a recovery git reset inside the deploy-tree lock wrapper while cleanly
+# separating "reset succeeded, relock failed (rc=75)" from "reset or wrapper
+# failed". A sentinel file proves reset completion when TMPDIR is writable; a
+# sentinel write failure never fails an rc=0 reset, while a combined mktemp +
+# relock failure fails closed because reset completion cannot be confirmed.
+_deploy_lib_run_recovery_reset() {
+  local tag="$1" deploy="$2" ref="$3" mode="$4" sentinel="" rc=0
+  sentinel="$(mktemp "${TMPDIR:-/tmp}/deploy-reset-ok.XXXXXX" 2>/dev/null || true)"
+  [[ -n "$sentinel" ]] && rm -f "$sentinel"
+  if [[ "$mode" == "keep" ]]; then
+    # Unlocking updates tracked-file ctimes; `git reset --keep` does not refresh
+    # the index first and would abort with "not uptodate" across a second boundary
+    # under core.trustctime=true unless refreshed inside the same unlocked window.
+    _deploy_lib_with_tree_lock "$deploy" \
+      sh -c 'git -C "$1" update-index -q --refresh >/dev/null 2>&1 || true; git -C "$1" reset --keep "$2" || exit $?; [ -n "$3" ] && { : > "$3" 2>/dev/null || true; }; exit 0' _ "$deploy" "$ref" "$sentinel" || rc=$?
+  else
+    _deploy_lib_with_tree_lock "$deploy" \
+      sh -c 'git -C "$1" reset --hard "$2" || exit $?; [ -n "$3" ] && { : > "$3" 2>/dev/null || true; }; exit 0' _ "$deploy" "$ref" "$sentinel" || rc=$?
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    [[ -n "$sentinel" ]] && rm -f "$sentinel"
+    return 0
+  fi
+  if [[ -n "$sentinel" && -f "$sentinel" ]]; then
+    rm -f "$sentinel"
+    echo "[$tag] WARNING: rollback reset reached ${ref:0:8} but relock failed (rc=$rc) — continuing recovery." >&2
+    return 0
+  fi
+  [[ -n "$sentinel" ]] && rm -f "$sentinel"
+  return "$rc"
+}
+
 # Recovery for a revision refusal must preserve local edits. --keep aborts
 # rather than overwriting a conflicting edit or untracked file. Never restart
 # after a refusal, including when safe automatic recovery is impossible.
 deploy_lib_restore_reviewed_worktree() {
-  local tag="$1" repo="$2" previous="$3"
+  local tag="$1" repo="$2" previous="$3" rc=0
   echo "[$tag] restoring pre-deploy revision ${previous:0:8}, preserving local edits" >&2
-  if ! git -C "$repo" reset --keep "$previous"; then
-    echo "[$tag] RECOVERY REQUIRED: automatic rollback would overwrite local changes. They were preserved; reconcile $repo before restarting any service." >&2
+  _deploy_lib_run_recovery_reset "$tag" "$repo" "$previous" keep || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "[$tag] RECOVERY REQUIRED: automatic rollback failed (lock wrapper error or conflicting local changes); reconcile $repo before restarting any service." >&2
     return 1
+  fi
+}
+
+# Hard rollback helper for deploy scripts that rebuild and restart PREV after a
+# failed compile/restart.
+deploy_lib_reset_worktree_hard() {
+  local tag="$1" deploy="$2" ref="$3" rc=0
+  _deploy_lib_run_recovery_reset "$tag" "$deploy" "$ref" hard || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "[$tag] RECOVERY REQUIRED: rollback reset to ${ref:0:8} failed or could not be confirmed (rc=$rc) — reconcile $deploy before restarting." >&2
+    return "$rc"
   fi
 }
 
@@ -294,7 +378,14 @@ deploy_lib_ff_worktree() {
   echo "[$tag] fast-forwarding $deploy to origin/$branch (ff-only; was ${DEPLOY_LIB_PREV:0:8})"
   # Merge the resolved object, not a remote-tracking ref another fetch can move
   # after verification. All callers hold the deployment checkout's lock.
-  git -C "$deploy" merge --ff-only "$target" || return 1
+  if ! _deploy_lib_with_tree_lock "$deploy" git -C "$deploy" merge --ff-only "$target"; then
+    # If the merge advanced HEAD before a post-merge relock failed, restore PREV
+    # so on-disk code is not left ahead of the running process.
+    if [[ "$(git -C "$deploy" rev-parse HEAD 2>/dev/null || true)" != "$DEPLOY_LIB_PREV" ]]; then
+      deploy_lib_restore_reviewed_worktree "$tag" "$deploy" "$DEPLOY_LIB_PREV" || :
+    fi
+    return 1
+  fi
   if ! deploy_lib_verify_expected_revision "$tag" "$deploy" HEAD; then
     deploy_lib_restore_reviewed_worktree "$tag" "$deploy" "$DEPLOY_LIB_PREV" || :
     return 1
