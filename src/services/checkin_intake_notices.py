@@ -25,6 +25,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from src.logging_utils import get_logger
+from src.services.http_request_parser import HttpToolRequestError
 
 logger = get_logger(__name__)
 
@@ -51,7 +53,7 @@ def _post(body: Dict[str, Any]) -> bool:
     bearer = os.getenv("LEASE_PLANE_BEARER_TOKEN") or ""
     if not bearer:
         return False
-    url = urlsplit(os.getenv("LEASE_PLANE_BASE_URL", "http://127.0.0.1:8788"))
+    url = urlsplit(os.getenv("LEASE_PLANE_BASE_URL") or "http://127.0.0.1:8788")
     kind = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     connection = kind(url.hostname or "127.0.0.1", url.port, timeout=_TIMEOUT_S)
     try:
@@ -151,11 +153,21 @@ def note_handler_reached(ctx: Any) -> None:
         current.handler_reached = time.monotonic()
 
 
+# JSON writes the first group as two characters and the second as six.
+_SHORT_ESCAPES = re.compile(r'["\\\n\r\t\b\f]')
+_LONG_ESCAPES = re.compile(r"[\x00-\x07\x0b\x0e-\x1f]")
+
+
+def _text_size(text: str) -> int:
+    size = len(text) if text.isascii() else len(text.encode("utf-8", "replace"))
+    return 2 + size + _SHORT_ESCAPES.subn("", text)[1] + 5 * _LONG_ESCAPES.subn("", text)[1]
+
+
 def _size(value: Any) -> int:
     """About how many bytes the value takes as JSON, without building it: this
     runs on the event loop, and a report can be large."""
     if isinstance(value, str):
-        return 2 + (len(value) if value.isascii() else len(value.encode("utf-8", "replace")))
+        return _text_size(value)
     if isinstance(value, dict):
         return 2 + sum(_size(k) + _size(v) + 2 for k, v in value.items())
     if isinstance(value, (list, tuple)):
@@ -168,8 +180,23 @@ def _is_check_in(name: str, arguments: Any) -> bool:
 
     if resolve_tool_alias(name)[0] != "process_agent_update":
         return False
-    # A receipt lookup is not a check-in.
-    return not isinstance(arguments, dict) or arguments.get("receipt_only") in (None, False)
+    return not _is_receipt_lookup(arguments)
+
+
+def _is_receipt_lookup(arguments: Any) -> bool:
+    """Whether the call only asks for a receipt, which is not a check-in."""
+    if not isinstance(arguments, dict):
+        return False
+    wrapped = arguments.get("kwargs")
+    if isinstance(wrapped, str):
+        try:
+            wrapped = json.loads(wrapped)
+        except ValueError:
+            wrapped = None
+    # Dispatch unwraps these over the outer arguments.
+    asked = {**arguments, **wrapped} if isinstance(wrapped, dict) else arguments
+    # The values the tool's schema reads as true.
+    return str(asked.get("receipt_only")).strip().lower() in {"true", "1", "yes", "on", "t", "y"}
 
 
 def _error_code(reply: Any) -> Optional[str]:
@@ -204,6 +231,9 @@ def _outcome(ctx: Any, reply: Any, raised: Optional[BaseException]) -> Dict[str,
             "assessed": assessed,
             "code": code,
         }
+    # The REST route refuses by raising an error that holds its reply.
+    if isinstance(raised, HttpToolRequestError) and raised.status_code < 500:
+        return {"result": "refused", "code": _error_code(raised.payload)}
     if raised is not None:
         return {
             "result": "raised" if isinstance(raised, Exception) else "cancelled",

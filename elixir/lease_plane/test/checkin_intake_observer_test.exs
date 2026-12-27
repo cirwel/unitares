@@ -395,6 +395,28 @@ defmodule UnitaresLeasePlane.CheckinIntakeObserverTest do
     assert Journal.stats(CheckinIntake.journal()).integrity == :gap
   end
 
+  defmodule JustCompacted do
+    @moduledoc "A journal that was full, and was compacted before its counts are read."
+    use GenServer
+    def init(tries), do: {:ok, tries}
+    def handle_call(:pending, _from, tries), do: {:reply, [], tries}
+
+    def handle_call(:stats, _from, tries),
+      do: {:reply, %{settled_held: 0, replaced_held: 0}, tries}
+
+    def handle_call({:append, _attrs}, _from, 0), do: {:reply, {:error, :full}, 1}
+    def handle_call({:append, _attrs}, _from, tries), do: {:reply, {:ok, tries}, tries + 1}
+  end
+
+  test "an arrival found full just before the compactor frees room is stored", %{dir: dir} do
+    File.mkdir_p!(dir)
+    {:ok, journal} = GenServer.start_link(JustCompacted, 0)
+    {:ok, observer} = Observer.start_link(journal: journal, dir: dir)
+    assert Observer.notice(observer, arrival("a", 1)) == :ok
+    assert %{journal_full: 0, not_stored: 0} = Observer.summary(observer).counts
+    GenServer.stop(observer)
+  end
+
   defp await_new(old, tries \\ 200) do
     case Process.whereis(CheckinIntake.observer()) do
       pid when is_pid(pid) and pid != old ->

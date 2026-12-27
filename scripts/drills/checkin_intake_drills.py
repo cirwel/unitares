@@ -358,16 +358,18 @@ async def verdict(load: Load, status: dict) -> dict:
 
 async def observed(rig: Rig, unfinished: bool) -> dict:
     """The intake's state once notices have stopped changing it."""
-    last = None
+    last, same = None, 0
 
     def check():
-        nonlocal last
+        nonlocal last, same
         state = rig.intake()
         seen = state.get("observed")
         if not seen or (seen["open"] and not unfinished):
             return None
         previous, last = last, seen["counts"]
-        return state if previous == last else None
+        same = same + 1 if previous == last else 0
+        # Polled every 0.25 s, so quiet for 2 s: a pause is not the end.
+        return state if same >= 8 else None
 
     return await rig.wait_for("notices to stop", check, SETTLE_TIMEOUT_S)
 
@@ -408,6 +410,10 @@ async def observe_verdict(load: Load, status: dict, name: str) -> dict:
         # The killed server takes its unsent notices with it.
         if not 0 < counts["arrival"] <= told["sent"]:
             problems.append(f"{counts['arrival']} arrivals for {told['sent']} reports")
+        # Each agent has one report under way when the server is killed.
+        if counts["arrival"] - counts["outcome"] > AGENTS:
+            problems.append(f"{counts['outcome']} outcomes for {counts['arrival']} arrivals")
+        expect("servers heard from", seen["senders"], 2)
         if accepted > told["recorded"]:
             problems.append(f"{accepted} accepted, and the ledger holds {told['recorded']}")
     else:

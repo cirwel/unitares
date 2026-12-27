@@ -119,6 +119,9 @@ def test_what_is_raised_is_reported_and_still_raised(sent, raised, result):
 
 @pytest.mark.parametrize("name, arguments", [
     ("process_agent_update", {"receipt_only": True}),
+    ("process_agent_update", {"receipt_only": "true"}),
+    ("process_agent_update", {"kwargs": {"receipt_only": True}}),
+    ("sync_state", {"kwargs": '{"receipt_only": true}', "receipt_only": False}),
     ("check_working_state", {}),
     ("use_tool", {"tool_name": "sync_state"}),
     ("no_such_tool", {}),
@@ -126,6 +129,44 @@ def test_what_is_raised_is_reported_and_still_raised(sent, raised, result):
 def test_what_is_not_a_check_in_is_not_reported(sent, name, arguments):
     assert _run(reply="same", name=name, arguments=arguments) == "same"
     assert sent == []
+
+
+@pytest.mark.parametrize("arguments", [
+    {"receipt_only": False}, {"receipt_only": True, "kwargs": {"receipt_only": False}},
+    {"kwargs": "not json"}, None,
+])
+def test_what_is_a_check_in_is_reported(sent, arguments):
+    _run(_ctx(), reply=_reply(), arguments=arguments)
+    assert len(sent) == 2
+
+
+def test_a_refusal_the_rest_route_raises_is_a_refusal(sent):
+    from src.services.http_request_parser import HttpToolRequestError
+
+    refusal = HttpToolRequestError(
+        {"success": False, "error": "no", "error_type": "AgentTokenUnbound"}, status_code=403,
+    )
+    with pytest.raises(HttpToolRequestError):
+        _run(raises=refusal)
+    assert (sent[1]["result"], sent[1]["code"]) == ("refused", "AgentTokenUnbound")
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_without_an_address_the_lease_plane_port_is_used(monkeypatch, value):
+    monkeypatch.delenv("LEASE_PLANE_BASE_URL", raising=False)
+    if value is not None:
+        monkeypatch.setenv("LEASE_PLANE_BASE_URL", value)
+    monkeypatch.setenv("LEASE_PLANE_BEARER_TOKEN", "b")
+    opened = []
+
+    def connection(host, port, timeout):
+        opened.append((host, port))
+        raise OSError
+
+    monkeypatch.setattr(notices.http.client, "HTTPConnection", connection)
+    with pytest.raises(OSError):
+        notices._post({})
+    assert opened == [("127.0.0.1", 8788)]
 
 
 def test_nested_entry_points_report_one_check_in(sent):
@@ -175,6 +216,8 @@ def test_a_sender_that_fails_does_not_touch_the_reply(monkeypatch):
 @pytest.mark.parametrize("arguments", [
     {"response_text": "plain " * 100, "complexity": 0.3, "tags": ["a", "b"], "x": None},
     {"response_text": "漢字" * 1000},
+    {"response_text": 'x\n"\\' * 1000},
+    {"response_text": "\x00\x1b" * 1000},
 ])
 def test_size_is_close_to_what_is_stored(arguments):
     stored = len(json.dumps(arguments, ensure_ascii=False).encode())

@@ -329,13 +329,21 @@ defmodule UnitaresLeasePlane.CheckinIntake.Observer do
   # Full may mean full of history, as in `CheckinIntake.submit/1`.
   defp append(journal, attrs, retry? \\ true) do
     with {:error, :full} <- Journal.append(journal, attrs),
-         true <- retry? and Compactor.history?(Journal.stats(journal, 60_000)),
-         :ok <- Journal.compact(journal) do
+         true <- retry?,
+         :ok <- make_room(journal) do
       append(journal, attrs, false)
     else
       false -> {:error, :full}
       other -> other
     end
+  end
+
+  # With no history there is nothing to free, and the second try is still
+  # made: the compactor may have freed it since.
+  defp make_room(journal) do
+    if Compactor.history?(Journal.stats(journal, 60_000)),
+      do: Journal.compact(journal),
+      else: :ok
   end
 
   defp settle(journal, id, ordinal, outcome),
