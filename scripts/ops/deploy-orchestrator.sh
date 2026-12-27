@@ -52,13 +52,17 @@
 set -euo pipefail
 
 APP_SUBDIR="elixir/agent_orchestrator"
-# Everything in the worktree that decides what the running node does. start.sh
-# generates the launch profiles with orchestrator-profiles.py at every start, so
-# a change there, in the modules it imports, or in a client a profile launches
-# needs a restart as much as an Elixir change does. This is the only copy:
-# --runtime-paths prints it for a deployment inventory's subdir column.
-# tests/test_orchestrator_runtime_paths.py fails when an import or a client is
-# missing. One token per entry, no globs: deploy-status.sh word-splits the list.
+# What the orchestrator runs from. start.sh generates the launch profiles with
+# orchestrator-profiles.py at every start, so a change there or in the modules it
+# imports needs a restart as much as an Elixir change does. The programs the
+# profiles launch are listed with the folders their helpers live in; each launch
+# reads those from disk, and listing them keeps this worktree from lagging.
+# Not covered: the server modules the dialectic reviewer reaches through package
+# imports (most of src/), which would restart the node on nearly every commit.
+# They arrive with the next fast-forward and need no restart.
+# --runtime-paths prints the list for a deployment inventory's subdir column.
+# tests/test_orchestrator_runtime_paths.py checks it against the code. One token
+# per entry, no globs: deploy-status.sh word-splits the list.
 RUNTIME_PATHS=(
   "$APP_SUBDIR"
   elixir/unitares_sdk
@@ -68,12 +72,8 @@ RUNTIME_PATHS=(
   src/inference_config.py
   src/local_inference_env.py
   src/trusted_networks.py
-  src/mcp_handlers/support/adopt_lane_client.py
-  src/mcp_handlers/support/antigravity_cli_client.py
-  src/mcp_handlers/support/build_lane_client.py
-  src/mcp_handlers/support/claude_cli_client.py
-  src/mcp_handlers/support/codex_app_server_client.py
-  src/mcp_handlers/support/council_lane_client.py
+  src/mcp_handlers/support
+  agents/common
   agents/dialectic_reviewer
   agents/sdk/src
   docs/operations/adopt-lane-brief.md
