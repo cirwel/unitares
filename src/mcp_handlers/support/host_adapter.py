@@ -80,6 +80,24 @@ def _codex_exec_in_empty_dir(model_args: str) -> str:
     )
 
 
+def claude_shell_command(prefix: str) -> str:
+    """The shell command for a claude lane that runs without a client process.
+
+    Reads ``<prefix>_CLI``, ``<prefix>_PROMPT`` and ``<prefix>_MODEL``. The CLI
+    runs in a fresh empty directory with ``--restricted``, which confines its
+    file access to that directory; ``--tools ""`` alone does not. Shared with
+    the dialectic reviewer's claude backend so the two cannot differ.
+    """
+    run = (f'"${prefix}_CLI" --safe-mode --restricted -p "${prefix}_PROMPT" --tools "" '
+           "--no-session-persistence --output-format json")
+    return (
+        'dir=$(mktemp -d "${TMPDIR:-/tmp}/unitares-claude-XXXXXX") && cd "$dir" || exit 1; '
+        f'if [ -n "${prefix}_MODEL" ]; then {run} --model "${prefix}_MODEL" </dev/null; '
+        f'else {run} </dev/null; fi; '
+        'status=$?; cd / && rmdir "$dir" 2>/dev/null; exit "$status"'
+    )
+
+
 _CODEX_EXEC_COMMAND = (
     'if [ -n "$HA_MODEL" ]; then '
     + _codex_exec_in_empty_dir('-m "$HA_MODEL" ')
@@ -117,13 +135,7 @@ _HOST_COMMANDS = {
     ),
     "claude:host-adapter": (
         "claude",
-        (
-            'if [ -n "$HA_MODEL" ]; then '
-            'exec "$HA_CLI" --safe-mode -p "$HA_PROMPT" --tools "" '
-            '--no-session-persistence --output-format json --model "$HA_MODEL" </dev/null; '
-            'else exec "$HA_CLI" --safe-mode -p "$HA_PROMPT" --tools "" '
-            '--no-session-persistence --output-format json </dev/null; fi'
-        ),
+        claude_shell_command("HA"),
         "anthropic_claude",
     ),
     "antigravity:host-adapter": (
