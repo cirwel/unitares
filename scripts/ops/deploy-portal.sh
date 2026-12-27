@@ -41,7 +41,14 @@ deploy_lib_nudge_lease_plane "$TAG" "deploy-portal.sh" "$DEPLOY"
 roll_back() {
   echo "[deploy] FAILED — $1" >&2
   echo "[deploy] Rolling the worktree back to ${PREV:0:8} and restarting." >&2
-  _deploy_lib_with_tree_lock "$DEPLOY" git -C "$DEPLOY" reset --hard "$PREV"
+  if ! _deploy_lib_with_tree_lock "$DEPLOY" git -C "$DEPLOY" reset --hard "$PREV"; then
+    if [ "$(git -C "$DEPLOY" rev-parse HEAD 2>/dev/null || true)" = "$PREV" ]; then
+      echo "[deploy] WARNING: rollback reset reached ${PREV:0:8} but relock failed — continuing rebuild/restart." >&2
+    else
+      echo "[deploy] RECOVERY REQUIRED: rollback reset to ${PREV:0:8} failed — reconcile $DEPLOY before restarting." >&2
+      exit 1
+    fi
+  fi
   # PREV may predate the hub; then there is nothing of it to rebuild.
   if [ -x "$DEPLOY/elixir/portal/scripts/build-assets.sh" ]; then
     ( cd "$DEPLOY/elixir/portal" && export MIX_ENV=prod && mix compile && scripts/build-assets.sh --strict ) || \

@@ -230,7 +230,11 @@ _deploy_lib_with_tree_lock() {
 deploy_lib_restore_reviewed_worktree() {
   local tag="$1" repo="$2" previous="$3"
   echo "[$tag] restoring pre-deploy revision ${previous:0:8}, preserving local edits" >&2
-  if ! _deploy_lib_with_tree_lock "$repo" git -C "$repo" reset --keep "$previous"; then
+  # Unlocking updates tracked-file ctimes; `git reset --keep` does not refresh
+  # the index first and would abort with "not uptodate" across a second boundary
+  # under core.trustctime=true unless refreshed inside the same unlocked window.
+  if ! _deploy_lib_with_tree_lock "$repo" \
+      sh -c 'git -C "$1" update-index -q --refresh >/dev/null 2>&1 || true; exec git -C "$1" reset --keep "$2"' _ "$repo" "$previous"; then
     echo "[$tag] RECOVERY REQUIRED: automatic rollback failed (lock wrapper error or conflicting local changes); reconcile $repo before restarting any service." >&2
     return 1
   fi

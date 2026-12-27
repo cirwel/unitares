@@ -814,13 +814,20 @@ SH
   grep -q "^unlock:$DEP_RO:git -C $DEP_RO merge --ff-only " "$LOG_CALLS" || exit 33
   grep -q "^relock:$DEP_RO$" "$LOG_CALLS" || exit 34
 
-  # Relock failure after merge moved HEAD must roll HEAD back to PREV.
+  # Relock failure after merge moved HEAD must roll HEAD back to PREV even across
+  # a ctime second boundary (index refresh inside unlock prevents reset --keep refusal).
   PREV_V2="$(git -C "$DEP_RO" rev-parse HEAD)"
   ( cd "$REPO_RO" && echo v3 > f && git add f && git commit -qm c3 && git push -q origin HEAD:master )
   export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-failed-once"
   if deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1; then exit 35; fi
   unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
   [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 36
+
+  # Direct restore across a >1s ctime boundary must succeed (not abort with "not uptodate").
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1
+  sleep 1.1
+  deploy_lib_restore_reviewed_worktree t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 38
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 39
 
   # Misconfigured explicit override must fail closed (never silently fall back to bare git).
   export UNITARES_DEPLOY_TREE_LOCK="$SB/does-not-exist-lock"
