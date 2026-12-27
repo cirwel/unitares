@@ -233,8 +233,9 @@ _deploy_lib_with_tree_lock() {
 
 # Run a recovery git reset inside the deploy-tree lock wrapper while cleanly
 # separating "reset succeeded, relock failed (rc=75)" from "reset or wrapper
-# failed". A sentinel file is used when TMPDIR is writable; a sentinel write
-# failure never fails an otherwise successful git reset.
+# failed". A sentinel file proves reset completion when TMPDIR is writable; a
+# sentinel write failure never fails an rc=0 reset, while a combined mktemp +
+# relock failure fails closed because reset completion cannot be confirmed.
 _deploy_lib_run_recovery_reset() {
   local tag="$1" deploy="$2" ref="$3" mode="$4" sentinel="" rc=0
   sentinel="$(mktemp "${TMPDIR:-/tmp}/deploy-reset-ok.XXXXXX" 2>/dev/null || true)"
@@ -281,7 +282,7 @@ deploy_lib_reset_worktree_hard() {
   local tag="$1" deploy="$2" ref="$3" rc=0
   _deploy_lib_run_recovery_reset "$tag" "$deploy" "$ref" hard || rc=$?
   if [[ "$rc" -ne 0 ]]; then
-    echo "[$tag] RECOVERY REQUIRED: rollback reset to ${ref:0:8} failed (rc=$rc) — reconcile $deploy before restarting." >&2
+    echo "[$tag] RECOVERY REQUIRED: rollback reset to ${ref:0:8} failed or could not be confirmed (rc=$rc) — reconcile $deploy before restarting." >&2
     return "$rc"
   fi
 }

@@ -844,13 +844,23 @@ SH
   if deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1; then exit 37; fi
   if deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1; then exit 40; fi
 
-  # Hard reset with relock-only failure (rc=75 after git reset succeeded) returns 0 so caller restarts PREV,
-  # and an unwritable TMPDIR never turns a successful reset into a false failure.
+  # Hard reset with relock-only failure (rc=75 after git reset succeeded) moves HEAD back to PREV
+  # and returns 0 so caller restarts PREV; an unwritable TMPDIR also works when relock succeeds.
   export UNITARES_DEPLOY_TREE_LOCK="$STUB"
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1 || exit 53
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" != "$PREV_V2" ]] || exit 54
+  [[ "$(cat "$DEP_RO/f")" == "v3" ]] || exit 55
   export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-hard-once"
   deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 41
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 56
+  [[ "$(cat "$DEP_RO/f")" == "v2" ]] || exit 57
   unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
+
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1 || exit 58
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" != "$PREV_V2" ]] || exit 59
   TMPDIR="$SB/no-such-tmp-dir" deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 48
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 60
+  [[ "$(cat "$DEP_RO/f")" == "v2" ]] || exit 61
 
   # Unwritable TMPDIR with a failing reset + relock error (rc=75) must fail closed (no sentinel proof).
   export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-no-tmp-once"
