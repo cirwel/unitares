@@ -424,14 +424,15 @@ async def test_a_release_waits_for_a_claim_in_progress(live_postgres_backend, da
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("extra", [{}, {"agent_id": AMY}, {"client_session_id": None}])
-async def test_a_header_that_names_a_client_is_not_proof(database, send, extra):
+async def test_a_header_that_names_a_client_is_not_proof(database, send, monkeypatch, extra):
     """X-Client-Id names an application, which several agents may share."""
     import httpx
     from starlette.applications import Starlette
     from starlette.routing import Route
 
-    from src.http_routes import tools
+    from src.http_routes import access, tools
 
+    monkeypatch.setattr(access, "_check_http_auth", lambda *a, **k: True)
     await _bo_claims(database)
     app = Starlette(routes=[Route("/v1/tools/call", tools.http_call_tool, methods=["POST"])])
 
@@ -443,11 +444,14 @@ async def test_a_header_that_names_a_client_is_not_proof(database, send, extra):
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             answer = await client.post("/v1/tools/call", headers={"X-Client-Id": "some-app"},
                                        json={"name": "file_claim", "arguments": arguments})
-        return answer.json()
+        assert answer.status_code == 200, answer.text
+        return answer.json()["result"]
 
-    assert BO not in json.dumps(await _post({"action": "check", **extra}))
-    assert BO not in json.dumps(await _post({"action": "check", "paths": [FILE], **extra}))
-    await _post({"action": "claim", "paths": [OTHER], "reason": "r", **extra})
+    assert (await _post({"action": "check", **extra}))["error_code"] == "IDENTITY_REQUIRED"
+    (shown,) = (await _post({"action": "check", "paths": [FILE], **extra}))["claims"]
+    assert set(shown) == {"path", "expires_at"}
+    refused = await _post({"action": "claim", "paths": [OTHER], "reason": "r", **extra})
+    assert refused["success"] is False and "claimed" not in refused
     async with database.acquire() as conn:
         assert await conn.fetchval("SELECT count(*) FROM core.file_claims WHERE path = $1", OTHER) == 0
 
