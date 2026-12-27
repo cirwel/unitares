@@ -1,16 +1,17 @@
 # Agent file claims: v0
 
-**Status: draft design, 2026-12-26.** The operator had expected file claims to
+**Status: step 1 (the server tool) shipped in #3730 on 2026-12-27; step 2 (the
+plugin notices) is in review.** Design drafted 2026-12-26. The operator had expected file claims to
 be a tool that any agent can call, and on this date reopened the question and
 asked for a design. Later that day the operator approved building steps 1 and 2
-of §7 as recommended in §9. Nothing is built yet.
+of §7 as recommended in §9.
 
 ## 1. The need
 
 An agent should be able to say "I am working on this file" so that other agents
-find out before they change it. No MCP tool does that today.
+find out before they change it. Before #3730 no MCP tool did that.
 
-| | Edit lease (built) | `git surface claim` (operator tooling) | File claim (proposed) |
+| | Edit lease (built) | `git surface claim` (operator tooling) | File claim (this design) |
 |---|---|---|---|
 | Taken by | The plugin, on each covered edit | An agent, from a shell | An agent, through MCP |
 | Lasts | One edit | Hours | A piece of work |
@@ -81,7 +82,9 @@ agents given separate worktrees in order to work in parallel.
 **Identity.** The holder comes from the caller's identity and is never an
 argument. Writes require a binding the caller itself presented
 (`proof_origin == "caller_asserted"`); the ordinary
-`requires_identity="required"` setting does not check that. The bar is lower
+`requires_identity="required"` setting does not check that. The evidence must also
+name one agent: a shared connection's `Mcp-Session-Id`, an `X-Client-Id` header
+or an OAuth client can stand for several, so none of them counts. The bar is lower
 than the signed attestation the BEAM document asks for, since a claim blocks no
 edit. `check` without an identity needs `paths`, and returns only whether each
 is claimed and until when. Listing, reasons and holders need an identity, since
@@ -134,6 +137,8 @@ Requirements for the hook:
 - Hook reads stay out of `audit.tool_usage`. Agent calls count as ordinary use.
 - Where a session-end hook exists, it releases that session's claims, not every
   claim under the agent's UUID.
+- A subagent usually carries its driver's session. It releases files by name;
+  `all=true` from a subagent is refused, and its own end releases nothing.
 
 ## 6. What it does and does not promise
 
