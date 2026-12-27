@@ -189,6 +189,16 @@ fi
 if [[ -n "$PLIST_DB_URL" ]]; then
   export UNITARES_LEASE_PLANE_DATABASE_URL="$PLIST_DB_URL"
 fi
+# Match start.sh: the selected environment file can override launchd, and
+# a deployer's shell must never supply a missing service allowlist.
+for key in UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE \
+           UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT \
+           UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS; do
+  unset "$key"
+  if value="$(read_lease_plist_env "$key")"; then
+    export "$key=$value"
+  fi
+done
 if [[ -f "$SECRETS_FILE" ]]; then
   # shellcheck disable=SC1090
   source "$SECRETS_FILE"
@@ -286,6 +296,24 @@ fi
 echo "[deploy] compiling lease_plane (surfaces compile errors before the restart)"
 ( cd "$DEPLOY/elixir/lease_plane" && export MIX_ENV=prod && mix deps.get && mix compile )
 
+# Use the compiled runtime parser without starting a second lease service.
+# Only exported settings will reach the BEAM, just as in start.sh.
+if deploy_var_is_exported UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE \
+    && [[ "${UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE:-}" == 1 ]]; then
+  if ! (cd "$DEPLOY/elixir/lease_plane" && MIX_ENV=prod mix run --no-start -e '
+    raw = System.get_env("UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS")
+    roots = UnitaresLeasePlane.FileWriteExecutor.parse_roots(raw)
+    unless Enum.any?(roots, &File.dir?/1), do: System.halt(1)
+  '); then
+    echo "[deploy] REFUSING: file_write requires a usable directory in UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS. Service not restarted." >&2
+    exit 1
+  fi
+elif deploy_var_is_exported UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT \
+    && [[ "${UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT:-}" == 1 ]]; then
+  echo "[deploy] REFUSING: file_write commit requires file_write dispatch." >&2
+  exit 1
+fi
+
 # kickstart when the plist is unchanged since the last deploy restart; full
 # RELOAD (bootout + bootstrap) when it changed. kickstart reuses launchd's
 # CACHED service definition, so a plist EnvironmentVariables edit silently
@@ -297,6 +325,12 @@ echo "[deploy] compiling lease_plane (surfaces compile errors before the restart
 # rare one. #1933 moved deploy-mcp.sh onto this helper for the same reason;
 # this script was not converted then and a plist edit had to be applied by hand.
 # Called in a conditional (set -e would otherwise exit before the rollback).
+# With no baseline, adopting today's plist hash on kickstart could leave
+# yesterday's write permissions in launchd, even when disabling writes.
+baseline="${UNITARES_DEPLOY_STATE_DIR:-$HOME/.unitares/deploy-state}/$LABEL.plist.sha256"
+if [[ ! -s "$baseline" ]]; then
+  DEPLOY_LIB_FORCE_RELOAD=1
+fi
 echo "[deploy] restarting $LABEL (gui domain — it is a LaunchAgent, not a system daemon)"
 if ! deploy_lib_restart_service "$TAG" "gui/$UID_NUM" "$LABEL" "$PLIST"; then
   echo "[deploy] FAILED — restart did not complete (see above)." >&2

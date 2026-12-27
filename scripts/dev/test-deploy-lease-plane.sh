@@ -42,6 +42,7 @@ deploy_lib_restore_reviewed_worktree() {
 }
 deploy_lib_restart_service() {
   printf 'restart\n' >> "$FAKE_LOG"
+  printf 'force-reload %s\n' "${DEPLOY_LIB_FORCE_RELOAD:-0}" >> "$FAKE_LOG"
   printf 'restart-home %s\n' "$HOME" >> "$FAKE_LOG"
   return "${FAKE_RESTART_RC:-0}"
 }
@@ -75,6 +76,10 @@ SH
   cat > "$CASE/bin/mix" <<'SH'
 #!/usr/bin/env bash
 printf 'mix %s\n' "$*" >> "$FAKE_LOG"
+if [[ "$1" == run && "$2" == --no-start ]]; then
+  # Stand in for the BEAM and verify which root actually reached the child.
+  [[ "${UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS:-}" == "$HOME/data" && -d "$HOME/data" ]] || exit 1
+fi
 exit 0
 SH
   chmod +x "$CASE/bin/mix"
@@ -129,6 +134,7 @@ run_case() {
   set +e
   env \
     HOME="$CASE/home" \
+    UNITARES_DEPLOY_STATE_DIR="$CASE/state-dir" \
     BASH_ENV="$CASE/bash-env" \
     FAKE_BIN="$CASE/bin" \
     FAKE_LOG="$CASE/log" \
@@ -246,6 +252,42 @@ if [[ "$LAST_RC" == 0 ]] \
   ok "the environment opt-in with the writer attestation stays schema-only"
 else
   bad "environment opt-in with the writer attestation"
+fi
+
+setup_case file-write-no-roots
+mkdir "$CASE/home/data"
+: > "$CASE/deploy/scripts/dev/apply_migrations.py"
+"$PLIST_BUDDY_FIXTURE" -c 'Add :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE string 1' "$CASE/fixture.plist"
+run_case "" UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS="$CASE/home/data"
+if [[ "$LAST_RC" != 0 ]] && grep -q 'FileWriteExecutor.parse_roots' "$CASE/log" \
+  && grep -q 'UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS' "$CASE/out" \
+  && ! grep -q '^restart$' "$CASE/log"; then
+  ok "an ambient root cannot authorize a dry-run deployment"
+else
+  bad "file_write missing service roots"
+fi
+
+: > "$CASE/log"
+"$PLIST_BUDDY_FIXTURE" -c 'Add :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS string /' "$CASE/fixture.plist"
+echo 'export UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS="$HOME/data"' >> "$CASE/home/.config/unitares/secrets.env"
+run_case
+if [[ "$LAST_RC" == 0 ]] && grep -q '^mix run --no-start' "$CASE/log" \
+  && grep -q '^force-reload 1$' "$CASE/log" \
+  && grep -q '^restart$' "$CASE/log"; then
+  ok "selected environment overrides the plist and no baseline forces a reload"
+else
+  bad "file_write environment precedence"
+fi
+
+setup_case file-write-commit-only
+: > "$CASE/deploy/scripts/dev/apply_migrations.py"
+"$PLIST_BUDDY_FIXTURE" -c 'Add :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT string 1' "$CASE/fixture.plist"
+run_case
+if [[ "$LAST_RC" != 0 ]] && grep -q 'commit requires' "$CASE/out" \
+  && ! grep -q '^restart$' "$CASE/log"; then
+  ok "commit without dispatch is caught before restart"
+else
+  bad "file_write commit without dispatch"
 fi
 
 setup_case restart-failure-keeps-forward-tree
