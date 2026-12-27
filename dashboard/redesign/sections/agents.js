@@ -699,8 +699,10 @@
     // selects and tears down an open detail's chart).
     const asOf = MODEL.fetchedAt
       ? new Date(MODEL.fetchedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
-    const stuckNote = MODEL.stuckOmitted
-      ? `<span style="color:var(--warn)" title="${esc(MODEL.stuckOmitted)}">⚠ no stuck reasons</span>` : "";
+    const stuckNote = MODEL.stuckRestricted
+      ? `<span style="color:var(--warn)"><a href="/auth/signin">Sign in</a> or add an <a href="#security">operator token</a> in Security to see stuck reasons. Refresh after adding a token.</span>`
+      : MODEL.stuckOmitted
+        ? `<span style="color:var(--warn)">${esc(MODEL.stuckOmitted)}</span>` : "";
     mount.innerHTML = note +
       `<div style="display:flex;gap:var(--space-5);margin-bottom:var(--space-3);font-size:var(--text-xs);color:var(--muted);align-items:center;flex-wrap:wrap">
          <span title="Registry identities seen in the last 14 days. The Overview's Agents card reads a 30-day window, so its total is larger."><b style="color:var(--ink)">${sm.total ?? rows.length}</b> total</span>
@@ -805,10 +807,8 @@
     //
     // PROVENANCE GUARD. A stuck reason is a governance ACCUSATION against a
     // named agent, and the two sides of this join cross the live/snapshot seam
-    // independently. detect_stuck_agents walks the whole fleet, so it is the
-    // call in this pane most likely to fail ALONE (stats() wraps the same call
-    // in .catch(() => null) for exactly that reason) — and DATA.stuckAgents()
-    // then falls back to the BUNDLED snapshot list. This pane has ONE source
+    // independently. In preview, a failed sweep can fall back to the
+    // bundled snapshot list. This pane has ONE source
     // badge and it reflects DATA.agents(), so a partial failure used to stamp
     // fixture findings onto live rows under a "live" badge: a healthy agent
     // wearing a fabricated `critical_margin_timeout`. Enrich only when both
@@ -817,9 +817,10 @@
       const sr = await DATA.stuckAgents();
       // Omitted, not silently absent: the table drops back to its generic
       // staleness tags and the summary bar says the reasons are missing.
-      MODEL.stuckOmitted = sr.source !== MODEL.source
-        ? `stuck reasons withheld — the detection call fell back to the bundled snapshot while this table is ${MODEL.source}`
-        : null;
+      MODEL.stuckRestricted = sr.restricted;
+      MODEL.stuckOmitted = sr.source === "unavailable"
+        ? "Stuck reasons unavailable"
+        : sr.source !== MODEL.source ? "Stuck reasons withheld — agent and detection sources differ" : null;
       if (!MODEL.stuckOmitted) {
         const byId = {};
         (sr.data || []).forEach((s) => { if (s.id) byId[s.id] = s; });

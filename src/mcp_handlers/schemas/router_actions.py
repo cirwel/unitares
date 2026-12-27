@@ -195,10 +195,8 @@ def supplied_fields_unused_by_action(
       (``False`` is kept: ``agrees=False`` on an antithesis is a mis-filing);
     - a default in its string form (``judgment_formed='true'``);
     - a default a workflow alias injected for a parameter the caller omitted.
-      ``request_review`` sets ``use_brief_as_thesis=True`` that way, and where
-      the alias keeps the router's ``action`` (REST, stdio, ``use_tool``) a
-      ``request_review(action='list')`` would otherwise be told about a
-      parameter it never sent. The params step records each injection under
+      ``request_review`` sets ``use_brief_as_thesis=True`` only for its
+      ``request`` action. The params step records each injection under
       ``_param_coercions`` as ``interpretation='alias_default'``.
 
     Empty when the model declares no action map or does not know the action.

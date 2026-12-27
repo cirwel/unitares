@@ -6,6 +6,11 @@ cold-start stage math, or calibration ledger and corroboration mechanics.
 
 ## How the Live Path Reads E, I, S, and V
 
+With `UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1=1` (off by default), warm
+check-ins use current drift and continuity. Automatic and rollup check-ins
+exclude complexity divergence. The maximum outcome term rises from 0.90
+to 1.00. See passive expiry below.
+
 - **E (Energy)** blends complexity divergence and recent recorded outcomes
   (renormalized to 50/50 of the base weight by default under
   `UNITARES_NEUTRALIZE_SENSOR_SELF_LOOPS=1`, which excludes prior governance
@@ -15,7 +20,7 @@ cold-start stage math, or calibration ledger and corroboration mechanics.
   `audit.tool_usage` (`UNITARES_ACTOR_WORK_TOOL_STATS=1`, era `SH1`).
   `continuity_E_input` is omitted by default under
   `UNITARES_DROP_CONTINUITY_E_BLEND=1` (`SH1`). The outcome term applies once
-  three or more outcomes are recorded in the last 24h. It counts them as
+  three or more non-echo outcomes are recorded in the last 24h. It counts them as
   recorded, of any provenance, without attribution to whether your change caused
   them, and an adverse one means rework, not fault. When an adverse outcome
   counts, the check-in carries `outcomes_in_e` saying which outcomes counted,
@@ -65,48 +70,55 @@ cold-start stage math, or calibration ledger and corroboration mechanics.
 
 ## Unread Axes (`HU1`) and Estimation Stages
 
-An axis is a reading only when at least one of its base terms was supplied. When
-none was, the axis is held (default ON under `UNITARES_HOLD_UNREAD_AXES=1`, era
-`HU1`): the published number stays at its last reading, or at a bootstrap
-placeholder if it was never read, and the assessment stops scoring it once ten
-check-ins pass without a reading (`behavioral.assessment.unscored_axes` lists
-the axes a verdict says nothing about).
+Without a supplied base term, `UNITARES_HOLD_UNREAD_AXES=1` (default, `HU1`)
+holds the last reading or bootstrap placeholder. Never-read axes and readings
+aged 10 or older are unscored (`behavioral.assessment.unscored_axes`).
+Each unread check-in increments `since_reading` and age by one, except that
+with `UNITARES_BEHAVIORAL_SENSOR_REPAIR_V1=1` passive substrate ticks add only
+0.25 to age.
 
-The check-in response reports this in `reading_coverage`:
+Check `reading_coverage` for these fields.
 
 - `measured` lists the axes with a supplied base term.
 - `defaulted` lists the rest with the terms that were missing.
 - `v_rests_on_defaults` is true when E or I is a default, since V is derived
   from them.
 
-Filtered response modes show `reading_coverage` whenever the set of defaulted
-axes changes from the previous check-in, including when a reading becomes fully
-measured; full mode always carries it.
+Filtered modes show `reading_coverage` when defaulted axes change, including
+a return to full measurement. Full mode always includes it.
 
-Filtered modes and the `response_mode="compact"` envelope also carry
-`held_axes` on every check-in while an axis is held: check-ins since that
+Filtered modes, `response_mode="full"`, and the `response_mode="compact"` envelope also carry
+`held_axes` on every check-in while a behavioral axis is held: check-ins since that
 axis was last read, or `null` if it never was. A held number is the last
 reading, not a steady one. The default `sync_state` receipt publishes no
-E/I/S/V and omits it; full mode has the same counts in
+E/I/S/V and omits it; full mode also keeps the raw counters in
 `behavioral.state.since_reading`.
 
 Check-in responses, `get_governance_metrics`, `observe` for one agent, the
 event feed and the resident views carry `axis_readings`, which says where each
-shown number comes from. The agent list and `observe` compare show raw
-legacy-estimator state and label it `eisv_source` only.
+shown number comes from. `observe` compare and in-memory `agent(action="list", include_metrics=true)`
+rows show raw legacy-estimator state and label it `eisv_source: "ode_state"`,
+whereas persisted `agent(action="list", include_metrics=true)` rows project the
+stored row's recorded `eisv_source` and `axis_readings`.
 `shown_from` is `behavioral` or `ode_fallback`. Per axis, `status` is `read`
 (measured on this check-in), `held`, `stale`, or `never_read` (the number is a
 placeholder). Under `ode_fallback` every axis is `prior`, with the behavioral
 channel's own status beside it. `source_changed` appears when the source differs
-from your previous check-in: a jump between the two vectors is then a change of
-source, not of your state. The default `sync_state` receipt shows no E/I/S/V
-and carries neither.
+from the source last shown to you in a check-in response (`last check-in` on
+consecutive shown responses, or `when last shown` if a `sync_state` receipt
+intervened): a jump between the two vectors is then a change of source, not of
+your state. The default `sync_state` receipt shows no E/I/S/V, omits both, and
+defers `source_changed` until the next check-in response that publishes E/I/S/V.
 
-When you pass `confidence` on a check-in, the response also carries
-`stated_confidence`: your value, its `source` (`stated`, `capped`, or
-`defaulted` when a relay filled it in), a `reference` (the median of your own
-recent statements, once three exist) and the signed `deviation` from it. It is
-your own readout. Nothing scores it and no axis, risk term or verdict reads it.
+`sync_state(response_mode="compact")` shows `stated_confidence`, its source
+(`stated`, `capped`, `defaulted` or `not_stated`) and, after three statements,
+the next statement's signed deviation from the recent median. The trace is
+observational. With `UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT=1`
+(the default, era CI1), the estimator uses derived confidence even when
+`confidence_reliability.stated_confidence_reported` is true. Setting the flag
+to `0` restores the stated input to drift and the lambda1 gate. The statement
+can still mint a prediction and later inform calibration through a verified
+outcome.
 
 With unread axes held (the default), live estimation stages count check-ins that
 read something:
@@ -167,9 +179,9 @@ posture*; it is not the live path.
   cache carried in the monitor snapshot; durable binding authority lives in the
   database.
 - **Omitted confidence and simulation**: do not reweight the legacy `C(V_ODE)`
-  omitted-confidence estimator without prospective outcome calibration because
-  confidence history can feed later entropy penalties. That derived estimate
-  stays internal: omitted confidence does not mint an agent tactical prediction
+  derived-confidence estimator without prospective outcome calibration because
+  it gates lambda1 on every check-in. It is not recorded into calibration history
+  and is never treated as the agent's forecast: omitted confidence does not mint an agent tactical prediction
   or become an agent-reported calibration observation. Earlier explicit
   predictions remain available for their eventual outcomes. Simulation restores
   prediction bookkeeping and does not write trajectory calibration observations.

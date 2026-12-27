@@ -1,0 +1,1 @@
+- Interface contract 3.5.0: a consult or council that was answered carries guidance.coverage saying its hosts were supplied only the brief; the council's standing note no longer says members answered when none did.
