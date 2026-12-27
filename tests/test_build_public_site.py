@@ -78,17 +78,49 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
 
 
 def test_decision_case_study_is_linked_and_renders_the_comparison(tmp_path):
+    from xml.etree import ElementTree
+
     build(tmp_path, None)
     landing = (tmp_path / "index.html").read_text(encoding="utf-8")
     study = (tmp_path / "decision-retrieval.html").read_text(encoding="utf-8")
     assert 'href="decision-retrieval.html"' in landing.split("<main", 1)[1]
     assert 'href="decision-retrieval.html" class="active">Case study</a>' in study
     assert "docs/public-site/decision-retrieval.md" in study
-    assert "<th>T3 conversation search</th>" in study
-    assert "<th>UNITARES graph search</th>" in study
-    assert study.count("<td>Supported on page 2</td>") == 4
-    assert study.count("<td>Supported in record 1</td>") == 5
-    assert study.count("<td>Unknown</td>") == 1
+
+    # Each block corresponds to a question in the expandable list, in order.
+    def figure(name):
+        start = study.index(f'<figure class="{name}">')
+        end = study.index("</figure>", start) + len("</figure>")
+        return ElementTree.fromstring(study[start:end])
+
+    chart = figure("retrieval")
+    handoffs, shared = chart.findall("div/section")
+    for section in (handoffs, shared):
+        assert len(section.findall("details/ol/li")) == 5
+    for row, (label, supported) in zip(
+        chart.findall("div/section/div"),
+        [
+            ("Handoff alone", [3]),
+            ("Handoff + UNITARES", [1, 2, 3, 4, 5]),
+            ("T3 conversation search", [1, 2, 3, 4]),
+            ("UNITARES search", [1, 2, 3, 4, 5]),
+        ],
+        strict=True,
+    ):
+        assert row.text.strip() == label
+        assert "".join(row.find("strong").itertext()) == f"{len(supported)}/5"
+        blocks = row.findall("span[@aria-hidden='true']/i")
+        assert len(blocks) == 5
+        assert [
+            i for i, block in enumerate(blocks, 1) if block.get("class") == "hit"
+        ] == supported
+    assert "Reviewer model" in handoffs.findall("details/ol/li")[2].findtext("strong")
+    assert "unknown" in shared.findall("details/ol/li")[4].findtext("strong")
+    trace = figure("retrieval-trace").findall("ol/li/b")
+    assert [point.text for point in trace] == ["122", "126", "128"]
+    assert "last available read" in trace[0].tail
+    assert "proposes a feature freeze" in trace[1].tail
+    assert "keep Discord as a fallback" in trace[2].tail
     assert 'id="study-limits"' in study
     assert "t3-thread://" not in study
     assert "/Users/" not in study

@@ -35,8 +35,8 @@ challenge, a correction, and a new agent that rebuilds the story.
 
 ### [Case study](decision-retrieval.html)
 
-Can a new agent tell what you decided? Ten fresh sessions with Claude or
-Gemini searched T3 Code conversations or UNITARES shared memory.
+Four of five handoffs left out a decision. See what fresh agents recovered
+with UNITARES and what changed when T3 Code had the evidence too.
 
 </div>
 <div markdown="1">
