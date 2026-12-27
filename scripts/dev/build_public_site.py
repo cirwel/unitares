@@ -633,12 +633,15 @@ def build(out_dir: Path, cname: str | None) -> None:
         "decision-retrieval.html",
         title="UNITARES shared memory — Can a new agent tell what you decided?",
         description=(
-            "Four of five handoffs left out a decision. An internal case study of what "
+            "We left a decision out of four of five handoffs. An internal case study of what "
             "fresh agents recovered with UNITARES and with T3 Code conversation search."
         ),
         nav="study",
         source_path="docs/public-site/decision-retrieval.md",
-        body=render((SITE / "decision-retrieval.md").read_text(encoding="utf-8"), source_dir=SITE),
+        body=render(
+            (SITE / "decision-retrieval.md").read_text(encoding="utf-8"),
+            source_dir=SITE,
+        ),
     )
 
     # Read-only demo: one incident from the tested fixture, nothing to install.

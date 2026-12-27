@@ -22,7 +22,7 @@ Internal case study by the UNITARES project · 27 December 2026
   Handoff + UNITARES <strong>5<small>/5</small></strong>
   <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i></span>
 </div>
-<p>In a follow-up with T3 search, agents supported <strong>1/5</strong> under the same rule, or <strong>2/5</strong> if we accept a secondhand recap.</p>
+<p>With T3 search, agents supported <strong>1/5</strong> from the handoff or original messages. Counting a secondhand recap would give them <strong>2/5</strong>.</p>
 <details>
 <summary>What did the five handoffs cover?</summary>
 <ol>
@@ -140,10 +140,14 @@ We used Gemini 4 Neon High and Claude Opus 5.6. We told agents when to
 search and allowed up to two searches and three reads. Each condition
 ran once per question. Some sessions overlapped.
 
-We set the scoring rules before each test. In the first, we accepted
-explicit attribution in the handoff or a verified decision record. In
-the second, agents had to cite evidence they opened and get both the
-decision and its scope right. We accepted an accurately attributed
+We set the scoring rules before each test. In the handoff test and its
+T3 follow-up, an agent had to establish what the user chose. We accepted
+explicit attribution in the handoff, an original user message the agent
+opened in T3, or the original decision record it opened in UNITARES.
+The Discord recap alone didn't qualify.
+
+In the second test, agents had to cite evidence they opened and get both
+the decision and its scope right. We accepted an accurately attributed
 account of earlier guidance. One Codex evaluator knew the assignments.
 An unknown answer earned no credit. No agent attributed the proposed
 freeze to the user. We also tested a separate question about a proposed

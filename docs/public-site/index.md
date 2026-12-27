@@ -35,8 +35,8 @@ challenge, a correction, and a new agent that rebuilds the story.
 
 ### [Case study](decision-retrieval.html)
 
-Four of five handoffs left out a decision. See what fresh agents recovered
-with UNITARES and what changed when T3 Code had the evidence too.
+We left a decision out of four of five handoffs. See what fresh agents
+recovered with UNITARES and what changed when T3 Code had the evidence too.
 
 </div>
 <div markdown="1">
