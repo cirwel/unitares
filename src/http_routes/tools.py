@@ -432,16 +432,22 @@ async def http_call_tool(request):
                 "[HTTP] Auto-detected model_type=%s from headers", detected_model
             )
 
-        client_session_id = await _inject_http_client_session(
-            request, parsed.arguments
-        )
-        result = await _execute_http_tool_in_context(
-            request,
-            parsed.tool_name,
-            parsed.arguments,
-            client_session_id,
-            agent_scope,
-        )
+        async def _answer():
+            client_session_id = await _inject_http_client_session(
+                request, parsed.arguments
+            )
+            return await _execute_http_tool_in_context(
+                request,
+                parsed.tool_name,
+                parsed.arguments,
+                client_session_id,
+                agent_scope,
+            )
+
+        # Around the identity prebind, which can wait on the database.
+        from src.services.checkin_intake_notices import with_notices
+
+        result = await with_notices(parsed.tool_name, parsed.arguments, _answer)
         return JSONResponse(
             _build_http_tool_response(parsed.tool_name, result)
         )

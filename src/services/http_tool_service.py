@@ -542,7 +542,12 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         async def _nested_invoker(target_name, target_arguments):
             nonlocal nested_delegated
             nested_delegated = True
-            return await execute_nested_http_tool(target_name, target_arguments)
+            from src.services.checkin_intake_notices import with_notices
+
+            return await with_notices(
+                target_name, target_arguments,
+                lambda: execute_nested_http_tool(target_name, target_arguments),
+            )
 
         invoker_token = set_nested_tool_invoker(_nested_invoker)
         if handler is not None:
