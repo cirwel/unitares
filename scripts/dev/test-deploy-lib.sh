@@ -824,10 +824,19 @@ SH
   [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 36
 
   # Direct restore across a >1s ctime boundary must succeed (not abort with "not uptodate").
-  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1 || exit 42
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" != "$PREV_V2" ]] || exit 43
   sleep 1.1
   deploy_lib_restore_reviewed_worktree t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 38
   [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 39
+
+  # Restore with relock-only failure (rc=75 after reset --keep succeeded) returns 0 so callers restart PREV.
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1 || exit 44
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" != "$PREV_V2" ]] || exit 45
+  export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-keep-once"
+  deploy_lib_restore_reviewed_worktree t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 46
+  [[ "$(git -C "$DEP_RO" rev-parse HEAD)" == "$PREV_V2" ]] || exit 47
+  unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
 
   # Misconfigured explicit override must fail closed (never silently fall back to bare git),
   # including inside deploy_lib_reset_worktree_hard even when HEAD already equals PREV.
@@ -835,11 +844,29 @@ SH
   if deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1; then exit 37; fi
   if deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1; then exit 40; fi
 
-  # Hard reset with relock-only failure (rc=75 after git reset succeeded) returns 0 so caller restarts PREV.
+  # Hard reset with relock-only failure (rc=75 after git reset succeeded) returns 0 so caller restarts PREV,
+  # and an unwritable TMPDIR never turns a successful reset into a false failure.
   export UNITARES_DEPLOY_TREE_LOCK="$STUB"
   export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-hard-once"
   deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 41
   unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
+  TMPDIR="$SB/no-such-tmp-dir" deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 48
+
+  # Reassigning HOME after sourcing deploy-lib.sh (as deploy-lease-plane.sh does) still resolves
+  # the operator's deploy-tree-lock binary captured at source time.
+  OP_HOME="$SB/op_home"
+  mkdir -p "$OP_HOME/.local/bin"
+  cp "$STUB" "$OP_HOME/.local/bin/deploy-tree-lock"
+  chmod +x "$OP_HOME/.local/bin/deploy-tree-lock"
+  (
+    unset UNITARES_DEPLOY_TREE_LOCK
+    HOME="$OP_HOME"
+    . "$LIB"
+    HOME="$SB/plist_home"
+    : > "$LOG_CALLS"
+    deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 49
+    grep -q "^unlock:$DEP_RO:" "$LOG_CALLS" || exit 50
+  ) || exit 51
 ) && ok "ff_worktree unlocks, relocks, rolls back on relock failure, and fails closed on bad override" \
   || bad "ff_worktree read-only deploy tree lock wrapper"
 
