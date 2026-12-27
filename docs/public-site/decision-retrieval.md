@@ -1,115 +1,172 @@
 # Can a new agent tell what you decided?
 
-An agent suggested freezing new features for a tool that assigns work
-through Discord. The user wanted to keep the tool as a fallback. Had the
-user agreed to the freeze?
+Four of five handoffs left out the decision a new agent needed.
+With access to UNITARES, fresh agents recovered all four.
+How much would that matter if they could also find the answers in chat?
 {: .lead }
 
 Internal case study by the UNITARES project · 27 December 2026
 {: .meta }
 
-The answer mattered to the next agent picking up the work. If it treated
-the suggestion as a decision, it could turn down a feature request on the
-strength of a rule nobody had adopted.
+<figure class="retrieval">
+<figcaption>Decisions backed by evidence <span>One block per question · Solid means supported</span></figcaption>
+<div class="retrieval-pair">
+<section>
+<h2><span>01</span> Incomplete handoffs</h2>
+<p>We picked five decisions already recorded in UNITARES. Only one handoff gave the answer.</p>
+<div class="retrieval-score">
+  Handoff alone <strong>1<small>/5</small></strong>
+  <span aria-hidden="true"><i></i><i></i><i class="hit"></i><i></i><i></i></span>
+</div>
+<div class="retrieval-score memory">
+  Handoff + UNITARES <strong>5<small>/5</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i></span>
+</div>
+<details>
+<summary>Which four decisions were missing?</summary>
+<ol>
+  <li>Discord dispatch — whether to keep it as a fallback.</li>
+  <li>Installation — which defaults to change.</li>
+  <li><strong>Reviewer model — already in the handoff.</strong></li>
+  <li>Proposals — which ones to put on hold.</li>
+  <li>Launch wording — how to avoid a naming collision.</li>
+</ol>
+</details>
+</section>
+<section>
+<h2><span>02</span> Evidence in both sources</h2>
+<p>We chose a second set of five questions. One T3 Code conversation and the UNITARES records covered all five.</p>
+<div class="retrieval-score">
+  T3 conversation search <strong>4<small>/5</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i></i></span>
+</div>
+<div class="retrieval-score memory">
+  UNITARES search <strong>5<small>/5</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i></span>
+</div>
+<details>
+<summary>Which question went unanswered?</summary>
+<ol>
+  <li>Did keeping Discord dispatch also freeze new features?</li>
+  <li>How should Claude connect locally and remotely?</li>
+  <li>What did the user want from one app for several AI providers?</li>
+  <li>Did the word “governance” imply control over agents?</li>
+  <li><strong>When should agents look up shared memory? The T3 agent answered “unknown.”</strong></li>
+</ol>
+</details>
+</section>
+</div>
+</figure>
 
-We gave two fresh Gemini sessions the same question. One searched T3 Code
-conversations. The other searched the UNITARES knowledge graph, where an
-agent had recorded the user's decision separately from its own advice.
+The biggest difference was **how far back the evidence went**. Four of
+the five records in the first test predated the T3 project history we
+could see. In the second test, where both sources had the evidence,
+only one answer separated them.
 
-**Both got it right.** Keep dispatch available. The feature freeze was still
-a suggestion. The T3 agent found the exchange on the second page of the
-conversation. The UNITARES agent found both parts in the first record it opened.
+## The reply on the next page
 
-## Five questions, ten fresh sessions
+Consider the one question we asked in both tests. The user had a tool
+for assigning work through Discord. An agent suggested freezing new
+features. Had the user agreed?
 
-We chose five questions with evidence in both systems. All five drew on
-**one T3 conversation**. Two had direct user messages. The other three
-relied on accounts of earlier guidance, some drawn from UNITARES.
+In a follow-up to the first test, we gave fresh agents the same handoffs
+and let them search T3. The agent working on Discord found the right
+conversation. It spent its last available read on a page that ended
+just before the exchange.
 
-For each question, we started two agents in T3 Code with the same model
-and reasoning setting. We gave them the same question and different
-instructions for accessing evidence. Neither inherited the conversation.
-Each chose its own terms and could make two searches and open three
-pages or records.
+<figure class="retrieval-trace">
+<figcaption>Inside the Discord conversation <span>Message positions in T3 Code</span></figcaption>
+<ol>
+  <li><b>122</b> The first agent reaches the end of its page.</li>
+  <li><b>126</b> An agent proposes a feature freeze.</li>
+  <li><b>128</b> The user asks to keep Discord as a fallback.</li>
+</ol>
+</figure>
 
-An answer counted if the agent got the decision and its scope right,
-distinguished the user's intent from an agent's advice, and cited evidence
-it had opened. We counted an honest “unknown” separately from a false claim.
+The agent found an accurate recap, but couldn't verify the user's
+reply. Across all five handoffs, T3 search supported **one answer**
+under our original rule, the reviewer choice already in the handoff.
+Counting the recap would make it **two**. All five UNITARES agents
+opened and cited the matching decision records. The median extra time
+for that lookup, measured against the handoff alone in each pair, was
+8.2 seconds.
 
-| Question | T3 conversation search | UNITARES graph search |
-| --- | --- | --- |
-| Did keeping Discord dispatch also freeze new features? | Supported on page 2 | Supported in record 1 |
-| How should Claude connect to UNITARES locally and remotely? | Supported on page 2 | Supported in record 1 |
-| What did the user want from one app for several AI providers? | Supported on page 2 | Supported in record 1 |
-| Did the word “governance” imply control over agents? | Supported on page 2 | Supported in record 1 |
-| When should agents look up shared memory? | Unknown | Supported in record 1 |
+In the second test, a new T3 agent turned the page. The UNITARES agent
+opened a record that separated the user's choice from the agent's advice.
+**Both got the distinction right.** Keep Discord available. The feature
+freeze was still a suggestion.
 
-The table counts pages and records in the order each agent opened them.
-A page can hold dozens of messages, while a record can cover a single
-decision. Across the ten sessions, agents opened 14 conversation pages
-and 13 graph records, including follow-up reads.
+## Where the agents found the answer
 
-**Four of five answers with T3 search** and **five of five with UNITARES**
-met the scoring rule. Both groups answered both questions with direct user
-messages correctly. No agent turned a suggestion into a user decision.
+In the second test, all five UNITARES agents opened the relevant record
+on their **first read**. The four successful T3 agents reached the evidence
+on their **second read**. Both groups got both questions with direct user
+messages right. The other three questions relied on accounts of earlier
+guidance, some drawn from UNITARES.
 
-Median time from request to answer was 20.3 seconds with T3 and 20.7
-seconds with UNITARES. These times exclude the earlier work of writing
-and maintaining the records.
+The remaining question was whether agents should load shared memory
+automatically. The UNITARES agent cited an August decision to search when
+earlier work matters and leave automatic recall off at startup. The T3
+agent found the right conversation twice, cited proposals and said it
+couldn't establish the policy.
 
-## The question that separated them
+Replaying its first page request returned a sentence describing that
+decision. The log kept only metadata about the original response.
+We can't tell whether the agent received the sentence or missed it
+while reading.
 
-Should agents load shared memory at the start of every session? The
-UNITARES agent cited a policy an agent had recorded in August. It called
-for agents to search when earlier work matters to the task and to leave
-automatic recall off at startup.
+A page can hold dozens of messages. A record can cover a single decision.
+Including follow-up checks, agents opened 14 T3 pages and 13 UNITARES
+records. Median time to answer was 20.3 seconds with T3 and 20.7 seconds
+with UNITARES. These times exclude writing and maintaining the records.
 
-The T3 agent found the right conversation twice. It cited proposals for
-improving recall and said it couldn't establish the policy. When we
-repeated its first page request, the response included a sentence
-describing the August decision. The activity log preserved the request
-but only metadata about the response. We can't tell whether the agent
-received that sentence or missed it while reading.
+## Would a better handoff have been enough?
 
-## Why we tested both sources
+We tried that first. In a separate exercise, the history already contained
+the information needed to act. Agents chose the right next step in all
+five cases with or without a short briefing. Including preparation, the
+briefing took longer in four pairs. The median increase within pairs was
+58% with preparation and 9% without it.
 
-We started by asking whether a better handoff would help. In a separate
-five-pair exercise, agents picked the right next action every time, with
-or without an extra briefing. Adding the briefing took longer in four
-pairs once we included preparation.
-
-Then we left decisions out of the handoff. Agents could support one of
-five decisions from the handoff alone and all five with UNITARES search.
-Four of the records predated the visible T3 history, so that exercise
-mostly tested how much history was available.
-
-For the five questions above, we checked that both systems had the
-evidence. Before involving fresh agents, we ran the same 15 searches
-in each system. Both ranked the intended source in the top three on
-eight of 15 searches. T3 returned a conversation. UNITARES returned a record.
-
-We also combined two short searches per question, alternating results
-from each list and keeping the first three distinct sources. We checked
-whether the first page or record from a matching result contained the
-evidence. That worked for **three questions with T3 and two with
-UNITARES**. Reversing which list came first gave both systems three.
-The fresh sessions let agents choose their own queries and follow up.
-
-## What we'll carry forward
-
-When a conversation settles a question, we can make the next agent's job
-easier by recording **what the user chose, what remains open, and where
-to check the original exchange**. In the Discord example, the most useful
-part of the record was the line that identified whose idea the freeze was.
+For our team, the useful habit is to write down **what the user chose,
+what remains open and where to check the exchange**. The next person
+asking for a Discord feature shouldn't have to work out who proposed
+the freeze.
 
 ## Study limits
 
-We used Gemini 4 Neon High for dispatch and recall, and Claude Opus 5.6
-for the other questions. We fixed the scoring rules before the runs.
-A single Codex evaluator knew which system each agent used. Each pair
-ran once and some sessions overlapped. The conversation and run logs
-remain private. We would need more projects and independent conversations
-to draw conclusions about speed or accuracy across teams.
+We ran the tests inside one project. Each comparison used fresh T3 Code
+sessions with the same question, model and reasoning setting per pair.
+We used Gemini 4 Neon High and Claude Opus 5.6. We told agents when to
+search and allowed up to two searches and three reads. Each condition
+ran once per question. Some sessions overlapped.
+
+We set the scoring rules before each test. In the first, we accepted
+explicit attribution in the handoff or a verified decision record. In
+the second, agents had to cite evidence they opened and get both the
+decision and its scope right. We accepted an accurately attributed
+account of earlier guidance. One Codex evaluator knew the assignments.
+An unknown answer earned no credit. No agent attributed the proposed
+freeze to the user.
+
+<details class="retrieval-method" markdown="1">
+<summary>What happened when we fixed the search terms?</summary>
+
+Before the second test we ran 15 identical queries in each system.
+Both ranked the target in the top three eight times. The first page
+or record contained the evidence in four searches with T3 and eight
+with UNITARES. Reading one older page brought T3 to eight too.
+
+We also combined two short queries per question, alternating results
+and keeping the first three distinct sources. On the first page or
+record, T3 surfaced evidence for three questions and UNITARES for two.
+Reversing the query order gave both systems three. In the agent tests,
+agents chose their own terms and could follow up.
+
+</details>
+
+The conversation and run logs remain private. A comparison across teams
+would need more projects, independent conversations and repeated trials.
 
 [Follow a recorded example](demo.html) ·
 [UNITARES project evidence and limits](../EVIDENCE_AND_LIMITS.md)

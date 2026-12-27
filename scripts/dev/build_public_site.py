@@ -633,8 +633,8 @@ def build(out_dir: Path, cname: str | None) -> None:
         "decision-retrieval.html",
         title="UNITARES shared memory — Can a new agent tell what you decided?",
         description=(
-            "An internal case study of ten Claude and Gemini sessions using T3 Code "
-            "conversation search or UNITARES shared memory to recover past decisions."
+            "Four of five handoffs left out a decision. An internal case study of what "
+            "fresh agents recovered with UNITARES and with T3 Code conversation search."
         ),
         nav="study",
         source_path="docs/public-site/decision-retrieval.md",
