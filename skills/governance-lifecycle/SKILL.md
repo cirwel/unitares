@@ -266,9 +266,9 @@ tools omitted from the initial listing.
   `export`
 - **Specialized**: `observe`, `config`, `list_tools`, `describe_tool`,
   `use_tool` (and deprecated `call_model` — use `consult(effort="standard")`)
-- **File claims**: before a change that takes several edits to a file others may
-  touch, `file_claim(action="claim", paths=[...], reason="...")`. It informs
-  other agents and blocks no edit; release with `all=true` when done.
+- **File claims**: before several edits to a file others may touch,
+  `file_claim(action="claim", paths=[...], reason="...")`. Blocks no edit;
+  release with `all=true`.
 - **Active-call notices**: successful calls may carry `knowledge_changes`
   (up to 3 coalesced row pointers); read details before acting and acknowledge
   exact revision UUIDs via `knowledge(action="notices")`.
