@@ -103,9 +103,11 @@ tool answers that claims are not available.
 
 ## 5. The plugin: notices only
 
-Before an edit, the hook asks for claims on that file and shows any held by
-someone else, with holder, reason and expiry. **It never blocks an edit.** Edit
-leases carry on unchanged.
+Before an edit, the hook asks for claims on that file and adds a notice of any
+held by someone else, with holder, reason and expiry. **It never blocks an
+edit.** Edit leases carry on unchanged. Hosts show such a notice beside the
+edit's result, so the agent reads it after its first edit of that file. An agent
+that wants to know sooner calls `check`.
 
 Blocking is left out because the hook cannot reliably tell whose claim it sees:
 
@@ -140,7 +142,7 @@ no plugin, will not learn of a claim. Shell edits are not seen. Claims coordinat
 cooperating agents on one server and are not access control.
 
 Public wording, once built: "Any MCP agent can say which files it is working on.
-The plugin shows those claims before an edit." No public surface says this
+The plugin tells an agent when it edits a file someone else has claimed." No public surface says this
 before then.
 
 ## 7. Build order
