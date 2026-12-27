@@ -478,7 +478,10 @@ def _map_line(repo, frame, fix, path, line, info, added_cache):
         return "path_changed"
     key = (origin.sha, path)
     if key not in added_cache:
-        hunks = gitsrc.file_diff(repo, origin.parents[0], origin.sha, path, 0)
+        try:
+            hunks = gitsrc.file_diff(repo, origin.parents[0], origin.sha, path, 0)
+        except gitsrc.BinaryDiffError:
+            hunks = []  # no added-line witness, but the deletion still counts
         added_cache[key] = {l.new_no: l.content for h in hunks for l in h.lines if l.sign == "+"}
     if added_cache[key].get(info.origin_line) != info.content:
         return "no_matching_added_line"

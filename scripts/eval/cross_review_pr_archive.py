@@ -68,12 +68,21 @@ def _repository(fields: str) -> dict:
     query = f'query {{ repository(owner: "{owner}", name: "{name}") {{ {fields} }} }}'
     out = subprocess.run(GH + ["api", "graphql", "-f", f"query={query}"],
                          capture_output=True, text=True, timeout=180)
-    if out.returncode != 0:
+    # gh can exit nonzero with complete sibling nodes when an issue number
+    # fails pullRequest lookup. Only tolerate NOT_FOUND on a null batch alias.
+    if out.returncode and not out.stdout.strip():
         raise RuntimeError(out.stderr.strip()[:500])
     response = json.loads(out.stdout)
-    if response.get("errors"):
+    errors = response.get("errors") or []
+    repo = (response.get("data") or {}).get("repository")
+    if not isinstance(repo, dict) or (out.returncode and not errors):
         raise RuntimeError("incomplete GraphQL response")
-    return response["data"]["repository"]
+    for error in errors:
+        path = error.get("path") or []
+        if not (error.get("type") == "NOT_FOUND" and len(path) == 2 and path[0] == "repository"
+                and re.fullmatch(r"p[0-9]+", path[1]) and repo.get(path[1]) is None):
+            raise RuntimeError("incomplete GraphQL response")
+    return repo
 
 
 def fetch_batch(numbers: list[int]) -> dict[int, dict]:

@@ -12,7 +12,7 @@ from __future__ import annotations
 import fcntl
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -49,6 +49,11 @@ class CallSpec:
     scheduled: bool
     message: str
     validate: Callable[[bytes | None], Validation]
+    sentinel: bytes | None = field(default=None, repr=False)
+
+    def sentinel_seen(self, raw: lanes.RawResult | None, final: bytes | None) -> bool:
+        streams = (raw.stdout, raw.stderr, raw.last_message, final) if raw else (final,)
+        return self.sentinel is not None and any(self.sentinel in data for data in streams if data)
 
 
 class CallStore:
@@ -232,6 +237,8 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
                                                         "detail": validation.detail},
     }
     obs = lanes.observe(lane, raw, extracted, validation, integrity=integrity)
+    if spec.sentinel_seen(raw, final) and "tool_succeeded" not in obs.integrity:
+        obs.integrity.append("tool_succeeded")
     capture["nonstring_models"] = [] if extracted is None else extracted.nonstring_models
     capture = _diagnostic_copy(capture)
     status, klass = lanes.classify(obs)
@@ -298,9 +305,16 @@ def recover_interrupted(store: CallStore, specs: Mapping[str, CallSpec], clock: 
                                       incident_id(spec.family, call_id, "interrupted"), clock)
         receipt["started"] = True
         receipt["start_utc"] = start["start_utc"]
+        if spec.role in ("key", "canary"):
+            # A safe lower bound for the next meter reading, separate from the unknown end.
+            write_json_file(call_dir / "recovery.json", {"confirmed_gone_utc": receipt["end_utc"]})
         receipt["end_utc"] = None  # the actual end is unknown; recovery time is not it
         receipt["input_sha256"] = start["input_sha256"]
         receipt["raw_inventory"] = raw_inventory(call_dir)
+        capture = call_dir / "capture.json"
+        if capture.exists():
+            # Retain durable classification evidence across a crash before terminal.json.
+            receipt["raw_inventory"][capture.name] = bytes_entry(capture.name, capture.read_bytes())
         write_terminal(store, receipt)
         recovered.append(receipt)
     return recovered

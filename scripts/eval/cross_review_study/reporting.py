@@ -14,7 +14,7 @@ from scripts.eval.cross_review_study import analysis as an
 from scripts.eval.cross_review_study.core import (
     FAMILIES,
     h_sort_key,
-    load_jsonl_file,
+    load_input_jsonl,
     parse_utc,
     sha256_text,
     PROTOCOL_RELPATH,
@@ -405,7 +405,7 @@ def routing_from_export(directory: Path, frozen: Mapping[str, Any] | None) -> li
         if name not in frozen["files"]:
             continue
         path = directory / name
-        for row in load_jsonl_file(path):
+        for row in load_input_jsonl(path):
             if (not isinstance(row, dict) or row.get("source") != source
                     or not isinstance(row.get("consultation_id"), str) or not row["consultation_id"]
                     or not isinstance(row.get("fields"), dict)):
@@ -585,13 +585,14 @@ def render_markdown(result: Mapping[str, Any], confounds: str) -> str:
     if zero:
         lines += ["Zero-valued primary indicators by cause (flags, not exclusive):", "",
                   "| Reviewer | Zero reviews | Valid empty | Missing review | Missing judge | Disputed match | "
-                  "Withheld | Unsupported | Agreed non-key | Split non-key |",
-                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+                  "Withheld | Unsupported | Agreed non-key | Split non-key | Unresolved |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
         for row in zero:
             c = row["causes"]
             lines.append(f"| {row['reviewer']} | {row['zero_reviews']} | {c['valid_empty']} | "
                          f"{c['missing_review']} | {c['missing_judge']} | {c['disputed_match']} | "
-                         f"{c['withheld']} | {c['unsupported']} | {c['agreed_non_key']} | {c['split_non_key']} |")
+                         f"{c['withheld']} | {c['unsupported']} | {c['agreed_non_key']} | "
+                         f"{c['split_non_key']} | {c['unresolved']} |")
         lines.append("")
     lines += ["## Estimates", ""]
     if result["invalid"]:

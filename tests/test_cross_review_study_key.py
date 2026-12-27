@@ -137,6 +137,33 @@ def test_key_time_limit_stops_globally(tmp_path, monkeypatch):
     assert len(cursor["unused_tail"]["openai"]) == 2
 
 
+def test_pending_check_at_freeze_completes_cursor_without_dispatch(tmp_path, monkeypatch):
+    repo, _ = pairs_repo(tmp_path / "repo", 3)
+    env = KeyEnv(tmp_path, monkeypatch, repo)
+    assert env.preflight() == 0
+    execute = commands.execute
+    calls = []
+
+    def cross_freeze(store, spec, *args, **kwargs):
+        outcome = execute(store, spec, *args, **kwargs)
+        calls.append(spec.family)
+        if len(calls) == 3:
+            env.clock.current = commands.FREEZE_TARGET
+        return outcome
+
+    monkeypatch.setattr(commands, "execute", cross_freeze)
+    assert env.key() == 0
+    cursor = env.cursor()
+    first, missed = cursor["steps"]
+    assert cursor["complete"] and cursor["stopped"]["reason"] == "key_time_limit"
+    assert cursor["accepted"]["openai"] == [first["artifact_id"]]
+    assert len(cursor["unused_tail"]["openai"]) == 1
+    assert not missed["accepted"] and missed["check_call"] is None
+    assert missed["reasons"] == ["check:freeze_target"]
+    assert env.key() == 0 and env.cursor() == cursor
+    assert calls == ["openai", "google", "openai"]
+
+
 def readings_file(env, rows):
     path = env.private / "inputs" / "capacity-readings.jsonl"
     with open(path, "a") as fh:
@@ -166,6 +193,29 @@ def test_fresh_readings_gate_and_resume(tmp_path, monkeypatch):
     env.clock.current = utc("2026-12-10T10:00Z")
     assert env.key() == 0
     assert len(env.cursor()["accepted"]["openai"]) == 2
+
+
+def test_interrupted_draft_requires_a_new_meter_reading(tmp_path, monkeypatch):
+    repo, _ = pairs_repo(tmp_path / "repo", 2)
+    env = KeyEnv(tmp_path, monkeypatch, repo)
+    assert env.preflight() == 0
+    readings_file(env, [reading("openai", "2026-12-10T08:30:00Z", 58)])
+    env.clock.current = utc("2026-12-10T09:00Z")
+    with monkeypatch.context() as patch:
+        def interrupt(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        patch.setattr(lanes, "run_process", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            env.key()
+    readings_file(env, [reading("openai", "2026-12-10T09:05:00Z", 57, "study_only", 1)])
+    env.clock.current = utc("2026-12-10T09:15Z")
+    assert env.key() == cli.EXIT_AWAITING_READINGS
+    interrupted, = CallStore(env.private / "keys").terminals()
+    assert interrupted["status"] == "interrupted" and interrupted["end_utc"] is None
+    readings_file(env, [reading("openai", "2026-12-10T09:30:00Z", 57, "study_only", 0)])
+    env.clock.current = utc("2026-12-10T10:00Z")
+    assert env.key() == 0
 
 
 def test_capacity_reservation_stops_key_work(tmp_path, monkeypatch):
@@ -263,6 +313,31 @@ def test_pin_mismatch_on_a_key_check_invalidates_the_cohort_and_stops_key_dispat
                                      receipt["incident"])
     assert closure["accepted"]["openai"] == [first["artifact_id"]]
     assert not (out / "enrollment-v0.json").exists()
+
+
+def test_interruption_after_capture_preserves_key_invalidation(tmp_path, monkeypatch):
+    from scripts.eval.cross_review_study import ledger
+
+    repo, _ = pairs_repo(tmp_path / "repo", 2)
+    env = KeyEnv(tmp_path, monkeypatch, repo)
+    assert env.preflight() == 0
+    set_plan(env.plan, {"google": {"check": "dated_model"}})
+    write = ledger.write_terminal
+
+    def interrupt(store, receipt):
+        if receipt["status"] == "pin_mismatch":
+            raise KeyboardInterrupt
+        write(store, receipt)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "write_terminal", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            env.key()
+    assert env.key() == 0
+    cursor = env.cursor()
+    assert cursor["stopped"]["code"] == "pin_mismatch" and len(cursor["steps"]) == 1
+    receipt = CallStore(env.private / "keys").terminal(cursor["stopped"]["call_id"])
+    assert receipt["status"] == "interrupted"
 
 
 def test_fresh_readings_use_each_meters_latest_reading(tmp_path, monkeypatch):

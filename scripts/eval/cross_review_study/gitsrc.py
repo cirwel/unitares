@@ -322,10 +322,14 @@ def parse_hunks(diff: bytes) -> list[Hunk]:
     return hunks
 
 
+class BinaryDiffError(StudyError):
+    """Git emitted a binary marker instead of line hunks."""
+
+
 def file_diff(repo: str, old: str, new: str, path: str, context: int) -> list[Hunk]:
     out = git(repo, "diff", f"-U{context}", *_DIFF_FLAGS, old, new, "--", path)
     if b"\nBinary files " in out or out.startswith(b"Binary files "):
-        raise StudyError(f"binary diff for {path}")
+        raise BinaryDiffError(f"binary diff for {path}")
     return parse_hunks(out)
 
 

@@ -1,6 +1,10 @@
 """Unit tests for the mechanical PR-archive exporter (no network)."""
 import importlib.util
+import json
+import subprocess
 from pathlib import Path
+
+import pytest
 
 _SPEC = importlib.util.spec_from_file_location(
     "cross_review_pr_archive",
@@ -56,3 +60,18 @@ def test_unavailable_diff(monkeypatch):
             raise error
         monkeypatch.setattr(archive.subprocess, "run", fail)
         assert archive.fetch_diff(7) is None
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_missing_pr_retains_complete_siblings(monkeypatch, returncode):
+    response = {"data": {"repository": {"p1": {"number": 1}, "p2": None, "p3": {"number": 3}}},
+                "errors": [{"type": "NOT_FOUND", "path": ["repository", "p2"]}]}
+
+    def run(args, **kwargs):
+        return subprocess.CompletedProcess(args, returncode, json.dumps(response), "missing PR")
+
+    monkeypatch.setattr(archive.subprocess, "run", run)
+    assert archive.fetch_batch([1, 2, 3]) == {1: {"number": 1}, 3: {"number": 3}}
+    response["errors"][0]["path"] = ["repository"]
+    with pytest.raises(RuntimeError):
+        archive.fetch_batch([1, 2, 3])

@@ -1254,7 +1254,7 @@ def test_routing_inventory_validation_and_unavailable_marking(tmp_path):
 
 def test_routing_join_uses_independent_sources_and_limits_disclosure(tmp_path):
     from scripts.eval.cross_review_study import reporting
-    from scripts.eval.cross_review_study.core import inventory_entry, sha256_text, write_jsonl_file
+    from scripts.eval.cross_review_study.core import inventory_entry, sha256_text
 
     host = reporting.ROUTING_HOSTS[0]
     inventory = {}
@@ -1267,7 +1267,7 @@ def test_routing_join_uses_independent_sources_and_limits_disclosure(tmp_path):
         name = reporting.ROUTING_FILES[reporting.ROUTING_SOURCES.index(source)]
         rows = [{"source": source, "fields": fields, "time": "2026-11-20T00:00:00Z",
                  "consultation_id": str(i)} for i in range(6)]
-        write_jsonl_file(tmp_path / name, rows + rows)
+        (tmp_path / name).write_text("".join(json.dumps(row) + "\n" for row in rows + rows))
         inventory[name] = inventory_entry(tmp_path / name, name)
     result = reporting.routing_from_export(tmp_path, {"files": inventory})
     assert "retained bytes" not in J(result)
