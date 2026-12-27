@@ -161,6 +161,7 @@ def lane_config_overrides(
     extra_read: Sequence[str] = (),
     extra_deny: Sequence[str] = (),
     set_env: Mapping[str, str] | None = None,
+    extra_config: Sequence[str] = (),
 ) -> list[str]:
     """The ``-c key=value`` overrides every codex lane runs with, in order.
 
@@ -173,7 +174,8 @@ def lane_config_overrides(
     A lane that must read more (the PR review lane reads a checkout) passes
     ``extra_read`` paths and ``extra_deny`` globs, applied after them, and
     ``set_env`` for commands: each name is also added to the environment
-    allow-list, which would otherwise drop it."""
+    allow-list, which would otherwise drop it. ``extra_config`` holds further
+    ``key=value`` overrides, appended last."""
     profile = profile or new_profile_name()
     entries = {":root": "deny", ":minimal": "read"}
     for root in codex_readable_roots(cli):
@@ -197,6 +199,7 @@ def lane_config_overrides(
         f"shell_environment_policy.include_only={json.dumps([*_COMMAND_ENV_NAMES, *env])}",
         *(f"shell_environment_policy.set.{name}={json.dumps(value)}" for name, value in env.items()),
         *(f"features.{name}=false" for name in _DISABLED_FEATURES),
+        *extra_config,
     ]
 
 
@@ -363,10 +366,14 @@ def project_overrides(project: str | None) -> dict[str, list[str]]:
     """``lane_config_overrides`` keywords that open one project for reading."""
     if project is None:
         return {}
-    denied = [f"{project}/.git", f"{project}/.git/**"]
-    for name in (".env*", "*.env", ".unitares", ".unitares/**"):
-        denied += [f"{project}/{name}", f"{project}/**/{name}"]
-    return {"extra_read": [project], "extra_deny": denied}
+    denied = []
+    for name in (".git", ".env*", "*.env", ".unitares"):
+        for pattern in (name, f"{name}/**"):
+            denied += [f"{project}/{pattern}", f"{project}/**/{pattern}"]
+    # Text in the project must not be able to send its files out in a search,
+    # and the image tool is not known to follow the permission profile.
+    return {"extra_read": [project], "extra_deny": denied,
+            "extra_config": ['web_search="disabled"', "features.view_image=false"]}
 
 
 def project_prompt(prompt: str, project: str | None) -> str:

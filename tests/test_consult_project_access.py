@@ -1,6 +1,7 @@
 """consult(project_dir=...): which directory a host may read, and who may ask."""
 import json
 import os
+import shutil
 import subprocess
 from unittest.mock import patch
 
@@ -69,6 +70,32 @@ def test_everything_else_is_refused(repo, tmp_path):
     assert _reason(odd, [repo]) == "project_dir_unsafe_name"
 
 
+def test_a_removed_working_copy_opens_nothing(repo):
+    """Git keeps listing a removed copy; what stands there now is not one."""
+    copy, outside = repo.parent / "app-topic", repo.parent / "outside"
+    outside.mkdir()
+    shutil.rmtree(copy)
+    copy.symlink_to(outside)
+    for path in (copy, outside):
+        assert _reason(path, [repo]) == "project_not_listed"
+    copy.unlink()
+    copy.mkdir()
+    assert _reason(copy, [repo]) == "project_not_listed"
+    # Only one side pointing at the other is not enough.
+    entry = repo / ".git" / "worktrees" / "app-topic"
+    (outside / ".git").write_text(f"gitdir: {entry}\n")
+    assert _reason(outside, [repo]) == "project_not_listed"
+
+
+def test_home_and_a_project_without_its_own_git_are_refused(repo, monkeypatch):
+    monkeypatch.setenv("HOME", str(repo.parent / "app-topic" / "me"))
+    assert _reason(repo.parent / "app-topic", [repo]) == "project_not_listed"
+    child = repo / "child"
+    child.mkdir()
+    assert _reason(child, [child]) == "project_not_listed"
+    assert _reason(repo.parent / "app-topic", [child]) == "project_not_listed"
+
+
 def _parse(projects):
     return inference_config.parse_text(json.dumps({"version": 1, "projects": projects}))
 
@@ -80,6 +107,12 @@ def test_hosts_file_lists_single_projects_only(repo):
                 [f"{repo}:/etc"], [7], "x"):
         with pytest.raises(inference_config.InferenceConfigError):
             _parse(bad)
+    # The colon may only appear once a link is resolved.
+    odd, link = repo.parent / "a:b", repo.parent / "plain"
+    shutil.copytree(repo, odd)
+    link.symlink_to(odd)
+    with pytest.raises(inference_config.InferenceConfigError):
+        _parse([str(link)])
 
 
 def _scope(peer="127.0.0.1", headers=(), **extra):
@@ -173,8 +206,18 @@ async def test_without_project_dir_nothing_changes(ask):
     {"host_id": "ollama:local"},
 ])
 async def test_a_refused_call_reaches_no_host(ask, arguments):
-    reply, sent, _ = await ask(**arguments)
-    assert sent == [] and reply["success"] is False
+    with patch.object(consultation, "run_model_inference") as local_model:
+        reply, sent, _ = await ask(**arguments)
+    assert sent == [] and not local_model.called
+    assert reply["error_code"] in {"CONSULT_PROJECT_REFUSED", "CONSULT_POLICY_UNSATISFIED"}
+
+
+def test_the_next_host_starts_only_if_a_project_read_still_fits():
+    for project_dir, expected in ((None, CODEX), ("/p", None)):
+        request = consultation.ConsultRequest(
+            brief="q", requester_uuid=None, project_dir=project_dir, thorough_peers=(CLAUDE, CODEX))
+        with patch.object(consultation, "host_adapter_available", lambda host: True):
+            assert consultation._find_next_peer(request, [CLAUDE], remaining_s=330)[0] == expected
 
 
 @pytest.mark.asyncio
@@ -196,7 +239,7 @@ async def test_automatic_choice_skips_a_host_that_cannot_read(ask):
 
 def test_claude_client_reads_only_an_allowed_project(repo, tmp_path):
     cli = tmp_path / "claude"
-    cli.write_text("#!/bin/sh\npwd\nprintf '%s\\n' \"$@\"\n")
+    cli.write_text("#!/bin/sh\npwd\necho git-instructions=$CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS\nprintf '%s\\n' \"$@\"\n")
     cli.chmod(0o755)
 
     def run(**env):
@@ -208,7 +251,8 @@ def test_claude_client_reads_only_an_allowed_project(repo, tmp_path):
 
     code, lines, _ = run(HA_PROJECT_DIR=str(repo), HA_PROJECTS=str(repo))
     assert code == 0 and lines[0] == os.path.realpath(repo)
-    assert "--restricted" in lines and "Read,Grep,Glob" in lines and "Read(./.git/**)" in lines
+    assert "--restricted" in lines and "Read,Grep,Glob" in lines and "Read(./**/.git/**)" in lines
+    assert "git-instructions=1" in lines
     code, lines, _ = run()
     assert code == 0 and "--restricted" not in lines and lines[0] != os.path.realpath(repo)
     for bad in ({"HA_PROJECT_DIR": str(tmp_path), "HA_PROJECTS": str(repo)}, {"HA_PROJECT_DIR": str(repo)}):
@@ -223,7 +267,9 @@ def test_codex_client_opens_only_the_project(repo, monkeypatch):
     project = codex_app_server_client.project_dir()
     command = " ".join(codex_app_server_client.exec_command("codex", None, project))
     assert f'"{project}"="read"' in command
-    for denied in ("/.git", "/.git/**", "/.env*", "/**/*.env", "/**/.unitares/**"):
+    assert 'web_search="disabled"' in command and "features.view_image=false" in command
+    for denied in ("/.git", "/**/.git/**", "/.env*", "/**/.env*/**", "/**/*.env", "/**/*.env/**",
+                   "/**/.unitares/**"):
         assert f'"{project}{denied}"="deny"' in command
     assert str(repo) not in " ".join(codex_app_server_client.exec_command("codex", None))
     monkeypatch.setenv("HA_PROJECTS", "")

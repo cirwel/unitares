@@ -480,6 +480,10 @@ def _note_skip(request: ConsultRequest, item: dict[str, str]) -> None:
         request.skipped.append(item)
 
 
+def _attempt_timeout_s(request: ConsultRequest, host_id: str | None) -> int:
+    return _PROJECT_ATTEMPT_S if request.project_dir else _thorough_attempt_timeout_s(host_id)
+
+
 def _find_next_peer(
     request: ConsultRequest,
     tried: list[str],
@@ -500,12 +504,12 @@ def _find_next_peer(
             passed.append(_availability_skip(host_id))
         elif (
             remaining_s is not None
-            and _thorough_attempt_timeout_s(host_id) > remaining_s
+            and _attempt_timeout_s(request, host_id) > remaining_s
         ):
             passed.append(_skip(
                 host_id,
                 "insufficient_budget",
-                f"requires {_thorough_attempt_timeout_s(host_id)}s; {int(remaining_s)}s remaining",
+                f"requires {_attempt_timeout_s(request, host_id)}s; {int(remaining_s)}s remaining",
             ))
         else:
             return host_id, passed
@@ -944,10 +948,7 @@ async def _run_thorough(
         requesting_agent_uuid=request.requester_uuid,
         host_id=request.thorough_host_id,
         task_type=_THOROUGH_TASK_TYPES[request.purpose],
-        timeout_s=(
-            _PROJECT_ATTEMPT_S if request.project_dir
-            else _thorough_attempt_timeout_s(request.thorough_host_id)
-        ),
+        timeout_s=_attempt_timeout_s(request, request.thorough_host_id),
         project_dir=request.project_dir,
     ))
 

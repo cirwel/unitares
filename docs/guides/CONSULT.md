@@ -153,9 +153,9 @@ consult(brief="...", purpose="critique", host_id="codex:host-adapter",
 ```
 
 - **It covers the whole project.** Any file in it can go to the model's provider,
-  including untracked ones. `.git`, `.env` files and `.unitares` are blocked; a
+  including untracked ones. `.git`, `.env` files and `.unitares` are blocked at any depth; a
   password in an ordinary file is not. List only projects you would share.
-- **It covers that project only,** plus the working copies its own git lists, so
+- **It covers that project only,** plus its git working copies, so
   a branch can be read where it is checked out. Nothing can be changed.
 - **Only callers on the server's machine can use it,** not remote connectors. A
   relay that hides itself, such as an SSH tunnel, looks local.

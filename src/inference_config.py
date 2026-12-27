@@ -320,9 +320,10 @@ def _parse_projects(raw: Any) -> tuple[str, ...]:
     for index, entry in enumerate(raw):
         where = f"projects[{index}]"
         path = os.path.expanduser(entry)
-        if not os.path.isabs(path) or os.pathsep in path:
-            raise InferenceConfigError(where, f"must be an absolute path without {os.pathsep!r}")
         real = os.path.realpath(path)
+        # The launch profile joins the resolved paths with this character.
+        if not os.path.isabs(path) or os.pathsep in real:
+            raise InferenceConfigError(where, f"must be an absolute path without {os.pathsep!r}")
         if os.path.commonpath([real, home]) == real:
             raise InferenceConfigError(where, "is / or contains the home directory")
         # One project, not a folder of projects: a .git of its own.

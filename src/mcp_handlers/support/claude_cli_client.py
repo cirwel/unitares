@@ -79,12 +79,16 @@ PROJECT_FLAGS = (
     "--strict-mcp-config",
     "--tools", "Read,Grep,Glob",
     "--allowedTools", "Read", "Grep", "Glob",
-    "--disallowedTools", "Read(./.git/**)", "Read(./.git)", "Read(./**/.env*)",
-    "Read(./**/*.env)", "Read(./**/.unitares/**)",
+    "--disallowedTools", "Read(./**/.git)", "Read(./**/.git/**)",
+    "Read(./**/.env*)", "Read(./**/.env*/**)", "Read(./**/*.env)", "Read(./**/*.env/**)",
+    "Read(./**/.unitares)", "Read(./**/.unitares/**)",
     "--permission-mode", "dontAsk",
     "--no-session-persistence",
     "--output-format", "json",
 )
+
+#: The CLI otherwise puts git status and recent commit subjects in its prompt.
+PROJECT_ENV = {"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1"}
 
 ENV_ALLOWLIST = (
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM",
@@ -202,7 +206,7 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             return 2
         try:
             proc = subprocess.Popen(
-                cmd, cwd=project or root, env=claude_env(environ),
+                cmd, cwd=project or root, env={**claude_env(environ), **(PROJECT_ENV if project else {})},
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", start_new_session=True,
             )

@@ -3,10 +3,10 @@
 ``consult(project_dir=...)`` lets the claude and codex hosts read one project
 instead of only the brief. The operator lists the projects in the inference
 hosts file (``projects:``, see ``src/inference_config.py``). A caller's path is
-accepted when, after ``realpath``, it is exactly a listed project or one of the
-working copies that project's own git lists (``git worktree list``), so a
-branch under review can be read where it is checked out. A parent, a
-subdirectory or any other path is refused.
+accepted when, after ``realpath``, it is exactly a listed project or a git
+working copy of one (it and the project's git name each other), so a branch
+under review can be read where it is checked out. A parent, a subdirectory or
+any other path is refused.
 
 The server checks this before it sends anything, and the client the
 orchestrator starts checks it again against the list its launch profile fixes.
@@ -16,14 +16,13 @@ Stdlib only: the clients load it by path under ``python -I``.
 from __future__ import annotations
 
 import os
-import subprocess
 from collections.abc import Sequence
 
 #: Not readable inside the project: git's own directory (its configuration can
 #: hold a token, its objects hold other branches), environment files, and the
 #: local governance cache (it holds session proof).
 DENIED_NAMES = (".git", ".unitares")
-_GIT_TIMEOUT_S = 10
+_POINTER_BYTES = 4096
 
 
 class ProjectRefusal(ValueError):
@@ -38,22 +37,48 @@ def _protected(part: str) -> bool:
     return part in DENIED_NAMES or part.startswith(".env") or part.endswith(".env")
 
 
-def _working_copies(project: str) -> list[str]:
-    """The project's checkouts, as its own git lists them; [] if git cannot say."""
+def _pointer(path: str, prefix: str = "") -> str | None:
+    """The path a one-line git pointer file names, resolved, or None."""
     try:
-        proc = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-C", project,
-             "worktree", "list", "--porcelain", "-z"],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=_GIT_TIMEOUT_S,
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
-        )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return []
-    if proc.returncode != 0:
-        return []
-    return [os.path.realpath(entry.removeprefix("worktree "))
-            for entry in proc.stdout.split("\0") if entry.startswith("worktree ")]
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, encoding="utf-8") as handle:
+            line = handle.read(_POINTER_BYTES).strip()
+    except (OSError, ValueError):
+        return None
+    if not line.startswith(prefix) or len(line.splitlines()) != 1 or "\0" in line:
+        return None
+    return os.path.realpath(os.path.join(os.path.dirname(path), line.removeprefix(prefix).strip()))
+
+
+def _git_store(checkout: str) -> str | None:
+    """The shared git directory of a checkout, read from its own ``.git``."""
+    dot_git = os.path.join(checkout, ".git")
+    if os.path.isdir(dot_git):
+        return os.path.realpath(dot_git)
+    entry = _pointer(dot_git, "gitdir:")
+    if entry is None or not os.path.isdir(entry):
+        return None
+    return _pointer(os.path.join(entry, "commondir")) or entry
+
+
+def _is_working_copy(real: str, project: str) -> bool:
+    """Whether ``real`` and the project's git point at each other.
+
+    ``git worktree list`` is not enough: it also lists entries whose directory
+    was removed, so whatever later stood at that path would be accepted.
+    """
+    store = _git_store(project)
+    entry = _pointer(os.path.join(real, ".git"), "gitdir:")
+    if store is None or entry is None:
+        return False
+    return (os.path.dirname(entry) == os.path.join(store, "worktrees")
+            and _pointer(os.path.join(entry, "gitdir")) == os.path.join(real, ".git")
+            and _pointer(os.path.join(entry, "commondir")) == store)
+
+
+def _holds_home(real: str) -> bool:
+    return os.path.commonpath([real, os.path.realpath(os.path.expanduser("~"))]) == real
 
 
 def resolve_project_dir(raw: str, projects: Sequence[str]) -> tuple[str, str]:
@@ -73,11 +98,12 @@ def resolve_project_dir(raw: str, projects: Sequence[str]) -> tuple[str, str]:
     if any(_protected(part) for part in real.split(os.sep)):
         raise ProjectRefusal("project_dir_protected", "project_dir is inside a protected directory")
     roots = [os.path.realpath(project) for project in projects]
-    if real in roots:
-        return real, real
-    for root in roots:
-        if real in _working_copies(root):
-            return real, root
+    if not _holds_home(real):
+        if real in roots and _git_store(real):
+            return real, real
+        for root in roots:
+            if _is_working_copy(real, root):
+                return real, root
     raise ProjectRefusal(
         "project_not_listed",
         "project_dir is not a project the operator listed, nor a git working copy of one",
