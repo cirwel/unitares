@@ -80,6 +80,24 @@ def _codex_exec_in_empty_dir(model_args: str) -> str:
     )
 
 
+def claude_shell_command(prefix: str) -> str:
+    """The shell command for a claude lane that runs without a client process.
+
+    Reads ``<prefix>_CLI``, ``<prefix>_PROMPT`` and ``<prefix>_MODEL``. The CLI
+    runs in a fresh empty directory with ``--restricted``, which confines its
+    file access to that directory; ``--tools ""`` alone does not. Shared with
+    the dialectic reviewer's claude backend so the two cannot differ.
+    """
+    run = (f'"${prefix}_CLI" --safe-mode --restricted -p "${prefix}_PROMPT" --tools "" '
+           "--no-session-persistence --output-format json")
+    return (
+        'dir=$(mktemp -d "${TMPDIR:-/tmp}/unitares-claude-XXXXXX") && cd "$dir" || exit 1; '
+        f'if [ -n "${prefix}_MODEL" ]; then {run} --model "${prefix}_MODEL" </dev/null; '
+        f'else {run} </dev/null; fi; '
+        'status=$?; cd / && rmdir "$dir" 2>/dev/null; exit "$status"'
+    )
+
+
 _CODEX_EXEC_COMMAND = (
     'if [ -n "$HA_MODEL" ]; then '
     + _codex_exec_in_empty_dir('-m "$HA_MODEL" ')
@@ -117,13 +135,7 @@ _HOST_COMMANDS = {
     ),
     "claude:host-adapter": (
         "claude",
-        (
-            'if [ -n "$HA_MODEL" ]; then '
-            'exec "$HA_CLI" --safe-mode -p "$HA_PROMPT" --tools "" '
-            '--no-session-persistence --output-format json --model "$HA_MODEL" </dev/null; '
-            'else exec "$HA_CLI" --safe-mode -p "$HA_PROMPT" --tools "" '
-            '--no-session-persistence --output-format json </dev/null; fi'
-        ),
+        claude_shell_command("HA"),
         "anthropic_claude",
     ),
     "antigravity:host-adapter": (
@@ -141,6 +153,10 @@ _HOST_PROFILES = {
     "claude:host-adapter": "host.claude",
     "antigravity:host-adapter": "host.antigravity",
 }
+
+#: Hosts that can read a project (``project_dir``). agy has no file access that
+#: can be confined to one directory, so it answers from the brief.
+PROJECT_READING_HOSTS = frozenset({"claude:host-adapter", "codex:host-adapter"})
 
 #: Profiles whose client takes the caller's deadline (HA_TIMEOUT_S). The
 #: codex profile has none: its max_runtime_ms is the backstop.
@@ -287,6 +303,11 @@ def host_adapter_enabled() -> bool:
         "yes",
         "on",
     )
+
+
+def project_reading_available() -> bool:
+    """Whether hosts start from launch profiles, which fix the projects they may read."""
+    return orchestrator_profiles_enabled() and not direct_runner.runs_directly()
 
 
 def orchestrator_profiles_enabled() -> bool:
@@ -765,7 +786,8 @@ _AWAIT_REQUEST_GRACE_S = 15.0
 
 
 def _profile_request(
-    host_id: str, prompt: str, *, timeout_s: int, model: Optional[str]
+    host_id: str, prompt: str, *, timeout_s: int, model: Optional[str],
+    project_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The closed launch-profile request: the profile's name and the variables
     it declares (scripts/ops/orchestrator-profiles.py host_profile). The
@@ -774,6 +796,8 @@ def _profile_request(
     variables = {"HA_PROMPT": _terminal_answer_prompt(prompt)}
     if model:
         variables["HA_MODEL"] = model
+    if project_dir:
+        variables["HA_PROJECT_DIR"] = project_dir
     if profile in _PROFILES_WITH_TIMEOUT:
         variables["HA_TIMEOUT_S"] = str(
             min(_client_deadline_s(timeout_s), _PROFILE_TIMEOUT_MAX_S)
@@ -1128,6 +1152,7 @@ async def invoke_host_adapter(
     cd: Optional[str] = None,
     model: Optional[str] = None,
     deadline: Optional[float] = None,
+    project_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Invoke a strong-heterogeneous model host via the orchestrator. Async, fail-safe.
 
@@ -1157,6 +1182,13 @@ async def invoke_host_adapter(
             "host_id": host_id,
             "dispatch_phase": dispatch_phase,
             "error": f"host adapters run read-only only, not sandbox={sandbox!r}",
+        }
+    if project_dir and (host_id not in PROJECT_READING_HOSTS or not project_reading_available()):
+        return {
+            "ok": False,
+            "host_id": host_id,
+            "dispatch_phase": dispatch_phase,
+            "error": "reading a project needs the claude or codex host and its launch profile",
         }
     if host_id == "codex:host-adapter":
         conflict = codex_admin_config_conflict()
@@ -1280,7 +1312,9 @@ async def invoke_host_adapter(
             "error": "a launch profile fixes its working directory; cd is not accepted",
         }
     if profiles:
-        spec = _profile_request(host_id, prompt, timeout_s=timeout_s, model=model)
+        spec = _profile_request(
+            host_id, prompt, timeout_s=timeout_s, model=model, project_dir=project_dir,
+        )
     else:
         spec = _raw_spawn_spec(
             host_id, shell_cmd, cli_path, prompt,

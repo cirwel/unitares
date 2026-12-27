@@ -109,7 +109,7 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 |---|---|
 | `DB_POSTGRES_URL` | PostgreSQL DSN (PostgreSQL is the only database backend) |
 | `DB_AGE_GRAPH` | AGE graph name (e.g. `governance_graph`) |
-| `UNITARES_KNOWLEDGE_BACKEND` | `age` (the compose and `.env.example` default: adds graph edges, semantic search and `superseded_by`; see below) or `postgres` (findings and full-text search only); unset, a native install resolves to `postgres` |
+| `UNITARES_KNOWLEDGE_BACKEND` | `age` (the compose and `.env.example` default: adds graph edges, semantic search and `superseded_by`; see below) or `postgres` (findings and full-text search; under the `unitares` command also search by meaning); unset, a native install resolves to `postgres` |
 | `UNITARES_BIND_ALL_INTERFACES` / `UNITARES_MCP_HOST` | Bind beyond loopback |
 | `UNITARES_MCP_ALLOWED_HOSTS` / `UNITARES_MCP_ALLOWED_ORIGINS` | Host/Origin allowlists |
 | `UNITARES_MCP_BEARER_TOKENS` | Bearer auth (comma-separated, so old and new tokens can overlap during a rotation) |
@@ -127,6 +127,9 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 | `UNITARES_MODEL_BASE_URL` / `UNITARES_MODEL_ID` | OpenAI-compatible base URL (`/v1` included) and model id for `consult` and the local reviewer; the older `UNITARES_OLLAMA_BASE`, `UNITARES_OLLAMA_BASE_URL` and `UNITARES_LLM_MODEL` were removed in v3.3.0 and are ignored, so rename them ([Choose a model](02-install.md#choose-a-model-optional)) |
 
 ### Search and retrieval flags
+
+The `uvx unitares` install searches by meaning and by words together, with its own small
+model ([its settings](02-install.md)). Everything below is about the other installs.
 
 Shared-memory search is full-text on the `postgres` backend and on the default
 Compose `age` image (which omits `sentence-transformers`), and semantic on
@@ -286,7 +289,7 @@ that verifies identity for the BEAM writer is not running.
 | `check_working_state` | Reports identity, lifecycle, the write gate and the latest checkpoint |
 | `self_recovery` | Works. It reads and reports no risk or stability reading, so ownership and status decide |
 | EISV-only tools (`simulate_update`, `get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`, `get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`, `calibration`, `observe` with `agent`, `compare`, `similar` or `anomalies`) and the history-only export | Answer `ASSESSOR_DISABLED` |
-| Prediction ids (minted when a check-in states a confidence) | Kept in process memory: one minted before a restart no longer binds an outcome after it |
+| Prediction ids (minted when a check-in states a confidence) | Stored in PostgreSQL (`core.tactical_predictions`): one minted before a restart still binds its outcome after it within its TTL |
 | Non-keyed session keys (`X-Session-ID`, `Mcp-Session-Id`, fingerprint pins), OAuth state, provider cooldowns | Kept in process memory, lost on restart |
 | Onboard pins (the continuity a client gets when it does not pass its `client_session_id`) | Not available: the pin has no fallback without Redis, so pass `client_session_id` |
 | Surface leases, agent messages and coordination (the lease plane) | Not available |
@@ -306,9 +309,9 @@ no lease plane, and needs none of the dev-fleet hooks; the plugin needs no
 code change.
 
 Not yet available: the same choice under Homebrew (the formula depends on Redis
-and the lease plane, and its service script starts all four services), a setup
-without the AGE extension (the stock database init and the server's required
-extensions both expect it), and prediction ids that survive a restart.
+and the lease plane, and its service script starts all four services), and a
+setup without the AGE extension (the stock database init and the server's
+required extensions both expect it).
 
 ## 3.9 Model settings
 

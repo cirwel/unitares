@@ -29,8 +29,8 @@ SESSION_START_ORIENTATION_MAP = (
     "- check_working_state — read current governance state without writing\n"
     "- record_result — grade a prior prediction_id or record an external outcome\n"
     "- search_shared_memory / store_finding — search shared memory before writing a finding\n"
-    "- consult — ask 1-3 models about pasted text (advisory only, supplied only the brief)\n"
-    "- request_review / self_recovery — open a governed, on-record review, or recover if paused\n"
+    "- consult — ask 1-3 models about pasted text, or one listed project (advisory only)\n"
+    "- request_review / self_recovery / file_claim — open an on-record review, recover if paused, or declare files you are changing\n"
     "- list_tools / describe_tool / use_tool — discover, inspect, and invoke the rest"
 )
 
@@ -258,12 +258,13 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "governance update."
     ),
     "consult": (
-        "Ask 1-3 models about pasted text; supplied only the brief, not your "
-        "files or live system (advisory; on-record: request_review).\n\n"
+        "Ask 1-3 models about pasted text; supplied only the brief unless you "
+        "pass project_dir (advisory; on-record: request_review).\n\n"
         "Send a brief, get back advisory model evidence, never a governed "
-        "verdict. The host is supplied only the brief: it cannot open your files, "
-        "repository or local paths, or run your commands, so paste the diff, "
-        "text and any source excerpts into it. effort='thorough' asks a strong model (Claude, Codex or "
+        "verdict. Paste the diff, text and any source excerpts into the "
+        "brief. project_dir also lets Claude or Codex read one project the "
+        "operator listed, never its git history or your live system. "
+        "effort='thorough' asks a strong model (Claude, Codex or "
         "Antigravity) from a family other than the caller's, when detectable, "
         "unless host_id explicitly pins an existing host. Automatic selection "
         "follows consult.thorough.prefer in UNITARES_INFERENCE_HOSTS_FILE; "
@@ -295,7 +296,7 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "Opens a governed review through the dialectic lifecycle. The response "
         "identifies the actual reviewer path and provenance. This is "
         "categorically different from consult, which returns advisory model "
-        "evidence from pasted text only. For proxy filing, declare author "
+        "evidence and no verdict. For proxy filing, declare author "
         "UUIDs to recuse them."
     ),
     "dialectic": (
@@ -343,9 +344,9 @@ _DESCRIPTION_APPENDICES = {
         "{\"uuid\": string|null, \"agent_id\": public structured handle, "
         "\"display_name\": cosmetic label, \"identity_context\": "
         "s22.identity_response.v1}; may be {\"uuid\": null} before a caller is bound\n"
-        "- _cache: cached health snapshot metadata "
-        "(age_seconds, produced_at, stale, probe_interval_seconds, "
-        "staleness_threshold_seconds)"
+        "- _cache: cached snapshots report stale. Diagnostic access also "
+        "includes age_seconds, produced_at, probe_interval_seconds and "
+        "staleness_threshold_seconds. Live checks omit this block."
     ),
     "process_agent_update": (
         "\n\nCURRENT HIGH-VALUE PARAMETERS:\n"

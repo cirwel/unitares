@@ -38,6 +38,13 @@ would remove them.
 
 ## Compatibility policy
 
+- Interface contract 3.7.0 makes a security exception for diagnostic reads.
+  As with the REST credential changes shipped with 2.5.0, a minor release
+  tightens access while preserving negotiation for existing clients.
+  `unitares-resident` accepts interface majors through 3. Without proof,
+  callers now get summaries from `health_check` and `admin(action="server_info")`,
+  no caller identity from `admin(action="connections")` and a refusal from
+  `detect_stuck_agents`. Pass a valid `client_session_id` for details.
 - v5.2.0 keeps interface contract 3.3.0, adds no server database migrations
   and keeps Python support. A new `uvx unitares` install now starts with
   check-in scores on, so a check-in returns a policy action and risk fields
