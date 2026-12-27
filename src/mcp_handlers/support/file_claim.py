@@ -12,9 +12,11 @@ from src.logging_utils import get_logger
 from ..context import (
     get_context_agent_id,
     get_context_client_session_id,
+    get_csid_injected_source,
     get_session_proof_origin,
 )
 from ..decorators import action_router
+from ..identity.session import transport_session_is_read_proof
 from ..utils import error_response, success_response
 
 logger = get_logger(__name__)
@@ -26,6 +28,10 @@ _COVERAGE = "Shows declared claims only. Work nobody declared, and other spellin
 def _caller() -> str | None:
     """The agent the caller proved it is; an inferred binding may be a neighbour's."""
     if get_session_proof_origin() != "caller_asserted":
+        return None
+    source = get_csid_injected_source()
+    if source is not None and not transport_session_is_read_proof(source):
+        # A header such as X-Client-Id names an application, not an agent.
         return None
     return get_context_agent_id()
 

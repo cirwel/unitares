@@ -134,14 +134,25 @@ async def release(
     conn: Any, *, holder: str, paths: Sequence[str] | None, session: str | None,
 ) -> list[str]:
     """End the holder's claims on ``paths``, or, without paths, those of this session."""
-    rows = await conn.fetch(
-        """UPDATE core.file_claims SET released_at = clock_timestamp(), release_reason = 'released'
-           WHERE holder_id = $1 AND released_at IS NULL AND expires_at > clock_timestamp()
-             AND CASE WHEN $2::text[] IS NULL THEN session_hash = $3
-                      ELSE path = ANY($2::text[]) END
-           RETURNING path""",
-        holder, list(paths) if paths is not None else None, session,
-    )
+    async with conn.transaction():
+        if paths is None:
+            rows = await conn.fetch(
+                """SELECT path FROM core.file_claims
+                   WHERE holder_id = $1 AND session_hash = $2 AND released_at IS NULL""",
+                holder, session,
+            )
+            wanted = [row["path"] for row in rows]
+        else:
+            wanted = list(paths)
+        now = await _lock(conn, wanted)
+        # Checked again under the lock: a claim may have changed hands since.
+        rows = await conn.fetch(
+            """UPDATE core.file_claims SET released_at = $4, release_reason = 'released'
+               WHERE path = ANY($1::text[]) AND holder_id = $2 AND released_at IS NULL
+                 AND expires_at > $4 AND ($5 OR session_hash = $3)
+               RETURNING path""",
+            wanted, holder, session, now, paths is not None,
+        )
     return sorted(row["path"] for row in rows)
 
 

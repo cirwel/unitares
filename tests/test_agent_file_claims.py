@@ -329,7 +329,7 @@ def hook_read(send, monkeypatch):
         transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             answer = await client.post("/v1/file-claims/check", json=body)
-        assert recorded == [], "a hook's read is not the agent's activity"
+        assert recorded == [], "a hook's read is not the agent's choice"
         return answer.status_code, answer.json()
     return _read
 
@@ -392,3 +392,60 @@ def test_health_and_the_app_agree_on_the_route():
 
     assert '"check_file_claims": "POST /v1/file-claims/check"' in inspect.getsource(health)
     assert 'Route("/v1/file-claims/check", http_check_file_claims, methods=["POST"])' in inspect.getsource(http_api)
+
+
+# --- found in review ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("everything", [True, False])
+async def test_a_release_waits_for_a_claim_in_progress(live_postgres_backend, database, everything):
+    """Without the lock, a release could land inside another agent's override."""
+    async with live_postgres_backend.acquire() as conn:
+        await claims.claim(conn, paths=[FILE], holder=AMY, session="s", reason="r", work=None,
+                           ttl_minutes=30, override=False)
+
+    async def _release():
+        async with live_postgres_backend.acquire() as conn:
+            return await claims.release(conn, holder=AMY, paths=None if everything else [FILE], session="s")
+
+    async with live_postgres_backend.acquire() as conn:
+        async with conn.transaction():
+            await claims._lock(conn, [FILE])
+            waiting = asyncio.create_task(_release())
+            await asyncio.sleep(0.3)
+            assert not waiting.done()
+            await conn.execute(
+                """UPDATE core.file_claims SET released_at = clock_timestamp(), release_reason = 'overridden',
+                   overridden_by = $1 WHERE released_at IS NULL""", BO)
+    assert await waiting == [], "the override stands"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{}, {"agent_id": AMY}])
+async def test_a_header_that_names_a_client_is_not_proof(database, send, extra):
+    """X-Client-Id names an application, which several agents may share."""
+    import httpx
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    from src.http_routes import tools
+
+    await _bo_claims(database)
+    app = Starlette(routes=[Route("/v1/tools/call", tools.http_call_tool, methods=["POST"])])
+
+    async def _post(arguments):
+        async def with_name(scope, receive, send_):
+            scope.setdefault("state", {})["_http_api_mcp_server_name"] = "unitares"
+            await app(scope, receive, send_)
+        transport = httpx.ASGITransport(app=with_name, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            answer = await client.post("/v1/tools/call", headers={"X-Client-Id": "some-app"},
+                                       json={"name": "file_claim", "arguments": arguments})
+        return answer.json()
+
+    assert BO not in json.dumps(await _post({"action": "check", **extra}))
+    assert BO not in json.dumps(await _post({"action": "check", "paths": [FILE], **extra}))
+    await _post({"action": "claim", "paths": [OTHER], "reason": "r", **extra})
+    async with database.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM core.file_claims WHERE path = $1", OTHER) == 0

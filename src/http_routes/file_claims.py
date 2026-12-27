@@ -1,8 +1,8 @@
 """POST /v1/file-claims/check: who has declared these files, for an edit hook.
 
 The answer is that of ``file_claim(action='check')``. A hook asks before every
-edit, so this calls that check directly: the read is not recorded as tool use
-and does not count as the agent's activity.
+edit, so this calls that check directly: the read is recorded neither as tool
+use nor in the agent's call patterns.
 """
 
 from __future__ import annotations

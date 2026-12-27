@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-PROGRESSIVE_FLOOR_BYTES = 35_600
+PROGRESSIVE_FLOOR_BYTES = 37_000
 PROGRESSIVE_CEILING_BYTES = 39_000
 
 SURFACE_POLICY_ENV = (

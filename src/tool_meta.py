@@ -331,6 +331,7 @@ ACTION_OPERATIONS: Dict[Tuple[str, str], str] = {
     # and this table is keyed on (tool, action) only, so it stays write.
     ("dialectic", "list"): "read",
     ("export", "history"): "read",
+    ("file_claim", "check"): "read",
     ("knowledge", "details"): "read",
     ("knowledge", "get"): "read",
     ("knowledge", "list"): "read",
