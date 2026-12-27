@@ -1,7 +1,7 @@
 """detect_stuck_agents: the auto_recover branch is operator-only.
 
-The sweep runs pre_onboard, so an unbound caller reaches the handler. Reading
-the stuck set is fine; the auto_recover branch archives superseded parents,
+An unbound caller reaches the handler but needs diagnostic access to read
+the stuck set. The auto_recover branch archives superseded parents,
 opens dialectic sessions against other agents and resumes them, so it takes
 an X-Unitares-Operator token like the other cross-agent lifecycle writes.
 The in-process background recovery task keeps working through
@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.no_live_redis import no_live_redis  # noqa: F401
 
 from src.mcp_handlers.context import (
     SessionSignals,
@@ -69,8 +71,20 @@ async def test_unbound_auto_recover_is_refused_without_mutation(sweep_mocks, val
 
     assert data["success"] is False
     assert data["error_code"] == "NOT_OPERATOR"
+    assert "client_session_id" in data["error"]
     sweep_mocks["archive"].assert_not_awaited()
     sweep_mocks["recover"].assert_not_awaited()
+    sweep_mocks["server"].load_metadata_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_diagnostics_no_fleet_sweep(sweep_mocks):
+    from src.mcp_handlers.lifecycle.stuck import handle_detect_stuck_agents
+
+    with _request_signals(transport="rest", x_agent_id="claimed"):
+        data = _payload(await handle_detect_stuck_agents({"agent_id": "claimed"}))
+    assert data["error_code"] == "DIAGNOSTICS_RESTRICTED"
+    assert "summary" not in data and "stuck_agents" not in data
     sweep_mocks["server"].load_metadata_async.assert_not_awaited()
 
 
@@ -88,7 +102,7 @@ async def test_wrong_operator_token_is_refused(sweep_mocks, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("args", [{}, {"auto_recover": False}, {"auto_recover": "false"}, {"auto_recover": "0"}])
-async def test_unbound_detect_only_still_works(sweep_mocks, args, monkeypatch):
+async def test_bound_detect_only_still_works(sweep_mocks, args, monkeypatch, resolved_diagnostic_reader):
     """The read path stays pre_onboard; a string "false" is not a request."""
     monkeypatch.delenv("UNITARES_OPERATOR_TOKENS", raising=False)
     from src.mcp_handlers.lifecycle.stuck import handle_detect_stuck_agents
@@ -98,6 +112,35 @@ async def test_unbound_detect_only_still_works(sweep_mocks, args, monkeypatch):
     assert data["success"] is True
     assert data["summary"]["total_stuck"] == 1
     assert data["recovered"] == []
+    sweep_mocks["archive"].assert_not_awaited()
+    sweep_mocks["recover"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_live_redis")
+async def test_dashboard_session_can_read_stuck_rows_without_recovery(monkeypatch, sweep_mocks):
+    from src.http_routes import access
+    from tests.helpers import read_transport as rt
+
+    origin = "https://dashboard.example.org"
+    monkeypatch.setattr(access, "DASHBOARD_EXPECTED_ORIGIN", origin)
+    monkeypatch.setattr(access, "rest_strict_required", lambda: True)
+    request = rt.rest_request({"Origin": origin, "X-Unitares-Csrf": "1"})
+    request.state.dashboard_session = {"id": "validated"}
+    monkeypatch.setattr(rt, "rest_request", lambda headers: request)
+    row = {"public_agent_id": "agent-123", "agent_name": "Example",
+           "reason": "cadence_silence", "soft": True, "details": "Quiet"}
+    sweep_mocks["detect"].return_value = [dict(_STUCK_ENTRY, **row)]
+
+    result, _, _ = await rt.rest_call(monkeypatch, "detect_stuck_agents", {}, strict=True)
+    assert row.items() <= result["stuck_agents"][0].items()
+    assert result["summary"]["total_stuck"] == 1
+    assert result["recovered"] == []
+    result, _, _ = await rt.rest_call(
+        monkeypatch, "detect_stuck_agents", {"auto_recover": True}, strict=True,
+    )
+    assert result["error_code"] == "NOT_OPERATOR"
+    sweep_mocks["detect"].assert_called_once()
     sweep_mocks["archive"].assert_not_awaited()
     sweep_mocks["recover"].assert_not_awaited()
 

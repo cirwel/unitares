@@ -445,7 +445,7 @@ class TestKgLifecycleR1AndPagination:
 
     @pytest.mark.asyncio
     async def test_cleanup_archives_stale_r1_scores_respecting_permanent_tags_and_failed_updates(self):
-        now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
         d_45d = (now - timedelta(days=45)).isoformat()
         d_10d = (now - timedelta(days=10)).isoformat()
         d_5d = (now - timedelta(days=5)).isoformat()
@@ -543,7 +543,8 @@ class TestKgLifecycleR1AndPagination:
     async def test_newest_first_pagination_reaches_older_pages_within_5_page_cap(self):
         """When >page_limit newer rows sit ahead of older candidates, cleanup paginates
         via created_before up to MAX_QUERY_PAGES (5 pages)."""
-        base = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+        # Cleanup compares rows with the real clock, so a fixed date here expires.
+        base = datetime.now(timezone.utc)
 
         fresh_open = [
             _LifecycleDoc(
@@ -657,7 +658,7 @@ class TestKgLifecycleR1AndPagination:
         """Rows sharing an exact microsecond timestamp across a page boundary —
         including a bulk-import tie-group larger than QUERY_PAGE_LIMIT — are
         never skipped by strict `created_at < created_before` pagination."""
-        now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
         t_recent = (now - timedelta(hours=1)).isoformat()
         # Boundary tie-group of 3 ephemeral rows (>7d) split across page 1 (limit=4):
         # 2 recent + 2 at t_split on page 1, 1 at t_split left for page 2
@@ -728,7 +729,7 @@ class TestKgLifecycleR1AndPagination:
     async def test_query_status_candidates_hard_caps_at_5000_rows_across_timestamp_ties(self):
         """999 newer rows followed by 5,000 rows sharing one timestamp must return
         at most 5,000 candidates (MAX_QUERY_PAGES * QUERY_PAGE_LIMIT), never 5,999."""
-        now = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
         tie_ts = (now - timedelta(days=20)).isoformat()
 
         newer_rows = [
