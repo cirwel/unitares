@@ -49,8 +49,8 @@ have the agent make the call:
 
 What to expect:
 
-- **The other model sees only what you paste.** It cannot open your files, so
-  put the diff or the text in `brief` (up to 32,000 characters).
+- **The other model is given only what you paste,** unless you let it read a
+  project (below). Put the diff or the text in `brief` (up to 32,000 characters).
 - **Your text stays on local models unless the call says otherwise.** An outside
   model is used only with `privacy="cloud_allowed"`.
 - **Answers stay separate.** When you ask several models, nothing merges or
@@ -131,6 +131,44 @@ collects their answers. You need [Elixir](https://elixir-lang.org/install.html).
 
 4. Ask your agent to run `list_inference_hosts`. Each tool it can reach shows
    `available: true`.
+
+### Let Claude or Codex read a project
+
+Off until you list the projects. In the file `UNITARES_INFERENCE_HOSTS_FILE`
+names, add the top directory of each git checkout:
+
+```yaml
+version: 1
+projects:
+  - /Users/you/projects/my-app
+```
+
+Then restart the agent orchestrator, which must run with
+[launch profiles](../proposals/active/inference-hosts-config-v0.md#25-secrets-and-the-spawn-path-named-launch-profiles).
+An agent opts in per call:
+
+```
+consult(brief="...", purpose="critique", host_id="codex:host-adapter",
+        privacy="cloud_allowed", project_dir="/Users/you/projects/my-app")
+```
+
+- **It covers the whole project.** Any file in it can go to the model's provider,
+  including untracked ones. `.git`, `.env` files and `.unitares` are blocked at
+  any depth; a password in an ordinary file is not. List only projects you would share.
+- **It covers that project only.** Listing the main checkout also covers its git
+  working copies, so a branch can be read where it is checked out. Listing one
+  working copy covers just that one. Nothing can be changed.
+- **Only callers on the server's machine can use it,** not remote connectors. A
+  relay that adds no forwarding header, such as an SSH tunnel or a default nginx
+  `proxy_pass`, looks local. A stdio bridge must forward to a running server.
+- **Not under `/tmp` or `/var/tmp`.** Hosts are never given those.
+- **No git history.** Paste the diff if the question is about a change. A project
+  that contains a bare repository or a separate git directory is refused.
+- **Antigravity cannot read a project.** Asked alongside the others in
+  `host_ids`, it answers from the brief.
+
+Each consultation's audit record says whether the host had the `brief` or a
+`project`, and which one. A call in which no host was started says `brief`.
 
 If you call `consult` with `effort="thorough"` and name no host, the server
 picks for you and skips models from the caller's own company. With more than one

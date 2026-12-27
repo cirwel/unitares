@@ -432,3 +432,38 @@ describe("agents observability semantics", () => {
     expect(tip).toContain("Stated confidence: 0.65 (median 0.80, Δ-0.15, n=4)");
   });
 });
+
+describe("stuck diagnostics on loopback", () => {
+  it.each(["", "?snapshot=1"])("offers sign-in and retries with the Security token %s", async (query) => {
+    const dom = new JSDOM('<div id="ag-mount"></div>', {
+      runScripts: "outside-only", url: "http://127.0.0.1/" + query + "#agents",
+    });
+    const w = dom.window;
+    w.SNAPSHOT = { stats: { stuckList: [{ id: "fixture" }] } };
+    const tokenRecipients = [];
+    w.fetch = async (path, opts) => {
+      const op = opts.headers["X-Unitares-Operator"];
+      const name = opts.body && JSON.parse(opts.body).name;
+      if (op) tokenRecipients.push(name);
+      const result = name === "detect_stuck_agents"
+        ? op === "test-token" ? { stuck_agents: [] } : { success: false, error_code: "DIAGNOSTICS_RESTRICTED" }
+        : { agents: {} };
+      return { ok: true, json: async () => ({ success: true, result }) };
+    };
+    w.eval(readFileSync(new URL("../redesign/data.js", import.meta.url), "utf8"));
+    w.eval(sectionSource);
+    await w.Agents.load();
+    const pane = w.document.querySelector("#ag-mount");
+    expect(pane.textContent).toMatch(/sign in.*operator token.*stuck reasons/i);
+    expect(pane.querySelector('a[href="/auth/signin"]')).toBeTruthy();
+    expect(pane.querySelector('a[href="#security"]')).toBeTruthy();
+    expect(pane.textContent).not.toMatch(/no stuck|0 stuck|snapshot/i);
+    expect(await w.DATA.stuckAgents()).toMatchObject({ source: "unavailable", restricted: true });
+    w.DATA.setOperatorToken("test-token");
+    expect(await w.DATA.stuckAgents()).toEqual({ source: "live", data: [] });
+    await w.Agents.load();
+    expect(pane.textContent).not.toMatch(/operator token|snapshot/i);
+    expect(tokenRecipients).toEqual(["detect_stuck_agents", "detect_stuck_agents"]);
+    dom.window.close();
+  });
+});

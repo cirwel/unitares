@@ -116,3 +116,32 @@ def is_trusted_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
         candidates.append(addr.ipv4_mapped)
     networks = (*BUILTIN_TRUSTED_NETWORKS, *extra_trusted_networks())
     return any(a in net for a in candidates for net in networks)
+
+
+# What a proxy or tunnel adds to a request it relays.
+_RELAY_HEADERS = frozenset({
+    b"forwarded", b"x-forwarded-for", b"x-forwarded-host", b"x-real-ip",
+    b"cf-connecting-ip", b"cf-ray", b"true-client-ip",
+})
+
+
+def from_this_machine(scope) -> bool:
+    """Whether an ASGI request was made by a process on this machine.
+
+    Narrower than the trusted networks: a loopback peer (or the owner-only
+    Unix socket), not on the public listener, with none of the headers a relay
+    adds. A relay that adds none (socat, an SSH tunnel) cannot be told apart
+    from a local process.
+    """
+    if scope.get("unitares_public_listener"):
+        return False
+    if any(bytes(name).lower() in _RELAY_HEADERS for name, _ in scope.get("headers") or ()):
+        return False
+    if scope.get("unitares_peer_pid") is not None:
+        return True
+    client = scope.get("client")
+    try:
+        address = ipaddress.ip_address(client[0])
+    except (TypeError, IndexError, ValueError):
+        return False
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback

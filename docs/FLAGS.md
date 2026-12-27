@@ -33,6 +33,7 @@ On/off switches in `settings.toml`, for the one-command install.
 | Flag | Reader fallback(s) | Purpose | Read at |
 |---|---|---|---|
 | `UNITARES_CHECKIN_ASSESSOR` | `'eisv'` | Return the operator-selected check-in assessor, ``eisv`` or ``none`` | src/checkin_assessor.py |
+| `UNITARES_EMBEDDING_RUNTIME` | `''` | True on the `unitares` command's own database with this model switched on. | src/local_embedding_model.py |
 | `UNITARES_FILE_LEASES_ENABLED` | `'1'` | Answer the plugin while the main server runs, on a private database only | src/lease_plane/file_claims.py |
 | `UNITARES_HOST_ADAPTER_ENABLED` | `''` | Opt-in flag | src/mcp_handlers/support/host_adapter.py |
 
@@ -87,7 +88,7 @@ for someone running a server.
 | `UNITARES_DASHBOARD_ORIGIN` | `''` | Read the passkey relying party; unset means passkey sign-in is off | src/dashboard_auth.py |
 | `UNITARES_DASHBOARD_RP_ID` | `''` | Read the passkey relying party; unset means passkey sign-in is off | src/dashboard_auth.py |
 | `UNITARES_DIALECTIC_BEAM_RESOLUTION` | `'0'` | True iff the operator has flipped UNITARES_DIALECTIC_BEAM_RESOLUTION on. | src/mcp_handlers/dialectic/beam_resolve_client.py |
-| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:49); `''` (src/embeddings.py:266) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
+| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:50); `''` (src/embeddings.py:276) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
 | `UNITARES_ENABLE_GRAPH_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:79); `False` (src/retrieval.py:89) | True when related-finding expansion should run | src/retrieval.py |
 | `UNITARES_ENABLE_HYBRID` | `False` | True when hybrid RRF retrieval should run | src/retrieval.py |
 | `UNITARES_ENABLE_RELATED_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:77); `False` (src/retrieval.py:78) | True when related-finding expansion should run | src/retrieval.py |
@@ -96,7 +97,7 @@ for someone running a server.
 | `UNITARES_GOVERNANCE_URL` | `None (no reader fallback)` | The governance MCP URL the reviewer connects to | src/dialectic_reviewer_config.py, agents/dialectic_reviewer/reviewer.py (+2 more) |
 | `UNITARES_HOLD_UNREAD_AXES` | `'1'` | Return True when an axis with no supplied base term is held, not filled | src/behavioral_sensor.py |
 | `UNITARES_HTTP_AGENT_TOKENS` | `''` | The allowlist, read at call time | src/http_agent_tokens.py |
-| `UNITARES_HTTP_API_TOKEN` | varies: `None (no reader fallback)` (src/http_routes/audit_volume.py, src/http_routes/dashboard.py, src/http_routes/effects.py, src/http_routes/findings.py, src/http_routes/health.py, src/http_routes/lease_identity.py, src/http_routes/lease_plane_telemetry.py, src/http_routes/metrics_api.py, src/http_routes/overview.py, src/http_routes/packs.py, src/http_routes/residents.py, src/http_routes/substrate.py, src/http_routes/telemetry.py, src/http_routes/timeline.py, src/http_routes/tools.py, agents/sdk/src/unitares_sdk/lease_plane/client.py, agents/sentinel/routes.py, scripts/ops/automation_census_route.py); `''` (agents/common/http_client.py) | GET /v1/audit/volume-summary?floor=300  | src/http_routes/audit_volume.py, src/http_routes/dashboard.py (+17 more) |
+| `UNITARES_HTTP_API_TOKEN` | varies: `None (no reader fallback)` (src/http_routes/audit_volume.py, src/http_routes/dashboard.py, src/http_routes/effects.py, src/http_routes/file_claims.py, src/http_routes/findings.py, src/http_routes/health.py, src/http_routes/lease_identity.py, src/http_routes/lease_plane_telemetry.py, src/http_routes/metrics_api.py, src/http_routes/overview.py, src/http_routes/packs.py, src/http_routes/residents.py, src/http_routes/substrate.py, src/http_routes/telemetry.py, src/http_routes/timeline.py, src/http_routes/tools.py, agents/sdk/src/unitares_sdk/lease_plane/client.py, agents/sentinel/routes.py, scripts/ops/automation_census_route.py); `''` (agents/common/http_client.py) | GET /v1/audit/volume-summary?floor=300  | src/http_routes/audit_volume.py, src/http_routes/dashboard.py (+18 more) |
 | `UNITARES_HTTP_CORS_EXTRA_ORIGINS` | `[] (via split_csv_env)` | Optional extra CORS origins from UNITARES_HTTP_CORS_EXTRA_ORIGINS | src/mcp_listen_config.py |
 | `UNITARES_HUB_CALLBACK_URL` | `''` | Read the hub sign-in handoff settings; unset or invalid means every hub route answers 404 | src/dashboard_auth.py |
 | `UNITARES_HUB_TOKEN` | `''` | Read the hub sign-in handoff settings; unset or invalid means every hub route answers 404 | src/dashboard_auth.py |
@@ -217,8 +218,9 @@ ordinary install does not need them.
 | `UNITARES_DOCTOR_ANCHOR` | `str(Path.home() / '.unitares' / 'anchors' / 'doctor.json')` | — | agents/common/findings.py |
 | `UNITARES_DROP_CONTINUITY_E_BLEND` | `'1'` | Return True when ``continuity_E_input`` is dropped from behavioral E | src/behavioral_sensor.py |
 | `UNITARES_DROP_UNIQUE_TOOLS_I_BLEND` | `'1'` | Return True when ``unique_tools_ratio`` is dropped from behavioral I | src/behavioral_sensor.py |
-| `UNITARES_EMBEDDED_DATABASE` | `''` | True when src/local_install.py started this server on its own database | src/db/postgres_backend.py |
+| `UNITARES_EMBEDDED_DATABASE` | `''` | True when src/local_install.py started this server on its own database | src/db/postgres_backend.py, src/local_embedding_model.py, src/mcp_handlers/knowledge/search_helpers.py |
 | `UNITARES_EMBEDDING_DEVICE` | `''` | read by _load_model() | src/embeddings.py |
+| `UNITARES_EMBEDDING_MODEL_DIR` | `''` | read by model_directory() | src/local_embedding_model.py |
 | `UNITARES_ENABLE_AUTO_AGENT_ARCHIVAL` | `''` | Return whether automated agent archival may mutate lifecycle state | src/agent_lifecycle.py |
 | `UNITARES_EXPIRED_TOKENS` | `'log'` | ``UNITARES_EXPIRED_TOKENS``: ``log`` (default) or ``refuse`` | src/mcp_handlers/identity/session.py |
 | `UNITARES_FINDINGS_AGENT_TOKEN` | `''` | Optional per-agent findings-scoped bearer for POST /api/findings; falls back to HTTP/MCP env tokens when unset. | agents/common/findings.py |
@@ -282,7 +284,7 @@ ordinary install does not need them.
 | `UNITARES_SERVER_PID_FILE` | `'.mcp_server.pid'` | Resolve the server PID/lock path or use the repo-local data path | src/process_management.py |
 | `UNITARES_SESSION_FINGERPRINT_CHECK` | varies: `'log'` (config/governance_config.py:1717); `SESSION_FINGERPRINT_CHECK_MODE` (config/governance_config.py:1728) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_SESSION_MIRROR_APPLY` | `''` | Whether the resolver READS the PostgreSQL session mirror as a source of truth (UNITARES_SESSION_MIRROR_APPLY) | config/governance_config.py |
-| `UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT` | `'0'` | Return True when a caller-stated confidence is kept out of the estimator | src/confidence.py |
+| `UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT` | `'1'` | Return True when a caller-stated confidence is kept out of the estimator | src/confidence.py |
 | `UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN` | varies: `''` (src/local_install.py); `None (no reader fallback)` (src/mcp_server_std.py) | For joining a server that asks for a token, as the stdio bridge does. | src/local_install.py, src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_HTTP_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_SSE_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |

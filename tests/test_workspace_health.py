@@ -41,7 +41,7 @@ def test_headless_install_does_not_require_checkout_or_client_configs(
     assert result["documentation_coherence"]["status"] == "not_requested"
     assert result["documentation_coherence"]["total_issues"] == 0
     assert result["workspace_status"]["server_module_available"] is True
-    assert "health_check" in result["recommendation"]
+    assert "health_check(client_session_id=" in result["recommendation"]
 
 
 def test_default_diagnostics_do_not_read_files(installed_environment, monkeypatch):

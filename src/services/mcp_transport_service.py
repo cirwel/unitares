@@ -39,6 +39,7 @@ from src.mcp_listen_config import (
 )
 from src.mcp_transport import Transport503EmissionMiddleware
 from src.oauth_connectors import ConnectorRegistryUnavailableError
+from src.trusted_networks import from_this_machine
 from src.services.http_request_parser import (
     MAX_HTTP_SMALL_JSON_BODY,
     HttpToolRequestError,
@@ -462,6 +463,8 @@ def capture_transport_context(
             transport="uds" if peer_pid is not None else "mcp",
             peer_pid=peer_pid,
             unitares_operator_token=headers.get("x-unitares-operator"),
+            # An OAuth caller is a remote connector whatever address it uses.
+            same_machine=oauth_client_id is None and from_this_machine(scope),
         )
         tokens.signals = set_session_signals(signals)
         if mcp_session_id:

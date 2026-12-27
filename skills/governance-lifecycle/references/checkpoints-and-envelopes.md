@@ -80,12 +80,12 @@ finding writes):
 - Cold-start action summaries carry a provisional headline. A `proceed` before
   the behavioral baseline forms is permission to continue under current policy,
   not a validated all-clear.
-- **Typed identity refusals** deliberately do not use the normal envelope: they
-  return `refused: true`, `status` (`identity_required` or
-  `lineage_declaration_required`), `hint`, `next_step`, `safe_options`, `do_not`,
-  and `rollout_flag`, with `success: true` and no `next_action`. The target
-  handler did not run, though resolver-failure paths may have written
-  identity-resolution bookkeeping. Follow `next_step` instead of retrying.
+- **Typed identity refusals** carry `refused: true` and `status`. Check these
+  first. The raw refusal can omit `success`. Wrapped refusals can carry
+  `success: true`, including `harness_onboarding_declined` with `policy` and
+  `hint`. Follow `next_step`, `safe_options` and `do_not` when present. A
+  dispatch refusal skips the target handler, though the resolver may have
+  recorded identity bookkeeping.
 
 ## Neutral Checkpoints and `state_persistence` Receipts
 
@@ -101,6 +101,10 @@ New servers return `checkpoint` when neutral acceptance is known:
   identity is a different scope. Current identity, lifecycle, and cooldown gates
   still apply to retries. A receipt-only replay carries no fresh policy action
   or prediction — do not infer operational permission from its `success: true`.
+- To ask without retrying, send the same key and content with
+  `receipt_only=true`. It records nothing and answers even when a pause or
+  cooldown would refuse the retry. `CHECKPOINT_NOT_FOUND` means not committed
+  yet; a check-in still being handled can be accepted afterwards.
 - Acceptance `status: unconfirmed` may follow a committed record whose
   acknowledgement was lost; without an explicit key, another call can create a
   new record.

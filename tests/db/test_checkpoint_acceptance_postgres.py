@@ -108,6 +108,7 @@ async def identities():
             "DELETE FROM assessment.checkpoint_deliveries WHERE checkpoint_id IN "
             "(SELECT checkpoint_id FROM core.checkpoints WHERE identity_id = ANY($1::bigint[]))", ids,
         )
+        await conn.execute("DELETE FROM core.tactical_predictions WHERE agent_id = ANY($1::text[])", agents)
         await conn.execute("DELETE FROM core.checkpoint_outbox WHERE identity_id = ANY($1::bigint[])", ids)
         await conn.execute(
             "UPDATE core.checkpoint_streams SET last_seq = 0, last_checkpoint_id = NULL WHERE identity_id = ANY($1::bigint[])", ids,
@@ -429,6 +430,29 @@ async def full_counts(identity_id):
         ))
     finally:
         await conn.close()
+
+
+async def test_assessment_status_reads_each_recorded_state_and_writes_nothing(identities):
+    receipt = await accept(Backend(), identities[0])
+    read = lambda: Backend().get_checkpoint_assessment_status(  # noqa: E731
+        checkpoint_id=receipt.checkpoint_id, assessor="fixture",
+    )
+    # Accepted, and no assessment was ever claimed.
+    assert await read() is None
+    owner = await Backend().claim_checkpoint_assessment(checkpoint_id=receipt.checkpoint_id, assessor="fixture")
+    assert await read() == "started"
+    # Reading is not claiming: the owner's claim is untouched and still finishes.
+    assert await read() == "started"
+    assert await Backend().finish_checkpoint_assessment(
+        checkpoint_id=receipt.checkpoint_id, assessor="fixture",
+        claim_token=owner.claim_token, status="completed",
+    )
+    assert await read() == "completed"
+    # Another assessor's delivery is a different row.
+    assert await Backend().get_checkpoint_assessment_status(
+        checkpoint_id=receipt.checkpoint_id, assessor="someone-else",
+    ) is None
+    assert await counts(identities[0][1]) == {"checkpoints": 1, "events": 1, "last_seq": 1}
 
 
 @pytest.fixture

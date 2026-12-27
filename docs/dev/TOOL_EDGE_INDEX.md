@@ -20,7 +20,7 @@ wired). See
 [`dormant-capability-registry.md`](../operations/dormant-capability-registry.md)
 for the false-positive history this avoids.
 
-**43 registered tools · 8 consolidated (57 actions) · 9 aliases.**
+**44 registered tools · 9 consolidated (60 actions) · 9 aliases.**
 
 ## Content-addressed snapshots
 
@@ -47,12 +47,12 @@ removal authority.
 
 | Mode | Declared | Advertised | Declared only | Advertised only |
 |---|---:|---:|---|---|
-| `progressive` | 13 | 13 | — | — |
-| `minimal` | 51 | 51 | — | — |
-| `lite` | 51 | 51 | — | — |
-| `operator_readonly` | 51 | 51 | — | — |
-| `operator_recovery` | 51 | 51 | — | — |
-| `full` | 51 | 51 | — | — |
+| `progressive` | 14 | 14 | — | — |
+| `minimal` | 52 | 52 | — | — |
+| `lite` | 52 | 52 | — | — |
+| `operator_readonly` | 52 | 52 | — | — |
+| `operator_recovery` | 52 | 52 | — | — |
+| `full` | 52 | 52 | — | — |
 
 ### Workflow alias views
 
@@ -71,7 +71,7 @@ note for why the raw rendering is not.
 | `search_shared_memory` | `knowledge` | 25 | — | `sha256:dc157ccf4a395b292fe2a22c53edc8b1e13d0aca350023c2b71d1f9309a09e68` |
 | `start_session` | `onboard` | 20 | — | `sha256:55f70a088a2b6f0e6589d0dd8b6a79d953563f1619d82b13037b6f0126603f59` |
 | `store_finding` | `knowledge` | 15 | — | `sha256:2fce6949062ccb4fbe3cfc3cd142aba442f200968957ed930a90d3b13d07b001` |
-| `sync_state` | `process_agent_update` | 24 | — | `sha256:9d20ea2d6f546e26606fdb25c78a60da6ca93fe6e60f1b17313b6dc4ae553174` |
+| `sync_state` | `process_agent_update` | 25 | — | `sha256:1b391082734114f11215669a886cd9d7a71aa135f32d81940424fe50a44961ae` |
 | `update_finding` | `knowledge` | 15 | — | `sha256:feeda47699c135f79a6a4f2d10ca0f56a2e868224a2bc7518bac94746c1b3d1e` |
 
 ## Deterministic findings
@@ -110,6 +110,7 @@ edits that changed no edge.
 | `detect_stuck_agents` | `src/mcp_handlers/lifecycle/stuck.py handle_detect_stuck_agents` | `src/mcp_handlers/schemas/lifecycle.py DetectStuckAgentsParams` | 15s | identity=pre_onboard |
 | `dialectic` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/dialectic.py DialecticParams` | 115s | — |
 | `export` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/export.py ExportParams` | 45s | — |
+| `file_claim` | `src/mcp_handlers/support/file_claim.py action_router` | `src/mcp_handlers/schemas/file_claim.py FileClaimParams` | 15s | — |
 | `get_governance_metrics` | `src/mcp_handlers/core.py handle_get_governance_metrics` | `src/mcp_handlers/schemas/core.py GetGovernanceMetricsParams` | 10s | identity=pre_onboard |
 | `get_thresholds` | `src/mcp_handlers/admin/config.py handle_get_thresholds` | `src/mcp_handlers/schemas/admin.py GetThresholdsParams` | 10s | — |
 | `get_trajectory_status` | `src/mcp_handlers/identity/handlers.py handle_get_trajectory_status` | `src/mcp_handlers/schemas/identity.py GetTrajectoryStatusParams` | 10s | — |
@@ -207,6 +208,14 @@ runs (`from→to`, filled only when the destination is absent).
 |---|---|---|
 | `file` | `src/mcp_handlers/introspection/export.py handle_export_to_file` | — |
 | `history` | `src/mcp_handlers/introspection/export.py handle_get_system_history` | — |
+
+### `file_claim` · default `check`
+
+| Action | Delegate | Remaps |
+|---|---|---|
+| `check` | `src/mcp_handlers/support/file_claim.py handle_check_file_claims` | — |
+| `claim` | `src/mcp_handlers/support/file_claim.py handle_claim_files` | — |
+| `release` | `src/mcp_handlers/support/file_claim.py handle_release_file_claims` | — |
 
 ### `knowledge`
 
