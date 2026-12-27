@@ -751,6 +751,15 @@ class ProcessAgentUpdateParams(AgentIdentityMixin):
             "every call. Existing identity and lifecycle admission still apply."
         ),
     )
+    receipt_only: bool = Field(
+        default=False,
+        description=(
+            "Ask whether this check-in was already accepted, and accept nothing. "
+            "Send the same content and idempotency_key as the original call. "
+            "Returns its checkpoint with the recorded assessment status, or "
+            "CHECKPOINT_NOT_FOUND. No verdict is returned and no assessment runs."
+        ),
+    )
     parameters: List[float] = Field(
         default_factory=list,
         description="Agent parameters vector (optional, deprecated)."

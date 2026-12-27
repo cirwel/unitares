@@ -351,7 +351,8 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # and connection identity require proof. Unproven callers get summaries or a
 # refusal. Check refused before success. request_review preserves list and get
 # reads and rejects unsupported or conflicting selectors.
-INTERFACE_CONTRACT_VERSION = "3.7.0"
+# 3.8.0 (2026-12-26): process_agent_update and sync_state take receipt_only, which reports whether a check-in was already accepted and accepts nothing.
+INTERFACE_CONTRACT_VERSION = "3.8.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (
