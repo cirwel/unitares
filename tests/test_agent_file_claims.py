@@ -247,8 +247,9 @@ def send(database, monkeypatch, no_live_redis):
         AsyncMock(return_value={"agent_uuid": AMY, "created": False, "persisted": False, "source": "session_binding"}),
     )
 
-    async def _send(arguments, *, tool_name="file_claim"):
-        token = set_session_signals(SessionSignals(ip_ua_fingerprint="127.0.0.1:abc", user_agent="x", transport="mcp"))
+    async def _send(arguments, *, tool_name="file_claim", **headers):
+        token = set_session_signals(SessionSignals(
+            ip_ua_fingerprint="127.0.0.1:abc", user_agent="x", transport="mcp", **headers))
         try:
             return json.loads((await handlers.dispatch_tool(tool_name, dict(arguments)))[0].text)
         finally:
@@ -422,7 +423,7 @@ async def test_a_release_waits_for_a_claim_in_progress(live_postgres_backend, da
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extra", [{}, {"agent_id": AMY}])
+@pytest.mark.parametrize("extra", [{}, {"agent_id": AMY}, {"client_session_id": None}])
 async def test_a_header_that_names_a_client_is_not_proof(database, send, extra):
     """X-Client-Id names an application, which several agents may share."""
     import httpx
@@ -449,3 +450,30 @@ async def test_a_header_that_names_a_client_is_not_proof(database, send, extra):
     await _post({"action": "claim", "paths": [OTHER], "reason": "r", **extra})
     async with database.acquire() as conn:
         assert await conn.fetchval("SELECT count(*) FROM core.file_claims WHERE path = $1", OTHER) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["mcp_session_id", "x_client_id"])
+async def test_a_shared_connection_is_not_proof_over_mcp(database, send, header):
+    """Agents on one connection share it: each must send its own session."""
+    await _bo_claims(database)
+    shared = {header: "shared"}
+    assert (await send({"action": "claim", "paths": [OTHER], "reason": "r"}, **shared))["success"] is False
+    assert (await send({"action": "release", "paths": [FILE]}, **shared))["success"] is False
+    assert BO not in json.dumps(await send({"action": "check", "paths": [FILE]}, **shared))
+    own = await send({"action": "claim", "paths": [OTHER], "reason": "r", **SESSION}, **shared)
+    assert own["claimed"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_per_process_session_header_is_proof_over_mcp(database, send):
+    answer = await send({"action": "claim", "paths": [FILE], "reason": "r"}, x_session_id="agent-00000000-000")
+    assert answer["claimed"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outer", [True, False])
+async def test_proof_reaches_the_tool_through_use_tool(database, send, outer):
+    arguments = {"action": "claim", "paths": [FILE], "reason": "r", **({} if outer else SESSION)}
+    given = {"tool_name": "file_claim", "arguments": arguments, **(SESSION if outer else {})}
+    assert "Other agents can see this claim" in json.dumps(await send(given, tool_name="use_tool", mcp_session_id="shared"))

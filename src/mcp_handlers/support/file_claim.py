@@ -14,9 +14,10 @@ from ..context import (
     get_context_client_session_id,
     get_csid_injected_source,
     get_session_proof_origin,
+    get_session_resolution_source,
 )
 from ..decorators import action_router
-from ..identity.session import transport_session_is_read_proof
+from ..identity.session import READ_PROOF_TRANSPORT_SOURCES
 from ..utils import error_response, success_response
 
 logger = get_logger(__name__)
@@ -25,13 +26,22 @@ _NEEDS_PROOF = "This needs an identity you prove on the call: pass the client_se
 _COVERAGE = "Shows declared claims only. Work nobody declared, and other spellings of a path, do not appear."
 
 
+_SESSION_ARGUMENT = frozenset({"explicit_client_session_id", "explicit_client_session_id_scoped"})
+# Several agents can share the rest: a connection's Mcp-Session-Id, an
+# X-Client-Id or OAuth client, an address. A new source is refused until listed.
+_NAMES_ONE_AGENT = _SESSION_ARGUMENT | READ_PROOF_TRANSPORT_SOURCES | {"continuity_token", "operator_token"}
+
+
 def _caller() -> str | None:
     """The agent the caller proved it is; an inferred binding may be a neighbour's."""
     if get_session_proof_origin() != "caller_asserted":
         return None
-    source = get_csid_injected_source()
-    if source is not None and not transport_session_is_read_proof(source):
-        # A header such as X-Client-Id names an application, not an agent.
+    source = get_session_resolution_source()
+    if source in _SESSION_ARGUMENT:
+        # REST copies a session header into the arguments; judge the header.
+        source = get_csid_injected_source() or source
+    # No source: REST matched a named agent_id against the caller's own session.
+    if source is not None and source not in _NAMES_ONE_AGENT:
         return None
     return get_context_agent_id()
 
