@@ -62,6 +62,7 @@ def test_prompt_goes_on_stdin_and_a_dash_prompt_stays_text(shim):
     echoed = json.loads(out)
     assert echoed["result"] == "--dangerously-skip-permissions"
     assert echoed["argv"] == list(client.FIXED_FLAGS)
+    assert "--restricted" in echoed["argv"]
 
 
 def test_model_is_the_only_caller_option(shim):
