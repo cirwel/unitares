@@ -209,7 +209,9 @@ async def test_a_refused_call_reaches_no_host(ask, arguments):
     with patch.object(consultation, "run_model_inference") as local_model:
         reply, sent, _ = await ask(**arguments)
     assert sent == [] and not local_model.called
-    assert reply["error_code"] in {"CONSULT_PROJECT_REFUSED", "CONSULT_POLICY_UNSATISFIED"}
+    # A council reports its members' refusals under its own code.
+    codes = json.dumps(reply)
+    assert "CONSULT_PROJECT_REFUSED" in codes or "CONSULT_POLICY_UNSATISFIED" in codes
 
 
 def test_the_next_host_starts_only_if_a_project_read_still_fits():
