@@ -435,6 +435,11 @@ jobs:
       working-directory: elixir/lease_plane
       run: mix deps.get
 
+    - name: Exercise the lease deployment checks with the real Elixir parser
+      run: |
+        command -v elixir
+        bash scripts/dev/test-deploy-lease-plane.sh
+
     - name: Run tests (real governance DB)
       working-directory: elixir/lease_plane
       env:

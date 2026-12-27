@@ -305,9 +305,12 @@ if deploy_var_is_exported UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE \
     Code.require_file("file_write_executor.ex")
     raw = System.get_env("UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS")
     roots = UnitaresLeasePlane.FileWriteExecutor.parse_roots(raw)
-    unless Enum.any?(roots, &File.dir?/1), do: System.halt(1)
+    unless Enum.any?(roots, &File.dir?/1) do
+      IO.puts(:stderr, "[deploy] file_write requires at least one existing allowed directory.")
+      System.halt(1)
+    end
   '); then
-    echo "[deploy] REFUSING: file_write requires a usable directory in UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS. Service not restarted." >&2
+    echo "[deploy] REFUSING: UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS validation failed. See the diagnostic above. Service not restarted." >&2
     deploy_lib_restore_reviewed_worktree "$TAG" "$DEPLOY" "$PREV" || :
     exit 1
   fi
