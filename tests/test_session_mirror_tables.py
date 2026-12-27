@@ -203,6 +203,39 @@ async def test_uuid_check_rejects_display_label(backend):
         await backend.upsert_session_binding(sk, "Claude_Code_20260628", expires_at=_future())
 
 
+@pytest.mark.asyncio
+async def test_upsert_and_refresh_advance_bound_at_on_bind_ip_ua_update(backend):
+    """Updating bind_ip_ua via upsert_session_binding or
+    refresh_session_binding_fingerprint must advance bound_at so PATH 2
+    timestamp comparison recognizes a fresher mirror fingerprint."""
+    import asyncio
+
+    sk, au = "oauth:mirror-ts-" + _uuid()[:8], _uuid()
+    assert await backend.upsert_session_binding(
+        sk, au, bind_ip_ua="160.79.106.117:aaaaaa", expires_at=_future()
+    ) == "inserted"
+    row1 = await backend.get_session_binding(sk)
+    assert row1 is not None
+
+    await asyncio.sleep(0.02)
+    assert await backend.upsert_session_binding(
+        sk, au, bind_ip_ua="160.79.106.117:cccccc", expires_at=_future()
+    ) == "updated"
+    row2 = await backend.get_session_binding(sk)
+    assert row2 is not None
+    assert row2["bind_ip_ua"] == "160.79.106.117:cccccc"
+    assert row2["bound_at"] > row1["bound_at"]
+
+    await asyncio.sleep(0.02)
+    assert await backend.refresh_session_binding_fingerprint(
+        sk, au, "160.79.106.117:dddddd"
+    ) is True
+    row3 = await backend.get_session_binding(sk)
+    assert row3 is not None
+    assert row3["bind_ip_ua"] == "160.79.106.117:dddddd"
+    assert row3["bound_at"] > row2["bound_at"]
+
+
 # ---------------------------------------------------------------------------
 # onboard_pins
 # ---------------------------------------------------------------------------

@@ -139,6 +139,7 @@ from .search_helpers import (
     _parse_search_timestamp,
     _parse_half_life,
     _validate_search_backend,  # noqa: F401
+    how_to_enable_semantic,
     _retrieve_fts_candidates,  # noqa: F401
     _retrieve_substring_candidates,  # noqa: F401
     _within_window,  # noqa: F401
@@ -167,6 +168,7 @@ from .search_helpers import (
     _archived_cold_widening,  # noqa: F401
     _bounded_supersession_lookup,  # noqa: F401
     _bounded_writer_facts,
+    _annotate_corrections,
     _annotate_supersession,
     _apply_archived_cold_tier,
     _candidate_matches_semantic_fallback,  # noqa: F401
@@ -771,13 +773,18 @@ def _select_search_modes(
         state.use_semantic = has_semantic
         if not has_semantic:
             state.semantic_skipped_reason = (
-                f"backend {backend_label} has no semantic_search (set UNITARES_KNOWLEDGE_BACKEND=age to enable)"
+                f"backend {backend_label} has no semantic_search ({how_to_enable_semantic()} to enable)"
             )
 
     state.hybrid_path = request.search_mode_requested == "hybrid" or (
         request.search_mode_requested == "auto" and state.hybrid_on and state.use_semantic and has_fts
     )
-    if state.hybrid_path and request.search_mode_requested == "auto" and request.query_term_count > 12:
+    if (
+        state.hybrid_path
+        and request.search_mode_requested == "auto"
+        and request.query_term_count > 12
+        and getattr(state.graph, "fuses_long_queries", False) is not True
+    ):
         state.hybrid_path = False
         state.hybrid_skipped_reason = (
             f"auto hybrid skipped for {request.query_term_count}-term query "
@@ -1101,6 +1108,7 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
         writer_facts=writer_facts,
     )
     await _annotate_supersession(discoveries, state.graph, deadline=state.deadline)
+    await _annotate_corrections(discoveries, state.graph, deadline=state.deadline)
 
     response = _base_search_response(
         state,
@@ -1252,6 +1260,7 @@ async def handle_get_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[Text
 
         # Agent-facing trust flag (same as search): mark superseded rows.
         await _annotate_supersession(discovery_list, graph)
+        await _annotate_corrections(discovery_list, graph)
 
         response_data = {
             "agent": agent_display,
@@ -1522,6 +1531,8 @@ async def handle_get_discovery_details(arguments: Dict[str, Any]) -> Sequence[Te
         # row carries no successor column, only the AGE SUPERSEDES edge.
         if response["discovery"].get("status") == "superseded":
             await _annotate_supersession([response["discovery"]], graph)
+        else:
+            await _annotate_corrections([response["discovery"]], graph)
 
         # Response chain traversal (Dec 2025 - restores get_response_chain_graph functionality)
         include_chain = arguments.get("include_response_chain", False)

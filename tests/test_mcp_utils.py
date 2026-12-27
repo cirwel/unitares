@@ -652,6 +652,14 @@ class TestRequireAgentId:
 
 
 class TestRequireRegisteredAgent:
+    def test_registration_error_explains_component_access(self):
+        with patch("src.mcp_handlers.support.agent_auth.require_agent_id", return_value=("u1", None)), \
+             patch("src.mcp_handlers.shared.get_mcp_server", side_effect=RuntimeError("offline")):
+            _, error = require_registered_agent({"agent_id": "u1"})
+        recovery = _parse_tc(error)["recovery"]
+        assert "health_check(client_session_id=" in recovery["workflow"][0]
+        assert "public summary" in recovery["note"]
+
     @patch("src.mcp_handlers.validators.validate_agent_id_reserved_names", return_value=("u1", None))
     @patch("src.mcp_handlers.validators.validate_agent_id_format", return_value=("u1", None))
     @patch("src.mcp_handlers.context.get_context_agent_id", return_value="u1")

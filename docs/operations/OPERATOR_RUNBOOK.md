@@ -77,7 +77,7 @@ This verifies:
 - whether PostgreSQL is reachable at `DB_POSTGRES_URL`
 - whether the durable `knowledge.discoveries` count matches the AGE `Discovery` vertex count. This comparison is meaningful only with `UNITARES_KNOWLEDGE_BACKEND=age`. Under the default backend (`auto`, which selects `postgres`), discoveries are not written to AGE, so once any discovery exists the script reports `Knowledge graph drift` and exits 1 even on a healthy install.
 
-The `health_check()` tool now also returns `operator_summary`:
+Call `health_check(client_session_id=<your client_session_id>)` for component status and the following `operator_summary` fields. An unbound call returns only a public summary.
 
 - `overall_status`
 - `failing_checks`
@@ -89,7 +89,7 @@ Use `first_action` as the initial remediation hint instead of reading every comp
 
 `not_configured_checks` lists components that are neither healthy nor failing, and they do not move `overall_status`. A check reports `not_configured` when an optional part is not set up, for example no embedder installed and no `UNITARES_EMBEDDING_MODEL` named, so knowledge search uses Postgres full-text search. It reports `no_data_yet` when there is nothing to read yet, for example an audit log that no event has written. An embedder that was asked for and is missing is still `degraded`, and an audit log whose directory cannot be written is still a `warning`.
 
-For a deeper live read from the running server, call `health_check()` through MCP or the REST tool API. The shell script is meant to answer "is the local instance up at all?" while `health_check()` is the better source for component-level diagnosis, such as Redis, calibration DB, the knowledge graph and the lease plane. It reports only this server's own components; services outside it belong to the deployment's own monitoring. The authoritative list is whatever `get_health_check_data` in `src/services/runtime_queries.py` assembles into `checks[...]`; read it there rather than trusting an enumeration in prose.
+With diagnostic access, MCP reads the cached snapshot and the direct REST tool API runs live checks. The shell script is meant to answer "is the local instance up at all?" while `health_check` is the better source for component-level diagnosis, such as Redis, calibration DB, the knowledge graph and the lease plane. It reports only this server's own components; services outside it belong to the deployment's own monitoring. The authoritative list is whatever `get_health_check_data` in `src/services/runtime_queries.py` assembles into `checks[...]`; read it there rather than trusting an enumeration in prose.
 
 ## Status at a Glance
 
@@ -272,18 +272,18 @@ diagnose from it.
 
 Symptom:
 
-- `health_check()` reports `knowledge_graph` as degraded or warning
+- `health_check` reports `knowledge_graph` as degraded or warning
 - `operator_summary.degraded_checks` includes `knowledge_graph`
 
 Interpretation:
 
-- The `health_check()` knowledge graph check does not touch the database or AGE. It reports capability only: `degraded` means semantic search is unreachable (no embedder loaded while `UNITARES_EMBEDDING_MODEL` asks for one, an embedder with a backend that has no semantic search, or an unknown `UNITARES_KNOWLEDGE_BACKEND`). Its `warning` field names which.
+- The `health_check` knowledge graph check does not touch the database or AGE. It reports capability only: `degraded` means semantic search is unreachable (no embedder loaded while `UNITARES_EMBEDDING_MODEL` asks for one, an embedder with a backend that has no semantic search, or an unknown `UNITARES_KNOWLEDGE_BACKEND`). Its `warning` field names which.
 - AGE drift does not show up there. If server logs mention `graph with oid ... does not exist`, the AGE catalog and schema drifted out of sync; the query path repairs the stale graph by recreating it empty. It does not refill it: `KnowledgeGraphAGE.load()` rehydrates AGE from durable PostgreSQL tables only when the AGE knowledge backend (`UNITARES_KNOWLEDGE_BACKEND=age`) initializes (first KG access after a server restart), so drift persists until then. Under the default postgres backend nothing refills AGE, so a restart does not clear the drift.
 - If recovery succeeds after that restart (AGE backend only), `./scripts/diagnostics/check_health.sh` reports the durable and AGE counts as matching, and the server log shows a `Rehydrated AGE graph ...` or `Rehydrated missing AGE rows ...` line.
 
 What to check:
 
-- `health_check().checks.knowledge_graph` (`backend`, `embedder_available`, `semantic_backend_available`, `warning`)
+- `health_check(client_session_id=<your client_session_id>, lite=false).checks.knowledge_graph` (`backend`, `embedder_available`, `semantic_backend_available`, `warning`)
 - `./scripts/diagnostics/check_health.sh` for `Knowledge graph drift: durable=N AGE=M`
 - server logs during startup or first KG access
 
@@ -305,9 +305,9 @@ Fix:
 When something feels wrong, do the checks in this order:
 
 1. Run `./scripts/diagnostics/check_health.sh` (under the default knowledge backend, ignore its `Knowledge graph drift` line; see [Health Check](#health-check))
-2. If HTTP is up, call `health_check()`
+2. If HTTP is up, call `health_check(client_session_id=<your client_session_id>)`
 3. If an agent identity looks wrong, read it with `agent(action="get", agent_id=...)` — never with that agent's `client_session_id`, which is its possession proof and would bind you as it; a bare `identity()` is no better, since it mints a fresh identity instead of reading one
 4. If the issue is governance-state related, call `check_working_state()` (raw implementation: `get_governance_metrics(...)`)
 5. Only after that inspect logs or restart services
 
-This order matters because many apparent "agent bugs" are actually continuity or process issues, and many apparent "graph bugs" are observable directly through `check_health.sh` and `health_check()` without guessing from symptoms.
+This order matters because many apparent "agent bugs" are actually continuity or process issues, and many apparent "graph bugs" are observable directly through `check_health.sh` and `health_check` without guessing from symptoms.
