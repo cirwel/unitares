@@ -7,6 +7,12 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SOURCE="$ROOT/scripts/ops/deploy-lease-plane.sh"
 PLIST_BUDDY_FIXTURE="$ROOT/scripts/dev/plistbuddy-fixture.py"
+TEST_ELIXIR="$(command -v elixir || true)"
+if [[ -z "$TEST_ELIXIR" ]]; then
+  echo "NOTICE: Elixir unavailable. File-write tests cover shell wiring only, skipping the real root parser."
+else
+  echo "Checking file-write roots with the runtime parser ($TEST_ELIXIR)."
+fi
 SB="$(mktemp -d)"
 trap 'rm -rf "$SB"' EXIT
 pass=0
@@ -96,7 +102,7 @@ elixir() {
     "$TEST_ELIXIR" "$@"
   else
     # The shell-only CI job lacks Elixir. Still verify environment forwarding.
-    [[ "${UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS:-}" == "$HOME/data" && -d "$HOME/data" ]]
+    [[ "$(printenv UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS)" == "$HOME/data" && -d "$HOME/data" ]]
   fi
 }
 git() { "$FAKE_BIN/git" "$@"; }
@@ -142,7 +148,7 @@ run_case() {
     UNITARES_DEPLOY_STATE_DIR="$CASE/state-dir" \
     BASH_ENV="$CASE/bash-env" \
     FAKE_BIN="$CASE/bin" \
-    TEST_ELIXIR="$(command -v elixir || true)" \
+    TEST_ELIXIR="$TEST_ELIXIR" \
     FAKE_LOG="$CASE/log" \
     FAKE_STATE="$CASE/state" \
     FAKE_VERIFY_STATE="$CASE/verify-state" \
@@ -275,16 +281,28 @@ else
   bad "file_write missing service roots"
 fi
 
-: > "$CASE/log"
 "$PLIST_BUDDY_FIXTURE" -c 'Add :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS string /' "$CASE/fixture.plist"
+for invalid in / "$CASE/home/missing" "$CASE/fixture.plist"; do
+  : > "$CASE/log"
+  "$PLIST_BUDDY_FIXTURE" -c "Set :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS $invalid" "$CASE/fixture.plist"
+  run_case
+  if [[ "$LAST_RC" != 0 ]] && grep -q '^validate-roots$' "$CASE/log" \
+    && grep -q '^restore$' "$CASE/log" && ! grep -qE '^(mix|restart)' "$CASE/log"; then
+    ok "unusable root refused before compilation ($invalid)"
+  else
+    bad "unusable file_write directory ($invalid)"
+  fi
+done
+: > "$CASE/log"
+"$PLIST_BUDDY_FIXTURE" -c "Set :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS $CASE/home/data" "$CASE/fixture.plist"
 run_case
-if [[ "$LAST_RC" != 0 ]] && grep -q '^restore$' "$CASE/log" \
-  && ! grep -qE '^(mix|restart)' "$CASE/log"; then
-  ok "the filesystem root is refused before compilation"
+if [[ "$LAST_RC" == 0 ]] && grep -q '^validate-roots$' "$CASE/log" && grep -q '^restart$' "$CASE/log"; then
+  ok "a valid root from the plist reaches the validator"
 else
-  bad "unusable file_write directory"
+  bad "file_write plist root forwarding"
 fi
 : > "$CASE/log"
+"$PLIST_BUDDY_FIXTURE" -c 'Set :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS /' "$CASE/fixture.plist"
 echo 'export UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS="$HOME/data"' >> "$CASE/home/.config/unitares/secrets.env"
 run_case
 if [[ "$LAST_RC" == 0 ]] && grep -q '^validate-roots$' "$CASE/log" \
