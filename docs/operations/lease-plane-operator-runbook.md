@@ -175,7 +175,8 @@ re-read the plist.
 
 ## Governed file writes: the allowed directories
 
-This applies only if the plist sets `UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE=1`.
+This applies if the plist or the selected environment file sets
+`UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE=1`.
 The shipped template does not.
 
 A `file_write` is accepted only under a directory named in
@@ -185,9 +186,15 @@ A `file_write` is accepted only under a directory named in
 writes are on and no directory is usable, and one for each entry it ignores
 (a relative path, `/`, or one it cannot resolve).
 
-List directories that hold data. A directory that holds code, hooks, service
+Create the approved data directories before deploying. The lease-plane deploy
+script checks the plist and selected environment file before restarting. With
+dispatch enabled, at least one root must resolve to an existing directory,
+including for dry runs. To disable writes, turn off both dispatch and commit.
+
+A directory that holds code, hooks, service
 definitions or credentials turns a file write back into host execution.
 
+Use absolute paths independent of the invoking shell and working directory.
 The value is read at boot. After changing it in the plist, reload the job in
 full (bootout, then bootstrap); a kickstart or a hot code reload does not
 re-read the plist.
