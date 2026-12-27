@@ -1136,7 +1136,7 @@ async def _build_store_discovery(state: _KnowledgeStoreState) -> None:
         severity=state.severity,
         status=arguments.get("status") or "open",
         response_to=state.response_to,
-        references_files=arguments.get("related_files", []),
+        references_files=arguments.get("related_files") or [],
         provenance=state.provenance,
         provenance_chain=state.provenance_chain,
         confidence=_parse_store_confidence(arguments),
