@@ -563,7 +563,7 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       assert echoed["result"] == prompt
 
       assert echoed["argv"] ==
-               ~w(--safe-mode -p --tools) ++
+               ~w(--safe-mode -p --restricted --tools) ++
                  ["", "--no-session-persistence", "--output-format", "json"] ++
                  ~w(--model claude-opus-5-5)
 

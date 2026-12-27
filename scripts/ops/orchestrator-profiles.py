@@ -115,6 +115,7 @@ import re
 import stat
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -288,8 +289,9 @@ def find_cli(name: str, override: str, home: str) -> str | None:
 
 def host_profile(*, repo_root: str, python: str, client: str, cli: str, user: str,
                  inherit: list[str], fixed: dict[str, str], prompt_max: int,
-                 timeout_var: bool) -> dict[str, Any]:
-    """A host adapter lane: the caller chooses the prompt and the model only.
+                 timeout_var: bool, projects: Sequence[str] = ()) -> dict[str, Any]:
+    """A host adapter lane: the caller chooses the prompt and the model, and,
+    where the hosts file lists ``projects``, which of those to read.
 
     ``USER`` is fixed because a subscription CLI finds its keychain login by
     username, and a service manager may not pass it."""
@@ -297,6 +299,9 @@ def host_profile(*, repo_root: str, python: str, client: str, cli: str, user: st
         "HA_PROMPT": {"max_bytes": prompt_max, "required": True},
         "HA_MODEL": {"max_bytes": 128, "pattern": MODEL_PATTERN},
     }
+    if projects:
+        fixed = {**fixed, "HA_PROJECTS": os.pathsep.join(projects)}
+        variables["HA_PROJECT_DIR"] = {"max_bytes": 4096, "pattern": COUNCIL_DIR_PATTERN}
     if timeout_var:
         variables["HA_TIMEOUT_S"] = {"max_bytes": 3, "pattern": "[1-9][0-9]{0,2}"}
     return {
@@ -313,14 +318,15 @@ def host_profile(*, repo_root: str, python: str, client: str, cli: str, user: st
     }
 
 
-def claude_profile(*, repo_root: str, python: str, cli: str, user: str) -> dict[str, Any]:
+def claude_profile(*, repo_root: str, python: str, cli: str, user: str,
+                   projects: Sequence[str] = ()) -> dict[str, Any]:
     return host_profile(repo_root=repo_root, python=python, client=CLAUDE_CLIENT, cli=cli,
                         user=user, inherit=["HOME", "PATH", "LANG", "TMPDIR"], fixed={},
-                        prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
+                        prompt_max=PROMPT_MAX_BYTES, timeout_var=True, projects=projects)
 
 
 def codex_profile(*, repo_root: str, python: str, cli: str, user: str,
-                  app_server: bool) -> dict[str, Any]:
+                  app_server: bool, projects: Sequence[str] = ()) -> dict[str, Any]:
     # CODEX_HOME, where set, is where the subscription login lives. No
     # deadline variable: the orchestrator's max_runtime_ms is the backstop,
     # as on the raw path.
@@ -329,7 +335,7 @@ def codex_profile(*, repo_root: str, python: str, cli: str, user: str,
         inherit=["HOME", "PATH", "LANG", "TMPDIR", "CODEX_HOME"],
         fixed={"HA_SANDBOX": "read-only", "HA_CODEX_EXEC_FALLBACK": "1",
                "HA_CODEX_APP_SERVER": "1" if app_server else "0"},
-        prompt_max=PROMPT_MAX_BYTES, timeout_var=False)
+        prompt_max=PROMPT_MAX_BYTES, timeout_var=False, projects=projects)
 
 
 def antigravity_profile(*, repo_root: str, python: str, cli: str, user: str) -> dict[str, Any]:
@@ -535,8 +541,10 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
                    reviewer: dict[str, Any] | None = None,
                    council_roots: list[str] | None = None,
                    build: dict[str, Any] | None = None,
-                   adopt: dict[str, Any] | None = None) -> dict[str, Any]:
-    """``reviewer``: keyword arguments for reviewer_profile beyond the common
+                   adopt: dict[str, Any] | None = None,
+                   projects: Sequence[str] = ()) -> dict[str, Any]:
+    """``projects``: the hosts file's list, readable by host.claude and
+    host.codex. ``reviewer``: keyword arguments for reviewer_profile beyond the common
     ones, or None to omit it. ``council_roots``: resolved roots for the claude
     and codex council lanes, which are omitted without any. ``build``: keyword
     arguments for build_profile (roots, brief, read_roots, mcp_config), or None
@@ -557,9 +565,11 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
     if reviewer is not None:
         profiles["dialectic.reviewer"] = reviewer_profile(**common, **reviewer)
     if claude_cli:
-        profiles["host.claude"] = claude_profile(cli=claude_cli, **common)
+        profiles["host.claude"] = claude_profile(cli=claude_cli, projects=projects,
+                                                 **common)
     if codex_cli:
         profiles["host.codex"] = codex_profile(cli=codex_cli, app_server=codex_app_server,
+                                               projects=projects,
                                                **common)
     if antigravity_cli:
         profiles["host.antigravity"] = antigravity_profile(cli=antigravity_cli, **common)
@@ -790,12 +800,21 @@ def main(argv: list[str] | None = None) -> int:
         "clis": {override: found[host] for host, (_, override) in CLIS.items() if found[host]},
     }
 
+    from src import inference_config
+    hosts_file = inference_config.load({
+        inference_config.HOSTS_FILE_ENV: settings.get("UNITARES_INFERENCE_HOSTS_FILE", "")})
+    if hosts_file.config is None:
+        print(f"orchestrator-profiles: the inference hosts file does not load "
+              f"({hosts_file.error}); no project is readable", file=sys.stderr)
+    projects = hosts_file.config.projects if hosts_file.config else ()
+
     text = render(build_profiles(
         repo_root=repo_root, python=python, user=account.pw_name,
         claude_cli=found["claude"], codex_cli=found["codex"],
         antigravity_cli=found["antigravity"],
         codex_app_server=flag_on(settings.get("UNITARES_CODEX_APP_SERVER_INSTRUMENTATION")),
-        reviewer=reviewer, council_roots=roots, build=build, adopt=adopt))
+        reviewer=reviewer, council_roots=roots, build=build, adopt=adopt,
+        projects=projects))
     out = Path(os.path.abspath(args.out))
     if args.check:
         try:

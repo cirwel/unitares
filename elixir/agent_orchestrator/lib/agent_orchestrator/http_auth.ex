@@ -27,8 +27,9 @@ defmodule AgentOrchestrator.HTTPAuth do
   exactly as it accepts the shared bearer, and a request that presented it is
   marked, so `write_authorized?/1` is true for it. The router asks that
   before it starts a launch profile marked `write_capable`; a request that
-  presented the shared bearer is refused there. `Application` refuses to boot
-  when the two tokens are equal.
+  presented the shared bearer is refused there. The router asks it again on
+  the routes that list, read, await or stop an execution started from such a
+  profile. `Application` refuses to boot when the two tokens are equal.
 
   Auth runs BEFORE body parsing in the router so an unauthenticated caller
   cannot probe endpoint existence (or trip the spawn path) by sending a body;
@@ -84,8 +85,9 @@ defmodule AgentOrchestrator.HTTPAuth do
   end
 
   @doc """
-  Whether this request may start a write-capable profile: always when no
-  write token is configured, otherwise only when it presented that token.
+  Whether this request may start a write-capable profile, or see and act on
+  an execution started from one: always when no write token is configured,
+  otherwise only when it presented that token.
   """
   @spec write_authorized?(Plug.Conn.t()) :: boolean()
   def write_authorized?(conn) do

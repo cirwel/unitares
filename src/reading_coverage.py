@@ -172,7 +172,10 @@ AXIS_READINGS_NOTES = {
 
 def _behavioral_axis(behavioral_state: Mapping[str, Any], axis: str) -> tuple[str, int | None]:
     """Status of the behavioral channel's number for one axis, and its age."""
-    from src.behavioral_state import STALE_AFTER_UPDATES
+    from src.behavioral_state import (
+        PASSIVE_SUBSTRATE_STALENESS_STEP,
+        STALE_AFTER_UPDATES,
+    )
 
     readings = behavioral_state.get("readings")
     since = behavioral_state.get("since_reading")
@@ -187,6 +190,17 @@ def _behavioral_axis(behavioral_state: Mapping[str, Any], axis: str) -> tuple[st
     age = int(since.get(axis) or 0)
     if age == 0:
         return "read", 0
+    unscored = behavioral_state.get("unscored")
+    if isinstance(unscored, (list, tuple, set, frozenset)):
+        return ("stale" if axis in unscored else "held"), age
+    passive_map = behavioral_state.get("passive_hold_ticks")
+    if isinstance(passive_map, Mapping):
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+        if behavioral_sensor_repair_v1_enabled():
+            passive = min(age, max(0, int(passive_map.get(axis, 0) or 0)))
+            effective_age = (age - passive) + PASSIVE_SUBSTRATE_STALENESS_STEP * passive
+            return ("held" if effective_age < STALE_AFTER_UPDATES - 1e-9 else "stale"), age
     return ("held" if age < STALE_AFTER_UPDATES else "stale"), age
 
 
@@ -295,15 +309,26 @@ def axis_readings_for_stored_state(state_json: Any) -> tuple[str | None, dict[st
     return source, axis_readings(state_json.get("behavioral_eisv"), source)
 
 
-def mark_source_change(readings: dict[str, Any], previous_shown_from: Any) -> dict[str, Any]:
-    """Add ``source_changed`` when the shown source differs from the previous check-in's.
+def mark_source_change(
+    readings: dict[str, Any],
+    previous_shown_from: Any,
+    *,
+    after_receipt: bool = False,
+) -> dict[str, Any]:
+    """Add ``source_changed`` when the shown source differs from the last source shown.
 
-    ``previous_shown_from`` is the ``shown_from`` of the same agent's previous
-    check-in response; anything but a string (the first check-in) adds nothing.
+    ``previous_shown_from`` is the ``shown_from`` of the same agent's last
+    check-in response that published ``axis_readings``; anything but a string
+    (no prior shown vector in this process) adds nothing. ``after_receipt``
+    records that one or more ``sync_state`` receipt replies intervened without
+    showing ``E/I/S/V``.
     """
     current = readings.get("shown_from")
     if isinstance(previous_shown_from, str) and previous_shown_from != current:
-        readings["source_changed"] = {"from": previous_shown_from, "to": current}
+        notice: dict[str, Any] = {"from": previous_shown_from, "to": current}
+        if after_receipt:
+            notice["after_receipt"] = True
+        readings["source_changed"] = notice
     return readings
 
 
@@ -320,8 +345,9 @@ def source_change_line(readings: Any) -> str | None:
         return None
     to = _SOURCE_NAMES.get(changed.get("to"), str(changed.get("to")))
     source = _SOURCE_NAMES.get(changed.get("from"), str(changed.get("from")))
+    when = "when last shown" if changed.get("after_receipt") else "last check-in"
     return (
-        f"The E, I, S and V shown now come from {to}; last check-in they came "
+        f"The E, I, S and V shown now come from {to}; {when} they came "
         f"from {source}, so a jump between the two is a change of source, not "
         "of state."
     )

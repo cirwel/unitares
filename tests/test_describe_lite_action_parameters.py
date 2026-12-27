@@ -372,7 +372,7 @@ def _selector_default(model):
 def test_the_survey_found_the_routers_with_a_default_action():
     """Guard the fixture: the selector check below matters where a default exists."""
     defaults = {name for name, model in ROUTERS if _selector_default(model)}
-    assert defaults == {"self_recovery", "dialectic", "calibration", "config", "export"}
+    assert defaults == {"self_recovery", "dialectic", "calibration", "config", "export", "file_claim"}
 
 
 @pytest.mark.parametrize(

@@ -61,7 +61,9 @@ The bootstrap applies, in order: `init-extensions.sql`, `schema.sql`, `knowledge
 
 Required extensions: `age`, `vector`, `pgcrypto`, `pg_trgm`. The list is
 `REQUIRED_EXTENSIONS` in `src/db/postgres_backend.py`; the server logs any that
-are missing at startup and `health_check` reports `status: degraded` with
+are missing at startup. Run
+`health_check(client_session_id=<your client_session_id>, lite=false)`
+and inspect `checks.primary_db.info` for `status: degraded` and
 `missing_extensions`. `tests/test_required_stack_docs.py` fails if this line or
 `init-extensions.sql` falls out of step with that tuple.
 
@@ -235,11 +237,11 @@ The table below is a milestone summary, not the full migration ledger; it stops 
 | 35 | `coordination_events` | Wave 0 coordination-event instrumentation |
 | 36 | `r2_lineage_lifecycle` | R2 lineage lifecycle columns |
 
-The health check returns `schema_version` from this table.
+The full database check returns `checks.primary_db.info.schema_version` from this table.
 
 ## Health Check Status
 
-The `/health_check` tool returns a three-tier aggregate status:
+The `health_check` tool returns a three-tier aggregate status:
 
 | Status | Condition |
 |--------|-----------|
@@ -247,7 +249,7 @@ The `/health_check` tool returns a three-tier aggregate status:
 | `moderate` | Some components have warnings/deprecated status, but no errors |
 | `critical` | One or more components report error |
 
-The response includes a `status_breakdown` field showing counts per status type.
+Pass your own `client_session_id` for `status_breakdown` and component checks. The public summary shows only aggregate status, version, timestamp and cache staleness when available.
 
 ## Current Storage Posture
 

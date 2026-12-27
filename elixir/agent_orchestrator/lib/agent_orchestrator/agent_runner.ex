@@ -46,7 +46,8 @@ defmodule AgentOrchestrator.AgentRunner do
         redact: [String.t()],              # values replaced in captured output (default [])
         secret_env: (-> [{String.t(), String.t()}]), # secret variables for the child,
                                            # behind a closure so no report prints them
-        profile: String.t() | nil          # launch profile this execution belongs to
+        profile: String.t() | nil,         # launch profile this execution belongs to
+        write_capable: boolean()           # started from a write-capable profile (default false)
       }
 
       lease_cfg :: %{
@@ -191,6 +192,9 @@ defmodule AgentOrchestrator.AgentRunner do
     # The launch profile this execution was started from, if any; the
     # profiles server recounts its limits from live executions.
     :profile,
+    # Whether the launch profile was write-capable when this execution was
+    # admitted. Fixed at start: a later reload of the profiles never changes it.
+    write_capable: false,
     output: [],
     output_count: 0,
     max_output_lines: @default_max_lines,
@@ -212,8 +216,10 @@ defmodule AgentOrchestrator.AgentRunner do
 
   def start_link(%{} = spec) do
     execution_id = Map.fetch!(spec, :execution_id)
-    GenServer.start_link(__MODULE__, spec, name: via(execution_id))
+    GenServer.start_link(__MODULE__, spec, name: via(execution_id, write_capable_spec?(spec)))
   end
+
+  defp write_capable_spec?(spec), do: Map.get(spec, :write_capable) == true
 
   @doc "Block until an execution exits (or `timeout` ms)."
   @spec await(String.t(), timeout()) :: {:ok, map()} | {:error, :timeout | :not_found}
@@ -294,6 +300,41 @@ defmodule AgentOrchestrator.AgentRunner do
     Registry.select(AgentOrchestrator.Registry, [{{:"$1", :_, :_}, [], [:"$1"]}])
   end
 
+  @doc """
+  List live execution ids, leaving out those started from a write-capable
+  profile. One read of the registry, so an execution is either listed with
+  its attribute known or not listed at all.
+  """
+  @spec list_not_write_capable() :: [String.t()]
+  def list_not_write_capable do
+    AgentOrchestrator.Registry
+    |> Registry.select([{{:"$1", :_, :"$2"}, [], [{{:"$1", :"$2"}}]}])
+    |> Enum.reject(fn {_id, value} -> registered_write_capable?(value) end)
+    |> Enum.map(fn {id, _value} -> id end)
+  end
+
+  @doc """
+  Whether an execution was started from a write-capable profile, as recorded
+  when it started: from the registry while it runs, from its retained result
+  afterwards. `{:error, :not_found}` for an id that is neither.
+  """
+  @spec write_capable?(String.t()) :: {:ok, boolean()} | {:error, :not_found}
+  def write_capable?(execution_id) do
+    case Registry.lookup(AgentOrchestrator.Registry, execution_id) do
+      [{_pid, value}] ->
+        {:ok, registered_write_capable?(value)}
+
+      [] ->
+        case ResultStore.fetch(execution_id) do
+          {:ok, result} -> {:ok, Map.get(result, :write_capable) == true}
+          :error -> {:error, :not_found}
+        end
+    end
+  end
+
+  defp registered_write_capable?(%{write_capable: true}), do: true
+  defp registered_write_capable?(_value), do: false
+
   @doc "List metadata for live executions without copying captured output."
   @spec list_details() :: [map()]
   def list_details do
@@ -346,7 +387,8 @@ defmodule AgentOrchestrator.AgentRunner do
                   lineage: if(lineage_cfg, do: :provisioned, else: :none),
                   max_output_lines: Map.get(spec, :max_output_lines, @default_max_lines),
                   redact: OutputBuffer.redact_closure(spec),
-                  profile: Map.get(spec, :profile)
+                  profile: Map.get(spec, :profile),
+                  write_capable: write_capable_spec?(spec)
                 }
 
                 init_with_lease(
@@ -635,7 +677,12 @@ defmodule AgentOrchestrator.AgentRunner do
 
   # ---------- internals ----------
 
-  defp via(execution_id), do: {:via, Registry, {AgentOrchestrator.Registry, execution_id}}
+  # The registry value carries the write-capable attribute beside the pid, so
+  # the HTTP surface can read it without a call into the runner.
+  defp via(execution_id, write_capable),
+    do:
+      {:via, Registry,
+       {AgentOrchestrator.Registry, execution_id, %{write_capable: write_capable}}}
 
   defp whereis(execution_id) do
     case Registry.lookup(AgentOrchestrator.Registry, execution_id) do

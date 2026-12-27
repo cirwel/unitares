@@ -147,6 +147,100 @@
     };
   }
 
+  function histAxisUnscored(point, dimension) {
+    if (dimension === "coherence") return false;
+    if (window.DATA && typeof window.DATA.isUnscoredBehavioralAxis === "function") {
+      return window.DATA.isUnscoredBehavioralAxis(point, dimension);
+    }
+    const readings = point && point.axis_readings;
+    if (!readings || readings.shown_from !== "behavioral" || !readings.axes) return false;
+    const unscored = (ax) => {
+      const entry = readings.axes[ax];
+      return !!(entry && (entry.status === "never_read" || entry.status === "stale"));
+    };
+    return dimension === "V" ? (unscored("V") || unscored("E") || unscored("I")) : unscored(dimension);
+  }
+
+  function histFormatTermShift(map) {
+    if (!map || typeof map !== "object") return "";
+    return Object.keys(map).filter((ax) => Array.isArray(map[ax]) && map[ax].length)
+      .map((ax) => `${ax}[${map[ax].join(", ")}]`).join(", ");
+  }
+
+  function histInflectionLines(point) {
+    const lines = [];
+    const t = (point && point.telemetry) || {};
+    const raw = t.behavioral_raw_observation;
+    if (t.primary_source === "behavioral" && raw && typeof raw === "object") {
+      const parts = ["E", "I", "S"].filter((ax) => typeof raw[ax] === "number" && Number.isFinite(raw[ax]))
+        .map((ax) => `${ax}=${raw[ax].toFixed(3)}`);
+      if (parts.length) lines.push(`Raw obs: ${parts.join(" · ")}`);
+    }
+    const readings = point && point.axis_readings;
+    if (readings && readings.axes && typeof readings.axes === "object") {
+      const tags = ["E", "I", "S", "V"].map((ax) => {
+        const entry = readings.axes[ax];
+        if (!entry) return null;
+        if (entry.status === "held" && entry.checkins_since_read != null) return `${ax}:held(${entry.checkins_since_read})`;
+        return `${ax}:${entry.status}`;
+      }).filter(Boolean);
+      if (tags.length) lines.push(`Axes: ${tags.join(" · ")}`);
+    }
+    const inf = point && point.inflection;
+    if (inf && Array.isArray(inf.causes)) {
+      if (inf.causes.includes("source_switch") && inf.source_change) {
+        lines.push(`Source switch: ${inf.source_change.from} → ${inf.source_change.to}`);
+      }
+      if (inf.causes.includes("instrument_change") && inf.instrument_change) {
+        lines.push(`Instrument: ${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"}`);
+      }
+      if (inf.causes.includes("composition_shift")) {
+        const added = histFormatTermShift(inf.added_terms);
+        const dropped = histFormatTermShift(inf.dropped_terms);
+        const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
+        lines.push(`Composition shift: ${parts || "active terms changed"}`);
+      } else if (inf.causes.includes("held_carry")) {
+        lines.push("Held carry (no new base reading)");
+      }
+    }
+    const gapInf = point && point.sampled_interval_inflection;
+    if (gapInf && Array.isArray(gapInf.causes) && gapInf.causes.length) {
+      const skipped = gapInf.skipped_observations || 1;
+      if (gapInf.causes.includes("source_switch") && gapInf.source_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): ${gapInf.source_change.from} → ${gapInf.source_change.to}`);
+      } else if (gapInf.causes.includes("source_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): source excursion`);
+      } else if (gapInf.causes.includes("unplotted_source_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded source transition`);
+      }
+      if (gapInf.causes.includes("instrument_change") && gapInf.instrument_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): instrument ${gapInf.instrument_change.from || "unrecorded"} → ${gapInf.instrument_change.to || "unrecorded"}`);
+      } else if (gapInf.causes.includes("instrument_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): instrument excursion`);
+      } else if (gapInf.causes.includes("unplotted_instrument_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded instrument transition`);
+      }
+      if (gapInf.causes.includes("composition_shift")) {
+        const added = histFormatTermShift(gapInf.added_terms);
+        const dropped = histFormatTermShift(gapInf.dropped_terms);
+        const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
+        lines.push(`Prior sampled gap (${skipped} unplotted): ${parts || "active terms changed"}`);
+      } else if (gapInf.causes.includes("composition_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): transient composition shift`);
+      } else if (gapInf.causes.includes("unplotted_composition_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded composition transition`);
+      }
+    }
+    const sc = point && point.stated_confidence;
+    if (sc && typeof sc === "object" && typeof sc.value === "number") {
+      const ref = typeof sc.reference === "number"
+        ? ` (median ${sc.reference.toFixed(2)}, Δ${sc.deviation >= 0 ? "+" : ""}${Number(sc.deviation || 0).toFixed(2)}, n=${sc.statements || "?"})`
+        : "";
+      lines.push(`Stated confidence: ${sc.value.toFixed(2)}${ref}`);
+    }
+    return lines;
+  }
+
   function histInnovationAt(point, dimension) {
     const t = (point && point.telemetry) || {};
     if (t.schema === "eisv.telemetry.summary.legacy") return null;
@@ -297,21 +391,60 @@
           segment: { borderColor: (ctx) => Number.isInteger(segAt(ctx.p0DataIndex)) && segAt(ctx.p0DataIndex) === segAt(ctx.p1DataIndex) ? color : "transparent" },
         }));
       }
-      const lanes = new Map(producers.map((prod) => [prod.key, prod]));
-      return Array.from(lanes.values()).map((lane) => ({
-        label: `${label} · ${lane.label}`,
-        data: pts.map((p, idx) => producers[idx].key === lane.key && typeof p[dim] === "number" && Number.isFinite(p[dim]) ? p[dim] : null),
-        borderColor: color, backgroundColor: color,
-        pointBackgroundColor: color, pointBorderColor: color,
-        borderWidth: 1.3,
-        borderDash: dash || (lane.label === "ODE startup" ? [5, 4] : []),
-        pointStyle: lane.known ? (lane.label === "ODE startup" ? "triangle" : "circle") : "crossRot",
-        pointRadius: lane.known ? pr : Math.max(pr, 2.2),
-        pointHoverRadius: 5,
-        fill: false, tension: 0, spanGaps: false, showLine: lane.known,
-        segment: { borderColor: (ctx) => Number.isInteger(segAt(ctx.p0DataIndex)) && segAt(ctx.p0DataIndex) === segAt(ctx.p1DataIndex) ? color : "transparent" },
-      }));
+      const lanes = new Map();
+      producers.forEach((prod, idx) => {
+        if (!histAxisUnscored(pts[idx], dim)) lanes.set(prod.key, prod);
+      });
+      const anyShift = pts.some((p) => p && p.inflection && Array.isArray(p.inflection.causes) && p.inflection.causes.includes("composition_shift"));
+      return Array.from(lanes.values()).map((lane) => {
+        const baseStyle = lane.known ? (lane.label === "ODE startup" ? "triangle" : "circle") : "crossRot";
+        const pointStyle = anyShift && lane.known && lane.label !== "ODE startup"
+          ? pts.map((p) => (p && p.inflection && Array.isArray(p.inflection.causes) && p.inflection.causes.includes("composition_shift")) ? "rect" : baseStyle)
+          : baseStyle;
+        return {
+          label: `${label} · ${lane.label}`,
+          data: pts.map((p, idx) => (
+            producers[idx].key === lane.key
+            && !histAxisUnscored(p, dim)
+            && typeof p[dim] === "number"
+            && Number.isFinite(p[dim])
+              ? p[dim]
+              : null
+          )),
+          borderColor: color, backgroundColor: color,
+          pointBackgroundColor: color, pointBorderColor: color,
+          borderWidth: 1.3,
+          borderDash: dash || (lane.label === "ODE startup" ? [5, 4] : []),
+          pointStyle,
+          pointRadius: lane.known ? pr : Math.max(pr, 2.2),
+          pointHoverRadius: 5,
+          fill: false, tension: 0, spanGaps: false, showLine: lane.known,
+          segment: { borderColor: (ctx) => Number.isInteger(segAt(ctx.p0DataIndex)) && segAt(ctx.p0DataIndex) === segAt(ctx.p1DataIndex) ? color : "transparent" },
+        };
+      });
     };
+    const statedDatasets = [];
+    if (!isInn && pts.some((p) => p && p.stated_confidence && typeof p.stated_confidence.value === "number")) {
+      const accent = cv("--accent") || cv("--ink") || "#e2e8f0";
+      const mutedCol = cv("--muted") || "#94a3b8";
+      statedDatasets.push({
+        label: "stated conf (unscored)",
+        data: pts.map((p) => (p && p.stated_confidence && typeof p.stated_confidence.value === "number") ? p.stated_confidence.value : null),
+        borderColor: accent, backgroundColor: accent,
+        pointBackgroundColor: accent, pointBorderColor: accent,
+        pointStyle: "rectRot", pointRadius: Math.max(pr + 1.2, 3.5), pointHoverRadius: 5.5,
+        fill: false, tension: 0, spanGaps: false, showLine: false,
+      });
+      if (pts.some((p) => p && p.stated_confidence && typeof p.stated_confidence.reference === "number")) {
+        statedDatasets.push({
+          label: "stated conf median",
+          data: pts.map((p) => (p && p.stated_confidence && typeof p.stated_confidence.reference === "number") ? p.stated_confidence.reference : null),
+          borderColor: mutedCol, backgroundColor: mutedCol,
+          borderWidth: 1.1, borderDash: [2, 3], pointRadius: 0,
+          fill: false, tension: 0, spanGaps: true, showLine: true,
+        });
+      }
+    }
     const datasets = isInn ? [
       ...buildDimDatasets("E", "ΔE", cv("--eisv-e")),
       ...buildDimDatasets("I", "ΔI", cv("--eisv-i")),
@@ -323,6 +456,7 @@
       ...buildDimDatasets("S", "S", cv("--eisv-s")),
       ...buildDimDatasets("V", "V", cv("--eisv-v")),
       ...buildDimDatasets("coherence", "coherence", cv("--eisv-c"), [4, 3]),
+      ...statedDatasets,
     ];
     if (canvas.parentElement) {
       canvas.parentElement.style.height = `${Math.max(170, 130 + datasets.length * 16)}px`;
@@ -345,7 +479,7 @@
                 const lines = [histProducer(p, "E").detail];
                 if (isInn) lines.push("Pre-EMA innovation (obs − prior smoothed)");
                 else lines.push(histProducer(p, "coherence").detail);
-                return lines;
+                return lines.concat(histInflectionLines(p));
               },
             } } },
         scales: {
@@ -565,8 +699,10 @@
     // selects and tears down an open detail's chart).
     const asOf = MODEL.fetchedAt
       ? new Date(MODEL.fetchedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
-    const stuckNote = MODEL.stuckOmitted
-      ? `<span style="color:var(--warn)" title="${esc(MODEL.stuckOmitted)}">⚠ no stuck reasons</span>` : "";
+    const stuckNote = MODEL.stuckRestricted
+      ? `<span style="color:var(--warn)"><a href="/auth/signin">Sign in</a> or add an <a href="#security">operator token</a> in Security to see stuck reasons. Refresh after adding a token.</span>`
+      : MODEL.stuckOmitted
+        ? `<span style="color:var(--warn)">${esc(MODEL.stuckOmitted)}</span>` : "";
     mount.innerHTML = note +
       `<div style="display:flex;gap:var(--space-5);margin-bottom:var(--space-3);font-size:var(--text-xs);color:var(--muted);align-items:center;flex-wrap:wrap">
          <span title="Registry identities seen in the last 14 days. The Overview's Agents card reads a 30-day window, so its total is larger."><b style="color:var(--ink)">${sm.total ?? rows.length}</b> total</span>
@@ -671,10 +807,8 @@
     //
     // PROVENANCE GUARD. A stuck reason is a governance ACCUSATION against a
     // named agent, and the two sides of this join cross the live/snapshot seam
-    // independently. detect_stuck_agents walks the whole fleet, so it is the
-    // call in this pane most likely to fail ALONE (stats() wraps the same call
-    // in .catch(() => null) for exactly that reason) — and DATA.stuckAgents()
-    // then falls back to the BUNDLED snapshot list. This pane has ONE source
+    // independently. In preview, a failed sweep can fall back to the
+    // bundled snapshot list. This pane has ONE source
     // badge and it reflects DATA.agents(), so a partial failure used to stamp
     // fixture findings onto live rows under a "live" badge: a healthy agent
     // wearing a fabricated `critical_margin_timeout`. Enrich only when both
@@ -683,9 +817,10 @@
       const sr = await DATA.stuckAgents();
       // Omitted, not silently absent: the table drops back to its generic
       // staleness tags and the summary bar says the reasons are missing.
-      MODEL.stuckOmitted = sr.source !== MODEL.source
-        ? `stuck reasons withheld — the detection call fell back to the bundled snapshot while this table is ${MODEL.source}`
-        : null;
+      MODEL.stuckRestricted = sr.restricted;
+      MODEL.stuckOmitted = sr.source === "unavailable"
+        ? "Stuck reasons unavailable"
+        : sr.source !== MODEL.source ? "Stuck reasons withheld — agent and detection sources differ" : null;
       if (!MODEL.stuckOmitted) {
         const byId = {};
         (sr.data || []).forEach((s) => { if (s.id) byId[s.id] = s; });
