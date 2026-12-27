@@ -191,13 +191,33 @@ deploy_lib_verify_migration_sources() {
   fi
 }
 
+# Run a git mutation against a deployment worktree, unlocking tracked files via
+# deploy-tree-lock when installed so OS-level read-only hardening works below
+# IDE hooks. Falls back transparently when deploy-tree-lock is absent (CI,
+# fresh hosts).
+_deploy_lib_with_tree_lock() {
+  local deploy="$1" lock_bin=""
+  shift
+  for lock_bin in \
+    "${UNITARES_DEPLOY_TREE_LOCK:-}" \
+    "$HOME/scripts/bin/deploy-tree-lock" \
+    "$HOME/.local/bin/deploy-tree-lock"
+  do
+    if [[ -n "$lock_bin" && -x "$lock_bin" ]]; then
+      "$lock_bin" run "$deploy" -- "$@"
+      return $?
+    fi
+  done
+  "$@"
+}
+
 # Recovery for a revision refusal must preserve local edits. --keep aborts
 # rather than overwriting a conflicting edit or untracked file. Never restart
 # after a refusal, including when safe automatic recovery is impossible.
 deploy_lib_restore_reviewed_worktree() {
   local tag="$1" repo="$2" previous="$3"
   echo "[$tag] restoring pre-deploy revision ${previous:0:8}, preserving local edits" >&2
-  if ! git -C "$repo" reset --keep "$previous"; then
+  if ! _deploy_lib_with_tree_lock "$repo" git -C "$repo" reset --keep "$previous"; then
     echo "[$tag] RECOVERY REQUIRED: automatic rollback would overwrite local changes. They were preserved; reconcile $repo before restarting any service." >&2
     return 1
   fi
@@ -294,7 +314,7 @@ deploy_lib_ff_worktree() {
   echo "[$tag] fast-forwarding $deploy to origin/$branch (ff-only; was ${DEPLOY_LIB_PREV:0:8})"
   # Merge the resolved object, not a remote-tracking ref another fetch can move
   # after verification. All callers hold the deployment checkout's lock.
-  git -C "$deploy" merge --ff-only "$target" || return 1
+  _deploy_lib_with_tree_lock "$deploy" git -C "$deploy" merge --ff-only "$target" || return 1
   if ! deploy_lib_verify_expected_revision "$tag" "$deploy" HEAD; then
     deploy_lib_restore_reviewed_worktree "$tag" "$deploy" "$DEPLOY_LIB_PREV" || :
     return 1

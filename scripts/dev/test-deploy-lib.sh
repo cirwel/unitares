@@ -773,6 +773,38 @@ else bad "restart_service: sidecar-write failure tolerance (rc=$rc8)"; fi
 ) && ok "[guard] deploy-orchestrator.sh warns when the new boot logs an idempotency problem" \
   || bad "deploy-orchestrator.sh idempotency log guard"
 
+# ── deploy_lib_ff_worktree unlocks/relocks read-only deploy trees via hook ──
+(
+  set -euo pipefail
+  ORIGIN_RO="$SB/origin_ro.git"; REPO_RO="$SB/repo_ro"; DEP_RO="$SB/dep_ro"
+  STUB="$SB/stub-tree-lock"
+  cat > "$STUB" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = "run" ] || exit 64
+tree="$2"; shift 2
+[ "${1:-}" = "--" ] && shift
+chmod u+w "$tree/f" 2>/dev/null || true
+rc=0
+"$@" || rc=$?
+chmod a-w "$tree/f" 2>/dev/null || true
+exit "$rc"
+SH
+  chmod +x "$STUB"
+  git init -q --bare "$ORIGIN_RO"
+  git init -q -b master "$REPO_RO"
+  ( cd "$REPO_RO" && echo v1 > f && git add f && git commit -qm c1 && git remote add origin "$ORIGIN_RO" && git push -q origin master && git checkout -qb dev )
+  export UNITARES_DEPLOY_TREE_LOCK="$STUB"
+  . "$LIB"
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1
+  chmod a-w "$DEP_RO/f"
+  ( cd "$REPO_RO" && echo v2 > f && git add f && git commit -qm c2 && git push -q origin HEAD:master )
+  deploy_lib_ff_worktree t "$REPO_RO" "$DEP_RO" >/dev/null 2>&1
+  [[ "$(cat "$DEP_RO/f")" == "v2" ]] || exit 31
+  [[ ! -w "$DEP_RO/f" ]] || exit 32
+) && ok "ff_worktree unlocks and relocks read-only deploy tree via UNITARES_DEPLOY_TREE_LOCK" \
+  || bad "ff_worktree read-only deploy tree lock wrapper"
+
 echo; echo "passed=$pass failed=$fail"
 rm -rf "$SB"
 exit "$((fail > 0))"
