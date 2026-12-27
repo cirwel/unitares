@@ -112,6 +112,14 @@ def test_a_bare_repository_inside_is_refused_and_an_ordinary_nested_one_is_not(r
     assert _reason(repo, [repo]) == "project_dir_protected"
 
 
+@pytest.mark.parametrize("pointer", ["", "gitdir:", "gitdir:  \n", "gitdir: ." + "/" * 5000])
+def test_a_directory_with_an_unusable_git_pointer_is_not_a_checkout(tmp_path, pointer):
+    root = tmp_path / "plain"
+    root.mkdir()
+    (root / ".git").write_text(pointer)
+    assert _reason(root, [root]) == "project_not_listed"
+
+
 def test_listing_one_working_copy_does_not_open_the_others(repo):
     copy = repo.parent / "app-topic"
     _git(repo, "worktree", "add", "-q", "-b", "other", str(repo.parent / "app-other"))

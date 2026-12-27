@@ -45,12 +45,15 @@ def _pointer(path: str, prefix: str = "") -> str | None:
         if os.path.islink(path) or not os.path.isfile(path):
             return None
         with open(path, encoding="utf-8") as handle:
-            line = handle.read(_POINTER_BYTES).strip()
+            text = handle.read(_POINTER_BYTES + 1)
     except (OSError, ValueError):
         return None
-    if not line.startswith(prefix) or len(line.splitlines()) != 1 or "\0" in line:
+    line = text.strip()
+    target = line.removeprefix(prefix).strip()
+    if (len(text) > _POINTER_BYTES or not line.startswith(prefix) or not target
+            or len(line.splitlines()) != 1 or "\0" in line):
         return None
-    return os.path.realpath(os.path.join(os.path.dirname(path), line.removeprefix(prefix).strip()))
+    return os.path.realpath(os.path.join(os.path.dirname(path), target))
 
 
 def _git_store(checkout: str) -> tuple[str | None, bool]:
