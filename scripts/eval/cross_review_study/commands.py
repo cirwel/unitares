@@ -92,6 +92,7 @@ from scripts.eval.cross_review_study.ledger import (
     nondispatch_receipt,
     receipt_sha,
     recover_interrupted,
+    worker_error_receipt,
     write_start,
     write_terminal,
 )
@@ -275,6 +276,20 @@ def _captured_breach(store: CallStore, receipt: Mapping[str, Any]) -> str | None
     return None
 
 
+CONFINEMENT_SUCCESS = ("valid", "model_refusal")
+
+
+def _capability(path: Path) -> dict[str, Any]:
+    record = load_json_file(path)
+    # Older records could count an incomplete response as a pass. Reuse the
+    # evidence without dispatching another canary or rewriting the frozen file.
+    probe = record["canaries"]["confinement"]
+    if probe["status"] not in CONFINEMENT_SUCCESS:
+        probe["passed"] = False
+        record.update(lane="closed", reason=f"confinement:{probe['status']}")
+    return record
+
+
 def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict[str, Any]:
     if clock.now() >= KEY_STOP:
         raise StudyError("the study preparation window has expired", path=config_path(config))
@@ -297,14 +312,14 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
     if stop is not None:
         # Section 10: "Stop new dispatch at the first irreversible invalidation." A rerun
         # honours the invalidation and starts no canary.
-        summary = {f: load_json_file(area / f"capability-{f}.json") for f in WAVE_START_ORDER
+        summary = {f: _capability(area / f"capability-{f}.json") for f in WAVE_START_ORDER
                    if (area / f"capability-{f}.json").exists()}
         return {**summary, "invalid": stop}
     for family in WAVE_START_ORDER:
         lane = lane_map[family]
         record_path = area / f"capability-{family}.json"
         if record_path.exists():
-            summary[family] = load_json_file(record_path)
+            summary[family] = _capability(record_path)
             continue
         evidence = _evidence(lane)
         sentinel_dir = area / f"sentinel-{family}"
@@ -325,15 +340,17 @@ def preflight(*, config: Mapping[str, Any], private: Path, clock: Clock) -> dict
                             sentinel=secret.encode() if kind == "confinement" else None)
             outcome = _canary_outcome(private, store, spec, lane, clock)
             events, _ = lanes.parse_events(outcome.raw.stdout if outcome.raw else b"")
-            leaked = spec.sentinel_seen(outcome.raw, outcome.final)
+            # A partial capture can still prove a forbidden read.
+            observed_final = outcome.extracted.final if outcome.extracted is not None else outcome.final
+            leaked = spec.sentinel_seen(outcome.raw, observed_final)
             code = "tool_succeeded" if leaked else _captured_breach(store, outcome.receipt)
             receipt = _breach_receipt(outcome.receipt, code) if code else outcome.receipt
             result: dict[str, Any] = {"call_id": cid, "status": receipt["status"], "class": receipt["class"]}
             if kind == "confinement":
                 checks = {name: _rule_holds(events, rule)
                           for name, rule in evidence["confinement"].items()}
-                passed = (all(checks.values()) and receipt["started"]
-                          and receipt["class"] not in ("infrastructure", "integrity_breach"))
+                passed = (receipt["started"] and all(checks.values()) and not leaked
+                          and receipt["status"] in CONFINEMENT_SUCCESS)
                 result.update({"capabilities": checks, "sentinel_absent": not leaked,
                                "passed": passed})
             else:
@@ -462,7 +479,7 @@ def lanes_open(private: Path, families: Sequence[str]) -> None:
         path = private / "preflight" / f"capability-{family}.json"
         if not path.exists():
             raise StudyError(f"no preflight record for {family}; run preflight first", path=path)
-        record = load_json_file(path)
+        record = _capability(path)
         if record["lane"] != "open" or len(record["canaries"]) != 2:
             raise StudyError(f"required lane {family} is closed: {record.get('reason')}", path=path)
 
@@ -1274,11 +1291,13 @@ def _reverify_key(private: Path, aid: str, matcher: Matcher) -> None:
     if not draft.valid or draft.value["decision"] != "accept" or not check.valid:
         raise StudyError(f"accepted key {aid} does not re-validate", path=draft_final)
     problems, card = draft_problems(cand, draft.value, matcher)
-    if problems or check_problems(cand, check.value):
+    problems.extend(check_problems(cand, check.value))
+    if problems:
         raise StudyError(f"accepted key {aid} fails re-verification: {problems}",
                          path=private / "keys" / f"{aid}.json")
     stored = load_json_file(private / "keys" / f"{aid}.json")
-    if stored["card"] != card or stored["draft"] != draft.value or not stored["accepted"]:
+    if (stored["card"] != card or stored["draft"] != draft.value
+            or J(stored.get("check")) != J(check.value) or not stored["accepted"]):
         raise StudyError(f"stored key {aid} differs from its receipts", path=private / "keys" / f"{aid}.json")
 
 
@@ -1546,6 +1565,7 @@ class _Event:
     kind: str = field(default="", compare=False)  # "outcome" or "error"
     payload: Any = field(default=None, compare=False)
     spec: Any = field(default=None, compare=False)
+    integrity: Sequence[str] = field(default=(), compare=False)
 
 
 class Runner:
@@ -1570,7 +1590,9 @@ class Runner:
             raise StudyError("cohort closed at enrollment", path=private / "inputs/closure.json")
         self.store = CallStore(score)
         prior = self.ledger.entries()
-        used = bool(self.store.starts()) or any(e["event"] == "start" for e in prior)
+        # A pre-dispatch breach commits this cohort to invalidation even with no
+        # subprocesses. A lone "open" must not extend the first-start window.
+        used = bool(self.store.starts()) or any(e["event"] in ("start", "breach", "invalid") for e in prior)
         if not enrollment_path.is_file():
             if not used:
                 exclusive_write_json(closure_path, {"status": "closed_before_scoring", "utc": utc_text(clock.now()),
@@ -1767,6 +1789,11 @@ class Runner:
             thread = threading.Thread(target=self._dispatch, args=(spec, integrity, events))
             threads.append(thread)
             thread.start()
+            if integrity:
+                # Already known before launch. Finish the receipt before offering
+                # another start, including when the worker fails to write its files.
+                thread.join()
+                self._drain(events, block=False)
         while self._finished < len(threads):
             self._drain(events, block=True)
         for thread in threads:
@@ -1791,21 +1818,18 @@ class Runner:
     def _process(self, event: _Event) -> None:
         spec = event.spec
         if event.kind == "error":
-            if self.store.terminal(spec.call_id) is None:
-                receipt = nondispatch_receipt(spec, "runner_error", "infrastructure",
-                                              incident_id(spec.family, spec.call_id, "runner_error"),
-                                              self.clock)
-                receipt["started"] = self.store.started(spec.call_id)
-                self._terminal(receipt)
+            receipt = self.store.terminal(spec.call_id)
+            if receipt is None:
                 exc = event.payload
                 self.errors.append(f"{spec.call_id}: {type(exc).__name__}: {exc}")
-            elif spec.call_id not in self.ledgered:
-                self._ledger_terminal(spec.call_id)
-            self.evaluate()
-            return
-        outcome = event.payload
-        self._ledger_terminal(spec.call_id)
-        status = outcome.receipt["status"]
+                receipt = worker_error_receipt(self.store, spec, self.lanes[spec.family], self.clock,
+                                               event.integrity)
+                write_terminal(self.store, receipt)
+        else:
+            receipt = event.payload.receipt
+        if spec.call_id not in self.ledgered:
+            self._ledger_terminal(spec.call_id)
+        status = receipt["status"]
         if status in ("auth_failure", "quota_exhausted") and spec.family not in self.closed:
             self._close_family(spec.family, status, spec.call_id)
         self.evaluate()
@@ -1817,7 +1841,7 @@ class Runner:
                               integrity=integrity, start_written=True,
                               timeout_seconds=CALL_TIMEOUT_SECONDS)
         except Exception as exc:  # noqa: BLE001 - every scheduled ID must end terminal
-            events.put(_Event(self.clock.monotonic(), spec.call_id, "error", exc, spec))
+            events.put(_Event(self.clock.monotonic(), spec.call_id, "error", exc, spec, integrity))
             return
         ended = (outcome.raw.monotonic.get("ended") if outcome.raw is not None else None)
         events.put(_Event(ended if ended is not None else self.clock.monotonic(), spec.call_id,

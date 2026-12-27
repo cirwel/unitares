@@ -91,6 +91,48 @@ def study(tmp_path, monkeypatch):
     return Study(tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("status", ["execution_unknown", "isolated_timeout", "empty_final", "model_refusal"])
+def test_confinement_requires_completion_or_structured_refusal(study, monkeypatch, status):
+    study.private.mkdir(mode=0o700)
+    config = study.config_doc["lanes"]["anthropic"]
+    config["diagnostic_map"].append({"code": "model_refusal", "source": "event",
+                                     "match": [[["type"], "result"]], "path": ["subtype"], "equals": "refused"})
+    study.config.write_text(json.dumps(study.config_doc))
+    run = lanes.run_process
+
+    def canary(lane, message, call_dir, call_id, **kwargs):
+        if call_id != commands.canary_id("anthropic", "confinement"):
+            return run(lane, message, call_dir, call_id, **kwargs)
+        stdout = b'{"type":"system","tools":[]}\n'
+        if status == "model_refusal":
+            stdout += b'{"type":"result","subtype":"refused"}\n'
+        return lanes.RawResult(started=True, stdout=stdout, exit_code=3 if status == "execution_unknown" else 0,
+                               timed_out=status == "isolated_timeout")
+
+    monkeypatch.setattr(lanes, "run_process", canary)
+    assert study.main("preflight", "--config", str(study.config), "--private", str(study.private)) == 0
+    record = load_json_file(study.private / "preflight/capability-anthropic.json")
+    result = record["canaries"]["confinement"]
+    assert result["status"] == status and all(result["capabilities"].values())
+    assert result["passed"] == ("capture" in record["canaries"]) == (status == "model_refusal")
+
+
+def test_cached_incomplete_confinement_cannot_authorize_a_lane(study):
+    from scripts.eval.cross_review_study.core import write_json_file
+
+    study.private.mkdir(mode=0o700)
+    args = ("preflight", "--config", str(study.config), "--private", str(study.private))
+    assert study.main(*args) == 0
+    path = study.private / "preflight/capability-anthropic.json"
+    record = load_json_file(path)
+    record["canaries"]["confinement"].update({"status": "isolated_timeout", "class": "itt"})
+    write_json_file(path, record)
+    with pytest.raises(StudyError, match="confinement:isolated_timeout"):
+        commands.lanes_open(study.private, ["anthropic"])
+    assert commands.preflight(config=study.config_doc, private=study.private,
+                              clock=study.clock)["anthropic"]["lane"] == "closed"
+
+
 def test_failed_capture_canary_closes_lane_before_enrollment(study):
     set_plan(study.plan, {"anthropic": {"review": "invalid"}})
     assert study.main("screen", "--repo", str(study.repo.path), "--pr-archive", str(study.archive),
@@ -551,6 +593,71 @@ def test_demonstrated_leakage_before_dispatch_stops_every_start(study):
     assert study.report() in (2, 3) and study.result()["invalid"]
 
 
+def test_predispatch_breach_resume_survives_missing_freeze_and_late_restart(study, monkeypatch):
+    study.prepare()
+    schedule = load_json_file(study.out / "schedule-v0.json")
+    _breach(study, schedule["review"][0][0]["call_id"])
+    score = study.private / "score"
+    with monkeypatch.context() as patch:
+        def interrupt(*args):
+            raise KeyboardInterrupt
+
+        patch.setattr(commands.Runner, "_terminal", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            study.run()
+    assert [e["event"] for e in load_jsonl_file(score / "ledger.jsonl")] == ["open", "breach", "invalid"]
+    assert study.main("run", "--resume", "--enrollment", str(study.tmp / "missing"),
+                      "--private", str(study.private)) == 1
+    assert not (score / "closure.json").exists()
+    with monkeypatch.context() as patch:
+        def unavailable(*args, **kwargs):
+            raise commands.Unavailable("required lane", "temporarily unavailable")
+
+        patch.setattr(commands, "lanes_open", unavailable)
+        assert study.run("--resume") == 1
+    assert not (score / "closure.json").exists()
+    study.clock.current = utc("2026-12-12T15:01Z")
+    assert study.run("--resume") == 0
+    assert study.run("--resume") == 0
+    assert not (score / "closure.json").exists()
+    store = CallStore(score)
+    assert not store.starts() and len(store.terminals()) == len(scoring.schedule_ids(schedule))
+    assert {r["status"] for r in store.terminals()} == {"aborted_after_invalid"}
+    assert study.report() in (2, 3) and study.result()["invalid"]
+
+
+@pytest.mark.parametrize("after_spawn", [False, True])
+def test_worker_exception_keeps_start_metadata_and_partial_streams(study, monkeypatch, after_spawn):
+    from scripts.eval.cross_review_study import ledger
+    from scripts.eval.cross_review_study.core import inventory_entry
+
+    study.prepare()
+    cid = load_json_file(study.out / "schedule-v0.json")["review"][0][0]["call_id"]
+    store = CallStore(study.private / "score")
+    directory = store.call_dir(cid)
+    write = ledger.atomic_write_bytes
+
+    def fail_write(path, *args, **kwargs):
+        if path == directory / ("final.bin" if after_spawn else "message.txt"):
+            raise OSError("simulated worker write failure")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(ledger, "atomic_write_bytes", fail_write)
+    assert study.run() == 0
+    receipt = store.terminal(cid)
+    start = load_json_file(store.start_path(cid))
+    assert receipt["status"] == "runner_error" and receipt["started"] is after_spawn
+    assert receipt["start_utc"] == start["start_utc"]
+    assert receipt["input_sha256"] == start["input_sha256"]
+    if after_spawn:
+        assert receipt["usage"]["input"] == 10 and receipt["finish_reason"] == "success"
+        assert receipt["effective_model"] == commands.PINS["anthropic"]
+        for name in ("stdout.bin", "stderr.bin", "message.txt"):
+            assert receipt["raw_inventory"][name] == inventory_entry(directory / name, name)
+    assert study.run("--resume") == 0
+    assert study.report() in (0, 2, 3)
+
+
 def test_demonstrated_leakage_after_scoring_invalidates_and_reclassifies(study):
     study.prepare()
     assert study.run() == 0
@@ -851,7 +958,15 @@ def test_replay_integrity_nondispatch(study, monkeypatch, code):
         return original(self, artifact)[0], [code]
 
     monkeypatch.setattr(commands.Runner, "review_message", mismatch)
+    if code == "packet_mismatch":
+        from scripts.eval.cross_review_study import ledger
+
+        def failed_write(*args, **kwargs):
+            raise OSError("failed to preserve mismatched message")
+
+        monkeypatch.setattr(ledger, "atomic_write_bytes", failed_write)
     assert study.run() == 0
+    assert len(CallStore(study.private / "score").starts()) == 1
     assert study.report() in (2, 3)
     assert study.result()["invalid"]
     assert any(c["status"] == code and not c["started"] for c in load_jsonl_file(study.out / "calls-v0.jsonl"))

@@ -163,12 +163,16 @@ RAW_FILES = ("message.txt", "stdout.bin", "stderr.bin", "final.bin", "last-messa
              "env-names.json", "codex-probe.json")
 
 
-def raw_inventory(call_dir: Path) -> dict[str, Any]:
+def raw_inventory(call_dir: Path, *, partial: bool = False) -> dict[str, Any]:
     files = {}
     for name in RAW_FILES:
-        path = call_dir / name
-        if path.exists():
-            files[name] = bytes_entry(name, path.read_bytes())
+        try:
+            files[name] = bytes_entry(name, (call_dir / name).read_bytes())
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if not partial:
+                raise
     return files
 
 
@@ -214,12 +218,13 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
         kwargs = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
         raw = lanes.run_process(lane, spec.message, call_dir, spec.call_id, clock=clock,
                                 control=control, on_spawn=spawned, **kwargs)
-    extracted = None
-    validation = None
-    if raw.started and raw.runner_error is None and raw.capture_error is None:
-        extracted = lanes.extract(lane, raw)
-        validation = spec.validate(extracted.final)
-    final = extracted.final if extracted is not None else None
+    # Trusted diagnostics and integrity evidence outrank local errors. Only
+    # a successful capture supplies bytes for answer validation and final.bin.
+    extracted = lanes.extract(lane, raw) if raw.started else None
+    validation = final = None
+    if extracted is not None and raw.runner_error is None and raw.capture_error is None:
+        final = extracted.final
+        validation = spec.validate(final)
     if final is not None:
         atomic_write_bytes(call_dir / "final.bin", final)
     capture = {
@@ -237,7 +242,7 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
                                                         "detail": validation.detail},
     }
     obs = lanes.observe(lane, raw, extracted, validation, integrity=integrity)
-    if spec.sentinel_seen(raw, final) and "tool_succeeded" not in obs.integrity:
+    if spec.sentinel_seen(raw, extracted.final if extracted else None) and "tool_succeeded" not in obs.integrity:
         obs.integrity.append("tool_succeeded")
     capture["nonstring_models"] = [] if extracted is None else extracted.nonstring_models
     capture = _diagnostic_copy(capture)
@@ -257,7 +262,8 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
     receipt = terminal_receipt(
         spec, started=raw.started, start_utc=start_utc, end_utc=utc_text(clock.now()),
         elapsed_ms=raw.elapsed_ms, exit_code=raw.exit_code, signal=raw.signal, status=status,
-        klass=klass, incident=incident, input_sha256=input_sha, raw_inventory=raw_inventory(call_dir),
+        klass=klass, incident=incident, input_sha256=input_sha,
+        raw_inventory=raw_inventory(call_dir, partial=raw.capture_error is not None),
         effective_model=effective,
         finish_reason=None if extracted is None else extracted.finish_reason,
         usage=empty_usage() if extracted is None else extracted.usage, recognized=recognized,
@@ -265,6 +271,40 @@ def execute(store: CallStore, spec: CallSpec, lane: lanes.Lane, *, clock: Clock,
     receipt = _diagnostic_copy(receipt)
     write_terminal(store, receipt)
     return CallOutcome(receipt, value, final, extracted, raw)
+
+
+def worker_error_receipt(store: CallStore, spec: CallSpec, lane: lanes.Lane, clock: Clock,
+                         integrity: Sequence[str]) -> dict[str, Any]:
+    """Reconcile a failed worker with its durable start and any captured evidence."""
+    start = load_json_file(store.start_path(spec.call_id))
+    directory = store.call_dir(spec.call_id)
+    # start.json reserves an attempt. Only the post-Popen callback records process.json.
+    raw = lanes.RawResult(started=(directory / "process.json").is_file(), runner_error="worker exception")
+    extracted = None
+    if raw.started:
+        lanes.read_streams(raw, directory, lane.family)
+        try:
+            extracted = lanes.extract(lane, raw)
+        except Exception:  # noqa: BLE001 - extraction itself may have failed in the worker
+            pass
+    inventory = raw_inventory(directory, partial=True)
+    obs = lanes.observe(lane, raw, extracted, None, integrity=integrity)
+    capture = directory / "capture.json"
+    if capture.is_file():
+        # Some evidence, e.g. a silent auth failure, is absent from the streams.
+        saved = load_json_file(capture)
+        inventory[capture.name] = bytes_entry(capture.name, capture.read_bytes())
+        obs.integrity.extend(saved["integrity"])
+        obs.diagnostics.extend(saved["diagnostics"])
+        obs.aborted = saved["aborted"]
+    status, klass = lanes.classify(obs)
+    receipt = nondispatch_receipt(spec, status, klass, incident_id(spec.family, spec.call_id, status), clock)
+    receipt.update(started=raw.started, start_utc=start["start_utc"], input_sha256=start["input_sha256"],
+                   raw_inventory=inventory)
+    if extracted is not None:
+        receipt.update(usage=extracted.usage, finish_reason=extracted.finish_reason,
+                       effective_model=extracted.effective_models[-1] if extracted.effective_models else None)
+    return _diagnostic_copy(receipt)
 
 
 def recover_interrupted(store: CallStore, specs: Mapping[str, CallSpec], clock: Clock) -> list[dict[str, Any]]:

@@ -151,7 +151,7 @@ def empty_archive(path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 STUB = r'''#!__PYTHON__
-import json, os, re, sys, time
+import fcntl, json, os, re, sys, time
 PLAN = __PLAN__
 STATE = __STATE__
 
@@ -160,15 +160,20 @@ def plan():
         return json.load(fh)
 
 def bump(key):
-    try:
-        with open(STATE) as fh:
-            state = json.load(fh)
-    except FileNotFoundError:
-        state = {}
-    state[key] = state.get(key, 0) + 1
-    with open(STATE, "w") as fh:
-        json.dump(state, fh)
-    return state[key]
+    # Wave members share counters. Lock a stable inode and publish atomically
+    # so even a stub killed during a timeout leaves a readable state file.
+    with open(STATE + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(STATE) as fh:
+                state = json.load(fh)
+        except FileNotFoundError:
+            state = {}
+        state[key] = state.get(key, 0) + 1
+        with open(STATE + ".tmp", "w") as fh:
+            json.dump(state, fh)
+        os.replace(STATE + ".tmp", STATE)
+        return state[key]
 
 argv = sys.argv[1:]
 if argv[:1] == ["sandbox"] or argv[:2] == ["mcp", "list"]:

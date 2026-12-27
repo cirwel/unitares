@@ -282,6 +282,46 @@ def test_served_model_must_equal_the_pin_byte_for_byte(env, models, mismatch):
         assert lanes.classify(obs) == ("pin_mismatch", "integrity_breach")
 
 
+@pytest.mark.parametrize("error", ["capture_error", "runner_error"])
+@pytest.mark.parametrize("status", ["pin_mismatch", "tool_succeeded", "auth_failure", "quota_exhausted",
+                                    "provider_outage", None])
+def test_partial_stream_precedence_without_final(env, monkeypatch, error, status):
+    stdout = b'{"type":"result","result":"unusable answer"}\n'
+    if status == "pin_mismatch":
+        stdout += b'{"type":"system","model":"wrong"}\n'
+    if status == "tool_succeeded":
+        stdout += b'{"type":"tool_use","ok":true}\n'
+    diagnostics = [{"source": "stderr", "contains": name, "code": name}
+                   for name in ("auth_failure", "quota_exhausted", "provider_outage")]
+    raw = lanes.RawResult(started=True, stdout=stdout + b'{"partial":', stderr=(status or "").encode(),
+                          **{error: "local failure"})
+    monkeypatch.setattr(lanes, "run_process", lambda *a, **kw: raw)
+    outcome = call(env, "anthropic", diagnostic_map=diagnostics)
+    assert outcome.receipt["status"] == (status or error)
+    directory = env["store"].call_dir(outcome.receipt["call_id"])
+    assert outcome.final is None and not (directory / "final.bin").exists()
+    capture = json.loads((directory / "capture.json").read_text())
+    assert capture["validation"] is None
+
+
+def test_unreadable_stdout_does_not_hide_stderr_or_lose_receipt(env, monkeypatch):
+    directory = env["store"].call_dir("anthropic-call")
+    read = Path.read_bytes
+
+    def deny_stdout(path):
+        if path == directory / "stdout.bin":
+            raise OSError("stdout unavailable")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", deny_stdout)
+    set_plan(env["plan"], {"anthropic": {"review": "crash"}})
+    rules = [{"code": "quota_exhausted", "source": "stderr", "contains": "boom"}]
+    receipt = call(env, "anthropic", diagnostic_map=rules).receipt
+    assert receipt["status"] == "quota_exhausted"
+    assert "stderr.bin" in receipt["raw_inventory"] and "stdout.bin" not in receipt["raw_inventory"]
+    assert "stdout unavailable" in json.loads((directory / "capture.json").read_text())["capture_error"]
+
+
 def test_preserved_sandbox_capture_evidence_and_incident(env):
     outcome = call(env, "google", call_id="keep")
     call_dir = env["store"].call_dir("keep")

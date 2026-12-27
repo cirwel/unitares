@@ -218,6 +218,29 @@ def test_interrupted_draft_requires_a_new_meter_reading(tmp_path, monkeypatch):
     assert env.key() == 0
 
 
+def test_key_reverification_checks_stored_checker_and_reports_witness_errors(tmp_path, monkeypatch):
+    from scripts.eval.cross_review_study.core import StudyError, write_json_file
+
+    repo, _ = pairs_repo(tmp_path / "repo", 1)
+    env = KeyEnv(tmp_path, monkeypatch, repo)
+    assert env.preflight() == 0
+    assert env.key() == 0
+    aid, = env.cursor()["accepted"]["openai"]
+    matcher = commands.Matcher(load_json_file(env.private / "inputs/matcher-v0.json"))
+    path = env.private / "keys" / f"{aid}.json"
+    doc = load_json_file(path)
+    commands._reverify_key(env.private, aid, matcher)
+    for changed in ({"base": "altered"}, {commands.CHECK_BOOLEANS[0]: 1}):
+        write_json_file(path, {**doc, "check": {**doc["check"], **changed}})
+        with pytest.raises(StudyError, match="differs from its receipts"):
+            commands._reverify_key(env.private, aid, matcher)
+    write_json_file(path, doc)
+    final = env.private / "keys" / key_call_id(aid, "check") / "final.bin"
+    final.write_text(json.dumps({**doc["check"], "base": "O999999"}))
+    with pytest.raises(StudyError, match="base witness cites no existing O reference"):
+        commands._reverify_key(env.private, aid, matcher)
+
+
 def test_capacity_reservation_stops_key_work(tmp_path, monkeypatch):
     repo, pairs = pairs_repo(tmp_path / "repo", 1)
     env = KeyEnv(tmp_path, monkeypatch, repo)

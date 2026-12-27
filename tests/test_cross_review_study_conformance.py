@@ -1252,6 +1252,21 @@ def test_routing_inventory_validation_and_unavailable_marking(tmp_path):
     assert len(rows) == 3 and rows[0]["frozen_inputs"] == ["requests.jsonl"]
 
 
+@pytest.mark.parametrize("prop", ["decision_text", "rationale"])
+def test_routing_same_source_digest_can_contradict_but_not_verify(prop):
+    from scripts.eval.cross_review_study import reporting
+    from scripts.eval.cross_review_study.core import sha256_text
+
+    value = {prop: "observed"}
+    digest = {prop + "_sha256": sha256_text("observed")}
+    wrong = {prop + "_sha256": sha256_text("different")}
+    state = reporting._route_state
+    assert state([("decision", {**value, **wrong})], prop, "host") == "contradicted"
+    assert state([("decision", value), ("decision", wrong)], prop, "host") == "contradicted"
+    assert state([("decision", {**value, **digest})], prop, "host") == "present_unverified"
+    assert state([("decision", value), ("durable", digest)], prop, "host") == "verified"
+
+
 def test_routing_join_uses_independent_sources_and_limits_disclosure(tmp_path):
     from scripts.eval.cross_review_study import reporting
     from scripts.eval.cross_review_study.core import inventory_entry, sha256_text

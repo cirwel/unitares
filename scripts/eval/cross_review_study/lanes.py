@@ -227,7 +227,7 @@ def parse_events(stdout: bytes) -> tuple[list[Any], int]:
             continue
         try:
             events.append(json.loads(line.decode("utf-8")))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             unparsed += 1
     return events, unparsed
 
@@ -663,6 +663,23 @@ def _preserve_sandbox(sandbox: Sandbox, target: Path) -> list[str]:
     return skipped
 
 
+def read_streams(raw: RawResult, call_dir: Path, family: str) -> None:
+    """Keep independent evidence even if one captured stream is unreadable."""
+    def read(name: str) -> bytes | None:
+        try:
+            return (call_dir / name).read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raw.capture_error = raw.capture_error or f"{name}: {exc}"
+            return None
+
+    raw.stdout = read("stdout.bin") or b""
+    raw.stderr = read("stderr.bin") or b""
+    if family == "openai":
+        raw.last_message = read("last-message.txt")
+
+
 def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock: Clock,
                 control: CallControl, on_spawn: Callable[[int], None] | None = None,
                 timeout_seconds: float = CALL_TIMEOUT_SECONDS) -> RawResult:
@@ -680,7 +697,6 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
     proc: subprocess.Popen | None = None
     stdout_path = call_dir / "stdout.bin"
     stderr_path = call_dir / "stderr.bin"
-    last_path = call_dir / "last-message.txt"
     lock_fd = None
     agy = adapter("antigravity") if lane.family == "google" else None
     try:
@@ -695,7 +711,7 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
                 lane.executable, str(sandbox.work), env=env,
                 timeout=timeout_seconds - (clock.monotonic() - started_mono))
             (call_dir / "codex-probe.json").write_text(_json(raw.codex_probe), encoding="utf-8")
-            argv = codex_argv(lane.executable, lane_args, str(sandbox.work), str(last_path))
+            argv = codex_argv(lane.executable, lane_args, str(sandbox.work), str(call_dir / "last-message.txt"))
         else:
             argv = gemini_argv(lane.executable, message, lane.config["effort_flag"])
             stdin_bytes = None
@@ -790,16 +806,10 @@ def run_process(lane: Lane, message: str, call_dir: Path, call_id: str, *, clock
             agy._release_auth_lock(lock_fd)
         raw.monotonic["ended"] = clock.monotonic()
         raw.elapsed_ms = int((raw.monotonic["ended"] - started_mono) * 1000)
-        try:
-            raw.stdout = stdout_path.read_bytes() if stdout_path.exists() else b""
-            raw.stderr = stderr_path.read_bytes() if stderr_path.exists() else b""
-            if lane.family == "openai":
-                raw.last_message = last_path.read_bytes() if last_path.exists() else None
-        except OSError as exc:
-            raw.capture_error = str(exc)
+        read_streams(raw, call_dir, lane.family)
         if sandbox is not None:
-            raw.sandbox_listing = sandbox.listing()
             try:
+                raw.sandbox_listing = sandbox.listing()
                 skipped = _preserve_sandbox(sandbox, call_dir / "sandbox")
                 if skipped:
                     raw.sandbox_listing += [f"skipped:{name}" for name in skipped]

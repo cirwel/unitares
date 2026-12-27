@@ -384,9 +384,9 @@ def _route_state(rows: list[tuple[str, dict]], prop: str, host: str) -> str:
     verified = len({src for src, _ in values}) > 1
     for source, digest in digests:
         for other, value in values:
+            if sha256_text(value) != digest:
+                return "contradicted"
             if source != other:
-                if sha256_text(value) != digest:
-                    return "contradicted"
                 verified = True
     return "verified" if verified else "present_unverified"
 
