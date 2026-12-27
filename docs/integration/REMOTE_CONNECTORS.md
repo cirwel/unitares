@@ -22,6 +22,20 @@ tab. Sign in again if prompted, or use the operator credential in **Security**.
 4. Start the app's connection flow again. Registration takes effect immediately;
    no environment edit or server restart is needed.
 
+If the app shows no callback URL, try to connect anyway. A refusal reading
+`Redirect URI '...' not registered for client` names the exact address the app
+uses. A saved connector's callbacks cannot be edited, so create a replacement
+with that address, put its ID and secret in the app, and disable the old one.
+
+**Cursor:** the desktop app signs in through
+`http://localhost:8787/callback`. For the web app and agents,
+[Cursor's MCP docs](https://cursor.com/docs/context/mcp) list
+`https://www.cursor.com/agents/mcp/oauth/callback`; enter both, one per line, if
+you use both. Hosted agents keep their own sign-in, separate from the desktop
+app's. Cursor on the server's own machine needs no connector: give it the
+[direct MCP entry](MCP_CLIENTS.md#direct-mcp-configuration), and keep only one of
+the two so its tools do not appear twice.
+
 Each connector has separate credentials. The secret is shown only when created;
 UNITARES stores its hash, so a lost secret requires disabling the connector and
 creating a replacement. **Disable** rejects its existing access and refresh
