@@ -10,6 +10,9 @@ from pathlib import Path
 from ..utils import success_response, error_response, require_registered_agent
 from ..decorators import mcp_tool
 from ..validators import validate_file_path_policy
+from src.diagnostic_visibility import (
+    can_read_diagnostics, diagnostic_caller_id, diagnostic_response, visible_diagnostics,
+)
 from src.logging_utils import get_logger
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 
@@ -230,7 +233,8 @@ def build_server_info_payload() -> Dict[str, Any]:
 @mcp_tool("get_server_info", timeout=10.0, requires_identity="pre_onboard", register=False)
 async def handle_get_server_info(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Get MCP server version, process information, and health status"""
-    return success_response(build_server_info_payload())
+    payload = visible_diagnostics("get_server_info", build_server_info_payload())
+    return diagnostic_response(success_response, payload)
 
 @mcp_tool("check_continuity_health", timeout=15.0, register=False)
 async def handle_check_continuity_health(arguments: Dict[str, Any]) -> Sequence[TextContent]:
@@ -442,13 +446,19 @@ async def handle_health_check(arguments: Dict[str, Any]) -> Sequence[TextContent
     snapshot, age_seconds, produced_at = get_snapshot()
 
     if snapshot is None:
-        return error_response(
+        return diagnostic_response(
+            error_response,
             "Health snapshot not yet available — the deep health probe has "
             "not run. Try again in a few seconds.",
         )
 
     # Lite filter operates on the cached copy — does not re-run checks
     lite = arguments.get("lite", True)
+    if not can_read_diagnostics():
+        public = visible_diagnostics("health_check", {
+            **snapshot, "_cache": {"stale": is_stale(age_seconds)},
+        })
+        return diagnostic_response(success_response, public)
     if lite:
         response = {
             "status": snapshot.get("status"),
@@ -486,7 +496,7 @@ async def handle_health_check(arguments: Dict[str, Any]) -> Sequence[TextContent
         "probe_interval_seconds": PROBE_INTERVAL_SECONDS,
         "staleness_threshold_seconds": STALENESS_THRESHOLD_SECONDS,
     }
-    return success_response(response)
+    return diagnostic_response(success_response, response)
 
 # register=False: this name is an `admin` alias, and resolve_alias rewrites it
 # before handler lookup -- see the "one name, one home" note in tool_stability.py.
@@ -1032,22 +1042,20 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
     resolved_uuid = None
     try:
         from ..context import (
-            get_context_agent_id,
             get_csid_injected_source,
             get_csid_transport_injected,
-            get_session_proof_origin,
             get_session_signals,
             get_unbound_resolution,
         )
-        context_id = get_context_agent_id()
-        if context_id and get_session_proof_origin() != "server_inferred":
+        context_id = diagnostic_caller_id()
+        if context_id:
             session_bound = True
             binding_status = "bound"
             resolved_uuid = context_id
             if context_id in mcp_server.agent_metadata:
                 meta = mcp_server.agent_metadata[context_id]
                 resolved_agent_id = getattr(meta, 'structured_id', None) or getattr(meta, 'label', None)
-        elif context_id is None:
+        else:
             # #945 skips pre_onboard resolution for connection/client-scoped
             # headers (Mcp-Session-Id is shared with subagents; X-Client-Id is
             # client-wide). When resolution did NOT run (no unbound resolution
@@ -1113,7 +1121,7 @@ async def handle_get_connection_status(arguments: Dict[str, Any]) -> Sequence[Te
     }
     if binding_note:
         payload["binding_note"] = binding_note
-    return success_response(payload, arguments=arguments)
+    return diagnostic_response(success_response, payload, arguments=arguments)
 
 # REMOVED: quick_start - deprecated Dec 2025, identity auto-binds on first tool call
 # Mint with start_session(force_new=true); set a display name with

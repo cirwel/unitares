@@ -144,6 +144,13 @@ _LOCK = threading.RLock()
 _ROUTES: Dict[str, str] = {}
 
 
+def probe_supports_call(tool_name: str, arguments: dict) -> bool:
+    """The description probe only implements the short, unfiltered view."""
+    if tool_name == "describe_tool":
+        return arguments.get("lite") is True and arguments.keys() <= {"tool_name", "lite"}
+    return True
+
+
 def get_route(tool_name: str) -> Optional[str]:
     """Return the BEAM URL for ``tool_name``, or None if not routed.
 

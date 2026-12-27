@@ -379,3 +379,19 @@ async def test_release_that_leaves_another_holder_does_not_skip_later_inserts(mo
 
     assert body["reason"] == "held_by_other_session"
     assert process_binding._recently_exited("caller-uuid") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt_only, renewals", [(True, 0), ("true", 0), (0, 0), (False, 1), (None, 1)])
+async def test_a_receipt_lookup_does_not_renew_presence(monkeypatch, receipt_only, renewals):
+    from src.mcp_handlers import core
+
+    renewed = []
+
+    async def workflow(ctx, serializer):
+        return []
+
+    monkeypatch.setattr(core, "run_process_update_workflow", workflow)
+    monkeypatch.setattr(core, "_schedule_agent_presence_heartbeat", renewed.append)
+    await core.handle_process_agent_update({"response_text": "x", "receipt_only": receipt_only})
+    assert len(renewed) == renewals

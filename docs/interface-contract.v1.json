@@ -1,6 +1,6 @@
 {
   "schema": "unitares.interface-contract.v1",
-  "version": "3.6.0",
+  "version": "3.8.0",
   "scope": "tool_surface_and_lifecycle_envelopes",
   "mode": "full",
   "advertisement": {
@@ -20,7 +20,7 @@
     "rest_v1_tools",
     "stdio"
   ],
-  "surface_sha256": "f4d46152214ec98158e302a1e5de0c90843210d61d551ac4cfe2b1842b728699",
+  "surface_sha256": "f1475d62cd141b9420aa3db0fbbb7ced50e747feccb480c20cef682713afd381",
   "capabilities": [
     {
       "name": "start_session",
@@ -37,7 +37,7 @@
       "name": "sync_state",
       "implementation": "process_agent_update",
       "kind": "workflow_alias",
-      "input_schema_sha256": "db89a5031c8449f110f78c5c68709c295a9964007fc6159a0053ce7accf02e65",
+      "input_schema_sha256": "cdf6def4479ba2e2fc293967ae69121e529d445c7df99a030a852f6fe8b48e0c",
       "transport_names": {
         "mcp_streamable_http": "sync_state",
         "rest_v1_tools": "sync_state",
@@ -114,7 +114,7 @@
       "name": "health_check",
       "implementation": "health_check",
       "kind": "canonical_tool",
-      "input_schema_sha256": "febfe1dfe55f532b8fac126ff04e492b227e3c8f6dea1aee75b997f6b9782070",
+      "input_schema_sha256": "f4f5ca71608607410a17ac91930a2ea91f14fdb38d7ce4071be596dd20d8d843",
       "transport_names": {
         "mcp_streamable_http": "health_check",
         "rest_v1_tools": "health_check",
@@ -136,7 +136,7 @@
       "name": "process_agent_update",
       "implementation": "process_agent_update",
       "kind": "canonical_tool",
-      "input_schema_sha256": "f3bf2eb39d04ff0b0923c2b46dc53a8eccd5cc6ce1d3c5190baaff7c58d2d9c9",
+      "input_schema_sha256": "a19fecb89ac3606a92ebb928fcabf725126e70491bb9c36b2a65a4cf6f5fc47a",
       "transport_names": {
         "mcp_streamable_http": "process_agent_update",
         "rest_v1_tools": "process_agent_update",
@@ -169,7 +169,7 @@
       "name": "detect_stuck_agents",
       "implementation": "detect_stuck_agents",
       "kind": "canonical_tool",
-      "input_schema_sha256": "6436f665839e913f90189372c8c434310f4bd36652f2d53d342f9a90ad409525",
+      "input_schema_sha256": "8f995cacf03b5ad6c56d4fae3a088211e54230a8a47fbaca227b058dd91525ca",
       "transport_names": {
         "mcp_streamable_http": "detect_stuck_agents",
         "rest_v1_tools": "detect_stuck_agents",
@@ -609,6 +609,19 @@
         "check_working_state",
         "record_result"
       ],
+      "refusal_envelope": {
+        "required": [
+          "refused",
+          "status",
+          "tool"
+        ],
+        "constants": {
+          "refused": true
+        },
+        "takes_precedence_over": "success",
+        "success_may_be_omitted": true,
+        "retry_with_mint": false
+      },
       "success_envelope": {
         "required": [
           "success",

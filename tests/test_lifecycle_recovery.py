@@ -366,6 +366,7 @@ class TestSelfRecoveryReview:
 # handle_detect_stuck_agents
 # ============================================================================
 
+@pytest.mark.usefixtures("resolved_diagnostic_reader")
 class TestDetectStuckAgents:
 
     @pytest.fixture

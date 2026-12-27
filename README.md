@@ -34,7 +34,7 @@ UNITARES is a server you run yourself. Your agents write to it and read from it,
 - **File claims.** The [plugin](#connect-your-agent) for Claude Code, Codex and Antigravity blocks an edit to a file that another cooperating session has claimed.
 - **Reviews that last.** Objections and open conditions stay attached to the work across restarts.
 - **Second opinions.** Before committing to a plan, an agent can [ask a different model](#ask-another-model) what is wrong with it.
-- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them. What an agent says about its own result is kept as a claim; only a result the server observed itself, or one that arrived from outside the agent, is treated as evidence.
+- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them.
 
 A new session can look up what earlier ones found, what is still open, and how things turned out. UNITARES speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
 
@@ -42,6 +42,16 @@ A new session can look up what earlier ones found, what is still open, and how t
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-preview-dark.png">
   <img src="docs/assets/dashboard-preview-light.png" alt="The UNITARES dashboard listing findings from several agents, each marked open or resolved, with who found it and when (made-up example data)">
 </picture>
+
+## Reports are graded, not trusted
+
+An agent can say its work succeeded and be wrong. UNITARES keeps what an agent says apart from what was checked.
+
+- **A claim stays a claim.** When an agent reports its own result, the record says so and gives it little weight, even with references attached. The higher grades are for results the server observed itself, or that arrived from outside the agent. An agent cannot give itself one.
+- **Writing takes an identity.** By default, the server refuses a write it cannot tie to a registered agent, so nothing goes on record without an author.
+- **Self-rated drift is not scored.** An agent can report how far it thinks it has drifted. The number is noted, but it does not enter the agent's score.
+
+[Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) says what this does and does not protect against.
 
 ## Ask another model
 
