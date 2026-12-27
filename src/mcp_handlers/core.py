@@ -792,6 +792,10 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
 
     ctx = UpdateContext(arguments=arguments, mcp_server=mcp_server)
 
+    from src.services.checkin_intake_notices import note_handler_reached
+
+    note_handler_reached(ctx)
+
     try:
         result = await run_process_update_workflow(ctx, serializer=success_response)
         # Keep the ephemeral-agent presence lease fresh on the check-in path so
