@@ -743,6 +743,28 @@ defmodule UnitaresLeasePlane.HTTPRouter do
     end
   end
 
+  # ---------- /v1/checkin-intake/notice ----------
+  # Records that the Python server received a check-in, or what came of
+  # one. Nothing is delivered. Off unless UNITARES_CHECKIN_INTAKE=observe.
+  post "/v1/checkin-intake/notice" do
+    alias UnitaresLeasePlane.CheckinIntake
+
+    if CheckinIntake.observing?() do
+      case CheckinIntake.notice(conn.body_params) do
+        :ok ->
+          json(conn, 202, %{ok: true})
+
+        {:error, {:invalid, detail}} ->
+          json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
+
+        {:error, reason} when reason in [:full, :fenced, :not_running, :unavailable] ->
+          json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})
+      end
+    else
+      json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is not observing"})
+    end
+  end
+
   # ---------- /v1/lease/status ----------
   get "/v1/lease/status" do
     case Map.get(conn.query_params, "surface_id") do

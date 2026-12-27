@@ -13,6 +13,14 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   `UNITARES_CHECKIN_INTAKE_DIR`, the journal's directory; without it the
   intake does not start and `status/0` says so.
 
+  ## Observing
+
+  `UNITARES_CHECKIN_INTAKE=observe` starts a different, smaller tree: a
+  journal and an `Observer`, which records notices about check-ins that the
+  Python server handles itself. No forwarder runs and `submit/1` stays off,
+  so nothing can be delivered. Its files are in the `observe` directory
+  under the intake's own, so a later switch to `1` never finds them.
+
   ## Before real check-ins are sent here
 
   The Python server must declare `receipt_only` on `process_agent_update`.
@@ -39,12 +47,13 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   require Logger
 
-  alias UnitaresLeasePlane.CheckinIntake.{Compactor, Forwarder, Journal, PythonClient}
+  alias UnitaresLeasePlane.CheckinIntake.{Compactor, Forwarder, Journal, Observer, PythonClient}
 
   @supervisor __MODULE__.Supervisor
   @journal __MODULE__.JournalServer
   @forwarder __MODULE__.ForwarderServer
   @compactor __MODULE__.CompactorServer
+  @observer __MODULE__.ObserverServer
 
   @max_key_bytes 200
   @default_max_arguments_bytes 262_144
@@ -67,10 +76,20 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   def journal, do: @journal
   def forwarder, do: @forwarder
   def compactor, do: @compactor
+  def observer, do: @observer
   def supervisor, do: @supervisor
 
-  @doc "Whether the switch is on. Says nothing about whether it is running."
+  @doc """
+  Whether the switch is on for storing and delivering check-ins. Says
+  nothing about whether the intake is running.
+  """
   def enabled?, do: Application.get_env(:lease_plane, :checkin_intake_enabled, false) == true
+
+  @doc "Whether the switch is set to observe. Never true together with `enabled?/0`."
+  def observing?,
+    do:
+      not enabled?() and
+        Application.get_env(:lease_plane, :checkin_intake_observe, false) == true
 
   @doc """
   Reads the switch and the directory from the environment into the
@@ -81,6 +100,12 @@ defmodule UnitaresLeasePlane.CheckinIntake do
       :lease_plane,
       :checkin_intake_enabled,
       Map.get(env, "UNITARES_CHECKIN_INTAKE") == "1"
+    )
+
+    Application.put_env(
+      :lease_plane,
+      :checkin_intake_observe,
+      Map.get(env, "UNITARES_CHECKIN_INTAKE") == "observe"
     )
 
     case Map.get(env, "UNITARES_CHECKIN_INTAKE_DIR") do
@@ -99,14 +124,15 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   `:ok`: a failure is logged and kept for `status/0`, never raised, so
   that the caller's own start cannot fail because of it.
 
-  `opts` may replace `:dir`, `:deliver` and `:lookup`, and pass journal
-  and forwarder settings as `:journal_opts` and `:forwarder_opts`.
+  `opts` may replace `:dir`, `:deliver` and `:lookup`, and pass journal,
+  forwarder and observer settings as `:journal_opts`, `:forwarder_opts` and
+  `:observer_opts`.
   """
   def start_under(parent, opts \\ []) do
     Application.delete_env(:lease_plane, :checkin_intake_start_error)
 
     cond do
-      not enabled?() ->
+      not enabled?() and not observing?() ->
         :ok
 
       not is_binary(dir(opts)) ->
@@ -153,6 +179,36 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     alias UnitaresLeasePlane.CheckinIntake
     @impl true
     def init(opts) do
+      if CheckinIntake.observing?(), do: init_observing(opts), else: init_delivering(opts)
+    end
+
+    # No forwarder and no Python client: there is nothing here that could
+    # deliver.
+    defp init_observing(opts) do
+      dir = Path.join(Keyword.fetch!(opts, :dir), "observe")
+
+      journal_opts =
+        opts
+        |> Keyword.get(:journal_opts, [])
+        |> Keyword.merge(dir: dir, name: CheckinIntake.journal())
+
+      observer_opts =
+        opts
+        |> Keyword.get(:observer_opts, [])
+        |> Keyword.merge(
+          journal: CheckinIntake.journal(),
+          dir: dir,
+          name: CheckinIntake.observer()
+        )
+
+      supervise([
+        {Journal, journal_opts},
+        {Observer, observer_opts},
+        {Compactor, compactor_opts(opts)}
+      ])
+    end
+
+    defp init_delivering(opts) do
       case PythonClient.ensure_profile() do
         :ok -> :ok
         {:error, reason} -> raise "checkin intake: http profile failed: #{inspect(reason)}"
@@ -173,19 +229,22 @@ defmodule UnitaresLeasePlane.CheckinIntake do
           lookup: Keyword.get(opts, :lookup, &PythonClient.lookup/1)
         )
 
-      compactor_opts =
-        opts
-        |> Keyword.get(:compactor_opts, [])
-        |> Keyword.merge(journal: CheckinIntake.journal(), name: CheckinIntake.compactor())
-
-      children = [
+      supervise([
         {Journal, journal_opts},
         {Forwarder, forwarder_opts},
-        {Compactor, compactor_opts}
-      ]
+        {Compactor, compactor_opts(opts)}
+      ])
+    end
 
-      # The forwarder holds nothing the journal does not, and must start
-      # again from it whenever the journal does.
+    defp compactor_opts(opts) do
+      opts
+      |> Keyword.get(:compactor_opts, [])
+      |> Keyword.merge(journal: CheckinIntake.journal(), name: CheckinIntake.compactor())
+    end
+
+    # What follows the journal reads its state from it, and must start
+    # again from it whenever the journal does.
+    defp supervise(children) do
       Supervisor.init(children,
         strategy: :rest_for_one,
         max_restarts: CheckinIntake.max_restarts(),
@@ -389,20 +448,44 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 
+  # ── Observing ─────────────────────────────────────────────────────────
+
+  @doc """
+  Records one notice about a check-in the Python server is handling. See
+  `Observer` for its fields. Returns `:ok` or `{:error, reason}` with
+  `reason` one of `{:invalid, detail}`, `:full`, `:fenced`, `:not_running`
+  and `:unavailable`.
+  """
+  @spec notice(term()) :: :ok | {:error, term()}
+  def notice(params) when is_map(params) do
+    case Observer.notice(@observer, params) do
+      :ok -> :ok
+      {:error, {:invalid, _detail}} = error -> error
+      {:error, :full} -> {:error, :full}
+      {:error, :integrity} -> {:error, :fenced}
+      {:error, _reason} -> {:error, :unavailable}
+    end
+  catch
+    :exit, {:noproc, _} -> {:error, :not_running}
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  def notice(_params), do: {:error, {:invalid, "body must be an object"}}
+
   # ── Status ────────────────────────────────────────────────────────────
 
   @doc """
   The intake's state for the health route. Never raises and never waits
   longer than #{@status_timeout_ms} ms on either process.
 
-  `state` is `"off"`, `"running"`, `"fenced"` (the journal found a gap and
+  `state` is `"off"`, `"running"`, `"observing"`, `"fenced"` (the journal found a gap and
   refuses new items), `"degraded"` (one of its two processes did not
   answer), `"start_failed"` or `"stopped"`.
   """
   @spec status() :: map()
   def status do
     cond do
-      not enabled?() ->
+      not enabled?() and not observing?() ->
         %{enabled: false, state: "off"}
 
       error = Application.get_env(:lease_plane, :checkin_intake_start_error) ->
@@ -410,6 +493,9 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
       is_nil(Process.whereis(@supervisor)) ->
         %{enabled: true, state: "stopped"}
+
+      observing?() ->
+        observing_status(ask(&Journal.stats/1, @journal), ask(&Observer.summary/1, @observer))
 
       true ->
         running_status(ask(&Journal.stats/1, @journal), ask(&Forwarder.stats/1, @forwarder))
@@ -428,6 +514,19 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     |> Map.merge(journal_status(journal))
     |> Map.put(:forwarder, forwarder)
     |> Map.put(:receipt_lookup, PythonClient.receipt_lookup_state())
+  end
+
+  defp observing_status(journal, observed) do
+    state =
+      cond do
+        is_nil(journal) or is_nil(observed) -> "degraded"
+        journal.integrity != :ok -> "fenced"
+        true -> "observing"
+      end
+
+    %{enabled: true, state: state}
+    |> Map.merge(journal_status(journal))
+    |> Map.put(:observed, observed)
   end
 
   defp journal_status(nil), do: %{journal: nil}

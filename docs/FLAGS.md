@@ -182,6 +182,7 @@ ordinary install does not need them.
 | `UNITARES_CHECKIN_EXPERIMENT_ID` | `'off'` | Resolve ``UNITARES_CHECKIN_EXPERIMENT_ID`` and ``_VARIANTS`` safely | src/checkin_experiment.py |
 | `UNITARES_CHECKIN_EXPERIMENT_STATE_FILE` | `None (no reader fallback)` | Return the durable assignment-ledger path, or ``None`` when disabled. | src/checkin_experiment.py |
 | `UNITARES_CHECKIN_EXPERIMENT_VARIANTS` | `DEFAULT_VARIANT_SPEC` | Resolve ``UNITARES_CHECKIN_EXPERIMENT_ID`` and ``_VARIANTS`` safely | src/checkin_experiment.py |
+| `UNITARES_CHECKIN_INTAKE_NOTICES` | `''` | Whether check-ins are reported to the BEAM intake, for observation only. | src/services/checkin_intake_notices.py |
 | `UNITARES_CLASS_CALIBRATION` | `''` | Merge a deployment-local per-class calibration overlay into the class-keyed dicts, if ``UNITARES_CLASS_CALIBRATION`` names a JSON file | config/governance_config.py |
 | `UNITARES_CLAUDE_CLI` | varies: `None (no reader fallback)` (src/mcp_handlers/dialectic/orchestrator_dispatch.py); `''` (src/mcp_handlers/support/host_adapter.py) | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_COHORT_PRIOR` | `None (no reader fallback)` | Whether cohort-prior warm-start is active at all | src/cohort_prior.py |
