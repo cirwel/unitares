@@ -49,6 +49,7 @@ JOB_MODES: Mapping[str, str] = {
 JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
+    "cannot_read_project",
 )
 
 # Builtins stay in code (proposal 2.2); the file may switch one off, set its
@@ -83,7 +84,7 @@ _CREDENTIAL_VALUE = re.compile(
     r"sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[a-z]-|A[KS]IA[0-9A-Z]{16}"
     r"|hf_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN[A-Z ]*PRIVATE KEY-----"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
-_TOP_LEVEL = {"version", "hosts", "jobs"}
+_TOP_LEVEL = {"version", "hosts", "jobs", "projects"}
 
 
 def is_family(value: Any) -> bool:
@@ -122,6 +123,8 @@ class InferenceConfig:
     jobs: Mapping[str, JobEntry]
     source: str  # the file path, or "defaults"
     digest: str | None  # sha256 of the file bytes; None for defaults
+    #: Projects a consult host may read (support/project_access.py); none by default.
+    projects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -309,6 +312,27 @@ def _parse_job(name: str, raw: Any, hosts: Mapping[str, HostEntry]) -> JobEntry:
     return JobEntry(name, mode, tuple(prefer))
 
 
+def _parse_projects(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
+        raise InferenceConfigError("projects", "must be a list of absolute paths")
+    home = os.path.realpath(os.path.expanduser("~"))
+    found: list[str] = []
+    for index, entry in enumerate(raw):
+        where = f"projects[{index}]"
+        path = os.path.expanduser(entry)
+        if not os.path.isabs(path) or os.pathsep in path:
+            raise InferenceConfigError(where, f"must be an absolute path without {os.pathsep!r}")
+        real = os.path.realpath(path)
+        if os.path.commonpath([real, home]) == real:
+            raise InferenceConfigError(where, "is / or contains the home directory")
+        # One project, not a folder of projects: a .git of its own.
+        if not os.path.exists(os.path.join(real, ".git")):
+            raise InferenceConfigError(where, "is not the top of a git checkout")
+        if real not in found:
+            found.append(real)
+    return tuple(found)
+
+
 def parse_text(text: str, *, source: str = "<text>") -> InferenceConfig:
     data = _yaml_load(text)
     top = _require_mapping(data, "file")
@@ -323,7 +347,8 @@ def parse_text(text: str, *, source: str = "<text>") -> InferenceConfig:
     jobs = {name: _parse_job(name, raw, hosts)
             for name, raw in _require_mapping(top.get("jobs", {}), "jobs").items()}
     digest = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return InferenceConfig(hosts=hosts, jobs=jobs, source=source, digest=digest)
+    return InferenceConfig(hosts=hosts, jobs=jobs, source=source, digest=digest,
+                           projects=_parse_projects(top.get("projects", [])))
 
 
 def _check_private(path: Path) -> None:
@@ -432,6 +457,7 @@ def describe(result: LoadResult) -> list[str]:
         lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
+    lines.append("projects consult hosts may read: " + (", ".join(config.projects) or "none"))
     if "pr_review" in config.jobs:
         lines.append("note: nothing reads the pr_review job yet")
     if any(host.kind != "builtin" for host in config.hosts.values()):

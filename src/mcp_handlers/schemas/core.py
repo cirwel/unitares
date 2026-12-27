@@ -1530,10 +1530,25 @@ class ConsultParams(AgentIdentityMixin):
         min_length=1,
         max_length=32_000,
         description=(
-            "Question and all material for advisory model help. The host is "
-            "sent only this text, not your files or local paths: paste the "
-            "relevant file contents or diff."
+            "Question and all material for advisory model help. Without "
+            "project_dir the host is sent only this text, not your files or local "
+            "paths: paste the relevant file contents or diff."
         ),
+    )
+    project_dir: Optional[str] = Field(
+        None,
+        min_length=1,
+        max_length=4096,
+        description=(
+            "Let the claude and codex hosts read one project, read-only, besides "
+            "the brief: the absolute path of a project the operator listed, or of "
+            "a git working copy of one. All its files except .git, .env files and "
+            ".unitares can go to the provider, so omit it unless the question "
+            "needs the code. Git history is not readable: paste the diff. Needs "
+            "thorough effort, cloud_allowed, no allow_degraded, and a caller on "
+            "the server's machine. In host_ids, antigravity answers from the brief."
+        ),
+        json_schema_extra={"brief": "Let claude/codex hosts read one operator-listed project."},
     )
     model: Optional[str] = Field(
         None,

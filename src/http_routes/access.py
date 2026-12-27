@@ -25,6 +25,7 @@ from src.tool_call_sets import call_set
 from src.trusted_networks import (  # noqa: F401  (extra_trusted_networks is re-exported)
     BUILTIN_TRUSTED_NETWORKS,
     extra_trusted_networks,
+    from_this_machine,
     is_trusted_address,
 )
 from src.mcp_listen_config import (
@@ -95,6 +96,7 @@ def _build_http_session_signals(request):
         transport="uds" if peer_pid is not None else "rest",
         peer_pid=peer_pid,
         unitares_operator_token=request.headers.get("x-unitares-operator"),
+        same_machine=from_this_machine(getattr(request, "scope", None) or {}),
     )
 
 # ---------------------------------------------------------------------------

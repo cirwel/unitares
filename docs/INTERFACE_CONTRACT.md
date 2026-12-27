@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.7.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.8.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1738,3 +1738,22 @@ can change session state. If supplied, the router synonym `op` must match
 `action` (default `request`). Schema-driven clients can call
 `use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
 `{'action':'get','session_id':'…'}` to the same tool.
+
+## 3.8.0 (2026-12-27)
+
+consult can let a host read a project.
+
+- **Input:** `consult` gains optional `project_dir`, the absolute path of a
+  project the operator lists under `projects:` in the inference hosts file, or
+  of a git working copy of one. The claude and codex hosts can then read its
+  files, read-only, apart from `.git`, `.env` files and `.unitares`. It needs
+  thorough effort, `privacy='cloud_allowed'`, `allow_degraded=false` and a
+  caller on the server's machine.
+- **Refusals:** `CONSULT_PROJECT_REFUSED` when the caller or directory is not
+  allowed, `CONSULT_POLICY_UNSATISFIED` when the options or host conflict. No
+  host is contacted.
+- **Output:** `request.project` names the project and `guidance.coverage` says
+  what the host could read. Audit records carry `request.access`, `brief` or
+  `project`. An attempt that failed carries a closed `reason`.
+- **Compatibility:** additive, and off until the operator lists a project. A
+  call without `project_dir` is unchanged apart from `reason`.

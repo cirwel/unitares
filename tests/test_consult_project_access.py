@@ -1,0 +1,259 @@
+"""consult(project_dir=...): which directory a host may read, and who may ask."""
+import json
+import os
+import subprocess
+from unittest.mock import patch
+
+import pytest
+
+from src import inference_config
+from src.audit_log import audit_logger
+from src.mcp_handlers.context import SessionSignals
+from src.mcp_handlers.support import claude_cli_client, codex_app_server_client, consultation
+from src.mcp_handlers.support import host_adapter
+from src.mcp_handlers.support.inference_outcome import InferenceFailure, InferenceOutcome
+from src.mcp_handlers.support.project_access import ProjectRefusal, resolve_project_dir
+from src.trusted_networks import from_this_machine
+
+CLAUDE, CODEX, AGY = "claude:host-adapter", "codex:host-adapter", "antigravity:host-adapter"
+CALLER = "11111111-1111-4111-8111-111111111111"
+
+
+def _git(cwd, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                   cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "home" / "app"
+    (root / "sub").mkdir(parents=True)
+    _git(root, "init", "-q")
+    (root / "a.txt").write_text("a")
+    _git(root, "add", "a.txt")
+    _git(root, "commit", "-qm", "a")
+    _git(root, "worktree", "add", "-q", "-b", "topic", str(tmp_path / "home" / "app-topic"))
+    return root
+
+
+def _reason(raw, projects):
+    with pytest.raises(ProjectRefusal) as caught:
+        resolve_project_dir(str(raw), [str(p) for p in projects])
+    assert str(raw) not in str(caught.value)
+    return caught.value.reason
+
+
+def test_listed_project_and_its_working_copies_are_accepted(repo):
+    real = os.path.realpath(repo)
+    assert resolve_project_dir(str(repo), [str(repo)]) == (real, real)
+    copy = repo.parent / "app-topic"
+    assert resolve_project_dir(str(copy), [str(repo)]) == (os.path.realpath(copy), real)
+    link = repo.parent / "link"
+    link.symlink_to(repo)
+    assert resolve_project_dir(str(link), [str(repo)]) == (real, real)
+
+
+def test_everything_else_is_refused(repo, tmp_path):
+    other = tmp_path / "home" / "other"
+    other.mkdir()
+    # A .git file that merely points at the project does not make it a copy.
+    (other / ".git").write_text(f"gitdir: {repo}/.git\n")
+    for path in (other, repo.parent, repo / "sub", tmp_path):
+        assert _reason(path, [repo]) == "project_not_listed"
+    assert _reason(repo / ".git", [repo]) == "project_dir_protected"
+    assert _reason(repo, []) == "project_reading_off"
+    assert _reason("app", [repo]) == "project_dir_not_absolute"
+    assert _reason(repo.parent / "gone", [repo]) == "project_dir_missing"
+    odd = tmp_path / "a[b]"
+    odd.mkdir()
+    assert _reason(odd, [repo]) == "project_dir_unsafe_name"
+
+
+def _parse(projects):
+    return inference_config.parse_text(json.dumps({"version": 1, "projects": projects}))
+
+
+def test_hosts_file_lists_single_projects_only(repo):
+    assert inference_config.default_config().projects == ()
+    assert _parse([str(repo), str(repo)]).projects == (os.path.realpath(repo),)
+    for bad in (["app"], ["/"], [os.path.expanduser("~")], [str(repo.parent)], [str(repo / "sub")],
+                [f"{repo}:/etc"], [7], "x"):
+        with pytest.raises(inference_config.InferenceConfigError):
+            _parse(bad)
+
+
+def _scope(peer="127.0.0.1", headers=(), **extra):
+    return {"client": (peer, 1), "headers": [(k.encode(), v.encode()) for k, v in headers], **extra}
+
+
+@pytest.mark.parametrize("scope,expected", [
+    (_scope(), True), (_scope("::1"), True), (_scope("::ffff:127.0.0.1"), True),
+    ({"client": None, "headers": [], "unitares_peer_pid": 7}, True),
+    (_scope("192.168.1.9"), False), (_scope("8.8.8.8"), False),
+    (_scope(unitares_public_listener=True), False),
+    (_scope(headers=[("X-Forwarded-For", "8.8.8.8")]), False),
+    (_scope(headers=[("cf-connecting-ip", "8.8.8.8")]), False),
+    ({}, False), ({"client": ("unknown", 0)}, False),
+])
+def test_only_local_requests_count_as_this_machine(scope, expected):
+    assert from_this_machine(scope) is expected
+
+
+@pytest.mark.parametrize("oauth,expected", [(None, True), ("oauth:x", False)])
+def test_mcp_transport_records_it(oauth, expected):
+    from src.mcp_handlers.context import get_session_signals
+    from src.services import mcp_transport_service as transport
+
+    tokens = transport.capture_transport_context(_scope(), oauth_client_id=oauth)
+    try:
+        assert get_session_signals().same_machine is expected
+    finally:
+        transport.reset_transport_context(tokens)
+
+
+@pytest.fixture
+def ask(repo, monkeypatch):
+    sent = []
+    records = []
+
+    async def delegate(request):
+        sent.append(request)
+        return InferenceOutcome.failed("no", code="DELEGATED_INFERENCE_FAILED", category="system_error",
+                                       details={"dispatch_phase": "terminal", "exit_status": 1},
+                                       execution_started=True)
+
+    config = _parse([str(repo)])
+    monkeypatch.setattr(inference_config, "load", lambda environ=None: inference_config.LoadResult("loaded", config))
+    monkeypatch.setattr(consultation, "run_delegated_inference", delegate)
+    monkeypatch.setattr(consultation, "host_adapter_available", lambda host: True)
+    monkeypatch.setattr(consultation, "get_context_resolved_agent_id", lambda: CALLER)
+    monkeypatch.setattr(audit_logger, "log_consultation",
+                        lambda *a, **k: records.append(k["record"]))
+
+    async def call(local=True, **arguments):
+        sent.clear()
+        records.clear()
+        signals = SessionSignals(transport="mcp", same_machine=local)
+        with patch.object(consultation, "get_session_signals", lambda: signals):
+            result = await consultation.handle_consult({
+                "brief": "q", "project_dir": str(repo), "privacy": "cloud_allowed", **arguments})
+        return json.loads(result[0].text), list(sent), list(records)
+
+    return call
+
+
+@pytest.mark.asyncio
+async def test_a_reading_host_gets_the_directory_and_the_record_says_so(ask, repo):
+    _, sent, records = await ask(host_id=CODEX)
+    assert [r.project_dir for r in sent] == [os.path.realpath(repo)]
+    assert "read-only tools" in sent[0].prompt
+    assert records[0]["request"]["access"] == "project"
+    assert records[0]["request"]["project"] == "app"
+    assert records[0]["failure"]["upstream"]["reason"] == "cli_error"
+    assert str(repo) not in json.dumps(records)
+
+
+@pytest.mark.asyncio
+async def test_without_project_dir_nothing_changes(ask):
+    _, sent, records = await ask(host_id=CODEX, project_dir=None)
+    assert sent[0].project_dir is None and "read-only tools" not in sent[0].prompt
+    assert records[0]["request"]["access"] == "brief" and "project" not in records[0]["request"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [
+    {"host_id": CODEX, "local": False},
+    {"host_ids": [CODEX, AGY], "local": False},
+    {"host_id": CODEX, "project_dir": "/"},
+    {"host_ids": [CODEX, CLAUDE], "project_dir": "/"},
+    {"host_id": AGY},
+    {"host_id": CODEX, "privacy": "local"},
+    {"host_id": CODEX, "allow_degraded": True},
+    {"effort": "standard"},
+    {"host_id": "ollama:local"},
+])
+async def test_a_refused_call_reaches_no_host(ask, arguments):
+    reply, sent, _ = await ask(**arguments)
+    assert sent == [] and reply["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_in_a_council_only_reading_hosts_get_the_project(ask, repo):
+    _, sent, records = await ask(host_ids=[CODEX, AGY])
+    assert {r.host_id: r.project_dir for r in sent} == {CODEX: os.path.realpath(repo), AGY: None}
+    assert sorted(r["request"]["access"] for r in records) == ["brief", "project"]
+
+
+@pytest.mark.asyncio
+async def test_automatic_choice_skips_a_host_that_cannot_read(ask):
+    with patch.object(consultation, "_caller_family", lambda: "anthropic_claude"):
+        config = consultation.inference_config.load().config
+        object.__setattr__(config, "jobs", {"consult.thorough": inference_config.JobEntry(
+            "consult.thorough", "first_answer", (AGY, CODEX))})
+        _, sent, _ = await ask(effort="thorough")
+    assert [r.host_id for r in sent] == [CODEX]
+
+
+def test_claude_client_reads_only_an_allowed_project(repo, tmp_path):
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\npwd\nprintf '%s\\n' \"$@\"\n")
+    cli.chmod(0o755)
+
+    def run(**env):
+        out, err = tmp_path / "out", tmp_path / "err"
+        with out.open("w") as o, err.open("w") as e:
+            code = claude_cli_client.run({"HA_CLI": str(cli), "HA_PROMPT": "q", "PATH": os.environ["PATH"],
+                                          **env}, o, e)
+        return code, out.read_text().splitlines(), err.read_text()
+
+    code, lines, _ = run(HA_PROJECT_DIR=str(repo), HA_PROJECTS=str(repo))
+    assert code == 0 and lines[0] == os.path.realpath(repo)
+    assert "--restricted" in lines and "Read,Grep,Glob" in lines and "Read(./.git/**)" in lines
+    code, lines, _ = run()
+    assert code == 0 and "--restricted" not in lines and lines[0] != os.path.realpath(repo)
+    for bad in ({"HA_PROJECT_DIR": str(tmp_path), "HA_PROJECTS": str(repo)}, {"HA_PROJECT_DIR": str(repo)}):
+        code, lines, err = run(**bad)
+        assert code == 2 and lines == [] and "project" in err
+
+
+def test_codex_client_opens_only_the_project(repo, monkeypatch):
+    monkeypatch.setattr(codex_app_server_client, "TEMP_ROOTS", ())
+    monkeypatch.setenv("HA_PROJECT_DIR", str(repo))
+    monkeypatch.setenv("HA_PROJECTS", str(repo))
+    project = codex_app_server_client.project_dir()
+    command = " ".join(codex_app_server_client.exec_command("codex", None, project))
+    assert f'"{project}"="read"' in command
+    for denied in ("/.git", "/.git/**", "/.env*", "/**/*.env", "/**/.unitares/**"):
+        assert f'"{project}{denied}"="deny"' in command
+    assert str(repo) not in " ".join(codex_app_server_client.exec_command("codex", None))
+    monkeypatch.setenv("HA_PROJECTS", "")
+    with pytest.raises(ValueError):
+        codex_app_server_client.project_dir()
+
+
+@pytest.mark.asyncio
+async def test_adapter_reads_a_project_only_through_a_launch_profile(monkeypatch):
+    monkeypatch.delenv("UNITARES_ORCHESTRATOR_PROFILES", raising=False)
+    result = await host_adapter.invoke_host_adapter(CODEX, "q", project_dir="/x")
+    assert result["dispatch_phase"] == "preflight" and "launch profile" in result["error"]
+    request = host_adapter._profile_request(CLAUDE, "q", timeout_s=60, model=None, project_dir="/x")
+    assert request["vars"]["HA_PROJECT_DIR"] == "/x"
+
+
+@pytest.mark.parametrize("details,code,expected", [
+    ({"provider_unavailable": {"reason": "quota"}}, "DELEGATED_INFERENCE_FAILED", "provider_quota"),
+    ({"provider_unavailable": {"reason": "auth"}}, "INFERENCE_HOST_UNAVAILABLE", "provider_auth"),
+    ({"dispatch_phase": "spawn_rejected"}, "INFERENCE_HOST_UNAVAILABLE", "launch_refused"),
+    ({"dispatch_phase": "preflight"}, "INFERENCE_HOST_UNAVAILABLE", "not_started"),
+    ({"dispatch_phase": "await_timeout"}, "DELEGATED_INFERENCE_TIMEOUT", "no_answer_in_time"),
+    ({"dispatch_phase": "await_failed"}, "DELEGATED_INFERENCE_FAILED", "connection_lost"),
+    ({"dispatch_phase": "terminal", "exit_status": 1}, "DELEGATED_INFERENCE_FAILED", "cli_error"),
+    ({"dispatch_phase": "terminal", "exit_status": 124}, "DELEGATED_INFERENCE_FAILED", "cli_timeout"),
+    ({"dispatch_phase": "terminal", "exit_status": 0, "adapter_status": "declined"},
+     "DELEGATED_INFERENCE_FAILED", "host_declined"),
+    ({"dispatch_phase": "terminal", "exit_status": 0}, "DELEGATED_INFERENCE_FAILED", "unusable_answer"),
+    ({}, "MODEL_NOT_CONFIGURED", None),
+])
+def test_a_failure_records_a_closed_reason(details, code, expected):
+    failure = InferenceFailure(message="secret text", code=code, category="system_error", details=details)
+    assert consultation._failure_reason(failure) == expected

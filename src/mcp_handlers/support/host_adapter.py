@@ -142,6 +142,10 @@ _HOST_PROFILES = {
     "antigravity:host-adapter": "host.antigravity",
 }
 
+#: Hosts that can read a project (``project_dir``). agy has no file access that
+#: can be confined to one directory, so it answers from the brief.
+PROJECT_READING_HOSTS = frozenset({"claude:host-adapter", "codex:host-adapter"})
+
 #: Profiles whose client takes the caller's deadline (HA_TIMEOUT_S). The
 #: codex profile has none: its max_runtime_ms is the backstop.
 _PROFILES_WITH_TIMEOUT = frozenset({"host.claude", "host.antigravity"})
@@ -765,7 +769,8 @@ _AWAIT_REQUEST_GRACE_S = 15.0
 
 
 def _profile_request(
-    host_id: str, prompt: str, *, timeout_s: int, model: Optional[str]
+    host_id: str, prompt: str, *, timeout_s: int, model: Optional[str],
+    project_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The closed launch-profile request: the profile's name and the variables
     it declares (scripts/ops/orchestrator-profiles.py host_profile). The
@@ -774,6 +779,8 @@ def _profile_request(
     variables = {"HA_PROMPT": _terminal_answer_prompt(prompt)}
     if model:
         variables["HA_MODEL"] = model
+    if project_dir:
+        variables["HA_PROJECT_DIR"] = project_dir
     if profile in _PROFILES_WITH_TIMEOUT:
         variables["HA_TIMEOUT_S"] = str(
             min(_client_deadline_s(timeout_s), _PROFILE_TIMEOUT_MAX_S)
@@ -1128,6 +1135,7 @@ async def invoke_host_adapter(
     cd: Optional[str] = None,
     model: Optional[str] = None,
     deadline: Optional[float] = None,
+    project_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Invoke a strong-heterogeneous model host via the orchestrator. Async, fail-safe.
 
@@ -1157,6 +1165,18 @@ async def invoke_host_adapter(
             "host_id": host_id,
             "dispatch_phase": dispatch_phase,
             "error": f"host adapters run read-only only, not sandbox={sandbox!r}",
+        }
+    if project_dir and (
+        host_id not in PROJECT_READING_HOSTS
+        or direct_runner.runs_directly()
+        or not orchestrator_profiles_enabled()
+    ):
+        # The launch profile is what fixes which projects a host may read.
+        return {
+            "ok": False,
+            "host_id": host_id,
+            "dispatch_phase": dispatch_phase,
+            "error": "reading a project needs the claude or codex host and its launch profile",
         }
     if host_id == "codex:host-adapter":
         conflict = codex_admin_config_conflict()
@@ -1280,7 +1300,9 @@ async def invoke_host_adapter(
             "error": "a launch profile fixes its working directory; cd is not accepted",
         }
     if profiles:
-        spec = _profile_request(host_id, prompt, timeout_s=timeout_s, model=model)
+        spec = _profile_request(
+            host_id, prompt, timeout_s=timeout_s, model=model, project_dir=project_dir,
+        )
     else:
         spec = _raw_spawn_spec(
             host_id, shell_cmd, cli_path, prompt,

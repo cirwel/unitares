@@ -26,6 +26,11 @@ command line, so no caller text can become an option:
   ``ANTHROPIC_BASE_URL``) are not forwarded, so this stays a subscription
   lane by construction, as the raw adapter path blanks the same keys.
 
+With ``HA_PROJECT_DIR`` set, claude instead runs in that directory with Read,
+Grep and Glob confined to it (``PROJECT_FLAGS``). The directory must be one of
+``HA_PROJECTS``, which the profile fixes, or a working copy of one
+(``project_access.py``).
+
 Reads ``HA_CLI`` (fixed by the profile), ``HA_PROMPT`` (required),
 ``HA_MODEL`` and ``HA_TIMEOUT_S`` from the environment. Passes the CLI's own
 output and exit status through. Its own refusals go to standard error with
@@ -35,6 +40,7 @@ exit 2 (bad input), 124 (deadline) or 127 (CLI missing). Stdlib only.
 from __future__ import annotations
 
 import getpass
+import importlib.util
 import os
 import re
 import signal
@@ -60,6 +66,22 @@ FIXED_FLAGS = (
     "--safe-mode",
     "-p",
     "--tools", "",
+    "--no-session-persistence",
+    "--output-format", "json",
+)
+
+#: The same lane, reading one project. ``--restricted`` is what confines the
+#: file tools: without it an absolute path or a symlink reads any file.
+PROJECT_FLAGS = (
+    "--safe-mode",
+    "-p",
+    "--restricted",
+    "--strict-mcp-config",
+    "--tools", "Read,Grep,Glob",
+    "--allowedTools", "Read", "Grep", "Glob",
+    "--disallowedTools", "Read(./.git/**)", "Read(./.git)", "Read(./**/.env*)",
+    "Read(./**/*.env)", "Read(./**/.unitares/**)",
+    "--permission-mode", "dontAsk",
     "--no-session-persistence",
     "--output-format", "json",
 )
@@ -95,7 +117,25 @@ def claude_env(environ: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def command(environ: dict[str, str]) -> list[str]:
+def project_dir(environ: dict[str, str]) -> str | None:
+    """The project to read, checked against the profile's list, or None."""
+    raw = environ.get("HA_PROJECT_DIR", "")
+    if not raw:
+        return None
+    path = Path(__file__).with_name("project_access.py")
+    spec = importlib.util.spec_from_file_location("project_access", path)
+    if spec is None or spec.loader is None:
+        raise Refusal("project_access.py cannot be loaded")
+    access = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(access)
+    allowed = [entry for entry in environ.get("HA_PROJECTS", "").split(os.pathsep) if entry]
+    try:
+        return access.resolve_project_dir(raw, allowed)[0]
+    except access.ProjectRefusal as refusal:
+        raise Refusal(str(refusal)) from None
+
+
+def command(environ: dict[str, str], project: str | None = None) -> list[str]:
     cli = environ.get("HA_CLI", "")
     if not cli or not os.path.isabs(cli):
         raise Refusal("HA_CLI must be an absolute path")
@@ -104,7 +144,7 @@ def command(environ: dict[str, str]) -> list[str]:
     model = environ.get("HA_MODEL", "")
     if model and not MODEL_PATTERN.fullmatch(model):
         raise Refusal("HA_MODEL is not a valid model name")
-    return [cli, *FIXED_FLAGS, *(["--model", model] if model else [])]
+    return [cli, *(PROJECT_FLAGS if project else FIXED_FLAGS), *(["--model", model] if model else [])]
 
 
 def timeout_s(environ: dict[str, str]) -> int:
@@ -148,20 +188,21 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
         prompt = environ.get("HA_PROMPT", "")
         if not prompt.strip():
             raise Refusal("HA_PROMPT is empty")
-        cmd = command(environ)
+        project = project_dir(environ)
+        cmd = command(environ, project)
         budget = timeout_s(environ)
     except Refusal as refusal:
         err.write(f"claude_cli_client: {refusal}\n")
         return refusal.code
 
     with tempfile.TemporaryDirectory(prefix="unitares-claude-lane-") as root:
-        if not _isolated(root):
+        if project is None and not _isolated(root):
             err.write("claude_cli_client: the temporary directory is inside a project "
                       "(a parent holds .git or CLAUDE.md)\n")
             return 2
         try:
             proc = subprocess.Popen(
-                cmd, cwd=root, env=claude_env(environ),
+                cmd, cwd=project or root, env=claude_env(environ),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", start_new_session=True,
             )
