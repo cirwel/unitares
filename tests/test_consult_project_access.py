@@ -266,6 +266,42 @@ async def test_without_launch_profiles_no_host_is_contacted(ask, monkeypatch, ar
     assert sent == [] and "CONSULT_PROJECT_REFUSED" in json.dumps(reply)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{"host_id": CODEX}, {"effort": "thorough"}, {"host_ids": [CODEX, CLAUDE]}])
+async def test_an_unidentified_caller_learns_nothing_about_the_list(ask, monkeypatch, arguments):
+    looked = []
+    monkeypatch.setattr(consultation, "get_context_resolved_agent_id", lambda: None)
+    monkeypatch.setattr(consultation.project_access, "resolve_project_dir", lambda *a: looked.append(a))
+    reply, sent, _ = await ask(**arguments)
+    assert reply["error_code"] == "CONSULT_IDENTITY_REQUIRED"
+    assert sent == [] and looked == [] and '"project"' not in json.dumps(reply)
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_reached_no_host_is_not_recorded_as_a_project_read(ask, monkeypatch):
+    def only_codex_refused(host_id, config):
+        return ("CONSULT_POLICY_UNSATISFIED", "off", "none") if host_id == CODEX else None
+
+    monkeypatch.setattr(consultation, "_pinned_host_refusal", only_codex_refused)
+    _, sent, records = await ask(host_ids=[CODEX, CLAUDE])
+    assert [r.host_id for r in sent] == [CLAUDE]
+    assert sorted(r["request"]["access"] for r in records) == ["brief", "project"]
+    assert sum("project" in r["request"] for r in records) == 1
+    monkeypatch.setattr(consultation, "_thorough_plan",
+                        lambda *a, **k: consultation.ThoroughPlan(peers=(), skipped=()))
+    _, sent, records = await ask(effort="thorough")
+    assert sent == [] and records[0]["request"]["access"] == "brief"
+    assert "project" not in records[0]["request"]
+
+
+def test_recovery_text_says_what_the_host_could_read():
+    assert set(consultation._PROJECT_HINT_RECOVERY) == set(consultation._HINT_RECOVERY)
+    with patch.object(consultation, "_failure_hint", lambda failure: "host_needs_input"):
+        plain = consultation._recovery_for_upstream(None, lane="thorough")
+        reading = consultation._recovery_for_upstream(None, lane="thorough", project_dir="/p")
+    assert "only the brief" in plain and "only the brief" not in reading
+
+
 def test_the_next_host_starts_only_if_a_project_read_still_fits():
     for project_dir, expected in ((None, CODEX), ("/p", None)):
         request = consultation.ConsultRequest(

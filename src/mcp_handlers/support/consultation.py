@@ -617,6 +617,27 @@ _HINT_RECOVERY = {
     ),
 }
 
+#: The same, where the host could also read a project.
+_PROJECT_HINT_RECOVERY = {
+    "host_needs_input": (
+        "The host ran and answered that information it needs is missing. It "
+        "could read the project's files, but not git history, .env files or "
+        "anything outside the project: paste what it asks for and retry. "
+        "response_mode='full' shows the host's reply."
+    ),
+    "host_declined": (
+        "The host ran and declined to answer this brief. Rephrase it, or paste "
+        "in material from outside the project. "
+        "response_mode='full' shows the host's reply."
+    ),
+    "host_no_answer": (
+        "The host ran but returned no usable answer. It could only read the "
+        "project's files, so if the brief asked it to run commands, use git or "
+        "fetch URLs, paste that material in and retry; otherwise ask something "
+        "narrower. response_mode='full' shows the host's output."
+    ),
+}
+
 
 def _failure_hint(failure: InferenceFailure) -> str | None:
     """A closed hint code for a host that finished without a usable answer."""
@@ -1198,10 +1219,11 @@ def _thorough_not_configured_recovery() -> str:
 
 def _recovery_for_upstream(
     failure: InferenceFailure, *, lane: str, selected_host_id: str | None = None,
+    project_dir: str | None = None,
 ) -> str:
     hint = _failure_hint(failure)
     if hint is not None:
-        return _HINT_RECOVERY[hint]
+        return (_PROJECT_HINT_RECOVERY if project_dir else _HINT_RECOVERY)[hint]
     if selected_host_id is not None and not failure.possibly_running:
         return (
             "Inspect the selected host with describe_inference_host, then retry "
@@ -1497,6 +1519,7 @@ async def run_consultation(request: ConsultRequest) -> ConsultationOutcome:
             category=primary_failure.category,
             recovery_action=_recovery_for_upstream(
                 primary_failure, lane="thorough", selected_host_id=request.host_id,
+                project_dir=request.project_dir,
             ),
             failure_details={"upstream": _safe_failure(primary_failure)},
             diagnostics={"upstream": _failure_diagnostics(primary_failure)},
@@ -1838,6 +1861,23 @@ async def _project_access(
     return directory, os.path.basename(root)
 
 
+async def _with_project(request: ConsultRequest, raw: Any) -> ConsultRequest:
+    """The request with the project its host may read, or with the refusal."""
+    access = await _project_access(
+        raw, effort=request.effort, privacy=request.privacy,
+        allow_degraded=request.allow_degraded,
+    )
+    if len(access) == 3:
+        return dataclasses.replace(request, policy_refusal=access)
+    if request.host_id is not None and request.host_id not in PROJECT_READING_HOSTS:
+        return dataclasses.replace(request, policy_refusal=(
+            "CONSULT_POLICY_UNSATISFIED",
+            "the selected host cannot read a project",
+            "Choose " + " or ".join(sorted(PROJECT_READING_HOSTS)) + ", or omit project_dir.",
+        ))
+    return dataclasses.replace(request, project_dir=access[0], project=access[1])
+
+
 def _pinned_host_refusal(
     host_id: str, config: inference_config.InferenceConfig,
 ) -> tuple[str, str, str] | None:
@@ -2161,7 +2201,8 @@ async def _handle_council(
             refusal = _pinned_host_refusal(host_id, loaded.config)
         if refusal is None and access is not None and len(access) == 3:
             refusal = access
-        reads = access is not None and len(access) == 2 and host_id in PROJECT_READING_HOSTS
+        reads = (refusal is None and access is not None and len(access) == 2
+                 and host_id in PROJECT_READING_HOSTS)
         members.append(ConsultRequest(
             project_dir=access[0] if reads else None,
             project=access[1] if reads else None,
@@ -2284,21 +2325,6 @@ async def handle_consult(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         elif selected_host in _THOROUGH_HOST_ROUTES:
             policy_refusal = _pinned_host_refusal(selected_host, loaded.config)
     allow_degraded = coerce_bool(arguments.get("allow_degraded"), default=False)
-    if arguments.get("project_dir") is not None and policy_refusal is None:
-        access = await _project_access(
-            arguments["project_dir"], effort=effort, privacy=privacy,
-            allow_degraded=allow_degraded,
-        )
-        if len(access) == 3:
-            policy_refusal = access
-        elif selected_host is not None and selected_host not in PROJECT_READING_HOSTS:
-            policy_refusal = (
-                "CONSULT_POLICY_UNSATISFIED",
-                "the selected host cannot read a project",
-                "Choose " + " or ".join(sorted(PROJECT_READING_HOSTS)) + ", or omit project_dir.",
-            )
-        else:
-            thorough_fields.update(project_dir=access[0], project=access[1])
     request = ConsultRequest(
         brief=brief_text,
         requester_uuid=requester_uuid,
@@ -2320,6 +2346,10 @@ async def handle_consult(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     )
     outcome = _argument_refusal(request)
     if outcome is None:
+        # After the caller is known, and only where a host would be contacted.
+        if (arguments.get("project_dir") is not None
+                and policy_refusal is None and not request.thorough_blocked):
+            request = await _with_project(request, arguments["project_dir"])
         try:
             outcome = await run_consultation(request)
         except asyncio.CancelledError:
