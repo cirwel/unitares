@@ -131,7 +131,11 @@ def test_wrappers_echo_session_id_on_writes():
     session = bridge.Session()
     tools = {t.name: t for t in bridge.make_wrappers(mcp_tools, identity, session)}
 
+    tools["check_health"]()
+    assert calls["health_check"] == {"lite": "true"}
     tools["register_agent"]("ollama-local")
+    tools["check_health"]()
+    assert calls["health_check"] == {"lite": "true", "client_session_id": "csid-9"}
     assert session.client_session_id == "csid-9"
 
     tools["checkin"]("verified", 0.3, 0.8)
