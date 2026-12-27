@@ -852,6 +852,11 @@ SH
   unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
   TMPDIR="$SB/no-such-tmp-dir" deploy_lib_reset_worktree_hard t "$DEP_RO" "$PREV_V2" >/dev/null 2>&1 || exit 48
 
+  # Unwritable TMPDIR with a failing reset + relock error (rc=75) must fail closed (no sentinel proof).
+  export STUB_FAIL_RELOCK_ONCE=1 STUB_FAIL_RELOCK_SENTINEL="$SB/relock-no-tmp-once"
+  if TMPDIR="$SB/no-such-tmp-dir" deploy_lib_reset_worktree_hard t "$DEP_RO" "0000000000000000000000000000000000000000" >/dev/null 2>&1; then exit 52; fi
+  unset STUB_FAIL_RELOCK_ONCE STUB_FAIL_RELOCK_SENTINEL
+
   # Reassigning HOME after sourcing deploy-lib.sh (as deploy-lease-plane.sh does) still resolves
   # the operator's deploy-tree-lock binary captured at source time.
   OP_HOME="$SB/op_home"

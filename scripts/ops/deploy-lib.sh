@@ -259,10 +259,6 @@ _deploy_lib_run_recovery_reset() {
     return 0
   fi
   [[ -n "$sentinel" ]] && rm -f "$sentinel"
-  if [[ -z "$sentinel" && "$rc" -eq 75 ]]; then
-    echo "[$tag] WARNING: rollback reset reached ${ref:0:8} but relock failed (rc=$rc) — continuing recovery." >&2
-    return 0
-  fi
   return "$rc"
 }
 
