@@ -75,6 +75,9 @@ FIXED_FLAGS = (
 
 #: The same lane, reading one project. ``--restricted`` is what confines the
 #: file tools: without it an absolute path or a symlink reads any file.
+#: ``Read`` deny rules also bind Grep and Glob: with these flags a Grep whose
+#: path was a denied file was refused, and an open one found no denied file
+#: (probed 2026-12-27).
 PROJECT_FLAGS = (
     "--safe-mode",
     "-p",

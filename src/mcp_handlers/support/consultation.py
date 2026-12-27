@@ -29,7 +29,7 @@ from src.mcp_handlers.context import (
 
 from ..decorators import mcp_tool
 from ..utils import error_response, require_argument, success_response
-from . import direct_runner, project_access
+from . import codex_app_server_client, direct_runner, project_access
 from .coerce import coerce_bool
 from ..schemas.core import council_host_ids
 from .delegated_inference import (
@@ -1808,15 +1808,19 @@ async def _project_access(
     if signals is None or not signals.same_machine:
         return (
             "CONSULT_PROJECT_REFUSED",
-            "project_dir is accepted only from a caller on the server's own machine",
+            "project_dir is accepted only from a caller the server can tell is on its own machine",
             "Omit project_dir and paste the relevant files or diff in brief.",
         )
     loaded = inference_config.load()
     projects = loaded.config.projects if loaded.config is not None else ()
     try:
-        # Runs git, so off the event loop.
+        # Reads the disk, so off the event loop.
         directory, root = await asyncio.to_thread(
             project_access.resolve_project_dir, str(raw), projects)
+        if codex_app_server_client.under_temp_root(directory):
+            raise project_access.ProjectRefusal(
+                "project_dir_temporary",
+                "project_dir is under a shared temporary directory, which hosts may not read")
     except project_access.ProjectRefusal as refusal:
         return (
             "CONSULT_PROJECT_REFUSED",

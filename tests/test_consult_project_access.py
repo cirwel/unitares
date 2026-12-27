@@ -180,6 +180,7 @@ def ask(repo, monkeypatch):
                                        execution_started=True)
 
     config = _parse([str(repo)])
+    monkeypatch.setattr(codex_app_server_client, "TEMP_ROOTS", ())
     monkeypatch.setattr(inference_config, "load", lambda environ=None: inference_config.LoadResult("loaded", config))
     monkeypatch.setattr(consultation, "run_delegated_inference", delegate)
     monkeypatch.setattr(consultation, "host_adapter_available", lambda host: True)
@@ -236,6 +237,14 @@ async def test_a_refused_call_reaches_no_host(ask, arguments):
     # A council reports its members' refusals under its own code.
     codes = json.dumps(reply)
     assert "CONSULT_PROJECT_REFUSED" in codes or "CONSULT_POLICY_UNSATISFIED" in codes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", [CLAUDE, CODEX])
+async def test_a_project_under_a_shared_temporary_directory_is_refused(ask, repo, monkeypatch, host):
+    monkeypatch.setattr(codex_app_server_client, "TEMP_ROOTS", (str(repo.parent),))
+    reply, sent, _ = await ask(host_id=host)
+    assert sent == [] and reply["error_code"] == "CONSULT_PROJECT_REFUSED"
 
 
 def test_the_next_host_starts_only_if_a_project_read_still_fits():
