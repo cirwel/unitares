@@ -536,12 +536,41 @@ def _persisted_state_metrics(state: Any) -> tuple[str, dict[str, Any]]:
     coherence = _optional_float(state.coherence)
     risk = _optional_float(state_json.get("risk_score"))
 
+    from src.reading_coverage import axis_readings_for_stored_state
+
+    eisv_source, readings = axis_readings_for_stored_state(state_json)
+    unscored_axes: set[str] = set()
+    if eisv_source == "behavioral" and isinstance(readings, dict):
+        axes_map = readings.get("axes") if isinstance(readings.get("axes"), dict) else {}
+        unscored_axes = {
+            axis
+            for axis, info in axes_map.items()
+            if isinstance(info, dict) and info.get("status") in {"never_read", "stale"}
+        }
+
+    telemetry = state_json.get("eisv_telemetry")
+    measurement = telemetry.get("measurement") if isinstance(telemetry, dict) else None
+    ode_block = measurement.get("ode") if isinstance(measurement, dict) else None
+    ode_values = ode_block.get("values") if isinstance(ode_block, dict) else None
+    ode_map = ode_values if isinstance(ode_values, dict) else {}
+
+    def _basin_axis(axis: str, persisted_val: Optional[float], fallback_default: float) -> Optional[float]:
+        if axis not in unscored_axes:
+            return persisted_val
+        ode_val = _optional_float(ode_map.get(axis))
+        return ode_val if ode_val is not None else fallback_default
+
+    bE = _basin_axis("E", E, 0.7)
+    bI = _basin_axis("I", I, 0.8)
+    bS = _basin_axis("S", S, 0.1)
+    bV = _basin_axis("V", V, 0.0)
+
     basin = None
-    if None not in (E, I, S, V, coherence):
+    if None not in (bE, bI, bS, bV, coherence):
         try:
             from config.governance_config import classify_basin
             basin = classify_basin(
-                E=E, I=I, S=S, V=V, coherence=coherence, risk_score=risk,
+                E=bE, I=bI, S=bS, V=bV, coherence=coherence, risk_score=risk,
             )
         except Exception:
             basin = None
@@ -561,7 +590,7 @@ def _persisted_state_metrics(state: Any) -> tuple[str, dict[str, Any]]:
     if hasattr(recorded_at, "isoformat"):
         recorded_at = recorded_at.isoformat()
 
-    return health_status, {
+    projected_metrics: dict[str, Any] = {
         "E": E,
         "I": I,
         "S": S,
@@ -597,6 +626,11 @@ def _persisted_state_metrics(state: Any) -> tuple[str, dict[str, Any]]:
         # monitor history survived a restart.
         "rolling_metrics_available": False,
     }
+    if eisv_source is not None:
+        projected_metrics["eisv_source"] = eisv_source
+    if readings is not None:
+        projected_metrics["axis_readings"] = readings
+    return health_status, projected_metrics
 
 
 async def _load_persisted_metrics(

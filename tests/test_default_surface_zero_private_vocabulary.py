@@ -77,7 +77,7 @@ async def test_progressive_tools_list_schemas_and_descriptions_have_zero_private
     monkeypatch.setattr("src.tool_modes.TOOL_MODE", "progressive")
     catalog_tools = get_public_tool_definitions("progressive")
     mounted_tools = await mcp_server.mcp.list_tools()
-    assert len(catalog_tools) == len(mounted_tools) == 13
+    assert len(catalog_tools) == len(mounted_tools) == 14
 
     for label, tools in (("catalog", catalog_tools), ("mounted", mounted_tools)):
         for tool in tools:

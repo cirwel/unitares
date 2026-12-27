@@ -306,7 +306,7 @@ def test_health_reports_status_and_version(cli_env):
 
 def test_tools_lists_core_governance_tools(cli_env):
     result = _run(cli_env, "tools")
-    assert "Tools: 13/51" in result.stdout
+    assert "Tools: 14/52" in result.stdout
     # The CLI reports the directly advertised progressive entry surface.
     assert " mode)" not in result.stdout
     for name in (

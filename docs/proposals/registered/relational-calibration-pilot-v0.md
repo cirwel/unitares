@@ -705,3 +705,14 @@ The pilot earns its keep even if it never runs or the primary hypothesis fails:
 
 Those are all informative outcomes. None licenses a claim about machine
 empathy or qualia.
+
+## Closure record
+
+**Closed 2026-12-26 by operator decision, before any collection.** The
+instrument-supply gate required `instrument_supply_ready`. The one
+authoritative read returned
+[`instrument_supply_not_ready`](../../evaluations/relational-calibration-instrument-supply/result-v1.md)
+on 2026-09-23. No protocol text above is changed. This is not evidence for or
+against relational forecasting. A later supply read needs a new version, a new
+future cutoff and a stated new premise, as the
+[v1 supply protocol](relational-calibration-maturity-capacity-v1.md) requires.

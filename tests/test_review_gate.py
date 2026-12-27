@@ -8477,6 +8477,34 @@ def test_a_clean_marker_without_its_review_is_not_a_review(real_floor, text):
     assert beside == ("action_required" if "FINDINGS(2)" in text else "success")
 
 
+_CHECKED = _EXAMINED + "\n\n- [P2] foo.py:12 is verified fixed"
+_SIGNED = "\n\n---\nModel: gpt-6.2-sol\nUNITARES agent: 7b10b280-05a1-4d51-8634-4ee719bac699"
+
+
+@pytest.mark.parametrize("text,opens", [
+    (_CHECKED + "\n\nVERDICT: CLEAN", False),
+    (_CHECKED + "\n\nVERDICT: CLEAN" + _SIGNED, False),
+    ((_CHECKED + "\n\nVERDICT: CLEAN" + _SIGNED).replace("\n", "\r\n"), False),
+    (_CHECKED, True),                                                # no conclusion
+    (_EXAMINED + "\n\nVERDICT: CLEAN\n\n- [P1] bar.py:3 is open", True),  # raised after it
+    (_CHECKED + "\n\n```\nVERDICT: CLEAN\n```", True),               # quoted, not concluded
+    (_EXAMINED + "\n\nVERDICT: FINDINGS(2)" + _SIGNED, True),        # declared, then signed
+])
+def test_a_refused_clean_record_opens_findings_unless_it_ends_clean(real_floor, text, opens):
+    k = "k" * 64
+    rec = full_record(k, "CLEAN", 0, False, "gemini-reviewer")
+    rec.base = ""  # refused whatever its text says: it does not name the base it read
+    bad = _owner(rg.render_body(rec, "CLEAN", text))
+    assert not rg.record_reviewed(rg.parse_record(bad["body"]), bad["body"])
+    assert rg.review_check(rg.latest_matching([bad], k))[0] == (
+        "action_required" if opens else "neutral")
+    assert rg.passing_families([bad], k) == set()  # never a pass either way
+    _, good = _gate_written(k, reviewer="claude")
+    beside = rg.review_check(rg.latest_matching([_owner(good), bad], k))[0]
+    assert beside == ("action_required" if opens else "success")
+    assert ("google" in rg.key_review_coverage([bad], k)[1]) is opens
+
+
 def test_findings_without_their_review_stay_open_and_give_no_coverage(real_floor):
     k = "k" * 64
     bare = full_record(k, "FINDINGS", 1, False, "gemini-reviewer")

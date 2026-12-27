@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text()
+PYPI_README = (ROOT / "unitares" / "README.md").read_text()
 PRODUCT_DEFINITION = (ROOT / "docs" / "PRODUCT_DEFINITION.md").read_text()
 EVIDENCE = (ROOT / "docs" / "EVIDENCE_AND_LIMITS.md").read_text()
 NORMALIZED_EVIDENCE = " ".join(EVIDENCE.split())
@@ -37,6 +39,8 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
         "claude mcp add unitares -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
     ]
+    pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
+    assert pypi_blocks == blocks
     assert "## Try it" not in README
 
 
@@ -92,3 +96,9 @@ def test_readme_offers_a_no_install_path_and_complements_git_and_handoffs() -> N
     assert README.index(demo) < README.index("## Install")
     assert "Do not install UNITARES" not in README
     assert "works alongside Git, issue trackers, handoff notes" in README
+
+
+def test_pypi_readme_carries_mcp_registry_ownership_marker() -> None:
+    """Keep the PyPI ownership marker pinned to server.json's name for registry package validation."""
+    server_name = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))["name"]
+    assert f"<!-- mcp-name: {server_name} -->" in PYPI_README

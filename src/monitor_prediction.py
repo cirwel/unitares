@@ -3,9 +3,11 @@
 Mints per-check-in prediction IDs so outcome_event can reference a specific
 (confidence, timestamp) pair exactly instead of relying on temporal proxy.
 Monitor-backed registries live on the monitor and travel with its state
-snapshot (serialize/restore below), surviving a server restart; predictions
-minted on the monitor-free fallback path live in `_NEUTRAL_PREDICTIONS` in
-process memory until adopted by a monitor or expired by TTL.
+snapshot (serialize/restore below), while predictions minted on the
+monitor-free fallback path live in `_NEUTRAL_PREDICTIONS` in process memory;
+check-ins also persist minted forecasts to PostgreSQL
+(`core.tactical_predictions`) when available so explicit `prediction_id`
+bindings survive server restarts across both assessed and no-assessor runs.
 """
 
 import math
