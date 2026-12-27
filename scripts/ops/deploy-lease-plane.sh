@@ -293,26 +293,33 @@ if [[ "$APPLY_MIGRATIONS" == 1 ]]; then
   exit 0
 fi
 
-echo "[deploy] compiling lease_plane (surfaces compile errors before the restart)"
-( cd "$DEPLOY/elixir/lease_plane" && export MIX_ENV=prod && mix deps.get && mix compile )
-
-# Use the compiled runtime parser without starting a second lease service.
+# Load the parser in an isolated VM before changing the running service's _build.
 # Only exported settings will reach the BEAM, just as in start.sh.
 if deploy_var_is_exported UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE \
     && [[ "${UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE:-}" == 1 ]]; then
-  if ! (cd "$DEPLOY/elixir/lease_plane" && MIX_ENV=prod mix run --no-start -e '
+  if ! (cd "$DEPLOY/elixir/lease_plane/lib/unitares_lease_plane" && elixir -e '
+    # The database layer is deliberately absent during directory validation.
+    Code.compiler_options(no_warn_undefined: [UnitaresLeasePlane.Repo])
+    Code.require_file("canonicalize.ex")
+    Code.require_file("effect_executor.ex")
+    Code.require_file("file_write_executor.ex")
     raw = System.get_env("UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS")
     roots = UnitaresLeasePlane.FileWriteExecutor.parse_roots(raw)
     unless Enum.any?(roots, &File.dir?/1), do: System.halt(1)
   '); then
     echo "[deploy] REFUSING: file_write requires a usable directory in UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS. Service not restarted." >&2
+    deploy_lib_restore_reviewed_worktree "$TAG" "$DEPLOY" "$PREV" || :
     exit 1
   fi
 elif deploy_var_is_exported UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT \
     && [[ "${UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT:-}" == 1 ]]; then
   echo "[deploy] REFUSING: file_write commit requires file_write dispatch." >&2
+  deploy_lib_restore_reviewed_worktree "$TAG" "$DEPLOY" "$PREV" || :
   exit 1
 fi
+
+echo "[deploy] compiling lease_plane (surfaces compile errors before the restart)"
+( cd "$DEPLOY/elixir/lease_plane" && export MIX_ENV=prod && mix deps.get && mix compile )
 
 # kickstart when the plist is unchanged since the last deploy restart; full
 # RELOAD (bootout + bootstrap) when it changed. kickstart reuses launchd's
@@ -329,6 +336,7 @@ fi
 # yesterday's write permissions in launchd, even when disabling writes.
 baseline="${UNITARES_DEPLOY_STATE_DIR:-$HOME/.unitares/deploy-state}/$LABEL.plist.sha256"
 if [[ ! -s "$baseline" ]]; then
+  echo "[deploy] No lease plist baseline. Treating the plist as changed to reload write permissions."
   DEPLOY_LIB_FORCE_RELOAD=1
 fi
 echo "[deploy] restarting $LABEL (gui domain — it is a LaunchAgent, not a system daemon)"
