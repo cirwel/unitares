@@ -2746,4 +2746,22 @@ defmodule UnitaresLeasePlane.HTTPRouterTest do
       assert parsed(resp)["reason"] == "identity_verification_unavailable"
     end
   end
+
+  describe "handoff offer UUID shape" do
+    test "a malformed recipient or lease id is a 422 naming the field, not a 503" do
+      good = "11111111-2222-4333-8444-555555555555"
+
+      for {field, body} <- [
+            {"to_holder_agent_uuid",
+             %{lease_id: good, to_holder_agent_uuid: "not-a-uuid", ttl_s: 45}},
+            {"lease_id", %{lease_id: "not-a-uuid", to_holder_agent_uuid: good, ttl_s: 45}}
+          ] do
+        conn = post_json_without_proof("/v1/lease/handoff/offer", body)
+        assert conn.status == 422
+        reply = Jason.decode!(conn.resp_body)
+        assert reply["error"] == "schema_invalid"
+        assert reply["detail"] == "#{field} must be a valid UUID"
+      end
+    end
+  end
 end
