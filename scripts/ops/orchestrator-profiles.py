@@ -361,19 +361,27 @@ def antigravity_profile(*, repo_root: str, python: str, cli: str, user: str) -> 
 
 
 def hermes_profile(*, repo_root: str, python: str, cli: str, user: str,
-                   provider: str | None = None, default_model: str | None = None) -> dict[str, Any]:
+                   provider: str | None = None, default_model: str | None = None,
+                   hermes_home: str | None = None) -> dict[str, Any]:
     # Hermes reads its OAuth credentials from $HERMES_HOME/auth.json (default
     # ~/.hermes) and runs with --safe-mode --max-turns 1 --toolsets "" --source tool.
     # Optional operator defaults travel as HA_DEFAULT_* so they never collide
-    # with the caller-supplied HA_MODEL variable.
+    # with the caller-supplied HA_MODEL variable. When HERMES_HOME is configured
+    # in the server's env/plist, fix it in env.set (not env.inherit) so the
+    # runtime profile uses the same Hermes home that CLI discovery selected.
     fixed: dict[str, str] = {}
+    inherit = ["HOME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR"]
     if provider:
         fixed["HA_DEFAULT_PROVIDER"] = provider
     if default_model:
         fixed["HA_DEFAULT_MODEL"] = default_model
+    if hermes_home:
+        fixed["HERMES_HOME"] = hermes_home
+    else:
+        inherit.insert(4, "HERMES_HOME")
     return host_profile(
         repo_root=repo_root, python=python, client=HERMES_CLIENT, cli=cli, user=user,
-        inherit=["HOME", "PATH", "LANG", "TMPDIR", "HERMES_HOME", "XDG_RUNTIME_DIR"],
+        inherit=inherit,
         fixed=fixed, prompt_max=PROMPT_MAX_BYTES, timeout_var=True)
 
 
@@ -570,6 +578,7 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
                    hermes_cli: str | None = None,
                    hermes_provider: str | None = None,
                    hermes_model: str | None = None,
+                   hermes_home: str | None = None,
                    codex_app_server: bool = True,
                    reviewer: dict[str, Any] | None = None,
                    council_roots: list[str] | None = None,
@@ -608,7 +617,8 @@ def build_profiles(*, repo_root: str, python: str, user: str, claude_cli: str | 
         profiles["host.antigravity"] = antigravity_profile(cli=antigravity_cli, **common)
     if hermes_cli:
         profiles["host.hermes"] = hermes_profile(
-            cli=hermes_cli, provider=hermes_provider, default_model=hermes_model, **common)
+            cli=hermes_cli, provider=hermes_provider, default_model=hermes_model,
+            hermes_home=hermes_home, **common)
     return {"schema": SCHEMA, "profiles": profiles}
 
 
@@ -790,7 +800,13 @@ def main(argv: list[str] | None = None) -> int:
              *reviewer_config.REVIEWER_PROFILE_SETTINGS)
     settings = server_settings(sources, names, (reviewer_config.MCP_BEARER_ENV,
                                                 reviewer_config.DEFAULT_EXTERNAL_KEY_ENV))
-    hermes_home = settings.get("HERMES_HOME", "").strip() or os.environ.get("HERMES_HOME", "").strip()
+    raw_hermes_home = settings.get("HERMES_HOME", "").strip()
+    hermes_home = ""
+    if raw_hermes_home:
+        expanded_hh = os.path.expanduser(raw_hermes_home)
+        if not os.path.isabs(expanded_hh):
+            raise SystemExit(f"HERMES_HOME must be an absolute path: {raw_hermes_home}")
+        hermes_home = os.path.abspath(expanded_hh)
     found: dict[str, str | None] = {}
     for host, (name, override) in CLIS.items():
         found[host] = find_cli(
@@ -859,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
         antigravity_cli=found["antigravity"], hermes_cli=found["hermes"],
         hermes_provider=settings.get("UNITARES_HERMES_PROVIDER", "").strip() or None,
         hermes_model=settings.get("UNITARES_HERMES_MODEL", "").strip() or None,
+        hermes_home=hermes_home or None,
         codex_app_server=flag_on(settings.get("UNITARES_CODEX_APP_SERVER_INSTRUMENTATION")),
         reviewer=reviewer, council_roots=roots, build=build, adopt=adopt,
         projects=projects))

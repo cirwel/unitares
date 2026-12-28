@@ -162,12 +162,12 @@ def _infer_family_from_model(value: str) -> str:
 def _builtin_default_family(host_id: str, environ: Mapping[str, str] | None = None) -> str:
     """Default family for a built-in host.
 
-    Hermes is a multi-provider harness whose shipped default is Nous Portal
-    ``z-ai/glm-5.3`` (``zhipu``). When an operator overrides
-    ``UNITARES_HERMES_MODEL`` (or switches ``UNITARES_HERMES_PROVIDER`` away
-    from ``nous``) without declaring an explicit ``family`` in the hosts file,
-    derive the family from the configured model/provider rather than silently
-    retaining ``zhipu`` and defeating caller-family exclusion.
+    Hermes is a multi-provider harness whose shipped default model is
+    ``z-ai/glm-5.3`` (``zhipu``), even when ``UNITARES_HERMES_PROVIDER`` is
+    switched to another provider. When an operator overrides
+    ``UNITARES_HERMES_MODEL`` without declaring an explicit ``family`` in the
+    hosts file, derive the family from that configured model rather than
+    silently retaining ``zhipu`` and defeating caller-family exclusion.
     """
     if host_id != "hermes:host-adapter":
         return BUILTIN_DEFAULT_FAMILY[host_id]
@@ -175,9 +175,6 @@ def _builtin_default_family(host_id: str, environ: Mapping[str, str] | None = No
     model = (env.get("UNITARES_HERMES_MODEL") or "").strip()
     if model:
         return _infer_family_from_model(model)
-    provider = (env.get("UNITARES_HERMES_PROVIDER") or "").strip()
-    if provider and provider.lower() != "nous":
-        return _infer_family_from_model(provider)
     return BUILTIN_DEFAULT_FAMILY[host_id]
 
 
@@ -430,15 +427,12 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
         return LoadResult("error", None, InferenceConfigError("file", f"path {raw_path!r} is not usable ({exc})"),
                           path=raw_path)
     env = os.environ if environ is None else environ
-    hermes_env_key = (
-        (env.get("UNITARES_HERMES_MODEL") or "").strip(),
-        (env.get("UNITARES_HERMES_PROVIDER") or "").strip(),
-    )
+    hermes_model_key = (env.get("UNITARES_HERMES_MODEL") or "").strip()
     try:
         info = path.stat()
         # Permissions and owner are part of the key, so a chmod that fixes (or
         # breaks) the file takes effect without a restart.
-        key = (str(path), info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid, hermes_env_key)
+        key = (str(path), info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid, hermes_model_key)
     except (OSError, ValueError):
         key = None
     if key is not None and _cache["key"] == key:

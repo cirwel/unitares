@@ -781,3 +781,35 @@ def test_an_unusable_adopt_state_dir_is_an_error(tmp_path):
     with pytest.raises(SystemExit, match="home directory"):
         gen.main([*args, "--adopt-state-dir", os.path.expanduser("~")])
     assert not out.exists()
+
+
+def test_hermes_home_from_env_file_is_fixed_and_replays_without_ambient_env(tmp_path, monkeypatch, capsys):
+    custom_home = tmp_path / "custom-hermes"
+    bin_dir = custom_home / "hermes-agent" / ".hermes" / "bin"
+    bin_dir.mkdir(parents=True)
+    cli = bin_dir / "hermes"
+    cli.write_text("#!/bin/sh\n")
+    cli.chmod(0o700)
+
+    env_file = tmp_path / "server.env"
+    env_file.write_text(f"HERMES_HOME={custom_home}\n")
+    out = tmp_path / "out" / "profiles.json"
+
+    # Ambient HERMES_HOME must not affect generation or replay.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "ignored-ambient"))
+    assert gen.main([
+        "--out", str(out),
+        "--repo-root", str(REPO_ROOT),
+        "--python", sys.executable,
+        "--env-file", str(env_file),
+    ]) == 0
+    profile = json.loads(out.read_text())["profiles"]["host.hermes"]
+    assert profile["env"]["set"]["HA_CLI"] == os.path.abspath(cli)
+    assert profile["env"]["set"]["HERMES_HOME"] == os.path.abspath(custom_home)
+    assert "HERMES_HOME" not in profile["env"]["inherit"]
+
+    inputs_path = Path(f"{out}{gen.INPUTS_SUFFIX}")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    capsys.readouterr()
+    assert gen.main(["--replay", str(inputs_path), "--check"]) == 0
+    assert "current" in capsys.readouterr().out

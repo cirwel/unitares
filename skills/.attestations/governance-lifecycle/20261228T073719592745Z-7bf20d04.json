@@ -1,7 +1,7 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-28T07:32:27Z",
+  "verified_at": "2026-12-28T07:37:19Z",
   "verified_date": "2026-12-28",
   "verifier": "Kenny Wang",
   "source_digests": {

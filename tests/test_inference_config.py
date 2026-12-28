@@ -112,7 +112,8 @@ def test_hermes_default_family_follows_env_override_unless_declared(tmp_path):
     assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "openai/gpt-5.4"}) == "openai"
     assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "anthropic/claude-opus-4-6"}) == "anthropic"
     assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "custom/acme-model"}) == "unknown"
-    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_PROVIDER": "openrouter"}) == "unknown"
+    # Overriding only provider still sends the default z-ai/glm-5.3 model.
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_PROVIDER": "openrouter"}) == "zhipu"
 
     cfg_path = _write(tmp_path, "version: 1\nhosts:\n  hermes:host-adapter: { family: other:acme }\n")
     assert ic.host_family(
