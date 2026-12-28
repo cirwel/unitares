@@ -207,8 +207,9 @@ is**:
    is created and none is named, and a `name` sent with it is not saved. A
    `client_session_id` the REST route wrote into the call is not a proof
    signal. A call with no proof signal mints only when it sends
-   `force_new=true` or a declared `parent_agent_id`; with
-   `STRICT_IDENTITY_REQUIRED=false` it mints without either. A call that does
+   `force_new=true`; with `STRICT_IDENTITY_REQUIRED=false` it mints without
+   it. A `parent_agent_id` on such a call does not ask for a mint (`/mcp/`
+   drops it from `identity`); lineage is declared on `start_session`. A call that does
    carry a signal is resolved first, and one that resolves to no agent still
    mints: a `client_session_id` or `agent_id` that names none, or a `name`
    sent with a session header that has nothing bound. That is a known

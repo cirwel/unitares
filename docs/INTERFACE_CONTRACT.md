@@ -1820,8 +1820,12 @@ Minor release adding `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous 
   `UNITARES_IDENTITY_STRICT=strict` a bare UUID is refused and nothing is
   minted; under `log` or `off` it resumes that UUID. It used to mint a second
   agent.
-- **Unchanged:** `force_new=true` and a declared `parent_agent_id` mint on a
-  no-proof call; `STRICT_IDENTITY_REQUIRED=false` keeps the no-proof mint; a
+- **`parent_agent_id`:** over REST a no-proof `identity` call that declared a
+  parent used to mint with that lineage; it now gets the same answer. `/mcp/`
+  never declared the parameter on `identity` and drops it. Declare lineage on
+  `start_session(force_new=true, parent_agent_id=...)`.
+- **Unchanged:** `force_new=true` mints on a no-proof call;
+  `STRICT_IDENTITY_REQUIRED=false` keeps the no-proof mint; a
   caller-sent `client_session_id` or `agent_id` that names no agent still
   mints, as does `name` sent with a session header that has nothing bound. A
   bare call with only such a header gets the new answer.

@@ -807,7 +807,7 @@ async def handle_identity_v2(
     A call that reaches here without resolving an existing agent creates one,
     and handle_identity_adapter persists it before answering. Under strict
     identity the adapter answers a call with no proof signal itself; such a
-    call gets here only when force_new or parent_agent_id asked for the mint.
+    call gets here only when force_new asked for the mint.
     A call that carried a signal resolving to no agent still gets here.
 
     This tool does NOT look up other agents. Use agent(action='get') for that.
@@ -1062,7 +1062,7 @@ async def _try_resume_by_agent_uuid_direct(
     Never creates a ghost — missing/archived UUIDs return explicit errors.
     """
     _direct_uuid = arguments.get("agent_uuid")
-    if not _direct_uuid:
+    if not isinstance(_direct_uuid, str) or not _direct_uuid.strip():
         return None
     # A named UUID always goes through the ownership check below. The /mcp/
     # schema fills an omitted `resume` with False, so keying this on `resume`
@@ -1697,14 +1697,17 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
         and not _mw_res.get("created")
         else None
     )
-    _token_arg = arguments.get("continuity_token")
+    # REST and use_tool skip schema validation, so these can arrive as any
+    # JSON value. Only a non-blank string is a token, a UUID or a handle.
+    def _nonblank(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
     _has_proof_signal = bool(
-        # A token is a string; anything else is not one and proves nothing.
-        (isinstance(_token_arg, str) and _token_arg.strip())
+        _nonblank(arguments.get("continuity_token"))
         or _usable_csid_proof
-        or arguments.get("agent_uuid")
+        or _nonblank(arguments.get("agent_uuid"))
         or (
-            arguments.get("agent_id")
+            _nonblank(arguments.get("agent_id"))
             and (_proof_origin != "server_inferred" or _has_header_session)
         )
         or (
@@ -1723,9 +1726,11 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
         # Under strict identity a call that proves nothing and asks for no
         # mint gets an answer, not a new agent: the caller asked who it is,
         # and creating one would change the answer (and leave a row nobody
-        # holds). A declared parent_agent_id is a mint request, as on onboard
-        # (#2670), so it keeps the default below.
-        if is_strict_identity_required() and not arguments.get("parent_agent_id"):
+        # holds). parent_agent_id does not change that here: the /mcp/ schema
+        # for identity does not declare it and drops it, so honouring it would
+        # make the answer differ by transport. Lineage is declared on
+        # start_session(force_new=true, parent_agent_id=...).
+        if is_strict_identity_required():
             logger.info(
                 "[FRESH_INSTANCE] STRICT_IDENTITY_REQUIRED=true and identity() "
                 "has no caller-proof signal — answering unbound instead of "
@@ -1850,7 +1855,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
             if newly_persisted:
                 logger.info(
                     f"[IDENTITY] Persisted fresh identity {agent_uuid[:8]}... "
-                    f"(parent={_parent[:8] + '...' if _parent else 'none'})"
+                    f"(parent={str(_parent)[:8] + '...' if _parent else 'none'})"
                 )
                 result["persisted"] = True
         except Exception as e:

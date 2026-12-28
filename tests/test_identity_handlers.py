@@ -2862,27 +2862,44 @@ class TestHandleOnboardV2:
         mock_db.upsert_identity.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_strict_identity_with_declared_parent_still_mints(
-        self, patch_onboard_deps, mock_db, mock_redis, caplog
+    async def test_strict_identity_with_parent_but_no_proof_mints_nothing(
+        self, patch_onboard_deps, mock_db, mock_redis
     ):
-        """A declared parent_agent_id is a mint request, as on onboard (#2670),
-        so the strict answer does not apply to it."""
-        import logging
+        """parent_agent_id is not a mint request on identity: /mcp/ drops it
+        from this tool's arguments, so honouring it here would make REST and
+        /mcp/ answer the same call differently."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+        from src.mcp_handlers.schemas.identity import IdentityParams
+
+        assert "parent_agent_id" not in IdentityParams.model_fields
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+        data = parse_result(await handle_identity_adapter(
+            {"parent_agent_id": str(uuid.uuid4()), "spawn_reason": "explicit"}
+        ))
+        assert data["refused"] is True
+        assert data["surface_context"]["minted"] is False
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", [
+        {"agent_id": "   "}, {"agent_id": 1}, {"agent_id": ["x"]},
+        {"agent_uuid": "  "}, {"agent_uuid": 7}, {"agent_uuid": {"a": 1}},
+    ])
+    async def test_strict_blank_or_non_string_handles_are_not_proof(
+        self, patch_onboard_deps, mock_db, mock_redis, arguments
+    ):
+        """REST and use_tool skip schema validation. A blank or non-string
+        agent_id / agent_uuid proves nothing and must not crash PATH 0."""
         from src.mcp_handlers.identity.handlers import handle_identity_adapter
 
         mock_redis.get.return_value = None
         mock_db.get_session.return_value = None
-        mock_db.get_identity.side_effect = [
-            None,
-            None,
-            SimpleNamespace(identity_id="child-ident", metadata={}),
-        ]
-        with caplog.at_level(logging.INFO, logger="src.mcp_handlers.identity.handlers"):
-            data = parse_result(await handle_identity_adapter(
-                {"parent_agent_id": str(uuid.uuid4()), "spawn_reason": "explicit"}
-            ))
-        assert data.get("refused") is not True
-        assert data["identity_status"] == "created"
+        data = parse_result(await handle_identity_adapter(dict(arguments)))
+        assert data["refused"] is True
+        assert data["surface_context"]["minted"] is False
+        mock_db.upsert_agent.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_arg_less_identity_gates_to_fresh_per_v2_ontology(self, patch_onboard_deps, mock_db, mock_redis, caplog, monkeypatch):
