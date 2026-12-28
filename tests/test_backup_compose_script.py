@@ -149,6 +149,7 @@ def _run_backup(tmp_path: Path, extra_env: dict[str, str] | None = None) -> subp
         "PURGE_PRIOR_PLAINTEXT",
         "BACKUP_SYNC_CMD",
         "REDIS_URL",
+        "REDIS_SENTINEL_HOSTS",
         "REDIS_ENABLED",
         "UNITARES_SESSION_MIRROR_APPLY",
         "COMPOSE_ENV_FILE",
@@ -586,6 +587,23 @@ def test_backup_compose_reads_redis_opt_in_from_compose_env_file(tmp_path: Path)
     )
     assert res.returncode != 0
     assert "Redis is opted in" in res.stderr
+
+    # Round-8 Codex #2: exported empty REDIS_URL="" overrides .env's REDIS_URL
+    # (matching Docker Compose shell precedence), so optional Redis is skipped.
+    override_dir = tmp_path / "empty_override"
+    override_dir.mkdir()
+    ok = _run_backup(
+        override_dir,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "COMPOSE_ENV_FILE": str(env_file),
+            "REDIS_URL": "",
+        },
+    )
+    assert ok.returncode == 0, ok.stderr
+    status = json.loads((override_dir / "backups" / "last_backup_status.json").read_text())
+    assert status["status"] == "ok"
+    assert status["redis_file"] == ""
 
 
 def test_backup_compose_explicit_redis_enabled_zero_overrides_apply_zero(tmp_path: Path):

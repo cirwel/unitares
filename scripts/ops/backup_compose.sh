@@ -258,11 +258,11 @@ _env_file_setting() {
 }
 
 redis_opted_in() {
-    local r_url="${REDIS_URL:-}" r_sent="${REDIS_SENTINEL_HOSTS:-}" r_en="${REDIS_ENABLED:-}" mirror_apply="${UNITARES_SESSION_MIRROR_APPLY:-}"
-    [ -n "$r_url" ] || r_url="$(_env_file_setting REDIS_URL)"
-    [ -n "$r_sent" ] || r_sent="$(_env_file_setting REDIS_SENTINEL_HOSTS)"
-    [ -n "$r_en" ] || r_en="$(_env_file_setting REDIS_ENABLED)"
-    [ -n "$mirror_apply" ] || mirror_apply="$(_env_file_setting UNITARES_SESSION_MIRROR_APPLY)"
+    local r_url="" r_sent="" r_en="" mirror_apply=""
+    if [ "${REDIS_URL+set}" = "set" ]; then r_url="$REDIS_URL"; else r_url="$(_env_file_setting REDIS_URL)"; fi
+    if [ "${REDIS_SENTINEL_HOSTS+set}" = "set" ]; then r_sent="$REDIS_SENTINEL_HOSTS"; else r_sent="$(_env_file_setting REDIS_SENTINEL_HOSTS)"; fi
+    if [ "${REDIS_ENABLED+set}" = "set" ]; then r_en="$REDIS_ENABLED"; else r_en="$(_env_file_setting REDIS_ENABLED)"; fi
+    if [ "${UNITARES_SESSION_MIRROR_APPLY+set}" = "set" ]; then mirror_apply="$UNITARES_SESSION_MIRROR_APPLY"; else mirror_apply="$(_env_file_setting UNITARES_SESSION_MIRROR_APPLY)"; fi
 
     local apply_lc en_lc
     en_lc=$(printf '%s' "$r_en" | tr '[:upper:]' '[:lower:]')

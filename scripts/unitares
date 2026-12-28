@@ -1046,12 +1046,18 @@ _homebrew_update() {
 }
 
 _env_value() {
-    # A Compose setting as Compose resolves it: a value exported in this shell
-    # first, then the checkout's .env, then the given default. Only simple
-    # KEY=VALUE lines are read from .env; quotes around the value are dropped.
+    # A Compose setting as Compose resolves it: a variable present in the
+    # calling shell (even when exported as empty "") overrides .env, and an
+    # empty value falls back to the caller's default (matching ${VAR:-default}).
+    # Only simple KEY=VALUE lines are read from .env; quotes around the value
+    # are dropped.
     local key="$1" default="$2" file line value
-    if [ -n "${!key:-}" ]; then
-        printf '%s' "${!key}"
+    if [ "${!key+set}" = "set" ]; then
+        if [ -n "${!key}" ]; then
+            printf '%s' "${!key}"
+        else
+            printf '%s' "$default"
+        fi
         return 0
     fi
     file="$(_repo_root)/.env"
@@ -1061,7 +1067,11 @@ _env_value() {
             value="${line#*=}"
             value="${value%\"}"; value="${value#\"}"
             value="${value%\'}"; value="${value#\'}"
-            printf '%s' "$value"
+            if [ -n "$value" ]; then
+                printf '%s' "$value"
+            else
+                printf '%s' "$default"
+            fi
             return 0
         fi
     fi
@@ -1463,12 +1473,26 @@ _legacy_redis_pending_prune_file() {
     printf '%s/pending-redis-prune-%s.json' "$state_dir" "$project_slug"
 }
 
+_mark_legacy_redis_cutover_started() {
+    # Point-of-no-return fence: called immediately BEFORE 'docker compose up'
+    # starts the upgraded stack. Once the new governance-mcp container can
+    # launch with Redis disabled, it may accept OAuth revocations/rotations or
+    # session writes in PostgreSQL before '--wait' finishes or fails. From here
+    # on, automatic rollback to the old Redis-backed release (or reverting PG
+    # writes) is forbidden because untouched Redis would resurrect revoked
+    # tokens. Recovery is strictly forward-only using the durable pending-prune
+    # journal on disk.
+    if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" = "1" ] && [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
+        LEGACY_REDIS_ROLLBACK_BLOCKED=1
+    fi
+}
+
 _refuse_legacy_redis_rollback() {
     local target="$1"
-    echo "       REFUSING automatic code rollback / writer restart: Phase-1 legacy Redis rows were committed to PostgreSQL and could not be cleanly journaled or reverted." >&2
-    echo "       Leaving $target checked out and application writers stopped so the old Redis-backed release cannot mutate Redis while stale copies remain in PostgreSQL." >&2
+    echo "       REFUSING automatic code rollback / writer restart: legacy Redis cutover has already committed to PostgreSQL (or started the upgraded stack) and cannot safely revert to the old Redis-backed release." >&2
+    echo "       Leaving $target checked out, PostgreSQL state intact, and application writers stopped so untouched Redis cannot resurrect revoked/consumed tokens." >&2
     _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
-    echo "       Inspect the retained cutover journal/report, repair forward on $target, then re-run 'unitares update --to $target'." >&2
+    echo "       The durable pending-prune journal remains on disk; repair forward on $target, then re-run 'unitares update --to $target'." >&2
     _backup_hint
     return 1
 }
@@ -1543,12 +1567,14 @@ PY
 }
 
 _revert_legacy_redis_migration() {
-    # Rollback companion to Phase 1: if 'compose up' fails after Phase 1 copied
-    # keys into PostgreSQL, remove ONLY the rows written during Phase 1
-    # (written_pg_keys) before restarting the prior Redis-backed release so a
-    # subsequent update retry imports fresh Redis state and never resurrects
-    # tokens revoked during the rollback window. Removes the durable cutover
-    # journal ONLY after PG revert succeeds.
+    # Pre-start rollback companion to Phase 1: ONLY safe BEFORE 'compose up'
+    # starts the new release (LEGACY_REDIS_ROLLBACK_BLOCKED=0). Removes ONLY
+    # the rows written during Phase 1 (written_pg_keys) before restarting the
+    # prior Redis-backed release. Refuses after the point-of-no-return fence.
+    if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
+        echo "error: refusing to revert Phase-1 PostgreSQL rows after cutover point of no return; durable cutover journal retained." >&2
+        return 1
+    fi
     if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" != "1" ]; then
         _cleanup_legacy_redis_cutover_state
         return 0
@@ -1911,7 +1937,13 @@ cmd_update() {
                 return 1
             fi
             echo "… Rebuilding and starting the stack"
+            _mark_legacy_redis_cutover_started
             if ! _compose up -d --build --wait; then
+                if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
+                    echo "error: the stack did not come up on $target after legacy Redis cutover started." >&2
+                    _refuse_legacy_redis_rollback "$target"
+                    return 1
+                fi
                 if ! _revert_legacy_redis_migration; then
                     LEGACY_REDIS_ROLLBACK_BLOCKED=1
                     echo "error: the stack did not come up on $target and Phase-1 PostgreSQL revert failed." >&2
@@ -1939,7 +1971,13 @@ cmd_update() {
             return 1
         fi
         echo "… Rebuilding and starting the stack"
+        _mark_legacy_redis_cutover_started
         if ! _compose up -d --build --wait; then
+            if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
+                echo "error: the stack did not come up on $target after legacy Redis cutover started." >&2
+                _refuse_legacy_redis_rollback "$target"
+                return 1
+            fi
             if ! _revert_legacy_redis_migration; then
                 LEGACY_REDIS_ROLLBACK_BLOCKED=1
                 echo "error: the stack did not come up on $target and Phase-1 PostgreSQL revert failed." >&2
@@ -2015,7 +2053,13 @@ cmd_update() {
     fi
 
     echo "… Rebuilding and starting the stack"
+    _mark_legacy_redis_cutover_started
     if ! _compose up -d --build --wait; then
+        if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
+            echo "error: the stack did not come up on $target after legacy Redis cutover started." >&2
+            _refuse_legacy_redis_rollback "$target"
+            return 1
+        fi
         if ! _revert_legacy_redis_migration; then
             LEGACY_REDIS_ROLLBACK_BLOCKED=1
             echo "error: the stack did not come up on $target and Phase-1 PostgreSQL revert failed." >&2
