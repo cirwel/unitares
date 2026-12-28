@@ -1527,14 +1527,29 @@ _prune_pending_legacy_redis_file() {
         return 0
     fi
 
-    key_count=$(python3 - "$pending_file" <<'PY' 2>/dev/null || echo 0
+    if ! key_count=$(python3 - "$pending_file" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     data = json.load(fh)
-keys = data.get("processed_redis_keys", []) if isinstance(data, dict) else data
-print(len(keys) if isinstance(keys, list) else 0)
+if isinstance(data, dict):
+    if "processed_redis_keys" not in data:
+        sys.stderr.write("error: pending-prune journal JSON object missing 'processed_redis_keys'\n")
+        sys.exit(1)
+    keys = data["processed_redis_keys"]
+elif isinstance(data, list):
+    keys = data
+else:
+    sys.stderr.write("error: pending-prune journal must be a JSON object or list\n")
+    sys.exit(1)
+if not isinstance(keys, list) or not all(isinstance(k, str) and k for k in keys):
+    sys.stderr.write("error: pending-prune journal 'processed_redis_keys' must be a list of non-empty strings\n")
+    sys.exit(1)
+print(len(keys))
 PY
-    )
+    ); then
+        echo "error: could not parse or validate pending-prune journal ($pending_file); preserving file untouched and refusing to proceed." >&2
+        return 1
+    fi
 
     if [ "$key_count" -gt 0 ]; then
         if ! running_services=$(_compose --profile redis ps --status running --services 2>/dev/null); then
@@ -1584,18 +1599,46 @@ _revert_legacy_redis_migration() {
     root="$(_repo_root)"
     script="$root/scripts/migration/migrate_redis_to_postgres.py"
     journal_file="${LEGACY_REDIS_KEYS_FILE:-}"
-    if [ -n "$journal_file" ] && [ -s "$journal_file" ]; then
-        written_count=$(python3 - "$journal_file" <<'PY' 2>/dev/null || echo 0
+    if [ -n "$journal_file" ]; then
+        if ! written_count=$(python3 - "$journal_file" <<'PY'
 import json, sys
+ALLOWED = {"oauth_state", "session_bindings", "onboard_pins", "identity_anchors"}
 with open(sys.argv[1], encoding="utf-8") as fh:
     data = json.load(fh)
-written = data.get("written_pg_keys", {}) if isinstance(data, dict) else {}
-print(sum(len(v) for v in written.values() if isinstance(v, list)))
+if not isinstance(data, dict) or "written_pg_keys" not in data:
+    sys.stderr.write("error: cutover journal JSON object missing 'written_pg_keys'\n")
+    sys.exit(1)
+written = data["written_pg_keys"]
+if not isinstance(written, dict):
+    sys.stderr.write("error: cutover journal 'written_pg_keys' must be a JSON object\n")
+    sys.exit(1)
+unknown = set(written) - ALLOWED
+if unknown:
+    sys.stderr.write(f"error: unknown table family in cutover journal: {sorted(unknown)}\n")
+    sys.exit(1)
+total = 0
+for family, vals in written.items():
+    if not isinstance(vals, list) or not all(isinstance(k, str) and k for k in vals):
+        sys.stderr.write(f"error: written_pg_keys['{family}'] must be a list of non-empty strings\n")
+        sys.exit(1)
+    total += len(vals)
+print(total)
 PY
-        )
+        ); then
+            echo "error: could not parse or validate cutover journal ($journal_file) before PG revert; preserving file untouched and blocking rollback." >&2
+            LEGACY_REDIS_ROLLBACK_BLOCKED=1
+            _cleanup_legacy_redis_cutover_state
+            return 1
+        fi
     fi
 
-    if [ "$written_count" -gt 0 ] && [ -f "$script" ]; then
+    if [ "$written_count" -gt 0 ]; then
+        if [ ! -f "$script" ]; then
+            echo "error: migration revert script missing ($script); preserving cutover journal ($journal_file) and blocking rollback." >&2
+            LEGACY_REDIS_ROLLBACK_BLOCKED=1
+            _cleanup_legacy_redis_cutover_state
+            return 1
+        fi
         revert_out=$(_compose run --rm --no-deps -T \
             -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
             governance-mcp python /tmp/migrate_redis_to_postgres.py \

@@ -2403,6 +2403,75 @@ _migrate_legacy_redis_state
     assert "migrate_redis_to_postgres.py" in log.read_text()
 
 
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        "{truncated-json",
+        "{}",
+        "[123]",
+        '{"processed_redis_keys": [123]}',
+        '{"processed_redis_keys": [""]}',
+        "",
+    ],
+    ids=["truncated", "empty_obj", "int_list", "obj_int_list", "empty_str_key", "empty_file"],
+)
+def test_corrupt_or_malformed_pending_prune_journal_fails_closed_and_is_preserved(tmp_path, bad_content):
+    """Round-9 Codex #1: corrupt, truncated, or schema-invalid pending-prune
+    journal MUST abort non-zero, preserve the journal file untouched, and NEVER
+    delete it or run Phase-1 import."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_corrupt\n")
+
+    pending_file = state_dir / "pending-redis-prune-unitares_corrupt.json"
+    pending_file.write_text(bad_content, encoding="utf-8")
+    log = tmp_path / "corrupt.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 1
+    assert "could not parse or validate pending-prune journal" in out.stderr
+    assert pending_file.is_file(), "corrupt/malformed journal must NEVER be deleted"
+    assert pending_file.read_text(encoding="utf-8") == bad_content
+    assert "migrate_redis_to_postgres.py" not in log.read_text()
+
+    # Also verify _revert_legacy_redis_migration fails closed on malformed journal
+    # (preserving the file and setting LEGACY_REDIS_ROLLBACK_BLOCKED=1).
+    rev_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+LEGACY_REDIS_PENDING_CUTOVER=1
+LEGACY_REDIS_ROLLBACK_BLOCKED=0
+LEGACY_REDIS_KEYS_FILE="{pending_file}"
+_revert_legacy_redis_migration
+rc=$?
+echo "REV_RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+'''
+    rev = subprocess.run(["bash", "-c", rev_script], capture_output=True, text=True, timeout=30)
+    assert "REV_RC=1 BLOCKED=1" in rev.stdout
+    assert "could not parse or validate cutover journal" in rev.stderr
+    assert pending_file.is_file()
+    assert pending_file.read_text(encoding="utf-8") == bad_content
+
+
 def test_failed_phase2_prune_persists_durable_file_and_next_update_prunes_first(tmp_path):
     """Codex #1: If Phase-2 Redis pruning fails, the durable pending-prune file
     MUST stay on disk (mode 0600). The next update MUST prune those pending
