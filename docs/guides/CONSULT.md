@@ -88,13 +88,14 @@ tell UNITARES which model to use:
 Other servers, and which addresses count as local, are in
 [Choose a model](../manual/02-install.md#choose-a-model-optional).
 
-### Claude, Codex and Antigravity
+### Claude, Codex, Antigravity and Hermes
 
 This uses the command-line tools you are already signed in to, on your existing
-plans.
+plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
+family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
 
 **With the one-command install (`uvx unitares`)** there is nothing to set up.
-If `claude`, `codex` or `agy` is installed and signed in on the machine,
+If `claude`, `codex`, `agy` or `hermes` is installed and signed in on the machine,
 `consult` can ask it. `other_models = false` in the server's `settings.toml`
 (`uvx unitares status` shows where it is while the server runs) turns this off.
 
@@ -164,8 +165,8 @@ consult(brief="...", purpose="critique", host_id="codex:host-adapter",
 - **Not under `/tmp` or `/var/tmp`.** Hosts are never given those.
 - **No git history.** Paste the diff if the question is about a change. A project
   that contains a bare repository or a separate git directory is refused.
-- **Antigravity cannot read a project.** Asked alongside the others in
-  `host_ids`, it answers from the brief.
+- **Antigravity and Hermes cannot read a project.** Asked alongside the others in
+  `host_ids`, they answer from the brief.
 
 Each consultation's audit record says whether the host had the `brief` or a
 `project`, and which one. A call in which no host was started says `brief`.

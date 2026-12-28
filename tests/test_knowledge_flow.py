@@ -50,24 +50,31 @@ def test_route_limit_is_clamped(raw, expected):
 # --- query --------------------------------------------------------------------
 
 class _Conn:
-    def __init__(self, labels):
-        self.labels, self.fetched = labels, []
+    def __init__(self, labels=None):
+        self.labels = labels or {}
+        self.fetched = []
 
-    async def fetch(self, sql, ids):
-        self.fetched.append(list(ids))
+    async def fetch(self, sql, *args):
+        ids = list(args[0])
+        self.fetched.append(ids)
         return [{"id": i, "label": self.labels.get(i)} for i in ids]
 
 
 class _DB:
-    def __init__(self, rows, labels=None, graph="available"):
-        self.rows, self.graph, self.conn = rows, graph, _Conn(labels or {})
+    def __init__(self, rows, labels=None, graph="available", *, fail_flow=None):
+        self.rows = rows
+        self.graph = graph
+        self.fail_flow = fail_flow
+        self.conn = _Conn(labels or {})
         self.queries = []
 
     async def graph_status(self):
         return self.graph
 
-    async def graph_query(self, cypher, params):
-        self.queries.append(cypher)
+    async def kg_query_knowledge_flow(self, limit=25):
+        self.queries.append(("kg_query_knowledge_flow", (limit,)))
+        if self.fail_flow is not None:
+            raise self.fail_flow
         return self.rows
 
     def acquire(self):
@@ -96,7 +103,7 @@ async def test_flows_carry_labels_and_fall_back_to_ids():
     }
     assert out["flows"][1]["builder_label"] is None
     assert db.conn.fetched == [["b-1", "b-2", "s-1"]]
-    assert "LIMIT 5" in db.queries[0]
+    assert db.queries == [("kg_query_knowledge_flow", (5,))]
 
 
 @pytest.mark.asyncio
@@ -107,19 +114,14 @@ async def test_malformed_rows_are_skipped():
 
 
 @pytest.mark.asyncio
-async def test_no_graph_is_reported_not_an_empty_graph():
-    db = _DB([], graph="absent")
+async def test_query_knowledge_flow_uses_sql_without_requiring_age():
+    db = _DB([{"builder": "b-1", "source": "s-1", "links": 2}], graph="absent")
     out = await kf.query_knowledge_flow(db)
-    assert out == {"success": True, "graph_available": False, "limit": 25, "flows": []}
-    assert db.queries == []
-
-
-@pytest.mark.asyncio
-async def test_a_failed_graph_probe_raises_not_reports_no_graph():
-    db = _DB([], graph="error")
-    with pytest.raises(kf.GraphProbeError):
-        await kf.query_knowledge_flow(db)
-    assert db.queries == []
+    assert out["success"] is True
+    assert out["graph_available"] is True
+    assert out["flows"] == [
+        {"builder": "b-1", "source": "s-1", "links": 2, "builder_label": None, "source_label": None}
+    ]
 
 
 # --- graph_status: absent vs probe failure -------------------------------------
@@ -254,22 +256,14 @@ def test_route_serves_flows(_local_posture, monkeypatch):
 
 
 def test_route_failure_is_a_500_without_detail(_local_posture, monkeypatch):
-    class _Broken(_DB):
-        async def graph_query(self, cypher, params):
-            raise RuntimeError("secret detail")
-
-    monkeypatch.setattr("src.db.get_db", lambda: _Broken([]))
+    monkeypatch.setattr("src.db.get_db", lambda: _DB([], fail_flow=RuntimeError("secret detail")))
     r = _client(("127.0.0.1", 50000)).get("/v1/knowledge/flow")
     assert r.status_code == 500
     assert "secret detail" not in r.text
 
 
-def test_route_probe_failure_is_an_error_not_no_graph(_local_posture, monkeypatch):
-    # Regression (#2946 review): a probe that raised on an installed graph used
-    # to come back as 200 success with graph_available false, and the panel
-    # said "No graph backend on this server".
-    db = _mixin_db(installed=True, probe_error=RuntimeError("secret detail"))
-    monkeypatch.setattr("src.db.get_db", lambda: db)
+def test_route_probe_failure_is_503_without_detail(_local_posture, monkeypatch):
+    monkeypatch.setattr("src.db.get_db", lambda: _DB([], fail_flow=ConnectionError("secret detail")))
     r = _client(("127.0.0.1", 50000)).get("/v1/knowledge/flow")
     assert r.status_code == 503
     body = r.json()
@@ -278,11 +272,24 @@ def test_route_probe_failure_is_an_error_not_no_graph(_local_posture, monkeypatc
     assert "secret detail" not in r.text
 
 
-def test_route_absent_graph_stays_the_benign_empty_answer(_local_posture, monkeypatch):
-    monkeypatch.setattr("src.db.get_db", lambda: _mixin_db(installed=False))
+def test_route_asyncpg_disconnect_is_503_without_detail(_local_posture, monkeypatch):
+    asyncpg = pytest.importorskip("asyncpg")
+    monkeypatch.setattr(
+        "src.db.get_db",
+        lambda: _DB([], fail_flow=asyncpg.ConnectionDoesNotExistError("secret detail")),
+    )
+    r = _client(("127.0.0.1", 50000)).get("/v1/knowledge/flow")
+    assert r.status_code == 503
+    body = r.json()
+    assert body["success"] is False
+    assert "secret detail" not in r.text
+
+
+def test_route_serves_empty_flows_without_age(_local_posture, monkeypatch):
+    monkeypatch.setattr("src.db.get_db", lambda: _DB([], graph="absent"))
     r = _client(("127.0.0.1", 50000)).get("/v1/knowledge/flow")
     assert r.status_code == 200
-    assert r.json() == {"success": True, "graph_available": False, "limit": 25, "flows": []}
+    assert r.json() == {"success": True, "graph_available": True, "limit": 25, "flows": []}
 
 
 def test_route_is_registered():
