@@ -1241,6 +1241,15 @@ def _fake_bin(tmp_path, *, launchd: bool, compose: bool, services: str = "govern
         '  echo "Error response from daemon: no such volume" >&2\n'
         '  exit 1\n'
         ';; esac\n'
+        'case "$*" in *"ps -a -q postgres-age"*)\n'
+        f'  case "{services}" in *postgres-age*) echo "cid-pg" ;; esac\n'
+        '  exit 0\n'
+        ';; esac\n'
+        'case "$*" in "inspect --format"*Mounts*)\n'
+        '  proj="${COMPOSE_PROJECT_NAME:-unitares}"\n'
+        '  printf \'[{"Type":"volume","Name":"%s_postgres-age-data","Destination":"/var/lib/postgresql"}]\\n\' "$proj"\n'
+        '  exit 0\n'
+        ';; esac\n'
         f"case \"$*\" in *\"ps -a --services\"*) printf '%s\\n' '{services}' ;; esac\n"
         f"case \"$*\" in *\" stop \"*) exit {1 if stop_fails else 0} ;; esac\n"
         f"case \"$*\" in *\"ps --status running\"*) exit {1 if ps_fails else 0} ;; esac\n"
@@ -2078,20 +2087,51 @@ def test_migrate_quiesced_swaps_running_postgres_after_age_is_dropped(tmp_path):
     postgres-age container, _migrate_quiesced runs migrations first and then
     updates postgres-age to the new image."""
     events = tmp_path / "events.log"
+    proj = tmp_path.name.lower()
+    vol_name = f"{proj}_postgres-age-data"
+    cfg_json = json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "volumes": [
+                    {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
+                ]
+            }
+        },
+        "volumes": {"postgres-age-data": {"name": vol_name}},
+    })
+    mounts_json = json.dumps([
+        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
+    ])
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_container_postgres_mounts_match_config()/,/^}}/p;/^_verify_existing_container_mounts_for_swap()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
 _repo_root() {{ echo "{tmp_path}"; }}
 _migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+docker() {{
+    case "$*" in
+        "volume inspect"*) printf '%s|2026-12-28T00:00:00Z\\n' "{vol_name}"; return 0 ;;
+        "inspect --format"*Mounts*) printf '%s\\n' '{mounts_json}'; return 0 ;;
+    esac
+    return 0
+}}
 _compose() {{
     printf 'compose %s\\n' "$*" >> "{events}"
     case "$*" in
+        "config --format json")
+            printf '%s\\n' '{cfg_json}'
+            return 0
+            ;;
         "ps --status running --services")
             printf 'postgres-age\\n'
             return 0
             ;;
         "ps -a --services")
             printf 'postgres-age\\n'
+            return 0
+            ;;
+        "ps -a -q postgres-age")
+            printf 'cid-pg\\n'
             return 0
             ;;
         *"SELECT COALESCE(MAX(version), 0)"*)
@@ -2132,19 +2172,50 @@ def test_migrate_quiesced_starts_stopped_preexisting_postgres_in_place(tmp_path,
     `compose start` (NOT `compose up --build`), migrated and AGE-checked first,
     blocked if 'age' is still in pg_extension, and swapped only after 'age' is absent."""
     events = tmp_path / "events.log"
+    proj = tmp_path.name.lower()
+    vol_name = f"{proj}_postgres-age-data"
+    cfg_json = json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "volumes": [
+                    {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
+                ]
+            }
+        },
+        "volumes": {"postgres-age-data": {"name": vol_name}},
+    })
+    mounts_json = json.dumps([
+        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
+    ])
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_container_postgres_mounts_match_config()/,/^}}/p;/^_verify_existing_container_mounts_for_swap()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
 _repo_root() {{ echo "{tmp_path}"; }}
 _migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+docker() {{
+    case "$*" in
+        "volume inspect"*) printf '%s|2026-12-28T00:00:00Z\\n' "{vol_name}"; return 0 ;;
+        "inspect --format"*Mounts*) printf '%s\\n' '{mounts_json}'; return 0 ;;
+    esac
+    return 0
+}}
 _compose() {{
     printf 'compose %s\\n' "$*" >> "{events}"
     case "$*" in
+        "config --format json")
+            printf '%s\\n' '{cfg_json}'
+            return 0
+            ;;
         "ps --status running --services")
             return 0
             ;;
         "ps -a --services")
             printf 'postgres-age\\ngovernance-mcp\\n'
+            return 0
+            ;;
+        "ps -a -q postgres-age")
+            printf 'cid-pg\\n'
             return 0
             ;;
         *"pg_isready"*)
@@ -2270,7 +2341,7 @@ def test_migrate_quiesced_blocks_existing_volume_when_container_absent_and_allow
     })
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_guard_absent_postgres_volume()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_guard_absent_postgres_volume()/,/^}}/p;/^_container_postgres_mounts_match_config()/,/^}}/p;/^_verify_existing_container_mounts_for_swap()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p' "{CLI}")"
 _repo_root() {{ echo "{tmp_path}"; }}
 _migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
 docker() {{
@@ -2350,7 +2421,7 @@ def test_migrate_quiesced_blocks_recovery_restart_when_age_probe_fails(tmp_path)
     events = tmp_path / "events.log"
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_guard_absent_postgres_volume()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_guard_absent_postgres_volume()/,/^}}/p;/^_container_postgres_mounts_match_config()/,/^}}/p;/^_verify_existing_container_mounts_for_swap()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p' "{CLI}")"
 _repo_root() {{ echo "{tmp_path}"; }}
 _migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
 _compose() {{
@@ -2554,6 +2625,9 @@ def test_cmd_start_writes_no_age_marker_and_allows_subsequent_compose_down_resta
         "volumes": {"postgres-age-data": {"name": vol_name}},
     })
 
+    mounts_json = json.dumps([
+        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
+    ])
     docker_bin = tmp_path / "bin" / "docker"
     docker_bin.write_text(
         "#!/bin/sh\n"
@@ -2563,6 +2637,8 @@ def test_cmd_start_writes_no_age_marker_and_allows_subsequent_compose_down_resta
         f'*"config --format json"*) printf \'%s\\n\' \'{cfg_json}\'; exit 0 ;; '
         f'*"ps -a --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\ngovernance-mcp\\n\'; fi; exit 0 ;; '
         f'*"ps --status running --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\n\'; fi; exit 0 ;; '
+        f'*"ps -a -q postgres-age"*) if [ -f "{container_state}" ]; then printf \'cid-pg\\n\'; fi; exit 0 ;; '
+        f'"inspect --format"*Mounts*) printf \'%s\\n\' \'{mounts_json}\'; exit 0 ;; '
         f'"volume inspect"*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
@@ -2986,6 +3062,9 @@ def test_replaced_volume_with_new_created_at_invalidates_no_age_stamp(tmp_path):
     created_at_file = tmp_path / "created_at"
     created_at_file.write_text("2026-12-28T00:00:00Z")
 
+    mounts_json = json.dumps([
+        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
+    ])
     docker_bin = tmp_path / "bin" / "docker"
     docker_bin.write_text(
         "#!/bin/sh\n"
@@ -2995,6 +3074,8 @@ def test_replaced_volume_with_new_created_at_invalidates_no_age_stamp(tmp_path):
         f'*"config --format json"*) printf \'%s\\n\' \'{cfg_json}\'; exit 0 ;; '
         f'*"ps -a --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\ngovernance-mcp\\n\'; fi; exit 0 ;; '
         f'*"ps --status running --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\n\'; fi; exit 0 ;; '
+        f'*"ps -a -q postgres-age"*) if [ -f "{container_state}" ]; then printf \'cid-pg\\n\'; fi; exit 0 ;; '
+        f'"inspect --format"*Mounts*) printf \'%s\\n\' \'{mounts_json}\'; exit 0 ;; '
         f'"volume inspect"*) printf \'%s|%s\\n\' "{vol_name}" "$(cat "{created_at_file}")"; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
@@ -3072,6 +3153,7 @@ _db_has_age_preload >/dev/null
     assert len(queries) == 3
     ext_sql, preload_sql, file_sql = queries
     assert "shared_preload_libraries" in preload_sql
+    assert "source <> 'command line'" in preload_sql
     assert "pg_file_settings" in file_sql and "shared_preload_libraries" in file_sql
 
     conn = await asyncpg.connect(TEST_DB_URL)
@@ -3181,6 +3263,10 @@ def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_
         "volumes": {},
     })
     container_state = tmp_path / "container_present"
+    mounts_json = json.dumps([
+        {"Type": "bind", "Source": str(bind_dir), "Destination": "/var/lib/postgresql/data"},
+        {"Type": "bind", "Source": str(repo / "db" / "postgres"), "Destination": "/docker-entrypoint-initdb.d/unitares"},
+    ])
     docker_bin = tmp_path / "bin" / "docker"
     docker_bin.write_text(
         "#!/bin/sh\n"
@@ -3190,6 +3276,8 @@ def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_
         f'*"config --format json"*) printf \'%s\\n\' \'{cfg_json}\'; exit 0 ;; '
         f'*"ps -a --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\ngovernance-mcp\\n\'; fi; exit 0 ;; '
         f'*"ps --status running --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\n\'; fi; exit 0 ;; '
+        f'*"ps -a -q postgres-age"*) if [ -f "{container_state}" ]; then printf \'cid-pg\\n\'; fi; exit 0 ;; '
+        f'"inspect --format"*Mounts*) printf \'%s\\n\' \'{mounts_json}\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -3252,3 +3340,73 @@ def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_
     assert replaced_res.returncode == 1
     assert f"bind:{os.path.realpath(bind_dir)}" in replaced_res.stderr
     assert " up " not in log.read_text()
+
+
+def test_guard_refuses_when_overlay_switches_container_to_different_existing_volume(tmp_path):
+    """If the running postgres-age container mounts `vol-old` (which reports
+    has_age=f) while the active Compose overlay configures a DIFFERENT existing
+    volume `vol-new-age`, both `unitares start` and `unitares update` must
+    refuse fail-closed WITHOUT stamping `vol-new-age` or running `compose up`."""
+    env, log = _fake_bin(tmp_path, launchd=False, compose=True, services="postgres-age\ngovernance-mcp")
+    repo, remote = _checkout_on_release(tmp_path)
+    env["UNITARES_UPDATE_REMOTE"] = str(remote)
+    proj = repo.name.lower()
+    cfg_json = json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "volumes": [
+                    {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
+                ]
+            }
+        },
+        "volumes": {"postgres-age-data": {"external": True, "name": "vol-new-age"}},
+    })
+    actual_mounts_json = json.dumps([
+        {"Type": "volume", "Name": "vol-old", "Destination": "/var/lib/postgresql"}
+    ])
+    docker_bin = tmp_path / "bin" / "docker"
+    docker_bin.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "[ \"$1 $2\" = \"compose version\" ] && exit 0\n"
+        f'case "$*" in '
+        f'*"config --format json"*) printf \'%s\\n\' \'{cfg_json}\'; exit 0 ;; '
+        '*"ps -a --services"*) printf \'postgres-age\\ngovernance-mcp\\n\'; exit 0 ;; '
+        '*"ps --status running --services"*) printf \'postgres-age\\n\'; exit 0 ;; '
+        '*"ps -a -q postgres-age"*) printf \'cid-pg\\n\'; exit 0 ;; '
+        f'"inspect --format"*Mounts*) printf \'%s\\n\' \'{actual_mounts_json}\'; exit 0 ;; '
+        '"volume inspect"*) '
+        '  case "$*" in *vol-new-age*) printf \'vol-new-age|2026-12-28T00:00:00Z\\n\'; exit 0 ;; '
+        '  *) echo "Error: no such volume" >&2; exit 1 ;; esac ;; '
+        '*"SELECT COALESCE(MAX(version), 0)"*) echo 89; exit 0 ;; '
+        '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
+        '*"pg_db_role_setting"*) echo f; exit 0 ;; '
+        "esac\nexit 0\n"
+    )
+    docker_bin.chmod(0o755)
+    (repo / "scripts" / "dev").mkdir(parents=True, exist_ok=True)
+    (repo / "scripts" / "dev" / "apply_migrations.py").write_text("print('No pending migrations')\n")
+    env.pop("UNITARES_AGE_VOLUME_VERIFIED", None)
+    marker = tmp_path / "state" / "no-age-verified" / f"{proj}.stamp"
+
+    # 1) `unitares start` refuses and does NOT stamp `vol-new-age`.
+    start_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert start_res.returncode == 1
+    assert "differ from the existing container's actual mount(s)" in start_res.stderr
+    assert " up " not in log.read_text()
+    assert not marker.exists()
+
+    # 2) `unitares update --to v1.0.0 --yes` also refuses before swapping and does NOT stamp.
+    log.unlink(missing_ok=True)
+    upd_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "update", "--to", "v1.0.0", "--yes"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert upd_res.returncode == 1
+    assert "differ from the existing container's actual mount(s)" in upd_res.stderr
+    assert " up " not in log.read_text()
+    assert not marker.exists()

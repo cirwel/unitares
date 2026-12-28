@@ -302,9 +302,10 @@ async def _add_without_budget(self, discovery, *, must_be_new=False):
 async def test_local_search_incremental_refresh_picks_up_cross_process_inserts_and_edits(
     selected, monkeypatch
 ):
-    """Process A's KnowledgeGraphLocalSearch must incrementally refresh from
-    core.discovery_embeddings so newly inserted AND edited/re-embedded vectors
-    written by Process B are visible in semantic_search without restarting."""
+    """Process A's KnowledgeGraphLocalSearch must diff per-ID (discovery_id,
+    updated_at) metadata so newly inserted, edited, out-of-order
+    (d1@T0 -> d2@T2 -> d1@T1), backfilled, and deleted vectors from Process B
+    are synchronized without transferring unchanged vectors or restarting."""
     from contextlib import asynccontextmanager
     from datetime import datetime, timedelta, timezone
 
@@ -338,28 +339,31 @@ async def test_local_search_incremental_refresh_picks_up_cross_process_inserts_a
         },
     }
     raise_on_refresh = False
+    vector_fetches: list[list[str]] = []
 
     class _SharedConn:
         async def fetch(self, sql, *args):
-            if raise_on_refresh and "updated_at >= $2" in sql:
+            if raise_on_refresh and "SELECT discovery_id, updated_at" in sql:
                 raise RuntimeError("transient connection hiccup")
             model_name = args[0]
-            if len(args) == 1:
+            if "SELECT discovery_id, updated_at" in sql and "embedding" not in sql:
                 return [
-                    row for row in embeddings_table.values() if row["model_name"] == model_name
+                    {"discovery_id": row["discovery_id"], "updated_at": row["updated_at"]}
+                    for row in embeddings_table.values()
+                    if row["model_name"] == model_name
                 ]
-            since, missing_ids = args[1], set(args[2] or [])
-            out = []
-            for row in embeddings_table.values():
-                if row["model_name"] != model_name:
-                    continue
-                if (
-                    since is None
-                    or row["updated_at"] >= since
-                    or row["discovery_id"] in missing_ids
-                ):
-                    out.append(row)
-            return out
+            if "discovery_id = ANY($2::text[])" in sql:
+                wanted = list(args[1])
+                vector_fetches.append(sorted(wanted))
+                wanted_set = set(wanted)
+                return [
+                    row
+                    for row in embeddings_table.values()
+                    if row["model_name"] == model_name and row["discovery_id"] in wanted_set
+                ]
+            return [
+                row for row in embeddings_table.values() if row["model_name"] == model_name
+            ]
 
     class _SharedDb:
         @asynccontextmanager
@@ -375,7 +379,7 @@ async def test_local_search_incremental_refresh_picks_up_cross_process_inserts_a
     graph_a = local.KnowledgeGraphLocalSearch()
     graph_a._db = _SharedDb()
     await graph_a._read_stored()
-    assert graph_a._last_vector_sync_at == t0
+    assert graph_a._vector_revisions == {"d1": t0}
 
     async def search_summaries(query: str) -> list[str]:
         res = await graph_a.semantic_search(
@@ -383,10 +387,11 @@ async def test_local_search_incremental_refresh_picks_up_cross_process_inserts_a
         )
         return [node.summary for node, _ in res]
 
+    # Steady state: nothing changed -> zero vector fetches!
     assert await search_summaries("signed out") == ["Login cookies vanish"]
-    assert await search_summaries("connection refused") == []
+    assert vector_fetches == []
 
-    # Process B inserts a new discovery + vector (d2 at t1).
+    # Out-of-order sequence: d2@T2 finishes embedding FIRST (higher revision T2).
     discoveries["d2"] = {
         "id": "d2",
         "agent_id": "b",
@@ -396,30 +401,33 @@ async def test_local_search_incremental_refresh_picks_up_cross_process_inserts_a
         "status": "open",
         "severity": "low",
         "tags": [],
-        "timestamp": t1.isoformat(),
+        "timestamp": t2.isoformat(),
     }
     embeddings_table["d2"] = {
         "discovery_id": "d2",
         "embedding": model.encode("Database pool exhausted\n").tolist(),
         "model_name": local_embedding_model.VECTOR_LABEL,
-        "updated_at": t1,
+        "updated_at": t2,
     }
     assert await search_summaries("connection refused") == ["Database pool exhausted"]
-    assert graph_a._last_vector_sync_at == t1
+    assert vector_fetches == [["d2"]]
+    assert graph_a._vector_revisions == {"d1": t0, "d2": t2}
 
-    # Process B edits & re-embeds existing discovery d1 from login -> clock (at t2).
+    # Now d1's earlier edit at T1 (T1 < T2!) finishes embedding and lands in DB.
+    # A high-water cursor at T2 would miss d1 forever; per-ID revision diff catches it!
     discoveries["d1"]["summary"] = "Daylight clock skew"
     embeddings_table["d1"] = {
         "discovery_id": "d1",
         "embedding": model.encode("Daylight clock skew\n").tolist(),
         "model_name": local_embedding_model.VECTOR_LABEL,
-        "updated_at": t2,
+        "updated_at": t1,
     }
     assert await search_summaries("clock") == ["Daylight clock skew"]
     assert await search_summaries("signed out") == []
-    assert graph_a._last_vector_sync_at == t2
+    assert vector_fetches == [["d2"], ["d1"]]
+    assert graph_a._vector_revisions == {"d1": t1, "d2": t2}
 
-    # Process B backfills an older discovery d0 whose revision t_old < _last_vector_sync_at.
+    # Process B backfills an older discovery d0 whose revision t_old < t1 < t2.
     discoveries["d0"] = {
         "id": "d0",
         "agent_id": "b",
@@ -438,6 +446,12 @@ async def test_local_search_incremental_refresh_picks_up_cross_process_inserts_a
         "updated_at": t_old,
     }
     assert await search_summaries("signed out") == ["Login cookie expired"]
+    assert vector_fetches == [["d2"], ["d1"], ["d0"]]
+
+    # Deletion in PostgreSQL evicts stale vectors from Process A's in-memory cache.
+    del embeddings_table["d0"]
+    assert await search_summaries("signed out") == []
+    assert "d0" not in graph_a._vectors and "d0" not in graph_a._vector_revisions
 
     # DB refresh failure is non-fatal and falls back to cached vectors.
     raise_on_refresh = True

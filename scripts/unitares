@@ -1130,7 +1130,9 @@ cmd_start() {
     local has_age="" has_age_preload=""
     if has_age=$(_db_has_age_extension) && [ "$has_age" = "f" ] \
         && has_age_preload=$(_db_has_age_preload) && [ "$has_age_preload" = "f" ]; then
-        _mark_age_free
+        if _container_postgres_mounts_match_config; then
+            _mark_age_free
+        fi
     elif [ "$has_age" = "t" ] || [ "$has_age_preload" = "t" ]; then
         _clear_age_free_marker
     fi
@@ -1622,6 +1624,95 @@ _guard_absent_postgres_volume() {
     return 1
 }
 
+_container_postgres_mounts_match_config() {
+    # Verify that the existing postgres-age container's actual /var/lib/postgresql*
+    # mounts match the named volume(s) and bind mount(s) configured by
+    # `_compose config --format json`. Returns:
+    #   0 — actual container mounts match configured Compose mounts
+    #   1 — configured mounts differ from the running container's mounts
+    #   2 — container, mount, or Compose config inspection failed (fail closed)
+    local meta cid mounts_json rc=0
+    meta=$(_compose_postgres_meta) || return 2
+    cid=$(_compose ps -a -q postgres-age 2>/dev/null | head -n 1 | tr -d '[:space:]') || return 2
+    [ -n "$cid" ] || return 2
+    mounts_json=$(docker inspect --format '{{json .Mounts}}' "$cid" 2>/dev/null) || return 2
+    [ -n "$mounts_json" ] || return 2
+    printf '%s' "$mounts_json" | UNITARES_COMPOSE_META="$meta" python3 -c '
+import json, os, sys
+try:
+    mounts = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(mounts, list):
+    sys.exit(2)
+cfg_set = set()
+for line in (os.environ.get("UNITARES_COMPOSE_META") or "").splitlines():
+    if line.startswith("volume="):
+        v = line[len("volume="):].strip()
+        if v:
+            cfg_set.add(("volume", v))
+    elif line.startswith("bind="):
+        b = line[len("bind="):].strip()
+        if b:
+            cfg_set.add(("bind", os.path.realpath(b)))
+
+def is_pg_data_dest(dest: str) -> bool:
+    d = dest.rstrip("/") or "/"
+    return d == "/var/lib/postgresql" or d.startswith("/var/lib/postgresql/")
+
+actual_set = set()
+for m in mounts:
+    if not isinstance(m, dict):
+        continue
+    dest = str(m.get("Destination") or m.get("Target") or "").strip()
+    if not is_pg_data_dest(dest):
+        continue
+    mtype = str(m.get("Type") or "").strip().lower()
+    if mtype == "volume":
+        name = str(m.get("Name") or "").strip()
+        if name:
+            actual_set.add(("volume", name))
+    elif mtype == "bind":
+        src = str(m.get("Source") or "").strip()
+        if src:
+            actual_set.add(("bind", os.path.realpath(src)))
+
+sys.exit(0 if actual_set == cfg_set else 1)
+' || rc=$?
+    return "$rc"
+}
+
+_verify_existing_container_mounts_for_swap() {
+    # Ensure probing the existing postgres-age container actually verified the
+    # configured target mount(s) before stamping or recreating the container.
+    # Stamps AGE-free ONLY when mounts match; on mismatch, fails closed unless
+    # the configured target mount(s) are fresh, already stamped, or explicitly
+    # verified via UNITARES_AGE_VOLUME_VERIFIED=1.
+    local mount_rc=0 target_vol_rc=0
+    _container_postgres_mounts_match_config || mount_rc=$?
+    if [ "$mount_rc" -eq 0 ]; then
+        _mark_age_free
+        return 0
+    fi
+    if [ "$mount_rc" -eq 1 ]; then
+        _has_existing_postgres_volume || target_vol_rc=$?
+        if [ "$target_vol_rc" -eq 1 ]; then
+            return 0
+        fi
+        if [ "$target_vol_rc" -eq 0 ] && { _is_age_free_marked || [ "${UNITARES_AGE_VOLUME_VERIFIED:-0}" = "1" ]; }; then
+            return 0
+        fi
+        MIGRATION_AGE_SWAP_BLOCKED=1
+        echo "error: configured Compose postgres-age mount(s) differ from the existing container's actual mount(s), and the target volume/directory already exists without an AGE-free verification stamp." >&2
+        echo "       Refusing to stamp or recreate postgres-age over an unexamined existing data store (probing the running container did not verify the target mount)." >&2
+        echo "       Verify or migrate the target mount first, or set UNITARES_AGE_VOLUME_VERIFIED=1 if Apache AGE has already been dropped from it." >&2
+        return 1
+    fi
+    MIGRATION_AGE_SWAP_BLOCKED=1
+    echo "error: could not verify that the existing postgres-age container's mounts match the configured Compose mounts; refusing to stamp or recreate postgres-age." >&2
+    return 1
+}
+
 _guard_postgres_age_before_up() {
     # Guard `unitares start` (which does not run migrations) against recreating
     # an existing postgres-age container or mounting an unverified existing
@@ -1670,7 +1761,7 @@ _guard_postgres_age_before_up() {
             echo "       Run 'unitares update' first to back up the database, apply migration 089 while age.so is still present, and clear Apache AGE before running 'unitares start'." >&2
             return 1
         fi
-        _mark_age_free
+        _verify_existing_container_mounts_for_swap || return 1
         return 0
     fi
     _guard_absent_postgres_volume "$context" "$target"
@@ -1700,7 +1791,7 @@ _db_has_age_preload() {
     # triggering Query 2 to catch un-restarted ALTER SYSTEM / postgresql.conf
     # entries without raising permission errors on non-superuser roles.
     local out sql file_sql
-    sql="SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles rl ON rl.oid = s.setrole CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE (s.setdatabase = 0 OR d.datname = current_database()) AND (s.setrole = 0 OR rl.rolname = current_user) AND cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM pg_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) THEN 't' WHEN has_table_privilege('pg_catalog.pg_file_settings', 'SELECT') THEN 'c' ELSE 'f' END"
+    sql="SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles rl ON rl.oid = s.setrole CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE (s.setdatabase = 0 OR d.datname = current_database()) AND (s.setrole = 0 OR rl.rolname = current_user) AND cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM pg_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND source <> 'command line' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) THEN 't' WHEN has_table_privilege('pg_catalog.pg_file_settings', 'SELECT') THEN 'c' ELSE 'f' END"
     out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc "$sql" 2>/dev/null) || return $?
     out=$(printf '%s' "$out" | tr -d '[:space:]')
     case "$out" in
@@ -1856,11 +1947,16 @@ _migrate_quiesced() {
         echo "       If 'age' was configured server-wide, also run ALTER SYSTEM RESET session_preload_libraries; ALTER SYSTEM RESET shared_preload_libraries; SELECT pg_reload_conf(); (and restart postgres-age if shared_preload_libraries was set, or remove it from postgresql.conf)." >&2
         return 1
     fi
-    MIGRATION_AGE_SWAP_BLOCKED=0
-    _mark_age_free
     if [ "$pg_preexisting" = "1" ]; then
+        _verify_existing_container_mounts_for_swap || return 1
+        MIGRATION_AGE_SWAP_BLOCKED=0
         echo "… Updating the database container"
         _compose up -d --build --wait postgres-age >/dev/null || { echo "error: the database did not start; see: unitares logs postgres-age" >&2; return 1; }
+    else
+        MIGRATION_AGE_SWAP_BLOCKED=0
+        if _container_postgres_mounts_match_config; then
+            _mark_age_free
+        fi
     fi
     return 0
 }

@@ -47,6 +47,13 @@ def _decode_vector(raw: Any) -> Optional[np.ndarray]:
     return vec if vec.size > 0 else None
 
 
+def _row_updated_at(row: Any) -> Optional[datetime]:
+    """Read ``updated_at`` from an asyncpg Record or dict safely."""
+    if isinstance(row, dict):
+        return row.get("updated_at")
+    return row["updated_at"] if "updated_at" in row.keys() else None
+
+
 class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
     """The unified PostgreSQL backend using pure-NumPy in-memory vectors."""
 
@@ -57,7 +64,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
     def __init__(self) -> None:
         super().__init__()
         self._vectors: Dict[str, np.ndarray] = {}
-        self._last_vector_sync_at: Optional[datetime] = None
+        self._vector_revisions: Dict[str, Optional[datetime]] = {}
         self._missed: set[str] = set()  # Findings whose last refresh failed.
         self._catching_up = False
         self._column_is_vector: Optional[bool] = None
@@ -125,60 +132,62 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                 f"SELECT discovery_id, embedding, updated_at FROM {TABLE} WHERE model_name = $1",
                 local_embedding_model.VECTOR_LABEL,
             )
-        max_ts = self._last_vector_sync_at
         for row in rows:
             vec = _decode_vector(row["embedding"])
             if vec is not None:
-                self._vectors.setdefault(row["discovery_id"], vec)
-            ts = row.get("updated_at") if isinstance(row, dict) else (
-                row["updated_at"] if "updated_at" in row.keys() else None
-            )
-            if ts is not None and (max_ts is None or ts > max_ts):
-                max_ts = ts
-        self._last_vector_sync_at = max_ts
+                did = row["discovery_id"]
+                if did not in self._vectors:
+                    self._vectors[did] = vec
+                    self._vector_revisions[did] = _row_updated_at(row)
 
-    async def _refresh_vectors_from_db(
-        self, missing_ids: Optional[List[str]] = None
-    ) -> None:
-        """Incrementally pull vectors added or updated by other processes.
+    async def _refresh_vectors_from_db(self) -> None:
+        """Diff per-ID ``(discovery_id, updated_at)`` metadata and fetch changed vectors.
 
-        Uses ``updated_at >= $2`` (inclusive boundary with idempotent dict
-        overwrite so same-microsecond writes are never missed) plus explicit
-        ``missing_ids`` (so backfills of older discoveries whose revision
-        predates ``_last_vector_sync_at`` are also picked up). Strictly
-        non-fatal: any DB error falls back to the cached ``self._vectors``.
+        Step 1 reads only lightweight ``(discovery_id, updated_at)`` pairs (zero
+        vector payload transferred when nothing changed), drops IDs deleted from
+        PostgreSQL, and identifies any missing or revision-changed IDs (immune
+        to out-of-order embedding completion across processes). Step 2 fetches
+        embeddings only for those stale/missing IDs. Strictly non-fatal: any DB
+        error falls back to cached ``self._vectors``.
         """
         try:
             db = await self._get_db()
-            sync_at = getattr(self, "_last_vector_sync_at", None)
-            missing_param = list(missing_ids) if missing_ids else None
             async with db.acquire() as conn:
-                rows = await conn.fetch(
+                meta_rows = await conn.fetch(
+                    f"SELECT discovery_id, updated_at FROM {TABLE} WHERE model_name = $1",
+                    local_embedding_model.VECTOR_LABEL,
+                )
+                db_revs: Dict[str, Optional[datetime]] = {
+                    row["discovery_id"]: _row_updated_at(row)
+                    for row in meta_rows
+                }
+                stale_ids = [
+                    did
+                    for did, rev in db_revs.items()
+                    if did not in self._vectors
+                    or self._vector_revisions.get(did) != rev
+                ]
+                for did in [k for k in list(self._vectors) if k not in db_revs]:
+                    self._vectors.pop(did, None)
+                    self._vector_revisions.pop(did, None)
+                if not stale_ids:
+                    return
+                vec_rows = await conn.fetch(
                     f"""
                     SELECT discovery_id, embedding, updated_at
                     FROM {TABLE}
                     WHERE model_name = $1
-                      AND (
-                        $2::timestamptz IS NULL
-                        OR updated_at >= $2
-                        OR ($3::text[] IS NOT NULL AND discovery_id = ANY($3::text[]))
-                      )
+                      AND discovery_id = ANY($2::text[])
                     """,
                     local_embedding_model.VECTOR_LABEL,
-                    sync_at,
-                    missing_param,
+                    stale_ids,
                 )
-            max_ts = sync_at
-            for row in rows:
+            for row in vec_rows:
                 vec = _decode_vector(row["embedding"])
                 if vec is not None:
-                    self._vectors[row["discovery_id"]] = vec
-                ts = row.get("updated_at") if isinstance(row, dict) else (
-                    row["updated_at"] if "updated_at" in row.keys() else None
-                )
-                if ts is not None and (max_ts is None or ts > max_ts):
-                    max_ts = ts
-            self._last_vector_sync_at = max_ts
+                    did = row["discovery_id"]
+                    self._vectors[did] = vec
+                    self._vector_revisions[did] = _row_updated_at(row)
         except Exception as exc:  # noqa: BLE001 - search falls back to cached vectors
             logger.debug("Incremental vector refresh failed; using cached vectors: %s", exc)
 
@@ -244,6 +253,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                         row["revision"],
                     )
             self._vectors[discovery_id] = vector
+            self._vector_revisions[discovery_id] = row["revision"]
             self._missed.discard(discovery_id)
         except Exception as exc:  # noqa: BLE001 - the saved finding stands
             logger.warning("No vector for %s (%s) yet: %s", discovery_id, op, exc)
@@ -291,8 +301,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         )
         if not allowed:
             return []
-        missing_allowed = [did for did in allowed if did not in self._vectors]
-        await self._refresh_vectors_from_db(missing_ids=missing_allowed or None)
+        await self._refresh_vectors_from_db()
         ids = [found for found in list(self._vectors) if found in allowed]
         if not ids:
             return []
