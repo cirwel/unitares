@@ -22,6 +22,7 @@ jobs:
   label:
     if: >-
       github.event.pull_request.state == 'open' &&
+      (github.event.action != 'edited' || github.event.changes.body != null) &&
       !contains(github.event.pull_request.labels.*.name, 'agent-via-operator-login') &&
       github.event.pull_request.user.login == github.repository_owner &&
       (startsWith(github.event.pull_request.head.ref, 'claude/') ||

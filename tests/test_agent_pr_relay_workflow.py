@@ -65,6 +65,7 @@ def test_both_workflows_cover_all_hosted_agent_prefixes_and_body_markers() -> No
 
     for name, expr in (("agent-pr-relay.yml", relay_if), ("operator-login-agent-pr.yml", label_if)):
         assert "github.event.pull_request.state == 'open'" in expr, name
+        assert "(github.event.action != 'edited' || github.event.changes.body != null)" in expr, name
         assert "github.event.pull_request.user.login == github.repository_owner" in expr, name
         for prefix in REQUIRED_PREFIXES:
             assert f"startsWith(github.event.pull_request.head.ref, '{prefix}')" in expr, (

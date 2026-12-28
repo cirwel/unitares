@@ -36,6 +36,7 @@ jobs:
   relay:
     if: >-
       github.event.pull_request.state == 'open' &&
+      (github.event.action != 'edited' || github.event.changes.body != null) &&
       github.event.pull_request.user.login == github.repository_owner &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       (startsWith(github.event.pull_request.head.ref, 'claude/') ||
@@ -87,7 +88,7 @@ jobs:
             $pr[0] as $p
             | {title: $p.title, head: $p.head.ref, base: $p.base.ref,
                draft: $p.draft, maintainer_can_modify: true,
-               body: ("> Relayed from #" + $n + ". The hosted session that owns this branch pushed it through the operator login, which is the only GitHub credential hosted sessions have (#2874). The relay App opened this PR so the operator account is not its author.\n\n" + ($p.body // ""))}
+               body: ("> Relayed from #" + $n + ". The agent session that owns this branch opened it through the operator login rather than the App runner (#2874). The relay App reopened this PR so the operator account is not its author.\n\n" + ($p.body // ""))}
           ' > "$RUNNER_TEMP/new.json"
 
           # One open PR per head and base: the original closes first, and
