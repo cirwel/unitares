@@ -192,6 +192,46 @@ async def _cache_session(
         except Exception as e:
             logger.debug(f"_bind_fingerprints update failed: {e}")
 
+    # Rolling-upgrade S21-a guard: when mint_guard=True and optional Redis is
+    # enabled, verify Redis does not already hold a live binding for a different
+    # agent BEFORE writing PostgreSQL. Otherwise an empty PG slot during
+    # cutover would accept the ghost while Redis rejected it, and subsequent
+    # PG-first reads would displace the live Redis-only owner.
+    if mint_guard and _redis_enabled():
+        session_cache = _get_redis()
+        redis_preblocked = False
+        try:
+            redis_preblocked = await asyncio.wait_for(
+                _check_redis_mint_guard(session_cache, session_key, agent_uuid),
+                timeout=_REDIS_WRITE_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            redis_preblocked = _nx_fail_closed_enabled()
+            logger.warning(
+                "[S21A_REDIS_GUARD_READ_FAILED] redis pre-PG guard timed out after %ss; "
+                "fail_closed=%s",
+                _REDIS_WRITE_TIMEOUT,
+                redis_preblocked,
+            )
+        except Exception as e:
+            redis_preblocked = _nx_fail_closed_enabled()
+            logger.warning(
+                "[S21A_REDIS_GUARD_READ_FAILED] redis pre-PG guard failed; "
+                "fail_closed=%s error=%s",
+                redis_preblocked,
+                e,
+            )
+        if redis_preblocked:
+            try:
+                from .shared import _session_identities
+                if had_prior_in_memory:
+                    _session_identities[session_key] = prior_in_memory_binding
+                else:
+                    _session_identities.pop(session_key, None)
+            except Exception:
+                pass
+            return
+
     # PostgreSQL primary binding write (core.session_bindings) when
     # session_mirror_shadow_enabled() is True (default ON). Runs BEFORE optional
     # Redis caching so S21-a mint_guard collisions detected in PostgreSQL refuse
@@ -526,6 +566,27 @@ async def _cache_session_redis_write(
         if mint_guard and await _session_cache_blocks_overwrite(session_cache, session_key, agent_uuid):
             return
         await session_cache.bind(session_key, agent_uuid)
+
+
+async def _check_redis_mint_guard(
+    session_cache,
+    session_key: str,
+    agent_uuid: str,
+) -> bool:
+    """Pre-PG S21-a check: return True if legacy Redis already holds a live
+    binding for ``session_key`` belonging to a *different* agent_uuid."""
+    from src.cache.redis_client import get_redis
+
+    raw_redis = await get_redis()
+    if raw_redis is not None:
+        return await _redis_slot_blocks_overwrite(
+            raw_redis, f"session:{session_key}", agent_uuid
+        )
+    if session_cache is not None:
+        return await _session_cache_blocks_overwrite(
+            session_cache, session_key, agent_uuid
+        )
+    return False
 
 
 async def _redis_slot_blocks_overwrite(redis, redis_slot: str, agent_uuid: str) -> bool:

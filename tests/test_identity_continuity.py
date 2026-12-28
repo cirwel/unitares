@@ -97,3 +97,18 @@ async def test_probe_identity_continuity_status_degrades_on_rollback_when_redis_
     assert status["mode"] == "degraded-local"
     assert status["redis_present"] is False
     assert status["configured_but_unavailable"] is True
+
+
+def test_identity_continuity_warns_when_apply_enabled_without_shadow(monkeypatch):
+    from src.services.identity_continuity import get_identity_continuity_status
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "0")
+    with patch("src.cache.is_redis_available", return_value=False):
+        status = get_identity_continuity_status()
+
+    assert status["mode"] == "degraded-postgres"
+    assert status["status"] == "warning"
+    assert status["session_binding_source_of_truth"] == "in-memory"
+    assert status["degraded_capabilities"]
+    assert "UNITARES_SESSION_MIRROR_SHADOW" in status["warning"]

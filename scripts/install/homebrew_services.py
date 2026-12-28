@@ -143,7 +143,10 @@ class Homebrew:
             config = read_config(self.config)
         redis_url = (config.get('REDIS_URL') or '').strip()
         redis_enabled_raw = (config.get('REDIS_ENABLED') or '').strip().lower()
-        self.redis_configured = bool(redis_url) and redis_enabled_raw not in ('0', 'false', 'no', 'off')
+        if redis_enabled_raw:
+            self.redis_configured = redis_enabled_raw not in ('0', 'false', 'no', 'off')
+        else:
+            self.redis_configured = bool(redis_url)
         self.check_installation()
         required = ('DB_POSTGRES_URL', 'UNITARES_LEASE_PLANE_DATABASE_URL', 'LEASE_PLANE_BEARER_TOKEN')
         if any(not config.get(key) for key in required):
@@ -156,7 +159,7 @@ class Homebrew:
         if any(marker in config['LEASE_PLANE_BEARER_TOKEN'].lower() for marker in ('replace-before', 'change-me', 'changeme')):
             raise Refusal('Replace the template lease bearer before starting.')
         if self.redis_configured:
-            local_url(redis_url, ('redis',), 6379)
+            local_url(redis_url or 'redis://127.0.0.1:6379/0', ('redis',), 6379)
         local_url(config.get('UNITARES_GOVERNANCE_URL', 'http://127.0.0.1:8767'), ('http',), 8767)
         try:
             lease_port = int(config.get('UNITARES_LEASE_PLANE_HTTP_PORT', '8788'))

@@ -24,6 +24,13 @@ from pathlib import Path
 state = Path({str(state_dir)!r})
 args = sys.argv[1:]
 
+if args[0] == "inspect":
+    running_mode = os.environ.get("FAKE_REDIS_RUNNING", "true")
+    if running_mode == "missing":
+        sys.exit(1)
+    print(running_mode)
+    sys.exit(0)
+
 if args[0] == "exec":
     idx = 1
     while idx < len(args) and args[idx].startswith("-"):
@@ -473,3 +480,66 @@ def test_backup_compose_rejects_failing_sync_cmd_in_plaintext_mode(tmp_path: Pat
     backup_dir = tmp_path / "backups"
     assert list(backup_dir.glob("governance_*.sql.gz")) == []
     assert _run_health(backup_dir).returncode != 0
+
+
+def test_backup_compose_skips_optional_redis_when_container_absent_or_stopped(tmp_path: Path):
+    """When Redis is not deployed (default opt-in compose stack), backup_compose.sh
+    must skip Redis cleanly and still emit a verified PG + data backup + 2-entry manifest."""
+    for mode in ("missing", "false"):
+        sub = tmp_path / f"no_redis_{mode}"
+        sub.mkdir()
+        res = _run_backup(sub, {"FAKE_REDIS_RUNNING": mode, "FAKE_REDIS_MODE": "err"})
+        assert res.returncode == 0, res.stderr
+
+        backup_dir = sub / "backups"
+        pg_files = list(backup_dir.glob("governance_*.sql.gz"))
+        redis_files = list(backup_dir.glob("redis_*.rdb"))
+        data_files = list(backup_dir.glob("governance_data_*.tar.gz"))
+        manifests = list(backup_dir.glob("manifest_*.sha256"))
+
+        assert len(pg_files) == 1
+        assert redis_files == []
+        assert len(data_files) == 1
+        assert len(manifests) == 1
+
+        manifest_lines = [line for line in manifests[0].read_text().splitlines() if line.strip()]
+        assert len(manifest_lines) == 2
+        assert all("redis_" not in line for line in manifest_lines)
+
+        status = json.loads((backup_dir / "last_backup_status.json").read_text())
+        assert status["status"] == "ok"
+        assert status["redis_file"] == ""
+        assert _run_health(backup_dir).returncode == 0
+
+    # Also verify age-encrypted mode skips optional Redis cleanly without failing encryption.
+    enc_sub = tmp_path / "no_redis_age"
+    enc_sub.mkdir()
+    fake_age = enc_sub / "fake-age"
+    fake_age.write_text(
+        """#!/usr/bin/env python3
+import pathlib, sys
+args = sys.argv[1:]
+out = pathlib.Path(args[args.index("-o") + 1])
+src = pathlib.Path(args[-1])
+out.write_bytes(b"AGE-ENCRYPTED:" + src.read_bytes())
+""",
+        encoding="utf-8",
+    )
+    fake_age.chmod(0o755)
+    pub = enc_sub / "backup.agekey.pub"
+    pub.write_text("age1examplepublicrecipientkey\n", encoding="utf-8")
+
+    enc_res = _run_backup(
+        enc_sub,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "AGE_BIN": str(fake_age),
+            "AGE_RECIPIENT_FILE": str(pub),
+        },
+    )
+    assert enc_res.returncode == 0, enc_res.stderr
+    enc_dir = enc_sub / "backups"
+    assert len(list(enc_dir.glob("governance_*.sql.gz.age"))) == 1
+    assert list(enc_dir.glob("redis_*")) == []
+    assert len(list(enc_dir.glob("governance_data_*.tar.gz.age"))) == 1
+    assert _run_health(enc_dir).returncode == 0

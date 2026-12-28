@@ -587,3 +587,22 @@ def test_start_succeeds_without_redis_configured_or_installed(manager, capsys):
         ('services', 'start', 'unitares'), ('ready', 'unitares'),
     ]
     assert 'Deep health: healthy' in capsys.readouterr().out
+
+
+def test_configure_honors_explicit_redis_enabled_without_redis_url(manager):
+    brew, _, _ = manager
+    config_only_enabled = '\n'.join(
+        line for line in CONFIG.splitlines() if not line.startswith('REDIS_URL=')
+    ) + '\nREDIS_ENABLED=1\n'
+    brew.config.write_text(config_only_enabled)
+    brew.configure()
+    assert brew.redis_configured is True
+    assert brew.active_services == native.SERVICES
+    assert brew.ports['redis'] == 6379
+
+    config_explicit_off = CONFIG + 'REDIS_ENABLED=0\n'
+    brew.config.write_text(config_explicit_off)
+    brew.configure()
+    assert brew.redis_configured is False
+    assert brew.active_services == native.REQUIRED_SERVICES
+    assert 'redis' not in brew.ports

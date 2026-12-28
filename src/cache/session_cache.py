@@ -10,6 +10,7 @@ Redis keys:
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
@@ -18,6 +19,78 @@ from .redis_client import get_redis
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
+
+
+def _pg_session_read_enabled() -> bool:
+    try:
+        from config.governance_config import session_mirror_apply_enabled
+
+        return bool(session_mirror_apply_enabled())
+    except Exception:
+        return True
+
+
+def _pg_session_write_enabled() -> bool:
+    try:
+        from config.governance_config import (
+            session_mirror_apply_enabled,
+            session_mirror_shadow_enabled,
+        )
+
+        return bool(session_mirror_shadow_enabled() or session_mirror_apply_enabled())
+    except Exception:
+        return True
+
+
+async def _pg_get_session_binding(session_id: str) -> Optional[Dict[str, Any]]:
+    """Read a live session binding from PostgreSQL core.session_bindings."""
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        get_fn = getattr(db, "get_session_binding", None)
+        if not callable(get_fn):
+            return None
+        res = get_fn(session_id)
+        row = await res if inspect.isawaitable(res) else res
+        if not isinstance(row, dict) or not row.get("agent_uuid"):
+            return None
+        bound_at = row.get("bound_at")
+        if hasattr(bound_at, "isoformat"):
+            bound_at = bound_at.isoformat()
+        payload: Dict[str, Any] = {
+            "agent_id": str(row["agent_uuid"]),
+            "bound_at": bound_at or "",
+        }
+        if row.get("display_agent_id"):
+            payload["display_agent_id"] = row["display_agent_id"]
+        if row.get("public_agent_id"):
+            payload["public_agent_id"] = row["public_agent_id"]
+        if row.get("bind_ip_ua"):
+            payload["bind_ip_ua"] = row["bind_ip_ua"]
+        if row.get("spawn_reason"):
+            payload["spawn_reason"] = row["spawn_reason"]
+        return payload
+    except Exception as e:
+        logger.debug(f"PostgreSQL session binding read skipped: {e}")
+        return None
+
+
+async def _pg_delete_session_binding(session_id: str) -> bool:
+    """Delete a session binding from PostgreSQL core.session_bindings."""
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        del_fn = getattr(db, "delete_session_binding", None)
+        if not callable(del_fn):
+            return False
+        res = del_fn(session_id)
+        deleted = await res if inspect.isawaitable(res) else res
+        return bool(deleted)
+    except Exception as e:
+        logger.debug(f"PostgreSQL session binding delete skipped: {e}")
+        return False
 
 # Key prefix for session bindings
 SESSION_PREFIX = "session:"
@@ -147,12 +220,21 @@ class SessionCache:
                 else:
                     # Key expired or deleted in Redis — evict stale fallback
                     _fallback_cache.pop(session_id, None)
+                    if _pg_session_read_enabled():
+                        pg_binding = await _pg_get_session_binding(session_id)
+                        if pg_binding is not None:
+                            return pg_binding
                     return None
             except Exception as e:
                 logger.warning(f"Redis get failed: {e}")
 
-        # Fallback to in-memory (only when Redis is unavailable, not when key is missing)
-        return _fallback_cache.get(session_id)
+        # Fallback to in-memory (when Redis is disabled/unavailable)
+        cached = _fallback_cache.get(session_id)
+        if cached is not None:
+            return cached
+        if _pg_session_read_enabled():
+            return await _pg_get_session_binding(session_id)
+        return None
 
     async def get_agent_id(self, session_id: str) -> Optional[str]:
         """
@@ -193,6 +275,11 @@ class SessionCache:
         if session_id in _fallback_cache:
             del _fallback_cache[session_id]
             removed = True
+
+        # Remove durable PostgreSQL binding when PG session mirror/primary is active
+        if _pg_session_write_enabled():
+            if await _pg_delete_session_binding(session_id):
+                removed = True
 
         return removed
 

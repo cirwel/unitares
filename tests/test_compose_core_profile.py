@@ -146,7 +146,15 @@ def test_default_compose_makes_redis_opt_in():
     assert "redis" not in default["governance-mcp"]["depends_on"]
     env = default["governance-mcp"]["environment"]
     assert env["REDIS_URL"] == "${REDIS_URL:-}"
-    assert env["REDIS_ENABLED"] == "${REDIS_ENABLED:-0}"
+    # Empty default keeps Redis off when REDIS_URL is unset while letting
+    # REDIS_URL-only opt-in (--profile redis) enable Redis automatically.
+    assert env["REDIS_ENABLED"] == "${REDIS_ENABLED:-}"
+
+
+def test_no_lease_plane_overlay_does_not_depend_on_profiled_redis():
+    overlay = _services(".github/minimal-core/no-lease-plane.yml")
+    depends = overlay["governance-mcp"]["depends_on"]
+    assert set(depends) == {"postgres-age"}
 
 
 def test_the_matrix_probe_measures_the_core_record():

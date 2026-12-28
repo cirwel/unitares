@@ -636,17 +636,23 @@ async def _keyed_redis_binding(session_key: str) -> tuple[Optional[str], Optiona
     return None, None
 
 
+class _KeyedBindFingerprintLookupError(RuntimeError):
+    """Raised when PostgreSQL bind-fingerprint lookup fails on a keyed session."""
+
+
 async def _keyed_bind_fingerprint(session_key: str, agent_uuid: str) -> Optional[str]:
     """The fingerprint recorded when this keyed id was bound to ``agent_uuid``.
 
     When ``session_mirror_apply_enabled()`` is True (default), checks PG
     ``core.session_bindings`` FIRST and falls back to Redis only on a clean PG
     miss when ``is_redis_enabled()`` is True (never on PG error/timeout).
+    A PG lookup exception raises ``_KeyedBindFingerprintLookupError`` so strict
+    fingerprint guards fail closed instead of treating an outage as an absent
+    fingerprint.
     When rollback ``UNITARES_SESSION_MIRROR_APPLY=0`` is set, preserves legacy
-    Redis-first lookup.
+    Redis-first lookup (gated on ``is_redis_enabled()``).
     """
     if _pg_session_primary_enabled():
-        pg_ok = True
         try:
             get_binding_fn = getattr(get_db(), "get_session_binding", None)
             if callable(get_binding_fn):
@@ -661,17 +667,18 @@ async def _keyed_bind_fingerprint(session_key: str, agent_uuid: str) -> Optional
                     if pg_fp:
                         return pg_fp
         except Exception as e:
-            pg_ok = False
-            logger.debug(f"[STABLE_SESSION] PG binding fingerprint read failed: {e}")
-        if pg_ok and _redis_enabled():
+            logger.warning(f"[STABLE_SESSION] PG binding fingerprint read failed: {e}")
+            raise _KeyedBindFingerprintLookupError(str(e)) from e
+        if _redis_enabled():
             bound_uuid, bound_fp = await _keyed_redis_binding(session_key)
             if bound_uuid == agent_uuid and bound_fp:
                 return bound_fp
         return None
 
-    bound_uuid, bound_fp = await _keyed_redis_binding(session_key)
-    if bound_uuid == agent_uuid and bound_fp:
-        return bound_fp
+    if _redis_enabled():
+        bound_uuid, bound_fp = await _keyed_redis_binding(session_key)
+        if bound_uuid == agent_uuid and bound_fp:
+            return bound_fp
     try:
         get_binding_fn = getattr(get_db(), "get_session_binding", None)
         if callable(get_binding_fn):
@@ -684,7 +691,8 @@ async def _keyed_bind_fingerprint(session_key: str, agent_uuid: str) -> Optional
             if isinstance(binding, dict) and str(binding.get("agent_uuid")) == agent_uuid:
                 return binding.get("bind_ip_ua")
     except Exception as e:
-        logger.debug(f"[STABLE_SESSION] binding fingerprint read failed: {e}")
+        logger.warning(f"[STABLE_SESSION] binding fingerprint read failed: {e}")
+        raise _KeyedBindFingerprintLookupError(str(e)) from e
     return None
 
 
@@ -1455,18 +1463,24 @@ async def resolve_session_identity(
         _kind = _csid_kind(session_key)
         if _kind == "legacy" and _legacy_refused(session_key):
             return _csid_refusal("legacy_session_id")
+        _keyed_degraded_from_redis = False
+        _keyed_degraded_fp: Optional[str] = None
         if _kind == "keyed":
             # Validated whether or not the caller resumes: a forged, ambiguous
             # or deleted id is refused, never quietly replaced by a fresh mint.
             try:
                 _keyed_uuid, _keyed_refusal = await _resolve_keyed(session_key)
             except Exception as e:
-                # Identity store unavailable. Degrade as PATH 1 does, to the
-                # Redis binding, but only for the agent the tag verifies for;
-                # the deletion check waits for the store to return.
+                # Identity store unavailable. Only when optional Redis is
+                # enabled may we degrade to the verified Redis binding; never
+                # consult Redis when disabled.
                 from .stable_session import verifies_for as _csid_verifies
 
-                _bound_uuid, _ = await _keyed_redis_binding(session_key)
+                _bound_uuid, _bound_fp = (
+                    await _keyed_redis_binding(session_key)
+                    if _redis_enabled()
+                    else (None, None)
+                )
                 if _bound_uuid and _csid_verifies(session_key, _bound_uuid):
                     logger.warning(
                         "[STABLE_SESSION] identity lookup failed (%s); resuming %s... "
@@ -1475,6 +1489,8 @@ async def resolve_session_identity(
                         _bound_uuid[:8],
                     )
                     _keyed_uuid, _keyed_refusal = _bound_uuid, None
+                    _keyed_degraded_from_redis = True
+                    _keyed_degraded_fp = _bound_fp
                 else:
                     logger.warning(
                         "[STABLE_SESSION] identity lookup failed (%s); no verified binding",
@@ -1503,16 +1519,37 @@ async def resolve_session_identity(
                 resume = False
                 resume_rejected_reason = "token_mismatch"
                 _keyed_uuid = None
-            elif await _fingerprint_hijack_check(
-                session_key,
-                await _keyed_bind_fingerprint(session_key, _keyed_uuid),
-                _keyed_uuid,
-                path_label="keyed_session",
-                source_label="keyed_session_fingerprint_mismatch",
-            ):
-                resume = False
-                resume_rejected_reason = "fingerprint_mismatch"
-                _keyed_uuid = None
+            else:
+                _keyed_fp: Optional[str] = _keyed_degraded_fp
+                if not _keyed_degraded_from_redis:
+                    try:
+                        _keyed_fp = await _keyed_bind_fingerprint(session_key, _keyed_uuid)
+                    except _KeyedBindFingerprintLookupError as _fp_err:
+                        from config.governance_config import session_fingerprint_check_mode
+
+                        if session_fingerprint_check_mode() == "strict":
+                            logger.warning(
+                                "[STABLE_SESSION] PG bind-fingerprint lookup failed under "
+                                "strict mode (%s); refusing keyed resume",
+                                _fp_err,
+                            )
+                            return _csid_refusal("lookup_unavailable")
+                        logger.warning(
+                            "[STABLE_SESSION] PG bind-fingerprint lookup failed (%s); "
+                            "continuing in non-strict mode",
+                            _fp_err,
+                        )
+                        _keyed_fp = None
+                if await _fingerprint_hijack_check(
+                    session_key,
+                    _keyed_fp,
+                    _keyed_uuid,
+                    path_label="keyed_session",
+                    source_label="keyed_session_fingerprint_mismatch",
+                ):
+                    resume = False
+                    resume_rejected_reason = "fingerprint_mismatch"
+                    _keyed_uuid = None
         if _kind == "keyed" and resume and _keyed_uuid:
             # Sliding TTL, as on a PATH 1 hit: the binding keeps its recorded
             # fingerprint, which the strict check above compares against.
@@ -1753,19 +1790,31 @@ async def resolve_session_identity(
                     resume = False
                     resume_rejected_reason = "token_mismatch"
 
-                if resume and session_key.startswith("oauth:"):
+                if resume:
                     _session_info = getattr(session, "client_info", None)
                     _session_fp = (
                         _session_info.get("bind_ip_ua")
                         if isinstance(_session_info, dict)
                         else None
                     )
-                    if _session_fp and await _fingerprint_hijack_check(
-                        session_key, _session_fp, agent_uuid,
-                        path_label="path2_pg_session",
-                    ):
-                        resume = False
-                        resume_rejected_reason = "fingerprint_mismatch"
+                    if session_key.startswith("oauth:"):
+                        if _session_fp and await _fingerprint_hijack_check(
+                            session_key, _session_fp, agent_uuid,
+                            path_label="path2_pg_session",
+                        ):
+                            resume = False
+                            resume_rejected_reason = "fingerprint_mismatch"
+                    elif session_key.startswith("agent-") and _csid_kind(session_key) != "keyed":
+                        # #802: UUID-derivable agent- prefix keys arriving via
+                        # PATH 2 (core.sessions without a core.session_bindings
+                        # row) must still pass the prefix fingerprint guard
+                        # before resuming or populating core.session_bindings.
+                        if await _fingerprint_hijack_check(
+                            session_key, _session_fp, agent_uuid,
+                            path_label="path2_pg_session",
+                        ):
+                            resume = False
+                            resume_rejected_reason = "fingerprint_mismatch"
 
                 if resume:
                     label = await _get_agent_label(agent_uuid)
@@ -1799,7 +1848,10 @@ async def resolve_session_identity(
 
             elif not pg_reachable:
                 # Fail closed on PG error/timeout — NEVER fall through to Redis
-                # or silent PATH 3 minting when PostgreSQL is unreachable.
+                # or silent PATH 3 / dispatch_auto_mint when PostgreSQL is
+                # unreachable. Return error="session_lookup_unavailable" (not
+                # "session_resolve_miss") so middleware never treats a DB outage
+                # as a miss or triggers pre-mint recovery / dispatch_auto_mint.
                 if not token_agent_uuid:
                     _audit_session_resolve_miss(
                         session_key=session_key,
@@ -1812,13 +1864,13 @@ async def resolve_session_identity(
                     )
                     return {
                         "resume_failed": True,
-                        "error": "session_resolve_miss",
+                        "error": "session_lookup_unavailable",
                         "session_key": session_key,
                         "reason": "pg_lookup_exception",
                         "message": (
                             f"PostgreSQL session lookup failed for "
-                            f"session_key={session_key[:20]}.... Pass "
-                            f"force_new=true to mint a fresh identity."
+                            f"session_key={session_key[:20]}.... Retry the call "
+                            f"once PostgreSQL is reachable."
                         ),
                     }
 
@@ -2116,6 +2168,29 @@ async def resolve_session_identity(
                         ):
                             resume = False
                             resume_rejected_reason = "fingerprint_mismatch"
+                    elif session_key.startswith("agent-") and _csid_kind(session_key) != "keyed":
+                        _session_info = getattr(session, "client_info", None)
+                        _session_fp = (
+                            _session_info.get("bind_ip_ua")
+                            if isinstance(_session_info, dict)
+                            else None
+                        )
+                        if not _session_fp:
+                            try:
+                                _pg_binding = await asyncio.wait_for(
+                                    db.get_session_binding(session_key),
+                                    timeout=_PG_READ_TIMEOUT,
+                                )
+                                if isinstance(_pg_binding, dict) and str(_pg_binding.get("agent_uuid")) == agent_uuid:
+                                    _session_fp = _pg_binding.get("bind_ip_ua")
+                            except Exception as _mb_err:
+                                logger.debug(f"[PATH2_PG_BINDING] prefix mirror lookup skipped: {_mb_err}")
+                        if await _fingerprint_hijack_check(
+                            session_key, _session_fp, agent_uuid,
+                            path_label="path2_pg_session",
+                        ):
+                            resume = False
+                            resume_rejected_reason = "fingerprint_mismatch"
 
                     if resume:
                         label = await _get_agent_label(agent_uuid)
@@ -2159,13 +2234,13 @@ async def resolve_session_identity(
                     )
                     return {
                         "resume_failed": True,
-                        "error": "session_resolve_miss",
+                        "error": "session_lookup_unavailable",
                         "session_key": session_key,
                         "reason": "pg_lookup_exception",
                         "message": (
                             f"PostgreSQL session lookup failed for "
-                            f"session_key={session_key[:20]}.... Pass "
-                            f"force_new=true to mint a fresh identity."
+                            f"session_key={session_key[:20]}.... Retry the call "
+                            f"once PostgreSQL is reachable."
                         ),
                     }
 

@@ -227,6 +227,13 @@ fail() {
     exit 1
 }
 
+redis_container_running() {
+    [ -n "$REDIS_CONTAINER" ] || return 1
+    local state
+    state=$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$REDIS_CONTAINER" 2>/dev/null || true)
+    [ "$state" = "true" ]
+}
+
 redis_cli() {
     if [ -n "${REDIS_PASSWORD:-}" ]; then
         "$DOCKER_BIN" exec -i -e "REDISCLI_AUTH=$REDIS_PASSWORD" "$REDIS_CONTAINER" redis-cli "$@"
@@ -554,8 +561,14 @@ log "Starting Compose backup ($TIMESTAMP)"
 if ! dump_postgres "$STAGE_PG"; then
     fail "PostgreSQL dump or verification failed"
 fi
-if ! dump_redis "$STAGE_REDIS"; then
-    fail "Redis BGSAVE or RDB verification failed"
+REDIS_CAPTURED=0
+if redis_container_running; then
+    if ! dump_redis "$STAGE_REDIS"; then
+        fail "Redis BGSAVE or RDB verification failed"
+    fi
+    REDIS_CAPTURED=1
+else
+    log "Redis container '${REDIS_CONTAINER:-<unset>}' is not running; skipping optional Redis snapshot"
 fi
 if ! dump_governance_data "$STAGE_DATA"; then
     fail "governance-data archive failed"
@@ -564,15 +577,23 @@ fi
 if ! STAGE_PG_OUT=$(encrypt_stage_artifact "$STAGE_PG"); then
     fail "age encryption failed for PostgreSQL dump"
 fi
-if ! STAGE_REDIS_OUT=$(encrypt_stage_artifact "$STAGE_REDIS"); then
-    fail "age encryption failed for Redis RDB"
+STAGE_REDIS_OUT=""
+if [ "$REDIS_CAPTURED" = "1" ]; then
+    if ! STAGE_REDIS_OUT=$(encrypt_stage_artifact "$STAGE_REDIS"); then
+        fail "age encryption failed for Redis RDB"
+    fi
 fi
 if ! STAGE_DATA_OUT=$(encrypt_stage_artifact "$STAGE_DATA"); then
     fail "age encryption failed for governance-data archive"
 fi
 
 STAGE_MANIFEST="$STAGE_DIR/manifest_${TIMESTAMP}.sha256"
-if ! write_manifest "$STAGE_MANIFEST" "$STAGE_PG_OUT" "$STAGE_REDIS_OUT" "$STAGE_DATA_OUT"; then
+MANIFEST_ITEMS=("$STAGE_PG_OUT")
+if [ -n "$STAGE_REDIS_OUT" ]; then
+    MANIFEST_ITEMS+=("$STAGE_REDIS_OUT")
+fi
+MANIFEST_ITEMS+=("$STAGE_DATA_OUT")
+if ! write_manifest "$STAGE_MANIFEST" "${MANIFEST_ITEMS[@]}"; then
     fail "SHA-256 manifest generation failed"
 fi
 
@@ -602,7 +623,10 @@ rmdir "$STAGE_DIR"
 STAGE_DIR=""
 
 PG_FINAL="$BACKUP_DIR/$(basename "$STAGE_PG_OUT")"
-REDIS_FINAL="$BACKUP_DIR/$(basename "$STAGE_REDIS_OUT")"
+REDIS_FINAL=""
+if [ -n "$STAGE_REDIS_OUT" ]; then
+    REDIS_FINAL="$BACKUP_DIR/$(basename "$STAGE_REDIS_OUT")"
+fi
 DATA_FINAL="$BACKUP_DIR/$(basename "$STAGE_DATA_OUT")"
 MANIFEST_FINAL="$BACKUP_DIR/$(basename "$STAGE_MANIFEST")"
 
@@ -611,7 +635,11 @@ printf '%s\n' "$TS_ISO" > "${LAST_SUCCESS_FILE}.tmp.$$"
 mv "${LAST_SUCCESS_FILE}.tmp.$$" "$LAST_SUCCESS_FILE"
 write_status_ok "$PG_FINAL" "$REDIS_FINAL" "$DATA_FINAL" "$MANIFEST_FINAL"
 COMPLETED_OK=1
-log "Backup complete + verified: $PG_FINAL, $REDIS_FINAL, $DATA_FINAL"
+if [ -n "$REDIS_FINAL" ]; then
+    log "Backup complete + verified: $PG_FINAL, $REDIS_FINAL, $DATA_FINAL"
+else
+    log "Backup complete + verified (Redis skipped/not running): $PG_FINAL, $DATA_FINAL"
+fi
 
 if [ "$BACKUP_KEEP_PLAINTEXT" = "0" ] && [ "$PURGE_PRIOR_PLAINTEXT" = "1" ]; then
     rm -f "$BACKUP_DIR"/governance_*.sql.gz \

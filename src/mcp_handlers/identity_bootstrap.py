@@ -354,6 +354,8 @@ def unbound_cause(resolve_result: dict | None) -> str:
     if resolve_result is None:
         return "no_resolution"
     error = resolve_result.get("error")
+    if error == "session_lookup_unavailable":
+        return "resolution_failed"
     if error == "session_resolve_miss":
         if resolve_result.get("reason") == "pg_lookup_exception":
             return "resolution_failed"
@@ -449,6 +451,11 @@ def hard_resume_refusal_options(resolve_result: dict) -> dict:
     hijack-guard rejection: the resolver's own message, which names the cause.
     """
     resolve_error = resolve_result.get("error") or "resume_failed"
+    if (
+        resolve_error == "session_lookup_unavailable"
+        or resolve_result.get("reason") == "pg_lookup_exception"
+    ):
+        return resolution_failed_refusal_options()
     options: dict = {
         "hint": resolve_result.get("message") or (
             f"Identity resume was refused ({resolve_error}). Nothing was written."
@@ -698,7 +705,11 @@ def strict_identity_refusal_payload(
     if identity_assurance is not None:
         payload["identity_assurance"] = dict(identity_assurance)
     if surface_context is not None:
-        payload["surface_context"] = dict(surface_context)
+        sc = dict(surface_context)
+        if sc.get("resume_rejected_reason") == "session_lookup_unavailable":
+            sc.setdefault("identity_resolution", "failed")
+            sc.setdefault("identity_resolution_failure", "pg_lookup_exception")
+        payload["surface_context"] = sc
     return payload
 
 

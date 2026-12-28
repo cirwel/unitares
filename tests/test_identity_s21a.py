@@ -242,7 +242,7 @@ class TestS21APath2FailClosed:
             )
 
         assert result.get("resume_failed") is True
-        assert result.get("error") == "session_resolve_miss"
+        assert result.get("error") == "session_lookup_unavailable"
         assert result.get("created") is not True
         log_miss.assert_called_once()
         assert log_miss.call_args.kwargs["session_key"] == "agent-pg-blip"

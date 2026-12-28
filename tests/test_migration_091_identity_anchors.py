@@ -128,7 +128,7 @@ async def test_pg_error_fails_closed_without_consulting_redis(monkeypatch):
         res = await resolve_session_identity("pg-error-no-redis", resume=True)
 
     assert res.get("resume_failed") is True
-    assert res.get("error") == "session_resolve_miss"
+    assert res.get("error") == "session_lookup_unavailable"
     assert res.get("reason") == "pg_lookup_exception"
     redis_cache.get.assert_not_awaited()
 
@@ -621,3 +621,286 @@ async def test_live_pg_e2e_session_pin_anchor_recovery_zero_redis_calls(monkeypa
             await conn.execute(
                 "DELETE FROM core.identity_anchors WHERE fingerprint = $1", base_fp
             )
+
+
+# =============================================================================
+# Council follow-up regressions (Findings #1-#5)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_keyed_bind_fingerprint_pg_error_fails_closed_without_redis(monkeypatch):
+    """Finding #1: PG error in _keyed_bind_fingerprint must NOT consult Redis or
+    return None silently under strict fingerprint enforcement."""
+    from src.mcp_handlers.identity import resolution, stable_session as ss
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "strict")
+    monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "council-test-secret-keyed")
+    ss.forget_verified()
+
+    victim = str(uuid.uuid4())
+    csid = ss.keyed_session_id(victim)
+    assert csid is not None
+
+    fake_db = MagicMock()
+    fake_db.get_session_binding = AsyncMock(side_effect=RuntimeError("pg timeout"))
+    fake_redis = MagicMock()
+    fake_redis.get = AsyncMock(return_value={"agent_id": victim, "bind_ip_ua": "1.2.3.4:abc"})
+
+    with patch.object(resolution, "get_db", return_value=fake_db), \
+         patch.object(resolution, "_get_redis", return_value=fake_redis):
+        with pytest.raises(resolution._KeyedBindFingerprintLookupError):
+            await resolution._keyed_bind_fingerprint(csid, victim)
+    fake_redis.get.assert_not_awaited()
+
+    with patch.object(ss, "resolve_keyed", AsyncMock(return_value=(victim, None))), \
+         patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+         patch.object(resolution, "get_db", return_value=fake_db), \
+         patch.object(resolution, "_get_redis", return_value=fake_redis):
+        res = await resolution.resolve_session_identity(csid, resume=True)
+
+    assert res.get("resume_failed") is True
+    assert res.get("reason") == "lookup_unavailable"
+    fake_redis.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_keyed_resolution_outage_skips_redis_when_disabled(monkeypatch):
+    """Finding #1: When REDIS_ENABLED=0 and _resolve_keyed raises, keyed
+    resolution must not invoke _keyed_redis_binding."""
+    from src.mcp_handlers.identity import resolution, stable_session as ss
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_CONTINUITY_TOKEN_SECRET", "council-test-secret-keyed")
+    ss.forget_verified()
+
+    victim = str(uuid.uuid4())
+    csid = ss.keyed_session_id(victim)
+    assert csid is not None
+
+    redis_binding_mock = AsyncMock(return_value=(victim, "1.2.3.4:abc"))
+    with patch.object(ss, "resolve_keyed", AsyncMock(side_effect=ConnectionError("pg down"))), \
+         patch.object(resolution, "_keyed_redis_binding", redis_binding_mock):
+        res = await resolution.resolve_session_identity(csid, resume=True)
+
+    assert res.get("resume_failed") is True
+    assert res.get("reason") == "lookup_unavailable"
+    redis_binding_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rolling_upgrade_if_absent_pin_does_not_displace_redis_only_driver(monkeypatch):
+    """Finding #2a: During rolling upgrade when Redis holds a pre-cutover driver
+    pin and PG is empty, set_onboard_pin(..., if_absent=True) must NOT write to PG."""
+    import json
+    from src.mcp_handlers.identity import session as session_mod
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    fp = "ua:rolling-driver-123"
+    redis_store = {
+        f"recent_onboard:{fp}": json.dumps({
+            "agent_uuid": "driver-uuid-1111",
+            "client_session_id": "agent-driver-1111",
+        }),
+    }
+
+    fake_raw_redis = MagicMock()
+    fake_raw_redis.get = AsyncMock(side_effect=lambda k: redis_store.get(k))
+    fake_raw_redis.set = AsyncMock(return_value=None)
+
+    fake_db = MagicMock()
+    fake_db.set_onboard_pin_pg = AsyncMock(return_value=True)
+
+    with patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_raw_redis)), \
+         patch("src.db.get_db", return_value=fake_db):
+        claimed = await session_mod.set_onboard_pin(
+            fp, "child-uuid-2222", "agent-child-2222", if_absent=True,
+        )
+
+    assert claimed is False
+    fake_db.set_onboard_pin_pg.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rolling_upgrade_mint_guard_does_not_displace_redis_only_binding(monkeypatch):
+    """Finding #2b: During rolling upgrade when Redis holds a pre-cutover session
+    binding for owner_A and PG is empty, _cache_session(..., mint_guard=True)
+    for ghost_B must abort BEFORE writing PostgreSQL."""
+    import json
+    from src.mcp_handlers.identity import persistence
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    sk = "agent-rolling-s21a-123"
+    owner_a = str(uuid.uuid4())
+    ghost_b = str(uuid.uuid4())
+    redis_store = {f"session:{sk}": json.dumps({"agent_id": owner_a})}
+
+    fake_raw_redis = MagicMock()
+    fake_raw_redis.get = AsyncMock(side_effect=lambda k: redis_store.get(k))
+    fake_raw_redis.setex = AsyncMock()
+
+    fake_db = MagicMock()
+    fake_db.upsert_session_binding = AsyncMock(return_value="inserted")
+    in_memory: dict = {}
+
+    with patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_raw_redis)), \
+         patch.object(persistence, "get_db", return_value=fake_db), \
+         patch("src.mcp_handlers.identity.shared._session_identities", in_memory):
+        await persistence._cache_session(
+            sk, ghost_b, display_agent_id="Ghost_20261228", mint_guard=True,
+        )
+
+    fake_db.upsert_session_binding.assert_not_awaited()
+    fake_raw_redis.setex.assert_not_awaited()
+    assert sk not in in_memory
+
+
+@pytest.mark.asyncio
+async def test_path2_pg_session_enforces_802_prefix_fingerprint_guard(monkeypatch):
+    """Finding #3: A non-OAuth agent- prefix key arriving via PATH 2 (core.sessions
+    without core.session_bindings) must still fail closed under #802 strict mode
+    and never call _cache_session."""
+    from types import SimpleNamespace
+    from src.mcp_handlers.context import SessionSignals
+    from src.mcp_handlers.identity import resolution
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "strict")
+
+    victim = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+    sk = f"agent-{victim[:12]}"
+    pg_session = SimpleNamespace(
+        agent_id=victim,
+        is_active=True,
+        expires_at=None,
+        client_info={},  # No bind_ip_ua recorded -> #802 strict must reject
+    )
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock(return_value=None)
+    fake_db.get_session_binding = AsyncMock(return_value=None)
+    fake_db.get_session = AsyncMock(return_value=pg_session)
+
+    cache_mock = AsyncMock()
+    captured = []
+    broadcaster = MagicMock()
+    broadcaster.broadcast_event = AsyncMock(side_effect=lambda **kw: captured.append(kw))
+
+    with patch.object(resolution, "get_db", return_value=fake_db), \
+         patch.object(resolution, "_cache_session", cache_mock), \
+         patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+         patch("src.mcp_handlers.context.get_session_signals", return_value=SessionSignals(ip_ua_fingerprint="10.0.0.2:evil")), \
+         patch("src.mcp_handlers.identity.handlers._broadcaster", return_value=broadcaster):
+        res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+
+    assert res.get("agent_uuid") != victim
+    assert res.get("resume_failed") is True
+    assert res.get("error") == "resume_rejected_hijack_guard"
+    assert res.get("reason") == "fingerprint_mismatch"
+    cache_mock.assert_not_awaited()
+    assert any(e.get("event_type") == "identity_hijack_suspected" for e in captured)
+
+
+@pytest.mark.asyncio
+async def test_pg_lookup_exception_does_not_trigger_dispatch_auto_mint_in_non_strict_mode(monkeypatch):
+    """Finding #4: Under non-strict mode, PG lookup failure must return
+    error='session_lookup_unavailable' and fail closed at identity_step without
+    calling recover_identity_before_mint or dispatch_auto_mint."""
+    import json
+    from src.mcp_handlers.context import SessionSignals, reset_session_signals, set_session_signals
+    from src.mcp_handlers.identity import resolution
+    from src.mcp_handlers.middleware import DispatchContext, resolve_identity
+
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock(return_value=None)
+    fake_db.get_session_binding = AsyncMock(side_effect=RuntimeError("pg down"))
+    fake_db.get_session = AsyncMock(side_effect=RuntimeError("pg down"))
+
+    recover_mock = AsyncMock(return_value=None)
+    real_resolve = resolution.resolve_session_identity
+    calls = []
+
+    async def _spy_resolve(*args, **kwargs):
+        calls.append(kwargs)
+        return await real_resolve(*args, **kwargs)
+
+    token = set_session_signals(SessionSignals(ip_ua_fingerprint="127.0.0.1:abc123", user_agent="test/1", transport="mcp"))
+    try:
+        with patch.object(resolution, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch.object(resolution, "recover_identity_before_mint", recover_mock), \
+             patch("src.mcp_handlers.identity.handlers.resolve_session_identity", side_effect=_spy_resolve), \
+             patch.object(resolution, "resolve_session_identity", side_effect=_spy_resolve), \
+             patch("src.mcp_handlers.identity.session.lookup_onboard_pin", AsyncMock(return_value=None)), \
+             patch("src.mcp_handlers.middleware.identity_step._load_binding_from_redis", AsyncMock(return_value=None)), \
+             patch("src.mcp_handlers.middleware.identity_step._transport_identity_cache", {}), \
+             patch("src.mcp_handlers.identity.operator.resolve_operator_identity", AsyncMock(return_value=None)):
+            result = await resolve_identity(
+                "sync_state",
+                {"client_session_id": "agent-123456789abc"},
+                DispatchContext(),
+            )
+    finally:
+        reset_session_signals(token)
+
+    # Hard refusal returned; NEVER attempted pre-mint recovery or dispatch_auto_mint!
+    assert isinstance(result, list)
+    payload = json.loads(result[0].text)
+    assert payload.get("refused") is True
+    assert payload["safe_options"][0]["action"] == "retry"
+    assert payload["surface_context"]["identity_resolution"] == "failed"
+    assert payload["surface_context"]["identity_resolution_failure"] == "pg_lookup_exception"
+    recover_mock.assert_not_awaited()
+    assert not any(c.get("spawn_reason") == "dispatch_auto_mint" for c in calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redis_enabled", ["0", "1"])
+async def test_forget_unpersisted_identity_deletes_pg_binding(monkeypatch, redis_enabled):
+    """Finding #5: _forget_unpersisted_identity must delete declined lazy
+    bindings from PostgreSQL core.session_bindings via SessionCache both when
+    Redis is disabled and when Redis is enabled."""
+    from src.cache.session_cache import SessionCache, _fallback_cache
+    from src.mcp_handlers.identity.handlers import _forget_unpersisted_identity
+
+    monkeypatch.setenv("REDIS_ENABLED", redis_enabled)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    _fallback_cache.clear()
+
+    agent_uuid = str(uuid.uuid4())
+    sk = f"agent-{agent_uuid[:12]}"
+    pg_bindings = {sk: {"agent_uuid": agent_uuid, "display_agent_id": "Declined_20261228"}}
+    redis_store = {}
+    if redis_enabled == "1":
+        import json
+        redis_store[f"session:{sk}"] = json.dumps({"agent_id": agent_uuid})
+
+    fake_raw_redis = None
+    if redis_enabled == "1":
+        fake_raw_redis = MagicMock()
+        fake_raw_redis.get = AsyncMock(side_effect=lambda k: redis_store.get(k))
+        fake_raw_redis.delete = AsyncMock(side_effect=lambda k: 1 if redis_store.pop(k, None) is not None else 0)
+
+    fake_db = MagicMock()
+    fake_db.get_session_binding = AsyncMock(side_effect=lambda k: pg_bindings.get(k))
+    fake_db.delete_session_binding = AsyncMock(side_effect=lambda k: pg_bindings.pop(k, None) is not None)
+
+    cache = SessionCache()
+    with patch("src.cache.get_session_cache", return_value=cache), \
+         patch("src.cache.session_cache.get_redis", AsyncMock(return_value=fake_raw_redis)), \
+         patch("src.db.get_db", return_value=fake_db):
+        await _forget_unpersisted_identity(agent_uuid, sk)
+
+    assert sk not in pg_bindings
+    assert fake_db.delete_session_binding.await_count >= 1
+    assert f"session:{sk}" not in redis_store
+    _fallback_cache.clear()

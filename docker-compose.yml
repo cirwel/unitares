@@ -199,11 +199,13 @@ services:
       DB_BACKEND: postgres
       DB_AGE_GRAPH: governance_graph
       UNITARES_TOOL_ADVERTISEMENT: ${UNITARES_TOOL_ADVERTISEMENT:-progressive}
-      # Redis is optional opt-in (--profile redis, e.g. REDIS_URL=redis://redis:6379/0
-      # and REDIS_ENABLED=1). Durable session bindings, onboard pins, identity
-      # anchors, OAuth state, and provider cooldowns live in PostgreSQL.
+      # Redis is optional opt-in (--profile redis, e.g. REDIS_URL=redis://redis:6379/0).
+      # Leaving REDIS_ENABLED empty disables Redis by default and lets REDIS_URL-only
+      # opt-in enable it automatically; explicit REDIS_ENABLED=0/1 overrides.
+      # Durable session bindings, onboard pins, identity anchors, OAuth state,
+      # and provider cooldowns live in PostgreSQL.
       REDIS_URL: ${REDIS_URL:-}
-      REDIS_ENABLED: ${REDIS_ENABLED:-0}
+      REDIS_ENABLED: ${REDIS_ENABLED:-}
       # PostgreSQL rows stay the canonical KG store; the AGE backend also writes
       # the graph over them (AUTHORED, RELATED_TO, TAGGED, RESPONDS_TO,
       # SUPERSEDES), which supersession pointers and semantic search need. The

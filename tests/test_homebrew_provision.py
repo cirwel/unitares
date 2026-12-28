@@ -381,3 +381,45 @@ def test_atomic_redis_claim_refuses_foreign_or_unreadable_state(installation, mo
     assert calls[0][0] == 'EVAL'
     assert 'DBSIZE' in calls[0][1]
     assert not any(word in calls[0][1] for word in ('FLUSH', 'DEL'))
+
+
+def test_provisioning_succeeds_without_optional_redis_service(installation, monkeypatch):
+    """Redis is opt-in: provisioning must preflight and complete cleanly when
+    brew services reports no redis service."""
+    i = installation
+    i.records.pop('redis', None)
+
+    def forbid_redis(self, *args):
+        raise AssertionError(f'redis CLI must not be invoked when redis is absent: {args}')
+
+    def forbid_bind(self):
+        raise AssertionError('bind_redis must not be called when redis is absent')
+
+    monkeypatch.setattr(type(i.new()), 'redis', forbid_redis)
+    monkeypatch.setattr(type(i.new()), 'bind_redis', forbid_bind)
+
+    i.new().setup(apply=True)
+    journal = provision.read_journal(i.new().path)
+    assert journal['stage'] == 'complete'
+    assert native.read_config(i.brew.config) == journal['config']
+
+
+def test_preflight_succeeds_without_redis_record(installation, monkeypatch):
+    i = installation
+    p = provision.NativeProvisioner(i.brew)
+    records = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.REQUIRED_SERVICES}
+    for name in native.WRITERS:
+        binary = 'unitares-server' if name == 'unitares' else name
+        records[name]['command'] = str(i.brew.prefix / 'opt' / name / 'bin' / binary)
+    postgres = str(i.brew.prefix / 'opt/postgresql@17/bin/postgres')
+    records['postgresql@17']['command'] = f'LC_ALL="en_US.UTF-8" {postgres} -D {i.brew.prefix}/var/postgresql@17'
+    monkeypatch.setattr(i.brew, 'info', lambda: records)
+    monkeypatch.setattr(i.brew, 'check_ports', lambda recs: None)
+    monkeypatch.setattr(provision.shutil, 'which', lambda *a, **kw: None)
+    monkeypatch.setattr(
+        provision, 'run', lambda args, **kw: SimpleNamespace(returncode=0, stdout=postgres)
+    )
+
+    out = p.preflight()
+    assert out is records
+    assert 'redis' not in i.brew.ports

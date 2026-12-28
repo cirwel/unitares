@@ -1943,14 +1943,36 @@ async def set_onboard_pin(
     if not candidates:
         return False
 
+    # Rolling-upgrade NX guard: when if_absent=True and optional Redis is
+    # enabled, inspect existing Redis onboard pins BEFORE writing PostgreSQL.
+    # Otherwise a pre-cutover Redis-only driver pin would be displaced once the
+    # child writes into an empty PG slot and PG-first reads take precedence.
+    redis_preblocked: set[str] = set()
+    if if_absent and _session_redis_enabled():
+        try:
+            redis_preblocked = await asyncio.wait_for(
+                _find_existing_redis_onboard_pins(candidates),
+                timeout=_PIN_REDIS_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            logger.debug("[ONBOARD_PIN] pre-PG Redis pin check timed out — proceeding")
+        except Exception as e:
+            logger.debug(f"[ONBOARD_PIN] pre-PG Redis pin check skipped: {e}")
+
+    pg_candidates = (
+        [fp for fp in candidates if fp not in redis_preblocked]
+        if redis_preblocked
+        else candidates
+    )
+
     # Primary write: PostgreSQL core.onboard_pins (default ON).
     pg_ok = False
     pg_nx_blocked: set[str] = set()
-    if _session_pg_shadow_enabled():
+    if pg_candidates and _session_pg_shadow_enabled():
         try:
             pg_ok, pg_nx_blocked = await asyncio.wait_for(
                 _set_onboard_pins_pg(
-                    candidates, agent_uuid, client_session_id, if_absent=if_absent,
+                    pg_candidates, agent_uuid, client_session_id, if_absent=if_absent,
                 ),
                 timeout=_PIN_PG_TIMEOUT,
             )
@@ -1963,8 +1985,8 @@ async def set_onboard_pin(
     redis_ok = False
     if _session_redis_enabled():
         redis_candidates = (
-            [fp for fp in candidates if fp not in pg_nx_blocked]
-            if if_absent and pg_nx_blocked
+            [fp for fp in pg_candidates if fp not in pg_nx_blocked]
+            if if_absent
             else candidates
         )
         if redis_candidates:
@@ -1986,6 +2008,22 @@ async def set_onboard_pin(
                 logger.warning(f"[ONBOARD_PIN] Could not mirror pin to Redis: {e}")
 
     return bool(pg_ok or redis_ok)
+
+
+async def _find_existing_redis_onboard_pins(candidates: list[str]) -> set[str]:
+    """Return candidate fingerprints already held by a live Redis onboard pin."""
+    from src.cache.redis_client import get_redis
+
+    raw_redis = await get_redis()
+    if not raw_redis:
+        return set()
+    held: set[str] = set()
+    for fp in candidates:
+        pin_key = f"recent_onboard:{fp}"
+        existing = await raw_redis.get(pin_key)
+        if isinstance(existing, (str, bytes)) and len(existing) > 0:
+            held.add(fp)
+    return held
 
 
 async def _set_onboard_pins_pg(

@@ -24,9 +24,23 @@ import tempfile
 import uuid
 
 try:
-    from .homebrew_services import Refusal, SERVICES, WRITERS, read_config, run
+    from .homebrew_services import (
+        REQUIRED_SERVICES,
+        Refusal,
+        SERVICES,
+        WRITERS,
+        read_config,
+        run,
+    )
 except ImportError:  # installed script entrypoint
-    from homebrew_services import Refusal, SERVICES, WRITERS, read_config, run
+    from homebrew_services import (
+        REQUIRED_SERVICES,
+        Refusal,
+        SERVICES,
+        WRITERS,
+        read_config,
+        run,
+    )
 
 
 STAGES = {'planned', 'role_pending', 'role_created', 'database_pending',
@@ -206,10 +220,14 @@ SELECT json_build_object(
         if postgres_command != [str(self.brew.prefix / 'opt/postgresql@17/bin/postgres'),
                                 '-D', str(self.brew.prefix / 'var/postgresql@17')]:
             raise Refusal('PostgreSQL has a custom service command; use its own provisioning procedure.')
-        if shlex.split(records['redis'].get('command', '')) != [
-                str(self.brew.prefix / 'opt/redis/bin/redis-server'), str(self.brew.prefix / 'etc/redis.conf')]:
-            raise Refusal('Redis has a custom service command; use its own provisioning procedure.')
-        self.brew.ports = dict(zip(SERVICES, (5432, 6379, 8788, 8767)))
+        redis_record = records.get('redis')
+        if redis_record is not None:
+            if shlex.split(redis_record.get('command', '')) != [
+                    str(self.brew.prefix / 'opt/redis/bin/redis-server'), str(self.brew.prefix / 'etc/redis.conf')]:
+                raise Refusal('Redis has a custom service command; use its own provisioning procedure.')
+            self.brew.ports = dict(zip(SERVICES, (5432, 6379, 8788, 8767)))
+        else:
+            self.brew.ports = dict(zip(REQUIRED_SERVICES, (5432, 8788, 8767)))
         self.brew.check_ports(records)
         if any(records[name].get('running') or records[name].get('loaded') for name in WRITERS):
             raise Refusal('Stop both native writers before first-run database provisioning.')
@@ -225,7 +243,7 @@ SELECT json_build_object(
                 raise Refusal('Cannot inspect Docker containers. Resolve Docker connectivity before provisioning.')
             if {'postgres-age', 'unitares-postgres-age'} & set(result.stdout.splitlines()):
                 raise Refusal('Docker postgres-age is active; reuse that installation instead of provisioning another.')
-        if records['redis'].get('running'):
+        if redis_record is not None and redis_record.get('running'):
             size = self.redis('DBSIZE')
             owned = (self.state is not None and size == '1'
                      and self.redis('GET', REDIS_INSTALL_KEY) == self.state['install_id'])
@@ -304,8 +322,10 @@ return 0
         snapshot = self.snapshot() if records['postgresql@17'].get('running') else None
         if not existing and snapshot and (snapshot['role'] or snapshot['database']):
             raise Refusal('The unitares role or database already exists; refusing to adopt partial or foreign state.')
+        redis_record = records.get('redis')
+        redis_present = redis_record is not None
         if not apply:
-            print('Plan: verify/start Homebrew PostgreSQL 17 and Redis; create a dedicated non-superuser role and database; '
+            print('Plan: verify/start Homebrew PostgreSQL 17 (and optional Redis if present); create a dedicated non-superuser role and database; '
                   'bootstrap only this installation; publish private native.env. Writers remain stopped.')
             if snapshot is None:
                 print('Database preflight pending: PostgreSQL is stopped. No changes made.')
@@ -320,7 +340,7 @@ return 0
             self.brew.wait_port('postgresql@17', 60)
             self.preflight()
             snapshot = self.snapshot()
-        if not records['redis'].get('running'):
+        if redis_present and not redis_record.get('running'):
             self.brew.call('services', 'start', 'redis')
             self.brew.wait_port('redis', 60)
             self.preflight()
@@ -343,7 +363,8 @@ return 0
             # A prior filesystem error may have left readable but unsynced
             # intent. Re-establish durability before touching Redis or SQL.
             self.save(self.state['stage'])
-        self.bind_redis()
+        if redis_present:
+            self.bind_redis()
         stage = self.state['stage']
         if stage in ('planned', 'role_pending'):
             if snapshot['database']:
@@ -410,7 +431,8 @@ return 0
                          database='unitares', application=True)
         if probe != '1\n1':
             raise Refusal('Application-role AGE probe failed; configuration was not published.')
-        self.bind_redis()
+        if redis_present:
+            self.bind_redis()
         if not os.path.lexists(self.brew.config):
             self.brew.write_configuration(self.state['config'])
         elif read_config(self.brew.config) != self.state['config']:

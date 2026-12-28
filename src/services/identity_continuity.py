@@ -6,11 +6,21 @@ from typing import Any, Dict, Optional
 
 
 def _pg_primary_sessions_enabled() -> bool:
-    """Whether PostgreSQL is the primary session-binding store (default ON)."""
+    """Whether PostgreSQL session-binding reads are enabled (default ON)."""
     try:
         from config.governance_config import session_mirror_apply_enabled
 
         return bool(session_mirror_apply_enabled())
+    except Exception:
+        return True
+
+
+def _pg_session_shadow_enabled() -> bool:
+    """Whether PostgreSQL session-binding writes are enabled (default ON)."""
+    try:
+        from config.governance_config import session_mirror_shadow_enabled
+
+        return bool(session_mirror_shadow_enabled())
     except Exception:
         return True
 
@@ -34,7 +44,7 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
     )
     if redis_configured and not redis_operational:
         status["configured_but_unavailable"] = True
-        if _pg_primary_sessions_enabled():
+        if _pg_primary_sessions_enabled() and _pg_session_shadow_enabled():
             status["note"] = (
                 "PostgreSQL is authoritative for identities, session bindings, onboard pins, "
                 "identity anchors, OAuth state, and provider cooldowns. Optional Redis cache "
@@ -43,6 +53,16 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
             status["warning"] = (
                 "Optional Redis cache is configured but unreachable; PostgreSQL remains "
                 "authoritative for all durable session and identity state."
+            )
+        elif _pg_primary_sessions_enabled():
+            status["note"] = (
+                "Misconfigured session continuity: UNITARES_SESSION_MIRROR_APPLY=1 is enabled "
+                "while UNITARES_SESSION_MIRROR_SHADOW=0 disables PostgreSQL session writes, "
+                "and optional Redis is configured but unavailable."
+            )
+            status["warning"] = (
+                "UNITARES_SESSION_MIRROR_APPLY is enabled while UNITARES_SESSION_MIRROR_SHADOW "
+                "is disabled and Redis is unavailable; new session bindings are not durable."
             )
         else:
             status["note"] = (
@@ -72,7 +92,10 @@ def get_identity_continuity_status(
     if redis_operational is None:
         redis_operational = bool(redis_present)
 
-    if _pg_primary_sessions_enabled():
+    pg_apply = _pg_primary_sessions_enabled()
+    pg_shadow = _pg_session_shadow_enabled()
+
+    if pg_apply and pg_shadow:
         status = "warning" if (redis_present and not redis_operational) else "healthy"
         backend = (
             "postgres (core.session_bindings) + optional redis cache"
@@ -126,6 +149,63 @@ def get_identity_continuity_status(
                 "PostgreSQL remains authoritative."
             )
         return payload
+
+    if pg_apply and not pg_shadow:
+        # Misconfigured posture: PostgreSQL reads are enabled while PostgreSQL
+        # writes (UNITARES_SESSION_MIRROR_SHADOW) are disabled. Do NOT report
+        # healthy PG durability.
+        fallback_binding = "redis" if redis_present else "in-memory"
+        return {
+            "status": "warning",
+            "mode": "degraded-postgres",
+            "redis_present": bool(redis_present),
+            "source_of_truth": (
+                "postgres (identities); "
+                + ("redis (writes only — PG session writes disabled)" if redis_present else "in-memory (PG session writes disabled, lost on restart)")
+            ),
+            "identity_source_of_truth": "postgres",
+            "session_binding_source_of_truth": fallback_binding,
+            "session_binding_backend": (
+                "postgres reads without postgres writes (UNITARES_SESSION_MIRROR_SHADOW=0)"
+            ),
+            "capabilities": {
+                "identity_persistence": "postgres (survives restart)",
+                "session_binding": (
+                    "degraded (PG reads on, PG writes off via UNITARES_SESSION_MIRROR_SHADOW=0)"
+                ),
+                "onboard_pins": (
+                    "degraded (PG writes disabled; falling back to redis)"
+                    if redis_present
+                    else "degraded (PG writes disabled and redis absent)"
+                ),
+                "identity_anchors": (
+                    "degraded (PG writes disabled; falling back to redis)"
+                    if redis_present
+                    else "degraded (PG writes disabled and redis absent)"
+                ),
+                "oauth_state": "postgres (core.oauth_state, survives restart)",
+                "provider_cooldowns": "postgres (core.provider_cooldowns, survives restart)",
+                "metadata_cache": (
+                    "redis (optional acceleration cache)"
+                    if redis_present
+                    else "in-process (optional redis cache not configured)"
+                ),
+            },
+            "degraded_capabilities": [
+                "session_binding: UNITARES_SESSION_MIRROR_APPLY=1 without UNITARES_SESSION_MIRROR_SHADOW=1; new session bindings, onboard pins, and identity anchors are not persisted to PostgreSQL",
+            ],
+            "warning": (
+                "UNITARES_SESSION_MIRROR_APPLY is enabled while UNITARES_SESSION_MIRROR_SHADOW "
+                "is disabled; new session bindings, onboard pins, and identity anchors are not "
+                "written to PostgreSQL. Enable UNITARES_SESSION_MIRROR_SHADOW=1 or set "
+                "UNITARES_SESSION_MIRROR_APPLY=0."
+            ),
+            "note": (
+                "Degraded session continuity: PostgreSQL primary reads are enabled "
+                "(UNITARES_SESSION_MIRROR_APPLY=1) while PostgreSQL session writes are disabled "
+                "(UNITARES_SESSION_MIRROR_SHADOW=0)."
+            ),
+        }
 
     # Legacy rollback mode (UNITARES_SESSION_MIRROR_APPLY=0)
     mode = "redis" if redis_present else "degraded-local"
