@@ -1,6 +1,6 @@
 # Reading a bounded knowledge-graph audit
 
-**Last verified:** 2026-11-26
+**Last verified:** 2026-12-28
 
 `knowledge(action="audit", scope="open", top_n=100, use_model=false)` scores
 open discoveries and returns a bounded list for human or agent triage. It does
@@ -34,6 +34,34 @@ entries, and returned 100 objects plus `"... (6 more items)"`. Its bucket
 counts still described all 520 rows fetched for the audit. The marker counts
 entries omitted from the **selected list**, not all omitted graph rows.
 Do not use `len(top_stale)` as either the corpus size or the candidate count.
+
+To reach entries behind ones you will not act on, pass `exclude_types` (exact
+type names) and `exclude_tags` (whole tags; `*` matches any run of characters
+within one tag, as in `source-*-memory`, and is the only wildcard). Types and
+tags combine by OR. They are applied to the sorted stale and candidate entries
+before the cut to `top_n`, and shape only `top_stale`: `audit.buckets` and
+`audit.total_audited` still count every entry scored. The list is oldest
+first, so entries a caller always leaves alone would otherwise hold its head
+for good.
+
+- `audit.top_stale_matching_total`: how many stale or candidate entries the
+  list was cut from, after exclusions. It is not a count of entries safe to
+  archive; a caller's own rules still apply to each one.
+- `audit.top_stale_truncated`: whether the cut (to `top_n`, or to the
+  serializer's 100) left any of those out.
+- `audit.top_stale_exclusions.excluded_count`: how many entries the exclusions
+  left out, each counted once. `top_stale_matching_total + excluded_count`
+  equals `buckets.stale + buckets.candidate_for_archive`.
+- `audit.top_stale_exclusions.applied_types` / `applied_tags`: the filters as
+  the server read them (lower-cased, de-duplicated, repeated `*` collapsed).
+  They echo the request; they do not say which values matched anything.
+
+Each list holds at most 50 values of at most 128 characters. A value the audit
+cannot use is refused with `Invalid audit exclusion`, not dropped: a
+non-string, an empty string, a `*` in `exclude_types`, or a tag pattern with no
+literal character (`*` alone would leave out every tagged entry). A server from
+before these parameters ignores them and returns no `top_stale_exclusions`;
+check for that field before relying on the exclusions.
 
 Request at most 100 for an all-object list and use `audit.buckets` and
 `audit.total_audited` for the scan's counts. The audit currently has no offset
