@@ -371,7 +371,7 @@ async def _migrate_oauth_state(
         ttl_ms = DEFAULT_OAUTH_TTL_MS if pttl == -1 else pttl
         if dry_run:
             live_exists = await pg_conn.fetchval(
-                "SELECT 1 FROM core.oauth_state WHERE key = $1 AND expires_at > now()",
+                "SELECT 1 FROM core.oauth_state WHERE key = $1 AND expires_at > clock_timestamp()",
                 key,
             )
             if live_exists:
@@ -381,13 +381,13 @@ async def _migrate_oauth_state(
             continue
         tag = await pg_conn.execute(
             "INSERT INTO core.oauth_state (key, value, expires_at, updated_at) "
-            "VALUES ($1, $2, now() + ($3 * INTERVAL '1 millisecond'), now()) "
+            "VALUES ($1, $2, clock_timestamp() + ($3 * INTERVAL '1 millisecond'), clock_timestamp()) "
             "ON CONFLICT (key) DO UPDATE SET "
             "value = EXCLUDED.value, "
             "expires_at = EXCLUDED.expires_at, "
-            "updated_at = now() "
+            "updated_at = clock_timestamp() "
             "WHERE core.oauth_state.expires_at IS NOT NULL "
-            "AND core.oauth_state.expires_at <= now()",
+            "AND core.oauth_state.expires_at <= clock_timestamp()",
             key,
             val,
             ttl_ms,
@@ -456,7 +456,7 @@ async def _migrate_session_bindings(
         if dry_run:
             live_exists = await pg_conn.fetchval(
                 "SELECT 1 FROM core.session_bindings "
-                "WHERE session_key = $1 AND (expires_at IS NULL OR expires_at > now())",
+                "WHERE session_key = $1 AND (expires_at IS NULL OR expires_at > clock_timestamp())",
                 session_key,
             )
             if live_exists:
@@ -479,8 +479,8 @@ async def _migrate_session_bindings(
             "(session_key, agent_uuid, public_agent_id, display_agent_id, "
             "api_key_hash, spawn_reason, bind_ip_ua, trajectory_required, "
             "bind_count, bound_at, expires_at) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()), "
-            "now() + ($11 * INTERVAL '1 millisecond')) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, clock_timestamp()), "
+            "clock_timestamp() + ($11 * INTERVAL '1 millisecond')) "
             "ON CONFLICT (session_key) DO UPDATE SET "
             "agent_uuid = EXCLUDED.agent_uuid, "
             "public_agent_id = EXCLUDED.public_agent_id, "
@@ -493,7 +493,7 @@ async def _migrate_session_bindings(
             "bound_at = EXCLUDED.bound_at, "
             "expires_at = EXCLUDED.expires_at "
             "WHERE core.session_bindings.expires_at IS NOT NULL "
-            "AND core.session_bindings.expires_at <= now()",
+            "AND core.session_bindings.expires_at <= clock_timestamp()",
             session_key,
             agent_uuid,
             public_agent_id if isinstance(public_agent_id, str) else None,
@@ -576,7 +576,7 @@ async def _migrate_onboard_pins(
         if dry_run:
             live_exists = await pg_conn.fetchval(
                 "SELECT 1 FROM core.onboard_pins "
-                "WHERE fingerprint = $1 AND expires_at > now()",
+                "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
                 fingerprint,
             )
             if live_exists:
@@ -586,13 +586,13 @@ async def _migrate_onboard_pins(
             continue
         tag = await pg_conn.execute(
             "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) "
-            "VALUES ($1, $2, $3, now() + ($4 * INTERVAL '1 millisecond')) "
+            "VALUES ($1, $2, $3, clock_timestamp() + ($4 * INTERVAL '1 millisecond')) "
             "ON CONFLICT (fingerprint) DO UPDATE SET "
             "agent_uuid = EXCLUDED.agent_uuid, "
             "client_session_id = EXCLUDED.client_session_id, "
             "expires_at = EXCLUDED.expires_at "
             "WHERE core.onboard_pins.expires_at IS NOT NULL "
-            "AND core.onboard_pins.expires_at <= now()",
+            "AND core.onboard_pins.expires_at <= clock_timestamp()",
             fingerprint,
             agent_uuid,
             client_session_id,
@@ -669,7 +669,7 @@ async def _migrate_identity_anchors(
         if dry_run:
             live_exists = await pg_conn.fetchval(
                 "SELECT 1 FROM core.identity_anchors "
-                "WHERE fingerprint = $1 AND expires_at > now()",
+                "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
                 fingerprint,
             )
             if live_exists:
@@ -680,15 +680,15 @@ async def _migrate_identity_anchors(
         tag = await pg_conn.execute(
             "INSERT INTO core.identity_anchors "
             "(fingerprint, agent_uuid, session_key, client_session_id, expires_at, updated_at) "
-            "VALUES ($1, $2, $3, $4, now() + ($5 * INTERVAL '1 millisecond'), now()) "
+            "VALUES ($1, $2, $3, $4, clock_timestamp() + ($5 * INTERVAL '1 millisecond'), clock_timestamp()) "
             "ON CONFLICT (fingerprint) DO UPDATE SET "
             "agent_uuid = EXCLUDED.agent_uuid, "
             "session_key = EXCLUDED.session_key, "
             "client_session_id = EXCLUDED.client_session_id, "
             "expires_at = EXCLUDED.expires_at, "
-            "updated_at = now() "
+            "updated_at = clock_timestamp() "
             "WHERE core.identity_anchors.expires_at IS NOT NULL "
-            "AND core.identity_anchors.expires_at <= now()",
+            "AND core.identity_anchors.expires_at <= clock_timestamp()",
             fingerprint,
             agent_uuid,
             session_key,

@@ -232,6 +232,24 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     assert pg.pins["ua:expired-pin"]["client_session_id"] == "fresh-from-redis"
     assert "ua:orphan-nottl" not in pg.pins
     assert "ua:orphan-nottl" not in pg.anchors
+
+    # Round-10 Codex #1: all 4 family SQL statements must use clock_timestamp()
+    # (never transaction-fixed now()) so PTTL expiry does not drift inside the
+    # migration transaction.
+    assert len(pg.executed) == 10
+    seen_tables = set()
+    for sql, _args in pg.executed:
+        assert "clock_timestamp()" in sql, f"expected clock_timestamp() in SQL: {sql}"
+        assert "now()" not in sql, f"transaction-fixed now() must not appear in SQL: {sql}"
+        for tbl in ("core.oauth_state", "core.session_bindings", "core.onboard_pins", "core.identity_anchors"):
+            if tbl in sql:
+                seen_tables.add(tbl)
+    assert seen_tables == {
+        "core.oauth_state",
+        "core.session_bindings",
+        "core.onboard_pins",
+        "core.identity_anchors",
+    }
     await r.aclose()
 
 

@@ -1507,25 +1507,146 @@ _cleanup_legacy_redis_cutover_state() {
     LEGACY_REDIS_PENDING_CUTOVER=0
 }
 
+_verify_no_lingering_redis_storage() {
+    # Called only when the redis container is absent from `compose ps -a` while
+    # a pending-prune journal still exists with keys to prune. Inspects Compose
+    # config for all named volumes and bind mounts configured for the `redis`
+    # service and verifies every one is genuinely absent before permitting the
+    # journal to be deleted. Fails closed (preserving the journal) if Compose
+    # config or Docker volume inspection fails, or if any volume/mount lingers.
+    local pending_file="$1" root compose_json storage_lines kind target vol_err vol_rc=0
+    local -a lingering=()
+    root="$(_repo_root)"
+
+    if ! compose_json=$(_compose --profile redis config --format json 2>/dev/null); then
+        echo "error: redis container is absent, and 'docker compose --profile redis config --format json' failed; preserving pending-prune journal ($pending_file) untouched." >&2
+        return 1
+    fi
+
+    if ! storage_lines=$(printf '%s' "$compose_json" | python3 -c '
+import json, os, sys
+root = sys.argv[1]
+data = json.load(sys.stdin)
+if not isinstance(data, dict):
+    sys.stderr.write("error: compose config JSON is not an object\n")
+    sys.exit(1)
+project = data.get("name") or os.path.basename(root.rstrip("/")) or "unitares"
+services = data.get("services") or {}
+if not isinstance(services, dict):
+    sys.stderr.write("error: compose config JSON has invalid services map\n")
+    sys.exit(1)
+redis_svc = services.get("redis")
+if not isinstance(redis_svc, dict):
+    sys.exit(0)
+top_vols = data.get("volumes") or {}
+if not isinstance(top_vols, dict):
+    top_vols = {}
+mounts = redis_svc.get("volumes") or []
+if not isinstance(mounts, list):
+    sys.stderr.write("error: compose config JSON has invalid services.redis.volumes\n")
+    sys.exit(1)
+seen = set()
+for item in mounts:
+    kind = None
+    src = None
+    if isinstance(item, dict):
+        mtype = (item.get("type") or "volume").strip().lower()
+        src = item.get("source")
+        if mtype == "tmpfs":
+            continue
+        elif mtype == "bind":
+            kind = "bind"
+        elif mtype == "volume":
+            kind = "volume"
+        else:
+            sys.stderr.write(f"error: unsupported redis mount type {mtype!r}\n")
+            sys.exit(1)
+    elif isinstance(item, str):
+        src = item.split(":", 1)[0].strip()
+        if not src:
+            continue
+        kind = "bind" if (src.startswith("/") or src.startswith(".") or "/" in src) else "volume"
+    else:
+        continue
+    if not isinstance(src, str) or not src:
+        continue
+    if kind == "volume":
+        meta = top_vols.get(src)
+        if isinstance(meta, dict) and isinstance(meta.get("name"), str) and meta["name"].strip():
+            eff = meta["name"].strip()
+        else:
+            eff = f"{project}_{src}"
+        entry = f"volume:{eff}"
+    else:
+        eff = src if os.path.isabs(src) else os.path.normpath(os.path.join(root, src))
+        entry = f"bind:{eff}"
+    if entry not in seen:
+        seen.add(entry)
+        print(entry)
+' "$root"
+    ); then
+        echo "error: could not parse redis volume configuration from Compose config; preserving pending-prune journal ($pending_file) untouched." >&2
+        return 1
+    fi
+
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        kind="${entry%%:*}"
+        target="${entry#*:}"
+        if [ "$kind" = "volume" ]; then
+            vol_rc=0
+            vol_err=$(docker volume inspect "$target" 2>&1 >/dev/null) || vol_rc=$?
+            if [ "$vol_rc" -eq 0 ]; then
+                lingering+=("volume:$target")
+            else
+                case "$(printf '%s' "$vol_err" | tr '[:upper:]' '[:lower:]')" in
+                    *"no such volume"*) ;;
+                    *)
+                        printf '%s\n' "$vol_err" >&2
+                        echo "error: could not inspect Docker volume '$target'; preserving pending-prune journal ($pending_file) untouched." >&2
+                        return 1
+                        ;;
+                esac
+            fi
+        elif [ "$kind" = "bind" ]; then
+            if [ -e "$target" ]; then
+                if [ -d "$target" ]; then
+                    local entries
+                    if ! entries=$(ls -A "$target" 2>/dev/null); then
+                        echo "error: cannot inspect redis bind mount directory '$target'; preserving pending-prune journal ($pending_file) untouched." >&2
+                        return 1
+                    fi
+                    if [ -n "$entries" ]; then
+                        lingering+=("bind:$target")
+                    fi
+                else
+                    lingering+=("bind:$target")
+                fi
+            fi
+        fi
+    done <<< "$storage_lines"
+
+    if [ "${#lingering[@]}" -gt 0 ]; then
+        echo "error: redis container is absent, but unpruned Redis storage still exists: ${lingering[*]}." >&2
+        echo "       Preserving pending-prune journal ($pending_file) so consumed/revoked OAuth tokens cannot resurface if Redis is re-enabled." >&2
+        echo "       Either start Redis ('docker compose --profile redis up -d redis') and re-run 'unitares update' to prune pending keys," >&2
+        echo "       or remove the obsolete storage (e.g. 'docker volume rm <volume>') if Redis is permanently retired, then re-run 'unitares update'." >&2
+        return 1
+    fi
+    return 0
+}
+
 _prune_pending_legacy_redis_file() {
     # Prune keys recorded in a durable pending-prune file from the retired redis
     # container. Removes the durable file ONLY after pruning succeeds (or after
-    # Docker Compose explicitly confirms no redis service exists); fails closed
-    # (preserving the file) on Docker inventory errors or pruning failures.
+    # Docker Compose + Docker volume inspection positively confirm that BOTH
+    # the redis container AND all configured redis data volumes/mounts are gone);
+    # fails closed (preserving the file) on parse, inventory, volume, or prune errors.
     local pending_file="$1" root script ps_services running_services key_count=0 prune_out prune_rc=0
     [ -f "$pending_file" ] || return 0
     root="$(_repo_root)"
     script="$root/scripts/migration/migrate_redis_to_postgres.py"
     [ -f "$script" ] || return 1
-
-    if ! ps_services=$(_compose --profile redis ps -a --services 2>/dev/null); then
-        echo "error: could not query Docker Compose services while checking pending Redis prune ($pending_file)." >&2
-        return 1
-    fi
-    if ! printf '%s\n' "$ps_services" | grep -qx "redis"; then
-        rm -f "$pending_file"
-        return 0
-    fi
 
     if ! key_count=$(python3 - "$pending_file" <<'PY'
 import json, sys
@@ -1549,6 +1670,20 @@ PY
     ); then
         echo "error: could not parse or validate pending-prune journal ($pending_file); preserving file untouched and refusing to proceed." >&2
         return 1
+    fi
+
+    if ! ps_services=$(_compose --profile redis ps -a --services 2>/dev/null); then
+        echo "error: could not query Docker Compose services while checking pending Redis prune ($pending_file)." >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$ps_services" | grep -qx "redis"; then
+        if [ "$key_count" -gt 0 ]; then
+            if ! _verify_no_lingering_redis_storage "$pending_file"; then
+                return 1
+            fi
+        fi
+        rm -f "$pending_file"
+        return 0
     fi
 
     if [ "$key_count" -gt 0 ]; then

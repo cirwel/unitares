@@ -1987,6 +1987,7 @@ _REDIS_HELPER_SED = (
     "/^_mark_legacy_redis_cutover_started()/,/^}/p;"
     "/^_refuse_legacy_redis_rollback()/,/^}/p;"
     "/^_cleanup_legacy_redis_cutover_state()/,/^}/p;"
+    "/^_verify_no_lingering_redis_storage()/,/^}/p;"
     "/^_prune_pending_legacy_redis_file()/,/^}/p;"
     "/^_revert_legacy_redis_migration()/,/^}/p;"
     "/^_migrate_legacy_redis_state()/,/^}/p;"
@@ -2450,7 +2451,7 @@ _migrate_legacy_redis_state
     assert "could not parse or validate pending-prune journal" in out.stderr
     assert pending_file.is_file(), "corrupt/malformed journal must NEVER be deleted"
     assert pending_file.read_text(encoding="utf-8") == bad_content
-    assert "migrate_redis_to_postgres.py" not in log.read_text()
+    assert not log.exists(), "corrupt journal must fail closed before invoking docker compose"
 
     # Also verify _revert_legacy_redis_migration fails closed on malformed journal
     # (preserving the file and setting LEGACY_REDIS_ROLLBACK_BLOCKED=1).
@@ -2470,6 +2471,142 @@ echo "REV_RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
     assert "could not parse or validate cutover journal" in rev.stderr
     assert pending_file.is_file()
     assert pending_file.read_text(encoding="utf-8") == bad_content
+
+
+def test_absent_redis_container_checks_lingering_volumes_before_clearing_journal(tmp_path):
+    """Round-10 Codex #2: when the redis container is absent from `compose ps -a`:
+    (a) if a configured redis named volume still exists, fail closed, preserve
+        the pending-prune journal untouched, and report volume + remediation;
+    (b) if the configured named volume is confirmed absent ('No such volume'),
+        remove the pending-prune journal and succeed;
+    (c) if `compose --profile redis config --format json` fails (or docker
+        volume inspect fails with a non-missing error), fail closed and preserve
+        the journal untouched."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_vol\n")
+
+    journal_payload = json.dumps(
+        {
+            "processed_redis_keys": ["unitares:oauth:rt:revoked"],
+            "written_pg_keys": {"oauth_state": ["rt:revoked"], "session_bindings": [], "onboard_pins": [], "identity_anchors": []},
+        },
+        separators=(",", ":"),
+    )
+    compose_cfg = json.dumps(
+        {
+            "name": "unitares_vol",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_vol_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+    pending_file = state_dir / "pending-redis-prune-unitares_vol.json"
+
+    # (a) Container absent, volume STILL exists -> fail closed & preserve journal!
+    pending_file.write_text(journal_payload, encoding="utf-8")
+    s_exists = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_vol_redis-data" ]; then
+        echo "[{{}}]"
+        return 0
+    fi
+    return 1
+}}
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    r_exists = subprocess.run(["bash", "-c", s_exists], capture_output=True, text=True, timeout=30)
+    assert r_exists.returncode == 1
+    assert "unitares_vol_redis-data" in r_exists.stderr
+    assert "docker compose --profile redis up -d redis" in r_exists.stderr
+    assert "docker volume rm" in r_exists.stderr
+    assert pending_file.is_file(), "journal must be preserved when redis volume still exists"
+    assert pending_file.read_text(encoding="utf-8") == journal_payload
+
+    # (b) Container absent, volume confirmed absent ('No such volume') -> remove journal & succeed!
+    s_gone = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+        echo "Error: No such volume: $3" >&2
+        return 1
+    fi
+    return 1
+}}
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    r_gone = subprocess.run(["bash", "-c", s_gone], capture_output=True, text=True, timeout=30)
+    assert r_gone.returncode == 0, r_gone.stderr
+    assert not pending_file.exists(), "journal should be removed once container AND volume are confirmed absent"
+
+    # (c) Container absent, `compose config --format json` fails -> fail closed & preserve journal!
+    pending_file.write_text(journal_payload, encoding="utf-8")
+    s_cfg_fail = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\n'; return 0 ;;
+        "--profile redis config --format json") echo "compose error" >&2; return 1 ;;
+    esac
+    return 0
+}}
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    r_cfg_fail = subprocess.run(["bash", "-c", s_cfg_fail], capture_output=True, text=True, timeout=30)
+    assert r_cfg_fail.returncode == 1
+    assert "config --format json" in r_cfg_fail.stderr
+    assert pending_file.is_file(), "journal must be preserved when compose config fails"
+
+    # (d) Container absent, `docker volume inspect` fails with daemon error -> fail closed & preserve journal!
+    s_vol_err = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    echo "Cannot connect to the Docker daemon" >&2
+    return 1
+}}
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    r_vol_err = subprocess.run(["bash", "-c", s_vol_err], capture_output=True, text=True, timeout=30)
+    assert r_vol_err.returncode == 1
+    assert "could not inspect Docker volume" in r_vol_err.stderr
+    assert pending_file.is_file(), "journal must be preserved when docker volume inspect fails"
 
 
 def test_failed_phase2_prune_persists_durable_file_and_next_update_prunes_first(tmp_path):
