@@ -422,12 +422,58 @@ class TestDedupeSurfacedKg:
         assert await _dedupe_surfaced_kg(ctx, []) == []
 
     @pytest.mark.asyncio
-    async def test_no_redis_fails_open(self):
+    async def test_no_redis_dedups_in_memory_with_ttl(self):
+        from src.mcp_handlers.updates import enrichment_helpers as eh
+
         ctx = _make_ctx()
-        results = [{"discovery_id": "d1", "summary": "x"}]
+        results = [
+            {"discovery_id": "d1", "summary": "x"},
+            {"summary": "no id stays fail-open"},
+        ]
         with patch("src.cache.redis_client.get_redis", AsyncMock(return_value=None)):
-            out = await _dedupe_surfaced_kg(ctx, results)
-        assert out == results  # fail-open: keep the nudge
+            first = await _dedupe_surfaced_kg(ctx, results)
+            assert first == results
+
+            second = await _dedupe_surfaced_kg(
+                ctx,
+                [
+                    {"discovery_id": "d1", "summary": "repeat"},
+                    {"discovery_id": "d2", "summary": "fresh"},
+                    {"summary": "no id stays fail-open"},
+                ],
+            )
+            assert second == [
+                {"discovery_id": "d2", "summary": "fresh"},
+                {"summary": "no id stays fail-open"},
+            ]
+
+            # Another agent sees d1 independently.
+            other_ctx = _make_ctx()
+            other_ctx.agent_uuid = "other-agent-uuid"
+            other_out = await _dedupe_surfaced_kg(
+                other_ctx, [{"discovery_id": "d1", "summary": "for other agent"}]
+            )
+            assert [r["discovery_id"] for r in other_out] == ["d1"]
+
+            # Expired TTL allows d1 to surface again.
+            for key in list(eh._KG_SURFACED_MEMORY):
+                eh._KG_SURFACED_MEMORY[key] = 0.0
+            after_expiry = await _dedupe_surfaced_kg(
+                ctx, [{"discovery_id": "d1", "summary": "after expiry"}]
+            )
+            assert [r["discovery_id"] for r in after_expiry] == ["d1"]
+
+    @pytest.mark.asyncio
+    async def test_no_redis_in_memory_cache_stays_bounded(self, monkeypatch):
+        from src.mcp_handlers.updates import enrichment_helpers as eh
+
+        monkeypatch.setattr(eh, "_MAX_KG_SURFACED_MEMORY", 3)
+        ctx = _make_ctx()
+        with patch("src.cache.redis_client.get_redis", AsyncMock(return_value=None)):
+            batch = [{"discovery_id": f"d-{i}", "summary": "x"} for i in range(6)]
+            out = await _dedupe_surfaced_kg(ctx, batch)
+            assert len(out) == 6
+        assert len(eh._KG_SURFACED_MEMORY) <= 3
 
     @pytest.mark.asyncio
     async def test_drops_already_seen(self):
