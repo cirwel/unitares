@@ -16,7 +16,8 @@
 
 ## What you'll have when you're done
 
-- Apache AGE + pgvector running on Homebrew PostgreSQL 17, with a `governance` database initialized.
+- Homebrew PostgreSQL 17 (`pgcrypto`, `pg_trgm`; optional `pgvector` for `bge-m3`/HNSW) with a `governance` database initialized and Apache AGE retired.
+- Pure-NumPy local semantic search (`UNITARES_EMBEDDING_RUNTIME=numpy`) requiring no PyTorch or compiled PostgreSQL extensions.
 - Redis running locally for production-grade session and identity continuity.
 - `python src/mcp_server.py` running on `127.0.0.1:8767`, listening on the MCP transport (`/mcp/`), REST (`/v1/tools/call`), and the dashboard (`/dashboard`).
 - A successful round-trip: fresh session → check-in → verdict.
@@ -29,9 +30,9 @@
 | Requirement | Why | How to check |
 |------------|-----|--------------|
 | macOS 12+ (Monterey or newer) | Homebrew formulae for PG 17 + Apple Silicon support | `sw_vers -productVersion` |
-| Xcode Command Line Tools | Required to build Apache AGE and pgvector from source | `xcode-select -p` (should print a path; if not, `xcode-select --install`) |
 | Homebrew | Package manager | `brew --version` (if missing, see [brew.sh](https://brew.sh)) |
-| ~2 GB free disk | Postgres data dir + Python venv + AGE build | `df -h ~` |
+| Xcode Command Line Tools *(optional)* | Only needed if compiling optional `pgvector` from source for `bge-m3`/HNSW | `xcode-select -p` (should print a path; if not, `xcode-select --install`) |
+| ~2 GB free disk | Postgres data dir + Python venv | `df -h ~` |
 | Network access to GitHub + PyPI + Homebrew | For installs | — |
 
 **Architecture note:** the playbook works on both Apple Silicon (`arm64`) and Intel (`x86_64`). It uses `$(brew --prefix postgresql@17)` everywhere instead of hardcoding `/opt/homebrew/...`, so you don't need to know which machine you're on.
@@ -50,10 +51,10 @@ brew services start redis
 The [Homebrew core pgvector formula](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/p/pgvector.rb)
 supports PostgreSQL 17 and 18 and currently declares both as build/test
 dependencies. Building or testing that formula can install PostgreSQL 18 as
-well. This playbook builds pgvector against PostgreSQL 17 explicitly in Step 2,
-so both extensions target the same server without requiring a second major
-version. PostgreSQL 17's bin directory also selects the matching `psql` and
-`createdb` commands for the later steps.
+well. If you opt into `pgvector` in Step 2, this playbook builds it against
+PostgreSQL 17 explicitly so it does not pull a second major version.
+PostgreSQL 17's bin directory also selects the matching `psql` and `createdb`
+commands for the later steps.
 
 **Expected:**
 
@@ -74,32 +75,16 @@ operator continuity.
 
 ---
 
-## Step 2 — Build Apache AGE and pgvector against PostgreSQL 17
+## Step 2 — (Optional) Build pgvector against PostgreSQL 17
 
-AGE is not in Homebrew core; the UNITARES tap provides a managed formula.
-This source-checkout path builds it manually against the exact `pg_config`
-from your Homebrew Postgres. Do not combine it with a tap-managed AGE install.
+Standard PostgreSQL 17 (`pgcrypto`, `pg_trgm`, both shipped in stock contrib)
+plus `UNITARES_EMBEDDING_RUNTIME=numpy` requires **no compiled extensions** —
+Apache AGE is retired, and pure-NumPy MiniLM runs semantic search over plain
+PostgreSQL `real[]` columns. Skip straight to Step 3 unless you want `pgvector`
+for `bge-m3` / HNSW semantic search.
 
-```bash
-export PG_CONFIG="$(brew --prefix postgresql@17)/bin/pg_config"
-git clone --depth 1 --branch PG17/v1.7.0-rc0 https://github.com/apache/age.git /tmp/age-build
-cd /tmp/age-build
-make PG_CONFIG="$PG_CONFIG"
-make install PG_CONFIG="$PG_CONFIG"
-cd -
-```
-
-**Expected:** `make install` ends without errors, and:
-
-```bash
-ls "$("$PG_CONFIG" --pkglibdir)/age.dylib"
-```
-
-**If `make` fails with `bison: command not found`:** `brew install bison flex` and prepend them to PATH: `export PATH="$(brew --prefix bison)/bin:$PATH"`. Re-run `make`.
-
-**If `make install` fails with permission errors:** the Homebrew postgres lib dir is user-writable on a normal install. If yours isn't (rare), check `ls -ld "$("$PG_CONFIG" --pkglibdir)"` — the directory should be owned by your user, not root. Don't `sudo` this; that creates a root-owned file Homebrew can't manage later.
-
-Then build pgvector 0.8.7 with the same `pg_config`, following its
+If you do want `pgvector`, build pgvector 0.8.7 against PostgreSQL 17's
+`pg_config`, following its
 [source installation instructions](https://github.com/pgvector/pgvector/tree/v0.8.7#installation).
 Use a new source directory; the following path is a suggested durable build
 location, not a managed UNITARES installation:
@@ -126,7 +111,7 @@ ls "$("$PG_CONFIG" --sharedir)/extension/vector.control"
 These steps install extension files only. Step 3 enables the extensions in the
 new database. On an existing installation, inspect any installed vector files
 before replacing them; do not mix a Homebrew-managed extension with a manual
-install. A PostgreSQL major-version upgrade requires rebuilding both extensions
+install. A PostgreSQL major-version upgrade requires rebuilding `pgvector`
 against that version's `pg_config`.
 
 ---
@@ -147,7 +132,8 @@ cd unitares
 createdb -h localhost -p 5432 governance
 
 export DB_POSTGRES_URL="postgresql://localhost:5432/governance"
-export DB_AGE_GRAPH=governance_graph
+export UNITARES_KNOWLEDGE_BACKEND=postgres
+export UNITARES_EMBEDDING_RUNTIME=numpy
 
 # Mark only the database just created successfully above, never an existing DB.
 export UNITARES_INSTALL_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
@@ -161,11 +147,12 @@ SQL
 **Expected:** each `psql` prints zero errors. Verify:
 
 ```bash
-psql "$DB_POSTGRES_URL" -c "SELECT extname, extversion FROM pg_extension WHERE extname IN ('age', 'vector');"
-#  extname | extversion
-# ---------+-----------
-#  age     | 1.7.0
-#  vector  | <installed version>
+psql "$DB_POSTGRES_URL" -c "SELECT extname, extversion FROM pg_extension WHERE extname IN ('pgcrypto', 'pg_trgm', 'vector') ORDER BY extname;"
+#  extname  | extversion
+# ----------+-----------
+#  pg_trgm  | <installed version>
+#  pgcrypto | <installed version>
+#  vector   | <optional; present if Step 2 was run>
 ```
 
 **On Homebrew Postgres**, the `postgres` superuser doesn't exist by default — your macOS username is the superuser, and the connection above (no user, no password) uses local trust auth. If you see `role "postgres" does not exist`, that's the reason; the URL above already omits the user/password.
@@ -304,12 +291,10 @@ For a Cloudflare tunnel: see `docs/operations/OPERATOR_RUNBOOK.md`. Anything bey
 |---------|-------------|-----|
 | `pg_isready: no response` | Postgres not started | `brew services restart postgresql@17`, wait, retry |
 | `redis-cli ping` does not return `PONG` | Redis not started | `brew services restart redis`, wait, retry |
-| `make` fails on AGE with `bison` errors | Apple's old bison shadows Homebrew's | `brew install bison && export PATH="$(brew --prefix bison)/bin:$PATH"` |
 | `psql: error: connection to server ... failed: FATAL: role "postgres" does not exist` | Homebrew Postgres uses your username | Export the trust-auth DSN from Step 3; do not add a synthetic `postgres` role just to satisfy a stale default |
 | `Address already in use` on port 8767 | Server already running | `lsof -i :8767` — stop the duplicate or use `--port 18767` and set `UNITARES_URL=http://127.0.0.1:18767` |
 | `relation "agents" does not exist` on first call | Wrong database or incomplete initialization | Confirm the configured database; use Step 3 only for an empty database, otherwise follow [interrupted bootstrap recovery](#recovering-an-interrupted-native-bootstrap) |
 | Syntax error at `:` after migration 062 commits | The 3.4.0 bootstrap used `psql -c` for a variable-expanded checksum update | Preserve the committed schema and follow [interrupted bootstrap recovery](#recovering-an-interrupted-native-bootstrap); the bootstrap fix ships in 3.5.0 |
-| `extension "age" is not available` | AGE built against wrong `pg_config` | Verify `$PG_CONFIG` points to your Homebrew PG 17, rebuild |
 | Dashboard loads but is empty | Expected — no agents yet | Run the CLI onboarding commands in Step 6 |
 
 For more, see `docs/guides/TROUBLESHOOTING.md`.
@@ -367,7 +352,7 @@ they are not commands to run against an operator's existing database.
 
 - **Pi / Lumen side (anima-mcp).** That's a separate install and a separate audit; deferred until cross-machine surface for anima-mcp is grep-checked.
 - **Multi-host fleet deployments.** This is a single-host install. Coordinated multi-host setups (governance on one Mac, anima on a Pi, dashboard on a third) require additional networking decisions outside the scope of "smooth install."
-- **Custom AGE / pgvector versions.** Pinned to AGE 1.7.0 + pgvector latest because that pairing is what the schema was developed against.
+- **Custom pgvector versions.** Optional Step 2 pins pgvector `v0.8.7` because that is what the PG17 bare-metal build was tested against; Apache AGE is retired.
 - **Production hardening** (TLS, bearer rotation, multi-tenant isolation). Those belong in a separate ops runbook, not in a stranger's first install.
 
 ---

@@ -1108,3 +1108,207 @@ def test_resume_from_planned_retries_stop_backup_and_finishes(
         "schema-check",
         "complete",
     ]
+
+
+@pytest.mark.parametrize("retired_name", ["apache-age", "unitares-age"])
+def test_resume_accepts_legacy_four_formula_journal_and_ignores_retired_age(
+    updater, monkeypatch, retired_name
+):
+    """A v5.2.0 journal carrying retired AGE formula entries must still resume
+    cleanly after writers are stopped, without upgrading or verifying AGE."""
+    legacy_target = _inventory(current="5.2.0", target="5.3.0")
+    legacy_target[retired_name] = {
+        "installed": "1.7.0",
+        "target": "1.7.0",
+        "pinned": False,
+    }
+    updater.write_journal(
+        {
+            "journal_version": update.JOURNAL_VERSION,
+            "stage": "packages_installed",
+            "writers_were_running": False,
+            "agent_count_before": 4,
+            "schema_before": 88,
+            "backup": "/private/backup.dump",
+            "target": legacy_target,
+            "config_sha256": _config_hash(updater),
+        }
+    )
+    loaded = updater.read_journal(required=True)
+    assert retired_name in loaded["target"]
+
+    monkeypatch.setattr(updater, "verify_quiesced", lambda: None)
+    monkeypatch.setattr(updater, "apply_migrations", lambda: None)
+    monkeypatch.setattr(updater, "schema_version", lambda: 89)
+    monkeypatch.setattr(updater, "agent_count", lambda: 4)
+    updater.brew.check_schema = lambda: None
+    assert updater.resume() == 0
+    assert updater.read_journal(required=True)["stage"] == "complete"
+
+    # Also verify resuming from backed_up ignores the retired formula during install.
+    backed_up = {
+        "journal_version": update.JOURNAL_VERSION,
+        "stage": "backed_up",
+        "writers_were_running": False,
+        "agent_count_before": 4,
+        "schema_before": 88,
+        "backup": "/private/old.dump",
+        "target": legacy_target,
+        "config_sha256": _config_hash(updater),
+    }
+    updater.write_journal(backed_up)
+    refreshed = _inventory(current="5.2.0", target="5.3.0")
+    monkeypatch.setattr(updater, "refresh_tap", lambda: None)
+    monkeypatch.setattr(updater, "repair_managed_links", lambda: None)
+    monkeypatch.setattr(updater, "inventory", lambda: refreshed)
+    monkeypatch.setattr(
+        updater,
+        "backup_database",
+        lambda target, **kwargs: Path("/private/refreshed.dump"),
+    )
+    monkeypatch.setattr(updater, "formula_state", lambda: {"redis": {}})
+    upgraded_calls = []
+
+    def fake_run(args, **kwargs):
+        upgraded_calls.append(args)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(update, "run", fake_run)
+    monkeypatch.setattr(
+        update.subprocess,
+        "run",
+        lambda args, **kwargs: (upgraded_calls.append(args) or SimpleNamespace(returncode=0)),
+    )
+    # After _upgrade_packages, inventory reports updated versions for active formulae only.
+    inv_iter = iter([refreshed, _inventory(current="5.3.0", target="5.3.0")])
+    monkeypatch.setattr(updater, "inventory", lambda: next(inv_iter))
+    monkeypatch.setattr(updater, "reexec", lambda: (_ for _ in ()).throw(SystemExit))
+    with pytest.raises(SystemExit):
+        updater.resume(assume_yes=True)
+    upgrade_cmd = next(cmd for cmd in upgraded_calls if "upgrade" in cmd)
+    assert f"{update.TAP}/{retired_name}" not in upgrade_cmd
+    assert f"{update.TAP}/unitares" in upgrade_cmd
+    assert f"{update.TAP}/unitares-lease-plane" in upgrade_cmd
+
+
+def test_update_works_without_optional_unitares_pgvector_installed(
+    updater, monkeypatch
+):
+    """A Homebrew install provisioned without optional unitares-pgvector must
+    succeed in inventory(), repair_managed_links(), and install_packages()."""
+    payload = {
+        "formulae": [
+            {
+                "name": "unitares",
+                "tap": update.TAP,
+                "linked_keg": "5.2.0",
+                "installed": [{"version": "5.2.0"}],
+                "versions": {"stable": "5.3.0"},
+                "revision": 0,
+                "pinned": True,
+            },
+            {
+                "name": "unitares-lease-plane",
+                "tap": update.TAP,
+                "linked_keg": "5.2.0",
+                "installed": [{"version": "5.2.0"}],
+                "versions": {"stable": "5.3.0"},
+                "revision": 0,
+                "pinned": True,
+            },
+            {
+                "name": "unitares-pgvector",
+                "tap": update.TAP,
+                "linked_keg": "",
+                "installed": [],
+                "versions": {"stable": "0.8.3"},
+                "revision": 0,
+                "pinned": False,
+            },
+        ]
+    }
+    monkeypatch.setattr(
+        updater,
+        "_brew_process",
+        lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(payload)),
+    )
+    inv = updater.inventory()
+    assert set(inv) == {"unitares", "unitares-lease-plane"}
+    assert "unitares-pgvector" not in inv
+    # Link repair must not complain about uninstalled optional unitares-pgvector.
+    updater.repair_managed_links()
+
+    # Journal validation accepts a 2-formula plan (no optional pgvector).
+    updater.write_journal(
+        {
+            "journal_version": update.JOURNAL_VERSION,
+            "stage": "backed_up",
+            "writers_were_running": False,
+            "config_sha256": _config_hash(updater),
+            "target": inv,
+        }
+    )
+    assert set(updater.read_journal(required=True)["target"]) == {
+        "unitares",
+        "unitares-lease-plane",
+    }
+
+    # install_packages only unpins, upgrades, and pins installed required formulae.
+    commands = []
+    monkeypatch.setattr(
+        update,
+        "run",
+        lambda args, **kwargs: (commands.append(args) or SimpleNamespace(returncode=0, stdout="", stderr="")),
+    )
+    monkeypatch.setattr(
+        update.subprocess,
+        "run",
+        lambda args, **kwargs: (commands.append(args) or SimpleNamespace(returncode=0)),
+    )
+    upgraded_payload = json.loads(json.dumps(payload))
+    for item in upgraded_payload["formulae"]:
+        if item["name"] in update.REQUIRED_FORMULAE:
+            item["linked_keg"] = "5.3.0"
+            item["installed"] = [{"version": "5.3.0"}]
+    monkeypatch.setattr(
+        updater,
+        "_brew_process",
+        lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(upgraded_payload)),
+    )
+    updater.install_packages(inv)
+    upgrade_cmd = next(cmd for cmd in commands if "upgrade" in cmd)
+    assert upgrade_cmd[-2:] == [
+        f"{update.TAP}/unitares",
+        f"{update.TAP}/unitares-lease-plane",
+    ]
+    assert not any("unitares-pgvector" in " ".join(cmd) for cmd in commands)
+
+
+def test_clear_legacy_age_session_preload_falls_back_to_local_admin_and_fails_closed(
+    updater, monkeypatch
+):
+    """When pg_db_role_setting still carries session_preload_libraries='age',
+    the updater resets it (falling back to local PG17 superuser when the app
+    role lacks permission) and refuses if neither connection can clear it."""
+    monkeypatch.setattr(updater, "_database_value", lambda sql: "unitares\tunitares\n")
+    attempts = []
+
+    def fake_run_fallback(args, **kwargs):
+        attempts.append(args)
+        # First call (non-superuser app URL) fails; second call (local admin) succeeds.
+        return SimpleNamespace(returncode=1 if len(attempts) == 1 else 0, stdout="", stderr="")
+
+    monkeypatch.setattr(update, "run", fake_run_fallback)
+    stmts = updater.clear_legacy_age_session_preload()
+    assert stmts == ['ALTER ROLE "unitares" IN DATABASE "unitares" RESET session_preload_libraries;']
+    assert len(attempts) == 2
+    assert "-U" in attempts[1]
+
+    # When both connections fail, fail closed with exact SQL instructions.
+    monkeypatch.setattr(
+        update,
+        "run",
+        lambda args, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="permission denied"),
+    )
+    with pytest.raises(update.Refusal, match='ALTER ROLE "unitares" IN DATABASE "unitares" RESET session_preload_libraries'):
+        updater.clear_legacy_age_session_preload()

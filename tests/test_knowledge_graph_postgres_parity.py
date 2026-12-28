@@ -389,3 +389,113 @@ def test_discovery_node_hydrates_archived_fields():
     as_dict = node.to_dict()
     assert as_dict["archived_at"] == "2026-12-27T00:00:00+00:00"
     assert as_dict["archive_reason"] == "r1_public_kg_ttl"
+
+
+@pytest.mark.parametrize(
+    ("vector_and_column_present", "expected"),
+    [(True, True), (False, False)],
+)
+@pytest.mark.asyncio
+async def test_postgres_backend_health_check_pgvector_table_available_checks_extension_and_column_type(
+    vector_and_column_present, expected
+):
+    """pgvector_table_available must check pg_extension + vector column type,
+    not merely to_regclass(), so a plain-Postgres real[] table reports False."""
+    from contextlib import asynccontextmanager
+
+    from src.db.postgres_backend import PostgresBackend
+
+    conn = MagicMock()
+    conn.fetchrow = AsyncMock(
+        return_value={
+            "schema_version": 89,
+            "identity_count": 1,
+            "active_session_count": 0,
+        }
+    )
+    conn.fetch = AsyncMock(
+        return_value=[{"extname": "pgcrypto"}, {"extname": "pg_trgm"}]
+    )
+    seen_queries: list[tuple[str, tuple]] = []
+
+    async def fake_fetchval(query, *args):
+        seen_queries.append((query, args))
+        return vector_and_column_present
+
+    conn.fetchval = fake_fetchval
+
+    backend = PostgresBackend.__new__(PostgresBackend)
+    backend._pool = MagicMock()
+    backend._pool.get_size.return_value = 1
+    backend._pool.get_idle_size.return_value = 1
+    backend._pool.get_max_size.return_value = 5
+    backend._db_url = "postgresql://user@localhost:5432/governance"
+    backend._age_graph = "governance_graph"
+
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+
+    backend.acquire = acquire
+
+    health = await backend.health_check()
+    assert health["status"] == "healthy"
+    assert health["missing_extensions"] == []
+    assert health["age_available"] is False
+    assert health["age_graph"] is None
+    assert health["pgvector_table_available"] is expected
+    assert len(seen_queries) == 1
+    sql, args = seen_queries[0]
+    assert "pg_extension WHERE extname = 'vector'" in sql
+    assert "t.typname = 'vector'" in sql
+    assert args == ("core.discovery_embeddings",)
+
+
+@pytest.mark.asyncio
+async def test_compose_base_vs_full_overlay_embedding_runtime_routing(monkeypatch):
+    """docker-compose.yml defaults route to pure-NumPy KnowledgeGraphLocalSearch,
+    while docker-compose.full.yml's overlay (empty runtime + bge-m3) routes to
+    KnowledgeGraphPostgres."""
+    from pathlib import Path
+    import yaml
+
+    import src.knowledge_graph as kg
+    from src import local_embedding_model
+    from src.storage.knowledge_graph_local_search import KnowledgeGraphLocalSearch
+
+    root = Path(__file__).resolve().parents[1]
+    base_env = yaml.safe_load((root / "docker-compose.yml").read_text())["services"][
+        "governance-mcp"
+    ]["environment"]
+    full_env = yaml.safe_load((root / "docker-compose.full.yml").read_text())["services"][
+        "governance-mcp"
+    ]["environment"]
+
+    # Base compose defaults: UNITARES_KNOWLEDGE_BACKEND=postgres, UNITARES_EMBEDDING_RUNTIME=numpy
+    assert "postgres" in str(base_env["UNITARES_KNOWLEDGE_BACKEND"])
+    assert "numpy" in str(base_env["UNITARES_EMBEDDING_RUNTIME"])
+    # Full overlay overrides runtime to "" and sets bge-m3
+    assert full_env["UNITARES_EMBEDDING_RUNTIME"] == ""
+    assert "bge-m3" in str(full_env["UNITARES_EMBEDDING_MODEL"])
+
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.setattr(KnowledgeGraphLocalSearch, "load", AsyncMock())
+    monkeypatch.setattr(KnowledgeGraphPostgres, "load", AsyncMock())
+
+    # Simulate base docker-compose.yml defaults
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "numpy")
+    monkeypatch.delenv("UNITARES_EMBEDDING_MODEL", raising=False)
+    assert local_embedding_model.local_runtime_active() is True
+    kg._graph_instance = None
+    kg._graph_lock = None
+    assert isinstance(await kg.get_knowledge_graph(), KnowledgeGraphLocalSearch)
+
+    # Simulate docker-compose.full.yml overlay
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "")
+    monkeypatch.setenv("UNITARES_EMBEDDING_MODEL", "bge-m3")
+    assert local_embedding_model.local_runtime_active() is False
+    kg._graph_instance = None
+    kg._graph_lock = None
+    graph = await kg.get_knowledge_graph()
+    assert type(graph) is KnowledgeGraphPostgres

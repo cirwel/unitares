@@ -375,9 +375,41 @@ return 0
             raise Refusal('Bootstrap was interrupted after DDL began. Preserve the database and journal for manual inspection; fresh bootstrap will not replay.')
         if self.state['stage'] == 'database_created':
             # Only the new database is modified; the application and every
-            # object it creates remain nonsuperuser.
-            self.sql((self.brew.app / 'db/postgres/init-extensions.sql').read_text(),
-                     database='unitares')
+            # object it creates remain nonsuperuser. Also clear any inherited
+            # session_preload_libraries='age' entry on the unitares role/db so
+            # removing retired Apache AGE can never lock out connections.
+            reset_age_preload = """
+DO $$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN
+        SELECT d.datname, rl.rolname
+        FROM pg_db_role_setting s
+        LEFT JOIN pg_database d ON d.oid = s.setdatabase
+        LEFT JOIN pg_roles rl ON rl.oid = s.setrole
+        WHERE (d.datname = 'unitares' OR rl.rolname = 'unitares')
+          AND EXISTS (
+              SELECT 1 FROM unnest(s.setconfig) AS cfg
+              WHERE cfg LIKE 'session_preload_libraries=%'
+                AND cfg ~ '(^|=|[,[:space:]])age([,[:space:]]|$)'
+          )
+    LOOP
+        IF r.rolname IS NOT NULL AND r.datname IS NOT NULL THEN
+            EXECUTE format('ALTER ROLE %I IN DATABASE %I RESET session_preload_libraries', r.rolname, r.datname);
+        ELSIF r.rolname IS NOT NULL THEN
+            EXECUTE format('ALTER ROLE %I RESET session_preload_libraries', r.rolname);
+        ELSIF r.datname IS NOT NULL THEN
+            EXECUTE format('ALTER DATABASE %I RESET session_preload_libraries', r.datname);
+        END IF;
+    END LOOP;
+END $$;
+"""
+            self.sql(
+                (self.brew.app / 'db/postgres/init-extensions.sql').read_text()
+                + reset_age_preload,
+                database='unitares',
+            )
             self.save('bootstrap_pending')
         if self.state['stage'] == 'bootstrap_pending':
             if marker != self.marker + ':bootstrapped':
