@@ -1067,8 +1067,13 @@ async def _try_resume_by_agent_uuid_direct(
     # A named UUID always goes through the ownership check below. The /mcp/
     # schema fills an omitted `resume` with False, so keying this on `resume`
     # let identity(agent_uuid=X) skip the check and mint a second agent. Only
-    # an explicit force_new, a request for a different agent, steps past it.
-    if not resume and coerce_bool(arguments.get("force_new"), default=False):
+    # an explicit force_new, a request for a different agent, steps past it,
+    # and only when the caller did not also send a true `resume`. Read from
+    # the arguments, coerced: REST fills no default, so `resume` there is True
+    # when omitted, and a string "false" would otherwise be truthy.
+    if coerce_bool(arguments.get("force_new"), default=False) and not coerce_bool(
+        arguments.get("resume"), default=False
+    ):
         return None
 
     # Identity Honesty Part C: PATH 0 must prove UUID ownership.
@@ -1656,16 +1661,16 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     _has_header_session = _has_valid_header_session(signals)
     _proof_origin = get_session_proof_origin()
 
-    # S13 v2-ontology gate: arg-less identity() from a fresh process-instance
-    # with no proof signal mints fresh by default per identity.md §"Layered
-    # taxonomy of continuity". Here `continuity_token`, `client_session_id`,
-    # `agent_uuid`, and non-inferred `agent_id` count as proof signals, whereas
-    # cosmetic `name` alone does not (#2708): `identity(name="X")` without
-    # session/UUID/token proof mints fresh and applies the label to the new
-    # agent, while a caller with an explicit header session (X-Session-ID or
-    # Mcp-Session-Id) can still resume and rename its bound agent through STEP 1.
-    # Middleware-injected `agent_id` from a server_inferred sticky/fingerprint
-    # binding does not count unless accompanied by an explicit header session.
+    # S13 v2-ontology gate: identity() with no proof signal. `continuity_token`
+    # (a string), a caller-sent `client_session_id`, `agent_uuid`, and
+    # non-inferred `agent_id` count as proof signals, whereas cosmetic `name`
+    # alone does not (#2708); a caller with an explicit header session
+    # (X-Session-ID or Mcp-Session-Id) can still resume and rename its bound
+    # agent through STEP 1. Middleware-injected `agent_id` from a
+    # server_inferred sticky/fingerprint binding does not count unless
+    # accompanied by an explicit header session. With no signal, strict
+    # identity answers without an agent; with strict off the call mints fresh
+    # per identity.md §"Layered taxonomy of continuity".
     from .credential_issuance import is_inferred_session_key
 
     _raw_csid = arguments.get("client_session_id")
@@ -1692,8 +1697,10 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
         and not _mw_res.get("created")
         else None
     )
+    _token_arg = arguments.get("continuity_token")
     _has_proof_signal = bool(
-        arguments.get("continuity_token")
+        # A token is a string; anything else is not one and proves nothing.
+        (isinstance(_token_arg, str) and _token_arg.strip())
         or _usable_csid_proof
         or arguments.get("agent_uuid")
         or (

@@ -1816,14 +1816,15 @@ Minor release adding `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous 
 - **Proof:** a `client_session_id` the REST route wrote into the call is not a
   proof signal, so a bare REST `identity` call gets the same answer.
 - **`agent_uuid`:** a named UUID reaches the ownership check when `resume` is
-  omitted or false, unless `force_new=true`. Under
+  omitted or false, unless `force_new=true` is sent without a true `resume`. Under
   `UNITARES_IDENTITY_STRICT=strict` a bare UUID is refused and nothing is
   minted; under `log` or `off` it resumes that UUID. It used to mint a second
   agent.
 - **Unchanged:** `force_new=true` and a declared `parent_agent_id` mint on a
   no-proof call; `STRICT_IDENTITY_REQUIRED=false` keeps the no-proof mint; a
-  caller-sent `client_session_id`, `agent_id` or session header that names no
-  agent still mints.
+  caller-sent `client_session_id` or `agent_id` that names no agent still
+  mints, as does `name` sent with a session header that has nothing bound. A
+  bare call with only such a header gets the new answer.
 - **Descriptions:** `identity` and `onboard` descriptions and the `identity`
   parameter descriptions say the above. The `identity` input schema digest
   and the surface digest move; no parameter is added or removed.

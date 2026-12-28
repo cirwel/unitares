@@ -217,7 +217,7 @@ is**:
    does not mint.
 
    A named `agent_uuid` reaches the PATH 0 ownership check whether or not
-   `resume` is set, unless `force_new=true` with a false `resume` asks for a
+   `resume` is set, unless `force_new=true` without a true `resume` asks for a
    different agent. That check is governed by `UNITARES_IDENTITY_STRICT`, not
    `STRICT_IDENTITY_REQUIRED`: under `strict` a bare UUID is refused and
    nothing is minted; under `log` or `off` it resumes that UUID.

@@ -2,7 +2,7 @@
 description: "Manual UNITARES governance check-in with an agent-authored judgment"
 ---
 
-The canonical copy of this command lives in the companion `unitares-governance-plugin` repo (`commands/checkin.md`). This copy adapts helper paths to this repo's `scripts/client/session_cache.py` and deliberately keeps repo-specific guidance the plugin copy does not yet carry: the `response_mode="compact"` default, the explanation that an argless `identity()` is gated to a fresh mint, the cache-token rule, the `--json` payload on the slot stamp, and no `reset-milestone` step (this repo's helper has none). Sections marked `<!-- repo-specific: keep on plugin sync -->` must survive a future sync from the plugin.
+The canonical copy of this command lives in the companion `unitares-governance-plugin` repo (`commands/checkin.md`). This copy adapts helper paths to this repo's `scripts/client/session_cache.py` and deliberately keeps repo-specific guidance the plugin copy does not yet carry: the `response_mode="compact"` default, the explanation that an argless `identity()` names no agent, the cache-token rule, the `--json` payload on the slot stamp, and no `reset-milestone` step (this repo's helper has none). Sections marked `<!-- repo-specific: keep on plugin sync -->` must survive a future sync from the plugin.
 
 Before calling tools, check for slot-scoped session caches in the current workspace.
 

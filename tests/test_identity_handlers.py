@@ -2810,6 +2810,24 @@ class TestHandleOnboardV2:
         mock_db.upsert_agent.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("token", [1, ["x"], {"a": 1}, "   "])
+    async def test_strict_non_string_continuity_token_is_not_proof(
+        self, patch_onboard_deps, mock_db, mock_redis, token
+    ):
+        """REST and use_tool skip schema validation, so continuity_token can
+        arrive as any JSON value. Only a non-empty string is a token."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+
+        data = parse_result(await handle_identity_adapter({"continuity_token": token}))
+
+        assert data["refused"] is True
+        assert data["surface_context"]["minted"] is False
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_strict_name_only_identity_saves_no_label_and_names_no_neighbour(
         self, patch_onboard_deps, mock_db, mock_redis
     ):
@@ -5018,6 +5036,30 @@ class TestIdentityAgentUuidDirectLookup:
         assert data["success"] is False
         assert data.get("uuid") is None
         mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resume_args", [{}, {"resume": "false"}, {"resume": None}])
+    async def test_agent_uuid_with_force_new_mints_when_resume_is_not_true(
+        self, patch_uuid_deps, mock_db, mock_redis, resume_args
+    ):
+        """REST passes no schema default, so `resume` may be absent, None or a
+        string. force_new without a true resume asks for a different agent in
+        every one of those forms."""
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        test_uuid = str(uuid.uuid4())
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+
+        data = parse_result(await handle_identity_adapter({
+            "client_session_id": "uuid-force-new",
+            "agent_uuid": test_uuid,
+            "force_new": True,
+            **resume_args,
+        }))
+
+        assert data["success"] is True
+        assert data["uuid"] != test_uuid
 
     @pytest.mark.asyncio
     async def test_agent_uuid_with_force_new_mints_a_different_agent(self, patch_uuid_deps, mock_db, mock_redis):

@@ -68,6 +68,10 @@ async def test_dispatch_tool_kwargs_string_unwrap():
     # The name parameter was unwrapped correctly - verify we got a valid response
     assert "uuid" in data or "agent_signature" in data or "existing_agent" in data, \
         f"Should have identity info, got: {data}"
+    # force_new and name ride inside kwargs: if they were not unwrapped, strict
+    # identity would answer without an agent instead of minting a named one.
+    assert data.get("refused") is not True, f"kwargs were not unwrapped: {data}"
+    assert data.get("uuid"), f"Expected a minted agent, got: {data}"
 
 
 @pytest.mark.asyncio
@@ -86,11 +90,21 @@ async def test_dispatch_tool_kwargs_dict_unwrap():
     # The name parameter was unwrapped correctly - verify we got a valid response
     assert "uuid" in data or "agent_signature" in data or "existing_agent" in data, \
         f"Should have identity info, got: {data}"
+    # force_new and name ride inside kwargs: if they were not unwrapped, strict
+    # identity would answer without an agent instead of minting a named one.
+    assert data.get("refused") is not True, f"kwargs were not unwrapped: {data}"
+    assert data.get("uuid"), f"Expected a minted agent, got: {data}"
 
 
 @pytest.mark.asyncio
-async def test_handle_identity_kwargs_dict_direct():
-    """handle_identity should unwrap kwargs dicts when bypassing dispatch_tool."""
+async def test_handle_identity_direct_does_not_unwrap_kwargs():
+    """Unwrapping is the dispatch pipeline's job (middleware unwrap_kwargs).
+    The handler called directly sees only a `kwargs` key, which is no proof
+    signal and no force_new, so strict identity answers without an agent.
+
+    This test used to assert only `success` and the presence of
+    `agent_signature`, which a minted agent without the name satisfied, so it
+    never showed that the direct path ignores `kwargs`."""
     from src.mcp_handlers.identity.handlers import handle_identity_adapter as handle_identity
 
     name = _make_unique_name("test_kwargs_direct")
@@ -98,9 +112,6 @@ async def test_handle_identity_kwargs_dict_direct():
     assert result, "Expected a response from identity"
 
     data = json.loads(result[0].text)
-    _extract_agent_id(data)
-    # With identity_v2, identity() succeeds and returns agent_signature
-    assert data.get("success") is True, f"Identity should succeed, got: {data}"
-    # The name parameter was unwrapped correctly - verify we got a valid response
-    assert "uuid" in data or "agent_signature" in data or "existing_agent" in data, \
-        f"Should have identity info, got: {data}"
+    assert data.get("refused") is True, f"Expected the no-proof answer, got: {data}"
+    assert data["surface_context"]["minted"] is False
+    assert name not in result[0].text
