@@ -567,33 +567,37 @@ async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, pg_db):
 
 @pytest.mark.asyncio
 async def test_clear_async_runs_pg_and_legacy_redis_deletes_concurrently(monkeypatch):
-    """PG and legacy Redis deletes run via asyncio.gather so latencies do not stack."""
-    class _SlowDeleteDB:
+    """PG and legacy Redis deletes overlap via asyncio.gather (deterministic rendezvous)."""
+    pg_entered = asyncio.Event()
+    redis_entered = asyncio.Event()
+
+    class _BarrierDeleteDB:
         @asynccontextmanager
         async def acquire(self, *, timeout=None):
             yield self
 
         async def execute(self, sql, *args, timeout=None):
-            await asyncio.sleep(0.08)
+            pg_entered.set()
+            await asyncio.wait_for(redis_entered.wait(), timeout=1.0)
             return "DELETE 1"
 
-    class _SlowDeleteRedis:
+    class _BarrierDeleteRedis:
         async def delete(self, *keys):
-            await asyncio.sleep(0.08)
+            redis_entered.set()
+            await asyncio.wait_for(pg_entered.wait(), timeout=1.0)
             return 1
 
     async def _redis():
-        return _SlowDeleteRedis()
+        return _BarrierDeleteRedis()
 
-    monkeypatch.setattr(ha, "_get_db", lambda: _SlowDeleteDB())
+    monkeypatch.setattr(ha, "_get_db", lambda: _BarrierDeleteDB())
     monkeypatch.setattr(ha, "_redis_configured", lambda: True)
     monkeypatch.setattr(ha, "_get_redis", _redis)
 
-    started = time.monotonic()
+    # Sequential execution would deadlock on the first barrier and time out;
+    # concurrent execution via asyncio.gather completes immediately.
     await ha.clear_async("codex:host-adapter")
-    elapsed = time.monotonic() - started
-    # Sequential would be >= 0.16s; concurrent finishes near 0.08s.
-    assert elapsed < 0.14
+    assert pg_entered.is_set() and redis_entered.is_set()
 
 
 @pytest.mark.asyncio

@@ -509,12 +509,12 @@ async def clear_async(host_id: str) -> None:
     bring back its old window.
 
     When Redis is enabled, the PostgreSQL and legacy Redis deletes execute
-    concurrently so worst-case latency is bounded by
-    ``max(DB_TIMEOUT_S, REDIS_TIMEOUT_S)``. If either store delete fails, the
-    stored copy outlives the recovery: a restart before it expires reloads the
-    window, and the host is refused until it lapses (at most the 12h cap;
-    consult fails over meanwhile). That is logged once per host until both
-    deletes land."""
+    concurrently so the store-delete phase (once the per-host write lock is
+    acquired) is bounded by ``max(DB_TIMEOUT_S, REDIS_TIMEOUT_S)``. If either
+    store delete fails, the stored copy outlives the recovery: a restart before
+    it expires reloads the window, and the host is refused until it lapses (at
+    most the 12h cap; consult fails over meanwhile). That is logged once per
+    host until both deletes land."""
     redis_configured = _redis_configured()
     redis_result: Any = None
     async with _write_lock(host_id):
