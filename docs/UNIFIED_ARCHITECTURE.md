@@ -150,7 +150,7 @@ Identity is **not** auto-resumed across process boundaries. Per the v2 identity 
 
 ## Knowledge Graph
 
-Agents contribute discoveries to a shared store. **The relational rows are canonical.** The Docker quickstart and `.env.example` set `UNITARES_KNOWLEDGE_BACKEND=age`, which also writes the graph over those rows in Apache AGE; unset, a native install resolves to `postgres` (`auto` with `DB_BACKEND=postgres`), which serves the rows and full-text search without the graph. The AGE *extension* is required either way — lineage and other graph reads use it through `graph_query`. The factory lives in [`src/knowledge_graph.py`](../src/knowledge_graph.py).
+Agents contribute discoveries to a shared store. **The relational rows are canonical.** The Docker quickstart and `.env.example` set `UNITARES_KNOWLEDGE_BACKEND=age`, which also writes the graph over those rows in Apache AGE; unset, a native install resolves to `postgres` (`auto` with `DB_BACKEND=postgres`), which serves the rows and full-text search without the graph. The AGE *extension* is required either way while AGE remains in the stack — remaining knowledge-graph, concept, and flow reads use it through `graph_query` (agent lineage uses relational `core.identities` and no longer reads AGE). The factory lives in [`src/knowledge_graph.py`](../src/knowledge_graph.py).
 
 - Discoveries tagged with agent state, severity, and type
 - Searchable across all agents and sessions; hybrid RRF (vector + FTS) requires the AGE backend and `UNITARES_ENABLE_HYBRID`, which defaults off. The `unitares` command has it on without AGE: [`KnowledgeGraphLocalSearch`](../src/storage/knowledge_graph_local_search.py) compares vectors in memory
