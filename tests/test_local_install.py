@@ -957,3 +957,169 @@ def test_long_pgdata_path_error_names_the_byte_limit(monkeypatch, tmp_path):
     with pytest.raises(local_install.LocalInstallError) as caught:
         local_install._check_pgdata_path(long_home)
     assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)
+
+
+# --- after a start typed in a terminal ----------------------------------------
+
+
+def _fake_tools(tmp_path, monkeypatch, listings: dict[str, str]) -> Path:
+    """Stand-ins for the agents' command-line tools, each printing the server
+    list it is given and noting every call; plus uvx. Only these are on PATH."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls.txt"
+    for program, listing in listings.items():
+        (tmp_path / f"{program}.list").write_text(listing)
+        script = bin_dir / program
+        script.write_text(
+            "#!/bin/sh\n"
+            f'echo "{program} $*" >> "{calls}"\n'
+            f'if [ "$2" = list ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
+        )
+        script.chmod(0o755)
+    uvx = bin_dir / "uvx"
+    uvx.write_text("#!/bin/sh\nexit 0\n")
+    uvx.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("UNITARES_LOCAL_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
+    return calls
+
+
+def _calls(calls: Path) -> list[str]:
+    return calls.read_text().splitlines() if calls.exists() else []
+
+
+def test_a_terminal_start_connects_the_agents_it_finds_and_says_what_to_try(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "claude": "No MCP servers configured. Use `claude mcp add` to add a server.\n",
+        "agy": "No MCP servers configured.\n",
+    })
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda question: asked.append(question) or "")
+
+    local_install._welcome(tmp_path)
+
+    uvx = str(tmp_path / "bin" / "uvx")
+    assert asked == ["Connect Claude Code and Antigravity now? [Y/n] "]
+    added = [call for call in _calls(calls) if " add " in call]
+    # Claude Code: for every folder, and the name before -e, which takes values up to the next option.
+    assert added == [
+        f"claude mcp add unitares --scope user -- {uvx} unitares",
+        f"agy mcp add unitares {uvx} unitares",
+    ]
+    out = capsys.readouterr().out
+    assert "Claude Code  not connected" in out and "Antigravity  not connected" in out
+    assert "  Codex " not in out  # Not installed here, so not offered.
+    assert "Claude Code: connected." in out and "Antigravity: connected." in out
+    assert "Checked: an agent's command reaches this server." in out
+    assert '"What notes are in unitares?"' in out
+    assert local_install._PLUGIN_URL in out
+
+
+def test_connected_agents_and_the_plugin_are_left_alone(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "claude": "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\n",
+        "codex": json.dumps([{"name": "unitares", "transport": {"type": "stdio", "command": "uvx"}}]),
+    })
+    monkeypatch.setattr("builtins.input", lambda question: pytest.fail(f"asked {question!r}"))
+
+    local_install._welcome(tmp_path)
+
+    assert not [call for call in _calls(calls) if " add " in call]
+    out = capsys.readouterr().out
+    assert "Claude Code  connected" in out and "Codex        connected" in out
+    assert local_install._PLUGIN_URL not in out  # The plugin is in already.
+
+
+def test_declining_shows_the_commands_to_type_instead(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {"codex": "[]"})
+    monkeypatch.setattr("builtins.input", lambda question: "n")
+
+    local_install._welcome(tmp_path)
+
+    assert not [call for call in _calls(calls) if " add " in call]
+    out = capsys.readouterr().out
+    assert f"To connect by hand:\n  codex mcp add unitares -- {tmp_path / 'bin' / 'uvx'} unitares\n" in out
+
+
+def test_a_tool_that_cannot_list_its_servers_is_not_changed(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": ""})
+    (tmp_path / "bin" / "claude").write_text(f'#!/bin/sh\necho "claude $*" >> "{calls}"\nexit 3\n')
+    monkeypatch.setattr("builtins.input", lambda question: pytest.fail(f"asked {question!r}"))
+
+    local_install._welcome(tmp_path)
+
+    assert _calls(calls) == ["claude mcp list"]
+    out = capsys.readouterr().out
+    assert "Claude Code  could not check" in out
+    assert "claude mcp add unitares --scope user --" in out
+
+
+def test_each_agent_is_told_the_port_and_home_this_server_uses(tmp_path, monkeypatch):
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": "", "codex": "[]", "agy": ""})
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda question: asked.append(question) or "y")
+
+    local_install._welcome(tmp_path)
+
+    assert asked == ["Connect Claude Code, Codex and Antigravity now? [Y/n] "]
+    uvx = str(tmp_path / "bin" / "uvx")
+    port, home = "UNITARES_LOCAL_PORT=18767", f"UNITARES_LOCAL_HOME={tmp_path}"
+    assert [call for call in _calls(calls) if " add " in call] == [
+        f"claude mcp add unitares --scope user -e {port} -e {home} -- {uvx} unitares",
+        f"codex mcp add unitares --env {port} --env {home} -- {uvx} unitares",
+        f"agy mcp add --env {port} --env {home} unitares {uvx} unitares",
+    ]
+
+
+def test_without_uv_nothing_is_offered_but_the_way_to_get_it(tmp_path, monkeypatch, capsys):
+    _fake_tools(tmp_path, monkeypatch, {"claude": ""})
+    (tmp_path / "bin" / "uvx").unlink()
+    monkeypatch.setattr("builtins.input", lambda question: pytest.fail(f"asked {question!r}"))
+
+    local_install._welcome(tmp_path)
+
+    assert "install uv (https://docs.astral.sh/uv/) and run this again" in capsys.readouterr().out
+
+
+def _agent_command(tmp_path, body: str) -> list[str]:
+    script = tmp_path / "agent.py"
+    script.write_text("import json, sys\n" + body)
+    return [sys.executable, str(script)]
+
+
+def test_the_check_starts_the_agents_command_and_asks_it_to_begin_a_session(tmp_path):
+    answers = _agent_command(tmp_path, (
+        "request = json.loads(sys.stdin.readline())\n"
+        "assert request['method'] == 'initialize'\n"
+        "print(json.dumps({'jsonrpc': '2.0', 'id': request['id'],"
+        " 'result': {'serverInfo': {'name': 'unitares'}}}), flush=True)\n"
+        "sys.stdin.read()\n"  # An agent's connection stays open until it is ended.
+    ))
+    assert local_install._entry_answers(answers, {}) is None
+
+    fails = _agent_command(tmp_path, "print('unitares: the server did not start', file=sys.stderr)\nsys.exit(1)\n")
+    assert local_install._entry_answers(fails, {}) == "unitares: the server did not start"
+
+    wrong = _agent_command(tmp_path, "sys.stdin.readline()\nprint('{\"jsonrpc\": \"2.0\", \"id\": 1, \"error\": {}}')\n")
+    assert local_install._entry_answers(wrong, {}) == "it did not answer"
+
+
+def test_only_a_terminal_start_that_found_a_server_goes_on_to_connect_agents(monkeypatch, tmp_path):
+    welcomed = []
+    monkeypatch.setattr(local_install, "server_home", lambda: tmp_path)
+    monkeypatch.setattr(local_install, "ensure_running", lambda announce=False: 7)
+    monkeypatch.setattr(local_install, "_welcome", welcomed.append)
+    monkeypatch.setattr(local_install.sys.stdin, "isatty", lambda: True)
+
+    monkeypatch.setattr(local_install, "_show_status", lambda home: 1)
+    assert local_install.cli_main([]) == 1
+    assert welcomed == []
+
+    monkeypatch.setattr(local_install, "_show_status", lambda home: 0)
+    assert local_install.cli_main([]) == 0
+    assert welcomed == [tmp_path]

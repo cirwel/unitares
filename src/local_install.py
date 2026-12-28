@@ -846,6 +846,224 @@ def _stop(home: Path) -> int:
     return 1
 
 
+# --- after a start typed in a terminal ------------------------------------------
+#
+# A person who typed `unitares` has a server and no sign that anything can use
+# it. So it says which agents on this computer are connected, offers to connect
+# the others, checks that an agent's command reaches the server, and says what
+# to ask an agent first.
+
+
+class _Tool(NamedTuple):
+    name: str
+    program: str
+    list_args: tuple[str, ...]
+
+
+_TOOLS = (
+    _Tool("Claude Code", "claude", ("mcp", "list")),
+    _Tool("Codex", "codex", ("mcp", "list", "--json")),
+    _Tool("Antigravity", "agy", ("mcp", "list")),
+)
+_PLUGIN_URL = "https://github.com/cirwel/unitares-governance-plugin"
+
+
+class _Listing(NamedTuple):
+    connected: bool | None  # None: the tool could not say.
+    plugin: bool
+
+
+def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
+    """What a tool's own server list says. Any entry that names UNITARES, the
+    person's or the plugin's, means the tool is connected already."""
+    try:
+        # From this install's folder, which no tool trusts as a project, so
+        # Claude Code lists its servers without starting each one to check it.
+        done = subprocess.run(
+            [path, *tool.list_args], cwd=home, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _Listing(None, False)
+    if done.returncode != 0:
+        return _Listing(None, False)
+    text = done.stdout.lower()
+    return _Listing("unitares" in text, "unitares-governance" in text)
+
+
+def _agent_entry() -> list[str] | None:
+    """The command an agent runs to reach this server, by full path, since an
+    app opened from the Dock does not get the terminal's PATH."""
+    uvx = shutil.which("uvx")
+    if uvx:
+        return [uvx, "unitares"]
+    own = shutil.which("unitares")
+    return [own] if own else None
+
+
+def _entry_environment(home: Path) -> dict[str, str]:
+    """Settings an agent's command needs to find this same server and data."""
+    env = {}
+    if os.environ.get("UNITARES_LOCAL_PORT", "").strip():
+        env["UNITARES_LOCAL_PORT"] = os.environ["UNITARES_LOCAL_PORT"].strip()
+    if os.environ.get("UNITARES_LOCAL_HOME", "").strip() or os.environ.get("XDG_DATA_HOME", "").strip():
+        env["UNITARES_LOCAL_HOME"] = str(home)
+    return env
+
+
+def _add_command(tool: _Tool, path: str, entry: list[str], env: dict[str, str]) -> list[str]:
+    settings = [f"{name}={value}" for name, value in env.items()]
+    if tool.program == "claude":
+        # The name comes first: `-e` takes every value up to the next option.
+        return [path, "mcp", "add", "unitares", "--scope", "user",
+                *[part for setting in settings for part in ("-e", setting)], "--", *entry]
+    if tool.program == "codex":
+        return [path, "mcp", "add", "unitares",
+                *[part for setting in settings for part in ("--env", setting)], "--", *entry]
+    # Antigravity reads its options only before the name.
+    return [path, "mcp", "add", *[part for setting in settings for part in ("--env", setting)], "unitares", *entry]
+
+
+def _shown(command: list[str], tool: _Tool) -> str:
+    """A command as the person would type it."""
+    import shlex
+
+    return shlex.join([tool.program, *command[1:]])
+
+
+def _entry_answers(entry: list[str], env: dict[str, str]) -> str | None:
+    """Start the agents' command the way an agent does and ask it to begin an
+    MCP session. None when the server answers; otherwise what went wrong."""
+    import select
+    import tempfile
+
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "unitares-setup-check", "version": "1"}},
+    }
+    with tempfile.TemporaryFile() as errors:
+        try:
+            agent = subprocess.Popen(
+                entry, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                env={**os.environ, **env}, start_new_session=True,
+            )
+        except OSError as exc:
+            return str(exc)
+        reply = b""
+        try:
+            agent.stdin.write(json.dumps(request).encode() + b"\n")
+            agent.stdin.flush()
+            deadline = time.monotonic() + 60
+            while b"\n" not in reply and time.monotonic() < deadline:
+                ready, _, _ = select.select([agent.stdout], [], [], 0.5)
+                if ready:
+                    chunk = os.read(agent.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    reply += chunk
+        except OSError:
+            pass
+        finally:
+            agent.terminate()
+            try:
+                agent.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                agent.kill()
+                agent.wait()
+        try:
+            answer = json.loads(reply.split(b"\n", 1)[0])
+        except ValueError:
+            answer = None
+        if isinstance(answer, dict) and isinstance(answer.get("result"), dict) and answer["result"].get("serverInfo"):
+            return None
+        errors.seek(0)
+        said = [line for line in errors.read().decode(errors="replace").splitlines() if line.strip()]
+    return said[-1].strip() if said else "it did not answer"
+
+
+def _listed(names: list[str]) -> str:
+    return " and ".join(names) if len(names) < 3 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _ask(question: str) -> bool:
+    try:
+        answer = input(f"{question} [Y/n] ").strip().lower()
+    except EOFError:
+        print()
+        return False
+    return answer in ("", "y", "yes")
+
+
+def _welcome(home: Path) -> None:
+    """Connect this computer's agents, check the connection, say what to try."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    entry = _agent_entry()
+    env = _entry_environment(home)
+    found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
+    print()
+    plugin = False
+    if not found:
+        print("No Claude Code, Codex or Antigravity on this computer. In another MCP client,")
+        print(f"add this as a local (stdio) server command: {' '.join(entry or ['uvx', 'unitares'])}")
+    else:
+        print("Checking which agents are connected...", flush=True)
+        with ThreadPoolExecutor(len(found)) as pool:
+            listings = list(pool.map(lambda found_tool: _listing(found_tool[1], found_tool[0], home), found))
+        plugin = any(listing.plugin for listing in listings)
+        width = max(len(tool.name) for tool, _ in found)
+        missing = []
+        for (tool, path), listing in zip(found, listings):
+            state = {True: "connected", False: "not connected", None: "could not check"}[listing.connected]
+            print(f"  {tool.name:<{width}}  {state}")
+            if listing.connected is not True:
+                missing.append((tool, path, listing.connected is None))
+        if missing and entry is None:
+            print("To connect them, install uv (https://docs.astral.sh/uv/) and run this again.")
+        elif missing:
+            offered = [(tool, path) for tool, path, unknown in missing if not unknown]
+            if offered and _ask(f"Connect {_listed([tool.name for tool, _ in offered])} now?"):
+                for tool, path in offered:
+                    command = _add_command(tool, path, entry, env)
+                    try:
+                        done = subprocess.run(
+                            command, cwd=home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                        )
+                        failure = None if done.returncode == 0 else (
+                            (done.stderr or done.stdout).strip().splitlines() or [f"exit {done.returncode}"]
+                        )[-1]
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        failure = str(exc)
+                    if failure is None:
+                        print(f"  {tool.name}: connected. Its next new session can use UNITARES.")
+                    else:
+                        print(f"  {tool.name}: did not connect ({failure}). By hand: {_shown(command, tool)}")
+                offered = []
+            later = [(tool, path) for tool, path, unknown in missing if unknown] + offered
+            if later:
+                print("To connect by hand:")
+                for tool, path in later:
+                    print(f"  {_shown(_add_command(tool, path, entry, env), tool)}")
+    if entry is not None:
+        problem = _entry_answers(entry, env)
+        if problem is None:
+            print("Checked: an agent's command reaches this server.")
+        else:
+            print(f"Check failed: an agent's command got no answer ({problem}). See {home / 'server.log'}.")
+    print()
+    print("Try it: in a new agent session, ask")
+    print('  "Save a note in unitares: hello from my first session."')
+    print("then, in another new session,")
+    print('  "What notes are in unitares?"')
+    if not plugin:
+        print()
+        print("Agents use UNITARES when you ask them to. For Claude Code, Codex or Antigravity")
+        print(f"to use it on their own, add the plugin: {_PLUGIN_URL}")
+        print("It brings its own connection: once it is in, remove the `unitares` entry")
+        print("(for example `claude mcp remove unitares -s user`), or every tool shows twice.")
+
+
 def _installed_version() -> str:
     """The version the server will report: a checkout's VERSION, else the package's own."""
     from src.versioning import load_version_from_file
@@ -881,7 +1099,10 @@ def cli_main(argv: list[str] | None = None) -> int:
         interactive = sys.stdin.isatty()
         port = ensure_running(announce=True) if interactive else ensure_running()
         if interactive:
-            return _show_status(server_home())
+            code = _show_status(server_home())
+            if code == 0:
+                _welcome(server_home())
+            return code
         import anyio
 
         anyio.run(_join, port)
