@@ -121,6 +121,34 @@ def test_decision_case_study_is_linked_and_renders_the_comparison(tmp_path):
     assert "last available read" in trace[0].tail
     assert "proposes a feature freeze" in trace[1].tail
     assert "keep Discord as a fallback" in trace[2].tail
+
+    assert 'href="#searching-across-sessions"' in study
+    assert 'id="searching-across-sessions"' in study
+    live = figure("retrieval retrieval-live")
+    assert "Claude on the left and Gemini on the right" in live.findtext("figcaption/span")
+    split, available = live.findall("div/section")
+    totals = {"T3 alone": 0, "T3 + optional UNITARES": 0}
+    # Two models per topic, always Claude then Gemini. Check the specific
+    # misses as well as the totals so a swapped topic cannot silently pass.
+    for panel, topics, scores in (
+        (split, ["Accounts", "Portal", "Timeouts"], ["000000", "111011"]),
+        (available, ["Connector", "Migration", "Fallback"], ["111011", "111011"]),
+    ):
+        assert [s.text for s in panel.findall("div[@class='retrieval-topics']/span")] == topics
+        assert [s.text.rstrip(".") for s in panel.findall("details/p/strong")] == topics
+        for row, label, expected in zip(panel.findall("div[strong]"), totals, scores, strict=True):
+            assert row.text.strip() == label
+            pairs = row.findall("span[@aria-hidden='true']/span")
+            assert [len(pair.findall("i")) for pair in pairs] == [2, 2, 2]
+            blocks = "".join("1" if block.get("class") == "hit" else "0" for pair in pairs for block in pair)
+            assert blocks == expected
+            assert "".join(row.find("strong").itertext()) == f"{expected.count('1')}/6"
+            totals[label] += blocks.count("1")
+
+    prose = " ".join(study.split())
+    assert f"<strong>{totals['T3 + optional UNITARES']} complete answers out of 12</strong>" in prose
+    assert f"compared with <strong>{totals['T3 alone']} out of 12</strong>" in prose
+
     assert 'id="study-limits"' in study
     assert "t3-thread://" not in study
     assert "/Users/" not in study
