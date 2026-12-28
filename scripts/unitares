@@ -1537,14 +1537,17 @@ def extract_env_pgdata(raw_env):
     return ""
 
 raw_pgdata = args_data_dir(pg.get("command")) or args_data_dir(pg.get("entrypoint")) or extract_env_pgdata(pg.get("environment"))
+DEFAULT_PGDATA = "/var/lib/postgresql/18/docker"
 if raw_pgdata:
     if not raw_pgdata.startswith("/"):
         sys.exit(2)
-    pgdata_root = os.path.normpath(raw_pgdata)
-    if pgdata_root == "/":
+    pgdata_effective = os.path.normpath(raw_pgdata)
+    if pgdata_effective == "/":
         sys.exit(2)
+    pgdata_match_root = pgdata_effective
 else:
-    pgdata_root = "/var/lib/postgresql"
+    pgdata_effective = DEFAULT_PGDATA
+    pgdata_match_root = "/var/lib/postgresql"
 
 def is_pg_data_target(target: str) -> bool:
     t = target.strip()
@@ -1553,7 +1556,7 @@ def is_pg_data_target(target: str) -> bool:
     t = os.path.normpath(t)
     if t == "/":
         return False
-    return t == pgdata_root or pgdata_root.startswith(t + "/") or t.startswith(pgdata_root + "/")
+    return t == pgdata_match_root or pgdata_match_root.startswith(t + "/") or t.startswith(pgdata_match_root + "/")
 
 for mount in pg.get("volumes") or []:
     mtype = None
@@ -1584,6 +1587,9 @@ for mount in pg.get("volumes") or []:
         continue
     if mtype not in ("volume", "bind") or not source:
         sys.exit(2)
+    norm_target = os.path.normpath(target.strip())
+    if "|" in norm_target:
+        sys.exit(2)
     if mtype == "volume":
         vcfg = top_vols.get(source)
         if isinstance(vcfg, dict) and vcfg.get("name"):
@@ -1593,23 +1599,27 @@ for mount in pg.get("volumes") or []:
             effective = str(ext["name"]).strip() if isinstance(ext, dict) and ext.get("name") else source
         else:
             effective = f"{project}_{source}"
-        if not effective:
+        if not effective or "|" in effective:
             sys.exit(2)
-        resolved_vols.add(effective)
+        resolved_vols.add((effective, norm_target))
     elif mtype == "bind":
         expanded = os.path.expanduser(source)
         if not os.path.isabs(expanded):
             expanded = os.path.join(repo_root, expanded)
-        resolved_binds.add(os.path.realpath(expanded))
+        real_bind = os.path.realpath(expanded)
+        if "|" in real_bind:
+            sys.exit(2)
+        resolved_binds.add((real_bind, norm_target))
 
 has_age_preload = args_have_age_preload(pg.get("command")) or args_have_age_preload(pg.get("entrypoint"))
 print(f"project={project}")
-print(f"pgdata={pgdata_root}")
+print(f"pgdata={pgdata_effective}")
+print(f"pgdata_match={pgdata_match_root}")
 print(f"compose_age_preload={1 if has_age_preload else 0}")
-for v in sorted(resolved_vols):
-    print(f"volume={v}")
-for b in sorted(resolved_binds):
-    print(f"bind={b}")
+for v, t in sorted(resolved_vols):
+    print(f"volume={v}|{t}")
+for b, t in sorted(resolved_binds):
+    print(f"bind={b}|{t}")
 ' || return 2
 }
 
@@ -1638,33 +1648,38 @@ _compose_project_name() {
 _compose_postgres_volumes() {
     local meta
     meta=$(_compose_postgres_meta) || return 2
-    printf '%s\n' "$meta" | sed -n 's/^volume=//p'
+    printf '%s\n' "$meta" | sed -n 's/^volume=//p' | cut -d'|' -f1
 }
 
 _postgres_volume_fingerprint() {
     # Inspect every effective named volume and bind-mounted PostgreSQL data
-    # directory mounted by services.postgres-age and print sorted fingerprint
-    # lines (`<Name>|<CreatedAt>` for volumes, `bind|<realpath>|<id>` for
-    # non-empty bind directories). Returns:
+    # directory mounted by services.postgres-age and print the cluster PGDATA
+    # header (`pgdata=<path>`) followed by sorted fingerprint lines
+    # (`<Name>|<CreatedAt>|<dest>` for volumes, `bind|<realpath>|<dest>|<id>`
+    # for non-empty bind directories). Returns:
     #   0 — at least one effective volume or non-empty bind directory exists
     #   1 — none exist / all bind directories are missing or empty (fresh)
     #   2 — Compose config, Docker inspection, or bind check failed (fail closed)
-    local meta line vol bind_dir info err_msg errfile bind_rc
+    local meta pgdata line rest vol dest bind_dir info err_msg errfile bind_rc
     meta=$(_compose_postgres_meta) || return 2
+    pgdata=$(printf '%s\n' "$meta" | sed -n 's/^pgdata=//p' | head -n 1)
+    [ -n "$pgdata" ] || return 2
     local -a found=()
     errfile=$(mktemp) || return 2
     while IFS= read -r line; do
         case "$line" in
             volume=*)
-                vol="${line#volume=}"
-                [ -n "$vol" ] || continue
+                rest="${line#volume=}"
+                vol="${rest%|*}"
+                dest="${rest##*|}"
+                [ -n "$vol" ] && [ -n "$dest" ] && [ "$rest" != "$vol" ] || { rm -f "$errfile"; return 2; }
                 if info=$(docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$vol" 2>"$errfile"); then
                     info=$(printf '%s' "$info" | tr -d '\r\n')
                     if [ -z "$info" ] || [ "${info#*|}" = "$info" ] || [ -z "${info#*|}" ]; then
                         rm -f "$errfile"
                         return 2
                     fi
-                    found+=("$info")
+                    found+=("${info}|${dest}")
                 else
                     err_msg=$(cat "$errfile" 2>/dev/null || true)
                     if printf '%s' "$err_msg" | grep -qi "no such volume"; then
@@ -1676,12 +1691,16 @@ _postgres_volume_fingerprint() {
                 fi
                 ;;
             bind=*)
-                bind_dir="${line#bind=}"
-                [ -n "$bind_dir" ] || continue
+                rest="${line#bind=}"
+                bind_dir="${rest%|*}"
+                dest="${rest##*|}"
+                [ -n "$bind_dir" ] && [ -n "$dest" ] && [ "$rest" != "$bind_dir" ] || { rm -f "$errfile"; return 2; }
                 bind_rc=0
                 info=$(python3 -c '
 import os, pathlib, sys
 p = pathlib.Path(sys.argv[1])
+dest = os.path.normpath(sys.argv[2])
+pgdata = os.path.normpath(sys.argv[3])
 if not p.exists():
     sys.exit(1)
 if not p.is_dir():
@@ -1694,7 +1713,14 @@ if not entries:
     sys.exit(1)
 real = os.path.realpath(p)
 pg_ver = None
-for candidate in (p / "PG_VERSION", p / "data" / "PG_VERSION"):
+candidates = []
+if pgdata == dest:
+    candidates.append(p / "PG_VERSION")
+elif pgdata.startswith(dest + "/"):
+    rel = os.path.relpath(pgdata, dest)
+    candidates.append(p / rel / "PG_VERSION")
+candidates.extend((p / "PG_VERSION", p / "data" / "PG_VERSION"))
+for candidate in candidates:
     if candidate.is_file():
         pg_ver = candidate
         break
@@ -1709,8 +1735,8 @@ if pg_ver is None:
             break
 st = os.stat(pg_ver) if pg_ver is not None else os.stat(p)
 tag = f"pgv:{st.st_ino}:{st.st_mtime_ns}" if pg_ver is not None else f"dir:{st.st_ino}:{st.st_mtime_ns}"
-print(f"bind|{real}|{tag}")
-' "$bind_dir" 2>/dev/null) || bind_rc=$?
+print(f"bind|{real}|{dest}|{tag}")
+' "$bind_dir" "$dest" "$pgdata" 2>/dev/null) || bind_rc=$?
                 if [ "$bind_rc" -eq 0 ] && [ -n "$info" ]; then
                     found+=("$info")
                 elif [ "$bind_rc" -eq 1 ]; then
@@ -1726,6 +1752,7 @@ print(f"bind|{real}|{tag}")
     if [ "${#found[@]}" -eq 0 ]; then
         return 1
     fi
+    printf 'pgdata=%s\n' "$pgdata"
     printf '%s\n' "${found[@]}" | LC_ALL=C sort
     return 0
 }
@@ -1801,7 +1828,7 @@ _guard_absent_postgres_volume() {
     MIGRATION_AGE_SWAP_BLOCKED=1
     MIGRATION_PG_CONTAINER_EXISTED=0
     if [ "$vol_rc" -eq 0 ]; then
-        vol_list=$(printf '%s\n' "$fp" | awk -F'|' '$1=="bind" {print "bind:" $2; next} {print $1}' | paste -sd ',' - | sed 's/,/, /g')
+        vol_list=$(printf '%s\n' "$fp" | awk -F'|' '/^pgdata=/ {next} $1=="bind" {print "bind:" $2; next} {print $1}' | paste -sd ',' - | sed 's/,/, /g')
         echo "error: no postgres-age container exists, but persistent postgres-age volume already exists (${vol_list})." >&2
         echo "       Starting the new no-AGE PostgreSQL 18 image directly on an existing AGE volume would skip migration 089 AGE backfill and break future pg_dump." >&2
         echo "       If Apache AGE has NOT yet been dropped from this volume:" >&2
@@ -1823,42 +1850,165 @@ _guard_absent_postgres_volume() {
 }
 
 _container_postgres_mounts_match_config() {
-    # Verify that the existing postgres-age container's actual PostgreSQL data
-    # mounts (covering or inside the effective PGDATA path) match the named
-    # volume(s) and bind mount(s) configured by `_compose config --format json`.
+    # Verify that the existing postgres-age container's effective cluster path
+    # (PGDATA / -D / data_directory) AND actual PostgreSQL data mounts
+    # (type, canonical source, AND destination) match `_compose config --format json`.
     # Returns:
-    #   0 — actual container mounts match configured Compose mounts
-    #   1 — configured mounts differ from the running container's mounts
+    #   0 — actual container cluster path and data mounts match Compose config
+    #   1 — configured cluster path or mounts differ from the existing container
     #   2 — container, mount, or Compose config inspection failed (fail closed)
-    local meta cid mounts_json rc=0
+    local meta cid inspect_json rc=0
     meta=$(_compose_postgres_meta) || return 2
     cid=$(_compose ps -a -q postgres-age 2>/dev/null | head -n 1 | tr -d '[:space:]') || return 2
     [ -n "$cid" ] || return 2
-    mounts_json=$(docker inspect --format '{{json .Mounts}}' "$cid" 2>/dev/null) || return 2
-    [ -n "$mounts_json" ] || return 2
-    printf '%s' "$mounts_json" | UNITARES_COMPOSE_META="$meta" python3 -c '
-import json, os, sys
+    inspect_json=$(docker inspect --format '{"Mounts":{{json .Mounts}},"Config":{{json .Config}}}' "$cid" 2>/dev/null) || return 2
+    [ -n "$inspect_json" ] || return 2
+    printf '%s' "$inspect_json" | UNITARES_COMPOSE_META="$meta" python3 -c '
+import json, os, shlex, sys
 try:
-    mounts = json.load(sys.stdin)
+    data = json.load(sys.stdin)
 except Exception:
     sys.exit(2)
-if not isinstance(mounts, list):
+if not isinstance(data, dict):
     sys.exit(2)
+mounts = data.get("Mounts")
+config = data.get("Config")
+if not isinstance(mounts, list) or not isinstance(config, dict):
+    sys.exit(2)
+
+DEFAULT_PGDATA = "/var/lib/postgresql/18/docker"
+DATA_DIR_KEYS = ("data_directory", "data-directory")
+SHELL_NAMES = ("sh", "bash", "dash", "ash", "zsh")
+
+def tokenize_cmd(raw_cmd):
+    if not raw_cmd:
+        return []
+    if isinstance(raw_cmd, str):
+        try:
+            return shlex.split(raw_cmd)
+        except ValueError:
+            return raw_cmd.split()
+    if isinstance(raw_cmd, list):
+        return [str(x) for x in raw_cmd]
+    return []
+
+def kv_data_dir(expr: str):
+    if "=" not in expr:
+        return None
+    key, val = expr.split("=", 1)
+    if key.strip().lower() in DATA_DIR_KEYS:
+        cleaned = val.strip(" \t\r\n\"\x27")
+        return cleaned if cleaned else None
+    return None
+
+def args_data_dir(raw_cmd):
+    tokens = tokenize_cmd(raw_cmd)
+    if not tokens:
+        return None
+    found = None
+    saw_shell = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if os.path.basename(tok) in SHELL_NAMES:
+            saw_shell = True
+        if tok == "-D":
+            if i + 1 < len(tokens) and tokens[i + 1].strip():
+                found = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("-D") and len(tok) > 2:
+            found = tok[2:].strip()
+        elif tok == "-c":
+            if i + 1 < len(tokens):
+                nxt = tokens[i + 1]
+                dd = kv_data_dir(nxt)
+                if dd:
+                    found = dd
+                elif saw_shell:
+                    nested = args_data_dir(nxt)
+                    if nested:
+                        found = nested
+            i += 2
+            continue
+        elif saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
+            if i + 1 < len(tokens):
+                nested = args_data_dir(tokens[i + 1])
+                if nested:
+                    found = nested
+            i += 2
+            continue
+        elif tok.startswith("-c") and len(tok) > 2:
+            dd = kv_data_dir(tok[2:])
+            if dd:
+                found = dd
+        elif tok.startswith("--"):
+            body = tok[2:]
+            if "=" in body:
+                dd = kv_data_dir(body)
+                if dd:
+                    found = dd
+            elif body.strip().lower() in DATA_DIR_KEYS:
+                if i + 1 < len(tokens) and tokens[i + 1].strip():
+                    found = tokens[i + 1].strip(" \t\r\n\"\x27")
+                i += 2
+                continue
+        i += 1
+    return found
+
+def extract_env_pgdata(raw_env):
+    if isinstance(raw_env, list):
+        for item in raw_env:
+            s = str(item)
+            if s.startswith("PGDATA="):
+                return s.split("=", 1)[1].strip()
+    elif isinstance(raw_env, dict):
+        val = raw_env.get("PGDATA")
+        return str(val).strip() if val is not None else ""
+    return ""
+
+raw_c_pgdata = args_data_dir(config.get("Cmd")) or args_data_dir(config.get("Entrypoint")) or extract_env_pgdata(config.get("Env"))
+if raw_c_pgdata:
+    if not raw_c_pgdata.startswith("/"):
+        sys.exit(2)
+    container_pgdata = os.path.normpath(raw_c_pgdata)
+    if container_pgdata == "/":
+        sys.exit(2)
+else:
+    container_pgdata = DEFAULT_PGDATA
+
 cfg_set = set()
-pgdata_root = "/var/lib/postgresql"
+cfg_pgdata = ""
+cfg_pgdata_match = ""
 for line in (os.environ.get("UNITARES_COMPOSE_META") or "").splitlines():
     if line.startswith("pgdata="):
         p = line[len("pgdata="):].strip()
         if p:
-            pgdata_root = os.path.normpath(p)
+            cfg_pgdata = os.path.normpath(p)
+    elif line.startswith("pgdata_match="):
+        p = line[len("pgdata_match="):].strip()
+        if p:
+            cfg_pgdata_match = os.path.normpath(p)
     elif line.startswith("volume="):
-        v = line[len("volume="):].strip()
-        if v:
-            cfg_set.add(("volume", v))
+        rest = line[len("volume="):]
+        if "|" not in rest:
+            sys.exit(2)
+        v, t = rest.rsplit("|", 1)
+        if v and t:
+            cfg_set.add(("volume", v, os.path.normpath(t)))
     elif line.startswith("bind="):
-        b = line[len("bind="):].strip()
-        if b:
-            cfg_set.add(("bind", os.path.realpath(b)))
+        rest = line[len("bind="):]
+        if "|" not in rest:
+            sys.exit(2)
+        b, t = rest.rsplit("|", 1)
+        if b and t:
+            cfg_set.add(("bind", os.path.realpath(b), os.path.normpath(t)))
+
+if not cfg_pgdata or not cfg_pgdata_match:
+    sys.exit(2)
+
+if container_pgdata != cfg_pgdata:
+    sys.exit(1)
 
 def is_pg_data_dest(dest: str) -> bool:
     d = dest.strip()
@@ -1867,7 +2017,7 @@ def is_pg_data_dest(dest: str) -> bool:
     d = os.path.normpath(d)
     if d == "/":
         return False
-    return d == pgdata_root or pgdata_root.startswith(d + "/") or d.startswith(pgdata_root + "/")
+    return d == cfg_pgdata_match or cfg_pgdata_match.startswith(d + "/") or d.startswith(cfg_pgdata_match + "/")
 
 actual_set = set()
 for m in mounts:
@@ -1876,17 +2026,18 @@ for m in mounts:
     dest = str(m.get("Destination") or m.get("Target") or "").strip()
     if not is_pg_data_dest(dest):
         continue
+    norm_dest = os.path.normpath(dest)
     mtype = str(m.get("Type") or "").strip().lower()
     if mtype == "volume":
         name = str(m.get("Name") or "").strip()
         if not name:
             sys.exit(2)
-        actual_set.add(("volume", name))
+        actual_set.add(("volume", name, norm_dest))
     elif mtype == "bind":
         src = str(m.get("Source") or "").strip()
         if not src:
             sys.exit(2)
-        actual_set.add(("bind", os.path.realpath(src)))
+        actual_set.add(("bind", os.path.realpath(src), norm_dest))
     else:
         sys.exit(2)
 

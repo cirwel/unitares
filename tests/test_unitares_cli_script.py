@@ -1247,7 +1247,7 @@ def _fake_bin(tmp_path, *, launchd: bool, compose: bool, services: str = "govern
         ';; esac\n'
         'case "$*" in "inspect --format"*Mounts*)\n'
         '  proj="${COMPOSE_PROJECT_NAME:-unitares}"\n'
-        '  printf \'[{"Type":"volume","Name":"%s_postgres-age-data","Destination":"/var/lib/postgresql"}]\\n\' "$proj"\n'
+        '  printf \'{"Mounts":[{"Type":"volume","Name":"%s_postgres-age-data","Destination":"/var/lib/postgresql"}],"Config":{"Env":["PGDATA=/var/lib/postgresql/18/docker"]}}\\n\' "$proj"\n'
         '  exit 0\n'
         ';; esac\n'
         f"case \"$*\" in *\"ps -a --services\"*) printf '%s\\n' '{services}' ;; esac\n"
@@ -2100,9 +2100,10 @@ def test_migrate_quiesced_swaps_running_postgres_after_age_is_dropped(tmp_path):
         },
         "volumes": {"postgres-age-data": {"name": vol_name}},
     })
-    mounts_json = json.dumps([
-        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
-    ])
+    mounts_json = json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    })
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
 eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_has_age_preload()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_container_postgres_mounts_match_config()/,/^}}/p;/^_verify_existing_container_mounts_for_swap()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
@@ -2185,9 +2186,10 @@ def test_migrate_quiesced_starts_stopped_preexisting_postgres_in_place(tmp_path,
         },
         "volumes": {"postgres-age-data": {"name": vol_name}},
     })
-    mounts_json = json.dumps([
-        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
-    ])
+    mounts_json = json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    })
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
 eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_has_age_preload()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_container_postgres_mounts_match_config()/,/^}}/p;/^_verify_existing_container_mounts_for_swap()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
@@ -2625,9 +2627,10 @@ def test_cmd_start_writes_no_age_marker_and_allows_subsequent_compose_down_resta
         "volumes": {"postgres-age-data": {"name": vol_name}},
     })
 
-    mounts_json = json.dumps([
-        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
-    ])
+    mounts_json = json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    })
     docker_bin = tmp_path / "bin" / "docker"
     docker_bin.write_text(
         "#!/bin/sh\n"
@@ -2656,7 +2659,10 @@ def test_cmd_start_writes_no_age_marker_and_allows_subsequent_compose_down_resta
     assert "up -d --wait" in log.read_text()
     marker = tmp_path / "state" / "no-age-verified" / f"{repo.name.lower()}.stamp"
     assert marker.exists()
-    assert marker.read_text().strip() == f"{vol_name}|2026-12-28T00:00:00Z"
+    assert marker.read_text().strip() == (
+        "pgdata=/var/lib/postgresql/18/docker\n"
+        f"{vol_name}|2026-12-28T00:00:00Z|/var/lib/postgresql"
+    )
 
     # 2) Simulate `docker compose down` (container removed, volume remains):
     # subsequent `unitares start` succeeds WITHOUT UNITARES_AGE_VOLUME_VERIFIED=1.
@@ -2784,7 +2790,10 @@ def test_migrate_quiesced_backup_failure_allows_same_target_recovery_when_age_fr
     })
     marker = tmp_path / "state" / "no-age-verified" / f"{proj}.stamp"
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(f"{vol_name}|2026-12-28T00:00:00Z\n")
+    marker.write_text(
+        "pgdata=/var/lib/postgresql/18/docker\n"
+        f"{vol_name}|2026-12-28T00:00:00Z|/var/lib/postgresql\n"
+    )
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
 eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_has_age_preload()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p' "{CLI}")"
@@ -2864,7 +2873,10 @@ def test_migrate_quiesced_blocks_swap_when_age_extension_absent_but_preload_rema
     })
     marker = tmp_path / "state" / "no-age-verified" / f"{proj}.stamp"
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(f"{vol_name}|2026-12-28T00:00:00Z\n")
+    marker.write_text(
+        "pgdata=/var/lib/postgresql/18/docker\n"
+        f"{vol_name}|2026-12-28T00:00:00Z|/var/lib/postgresql\n"
+    )
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
 eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_compose_postgres_meta()/,/^}}/p;/^_compose_has_age_preload()/,/^}}/p;/^_compose_project_name()/,/^}}/p;/^_compose_postgres_volumes()/,/^}}/p;/^_postgres_volume_fingerprint()/,/^}}/p;/^_age_free_marker_path()/,/^}}/p;/^_is_age_free_marked()/,/^}}/p;/^_mark_age_free()/,/^}}/p;/^_clear_age_free_marker()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_db_has_age_preload()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p;/^_rollback_code()/,/^}}/p' "{CLI}")"
@@ -3062,9 +3074,10 @@ def test_replaced_volume_with_new_created_at_invalidates_no_age_stamp(tmp_path):
     created_at_file = tmp_path / "created_at"
     created_at_file.write_text("2026-12-28T00:00:00Z")
 
-    mounts_json = json.dumps([
-        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
-    ])
+    mounts_json = json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    })
     docker_bin = tmp_path / "bin" / "docker"
     docker_bin.write_text(
         "#!/bin/sh\n"
@@ -3279,10 +3292,13 @@ def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_
         "volumes": {},
     })
     container_state = tmp_path / "container_present"
-    mounts_json = json.dumps([
-        {"Type": "bind", "Source": str(bind_dir), "Destination": "/var/lib/postgresql/data"},
-        {"Type": "bind", "Source": str(repo / "db" / "postgres"), "Destination": "/docker-entrypoint-initdb.d/unitares"},
-    ])
+    mounts_json = json.dumps({
+        "Mounts": [
+            {"Type": "bind", "Source": str(bind_dir), "Destination": "/var/lib/postgresql/data"},
+            {"Type": "bind", "Source": str(repo / "db" / "postgres"), "Destination": "/docker-entrypoint-initdb.d/unitares"},
+        ],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    })
     docker_bin = tmp_path / "bin" / "docker"
     docker_bin.write_text(
         "#!/bin/sh\n"
@@ -3331,7 +3347,9 @@ def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_
     assert ok_res.returncode == 0, ok_res.stderr
     marker = tmp_path / "state" / "no-age-verified" / f"{proj}.stamp"
     assert marker.exists()
-    assert marker.read_text().strip().startswith(f"bind|{os.path.realpath(bind_dir)}|pgv:")
+    marker_lines = marker.read_text().strip().splitlines()
+    assert marker_lines[0] == "pgdata=/var/lib/postgresql/18/docker"
+    assert marker_lines[1].startswith(f"bind|{os.path.realpath(bind_dir)}|/var/lib/postgresql/data|pgv:")
 
     # 4) `docker compose down` with SAME bind dir -> stamp matches -> succeeds.
     container_state.unlink()
@@ -3378,9 +3396,10 @@ def test_guard_refuses_when_overlay_switches_container_to_different_existing_vol
         },
         "volumes": {"postgres-age-data": {"external": True, "name": "vol-new-age"}},
     })
-    actual_mounts_json = json.dumps([
-        {"Type": "volume", "Name": "vol-old", "Destination": "/var/lib/postgresql"}
-    ])
+    actual_mounts_json = json.dumps({
+        "Mounts": [{"Type": "volume", "Name": "vol-old", "Destination": "/var/lib/postgresql"}],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    })
     docker_bin = tmp_path / "bin" / "docker"
     docker_bin.write_text(
         "#!/bin/sh\n"
@@ -3460,9 +3479,10 @@ def test_compose_preload_guard_blocks_override_command_or_entrypoint_with_age(
         "services": {"postgres-age": pg_service},
         "volumes": {"postgres-age-data": {"name": vol_name}},
     })
-    mounts_json = json.dumps([
-        {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
-    ])
+    mounts_json = json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    })
     cfg_file = tmp_path / "cfg.json"
     cfg_file.write_text(cfg_json)
     mounts_file = tmp_path / "mounts.json"
@@ -3531,9 +3551,10 @@ def test_compose_preload_guard_allows_stock_image_cmd_and_non_age_extensions(tmp
             "services": {"postgres-age": pg_service},
             "volumes": {"postgres-age-data": {"name": vol_name}},
         })
-        mounts_json = json.dumps([
-            {"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}
-        ])
+        mounts_json = json.dumps({
+            "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+            "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+        })
         docker_bin = tmp_path / "bin" / "docker"
         docker_bin.write_text(
             "#!/bin/sh\n"
@@ -3590,11 +3611,14 @@ def test_non_data_named_volumes_ignored_by_postgres_mount_guard(tmp_path):
         },
     }))
     mounts_file = tmp_path / "mounts.json"
-    mounts_file.write_text(json.dumps([
-        {"Type": "volume", "Name": data_vol, "Destination": "/var/lib/postgresql/data"},
-        {"Type": "volume", "Name": cfg_vol, "Destination": "/etc/postgresql"},
-        {"Type": "volume", "Name": backup_vol, "Destination": "/backups"},
-    ]))
+    mounts_file.write_text(json.dumps({
+        "Mounts": [
+            {"Type": "volume", "Name": data_vol, "Destination": "/var/lib/postgresql/data"},
+            {"Type": "volume", "Name": cfg_vol, "Destination": "/etc/postgresql"},
+            {"Type": "volume", "Name": backup_vol, "Destination": "/backups"},
+        ],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    }))
     docker_bin = tmp_path / "bin" / "docker"
     docker_bin.write_text(
         "#!/bin/sh\n"
@@ -3818,10 +3842,13 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
             "pg-config": {"name": f"{proj}_pg-config"},
         },
     }))
-    mounts_file.write_text(json.dumps([
-        {"Type": "volume", "Name": vol_name, "Destination": "/pgdata"},
-        {"Type": "volume", "Name": f"{proj}_pg-config", "Destination": "/etc/postgresql"},
-    ]))
+    mounts_file.write_text(json.dumps({
+        "Mounts": [
+            {"Type": "volume", "Name": vol_name, "Destination": "/pgdata"},
+            {"Type": "volume", "Name": f"{proj}_pg-config", "Destination": "/etc/postgresql"},
+        ],
+        "Config": {"Env": ["PGDATA=/pgdata/18/docker"]},
+    }))
     docker_bin.write_text(
         "#!/bin/sh\n"
         f"echo \"$*\" >> {log}\n"
@@ -3846,3 +3873,138 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
     )
     assert res4.returncode == 0, res4.stderr
     assert "up -d --wait" in log.read_text()
+
+
+def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stamp(tmp_path):
+    """Changing PGDATA within the same mounted volume or changing mount
+    destination must fail _container_postgres_mounts_match_config(), refuse to
+    stamp or recreate postgres-age, and invalidate any prior no-AGE stamp —
+    while a stock PG18 upgrade with matching PGDATA + destination succeeds."""
+    env, log = _fake_bin(tmp_path, launchd=False, compose=True, services="postgres-age\ngovernance-mcp")
+    repo, _ = _checkout_on_release(tmp_path)
+    proj = repo.name.lower()
+    vol_name = f"{proj}_postgres-age-data"
+    cfg_file = tmp_path / "cfg.json"
+    inspect_file = tmp_path / "inspect.json"
+    container_state = tmp_path / "container_present"
+    container_state.write_text("1")
+    marker = tmp_path / "state" / "no-age-verified" / f"{proj}.stamp"
+
+    docker_bin = tmp_path / "bin" / "docker"
+    docker_bin.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "[ \"$1 $2\" = \"compose version\" ] && exit 0\n"
+        'case "$*" in '
+        f'*"config --format json"*) cat "{cfg_file}"; exit 0 ;; '
+        f'*"ps -a --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\ngovernance-mcp\\n\'; fi; exit 0 ;; '
+        f'*"ps --status running --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\n\'; fi; exit 0 ;; '
+        f'*"ps -a -q postgres-age"*) if [ -f "{container_state}" ]; then printf \'cid-pg\\n\'; fi; exit 0 ;; '
+        f'"inspect --format"*Mounts*) cat "{inspect_file}"; exit 0 ;; '
+        f'"volume inspect"*{vol_name}*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
+        '"volume inspect"*) echo "Error: No such volume" >&2; exit 1 ;; '
+        '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
+        '*"pg_db_role_setting"*) echo f; exit 0 ;; '
+        "esac\nexit 0\n"
+    )
+    docker_bin.chmod(0o755)
+    env.pop("UNITARES_AGE_VOLUME_VERIFIED", None)
+
+    # 1. Container runs PGDATA=/var/lib/postgresql/18/docker on postgres-age-data:/var/lib/postgresql,
+    #    Compose override changes PGDATA=/var/lib/postgresql/other on the SAME volume -> mismatch & no stamp!
+    inspect_file.write_text(json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+        "Config": {
+            "Env": ["PGDATA=/var/lib/postgresql/18/docker"],
+            "Cmd": ["postgres", "-c", "shared_preload_libraries=age"],
+        },
+    }))
+    cfg_file.write_text(json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "environment": {"PGDATA": "/var/lib/postgresql/other"},
+                "volumes": [
+                    {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
+                ],
+            }
+        },
+        "volumes": {"postgres-age-data": {"name": vol_name}},
+    }))
+    log.unlink(missing_ok=True)
+    res_pgdata = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_pgdata.returncode == 1
+    assert "differ from the existing container's actual mount" in res_pgdata.stderr
+    assert " up " not in log.read_text()
+    assert not marker.exists()
+
+    # 2. Container mounts postgres-age-data at /var/lib/postgresql/data,
+    #    Compose override changes destination to /var/lib/postgresql -> mismatch & no stamp!
+    inspect_file.write_text(json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql/data"}],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    }))
+    cfg_file.write_text(json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "volumes": [
+                    {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
+                ],
+            }
+        },
+        "volumes": {"postgres-age-data": {"name": vol_name}},
+    }))
+    log.unlink(missing_ok=True)
+    res_dest = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_dest.returncode == 1
+    assert "differ from the existing container's actual mount" in res_dest.stderr
+    assert " up " not in log.read_text()
+    assert not marker.exists()
+
+    # 3. Stock PG18 upgrade (both /var/lib/postgresql/18/docker on /var/lib/postgresql) -> matches & stamps!
+    inspect_file.write_text(json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+        "Config": {
+            "Env": ["PGDATA=/var/lib/postgresql/18/docker"],
+            "Cmd": ["postgres", "-c", "shared_preload_libraries=age"],
+        },
+    }))
+    log.unlink(missing_ok=True)
+    res_stock = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_stock.returncode == 0, res_stock.stderr
+    assert "up -d --wait" in log.read_text()
+    assert marker.exists()
+    assert "pgdata=/var/lib/postgresql/18/docker" in marker.read_text()
+
+    # 4. After `docker compose down`, changing PGDATA to /var/lib/postgresql/other invalidates the stamp!
+    container_state.unlink()
+    cfg_file.write_text(json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "environment": {"PGDATA": "/var/lib/postgresql/other"},
+                "volumes": [
+                    {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
+                ],
+            }
+        },
+        "volumes": {"postgres-age-data": {"name": vol_name}},
+    }))
+    log.unlink(missing_ok=True)
+    res_invalid = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_invalid.returncode == 1
+    assert f"persistent postgres-age volume already exists ({vol_name})" in res_invalid.stderr
+    assert " up " not in log.read_text()
