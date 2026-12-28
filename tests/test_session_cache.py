@@ -175,6 +175,41 @@ class TestGet:
             result = await cache_no_redis.get("sess-pg-wins")
         assert result == pg_row
 
+    @pytest.mark.asyncio
+    async def test_get_prefers_authoritative_pg_over_stale_redis_when_redis_enabled(
+        self, cache, fake_redis, monkeypatch
+    ):
+        """Round-17 Codex #1: when PG is primary (default ON) and optional Redis
+        is enabled but holds a stale owner from a failed Redis mirror write,
+        SessionCache.get() must return the authoritative PostgreSQL binding."""
+        monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+        stale_redis_data = json.dumps({
+            "agent_id": "stale-redis-owner-A",
+            "bound_at": "2026-12-28T00:00:00+00:00",
+            "bind_count": 1,
+        })
+        await fake_redis.set(f"{SESSION_PREFIX}sess-rebind", stale_redis_data)
+        pg_row = {
+            "agent_id": "authoritative-pg-owner-B",
+            "bound_at": "2026-12-28T00:05:00+00:00",
+        }
+        with patch(
+            "src.cache.session_cache._pg_get_session_binding",
+            AsyncMock(return_value=pg_row),
+        ):
+            result = await cache.get("sess-rebind")
+        assert result == pg_row
+
+        # Under rollback mode (UNITARES_SESSION_MIRROR_APPLY=0), Redis wins.
+        monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+        with patch(
+            "src.cache.session_cache._pg_get_session_binding",
+            AsyncMock(return_value=pg_row),
+        ) as pg_mock:
+            rollback_result = await cache.get("sess-rebind")
+        pg_mock.assert_not_awaited()
+        assert rollback_result["agent_id"] == "stale-redis-owner-A"
+
 
 # ============================================================================
 # get_agent_id

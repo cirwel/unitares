@@ -262,8 +262,8 @@ open http://127.0.0.1:8767/dashboard
 ```
 
 **You're done when:** the dashboard loads, the CLI prints a UUID and a verdict,
-`redis-cli ping` prints `PONG`, and there are no error log lines from the server
-in your first terminal.
+and there are no error log lines from the server in your first terminal (and if
+you enabled the optional Redis cache, `redis-cli ping` prints `PONG`).
 
 ---
 
@@ -325,7 +325,7 @@ For a Cloudflare tunnel: see `docs/operations/OPERATOR_RUNBOOK.md`. Anything bey
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
 | `pg_isready: no response` | Postgres not started | `brew services restart postgresql@17`, wait, retry |
-| `redis-cli ping` does not return `PONG` | Redis not started | `brew services restart redis`, wait, retry |
+| `redis-cli ping` does not return `PONG` (optional Redis enabled) | Redis not started | `brew services restart redis`, wait, retry |
 | `make` fails on AGE with `bison` errors | Apple's old bison shadows Homebrew's | `brew install bison && export PATH="$(brew --prefix bison)/bin:$PATH"` |
 | `psql: error: connection to server ... failed: FATAL: role "postgres" does not exist` | Homebrew Postgres uses your username | Export the trust-auth DSN from Step 3; do not add a synthetic `postgres` role just to satisfy a stale default |
 | `Address already in use` on port 8767 | Server already running | `lsof -i :8767` — stop the duplicate or use `--port 18767` and set `UNITARES_URL=http://127.0.0.1:18767` |
@@ -399,10 +399,11 @@ they are not commands to run against an operator's existing database.
 If you trust the playbook and just want to know it worked:
 
 ```bash
-redis-cli ping \
-  && ./scripts/unitares health \
+./scripts/unitares health \
   && ./scripts/unitares onboard install-smoke "bare-metal smoke" force \
   && ./scripts/unitares call process_agent_update '{"response_text": "bare-metal smoke passed", "complexity": 0.2, "confidence": 0.9}'
 ```
 
-If those commands print `PONG`, a UUID, and a verdict, the install is correct.
+If those commands print a healthy status, a UUID, and a verdict, the install is
+correct (if you enabled the optional Redis cache, also verify `redis-cli ping`
+prints `PONG`).

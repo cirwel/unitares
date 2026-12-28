@@ -10,6 +10,7 @@ Redis keys:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,8 @@ from .redis_client import get_redis
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
+
+_PG_SESSION_OP_TIMEOUT = 2.0
 
 
 def _pg_session_read_enabled() -> bool:
@@ -52,7 +55,11 @@ async def _pg_get_session_binding(session_id: str) -> Optional[Dict[str, Any]]:
         if not callable(get_fn):
             return None
         res = get_fn(session_id)
-        row = await res if inspect.isawaitable(res) else res
+        row = (
+            await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
+            if inspect.isawaitable(res)
+            else res
+        )
         if not isinstance(row, dict) or not row.get("agent_uuid"):
             return None
         bound_at = row.get("bound_at")
@@ -86,7 +93,11 @@ async def _pg_delete_session_binding(session_id: str) -> bool:
         if not callable(del_fn):
             return False
         res = del_fn(session_id)
-        deleted = await res if inspect.isawaitable(res) else res
+        deleted = (
+            await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
+            if inspect.isawaitable(res)
+            else res
+        )
         return bool(deleted)
     except Exception as e:
         logger.debug(f"PostgreSQL session binding delete skipped: {e}")
@@ -305,6 +316,12 @@ class SessionCache:
         """
         Get session binding.
 
+        When PostgreSQL session-binding primary reads are enabled (default ON),
+        queries authoritative PostgreSQL first so a stale Redis mirror entry
+        never shadows a live PostgreSQL rebind, falling through to Redis only
+        on a PostgreSQL miss or unavailability (preserving pre-cutover
+        Redis-only keys), then to the TTL-checked in-memory fallback.
+
         Args:
             session_id: Session identifier
 
@@ -312,7 +329,12 @@ class SessionCache:
             Binding data dict if found, None otherwise.
             Keys: agent_id, bound_at, api_key_hash, bind_count
         """
-        # Try Redis first
+        if _pg_session_read_enabled():
+            pg_binding = await _pg_get_session_binding(session_id)
+            if pg_binding is not None:
+                return pg_binding
+
+        # Try Redis (primary in rollback mode; rolling-upgrade read-through when PG is primary)
         redis = await get_redis()
         if redis is not None:
             try:
@@ -320,28 +342,16 @@ class SessionCache:
                 data = await redis.get(key)
                 if data:
                     result = json.loads(data)
-                    # Sync in-memory cache with Redis (authoritative source)
+                    # Sync in-memory cache with Redis
                     _fallback_cache[session_id] = result
                     return result
                 else:
                     # Key expired or deleted in Redis — evict stale fallback
                     _fallback_cache.pop(session_id, None)
-                    if _pg_session_read_enabled():
-                        pg_binding = await _pg_get_session_binding(session_id)
-                        if pg_binding is not None:
-                            return pg_binding
                     return None
             except Exception as e:
                 logger.warning(f"Redis get failed: {e}")
 
-        # When PG session reads are enabled and Redis is off/unavailable,
-        # consult authoritative PostgreSQL first so stale in-memory fallback
-        # entries never shadow live PG state; fall back to TTL-checked memory
-        # only when PG misses or is unavailable.
-        if _pg_session_read_enabled():
-            pg_binding = await _pg_get_session_binding(session_id)
-            if pg_binding is not None:
-                return pg_binding
         return get_in_memory_fallback(session_id)
 
     async def get_agent_id(self, session_id: str) -> Optional[str]:
