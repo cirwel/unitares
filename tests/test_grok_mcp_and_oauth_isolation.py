@@ -2436,7 +2436,7 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
                             "continuity_token": "v1.fake.tok",
                             "resume": True,
                         },
-                        resume=True,
+                        force_new=False,
                         base_session_key="oauth:shared-static",
                         model_type=None,
                     )
@@ -2484,7 +2484,7 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
                             stack.enter_context(ctx_mgr)
                         await id_handlers._try_resume_by_agent_uuid_direct(
                             {"agent_uuid": claude_uuid, "resume": True},
-                            resume=True,
+                            force_new=False,
                             base_session_key="oauth:shared-static",
                             model_type=None,
                         )
@@ -2532,7 +2532,7 @@ async def test_path2_nonstrict_oauth_pg_resume_blocks_cross_ua_and_retry_preserv
                                 "continuity_token": "v1.fake.tok",
                                 "resume": True,
                             },
-                            resume=True,
+                            force_new=False,
                             base_session_key="oauth:shared-static",
                             model_type=None,
                         )

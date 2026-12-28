@@ -358,8 +358,9 @@ class TestStickyResolveIdentity:
 
     @pytest.mark.legacy_identity_defaults
     @pytest.mark.asyncio
-    async def test_agent_uuid_passthrough_populates_sticky_cache(self):
-        """agent_uuid passthrough should populate the sticky cache for future calls."""
+    @pytest.mark.parametrize("tool", ["identity", "onboard"])
+    async def test_agent_uuid_passthrough_sticky_cache_timing(self, tool):
+        """Only identity defers the sticky binding until the handler accepts."""
         signals = FakeSignals(ip_ua_fingerprint="192.168.1.1:path0cache")
         ctx = DispatchContext()
 
@@ -369,16 +370,18 @@ class TestStickyResolveIdentity:
                     with patch("src.mcp_handlers.context.set_session_context", return_value="tok"):
                         with patch("src.mcp_handlers.identity.handlers._get_agent_status", new_callable=AsyncMock, return_value=None) as status_spy:
                             await resolve_identity(
-                                "identity",
+                                tool,
                                 {"agent_uuid": "b4a8ccab-90ab-557c-9bc1-5bc5b6a8779a"},
                                 ctx,
                             )
 
-        # Sticky cache should have the UUID
         cache_key = "sticky:192.168.1.1:path0cache"
+        status_spy.assert_awaited_once_with("b4a8ccab-90ab-557c-9bc1-5bc5b6a8779a")
+        if tool == "identity":
+            assert cache_key not in _transport_identity_cache
+            return
         assert cache_key in _transport_identity_cache
         assert _transport_identity_cache[cache_key].agent_uuid == "b4a8ccab-90ab-557c-9bc1-5bc5b6a8779a"
-        status_spy.assert_awaited_once_with("b4a8ccab-90ab-557c-9bc1-5bc5b6a8779a")
 
     @pytest.mark.legacy_identity_defaults
     @pytest.mark.asyncio

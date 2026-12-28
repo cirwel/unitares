@@ -644,7 +644,11 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # invalidated (while keeping forged client_session_id validation on
     # force_new, header-bound onboard(resume=false) proof, identity(resume=false)
     # schema reads, and bind_session parity intact).
-    _is_path0_passthrough = bool(_direct_uuid and name in ("identity", "onboard"))
+    # A deliberate fresh identity must not bind or cache the discarded UUID.
+    # Keep validating any independently supplied session credential below.
+    _is_path0_passthrough = bool(
+        _direct_uuid and (name == "onboard" or (name == "identity" and not force_new))
+    )
     _skip_lifecycle_preresolve = (
         not _is_path0_passthrough
         and not client_session_id
@@ -822,8 +826,7 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
     # resolution entirely. The identity/onboard handler will verify the UUID
     # exists; the middleware just needs to bind the session to it so context
     # is set correctly. This prevents ghost creation for resident agents.
-    _direct_uuid = arguments.get("agent_uuid") if arguments else None
-    if _direct_uuid and name in ("identity", "onboard"):
+    if _is_path0_passthrough:
         # Identity Honesty Part C: require matching continuity_token.
         # Matches the handler-layer gate in identity/handlers.py PATH 0.
         from ..identity.session import proven_token_agent_uuid
@@ -983,8 +986,9 @@ async def resolve_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
             session_key=session_key,
             identity_result=identity_result,
         )
-        # Populate sticky cache so subsequent tool calls reuse this UUID
-        if transport_key:
+        # identity publishes its binding only after PATH 0 verifies the
+        # request, including deferred substrate attestation and UUID status.
+        if transport_key and name == "onboard":
             update_transport_binding(
                 transport_key,
                 _direct_uuid,

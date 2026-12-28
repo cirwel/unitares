@@ -1038,16 +1038,16 @@ def _observe_path0_token_accept(
 async def _try_resume_by_agent_uuid_direct(
     arguments: Dict[str, Any],
     *,
-    resume: bool,
+    force_new: bool,
     base_session_key: str,
     model_type: Optional[str],
 ) -> Optional[Sequence[TextContent]]:
     """PATH 0: Resolve identity directly by agent_uuid when supplied.
 
     Returns a TextContent response if this path handled the request, or None
-    to let the dispatcher continue to the session-key pipeline. Order of
-    attempts within the path is preserved exactly from the pre-refactor
-    implementation so behavior is unchanged:
+    to continue to the session-key pipeline. An explicit UUID selects this
+    path even when the schema defaults resume to false. Only force_new
+    requests a fresh identity instead.
 
       1. Part C ownership gate (strict/log/off modes)
       2. Monitor-cache fast path (anyio-deadlock-safe, no DB)
@@ -1056,7 +1056,7 @@ async def _try_resume_by_agent_uuid_direct(
     Never creates a ghost — missing/archived UUIDs return explicit errors.
     """
     _direct_uuid = arguments.get("agent_uuid")
-    if not (_direct_uuid and resume):
+    if not _direct_uuid or force_new:
         return None
 
     # Identity Honesty Part C: PATH 0 must prove UUID ownership.
@@ -1211,12 +1211,43 @@ async def _try_resume_by_agent_uuid_direct(
             await _emit_identity_hijack_event(_direct_uuid, "log", _partc_token_aid)
         # mode == "off": unchanged behavior, no log, no broadcast
 
+    # An archived agent can still have a monitor. Honor a known lifecycle
+    # status from this request after ownership verification, before cache use.
+    binding = _middleware_identity_for_session(arguments, base_session_key) or {}
+    passthrough = (
+        binding.get("source") == "agent_uuid_passthrough"
+        and binding.get("agent_uuid") == _direct_uuid
+    )
+    row_status = binding.get("core_agent_row_status") if passthrough else None
+    if row_status is not None and row_status != "active":
+        return error_response(
+            f"Agent UUID {_direct_uuid[:12]}... is not active (status={row_status})",
+            recovery={"reason": "uuid_not_found", "agent_uuid": _direct_uuid, "status": row_status},
+        )
+
+    def accepted(payload: Dict[str, Any]) -> Sequence[TextContent]:
+        response = _identity_success_for_request(arguments, payload, agent_uuid=_direct_uuid)
+        # Middleware knows the requested UUID before it knows whether this
+        # request may bind it. Publish only after both checks succeed.
+        if passthrough and _partc_owned:
+            try:
+                from ..context import get_session_signals
+                from ..middleware.identity_step import transport_cache_key, update_transport_binding
+                key = transport_cache_key(get_session_signals())
+                if key:
+                    update_transport_binding(
+                        key, _direct_uuid, base_session_key, "agent_uuid_passthrough",
+                        original_session_source="agent_uuid_passthrough",
+                    )
+            except Exception as exc:
+                logger.debug("Could not cache the verified UUID binding: %s", exc)
+        return response
+
     # PATH 0 FAST: if the UUID has a live in-process monitor, trust it
     # and skip DB verification entirely. Anyio-deadlock-safe (no awaits).
     # Rationale: monitors are loaded at startup for all persisted agents,
-    # so a hit here means the agent is known to governance. Worst case
-    # is we briefly serve an agent that was just archived, which the
-    # next full check-in will surface via the archival log path.
+    # so a hit here means the agent is known to governance. A known
+    # inactive status from dispatch has already taken precedence above.
     #
     # This is the structural fix for the 34-Watcher-fork incident:
     # transient governance slowness can't cascade into forks when
@@ -1257,7 +1288,7 @@ async def _try_resume_by_agent_uuid_direct(
                 if not oauth_bare_key_disallowed(base_session_key):
                     from .persistence import schedule_attested_bind_fingerprint_refresh
                     schedule_attested_bind_fingerprint_refresh(base_session_key, _direct_uuid)
-            return _identity_success_for_request(arguments, payload, agent_uuid=_direct_uuid)
+            return accepted(payload)
     except Exception:
         # Any fast-path failure falls through to the DB-backed slow path.
         pass
@@ -1349,7 +1380,7 @@ async def _try_resume_by_agent_uuid_direct(
         )
         if _freshness is not None:
             payload["continuity_token_freshness"] = _freshness
-    return _identity_success_for_request(arguments, payload, agent_uuid=_direct_uuid)
+    return accepted(payload)
 
 
 def _middleware_identity_for_session(
@@ -1531,7 +1562,8 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
 
     Optional: Pass name='...' to set your display name.
     Optional: Pass model_type='...' to create distinct identity per model.
-    Optional: Pass resume=false to force a new identity (with predecessor link).
+    Optional: Pass resume=true for session lookup. An explicit agent_uuid takes
+              precedence over resume unless force_new=true.
     Optional: Pass force_new=true to create new identity with no predecessor link.
     Optional: Pass agent_uuid='...' plus a matching continuity_token to rebind
               a known identity. Bare UUID resume is hijack-shaped under strict
@@ -1618,7 +1650,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # PATH 0: Direct UUID lookup with Part-C ownership proof.
     path0_response = await _try_resume_by_agent_uuid_direct(
         arguments,
-        resume=resume,
+        force_new=force_new,
         base_session_key=base_session_key,
         model_type=model_type,
     )
