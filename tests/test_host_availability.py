@@ -734,6 +734,60 @@ async def test_hf_clear_after_intervening_failure_does_not_coalesce_with_stale_c
 
 
 @pytest.mark.asyncio
+async def test_load_from_store_starting_mid_clear_delete_cannot_resurrect_cooldown(
+    monkeypatch, pg_db
+):
+    """If load_from_store() starts AFTER clear_async() called clear() (bumping
+    the generation once) but BEFORE PostgreSQL DELETE commits, the post-delete
+    generation bump inside _write_lock prevents _adopt() from resurrecting the
+    deleted cooldown."""
+    now = 1_790_000_000.0
+    await ha.record_unavailable_async(
+        "hf:router", {"reason": "quota", "stated_reset": None}, detail="429", now=now,
+    )
+    assert "hf:router" in pg_db.rows
+
+    delete_entered = asyncio.Event()
+    release_delete = asyncio.Event()
+
+    class _MidDeleteDB:
+        @asynccontextmanager
+        async def acquire(self, *, timeout=None):
+            yield self
+
+        async def execute(self, sql, *args, timeout=None):
+            if "DELETE FROM core.provider_cooldowns" in sql:
+                delete_entered.set()
+                await release_delete.wait()
+            return await pg_db.execute(sql, *args, timeout=timeout)
+
+        async def fetch(self, sql, *args, timeout=None):
+            return await pg_db.fetch(sql, *args, timeout=timeout)
+
+    monkeypatch.setattr(ha, "_get_db", lambda: _MidDeleteDB())
+    monkeypatch.setattr(ha, "_redis_configured", lambda: False)
+
+    # 1. clear_async runs clear() (gen 1 -> 2) and blocks mid-DELETE under _write_lock.
+    clear_task = asyncio.create_task(ha.clear_async("hf:router"))
+    await asyncio.wait_for(delete_entered.wait(), timeout=1.0)
+
+    # 2. load_from_store starts now: snapshots gen=2, reads the still-uncommitted PG row,
+    #    then blocks waiting on _write_lock.
+    load_task = asyncio.create_task(ha.load_from_store(now=now + 1))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # 3. Release DELETE -> commits & bumps gen 2 -> 3 before releasing _write_lock.
+    release_delete.set()
+    await asyncio.wait_for(clear_task, timeout=1.0)
+    adopted = await asyncio.wait_for(load_task, timeout=1.0)
+
+    assert adopted == 0
+    assert ha.cooldown("hf:router", now=now + 1) is None
+    assert not pg_db.rows
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["unreachable", "raising"])
 async def test_clear_async_warns_when_legacy_redis_delete_fails_even_if_pg_succeeds(
     monkeypatch, caplog, pg_db, mode

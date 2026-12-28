@@ -95,9 +95,10 @@ _lock = threading.Lock()
 # host_id -> {"reason", "retry_after" (epoch s), "retry_after_source",
 #             "failures", "detail", "recorded_at" (epoch s)}
 _state: dict[str, dict[str, Any]] = {}
-# Monotonic per-host mutation counter bumped on every local record/clear so
-# an in-flight startup load_from_store() cannot resurrect a cooldown that a
-# concurrent clear_async() or newer record_unavailable() already superseded.
+# Monotonic per-host mutation counter bumped on every local record/clear AND
+# again before releasing _write_lock after the store write/delete commits, so
+# an in-flight startup load_from_store() cannot resurrect a cooldown even if it
+# starts mid-delete and reads the row before DELETE commits.
 _host_generation: dict[str, int] = {}
 # Monotonic per-host failure epoch bumped when record_unavailable() or
 # record_unavailable_async() begins (before acquiring _write_lock), so
@@ -513,11 +514,15 @@ async def record_unavailable_async(
     with _lock:
         _record_seq[host_id] = _record_seq.get(host_id, 0) + 1
     async with _write_lock(host_id):
-        await _pull_pg(host_id, now)
-        view = record_unavailable(
-            host_id, classified, detail=detail, now=now, _bump_epoch=False,
-        )
-        await _sync_pg(host_id, now)
+        try:
+            await _pull_pg(host_id, now)
+            view = record_unavailable(
+                host_id, classified, detail=detail, now=now, _bump_epoch=False,
+            )
+            await _sync_pg(host_id, now)
+        finally:
+            with _lock:
+                _host_generation[host_id] = _host_generation.get(host_id, 0) + 1
     return view
 
 
@@ -536,16 +541,20 @@ async def clear_async(host_id: str) -> None:
     redis_configured = _redis_configured()
     redis_result: Any = None
     async with _write_lock(host_id):
-        clear(host_id)
-        now = time.time()
-        if redis_configured:
-            key = REDIS_KEY_PREFIX + host_id
-            result, redis_result = await asyncio.gather(
-                _sync_pg(host_id, now),
-                _bounded(lambda r: r.delete(key), f"legacy delete {host_id}"),
-            )
-        else:
-            result = await _sync_pg(host_id, now)
+        try:
+            clear(host_id)
+            now = time.time()
+            if redis_configured:
+                key = REDIS_KEY_PREFIX + host_id
+                result, redis_result = await asyncio.gather(
+                    _sync_pg(host_id, now),
+                    _bounded(lambda r: r.delete(key), f"legacy delete {host_id}"),
+                )
+            else:
+                result = await _sync_pg(host_id, now)
+        finally:
+            with _lock:
+                _host_generation[host_id] = _host_generation.get(host_id, 0) + 1
     pg_skipped = result is _FAILED or result is None
     redis_skipped = redis_configured and (redis_result is _FAILED or redis_result is None)
     skipped = pg_skipped or redis_skipped
