@@ -4126,6 +4126,9 @@ def test_cluster_wide_age_extension_probe_checks_every_database_and_fails_closed
         '  case "$mode:$*" in '
         '    second_has_age:*/analytics*) echo t; exit 0 ;; '
         '    second_has_age:*) echo f; exit 0 ;; '
+        '    both_have_age:*/analytics*) echo t; exit 0 ;; '
+        '    both_have_age:*/governance*) echo t; exit 0 ;; '
+        '    both_have_age:*) echo f; exit 0 ;; '
         '    second_fails:*/analytics*) exit 2 ;; '
         '    second_fails:*) echo f; exit 0 ;; '
         '    all_clean:*) echo f; exit 0 ;; '
@@ -4199,10 +4202,70 @@ def test_cluster_wide_age_extension_probe_checks_every_database_and_fails_closed
         env=env, capture_output=True, text=True, timeout=60,
     )
     assert res_upd.returncode == 1
-    assert 'psql -U postgres -d analytics -c "DROP EXTENSION IF EXISTS age CASCADE;"' in res_upd.stderr
+    assert "non-UNITARES database(s) sharing this postgres-age container: analytics" in res_upd.stderr
+    assert "do NOT back up or migrate non-UNITARES databases" in res_upd.stderr
+    assert "pg_dump -U postgres -Fc -d analytics > analytics.dump" in res_upd.stderr
+    assert "DROP EXTENSION IF EXISTS age CASCADE;" not in res_upd.stderr
     assert " up " not in log.read_text()
     # Password percent-encoding was preserved when rewriting URI path for analytics.
     assert "postgresql://postgres:p%40ss%2Fw@localhost:5432/analytics" in log.read_text()
+
+    # Case 1b: BOTH governance AND analytics have AGE -> DROP EXTENSION printed
+    # ONLY for governance, while analytics gets the separate non-UNITARES warning.
+    mode_file.write_text("both_have_age")
+    log.unlink(missing_ok=True)
+    res_both = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"""
+            set -u
+            SCRIPT_DIR="{repo / 'scripts'}"
+            BACKUP_FILE=""
+            MIGRATION_SCHEMA_BEFORE=""
+            MIGRATION_SCHEMA_AFTER=""
+            MIGRATION_APPLY_ATTEMPTED=0
+            MIGRATION_AGE_SWAP_BLOCKED=0
+            MIGRATION_AGE_EXTENSION_FOUND=0
+            MIGRATION_PG_CONTAINER_EXISTED=0
+            MIGRATION_RUNNING_BEFORE=""
+            MIGRATION_RUNNING_BEFORE_OK=0
+            _repo_root() {{ printf '%s' "{repo}"; }}
+            _compose() {{ docker compose "$@"; }}
+            _migration_db_url() {{ echo "postgresql://postgres:p%40ss%2Fw@localhost:5432/governance"; }}
+            _env_value() {{ echo "$2"; }}
+            _wait_for_postgres() {{ return 0; }}
+            _db_schema_version() {{ echo "89"; }}
+            _migrations() {{ echo "No pending migrations."; }}
+            _backup_db() {{ BACKUP_FILE="/tmp/fake.sql"; return 0; }}
+            eval "$(sed -n '
+                /^_compose_postgres_meta()/,/^}}/p;
+                /^_compose_has_age_preload()/,/^}}/p;
+                /^_compose_project_name()/,/^}}/p;
+                /^_postgres_volume_fingerprint()/,/^}}/p;
+                /^_age_free_marker_path()/,/^}}/p;
+                /^_is_age_free_marked()/,/^}}/p;
+                /^_mark_age_free()/,/^}}/p;
+                /^_clear_age_free_marker()/,/^}}/p;
+                /^_has_existing_postgres_volume()/,/^}}/p;
+                /^_guard_absent_postgres_volume()/,/^}}/p;
+                /^_container_postgres_mounts_match_config()/,/^}}/p;
+                /^_verify_existing_container_mounts_for_swap()/,/^}}/p;
+                /^_db_has_age_extension()/,/^}}/p;
+                /^_db_has_age_preload()/,/^}}/p;
+                /^_migrate_quiesced()/,/^}}/p;
+            ' "{repo / 'scripts' / 'unitares'}")"
+            _migrate_quiesced v5.3.0
+            """,
+        ],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_both.returncode == 1
+    assert 'psql -U postgres -d governance -c "DROP EXTENSION IF EXISTS age CASCADE;"' in res_both.stderr
+    assert 'psql -U postgres -d analytics -c "DROP EXTENSION IF EXISTS age CASCADE;"' not in res_both.stderr
+    assert "non-UNITARES database(s) sharing this postgres-age container: analytics" in res_both.stderr
+    assert "pg_dump -U postgres -Fc -d analytics > analytics.dump" in res_both.stderr
+    assert " up " not in log.read_text()
 
     # Case 2: Non-template0 DB with datallowconn=false -> fails closed before swap.
     db_list_file.write_text(
@@ -4248,3 +4311,97 @@ def test_cluster_wide_age_extension_probe_checks_every_database_and_fails_closed
     assert res_special.returncode == 0, res_special.stderr
     assert "/my%20db%2F1" in log.read_text()
     assert "up -d --wait" in log.read_text()
+
+
+def test_rollback_code_refuses_age_dependent_release_once_age_removed(tmp_path):
+    """Once Apache AGE is removed (or already swapped out), _rollback_code must
+    refuse automatic rollback to an AGE-dependent release (v1.0.0 with
+    FROM apache/age or REQUIRED_EXTENSIONS=('age', ...)), keep v2.0.0 checked
+    out, and stop writers — while still allowing rollback if the database was
+    never swapped and AGE is still installed in the UNITARES database."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo / "db" / "postgres").mkdir(parents=True)
+    (repo / "src" / "db").mkdir(parents=True)
+    (repo / "db" / "postgres" / "Dockerfile.age-vector").write_text(
+        "FROM apache/age:release_PG18_1.7.0\n"
+    )
+    (repo / "src" / "db" / "postgres_backend.py").write_text(
+        'REQUIRED_EXTENSIONS = ("age", "vector", "pgcrypto", "pg_trgm")\n'
+    )
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "v1.0.0"], check=True)
+    subprocess.run([*git, "tag", "-a", "v1.0.0", "-m", "v1.0.0"], check=True)
+    v1_sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    # v2.0.0 retires Apache AGE.
+    (repo / "db" / "postgres" / "Dockerfile.age-vector").write_text(
+        "FROM postgres:18\n"
+    )
+    (repo / "src" / "db" / "postgres_backend.py").write_text(
+        'REQUIRED_EXTENSIONS = ("pgcrypto", "pg_trgm")\n'
+    )
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "v2.0.0"], check=True)
+    subprocess.run([*git, "tag", "-a", "v2.0.0", "-m", "v2.0.0"], check=True)
+    v2_sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    def _run_rollback(*, swap_blocked: int, pg_existed: int, age_present: str):
+        events = tmp_path / f"events_{swap_blocked}_{pg_existed}_{age_present}.log"
+        events.unlink(missing_ok=True)
+        subprocess.run([*git, "checkout", "-q", "--detach", v2_sha], check=True)
+        script = f'''
+eval "$(sed -n '
+    /^_env_value()/,/^}}/p;
+    /^_db_has_age_extension()/,/^}}/p;
+    /^_dialectic_frontier_advanced()/,/^}}/p;
+    /^_backup_hint()/,/^}}/p;
+    /^_rollback_code()/,/^}}/p;
+' "{CLI}")"
+_repo_root() {{ printf '%s' "{repo}"; }}
+_migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+_compose() {{
+    printf 'compose %s\\n' "$*" >> "{events}"
+    case "$*" in
+        *"FROM pg_database WHERE datname"*) printf '{{"name":"governance","allow":true}}\\n'; return 0 ;;
+        *"pg_extension WHERE extname = 'age'"*) echo {age_present}; return 0 ;;
+    esac
+    return 0
+}}
+MIGRATION_SCHEMA_BEFORE=89
+MIGRATION_SCHEMA_AFTER=89
+MIGRATION_APPLY_ATTEMPTED=0
+MIGRATION_AGE_EXTENSION_FOUND=0
+MIGRATION_AGE_SWAP_BLOCKED={swap_blocked}
+MIGRATION_PG_CONTAINER_EXISTED={pg_existed}
+BACKUP_FILE=""
+_rollback_code "{repo}" v1.0.0 "{v1_sha}" v2.0.0
+'''
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        trace = events.read_text().splitlines() if events.exists() else []
+        return res, head, trace
+
+    # Case A: AGE already swapped out (MIGRATION_AGE_SWAP_BLOCKED=0), e.g., post-swap `compose up` failed -> REFUSE rollback!
+    res_a, head_a, trace_a = _run_rollback(swap_blocked=0, pg_existed=1, age_present="f")
+    assert res_a.returncode == 1
+    assert "REFUSING automatic code rollback: v1.0.0 requires Apache AGE" in res_a.stderr
+    assert "Repair forward on v2.0.0" in res_a.stderr
+    assert head_a == v2_sha
+    assert "compose stop governance-mcp lease-plane" in trace_a
+    assert not any("compose up " in line for line in trace_a)
+
+    # Case B: Early failure (MIGRATION_AGE_SWAP_BLOCKED=1), but operator already dropped AGE (age_present='f') -> REFUSE rollback!
+    res_b, head_b, trace_b = _run_rollback(swap_blocked=1, pg_existed=1, age_present="f")
+    assert res_b.returncode == 1
+    assert "REFUSING automatic code rollback: v1.0.0 requires Apache AGE" in res_b.stderr
+    assert head_b == v2_sha
+    assert not any("compose up " in line for line in trace_b)
+
+    # Case C: Early failure BEFORE AGE was dropped (MIGRATION_AGE_SWAP_BLOCKED=1, age_present='t') -> safe rollback to v1.0.0!
+    res_c, head_c, trace_c = _run_rollback(swap_blocked=1, pg_existed=1, age_present="t")
+    assert "Rolling the code back to v1.0.0" in res_c.stderr
+    assert head_c == v1_sha
+    assert "compose up -d --build --wait" in trace_c

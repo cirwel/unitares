@@ -126,7 +126,11 @@ container is started in place with `docker compose start`, never rebuilt first):
    and restart `postgres-age` if `shared_preload_libraries` was set, or remove
    it from `postgresql.conf`), then re-run `unitares update --to <target>`
    to switch `postgres-age` to the no-AGE PostgreSQL 18 image and bring the stack
-   back up:
+   back up. If `unitares update` reports Apache AGE installed in a non-UNITARES
+   database sharing the container, note that UNITARES migrations and automatic
+   backups cover only `${POSTGRES_DB:-governance}` — separately back up and
+   export/migrate any non-UNITARES database before removing AGE from it or
+   moving it to its own PostgreSQL instance:
 
 ```bash
 docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "DROP EXTENSION IF EXISTS age CASCADE;"'

@@ -2378,20 +2378,32 @@ _migrate_quiesced() {
         _clear_age_free_marker
         MIGRATION_AGE_SWAP_BLOCKED=1
         MIGRATION_AGE_EXTENSION_FOUND=1
-        if [ "$has_age" = "t" ] && [ -z "${BACKUP_FILE:-}" ]; then
+        local pg_user pg_db pg_user_ident pg_db_ident
+        pg_user="$(_env_value POSTGRES_USER postgres)"
+        pg_db="$(_env_value POSTGRES_DB governance)"
+        pg_user_ident="${pg_user//\"/\"\"}"
+        pg_db_ident="${pg_db//\"/\"\"}"
+        local unitares_has_age=0 age_db
+        local -a other_age_dbs=()
+        if [ "$has_age" = "t" ]; then
+            while IFS= read -r age_db; do
+                [ -n "$age_db" ] || continue
+                if [ "$age_db" = "$pg_db" ]; then
+                    unitares_has_age=1
+                else
+                    other_age_dbs+=("$age_db")
+                fi
+            done <<< "$age_dbs"
+        fi
+        if [ "$unitares_has_age" = "1" ] && [ -z "${BACKUP_FILE:-}" ]; then
             echo "… Backing up the database before Apache AGE removal instructions"
             if ! _backup_db "$target"; then
                 echo "error: Apache AGE is still installed in pg_extension, and the pre-drop backup failed; refusing to swap the database image." >&2
                 return 1
             fi
         fi
-        local pg_user pg_db pg_user_ident pg_db_ident
-        pg_user="$(_env_value POSTGRES_USER postgres)"
-        pg_db="$(_env_value POSTGRES_DB governance)"
-        pg_user_ident="${pg_user//\"/\"\"}"
-        pg_db_ident="${pg_db//\"/\"\"}"
-        if [ "$has_age" = "t" ]; then
-            echo "error: Apache AGE is still installed in pg_extension on the running postgres-age container." >&2
+        if [ "$unitares_has_age" = "1" ]; then
+            echo "error: Apache AGE is still installed in pg_extension on the running postgres-age container (database '${pg_db}')." >&2
             if [[ "${MIGRATION_SCHEMA_AFTER:-}" =~ ^[0-9]+$ ]] && [ "$((10#${MIGRATION_SCHEMA_AFTER}))" -ge 89 ]; then
                 echo "       Migrations 086 (SUPERSEDES) and 089 (RELATED_TO, RESPONDS_TO) backfill discovery edges from governance_graph (or the sole auto-detected AGE graph schema) into knowledge.discovery_edges (schema $((10#${MIGRATION_SCHEMA_AFTER}))); relational lineage lives in core.identities, and 089 creates empty knowledge.concepts tables without backfilling AGE Concept/ABOUT/RELATES_TO vertices." >&2
                 echo "       Verify knowledge.discovery_edges and confirm your pre-drop backup (especially if you used a custom or multi-graph DB_AGE_GRAPH setup) before running DROP EXTENSION." >&2
@@ -2399,26 +2411,43 @@ _migrate_quiesced() {
                 echo "       WARNING: schema version is ${MIGRATION_SCHEMA_AFTER:-unknown} (< 89); ensure migrations 086 and 089 have applied and verify knowledge.discovery_edges before dropping Apache AGE." >&2
             fi
             echo "       Switching to the no-AGE PostgreSQL 18 image before dropping 'age' will break future pg_dump." >&2
-            echo "       Drop the retired extension and remove 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
-            local age_db age_db_arg
-            while IFS= read -r age_db; do
-                [ -n "$age_db" ] || continue
-                if [[ "$age_db" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-                    age_db_arg="$age_db"
+            echo "       Drop the retired extension in '${pg_db}' and remove 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
+            local pg_db_arg
+            if [[ "$pg_db" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                pg_db_arg="$pg_db"
+            else
+                pg_db_arg=$(printf '%q' "$pg_db")
+            fi
+            echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db_arg} -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" >&2
+        fi
+        if [ "${#other_age_dbs[@]}" -gt 0 ]; then
+            local other_list other_db other_arg other_file
+            other_list=$(printf '%s\n' "${other_age_dbs[@]}" | paste -sd ',' - | sed 's/,/, /g')
+            echo "error: Apache AGE is installed in non-UNITARES database(s) sharing this postgres-age container: ${other_list}." >&2
+            echo "       WARNING: UNITARES migrations (086/089) and automatic backups cover ONLY '${pg_db}' and do NOT back up or migrate non-UNITARES databases." >&2
+            echo "       Switching to the no-AGE PostgreSQL 18 image removes age.so from the entire cluster and would break reads/pg_dump on those databases." >&2
+            echo "       Separately back up and migrate/export each non-UNITARES database before deciding whether to drop Apache AGE from it or move it to its own PostgreSQL instance:" >&2
+            for other_db in "${other_age_dbs[@]}"; do
+                if [[ "$other_db" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                    other_arg="$other_db"
                 else
-                    age_db_arg=$(printf '%q' "$age_db")
+                    other_arg=$(printf '%q' "$other_db")
                 fi
-                echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${age_db_arg} -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" >&2
-            done <<< "$age_dbs"
-        else
+                other_file=$(printf '%s' "$other_db" | tr -c 'A-Za-z0-9._-' '_')
+                echo "         docker compose exec -T postgres-age pg_dump -U ${pg_user} -Fc -d ${other_arg} > ${other_file}.dump" >&2
+            done
+        fi
+        if [ "$has_age" != "t" ] && [ "$has_age_preload" = "t" ]; then
             echo "error: session_preload_libraries still references Apache AGE on the running postgres-age container." >&2
             echo "       Switching to the no-AGE PostgreSQL 18 image before removing 'age' from session_preload_libraries will break new database connections." >&2
             echo "       Clear 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
         fi
-        echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"ALTER DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" IN DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries;\"" >&2
-        echo "       To inspect any other roles or databases in this PostgreSQL instance that still preload 'age':" >&2
-        echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"SELECT d.datname, r.rolname, s.setconfig FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles r ON r.oid = s.setrole WHERE array_to_string(s.setconfig, ',') LIKE '%age%';\"" >&2
-        echo "       If 'age' was configured server-wide, also run ALTER SYSTEM RESET session_preload_libraries; ALTER SYSTEM RESET shared_preload_libraries; SELECT pg_reload_conf(); (and restart postgres-age if shared_preload_libraries was set, or remove it from postgresql.conf)." >&2
+        if [ "$unitares_has_age" = "1" ] || [ "$has_age_preload" = "t" ]; then
+            echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"ALTER DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" IN DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries;\"" >&2
+            echo "       To inspect any other roles or databases in this PostgreSQL instance that still preload 'age':" >&2
+            echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"SELECT d.datname, r.rolname, s.setconfig FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles r ON r.oid = s.setrole WHERE array_to_string(s.setconfig, ',') LIKE '%age%';\"" >&2
+            echo "       If 'age' was configured server-wide, also run ALTER SYSTEM RESET session_preload_libraries; ALTER SYSTEM RESET shared_preload_libraries; SELECT pg_reload_conf(); (and restart postgres-age if shared_preload_libraries was set, or remove it from postgresql.conf)." >&2
+        fi
         return 1
     fi
     local compose_preload_rc=0
@@ -2564,6 +2593,28 @@ _rollback_code() {
         echo "       Repair forward on $target, then re-run 'unitares update --to $target'." >&2
         _backup_hint
         return 1
+    fi
+    local prev_needs_age=0
+    if git -C "$root" show "${current_sha}:db/postgres/Dockerfile.age-vector" 2>/dev/null \
+           | grep -qiE '^[[:space:]]*FROM[[:space:]].*apache/age' \
+        || git -C "$root" show "${current_sha}:src/db/postgres_backend.py" 2>/dev/null \
+           | grep -qE 'REQUIRED_EXTENSIONS[^#]*["'\'']age["'\'']'; then
+        prev_needs_age=1
+    fi
+    if [ "$prev_needs_age" = "1" ]; then
+        local rb_pg_db rb_age_dbs=""
+        rb_pg_db="$(_env_value POSTGRES_DB governance)"
+        if [ "${MIGRATION_AGE_SWAP_BLOCKED:-0}" != "1" ] \
+            || [ "${MIGRATION_PG_CONTAINER_EXISTED:-0}" != "1" ] \
+            || ! rb_age_dbs=$(_db_has_age_extension --databases 2>/dev/null) \
+            || ! printf '%s\n' "$rb_age_dbs" | grep -qxF "$rb_pg_db"; then
+            echo "       REFUSING automatic code rollback: ${current} requires Apache AGE, which is no longer confirmed installed in database '${rb_pg_db}'." >&2
+            echo "       Leaving $target checked out and both writers stopped; recovery is forward-only." >&2
+            _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
+            echo "       Repair forward on $target, then re-run 'unitares update --to $target'." >&2
+            _backup_hint
+            return 1
+        fi
     fi
     echo "       Rolling the code back to ${current}…" >&2
     if git -C "$root" checkout --quiet --detach "$current_sha" && _compose up -d --build --wait >/dev/null 2>&1; then
