@@ -77,6 +77,10 @@ Without a `consult.thorough` job, the server picks a host only when exactly one
 is eligible. With several, the agent must name one. The routing details are in
 [Model calls](../integration/INTENT_MAP.md#model-calls).
 
+**Projects** (`projects:`) lists the git checkouts a `consult` host may read, by
+absolute path. None is listed by default. The rules are in
+[Let Claude or Codex read a project](../guides/CONSULT.md#let-claude-or-codex-read-a-project).
+
 **Declared hosts** (`external:<operator>/<name>`, kind `openai_http` or `cli`) are
 parsed and validated, but nothing can call one yet. A job that lists one skips it.
 Their `egress_class` and `may_approve` fields have no effect until then.
