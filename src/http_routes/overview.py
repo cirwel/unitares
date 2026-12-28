@@ -931,10 +931,10 @@ async def http_knowledge_flow(request):
     """GET /v1/knowledge/flow?limit=25 — cross-agent knowledge flow.
 
     Top (builder, source) agent pairs: the builder authored a discovery that
-    links by RELATED_TO to one the source authored (src/knowledge_flow.py).
-    Reads the AGE graph; ``graph_available`` false means no graph backend, not
-    an empty one. A graph probe that failed on a backend that has one is a 503,
-    not a no-graph answer. ``limit`` is clamped to 1..100.
+    links as related to one the source authored (src/knowledge_flow.py).
+    Reads canonical PostgreSQL edges and related_to arrays; a database
+    connection outage maps to HTTP 503 (GraphProbeError), and other query
+    failures return HTTP 500. ``limit`` is clamped to 1..100.
     """
     http_api_token = os.getenv("UNITARES_HTTP_API_TOKEN")
     if not access._check_http_auth(request, http_api_token=http_api_token):

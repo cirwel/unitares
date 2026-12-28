@@ -792,10 +792,22 @@ class PostgresBackend(
 
             missing_extensions = await self._missing_required_extensions(conn)
 
+            pgvector_table_available: Optional[bool] = None
+            try:
+                from src.embeddings import get_active_table_name
+
+                regclass = await conn.fetchval(
+                    "SELECT to_regclass($1)", get_active_table_name()
+                )
+                pgvector_table_available = regclass is not None
+            except Exception:
+                pgvector_table_available = None
+
             return {
                 # None (the check failed) is unverified, so it is not healthy.
                 "status": "healthy" if missing_extensions == [] else "degraded",
                 "missing_extensions": missing_extensions,
+                "pgvector_table_available": pgvector_table_available,
                 "backend": "postgres",
                 "db_url": self._db_url.split("@")[-1] if "@" in self._db_url else "***",  # Hide credentials
                 "pool_size": self._pool.get_size(),
