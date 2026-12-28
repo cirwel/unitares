@@ -272,6 +272,19 @@ def test_route_probe_failure_is_503_without_detail(_local_posture, monkeypatch):
     assert "secret detail" not in r.text
 
 
+def test_route_asyncpg_disconnect_is_503_without_detail(_local_posture, monkeypatch):
+    asyncpg = pytest.importorskip("asyncpg")
+    monkeypatch.setattr(
+        "src.db.get_db",
+        lambda: _DB([], fail_flow=asyncpg.ConnectionDoesNotExistError("secret detail")),
+    )
+    r = _client(("127.0.0.1", 50000)).get("/v1/knowledge/flow")
+    assert r.status_code == 503
+    body = r.json()
+    assert body["success"] is False
+    assert "secret detail" not in r.text
+
+
 def test_route_serves_empty_flows_without_age(_local_posture, monkeypatch):
     monkeypatch.setattr("src.db.get_db", lambda: _DB([], graph="absent"))
     r = _client(("127.0.0.1", 50000)).get("/v1/knowledge/flow")

@@ -19,6 +19,28 @@ class GraphProbeError(RuntimeError):
     """Raised when the backing database is unavailable for a knowledge-flow query."""
 
 
+def _unavailable_exceptions() -> tuple[type[BaseException], ...]:
+    """Exception classes indicating the backing Postgres connection is unavailable."""
+    exc_types: list[type[BaseException]] = [ConnectionError, TimeoutError, OSError]
+    try:
+        import asyncpg
+
+        for name in (
+            "ConnectionDoesNotExistError",
+            "CannotConnectNowError",
+            "ConnectionFailureError",
+            "TooManyConnectionsError",
+            "PostgresConnectionError",
+            "InterfaceError",
+        ):
+            candidate = getattr(asyncpg, name, None)
+            if isinstance(candidate, type) and issubclass(candidate, BaseException):
+                exc_types.append(candidate)
+    except ImportError:
+        pass
+    return tuple(exc_types)
+
+
 def clamp_limit(raw: Any) -> int:
     try:
         value = int(raw)
@@ -30,9 +52,10 @@ def clamp_limit(raw: Any) -> int:
 async def query_knowledge_flow(db: Any, *, limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
     """Return the top builder→source pairs by related-link count from canonical SQL."""
     clamped = clamp_limit(limit)
+    unavailable = _unavailable_exceptions()
     try:
         rows = await db.kg_query_knowledge_flow(limit=clamped)
-    except (ConnectionError, TimeoutError, OSError) as exc:
+    except unavailable as exc:
         raise GraphProbeError(f"knowledge flow database unavailable: {exc}") from exc
 
     flows = []
@@ -62,7 +85,7 @@ async def query_knowledge_flow(db: Any, *, limit: int = DEFAULT_LIMIT) -> dict[s
                     "SELECT id, label FROM core.agents WHERE id = ANY($1::text[])",
                     ids,
                 )
-        except (ConnectionError, TimeoutError, OSError) as exc:
+        except unavailable as exc:
             raise GraphProbeError(f"knowledge flow agent label lookup unavailable: {exc}") from exc
         labels = {r["id"]: r["label"] for r in label_rows if r.get("label")}
 
