@@ -8789,27 +8789,47 @@ def test_every_privileged_or_write_workflow_is_in_second_family_paths():
             return perms.strip().lower() == "write-all"
         return isinstance(perms, dict) and any(v == "write" for v in perms.values())
 
+    def _extract_triggers(on_block) -> set[str]:
+        if isinstance(on_block, dict):
+            return {str(k) for k in on_block.keys()}
+        if isinstance(on_block, list):
+            return {str(x) for x in on_block}
+        return {str(on_block)} if on_block is not None else set()
+
     assert _has_write_perm("write-all") is True
     assert _has_write_perm("read-all") is False
+    assert "pull_request_target" in _extract_triggers(["pull_request_target"])
+    assert "workflow_run" in _extract_triggers(["push", "workflow_run"])
 
     for wf_path in wf_paths:
         text = wf_path.read_text(encoding="utf-8")
         data = yaml.safe_load(text) or {}
         on_block = data.get(True, data.get("on", {})) or {}
-        triggers = set(on_block.keys()) if isinstance(on_block, dict) else {str(on_block)}
-        has_write = _has_write_perm(data.get("permissions"))
+        triggers = _extract_triggers(on_block)
+        top_perms = data.get("permissions")
+        has_write = _has_write_perm(top_perms)
+        has_implicit_default_perms = top_perms is None
         has_env = False
         has_job_secrets = False
-        for job in (data.get("jobs") or {}).values():
-            if isinstance(job, dict):
-                if _has_write_perm(job.get("permissions")):
-                    has_write = True
-                if "environment" in job:
-                    has_env = True
-                if "secrets" in job:
-                    has_job_secrets = True
+        jobs = [j for j in (data.get("jobs") or {}).values() if isinstance(j, dict)]
+        if has_implicit_default_perms and jobs and all(j.get("permissions") is not None for j in jobs):
+            has_implicit_default_perms = False
+        for job in jobs:
+            if _has_write_perm(job.get("permissions")):
+                has_write = True
+            if "environment" in job:
+                has_env = True
+            if "secrets" in job:
+                has_job_secrets = True
         has_secrets = has_job_secrets or bool(re.search(r"\bsecrets(?:\.|\[|\s*:\s*inherit\b)", text))
-        if has_write or has_env or has_secrets or "pull_request_target" in triggers or "workflow_run" in triggers:
+        if (
+            has_write
+            or has_implicit_default_perms
+            or has_env
+            or has_secrets
+            or "pull_request_target" in triggers
+            or "workflow_run" in triggers
+        ):
             required.add(str(wf_path.relative_to(repo_root)))
 
     missing = [wf for wf in sorted(required) if rg.sensitive_paths([wf], globs) != [wf]]

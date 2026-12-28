@@ -4592,7 +4592,8 @@ def cmd_review(args) -> int:
                     req_fam = _provider_credit(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
-                    req_cap = is_capability_pr(getattr(args, "_pr_body", "") or "")
+                    req_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                               and not proposal_advisory(changed, args.base))
                     req_two_family = bool(req_sens) or req_cap
                     req_waiver_paths = waiver_target_paths(changed, req_sens, req_cap)
                     req_auth = pr_authors_or_unknown(repo, pr, req_two_family)
@@ -6207,7 +6208,7 @@ def cmd_sweep(args) -> int:
             sensitive = (["(changed paths unreadable)"] if changed is None else
                          sensitive_paths(changed, base_policy_paths(f"origin/{base}"))
                          if changed else [])
-            if sensitive or capability:
+            if (sensitive or capability) and not proposal_advisory(changed, f"origin/{base}"):
                 waiver_paths = waiver_target_paths(changed, sensitive, capability)
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
