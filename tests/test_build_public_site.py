@@ -74,6 +74,10 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     assert (tmp_path / "drift-audit.html").is_file()
     assert (tmp_path / "favicon.svg").is_file()
     assert 'rel="icon" href="favicon.svg"' in landing
+    assert '<link rel="canonical" href="https://cirwel.github.io/unitares/">' in landing
+    assert '<meta property="og:url" content="https://cirwel.github.io/unitares/">' in landing
+    assert '<link rel="canonical" href="https://cirwel.github.io/unitares/glossary.html">' in glossary
+    assert '<meta property="og:url" content="https://cirwel.github.io/unitares/glossary.html">' in glossary
     assert "docs/public-site/index.md" in landing
 
 

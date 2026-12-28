@@ -225,12 +225,21 @@ def add_glossary_anchors(data: dict, tokens: list[dict]) -> dict:
     return data
 
 
-def page(*, title: str, description: str, nav: str, source_path: str, body: str) -> str:
+def page(
+    *,
+    title: str,
+    description: str,
+    nav: str,
+    source_path: str,
+    body: str,
+    canonical_url: str = SITE_URL,
+) -> str:
     """Fill the shared shell. ``nav`` names the section to mark as current."""
     text = PAGE_TEMPLATE.read_text(encoding="utf-8")
     values = {
         "TITLE": html.escape(title),
         "DESCRIPTION": html.escape(description),
+        "CANONICAL_URL": html.escape(canonical_url, quote=True),
         "SITE_URL": SITE_URL,
         "REPO_URL": REPO_URL,
         "SOURCE_PATH": source_path,
@@ -614,7 +623,10 @@ def build(out_dir: Path, cname: str | None) -> None:
         shutil.copyfile(ASSETS / name, out_dir / name)
 
     def _write(name: str, **fields: str) -> None:
-        out_dir.joinpath(name).write_text(page(**fields), encoding="utf-8")
+        canonical_url = SITE_URL if name == "index.html" else f"{SITE_URL}{name}"
+        out_dir.joinpath(name).write_text(
+            page(canonical_url=canonical_url, **fields), encoding="utf-8"
+        )
 
     _write(
         "index.html",
