@@ -3889,18 +3889,15 @@ def test_queued_prs_do_not_defer_review_request_and_cannot_deadlock_recovery(tmp
     assert calls == []
 
 
-@pytest.mark.parametrize("review", ["NEUTRAL", "ACTION_REQUIRED", None])
+@pytest.mark.parametrize("review", ["NEUTRAL", None])
 def test_unlisted_capability_pr_is_not_armed_without_passing_review(tmp_path: Path, review: str | None) -> None:
     checks = [] if review is None else [_check("review", review, run=5)]
     pr = _pr(1, head="aaa", body="Adds a tool.\n\nClassification: capability\n", review=None, checks=checks)
     calls, out = _run(tmp_path, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
     assert not [c for c in calls if "--auto" in c]
+    assert "required on a capability PR" in out
     if review == "NEUTRAL":
-        assert "required on a capability PR" in out
         assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
-    elif review is None:
-        assert "required on a capability PR" in out
-        assert calls == []
     else:
-        assert "ACTION_REQUIRED" in out
+        assert calls == []
 

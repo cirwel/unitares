@@ -4887,7 +4887,8 @@ def cmd_review(args) -> int:
                                         source = None
                                     else:
                                         req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                                        req_cap = is_capability_pr(getattr(args, "_pr_body", "") or "")
+                                        req_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                                                   and not proposal_advisory(changed, args.base))
                                         req_two_family = bool(req_sensitive) or req_cap
                                         req_waiver_paths = waiver_target_paths(changed, req_sensitive, req_cap)
                                         req_authors = pr_authors_or_unknown(repo, pr) if req_two_family else set()
@@ -4949,7 +4950,8 @@ def cmd_review(args) -> int:
                                              "model-family coverage still apply." if ROUND_CAP_ENABLED else
                                              "Provider limits and required model-family coverage still apply."))
                                 sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                                pr_cap = is_capability_pr(getattr(args, "_pr_body", "") or "")
+                                pr_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                                          and not proposal_advisory(changed, args.base))
                                 two_family = bool(sensitive) or pr_cap
                                 waiver_paths = waiver_target_paths(changed, sensitive, pr_cap)
                                 families = passing_families(comments, key, snapshot.records) if two_family else set()
