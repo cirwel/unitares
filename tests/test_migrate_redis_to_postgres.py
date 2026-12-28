@@ -246,6 +246,78 @@ async def test_delete_migrated_prevents_second_update_from_resurrecting_consumed
 
 
 @pytest.mark.asyncio
+async def test_two_phase_copy_then_prune_preserves_redis_until_phase2(tmp_path):
+    """Codex #1 + Claude #1: Phase 1 copies into PG and records processed keys
+    WITHOUT modifying Redis (so rollback sees 100% intact Redis); Phase 2
+    prunes ONLY those recorded keys once cutover succeeds."""
+    r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    pg = _FakePGConn()
+    u1 = str(uuid.uuid4())
+
+    await r.set("unitares:oauth:rt:refresh-2p", '{"token":"live"}', ex=3600)
+    await r.set("session:active-2p", json.dumps({"agent_id": u1}), ex=1800)
+    await r.set("session:orphan-2p", json.dumps({"agent_id": u1}))  # PTTL=-1 orphan
+    await r.set("session:invalid-2p", json.dumps({"agent_id": "non-uuid"}), ex=600)
+    await r.set("unrelated:keep-me", "untouched", ex=600)
+
+    # Phase 1: copy-only (delete_migrated=False) -> records keys, leaves Redis intact!
+    phase1 = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=False)
+    assert phase1.total_migrated == 2
+    assert phase1.total_deleted_from_redis == 0
+    assert sorted(phase1.processed_redis_keys) == sorted([
+        "unitares:oauth:rt:refresh-2p",
+        "session:active-2p",
+        "session:orphan-2p",
+    ])
+    # Rollback safety: every key is still in Redis!
+    for key in [
+        "unitares:oauth:rt:refresh-2p",
+        "session:active-2p",
+        "session:orphan-2p",
+        "session:invalid-2p",
+        "unrelated:keep-me",
+    ]:
+        assert await r.exists(key) == 1
+
+    keys_file = tmp_path / "migrated_keys.json"
+    mig._write_keys_file(str(keys_file), phase1.processed_redis_keys)
+    loaded = mig._load_keys_file(str(keys_file))
+    assert loaded == phase1.processed_redis_keys
+
+    # Phase 2 dry-run does not delete anything.
+    dry_prune = await mig.delete_redis_keys(r, loaded, dry_run=True)
+    assert dry_prune["requested"] == 3
+    assert dry_prune["deleted_from_redis"] == 0
+    assert dry_prune["existing_in_redis"] == 3
+    assert await r.exists("unitares:oauth:rt:refresh-2p") == 1
+
+    # Phase 2 apply: deletes ONLY the recorded keys, preserving invalid & unrelated keys!
+    pruned = await mig.delete_redis_keys(r, loaded, dry_run=False)
+    assert pruned == {"requested": 3, "deleted_from_redis": 3}
+    assert await r.exists("unitares:oauth:rt:refresh-2p") == 0
+    assert await r.exists("session:active-2p") == 0
+    assert await r.exists("session:orphan-2p") == 0
+    assert await r.exists("session:invalid-2p") == 1
+    assert await r.exists("unrelated:keep-me") == 1
+
+    # Plain newline keys file format is also accepted.
+    txt_file = tmp_path / "keys.txt"
+    txt_file.write_text("k1\n\nk2\n", encoding="utf-8")
+    assert mig._load_keys_file(str(txt_file)) == ["k1", "k2"]
+
+    # CLI refuses --write-migrated-keys-file combined with --dry-run.
+    args = mig._build_parser().parse_args(["--dry-run", "--write-migrated-keys-file", str(keys_file)])
+    assert await mig._run_cli(args) == 2
+
+    # Phase-2 CLI with empty keys file succeeds without needing DB_POSTGRES_URL.
+    empty_file = tmp_path / "empty.json"
+    empty_file.write_text("[]\n", encoding="utf-8")
+    empty_args = mig._build_parser().parse_args(["--delete-keys-file", str(empty_file)])
+    assert await mig._run_cli(empty_args) == 0
+    await r.aclose()
+
+
+@pytest.mark.asyncio
 async def test_empty_redis_exits_cleanly_with_zero_counts():
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     pg = _FakePGConn()

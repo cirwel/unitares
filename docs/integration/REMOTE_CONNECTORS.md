@@ -238,8 +238,10 @@ tool runs:
      **Upgrading an existing Compose deployment:** releases before optional
      Redis stored OAuth tokens, DCR clients, and session bindings in the
      Compose `redis` service. `./scripts/unitares update` automatically runs
-     `scripts/migration/migrate_redis_to_postgres.py --delete-migrated`
-     against any pre-existing `redis` container before disabling Redis.
+     a two-phase migration (`scripts/migration/migrate_redis_to_postgres.py`)
+     against any pre-existing `redis` container — copying live keys into
+     PostgreSQL before cutover so rollback leaves Redis intact, then pruning
+     migrated keys and stopping Redis once the upgraded stack is healthy.
      Operators upgrading manually (`git pull && docker compose up -d`) should
      either run `scripts/migration/migrate_redis_to_postgres.py --delete-migrated`
      before stopping Redis, or keep Redis attached during the rolling cutover
@@ -366,8 +368,10 @@ OAuth state now survives a restart (`src/oauth_provider.py`,
 fallback to legacy Redis `unitares:oauth:*` keys when Redis is enabled), so a
 restart is no longer a way to clear it. To sign every OAuth client out, stop
 the server, delete all rows from `core.oauth_state` (and delete any legacy
-`unitares:oauth:*` keys if Redis is enabled — targeted, never flush Redis,
-which holds the live session store; steps above), then start it. Deleting
+`unitares:oauth:*` keys if Redis is enabled — targeted, never truncate other
+database tables or flush a shared Redis instance; PostgreSQL holds durable
+OAuth state and live session bindings while Redis is an optional cache and
+rolling-cutover read-through layer; steps above), then start it. Deleting
 while it runs is undone by its next token issuance. There is no per-client
 sign-out by default: the revocation endpoint is not mounted.
 

@@ -1848,10 +1848,12 @@ async def resolve_session_identity(
 
             elif not pg_reachable:
                 # Fail closed on PG error/timeout — NEVER fall through to Redis
-                # or silent PATH 3 / dispatch_auto_mint when PostgreSQL is
-                # unreachable. Return error="session_lookup_unavailable" (not
-                # "session_resolve_miss") so middleware never treats a DB outage
-                # as a miss or triggers pre-mint recovery / dispatch_auto_mint.
+                # or silent PATH 3 when PostgreSQL is unreachable. Return
+                # error="session_resolve_miss" with reason="pg_lookup_exception"
+                # (matching identity_step.py's dispatch allowlist): pre_onboard
+                # tools (health_check, list_tools, identity, onboard) continue
+                # unbound with unbound_cause="resolution_failed", while strict-mode
+                # writes receive retryable resolution_failed (no auto-mint).
                 if not token_agent_uuid:
                     _audit_session_resolve_miss(
                         session_key=session_key,
@@ -1864,7 +1866,7 @@ async def resolve_session_identity(
                     )
                     return {
                         "resume_failed": True,
-                        "error": "session_lookup_unavailable",
+                        "error": "session_resolve_miss",
                         "session_key": session_key,
                         "reason": "pg_lookup_exception",
                         "message": (
@@ -2234,7 +2236,7 @@ async def resolve_session_identity(
                     )
                     return {
                         "resume_failed": True,
-                        "error": "session_lookup_unavailable",
+                        "error": "session_resolve_miss",
                         "session_key": session_key,
                         "reason": "pg_lookup_exception",
                         "message": (

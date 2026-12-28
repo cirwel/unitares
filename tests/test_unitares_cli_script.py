@@ -1979,18 +1979,29 @@ cmd_export "$@"
     assert argv[1:] == expected
 
 
-def test_migrate_legacy_redis_state_migrates_and_stops_preexisting_redis(tmp_path):
-    """Upgrading a Compose install that still has a legacy redis container and
-    no explicit REDIS_URL in .env must start redis if stopped, run
-    migrate_redis_to_postgres.py, and stop redis afterward."""
+_REDIS_HELPER_SED = (
+    "/^_env_value()/,/^}/p;"
+    "/^_redis_is_opted_in()/,/^}/p;"
+    "/^_cleanup_legacy_redis_cutover_state()/,/^}/p;"
+    "/^_migrate_legacy_redis_state()/,/^}/p;"
+    "/^_finalize_legacy_redis_cutover()/,/^}/p"
+)
+
+
+def test_migrate_legacy_redis_state_two_phase_cutover_and_rollback_safety(tmp_path):
+    """Two-phase cutover: Phase 1 copies keys WITHOUT --delete-migrated and
+    WITHOUT stopping redis so rollback leaves Redis intact; Phase 2 prunes ONLY
+    the staged keys via --delete-keys-file - and stops redis after cutover."""
     repo = tmp_path / "repo"
     (repo / "scripts" / "migration").mkdir(parents=True)
     (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
     (repo / ".env").write_text("POSTGRES_DB=governance\n")
     log = tmp_path / "compose.log"
+    stdin_capture = tmp_path / "pruned_keys.json"
 
+    # Case 1: Full two-phase success (Phase 1 -> stack up -> Phase 2 prune + stop)
     script = f'''
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_migrate_legacy_redis_state()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{log}"
@@ -1998,31 +2009,82 @@ _compose() {{
         "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'postgres-age\\n'; return 0 ;;
         "--profile redis start redis") return 0 ;;
-        run*migrate_redis_to_postgres.py*) echo "Legacy Redis -> PostgreSQL (applied): 3/3 key(s) migrated"; return 0 ;;
+        *--delete-keys-file*) cat > "{stdin_capture}"; echo "Legacy Redis prune (applied): 2/2 key(s) removed from Redis"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":2,"total_migrated":2,"processed_redis_keys":["unitares:oauth:rt:1","session:s1"]}}\\n'
+            return 0 ;;
         "--profile redis stop redis") return 0 ;;
     esac
     return 0
 }}
 unset REDIS_URL REDIS_ENABLED
 _migrate_legacy_redis_state
+echo "AFTER_PHASE1_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+echo "AFTER_PHASE1_FILE_EXISTS=$([ -f "$LEGACY_REDIS_KEYS_FILE" ] && echo yes || echo no)"
+# Assert Phase 1 did NOT stop redis or delete keys yet
+if grep -q "stop redis\\|--delete-migrated\\|--delete-keys-file" "{log}"; then
+    echo "PHASE1_PREMATURE_MUTATION" >&2
+    exit 99
+fi
+_finalize_legacy_redis_cutover
+echo "AFTER_PHASE2_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
 '''
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
-    assert "3/3 key(s) migrated" in out.stdout
+    assert "2/2 key(s) migrated, 2 key(s) staged for post-cutover prune" in out.stdout
+    assert "AFTER_PHASE1_PENDING=1" in out.stdout
+    assert "AFTER_PHASE1_FILE_EXISTS=yes" in out.stdout
+    assert "AFTER_PHASE2_PENDING=0" in out.stdout
     calls = log.read_text().splitlines()
     assert "--profile redis start redis" in calls
     assert any(
         "migrate_redis_to_postgres.py" in line
         and "--redis-url redis://redis:6379/0" in line
-        and "--delete-migrated" in line
+        and "--json" in line
+        and "--delete-migrated" not in line
         for line in calls
     )
-    assert "--profile redis stop redis" in calls
+    assert any("--delete-keys-file -" in line for line in calls)
+    assert calls[-1] == "--profile redis stop redis"
+    assert json.loads(stdin_capture.read_text()) == ["unitares:oauth:rt:1", "session:s1"]
+
+    # Case 2: Rollback path (Phase 1 succeeds, then 'compose up' fails -> cleanup ONLY,
+    # Phase 2 NEVER runs, Redis keys are untouched and redis is NOT stopped).
+    rb_log = tmp_path / "compose_rb.log"
+    rb_script = f'''
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{rb_log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:keep"]}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED
+_migrate_legacy_redis_state
+staged="$LEGACY_REDIS_KEYS_FILE"
+# Simulate 'compose up' failing -> cleanup without finalizing
+_cleanup_legacy_redis_cutover_state
+echo "STAGED_CLEANED=$([ -e "$staged" ] && echo no || echo yes)"
+'''
+    rb = subprocess.run(["bash", "-c", rb_script], capture_output=True, text=True, timeout=30)
+    assert rb.returncode == 0, rb.stderr
+    assert "STAGED_CLEANED=yes" in rb.stdout
+    rb_text = rb_log.read_text()
+    assert "--delete-migrated" not in rb_text
+    assert "--delete-keys-file" not in rb_text
+    assert "--profile redis stop redis" not in rb_text
 
 
-def test_migrate_legacy_redis_state_fails_closed_on_migration_error_and_skips_when_opted_in(tmp_path):
-    """Migration failure must return non-zero without stopping redis; explicit
-    REDIS_URL in .env must leave Redis untouched."""
+def test_migrate_legacy_redis_state_fails_closed_and_honors_redis_enabled_precedence(tmp_path):
+    """Migration failure must return non-zero without stopping redis; REDIS_URL
+    alone opts in (skips), while explicit REDIS_ENABLED=0 overrides REDIS_URL
+    so migration still runs."""
     repo = tmp_path / "repo"
     (repo / "scripts" / "migration").mkdir(parents=True)
     (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
@@ -2030,7 +2092,7 @@ def test_migrate_legacy_redis_state_fails_closed_on_migration_error_and_skips_wh
     log = tmp_path / "compose_fail.log"
 
     fail_script = f'''
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_migrate_legacy_redis_state()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{log}"
@@ -2049,11 +2111,11 @@ _migrate_legacy_redis_state
     assert "refusing to orphan existing Redis state" in fail.stderr
     assert "--profile redis stop redis" not in log.read_text()
 
-    # Explicit REDIS_URL in .env -> skip migration completely (no compose calls).
+    # Explicit REDIS_URL in .env (with REDIS_ENABLED unset) -> opted in, skip migration.
     (repo / ".env").write_text("REDIS_URL=redis://redis:6379/0\n")
     opt_log = tmp_path / "compose_optin.log"
     opt_script = f'''
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_migrate_legacy_redis_state()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{ printf '%s\\n' "$*" >> "{opt_log}"; return 0; }}
 unset REDIS_URL REDIS_ENABLED
@@ -2062,3 +2124,30 @@ _migrate_legacy_redis_state
     opt = subprocess.run(["bash", "-c", opt_script], capture_output=True, text=True, timeout=30)
     assert opt.returncode == 0
     assert not opt_log.exists()
+
+    # REDIS_URL set PLUS explicit REDIS_ENABLED=0 -> disabled (matches redis_client.py),
+    # so migration MUST still run!
+    (repo / ".env").write_text("REDIS_URL=redis://redis:6379/0\nREDIS_ENABLED=0\n")
+    dis_log = tmp_path / "compose_disabled_override.log"
+    dis_script = f'''
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{dis_log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"]}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED
+_migrate_legacy_redis_state
+_cleanup_legacy_redis_cutover_state
+'''
+    dis = subprocess.run(["bash", "-c", dis_script], capture_output=True, text=True, timeout=30)
+    assert dis.returncode == 0, dis.stderr
+    assert "1/1 key(s) migrated" in dis.stdout
+    assert "migrate_redis_to_postgres.py" in dis_log.read_text()

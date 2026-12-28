@@ -128,7 +128,7 @@ async def test_pg_error_fails_closed_without_consulting_redis(monkeypatch):
         res = await resolve_session_identity("pg-error-no-redis", resume=True)
 
     assert res.get("resume_failed") is True
-    assert res.get("error") == "session_lookup_unavailable"
+    assert res.get("error") == "session_resolve_miss"
     assert res.get("reason") == "pg_lookup_exception"
     redis_cache.get.assert_not_awaited()
 
@@ -807,16 +807,17 @@ async def test_path2_pg_session_enforces_802_prefix_fingerprint_guard(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_pg_lookup_exception_does_not_trigger_dispatch_auto_mint_in_non_strict_mode(monkeypatch):
-    """Finding #4: Under non-strict mode, PG lookup failure must return
-    error='session_lookup_unavailable' and fail closed at identity_step without
-    calling recover_identity_before_mint or dispatch_auto_mint."""
+async def test_pg_lookup_exception_strict_write_returns_retryable_resolution_failed(monkeypatch):
+    """Under default STRICT_IDENTITY_REQUIRED=true, a PG lookup outage on a write
+    tool returns error='session_resolve_miss' + reason='pg_lookup_exception' and
+    maps via identity_bootstrap.unbound_cause to retryable resolution_failed
+    (NEVER auto-mint)."""
     import json
     from src.mcp_handlers.context import SessionSignals, reset_session_signals, set_session_signals
     from src.mcp_handlers.identity import resolution
     from src.mcp_handlers.middleware import DispatchContext, resolve_identity
 
-    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
     monkeypatch.setenv("REDIS_ENABLED", "0")
 
     fake_db = MagicMock()
@@ -851,15 +852,57 @@ async def test_pg_lookup_exception_does_not_trigger_dispatch_auto_mint_in_non_st
     finally:
         reset_session_signals(token)
 
-    # Hard refusal returned; NEVER attempted pre-mint recovery or dispatch_auto_mint!
     assert isinstance(result, list)
     payload = json.loads(result[0].text)
     assert payload.get("refused") is True
     assert payload["safe_options"][0]["action"] == "retry"
     assert payload["surface_context"]["identity_resolution"] == "failed"
     assert payload["surface_context"]["identity_resolution_failure"] == "pg_lookup_exception"
-    recover_mock.assert_not_awaited()
     assert not any(c.get("spawn_reason") == "dispatch_auto_mint" for c in calls)
+    recover_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pg_lookup_exception_pre_onboard_tool_continues_unbound(monkeypatch):
+    """Pre-onboard tools (health_check, list_tools, identity, onboard) must NOT
+    be hard-refused during a PG lookup blip; they continue unbound with
+    unbound_cause='resolution_failed'."""
+    from src.mcp_handlers.context import SessionSignals, reset_session_signals, set_session_signals
+    from src.mcp_handlers.identity import resolution
+    from src.mcp_handlers.identity_bootstrap import unbound_cause
+    from src.mcp_handlers.middleware import DispatchContext, resolve_identity
+
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "true")
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock(return_value=None)
+    fake_db.get_session_binding = AsyncMock(side_effect=RuntimeError("pg down"))
+    fake_db.get_session = AsyncMock(side_effect=RuntimeError("pg down"))
+
+    token = set_session_signals(SessionSignals(ip_ua_fingerprint="127.0.0.1:abc123", user_agent="test/1", transport="mcp"))
+    try:
+        with patch.object(resolution, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch("src.mcp_handlers.identity.session.lookup_onboard_pin", AsyncMock(return_value=None)), \
+             patch("src.mcp_handlers.middleware.identity_step._load_binding_from_redis", AsyncMock(return_value=None)), \
+             patch("src.mcp_handlers.middleware.identity_step._transport_identity_cache", {}), \
+             patch("src.mcp_handlers.identity.operator.resolve_operator_identity", AsyncMock(return_value=None)):
+            ctx = DispatchContext()
+            result = await resolve_identity(
+                "health_check",
+                {"client_session_id": "agent-123456789abc"},
+                ctx,
+            )
+    finally:
+        reset_session_signals(token)
+
+    # Pre-onboard tool proceeds unbound (returns tuple, NOT a hard-refusal list!)
+    assert isinstance(result, tuple)
+    assert ctx.identity_result is not None
+    assert ctx.identity_result.get("error") == "session_resolve_miss"
+    assert ctx.identity_result.get("reason") == "pg_lookup_exception"
+    assert unbound_cause(ctx.identity_result) == "resolution_failed"
 
 
 @pytest.mark.asyncio

@@ -13,9 +13,16 @@ reclaimed by live Redis records:
 - ``recent_onboard:*``  -> ``core.onboard_pins`` (TTL-less orphans skipped)
 - ``identity_anchor:*`` -> ``core.identity_anchors`` (TTL-less orphans skipped)
 
+Supports both single-shot manual runs (``--delete-migrated``) and two-phase
+copy-then-prune cutover (Phase 1: ``--write-migrated-keys-file PATH`` or
+``--json`` leaves Redis untouched for rollback safety; Phase 2 after the new
+stack is healthy: ``--delete-keys-file PATH`` or ``-`` for stdin prunes only
+the migrated keys from Redis).
+
 Usage:
     python3 scripts/migration/migrate_redis_to_postgres.py [--dry-run]
-        [--delete-migrated]
+        [--delete-migrated | --write-migrated-keys-file PATH]
+        [--delete-keys-file PATH]
         [--redis-url redis://redis:6379/0]
         [--database-url postgresql://...]
         [--json]
@@ -29,10 +36,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import re
 import sys
 from typing import Any
 
+# Matches the schema CHECK (agent_uuid ~ '^[0-9a-fA-F-]{36}$') enforced by
+# core.session_bindings and core.onboard_pins (migration 051). Legacy non-UUID
+# Redis entries cannot satisfy that constraint and are counted in
+# skipped_invalid with an explicit warning rather than aborting the migration.
 _UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 OAUTH_PREFIX = "unitares:oauth:"
@@ -77,6 +89,7 @@ class MigrationReport:
             "identity_anchors": FamilyStats(),
         }
     )
+    processed_redis_keys: list[str] = field(default_factory=list)
 
     @property
     def total_scanned(self) -> int:
@@ -98,6 +111,7 @@ class MigrationReport:
             "total_migrated": self.total_migrated,
             "total_deleted_from_redis": self.total_deleted_from_redis,
             "families": {name: stats.to_dict() for name, stats in self.families.items()},
+            "processed_redis_keys": list(self.processed_redis_keys),
         }
 
 
@@ -156,25 +170,77 @@ async def _read_key_and_pttl(redis_client: Any, key: str) -> tuple[str | None, i
     return val, pttl
 
 
-async def _maybe_delete_redis_key(
+async def _record_and_maybe_delete_redis_key(
     redis_client: Any,
     full_key: str,
     stats: FamilyStats,
+    processed_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
 ) -> None:
-    if dry_run or not delete_migrated:
+    if dry_run:
+        return
+    processed_keys.append(full_key)
+    if not delete_migrated:
         return
     removed = await redis_client.delete(full_key)
     if removed:
         stats.deleted_from_redis += 1
 
 
+async def delete_redis_keys(
+    redis_client: Any,
+    keys: list[str],
+    *,
+    dry_run: bool = False,
+    batch_size: int = 200,
+) -> dict[str, int]:
+    """Phase-2 prune helper: delete ONLY the recorded legacy Redis keys."""
+    unique_keys = list(dict.fromkeys(k for k in keys if isinstance(k, str) and k))
+    if not unique_keys:
+        return {"requested": 0, "deleted_from_redis": 0}
+    step = max(1, batch_size)
+    if dry_run:
+        existing = 0
+        for i in range(0, len(unique_keys), step):
+            batch = unique_keys[i : i + step]
+            existing += int(await redis_client.exists(*batch))
+        return {"requested": len(unique_keys), "deleted_from_redis": 0, "existing_in_redis": existing}
+    deleted = 0
+    for i in range(0, len(unique_keys), step):
+        batch = unique_keys[i : i + step]
+        deleted += int(await redis_client.delete(*batch))
+    return {"requested": len(unique_keys), "deleted_from_redis": deleted}
+
+
+def _write_keys_file(path: str, keys: list[str]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(keys, indent=2) + "\n", encoding="utf-8")
+
+
+def _load_keys_file(path: str) -> list[str]:
+    if path == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = Path(path).read_text(encoding="utf-8")
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise ValueError("keys file JSON must be a list of Redis key strings")
+        return [item for item in parsed if item]
+    return [line.strip() for line in stripped.splitlines() if line.strip()]
+
+
 async def _migrate_oauth_state(
     redis_client: Any,
     pg_conn: Any,
     stats: FamilyStats,
+    processed_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -218,8 +284,13 @@ async def _migrate_oauth_state(
             stats.migrated += 1
         else:
             stats.skipped_existing += 1
-        await _maybe_delete_redis_key(
-            redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+        await _record_and_maybe_delete_redis_key(
+            redis_client,
+            full_key,
+            stats,
+            processed_keys,
+            dry_run=dry_run,
+            delete_migrated=delete_migrated,
         )
 
 
@@ -227,6 +298,7 @@ async def _migrate_session_bindings(
     redis_client: Any,
     pg_conn: Any,
     stats: FamilyStats,
+    processed_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -246,8 +318,13 @@ async def _migrate_session_bindings(
             # Matches background_maintenance_tasks._session_cleanup_pass:
             # TTL-less session:* keys in Redis are orphans, never permanent bindings.
             stats.skipped_no_ttl += 1
-            await _maybe_delete_redis_key(
-                redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+            await _record_and_maybe_delete_redis_key(
+                redis_client,
+                full_key,
+                stats,
+                processed_keys,
+                dry_run=dry_run,
+                delete_migrated=delete_migrated,
             )
             continue
         try:
@@ -319,8 +396,13 @@ async def _migrate_session_bindings(
             stats.migrated += 1
         else:
             stats.skipped_existing += 1
-        await _maybe_delete_redis_key(
-            redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+        await _record_and_maybe_delete_redis_key(
+            redis_client,
+            full_key,
+            stats,
+            processed_keys,
+            dry_run=dry_run,
+            delete_migrated=delete_migrated,
         )
 
 
@@ -328,6 +410,7 @@ async def _migrate_onboard_pins(
     redis_client: Any,
     pg_conn: Any,
     stats: FamilyStats,
+    processed_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -347,8 +430,13 @@ async def _migrate_onboard_pins(
             continue
         if pttl == -1:
             stats.skipped_no_ttl += 1
-            await _maybe_delete_redis_key(
-                redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+            await _record_and_maybe_delete_redis_key(
+                redis_client,
+                full_key,
+                stats,
+                processed_keys,
+                dry_run=dry_run,
+                delete_migrated=delete_migrated,
             )
             continue
         try:
@@ -398,8 +486,13 @@ async def _migrate_onboard_pins(
             stats.migrated += 1
         else:
             stats.skipped_existing += 1
-        await _maybe_delete_redis_key(
-            redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+        await _record_and_maybe_delete_redis_key(
+            redis_client,
+            full_key,
+            stats,
+            processed_keys,
+            dry_run=dry_run,
+            delete_migrated=delete_migrated,
         )
 
 
@@ -407,6 +500,7 @@ async def _migrate_identity_anchors(
     redis_client: Any,
     pg_conn: Any,
     stats: FamilyStats,
+    processed_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -426,8 +520,13 @@ async def _migrate_identity_anchors(
             continue
         if pttl == -1:
             stats.skipped_no_ttl += 1
-            await _maybe_delete_redis_key(
-                redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+            await _record_and_maybe_delete_redis_key(
+                redis_client,
+                full_key,
+                stats,
+                processed_keys,
+                dry_run=dry_run,
+                delete_migrated=delete_migrated,
             )
             continue
         try:
@@ -482,8 +581,13 @@ async def _migrate_identity_anchors(
             stats.migrated += 1
         else:
             stats.skipped_existing += 1
-        await _maybe_delete_redis_key(
-            redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+        await _record_and_maybe_delete_redis_key(
+            redis_client,
+            full_key,
+            stats,
+            processed_keys,
+            dry_run=dry_run,
+            delete_migrated=delete_migrated,
         )
 
 
@@ -501,6 +605,7 @@ async def migrate_redis_to_postgres(
         redis_client,
         pg_conn,
         report.families["oauth_state"],
+        report.processed_redis_keys,
         dry_run=dry_run,
         delete_migrated=delete_migrated,
         scan_count=scan_count,
@@ -509,6 +614,7 @@ async def migrate_redis_to_postgres(
         redis_client,
         pg_conn,
         report.families["session_bindings"],
+        report.processed_redis_keys,
         dry_run=dry_run,
         delete_migrated=delete_migrated,
         scan_count=scan_count,
@@ -517,6 +623,7 @@ async def migrate_redis_to_postgres(
         redis_client,
         pg_conn,
         report.families["onboard_pins"],
+        report.processed_redis_keys,
         dry_run=dry_run,
         delete_migrated=delete_migrated,
         scan_count=scan_count,
@@ -525,6 +632,7 @@ async def migrate_redis_to_postgres(
         redis_client,
         pg_conn,
         report.families["identity_anchors"],
+        report.processed_redis_keys,
         dry_run=dry_run,
         delete_migrated=delete_migrated,
         scan_count=scan_count,
@@ -549,8 +657,43 @@ async def _wait_for_redis(redis_client: Any, *, timeout_seconds: float) -> None:
 
 
 async def _run_cli(args: argparse.Namespace) -> int:
-    import asyncpg
     import redis.asyncio as aioredis
+
+    redis_url = args.redis_url or os.environ.get("REDIS_URL") or "redis://localhost:6379/0"
+
+    if args.delete_keys_file:
+        keys = _load_keys_file(args.delete_keys_file)
+        if not keys:
+            result = {"requested": 0, "deleted_from_redis": 0}
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print("Legacy Redis prune: 0/0 key(s) removed from Redis")
+            return 0
+        redis_client = aioredis.from_url(redis_url, decode_responses=True, socket_timeout=5.0)
+        try:
+            await _wait_for_redis(redis_client, timeout_seconds=args.redis_wait_seconds)
+            result = await delete_redis_keys(redis_client, keys, dry_run=args.dry_run)
+        finally:
+            await redis_client.aclose()
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            mode = "dry-run" if args.dry_run else "applied"
+            print(
+                f"Legacy Redis prune ({mode}): "
+                f"{result['deleted_from_redis']}/{result['requested']} key(s) removed from Redis"
+            )
+        return 0
+
+    if args.write_migrated_keys_file and args.dry_run:
+        print(
+            "error: --write-migrated-keys-file cannot be combined with --dry-run",
+            file=sys.stderr,
+        )
+        return 2
+
+    import asyncpg
 
     database_url = args.database_url or os.environ.get("DB_POSTGRES_URL")
     if not database_url:
@@ -560,7 +703,6 @@ async def _run_cli(args: argparse.Namespace) -> int:
         )
         return 2
 
-    redis_url = args.redis_url or os.environ.get("REDIS_URL") or "redis://localhost:6379/0"
     redis_client = aioredis.from_url(redis_url, decode_responses=True, socket_timeout=5.0)
     pg_conn = None
     try:
@@ -577,6 +719,23 @@ async def _run_cli(args: argparse.Namespace) -> int:
         if pg_conn is not None:
             await pg_conn.close()
         await redis_client.aclose()
+
+    if args.write_migrated_keys_file:
+        _write_keys_file(args.write_migrated_keys_file, report.processed_redis_keys)
+
+    invalid_notes = [
+        f"{name}={s.skipped_invalid}"
+        for name, s in report.families.items()
+        if s.skipped_invalid > 0
+    ]
+    if invalid_notes:
+        print(
+            "warning: skipped invalid/non-UUID Redis entries ("
+            + ", ".join(invalid_notes)
+            + "); core.session_bindings and core.onboard_pins enforce "
+            "CHECK (agent_uuid ~ '^[0-9a-fA-F-]{36}$').",
+            file=sys.stderr,
+        )
 
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
@@ -624,6 +783,22 @@ def _build_parser() -> argparse.ArgumentParser:
             "Delete each processed key (migrated, live-existing, or TTL-less orphan) "
             "from Redis after PostgreSQL commits, preventing later re-import of "
             "consumed tokens or unbound sessions. Ignored under --dry-run."
+        ),
+    )
+    parser.add_argument(
+        "--write-migrated-keys-file",
+        default=None,
+        help=(
+            "Phase-1 two-phase cutover: write processed Redis keys as JSON to PATH "
+            "without deleting them from Redis yet, so rollback leaves Redis intact."
+        ),
+    )
+    parser.add_argument(
+        "--delete-keys-file",
+        default=None,
+        help=(
+            "Phase-2 two-phase cutover: read Redis keys from PATH (or '-' for stdin) "
+            "and delete ONLY those keys from Redis (no PostgreSQL connection needed)."
         ),
     )
     parser.add_argument(

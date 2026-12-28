@@ -106,19 +106,22 @@ Why birth-cohort and not a full snapshot: comparing all keys conflates real drop
 
 ## Phase 1B keep/drop resolution (settled 2026-12-27)
 
-Before cutover, the parity checker answered **"is the mirror faithful enough to
-read from?"** without settling whether `core.session_bindings` should stay
-alongside `core.onboard_pins` or be dropped in favor of a pins-only design. That
-question is now settled in favor of **retaining `core.session_bindings` as the
-durable PostgreSQL session-binding store** (alongside `core.onboard_pins`,
-`core.identity_anchors`, `core.oauth_state`, and `core.provider_cooldowns`) so
-Redis can become fully optional without losing non-keyed session continuity or
-binding-time fingerprint checks (`#802`). This follows the operator's 2026-12-27
-convergence directive (KG `2026-12-28T07:39:22.587940+00:00`: *"whats the
-solution, either i give or they give and sounds like i should give because how
-can i propogate something i dont use or not know how sgnostic users come across
-unitares?"*, *"so redis is necessary? and age is redundant and wont be
-needed?"*, *"proceed all"*).
+**What was measured vs. what was superseded:** The shadow soak in Steps 2–4 and
+a standalone Phase 1B pins-only design review were **not** run to completion;
+the 2026-10-12 hold was superseded directly by the operator's 2026-12-27
+architectural convergence directive (KG `2026-12-28T07:39:22.587940+00:00`) to
+converge all installs onto plain PostgreSQL while keeping Redis as an optional
+opt-in multi-process acceleration/fanout layer:
+
+- *"whats the solution, either i give or they give and sounds like i should give because how can i propogate something i dont use or not know how sgnostic users come across unitares?"*
+- *"so redis is necessary? and age is redundant and wont be needed? as AX and google, you should know how it ought to work best"*
+- *"proceed all"*
+
+Under that directive, **`core.session_bindings` is retained as the durable
+PostgreSQL session-binding store** alongside `core.onboard_pins`,
+`core.identity_anchors`, `core.oauth_state`, and `core.provider_cooldowns`, so
+Redis can be optional without losing non-keyed session continuity or
+binding-time fingerprint checks (`#802`).
 
 ## Step 5 — the read flip (completed)
 

@@ -14,7 +14,7 @@
 
 > **2026-12-27 operator convergence directive (supersedes 2026-06-28 permanent-Redis posture; KG `2026-12-28T07:39:22.587940+00:00`).** To align the reference deployment with what agnostic users actually install and eliminate unnecessary operational dependencies, the operator directed moving durable runtime state (session bindings, onboard pins, identity anchors, OAuth state, provider cooldowns) to PostgreSQL-primary and making Redis strictly optional opt-in:
 > - *"whats the solution, either i give or they give and sounds like i should give because how can i propogate something i dont use or not know how sgnostic users come across unitares?"*
-> - *"so redis is necessary? and age is redundant and wont be needed?"*
+> - *"so redis is necessary? and age is redundant and wont be needed? as AX and google, you should know how it ought to work best"*
 > - *"proceed all"*
 >
 > All durable session/identity/OAuth/cooldown surfaces now live in PostgreSQL (`core.session_bindings`, `core.onboard_pins`, `core.identity_anchors`, `core.oauth_state`, `core.provider_cooldowns`); Redis remains available as an optional opt-in acceleration cache (off by default).
