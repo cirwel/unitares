@@ -982,10 +982,18 @@ def _fake_tools(tmp_path, monkeypatch, listings: dict[str, str]) -> Path:
     uvx.write_text("#!/bin/sh\nexit 0\n")
     uvx.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))  # So _home(tmp_path) is the default data folder.
     monkeypatch.delenv("UNITARES_LOCAL_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
     return calls
+
+
+def _home(tmp_path) -> Path:
+    """The default data folder under _fake_tools' user home."""
+    home = tmp_path / "user" / ".local" / "share" / "unitares" / "server"
+    home.mkdir(parents=True, exist_ok=True)
+    return home
 
 
 def _calls(calls: Path) -> list[str]:
@@ -1013,7 +1021,7 @@ def test_a_first_terminal_start_sets_up_the_agents_it_finds_and_says_what_to_try
     })
     asked = _answers(monkeypatch, True)
 
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
 
     uvx = str(tmp_path / "bin" / "uvx")
     assert asked == ["Set up Claude Code and Antigravity now?"]
@@ -1025,25 +1033,29 @@ def test_a_first_terminal_start_sets_up_the_agents_it_finds_and_says_what_to_try
     out = capsys.readouterr().out
     assert "Claude Code  not set up" in out and "Antigravity  not set up" in out
     assert "  Codex " not in out  # Not installed here, so not offered.
-    assert "for every folder;\n`<tool> mcp remove unitares` takes it out again." in out
+    assert (
+        "for every folder. To take it out again:\n"
+        "  claude mcp remove unitares -s user; agy mcp remove unitares\n"
+    ) in out
     assert "Claude Code: set up." in out and "Antigravity: set up." in out
     assert "Checked: `uvx unitares`, the command these entries run, reaches this server." in out
     assert '"What notes are in unitares?"' in out
     assert "under Discoveries: http://127.0.0.1:7/dashboard" in out
     assert local_install._PLUGIN_URL in out
     # Antigravity's plugin brings hooks only, so its entry stays; the plugin starts no server.
-    assert "Antigravity keeps its entry." in out and "agy mcp remove" not in out
+    plugin_note = out.split("add the plugin:", 1)[1]
+    assert "Antigravity keeps its entry." in plugin_note and "agy mcp remove" not in plugin_note
     assert "`uvx unitares` after each restart" in out
 
 
 def test_later_terminal_starts_show_only_what_still_needs_doing(tmp_path, monkeypatch, capsys):
     calls = _fake_tools(tmp_path, monkeypatch, {"claude": "", "codex": json.dumps([{"name": "unitares"}])})
     _answers(monkeypatch, False)
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
     capsys.readouterr()
 
     _never_asked(monkeypatch)
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
 
     assert not _added(calls)
     out = capsys.readouterr().out
@@ -1054,7 +1066,7 @@ def test_later_terminal_starts_show_only_what_still_needs_doing(tmp_path, monkey
 
     # A check that fails is said every time.
     monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: "boom")
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
     assert "Check failed: `uvx unitares` got no answer (boom)." in capsys.readouterr().out
 
 
@@ -1065,7 +1077,7 @@ def test_set_up_agents_and_the_plugin_are_left_alone(tmp_path, monkeypatch, caps
     })
     _never_asked(monkeypatch)
 
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
 
     assert not _added(calls)
     out = capsys.readouterr().out
@@ -1077,7 +1089,7 @@ def test_declining_shows_the_commands_to_type_instead(tmp_path, monkeypatch, cap
     calls = _fake_tools(tmp_path, monkeypatch, {"codex": "[]"})
     _answers(monkeypatch, False)
 
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
 
     assert not _added(calls)
     out = capsys.readouterr().out
@@ -1089,7 +1101,7 @@ def test_a_tool_that_cannot_list_its_servers_is_not_changed(tmp_path, monkeypatc
     (tmp_path / "bin" / "claude").write_text(f'#!/bin/sh\necho "claude $*" >> "{calls}"\nexit 3\n')
     _never_asked(monkeypatch)
 
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
 
     assert _calls(calls) == ["claude mcp list"]
     out = capsys.readouterr().out
@@ -1100,14 +1112,16 @@ def test_a_tool_that_cannot_list_its_servers_is_not_changed(tmp_path, monkeypatc
 def test_each_agent_is_told_the_port_and_home_this_server_uses(tmp_path, monkeypatch):
     calls = _fake_tools(tmp_path, monkeypatch, {"claude": "", "codex": "[]", "agy": ""})
     monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
+    elsewhere = tmp_path / "data" / "unitares" / "server"
+    elsewhere.mkdir(parents=True)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     asked = _answers(monkeypatch, True)
 
-    local_install._welcome(tmp_path, 18767)
+    local_install._welcome(elsewhere, 18767)
 
     assert asked == ["Set up Claude Code, Codex and Antigravity now?"]
     uvx = str(tmp_path / "bin" / "uvx")
-    port, home = "UNITARES_LOCAL_PORT=18767", f"UNITARES_LOCAL_HOME={tmp_path}"
+    port, home = "UNITARES_LOCAL_PORT=18767", f"UNITARES_LOCAL_HOME={elsewhere}"
     assert _added(calls) == [
         f"claude mcp add unitares --scope user -e {port} -e {home} -- {uvx} unitares",
         f"codex mcp add unitares --env {port} --env {home} -- {uvx} unitares",
@@ -1120,9 +1134,11 @@ def test_without_uv_nothing_is_offered_but_the_way_to_get_it(tmp_path, monkeypat
     (tmp_path / "bin" / "uvx").unlink()
     _never_asked(monkeypatch)
 
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
 
     assert "install uv (https://docs.astral.sh/uv/) and run this again" in capsys.readouterr().out
+    # Nothing was set up, so the next start, after uv is installed, offers it again.
+    assert not (_home(tmp_path) / "welcomed").exists()
 
 
 def test_only_a_server_named_for_unitares_counts_and_one_turned_off_is_said(tmp_path, monkeypatch, capsys):
@@ -1138,7 +1154,7 @@ def test_only_a_server_named_for_unitares_counts_and_one_turned_off_is_said(tmp_
     })
     asked = _answers(monkeypatch, False)
 
-    local_install._welcome(tmp_path, 7)
+    local_install._welcome(_home(tmp_path), 7)
 
     out = capsys.readouterr().out
     assert asked == ["Set up Claude Code now?"]
@@ -1167,7 +1183,7 @@ def test_another_mcp_client_is_told_the_settings_too(tmp_path, monkeypatch, caps
     _fake_tools(tmp_path, monkeypatch, {})
     monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
 
-    local_install._welcome(tmp_path, 18767)
+    local_install._welcome(_home(tmp_path), 18767)
 
     out = capsys.readouterr().out
     assert f"server command: {tmp_path / 'bin' / 'uvx'} unitares\n" in out
@@ -1176,23 +1192,40 @@ def test_another_mcp_client_is_told_the_settings_too(tmp_path, monkeypatch, caps
 
 @pytest.mark.parametrize(
     ("typed", "says"),
-    [("\n", True), ("y\n", True), ("YES\n", True), ("n\n", False), ("", False), (None, False)],
+    [("\n", True), ("y\n", True), ("YES\n", True), ("n\n", False), ("", False), (None, False),
+     ("y", False), ("y<eof>", False)],
 )
 def test_the_question_is_yes_by_default_and_no_without_an_answer(monkeypatch, capsys, typed, says):
+    # "y" alone: typed but never ended, so the time limit still holds. "<eof>": the
+    # terminal went away (Ctrl-D) before a whole line.
     read, write = os.pipe()
     if typed is not None:
-        os.write(write, typed.encode())
-    if typed != "\n" and typed is not None and not typed:
-        os.close(write)  # The terminal went away: end of input.
+        os.write(write, typed.replace("<eof>", "").encode())
+    if typed is not None and (typed == "" or typed.endswith("<eof>")):
+        os.close(write)
     with os.fdopen(read) as stdin:
         monkeypatch.setattr(local_install.sys, "stdin", stdin)
         assert local_install._ask("Set up Codex now?", wait=0.2) is says
     out = capsys.readouterr().out
     assert out.startswith("Set up Codex now? [Y/n] ")
-    if typed is None:  # Nobody answered, as with an agent's own terminal.
+    if typed in (None, "y"):  # Nobody finished an answer, as with an agent's own terminal.
         assert "(no answer, so nothing was changed)" in out
     with contextlib.suppress(OSError):
         os.close(write)
+
+
+def test_entries_carry_only_settings_that_differ_from_the_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    default = (tmp_path / ".local" / "share").resolve() / "unitares" / "server"
+    # XDG_DATA_HOME set to its usual value, as many Linux profiles do, and the usual port named.
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local" / "share"))
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", str(local_install.DEFAULT_PORT))
+    assert local_install._entry_environment(default) == {}
+
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
+    assert local_install._entry_environment(tmp_path / "elsewhere") == {
+        "UNITARES_LOCAL_PORT": "18767", "UNITARES_LOCAL_HOME": str(tmp_path / "elsewhere"),
+    }
 
 
 def _agent_command(tmp_path, body: str) -> list[str]:
@@ -1216,6 +1249,38 @@ def test_the_check_starts_the_agents_command_and_asks_it_to_begin_a_session(tmp_
 
     wrong = _agent_command(tmp_path, "sys.stdin.readline()\nprint('{\"jsonrpc\": \"2.0\", \"id\": 1, \"error\": {}}')\n")
     assert local_install._entry_answers(wrong, {}) == "it did not answer"
+
+
+def test_the_check_uses_what_the_entries_carry_and_leaves_nothing_running(tmp_path, monkeypatch):
+    # A token only this terminal has is not in the entries, so the check runs without it.
+    monkeypatch.setenv("UNITARES_MCP_BEARER_TOKEN", "only-in-this-terminal")
+    child = tmp_path / "child.pid"
+    agent = _agent_command(tmp_path, (
+        "import os, subprocess\n"
+        "if os.environ.get('UNITARES_MCP_BEARER_TOKEN'):\n"
+        "    sys.exit('the token came from the terminal')\n"
+        # A launcher such as uvx runs the bridge as its child.
+        f"helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(child)!r}, 'w').write(str(helper.pid))\n"
+        "request = json.loads(sys.stdin.readline())\n"
+        "print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {'serverInfo': {'name': 'unitares'}}}), flush=True)\n"
+        "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"  # Even one that ignores a stop.
+        "sys.stdin.read(); time.sleep(60)\n"
+    ).replace("import os, subprocess", "import os, subprocess, time"))
+
+    assert local_install._entry_answers(agent, {}) is None
+
+    helper = int(child.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(helper, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(helper, 9)
+        pytest.fail("the launcher's child outlived the check")
 
 
 def test_only_a_terminal_start_that_found_a_server_goes_on_to_set_up_agents(monkeypatch, tmp_path):

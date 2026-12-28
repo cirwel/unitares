@@ -866,6 +866,13 @@ _TOOLS = (
     _Tool("Antigravity", "agy", ("mcp", "list")),
 )
 _PLUGIN_URL = "https://github.com/cirwel/unitares-governance-plugin"
+_REMOVE = {
+    "claude": "claude mcp remove unitares -s user",
+    "codex": "codex mcp remove unitares",
+    "agy": "agy mcp remove unitares",
+}
+# Ways to reach a server that asks for a token. The entries do not carry them.
+_TOKENS = ("UNITARES_MCP_BEARER_TOKEN", "UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN")
 _TURN_ON = {
     "codex": "to turn it on: set enabled = true under [mcp_servers.{name}] in ~/.codex/config.toml",
     "agy": "to turn it on: agy mcp enable {name}",
@@ -939,9 +946,10 @@ def _agent_entry() -> list[str] | None:
 def _entry_environment(home: Path) -> dict[str, str]:
     """Settings an agent's command needs to find this same server and data."""
     env = {}
-    if os.environ.get("UNITARES_LOCAL_PORT", "").strip():
-        env["UNITARES_LOCAL_PORT"] = os.environ["UNITARES_LOCAL_PORT"].strip()
-    if os.environ.get("UNITARES_LOCAL_HOME", "").strip() or os.environ.get("XDG_DATA_HOME", "").strip():
+    port = _wanted_port()
+    if port is not None and port != DEFAULT_PORT:
+        env["UNITARES_LOCAL_PORT"] = str(port)
+    if home.resolve() != (Path.home() / ".local" / "share").resolve() / "unitares" / "server":
         env["UNITARES_LOCAL_HOME"] = str(home)
     return env
 
@@ -977,11 +985,13 @@ def _entry_answers(entry: list[str], env: dict[str, str]) -> str | None:
         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                    "clientInfo": {"name": "unitares-setup-check", "version": "1"}},
     }
+    # With the settings the entries carry, not a token only this terminal has.
+    started_with = {name: value for name, value in os.environ.items() if name not in _TOKENS}
     with tempfile.TemporaryFile() as errors:
         try:
             agent = subprocess.Popen(
                 entry, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-                env={**os.environ, **env}, start_new_session=True,
+                env={**started_with, **env}, start_new_session=True,
             )
         except OSError as exc:
             return str(exc)
@@ -1000,12 +1010,19 @@ def _entry_answers(entry: list[str], env: dict[str, str]) -> str | None:
         except OSError:
             pass
         finally:
-            agent.terminate()
+            # Its own process group: a launcher such as uvx may have started a
+            # child, and none of them may outlive the check.
+            with contextlib.suppress(OSError):
+                agent.stdin.close()
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(agent.pid, signal.SIGTERM)
             try:
                 agent.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                agent.kill()
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(agent.pid, signal.SIGKILL)
                 agent.wait()
+            agent.stdout.close()
         try:
             answer = json.loads(reply.split(b"\n", 1)[0])
         except ValueError:
@@ -1027,12 +1044,21 @@ def _ask(question: str, wait: float = 120.0) -> bool:
     import select
 
     print(f"{question} [Y/n] ", end="", flush=True)
-    ready, _, _ = select.select([sys.stdin], [], [], wait)
-    line = sys.stdin.readline() if ready else ""
-    if not line.endswith("\n"):
-        print("\n(no answer, so nothing was changed)" if not ready else "")
-        return False
-    return line.strip().lower() in ("", "y", "yes")
+    stdin = sys.stdin.fileno()
+    deadline = time.monotonic() + wait
+    typed = b""
+    while b"\n" not in typed:
+        left = deadline - time.monotonic()
+        ready, _, _ = select.select([stdin], [], [], max(left, 0))
+        if not ready:
+            print("\n(no answer, so nothing was changed)")
+            return False
+        chunk = os.read(stdin, 1024)
+        if not chunk:  # The end of input, before a whole line.
+            print()
+            return False
+        typed += chunk
+    return typed.split(b"\n", 1)[0].decode(errors="replace").strip().lower() in ("", "y", "yes")
 
 
 def _welcome(home: Path, port: int) -> None:
@@ -1081,8 +1107,8 @@ def _welcome(home: Path, port: int) -> None:
         elif missing:
             offered = [(tool, path) for tool, path, unknown in missing if not unknown] if first else []
             if offered:
-                print("This adds a server named unitares to each, for every folder;")
-                print("`<tool> mcp remove unitares` takes it out again.")
+                print("This adds a server named unitares to each, for every folder. To take it out again:")
+                print("  " + "; ".join(_REMOVE[tool.program] for tool, _ in offered))
             if offered and _ask(f"Set up {_listed([tool.name for tool, _ in offered])} now?"):
                 for tool, path in offered:
                     command = _add_command(tool, path, entry, env)
@@ -1111,11 +1137,14 @@ def _welcome(home: Path, port: int) -> None:
         if problem is not None:
             log = home / "server.log"
             print(f"Check failed: `{command}` got no answer ({problem})." + (f" See {log}." if log.exists() else ""))
+            if any(os.environ.get(name, "").strip() for name in _TOKENS):
+                print("The entries do not carry this terminal's token; add it to each with its tool's env option.")
         elif first:
             print(f"Checked: `{command}`, the command these entries run, reaches this server.")
     if not first:
         return
-    (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
+    if entry is not None:  # Without uv nothing was set up; offer it again next time.
+        (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
     print()
     print("Try it: in a new agent session, ask")
     print('  "Save a note in unitares: hello from my first session."')
