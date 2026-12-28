@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.11.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.12.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1802,3 +1802,10 @@ Minor release adding `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous 
 - **Compatibility:** additive. On servers with a `consult.thorough` job in the inference hosts file, existing callers are unchanged unless the operator adds `hermes:host-adapter` to `consult.thorough.prefer`. Without a `consult.thorough` job, an installed and available `hermes` CLI joins the eligible thorough peers (when adapters are enabled via `UNITARES_HOST_ADAPTER_ENABLED=1` or, in direct mode, `other_models` in `settings.toml`), so `consult(effort="thorough")` without an explicit `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED` when multiple peers are eligible.
 - **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and the overall `surface_sha256` move because `provider_kind`'s description changed. `consult`'s progressive brief schema is unchanged (39,168 / 39,200 B).
 - **Client action:** none required. Callers wishing to consult GLM-5.3 via Hermes Agent can pass `host_id="hermes:host-adapter"` (or include it in `host_ids`) with `privacy="cloud_allowed"`.
+
+## 3.12.0 (2026-12-28)
+
+knowledge(action='audit') takes optional exclude_types and exclude_tags, applied before top_stale is cut to top_n, and its reply adds top_stale_matching_total, top_stale_truncated and top_stale_exclusions; bucket counts are unchanged.
+
+<!-- Complete before readiness: affected outputs/descriptions, compatibility,
+     changed schema digests (or why none move), and client action. -->
