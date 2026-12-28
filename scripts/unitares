@@ -1408,10 +1408,15 @@ _recover_same_target_migration_failure() {
 
 _rollback_code() {
     # Roll code back only when this update did not cross the protected
-    # dialectic writer frontier. Once 077 or 078 lands, recovery is
-    # forward-only: old Python sweepers are not generation-fenced and pre-078
-    # BEAM assumes a uniqueness constraint that 078 removes.
+    # dialectic writer frontier and did not commit un-reverted legacy Redis
+    # rows into PostgreSQL. Once 077 or 078 lands, recovery is forward-only:
+    # old Python sweepers are not generation-fenced and pre-078 BEAM assumes
+    # a uniqueness constraint that 078 removes.
     local root="$1" current="$2" current_sha="$3" target="$4"
+    if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
+        _refuse_legacy_redis_rollback "$target"
+        return 1
+    fi
     if _dialectic_frontier_advanced; then
         echo "       REFUSING automatic code rollback: the protected schema advanced or could not be proven unchanged (before=${MIGRATION_SCHEMA_BEFORE:-unknown}, after=${MIGRATION_SCHEMA_AFTER:-unknown})." >&2
         echo "       Leaving $target checked out and both dialectic writers stopped; pre-frontier code must not run on this schema." >&2
@@ -1458,11 +1463,22 @@ _legacy_redis_pending_prune_file() {
     printf '%s/pending-redis-prune-%s.json' "$state_dir" "$project_slug"
 }
 
+_refuse_legacy_redis_rollback() {
+    local target="$1"
+    echo "       REFUSING automatic code rollback / writer restart: Phase-1 legacy Redis rows were committed to PostgreSQL and could not be cleanly journaled or reverted." >&2
+    echo "       Leaving $target checked out and application writers stopped so the old Redis-backed release cannot mutate Redis while stale copies remain in PostgreSQL." >&2
+    _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
+    echo "       Inspect the retained cutover journal/report, repair forward on $target, then re-run 'unitares update --to $target'." >&2
+    _backup_hint
+    return 1
+}
+
 _cleanup_legacy_redis_cutover_state() {
     # Reset in-memory cutover tracking only; NEVER delete the durable
-    # pending-prune file here (only _revert_legacy_redis_migration after a
-    # confirmed PG revert or _prune_pending_legacy_redis_file after a confirmed
-    # Redis prune may remove it).
+    # pending-prune file or clear LEGACY_REDIS_ROLLBACK_BLOCKED here (only
+    # _revert_legacy_redis_migration after a confirmed PG revert or
+    # _prune_pending_legacy_redis_file after a confirmed Redis prune may remove
+    # the durable file).
     LEGACY_REDIS_KEYS_FILE=""
     LEGACY_REDIS_PENDING_CUTOVER=0
 }
@@ -1561,7 +1577,8 @@ PY
             < "$journal_file" 2>&1) || revert_rc=$?
         if [ "$revert_rc" -ne 0 ]; then
             printf '%s\n' "$revert_out" >&2
-            echo "warning: could not revert Phase-1 PostgreSQL copies before rollback; durable cutover journal retained at $journal_file." >&2
+            echo "error: could not revert Phase-1 PostgreSQL copies before rollback; durable cutover journal retained at $journal_file." >&2
+            LEGACY_REDIS_ROLLBACK_BLOCKED=1
             _cleanup_legacy_redis_cutover_state
             return 1
         fi
@@ -1599,6 +1616,8 @@ _migrate_legacy_redis_state() {
     #      success (keeping it on failure), and stops redis.
     local root script pending_file state_dir ps_services running_services raw_out err_file tmp_journal parse_out summary key_count written_count rc=0 parse_rc=0
     _cleanup_legacy_redis_cutover_state
+    LEGACY_REDIS_PG_COMMITTED=0
+    LEGACY_REDIS_ROLLBACK_BLOCKED=0
     root="$(_repo_root)"
     script="$root/scripts/migration/migrate_redis_to_postgres.py"
     [ -f "$script" ] || return 0
@@ -1623,21 +1642,45 @@ _migrate_legacy_redis_state() {
         return 0
     fi
 
+    # Pre-create and verify the durable state directory + staging files BEFORE
+    # running migrate_redis_to_postgres.py so an unwritable/full UNITARES_STATE_DIR
+    # fails before PostgreSQL is touched (keeping rollback 100% safe).
+    state_dir="$(dirname "$pending_file")"
+    if ! mkdir -p "$state_dir" 2>/dev/null || ! chmod 700 "$state_dir" 2>/dev/null; then
+        echo "error: cannot create or secure legacy Redis cutover state directory ($state_dir) before migration." >&2
+        return 1
+    fi
+    raw_out=$(mktemp "${state_dir}/.redis-mig-out.XXXXXX" 2>/dev/null) || {
+        echo "error: cannot create staging report file in $state_dir before migration." >&2
+        return 1
+    }
+    err_file=$(mktemp "${state_dir}/.redis-mig-err.XXXXXX" 2>/dev/null) || {
+        rm -f "$raw_out"
+        echo "error: cannot create staging stderr file in $state_dir before migration." >&2
+        return 1
+    }
+    tmp_journal=$(mktemp "${state_dir}/.pending-redis-prune.XXXXXX" 2>/dev/null) || {
+        rm -f "$raw_out" "$err_file"
+        echo "error: cannot create staging journal file in $state_dir before migration." >&2
+        return 1
+    }
+    chmod 600 "$raw_out" "$err_file" "$tmp_journal" 2>/dev/null || :
+
     echo "… Migrating legacy Redis state into PostgreSQL"
     if ! running_services=$(_compose --profile redis ps --status running --services 2>/dev/null); then
+        rm -f "$raw_out" "$err_file" "$tmp_journal"
         echo "error: could not query running Docker Compose services before legacy Redis migration." >&2
         return 1
     fi
     if ! printf '%s\n' "$running_services" | grep -qx "redis"; then
         if ! _compose --profile redis start redis >/dev/null 2>&1; then
+            rm -f "$raw_out" "$err_file" "$tmp_journal"
             echo "error: could not start the legacy redis container to migrate its state into PostgreSQL." >&2
             echo "       Keep Redis attached with REDIS_URL=redis://redis:6379/0 and 'docker compose --profile redis up -d', or inspect 'unitares logs redis'." >&2
             return 1
         fi
     fi
 
-    raw_out=$(mktemp -t unitares_redis_mig_out_XXXXXX) || return 1
-    err_file=$(mktemp -t unitares_redis_mig_err_XXXXXX) || { rm -f "$raw_out"; return 1; }
     _compose run --rm --no-deps -T \
         -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
         governance-mcp python /tmp/migrate_redis_to_postgres.py \
@@ -1649,20 +1692,18 @@ _migrate_legacy_redis_state() {
         if [ -s "$raw_out" ]; then
             cat "$raw_out" >&2
         fi
-        rm -f "$raw_out" "$err_file"
+        rm -f "$raw_out" "$err_file" "$tmp_journal"
         echo "error: legacy Redis-to-PostgreSQL migration failed; refusing to orphan existing Redis state." >&2
         return 1
     fi
+    # PostgreSQL transaction committed cleanly: any subsequent journaling
+    # failure must block automatic rollback into the old Redis-backed release.
+    LEGACY_REDIS_PG_COMMITTED=1
     if [ -s "$err_file" ]; then
         cat "$err_file" >&2
     fi
     rm -f "$err_file"
 
-    state_dir="$(dirname "$pending_file")"
-    mkdir -p "$state_dir"
-    chmod 700 "$state_dir" 2>/dev/null || :
-    tmp_journal=$(mktemp "${state_dir}/.pending-redis-prune.XXXXXX") || { rm -f "$raw_out"; return 1; }
-    chmod 600 "$tmp_journal" 2>/dev/null || :
     parse_out=$(python3 - "$raw_out" "$tmp_journal" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
@@ -1691,12 +1732,13 @@ written_count = sum(len(v) for v in written.values() if isinstance(v, list))
 print(f"{len(keys)}|{written_count}|Legacy Redis -> PostgreSQL (staged copy): {total_mig}/{total_scan} key(s) migrated, {len(keys)} key(s) staged for post-cutover prune")
 PY
     ) || parse_rc=$?
-    rm -f "$raw_out"
     if [ "$parse_rc" -ne 0 ]; then
         rm -f "$tmp_journal"
-        echo "error: legacy Redis-to-PostgreSQL migration returned an unreadable report; refusing to orphan existing Redis state." >&2
+        LEGACY_REDIS_ROLLBACK_BLOCKED=1
+        echo "error: legacy Redis-to-PostgreSQL migration committed to PostgreSQL but emitted an unreadable report (raw output retained at $raw_out); blocking automatic rollback." >&2
         return 1
     fi
+    rm -f "$raw_out"
 
     key_count="${parse_out%%|*}"
     parse_out="${parse_out#*|}"
@@ -1706,7 +1748,11 @@ PY
         printf '  %s\n' "$summary"
     fi
     if [ "${key_count:-0}" -gt 0 ] || [ "${written_count:-0}" -gt 0 ]; then
-        mv "$tmp_journal" "$pending_file"
+        if ! mv "$tmp_journal" "$pending_file"; then
+            LEGACY_REDIS_ROLLBACK_BLOCKED=1
+            echo "error: legacy Redis-to-PostgreSQL migration committed to PostgreSQL but failed to finalize durable journal $pending_file (staged copy retained at $tmp_journal); blocking automatic rollback." >&2
+            return 1
+        fi
         chmod 600 "$pending_file" 2>/dev/null || :
         LEGACY_REDIS_KEYS_FILE="$pending_file"
     else
@@ -1849,18 +1895,29 @@ cmd_update() {
     MIGRATION_RUNNING_BEFORE_OK=0
     LEGACY_REDIS_KEYS_FILE=""
     LEGACY_REDIS_PENDING_CUTOVER=0
+    LEGACY_REDIS_PG_COMMITTED=0
+    LEGACY_REDIS_ROLLBACK_BLOCKED=0
     if [ "$current_sha" = "$target_sha" ]; then
         if [ "$reexeced" = "1" ] && [ -n "$from_sha" ] && [ "$from_sha" != "$target_sha" ]; then
             local prev_label="${from_label:-$from_sha}"
             if ! _migrate_quiesced "$target" || ! _migrate_legacy_redis_state; then
                 _cleanup_legacy_redis_cutover_state
                 echo "error: migrations did not complete for $target." >&2
-                _rollback_code "$root" "$prev_label" "$from_sha" "$target"
+                if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
+                    _refuse_legacy_redis_rollback "$target"
+                else
+                    _rollback_code "$root" "$prev_label" "$from_sha" "$target"
+                fi
                 return 1
             fi
             echo "… Rebuilding and starting the stack"
             if ! _compose up -d --build --wait; then
-                _revert_legacy_redis_migration || :
+                if ! _revert_legacy_redis_migration; then
+                    LEGACY_REDIS_ROLLBACK_BLOCKED=1
+                    echo "error: the stack did not come up on $target and Phase-1 PostgreSQL revert failed." >&2
+                    _refuse_legacy_redis_rollback "$target"
+                    return 1
+                fi
                 echo "error: the stack did not come up on $target." >&2
                 _rollback_code "$root" "$prev_label" "$from_sha" "$target"
                 return 1
@@ -1874,12 +1931,21 @@ cmd_update() {
         case $? in 0) ;; 2) return 1 ;; *) echo "Nothing changed."; return 0 ;; esac
         if ! _migrate_quiesced "$target" || ! _migrate_legacy_redis_state; then
             _cleanup_legacy_redis_cutover_state
-            _recover_same_target_migration_failure "$target"
+            if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
+                _refuse_legacy_redis_rollback "$target"
+            else
+                _recover_same_target_migration_failure "$target"
+            fi
             return 1
         fi
         echo "… Rebuilding and starting the stack"
         if ! _compose up -d --build --wait; then
-            _revert_legacy_redis_migration || :
+            if ! _revert_legacy_redis_migration; then
+                LEGACY_REDIS_ROLLBACK_BLOCKED=1
+                echo "error: the stack did not come up on $target and Phase-1 PostgreSQL revert failed." >&2
+                _refuse_legacy_redis_rollback "$target"
+                return 1
+            fi
             echo "error: the stack did not come up on $target; its migrations are applied. Fix what 'unitares logs' shows and re-run 'unitares update --to $target'." >&2
             _backup_hint
             return 1
@@ -1940,13 +2006,22 @@ cmd_update() {
     if ! _migrate_quiesced "$target" || ! _migrate_legacy_redis_state; then
         _cleanup_legacy_redis_cutover_state
         echo "error: migrations did not complete for $target." >&2
-        _rollback_code "$root" "$rollback_label" "$rollback_sha" "$target"
+        if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
+            _refuse_legacy_redis_rollback "$target"
+        else
+            _rollback_code "$root" "$rollback_label" "$rollback_sha" "$target"
+        fi
         return 1
     fi
 
     echo "… Rebuilding and starting the stack"
     if ! _compose up -d --build --wait; then
-        _revert_legacy_redis_migration || :
+        if ! _revert_legacy_redis_migration; then
+            LEGACY_REDIS_ROLLBACK_BLOCKED=1
+            echo "error: the stack did not come up on $target and Phase-1 PostgreSQL revert failed." >&2
+            _refuse_legacy_redis_rollback "$target"
+            return 1
+        fi
         echo "error: the stack did not come up on $target." >&2
         _rollback_code "$root" "$rollback_label" "$rollback_sha" "$target"
         return 1

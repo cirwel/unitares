@@ -1981,8 +1981,10 @@ cmd_export "$@"
 
 _REDIS_HELPER_SED = (
     "/^_env_value()/,/^}/p;"
+    "/^_rollback_code()/,/^}/p;"
     "/^_redis_is_opted_in()/,/^}/p;"
     "/^_legacy_redis_pending_prune_file()/,/^}/p;"
+    "/^_refuse_legacy_redis_rollback()/,/^}/p;"
     "/^_cleanup_legacy_redis_cutover_state()/,/^}/p;"
     "/^_prune_pending_legacy_redis_file()/,/^}/p;"
     "/^_revert_legacy_redis_migration()/,/^}/p;"
@@ -2174,6 +2176,123 @@ _prune_pending_legacy_redis_file "{pending_file}"
     assert ps_fail.returncode == 1
     assert "could not query Docker Compose services" in ps_fail.stderr
     assert pending_file.is_file(), "transient compose ps error MUST NOT delete durable pending-prune file"
+
+
+def test_rollback_blocked_on_failed_revert_unparseable_postcommit_and_preflight_state_dir(tmp_path):
+    """Round-6 Codex #1 & #2:
+    1. When compose up fails AND _revert_legacy_redis_migration fails, automatic
+       _rollback_code MUST be refused (writers stopped, durable journal retained,
+       old Redis release NOT restarted).
+    2. Unwritable UNITARES_STATE_DIR fails BEFORE migrate_redis_to_postgres.py
+       ever runs (PG untouched, LEGACY_REDIS_ROLLBACK_BLOCKED=0, rollback safe).
+    3. Unparseable JSON after migrate_redis_to_postgres.py exits 0 (PG committed)
+       sets LEGACY_REDIS_ROLLBACK_BLOCKED=1, retains raw output, and causes
+       _rollback_code to refuse restarting the old release."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_r6\n")
+
+    # 1. Revert failure blocks rollback, stops writers, retains durable journal.
+    s1_state = tmp_path / "state_revfail"
+    s1_log = tmp_path / "revfail.log"
+    s1_journal = s1_state / "pending-redis-prune-unitares_r6.json"
+    s1 = f'''
+export UNITARES_STATE_DIR="{s1_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{s1_log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{s1_log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        *--revert-pg-keys-file*) echo "pg unreachable" >&2; return 1 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:1"],"written_pg_keys":{{"oauth_state":["rt:1"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+if ! _revert_legacy_redis_migration; then
+    echo "REVERT_FAILED_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+fi
+'''
+    r1 = subprocess.run(["bash", "-c", s1], capture_output=True, text=True, timeout=30)
+    assert r1.returncode == 0, r1.stderr
+    assert "REVERT_FAILED_BLOCKED=1" in r1.stdout
+    assert "REFUSING automatic code rollback" in r1.stderr
+    assert s1_journal.is_file(), "durable journal must stay on disk when PG revert fails"
+    log1 = s1_log.read_text()
+    assert "GIT_CALLED:" not in log1, "old release must NOT be checked out when PG revert fails"
+    assert "stop governance-mcp lease-plane" in log1
+
+    # 2. Unwritable UNITARES_STATE_DIR fails BEFORE migrate_redis_to_postgres.py ever runs!
+    blocked_parent = tmp_path / "blocked_state_parent"
+    blocked_parent.write_text("regular file, not a directory\n")
+    s2_log = tmp_path / "unwritable.log"
+    s2 = f'''
+export UNITARES_STATE_DIR="{blocked_parent}/nested"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{s2_log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc PG_COMMITTED=$LEGACY_REDIS_PG_COMMITTED ROLLBACK_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+'''
+    r2 = subprocess.run(["bash", "-c", s2], capture_output=True, text=True, timeout=30)
+    assert "RC=1 PG_COMMITTED=0 ROLLBACK_BLOCKED=0" in r2.stdout
+    assert "cannot create or secure legacy Redis cutover state directory" in r2.stderr
+    assert "migrate_redis_to_postgres.py" not in s2_log.read_text()
+
+    # 3. Unparseable JSON after migrate_redis_to_postgres.py exits 0 (PG committed)
+    # sets LEGACY_REDIS_ROLLBACK_BLOCKED=1, retains raw output, and blocks _rollback_code!
+    s3_state = tmp_path / "state_badjson"
+    s3_log = tmp_path / "badjson.log"
+    s3 = f'''
+export UNITARES_STATE_DIR="{s3_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{s3_log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{s3_log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*) printf 'not-json-output\\n'; return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc PG_COMMITTED=$LEGACY_REDIS_PG_COMMITTED ROLLBACK_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+_rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+'''
+    r3 = subprocess.run(["bash", "-c", s3], capture_output=True, text=True, timeout=30)
+    assert "RC=1 PG_COMMITTED=1 ROLLBACK_BLOCKED=1" in r3.stdout
+    assert "blocking automatic rollback" in r3.stderr
+    assert "REFUSING automatic code rollback" in r3.stderr
+    log3 = s3_log.read_text()
+    assert "GIT_CALLED:" not in log3
+    assert "stop governance-mcp lease-plane" in log3
+    retained = list(s3_state.glob(".redis-mig-out.*"))
+    assert len(retained) == 1 and "not-json-output" in retained[0].read_text()
 
 
 def test_failed_phase2_prune_persists_durable_file_and_next_update_prunes_first(tmp_path):
