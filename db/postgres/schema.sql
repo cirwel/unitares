@@ -141,6 +141,34 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON core.sessions(expires_at) 
 CREATE INDEX IF NOT EXISTS idx_sessions_active ON core.sessions(is_active, last_active DESC);
 
 -- -----------------------------------------------------------------------------
+-- Durable runtime state (migration 090): OAuth state and provider cooldowns
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS core.oauth_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_state_expires
+    ON core.oauth_state (expires_at);
+
+CREATE TABLE IF NOT EXISTS core.provider_cooldowns (
+    host_id            TEXT PRIMARY KEY,
+    reason             TEXT,
+    retry_after        DOUBLE PRECISION NOT NULL,
+    retry_after_source TEXT NOT NULL CHECK (retry_after_source IN ('provider', 'backoff')),
+    failures           INTEGER NOT NULL DEFAULT 1,
+    detail             TEXT NOT NULL DEFAULT '',
+    recorded_at        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    expires_at         TIMESTAMPTZ NOT NULL,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_cooldowns_expires
+    ON core.provider_cooldowns (expires_at);
+
+-- -----------------------------------------------------------------------------
 -- Agent State (EISV metrics, regime, coherence)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS core.agent_state (
@@ -477,13 +505,37 @@ RETURNS INTEGER AS $$
 DECLARE
     v_count INTEGER;
 BEGIN
-    WITH deleted AS (
+    WITH deleted_sessions AS (
         DELETE FROM core.sessions
         WHERE expires_at < now() OR (is_active = FALSE AND last_active < now() - INTERVAL '1 hour')
         RETURNING 1
+    ),
+    deleted_bindings AS (
+        DELETE FROM core.session_bindings
+        WHERE expires_at IS NOT NULL AND expires_at < now()
+        RETURNING 1
+    ),
+    deleted_pins AS (
+        DELETE FROM core.onboard_pins
+        WHERE expires_at < now()
+        RETURNING 1
+    ),
+    deleted_oauth AS (
+        DELETE FROM core.oauth_state
+        WHERE expires_at < now()
+        RETURNING 1
+    ),
+    deleted_cooldowns AS (
+        DELETE FROM core.provider_cooldowns
+        WHERE expires_at < now()
+        RETURNING 1
     )
-    SELECT COUNT(*) INTO v_count FROM deleted;
-
+    SELECT (SELECT COUNT(*) FROM deleted_sessions)
+         + (SELECT COUNT(*) FROM deleted_bindings)
+         + (SELECT COUNT(*) FROM deleted_pins)
+         + (SELECT COUNT(*) FROM deleted_oauth)
+         + (SELECT COUNT(*) FROM deleted_cooldowns)
+      INTO v_count;
     RETURN v_count;
 END;
 $$ LANGUAGE plpgsql;
