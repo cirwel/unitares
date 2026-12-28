@@ -2533,53 +2533,62 @@ def test_cmd_start_and_cmd_update_guard_existing_volume_after_compose_down(tmp_p
     (repo / "scripts" / "dev" / "apply_migrations.py").write_text("print('No pending migrations')\n")
     env["UNITARES_AGE_VOLUME_VERIFIED"] = "1" if verified else "0"
 
-    # 1) `unitares start`
-    log.unlink(missing_ok=True)
-    start_res = subprocess.run(
-        [str(repo / "scripts" / "unitares"), "start"],
-        env=env, capture_output=True, text=True, timeout=60,
-    )
-    start_calls = log.read_text() if log.exists() else ""
-    if not verified:
-        assert start_res.returncode == 1
-        assert f"persistent postgres-age volume already exists ({vol_name})" in start_res.stderr
-        assert "UNITARES_AGE_VOLUME_VERIFIED=1 unitares start" in start_res.stderr
-        assert " up " not in start_calls
-    else:
-        assert start_res.returncode == 0, start_res.stderr
-        assert "up -d --wait" in start_calls
-
-    # 2) `unitares update --to v1.0.0 --yes` (same-target)
-    log.unlink(missing_ok=True)
-    same_res = subprocess.run(
-        [str(repo / "scripts" / "unitares"), "update", "--to", "v1.0.0", "--yes"],
-        env=env, capture_output=True, text=True, timeout=60,
-    )
-    same_calls = log.read_text() if log.exists() else ""
-    assert "Start one with: unitares start" not in same_res.stderr
-    if not verified:
-        assert same_res.returncode == 1
-        assert f"persistent postgres-age volume already exists ({vol_name})" in same_res.stderr
-        assert "Leaving the existing postgres-age-data volume untouched" in same_res.stderr
-        assert " up " not in same_calls
-    else:
-        # Proceeds past the volume guard into `compose up -d --build --wait postgres-age`.
-        assert "up -d --build --wait postgres-age" in same_calls
-
-    # 3) `unitares update --to v2.0.0 --yes` (cross-version preflight)
-    if not verified:
+    server, stub_url = _start_stub({
+        "/health/deep": (200, {"status": "healthy"}),
+        "/health": (200, HEALTH_STUB),
+    })
+    env["UNITARES_URL"] = stub_url
+    try:
+        # 1) `unitares start`
         log.unlink(missing_ok=True)
-        cross_res = subprocess.run(
-            [str(repo / "scripts" / "unitares"), "update", "--to", "v2.0.0", "--yes"],
+        start_res = subprocess.run(
+            [str(repo / "scripts" / "unitares"), "start"],
             env=env, capture_output=True, text=True, timeout=60,
         )
-        cross_calls = log.read_text() if log.exists() else ""
-        assert cross_res.returncode == 1
-        assert "Start one with: unitares start" not in cross_res.stderr
-        assert f"persistent postgres-age volume already exists ({vol_name})" in cross_res.stderr
-        assert "git checkout <prior-tag>" in cross_res.stderr
-        assert "unitares-postgres:v5.2.0" not in cross_res.stderr
-        assert " up " not in cross_calls
+        start_calls = log.read_text() if log.exists() else ""
+        if not verified:
+            assert start_res.returncode == 1
+            assert f"persistent postgres-age volume already exists ({vol_name})" in start_res.stderr
+            assert "UNITARES_AGE_VOLUME_VERIFIED=1 unitares start" in start_res.stderr
+            assert " up " not in start_calls
+        else:
+            assert start_res.returncode == 0, start_res.stderr
+            assert "up -d --wait" in start_calls
+
+        # 2) `unitares update --to v1.0.0 --yes` (same-target)
+        log.unlink(missing_ok=True)
+        same_res = subprocess.run(
+            [str(repo / "scripts" / "unitares"), "update", "--to", "v1.0.0", "--yes"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        same_calls = log.read_text() if log.exists() else ""
+        assert "Start one with: unitares start" not in same_res.stderr
+        if not verified:
+            assert same_res.returncode == 1
+            assert f"persistent postgres-age volume already exists ({vol_name})" in same_res.stderr
+            assert "Leaving the existing postgres-age-data volume untouched" in same_res.stderr
+            assert " up " not in same_calls
+        else:
+            # Proceeds past the volume guard into `compose up -d --build --wait postgres-age`.
+            assert same_res.returncode == 0, same_res.stderr
+            assert "up -d --build --wait postgres-age" in same_calls
+
+        # 3) `unitares update --to v2.0.0 --yes` (cross-version preflight)
+        if not verified:
+            log.unlink(missing_ok=True)
+            cross_res = subprocess.run(
+                [str(repo / "scripts" / "unitares"), "update", "--to", "v2.0.0", "--yes"],
+                env=env, capture_output=True, text=True, timeout=60,
+            )
+            cross_calls = log.read_text() if log.exists() else ""
+            assert cross_res.returncode == 1
+            assert "Start one with: unitares start" not in cross_res.stderr
+            assert f"persistent postgres-age volume already exists ({vol_name})" in cross_res.stderr
+            assert "git checkout <prior-tag>" in cross_res.stderr
+            assert "unitares-postgres:v5.2.0" not in cross_res.stderr
+            assert " up " not in cross_calls
+    finally:
+        server.shutdown()
 
 
 @pytest.mark.parametrize(
