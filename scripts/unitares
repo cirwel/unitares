@@ -1601,7 +1601,7 @@ _guard_absent_postgres_volume() {
     MIGRATION_AGE_SWAP_BLOCKED=1
     MIGRATION_PG_CONTAINER_EXISTED=0
     if [ "$vol_rc" -eq 0 ]; then
-        vol_list=$(printf '%s\n' "$fp" | awk -F'|' '$1=="bind" {print "bind:" $2; next} {print $1}' | paste -sd ', ' -)
+        vol_list=$(printf '%s\n' "$fp" | awk -F'|' '$1=="bind" {print "bind:" $2; next} {print $1}' | paste -sd ',' - | sed 's/,/, /g')
         echo "error: no postgres-age container exists, but persistent postgres-age volume already exists (${vol_list})." >&2
         echo "       Starting the new no-AGE PostgreSQL 18 image directly on an existing AGE volume would skip migration 089 AGE backfill and break future pg_dump." >&2
         echo "       If Apache AGE has NOT yet been dropped from this volume:" >&2
@@ -1691,16 +1691,29 @@ _db_has_age_extension() {
 }
 
 _db_has_age_preload() {
-    # Check whether any active session_preload_libraries setting affecting this
-    # database or active role (cluster, database, current role, or current role
-    # in current database) still references Apache AGE. Prints 't' or 'f' and
-    # fails closed (non-zero) if psql fails or returns anything other than 't'/'f'.
-    local out sql
-    sql="SELECT EXISTS (SELECT 1 FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles rl ON rl.oid = s.setrole CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE (s.setdatabase = 0 OR d.datname = current_database()) AND (s.setrole = 0 OR rl.rolname = current_user) AND cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM unnest(string_to_array(btrim(COALESCE(current_setting('session_preload_libraries', true), ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age'))"
+    # Check whether any active or persisted session_preload_libraries or
+    # shared_preload_libraries setting affecting this database/role/cluster
+    # still references Apache AGE. Prints 't' or 'f' and fails closed
+    # (non-zero) if psql fails or returns anything unexpected.
+    # Query 1 runs on any role (pg_db_role_setting + pg_settings) and returns
+    # 'c' when clean and the caller has SELECT privilege on pg_file_settings,
+    # triggering Query 2 to catch un-restarted ALTER SYSTEM / postgresql.conf
+    # entries without raising permission errors on non-superuser roles.
+    local out sql file_sql
+    sql="SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles rl ON rl.oid = s.setrole CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE (s.setdatabase = 0 OR d.datname = current_database()) AND (s.setrole = 0 OR rl.rolname = current_user) AND cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM pg_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) THEN 't' WHEN has_table_privilege('pg_catalog.pg_file_settings', 'SELECT') THEN 'c' ELSE 'f' END"
     out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc "$sql" 2>/dev/null) || return $?
     out=$(printf '%s' "$out" | tr -d '[:space:]')
     case "$out" in
         t|f) printf '%s' "$out"; return 0 ;;
+        c)
+            file_sql="SELECT EXISTS (SELECT 1 FROM pg_file_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age'))"
+            out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc "$file_sql" 2>/dev/null) || return $?
+            out=$(printf '%s' "$out" | tr -d '[:space:]')
+            case "$out" in
+                t|f) printf '%s' "$out"; return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
         *) return 1 ;;
     esac
 }
@@ -1840,7 +1853,7 @@ _migrate_quiesced() {
             echo "       Clear 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
         fi
         echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"ALTER DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" IN DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries;\"" >&2
-        echo "       If 'age' was configured server-wide, also run ALTER SYSTEM RESET session_preload_libraries; SELECT pg_reload_conf(); (or remove it from postgresql.conf)." >&2
+        echo "       If 'age' was configured server-wide, also run ALTER SYSTEM RESET session_preload_libraries; ALTER SYSTEM RESET shared_preload_libraries; SELECT pg_reload_conf(); (and restart postgres-age if shared_preload_libraries was set, or remove it from postgresql.conf)." >&2
         return 1
     fi
     MIGRATION_AGE_SWAP_BLOCKED=0

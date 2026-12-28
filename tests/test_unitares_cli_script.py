@@ -2062,7 +2062,7 @@ exit "$rc"
     assert "DROP EXTENSION IF EXISTS age CASCADE;" in out.stderr
     assert "RESET session_preload_libraries" in out.stderr
     assert "SET session_preload_libraries" in out.stderr
-    assert "ALTER SYSTEM RESET session_preload_libraries; SELECT pg_reload_conf();" in out.stderr
+    assert "ALTER SYSTEM RESET session_preload_libraries; ALTER SYSTEM RESET shared_preload_libraries; SELECT pg_reload_conf();" in out.stderr
     assert "Leaving postgres-age running on its current image" in out.stderr
     trace = events.read_text().splitlines()
     # Backup and --apply ran on the existing container; no image swap happened.
@@ -3035,8 +3035,10 @@ def test_replaced_volume_with_new_created_at_invalidates_no_age_stamp(tmp_path):
 @pytest.mark.asyncio
 async def test_live_postgres_executes_age_extension_and_preload_probe_sql(tmp_path):
     """Extract the exact bash-expanded SQL from _db_has_age_extension and
-    _db_has_age_preload in scripts/unitares and execute BOTH against live
-    PostgreSQL (governance_test) to catch SQL syntax or bash-quoting bugs."""
+    _db_has_age_preload (both primary pg_db_role_setting/pg_settings query and
+    superuser pg_file_settings query) in scripts/unitares and execute ALL
+    against live PostgreSQL (governance_test) to catch SQL syntax, bash-quoting,
+    or non-superuser permission bugs."""
     if not can_connect_to_test_db():
         pytest.skip("governance_test PostgreSQL database is not reachable")
 
@@ -3056,7 +3058,10 @@ items = json.loads(p.read_text()) if p.exists() else []
 items.append(args[idx + 1])
 p.write_text(json.dumps(items))
 ' "{captured}" "$@"
-    echo f
+    case "$*" in
+        *"pg_db_role_setting"*) echo c ;;
+        *) echo f ;;
+    esac
 }}
 _db_has_age_extension >/dev/null
 _db_has_age_preload >/dev/null
@@ -3064,15 +3069,93 @@ _db_has_age_preload >/dev/null
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     queries = json.loads(captured.read_text())
-    assert len(queries) == 2
+    assert len(queries) == 3
+    ext_sql, preload_sql, file_sql = queries
+    assert "shared_preload_libraries" in preload_sql
+    assert "pg_file_settings" in file_sql and "shared_preload_libraries" in file_sql
 
     conn = await asyncpg.connect(TEST_DB_URL)
     try:
-        for sql in queries:
-            val = await conn.fetchval(sql)
-            assert isinstance(val, bool), f"expected bool from {sql!r}, got {val!r}"
+        ext_val = await conn.fetchval(ext_sql)
+        assert isinstance(ext_val, bool), f"expected bool from {ext_sql!r}, got {ext_val!r}"
+        preload_val = await conn.fetchval(preload_sql)
+        assert preload_val in ("t", "f", "c"), f"unexpected preload probe result: {preload_val!r}"
+        if preload_val == "c":
+            file_val = await conn.fetchval(file_sql)
+            assert isinstance(file_val, bool), f"expected bool from {file_sql!r}, got {file_val!r}"
+        # If connected as superuser, verify preload_sql also succeeds as a non-superuser role!
+        is_super = await conn.fetchval(
+            "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+        )
+        if is_super:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL ROLE pg_read_all_stats")
+                non_super_val = await conn.fetchval(preload_sql)
+                assert non_super_val in ("t", "f")
     finally:
         await conn.close()
+
+
+def test_guard_formats_multiple_volumes_and_blocks_pg_file_settings_shared_preload(tmp_path):
+    """Multi-volume error output uses ', ' consistently (not alternating ',' and ' '),
+    and _db_has_age_preload blocks when query 1 returns 'c' and pg_file_settings
+    reports shared_preload_libraries='age' ('t')."""
+    env, log = _fake_bin(tmp_path, launchd=False, compose=True, services="")
+    repo, _ = _checkout_on_release(tmp_path)
+    cfg_json = json.dumps({
+        "name": "multi",
+        "services": {
+            "postgres-age": {
+                "volumes": [
+                    {"type": "volume", "source": "vol-a", "target": "/var/lib/postgresql"},
+                    {"type": "volume", "source": "vol-b", "target": "/var/lib/postgresql/wal"},
+                    {"type": "volume", "source": "vol-c", "target": "/var/lib/postgresql/ts"},
+                ]
+            }
+        },
+        "volumes": {
+            "vol-a": {"external": True, "name": "pg-vol-a"},
+            "vol-b": {"external": True, "name": "pg-vol-b"},
+            "vol-c": {"external": True, "name": "pg-vol-c"},
+        },
+    })
+    docker_bin = tmp_path / "bin" / "docker"
+    docker_bin.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "[ \"$1 $2\" = \"compose version\" ] && exit 0\n"
+        f'case "$*" in *"config --format json"*) printf \'%s\\n\' \'{cfg_json}\'; exit 0 ;; '
+        '"volume inspect"*) '
+        '  for v in pg-vol-a pg-vol-b pg-vol-c; do '
+        '    case "$*" in *"$v"*) printf \'%s|2026-12-28T00:00:00Z\\n\' "$v"; exit 0 ;; esac; '
+        '  done; echo "Error: no such volume" >&2; exit 1 ;; esac\nexit 0\n'
+    )
+    docker_bin.chmod(0o755)
+    env.pop("UNITARES_AGE_VOLUME_VERIFIED", None)
+
+    res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode == 1
+    assert "persistent postgres-age volume already exists (pg-vol-a, pg-vol-b, pg-vol-c)." in res.stderr
+
+    # Verify _db_has_age_preload returns 't' when query 1 yields 'c' and pg_file_settings yields 't'.
+    script = f'''
+eval "$(sed -n '/^_db_has_age_preload()/,/^}}/p' "{CLI}")"
+_migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+_compose() {{
+    case "$*" in
+        *"pg_db_role_setting"*) echo c ;;
+        *"pg_file_settings"*) echo t ;;
+        *) return 2 ;;
+    esac
+}}
+_db_has_age_preload
+'''
+    preload_out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert preload_out.returncode == 0, preload_out.stderr
+    assert preload_out.stdout.strip() == "t"
 
 
 def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_replace(tmp_path):

@@ -100,12 +100,16 @@ container is started in place with `docker compose start`, never rebuilt first):
    metadata columns to `knowledge.discoveries`; relational lineage lives in
    `core.identities`, and `089` creates empty `knowledge.concepts` tables
    without backfilling AGE `Concept`/`ABOUT`/`RELATES_TO` vertices. Before
-   rebuilding `postgres-age`, `unitares update` checks both `pg_extension` and
+   rebuilding `postgres-age`, `unitares update` checks `pg_extension`,
    `session_preload_libraries` (cluster, database, current role, and current
-   role-in-database scopes) and fails closed if `age` is still installed or
-   preloaded (taking a safety backup first if `age` is installed and no pending
-   migrations triggered one), leaving `postgres-age` running on its current
-   image with writers stopped.
+   role-in-database scopes), and `shared_preload_libraries` (including
+   `pg_file_settings` when readable) and fails closed if `age` is still
+   installed or preloaded (taking a safety backup first if `age` is installed
+   and no pending migrations triggered one), leaving `postgres-age` running on
+   its current image with writers stopped. Note that unattended
+   `unitares update --yes` intentionally pauses here with writers stopped until
+   the operator completes Step 2 (or defers the cutover by checking out the
+   prior release tag and running `unitares start`).
 2. **Step 2 — Verify, drop the retired extension, and finish the cutover:**
    Verify `knowledge.discovery_edges` and confirm your pre-drop backup
    (especially if you used a custom or multi-graph `DB_AGE_GRAPH` setup), then
@@ -115,8 +119,9 @@ container is started in place with `docker compose start`, never rebuilt first):
    `postgres` / `governance`; if other libraries are configured in
    `session_preload_libraries`, use `SET session_preload_libraries = '<lib1>', '<lib2>'`
    instead of `RESET`; if `age` was configured server-wide, also run
-   `ALTER SYSTEM RESET session_preload_libraries; SELECT pg_reload_conf();` or
-   remove it from `postgresql.conf`), then re-run `unitares update --to <target>`
+   `ALTER SYSTEM RESET session_preload_libraries; ALTER SYSTEM RESET shared_preload_libraries; SELECT pg_reload_conf();`
+   and restart `postgres-age` if `shared_preload_libraries` was set, or remove
+   it from `postgresql.conf`), then re-run `unitares update --to <target>`
    to switch `postgres-age` to the no-AGE PostgreSQL 18 image and bring the stack
    back up:
 

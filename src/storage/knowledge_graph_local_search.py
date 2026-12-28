@@ -57,6 +57,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
     def __init__(self) -> None:
         super().__init__()
         self._vectors: Dict[str, np.ndarray] = {}
+        self._last_vector_sync_at: Optional[datetime] = None
         self._missed: set[str] = set()  # Findings whose last refresh failed.
         self._catching_up = False
         self._column_is_vector: Optional[bool] = None
@@ -121,13 +122,65 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         db = await self._get_db()
         async with db.acquire() as conn:
             rows = await conn.fetch(
-                f"SELECT discovery_id, embedding FROM {TABLE} WHERE model_name = $1",
+                f"SELECT discovery_id, embedding, updated_at FROM {TABLE} WHERE model_name = $1",
                 local_embedding_model.VECTOR_LABEL,
             )
+        max_ts = self._last_vector_sync_at
         for row in rows:
             vec = _decode_vector(row["embedding"])
             if vec is not None:
                 self._vectors.setdefault(row["discovery_id"], vec)
+            ts = row.get("updated_at") if isinstance(row, dict) else (
+                row["updated_at"] if "updated_at" in row.keys() else None
+            )
+            if ts is not None and (max_ts is None or ts > max_ts):
+                max_ts = ts
+        self._last_vector_sync_at = max_ts
+
+    async def _refresh_vectors_from_db(
+        self, missing_ids: Optional[List[str]] = None
+    ) -> None:
+        """Incrementally pull vectors added or updated by other processes.
+
+        Uses ``updated_at >= $2`` (inclusive boundary with idempotent dict
+        overwrite so same-microsecond writes are never missed) plus explicit
+        ``missing_ids`` (so backfills of older discoveries whose revision
+        predates ``_last_vector_sync_at`` are also picked up). Strictly
+        non-fatal: any DB error falls back to the cached ``self._vectors``.
+        """
+        try:
+            db = await self._get_db()
+            sync_at = getattr(self, "_last_vector_sync_at", None)
+            missing_param = list(missing_ids) if missing_ids else None
+            async with db.acquire() as conn:
+                rows = await conn.fetch(
+                    f"""
+                    SELECT discovery_id, embedding, updated_at
+                    FROM {TABLE}
+                    WHERE model_name = $1
+                      AND (
+                        $2::timestamptz IS NULL
+                        OR updated_at >= $2
+                        OR ($3::text[] IS NOT NULL AND discovery_id = ANY($3::text[]))
+                      )
+                    """,
+                    local_embedding_model.VECTOR_LABEL,
+                    sync_at,
+                    missing_param,
+                )
+            max_ts = sync_at
+            for row in rows:
+                vec = _decode_vector(row["embedding"])
+                if vec is not None:
+                    self._vectors[row["discovery_id"]] = vec
+                ts = row.get("updated_at") if isinstance(row, dict) else (
+                    row["updated_at"] if "updated_at" in row.keys() else None
+                )
+                if ts is not None and (max_ts is None or ts > max_ts):
+                    max_ts = ts
+            self._last_vector_sync_at = max_ts
+        except Exception as exc:  # noqa: BLE001 - search falls back to cached vectors
+            logger.debug("Incremental vector refresh failed; using cached vectors: %s", exc)
 
     async def _backfill(self) -> None:
         db = await self._get_db()
@@ -236,6 +289,10 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
             created_before=created_before,
             filters=filters,
         )
+        if not allowed:
+            return []
+        missing_allowed = [did for did in allowed if did not in self._vectors]
+        await self._refresh_vectors_from_db(missing_ids=missing_allowed or None)
         ids = [found for found in list(self._vectors) if found in allowed]
         if not ids:
             return []
