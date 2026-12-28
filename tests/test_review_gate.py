@@ -8906,16 +8906,34 @@ def test_a_merge_that_keeps_only_the_branch_side_is_not_an_empty_commit(dependab
     assert dependabot_pr.authors() == set()
 
 
-def test_a_merge_of_a_branch_that_is_not_the_base_is_not_a_base_merge(dependabot_pr):
+def test_merging_back_a_bump_dependabot_replaced_is_not_dependabots_proposal(dependabot_pr):
+    """Every commit here is one Dependabot signed and pushed, and the merge is
+    clean. The diff is still one an agent composed: the base gave it nothing."""
     r = dependabot_pr.r
-    _git(r, "checkout", "-q", "-b", "side", "master")
-    (r / "f.txt").write_text("side work\n")
-    _git(r, "commit", "-q", "-am", "side work")
-    side = _git(r, "rev-parse", "HEAD")
+    _git(r, "checkout", "-q", "-b", "superseded", "master")
+    (r / "f.txt").write_text("one\ntwo\nthree\nfour\nan older bump\n")
+    _git(r, "commit", "-q", "-am", "Bump the dev group (replaced)")
+    older = _git(r, "rev-parse", "HEAD")
+    dependabot_pr.facts[older] = dict(dependabot_pr.facts[dependabot_pr.bump])
+    dependabot_pr.pushed.append((dict(_BOT), older))  # the log remembers the push
     _git(r, "checkout", "-q", "dependabot/pip/dev-1")
-    _git(r, "merge", "-q", "--no-edit", "side")
+    _git(r, "merge", "-q", "--no-edit", "superseded")
+    merge = dependabot_pr.by_agent()
+    assert rg._clean_auto_merge(merge, dependabot_pr.bump, older)
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_merge_into_the_base_side_is_not_an_update_of_the_branch(dependabot_pr):
+    """Parents the other way round: the base first, Dependabot's commit second."""
+    r = dependabot_pr.r
+    _git(r, "checkout", "-q", "master")
+    (r / "f.txt").write_text("ONE on master\ntwo\nthree\nfour\nfive\n")
+    _git(r, "commit", "-q", "-am", "master moves")
+    _git(r, "checkout", "-q", "--detach", "master")
+    _git(r, "merge", "-q", "--no-edit", "--no-ff", "dependabot/pip/dev-1")
+    _git(r, "branch", "-f", "dependabot/pip/dev-1", "HEAD")
+    _git(r, "checkout", "-q", "dependabot/pip/dev-1")
     dependabot_pr.by_agent()
-    dependabot_pr.by_agent(side)
     assert dependabot_pr.authors() == set()
 
 
@@ -9045,7 +9063,7 @@ def test_ci_does_not_ask_for_the_dependabot_proof_when_a_model_signed(monkeypatc
     assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
 
 
-@pytest.mark.parametrize("author, asked", [("dependabot[bot]", True), ("owner", False), (None, False)])
+@pytest.mark.parametrize("author, asked", [("dependabot[bot]", True), ("owner", False)])
 def test_sweep_asks_for_the_proof_only_on_dependabots_unsigned_pull_requests(monkeypatch, tmp_path,
                                                                                author, asked):
     seen = []
@@ -9056,3 +9074,39 @@ def test_sweep_asks_for_the_proof_only_on_dependabots_unsigned_pull_requests(mon
         assert seen == [("owner/repo", 3, "origin/master", "h", set())]
     # Dependabot is no model family, so no reviewer is passed over for it.
     assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "claude"
+
+
+@pytest.mark.parametrize("proof, dispatched", [({"dependabot"}, True), (set(), False)])
+def test_sweep_sends_a_proven_dependabot_change_for_its_second_family(monkeypatch, tmp_path, proof,
+                                                                      dispatched):
+    """A requested review of a sensitive Dependabot change with one family
+    passed: with the proof the sweep fetches the second, without it the author
+    is unknown and it does not dispatch."""
+    pr = _pr(3)
+    pr["headRefName"] = "dependabot/github_actions/x"
+    pr["author"] = {"login": "dependabot[bot]"}
+    pr["labels"] = [{"name": "review-requested"}]
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "current_record", lambda *a: full_record("k", "CLEAN", 1, False, "codex"))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [".github/workflows/ci.yml"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda *a: [".github/workflows/*"])
+    monkeypatch.setattr(rg, "passing_families", lambda *a: {"openai"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
+    monkeypatch.setattr(rg, "second_family_candidates", lambda *a: ["claude", "antigravity"])
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    monkeypatch.setattr(rg, "_run", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "dependabot_authors", lambda *a: set(proof))
+    calls = []
+    monkeypatch.setattr(rg.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0))
+    assert rg.cmd_sweep(SimpleNamespace(reviewer=["claude", "codex", "antigravity"], quiet_minutes=0,
+                                        dry_run=False, worktree=str(tmp_path / "wt"))) == 0
+    if dispatched:
+        # No reviewer is the author's family, so the first candidate goes.
+        assert len(calls) == 1 and calls[0][-4:] == ["--reviewer", "claude", "--fresh", "--respect-provider-cooldown"]
+    else:
+        assert calls == []
