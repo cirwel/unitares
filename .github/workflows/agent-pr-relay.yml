@@ -22,7 +22,7 @@ name: Agent PR Relay
 on:
   pull_request_target:
     branches: [ master, main ]
-    types: [ opened, reopened ]
+    types: [ opened, reopened, edited ]
 
 permissions:
   pull-requests: write
@@ -35,6 +35,7 @@ concurrency:
 jobs:
   relay:
     if: >-
+      github.event.pull_request.state == 'open' &&
       github.event.pull_request.user.login == github.repository_owner &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       (startsWith(github.event.pull_request.head.ref, 'claude/') ||

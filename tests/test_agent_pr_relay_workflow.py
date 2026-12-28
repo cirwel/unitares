@@ -49,10 +49,22 @@ def _relay_script() -> str:
 
 
 def test_both_workflows_cover_all_hosted_agent_prefixes_and_body_markers() -> None:
-    relay_if = _load(RELAY_PATH)["jobs"]["relay"]["if"]
-    label_if = _load(LABEL_PATH)["jobs"]["label"]["if"]
+    relay_wf = _load(RELAY_PATH)
+    label_wf = _load(LABEL_PATH)
+    relay_on = relay_wf[True] if True in relay_wf else relay_wf["on"]
+    label_on = label_wf[True] if True in label_wf else label_wf["on"]
+
+    for name, types in (
+        ("agent-pr-relay.yml", relay_on["pull_request_target"]["types"]),
+        ("operator-login-agent-pr.yml", label_on["pull_request"]["types"]),
+    ):
+        assert set(types) >= {"opened", "reopened", "edited"}, name
+
+    relay_if = relay_wf["jobs"]["relay"]["if"]
+    label_if = label_wf["jobs"]["label"]["if"]
 
     for name, expr in (("agent-pr-relay.yml", relay_if), ("operator-login-agent-pr.yml", label_if)):
+        assert "github.event.pull_request.state == 'open'" in expr, name
         assert "github.event.pull_request.user.login == github.repository_owner" in expr, name
         for prefix in REQUIRED_PREFIXES:
             assert f"startsWith(github.event.pull_request.head.ref, '{prefix}')" in expr, (
@@ -65,6 +77,7 @@ def test_both_workflows_cover_all_hosted_agent_prefixes_and_body_markers() -> No
 
     assert "github.event.pull_request.head.repo.full_name == github.repository" in relay_if
     assert "!contains(github.event.pull_request.labels.*.name, 'relay-hold')" in relay_if
+    assert "!contains(github.event.pull_request.labels.*.name, 'agent-via-operator-login')" in label_if
 
 
 def test_relay_never_interpolates_untrusted_pr_fields_into_shell() -> None:

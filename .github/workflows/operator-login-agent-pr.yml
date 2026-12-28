@@ -12,7 +12,7 @@ name: Agent PR via Operator Login
 on:
   pull_request:
     branches: [ master, main ]
-    types: [ opened, reopened ]
+    types: [ opened, reopened, edited ]
 
 permissions:
   pull-requests: write
@@ -21,6 +21,8 @@ permissions:
 jobs:
   label:
     if: >-
+      github.event.pull_request.state == 'open' &&
+      !contains(github.event.pull_request.labels.*.name, 'agent-via-operator-login') &&
       github.event.pull_request.user.login == github.repository_owner &&
       (startsWith(github.event.pull_request.head.ref, 'claude/') ||
        startsWith(github.event.pull_request.head.ref, 'codex/') ||
