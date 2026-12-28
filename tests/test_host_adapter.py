@@ -1183,7 +1183,7 @@ def test_host_profiles_match_the_generator():
     document = generator.build_profiles(
         repo_root="/opt/unitares", python="/usr/bin/python3", user="op",
         claude_cli="/usr/bin/claude", codex_cli="/usr/bin/codex",
-        antigravity_cli="/usr/bin/agy")
+        antigravity_cli="/usr/bin/agy", hermes_cli="/usr/bin/hermes")
 
     for host_id, name in ha._HOST_PROFILES.items():
         declared = document["profiles"][name]["vars"]
