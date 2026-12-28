@@ -211,6 +211,8 @@ services:
       # anchors, OAuth state, and provider cooldowns live in PostgreSQL.
       REDIS_URL: ${REDIS_URL:-}
       REDIS_ENABLED: ${REDIS_ENABLED:-}
+      REDIS_SENTINEL_HOSTS: ${REDIS_SENTINEL_HOSTS:-}
+      REDIS_SENTINEL_MASTER: ${REDIS_SENTINEL_MASTER:-mymaster}
       # PostgreSQL session-binding mirror/primary flags default ON when unset/empty.
       # Set UNITARES_SESSION_MIRROR_APPLY=0 (with REDIS_URL + --profile redis) in
       # .env for emergency rollback to legacy Redis-first resolution.

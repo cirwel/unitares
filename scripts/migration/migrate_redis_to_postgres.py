@@ -4,14 +4,15 @@
 Moves pre-cutover Redis keys from an existing UNITARES deployment into the
 durable PostgreSQL tables introduced in migrations 051, 090, and 091,
 preserving remaining per-key TTLs (`PTTL`). Live PostgreSQL rows
-(`expires_at > now()`) and permanent rows (`expires_at IS NULL`) are never
-overwritten, while expired PostgreSQL shadow rows (`expires_at <= now()`) are
-reclaimed by live Redis records:
+(`expires_at > clock_timestamp()`) and permanent rows (`expires_at IS NULL`)
+are never overwritten, while expired PostgreSQL shadow rows
+(`expires_at <= clock_timestamp()`) are reclaimed by live Redis records:
 
-- ``unitares:oauth:*``  -> ``core.oauth_state``
-- ``session:*``         -> ``core.session_bindings`` (TTL-less orphans skipped)
-- ``recent_onboard:*``  -> ``core.onboard_pins`` (TTL-less orphans skipped)
-- ``identity_anchor:*`` -> ``core.identity_anchors`` (TTL-less orphans skipped)
+- ``unitares:oauth:*``         -> ``core.oauth_state``
+- ``session:*``                -> ``core.session_bindings`` (TTL-less orphans skipped)
+- ``recent_onboard:*``         -> ``core.onboard_pins`` (TTL-less orphans skipped)
+- ``identity_anchor:*``        -> ``core.identity_anchors`` (TTL-less orphans skipped)
+- ``unitares:host_cooldown:*`` -> ``core.provider_cooldowns`` (TTL-less orphans skipped)
 
 Supports both single-shot manual runs (``--delete-migrated``) and two-phase
 copy-then-prune cutover (Phase 1: ``--write-migrated-keys-file PATH`` or
@@ -37,6 +38,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -53,6 +55,7 @@ OAUTH_PREFIX = "unitares:oauth:"
 SESSION_PREFIX = "session:"
 ONBOARD_PIN_PREFIX = "recent_onboard:"
 IDENTITY_ANCHOR_PREFIX = "identity_anchor:"
+HOST_COOLDOWN_PREFIX = "unitares:host_cooldown:"
 
 DEFAULT_OAUTH_TTL_MS = 30 * 86400 * 1000
 
@@ -89,6 +92,7 @@ class MigrationReport:
             "session_bindings": FamilyStats(),
             "onboard_pins": FamilyStats(),
             "identity_anchors": FamilyStats(),
+            "provider_cooldowns": FamilyStats(),
         }
     )
     processed_redis_keys: list[str] = field(default_factory=list)
@@ -98,6 +102,7 @@ class MigrationReport:
             "session_bindings": [],
             "onboard_pins": [],
             "identity_anchors": [],
+            "provider_cooldowns": [],
         }
     )
 
@@ -230,6 +235,7 @@ _PG_REVERT_TABLES: dict[str, tuple[str, str]] = {
     "session_bindings": ("core.session_bindings", "session_key"),
     "onboard_pins": ("core.onboard_pins", "fingerprint"),
     "identity_anchors": ("core.identity_anchors", "fingerprint"),
+    "provider_cooldowns": ("core.provider_cooldowns", "host_id"),
 }
 
 
@@ -710,6 +716,130 @@ async def _migrate_identity_anchors(
         )
 
 
+async def _migrate_provider_cooldowns(
+    redis_client: Any,
+    pg_conn: Any,
+    stats: FamilyStats,
+    processed_keys: list[str],
+    written_keys: list[str],
+    *,
+    dry_run: bool,
+    delete_migrated: bool,
+    scan_count: int,
+) -> None:
+    table_reg = await pg_conn.fetchval("SELECT to_regclass('core.provider_cooldowns')")
+    if table_reg is None:
+        # Pre-090 database: skip gracefully without deleting Redis cooldown keys.
+        print(
+            "notice: core.provider_cooldowns table not present; skipping unitares:host_cooldown:* migration.",
+            file=sys.stderr,
+        )
+        return
+
+    for full_key in await _scan_keys(
+        redis_client, f"{HOST_COOLDOWN_PREFIX}*", scan_count=scan_count
+    ):
+        stats.scanned += 1
+        host_id = full_key[len(HOST_COOLDOWN_PREFIX):]
+        if not host_id:
+            stats.skipped_invalid += 1
+            continue
+        val, pttl = await _read_key_and_pttl(redis_client, full_key)
+        if val is None or pttl == -2 or (pttl != -1 and pttl <= 0):
+            stats.skipped_expired += 1
+            continue
+        if pttl == -1:
+            stats.skipped_no_ttl += 1
+            await _record_and_maybe_delete_redis_key(
+                redis_client,
+                full_key,
+                stats,
+                processed_keys,
+                dry_run=dry_run,
+                delete_migrated=delete_migrated,
+            )
+            continue
+        try:
+            data = json.loads(val)
+            if not isinstance(data, dict):
+                raise ValueError("not a dict")
+            raw_retry_after = data["retry_after"]
+            if isinstance(raw_retry_after, bool):
+                raise ValueError("bool retry_after")
+            retry_after = float(raw_retry_after)
+            if not math.isfinite(retry_after):
+                raise ValueError("non-finite retry_after")
+            retry_after_source = data.get("retry_after_source")
+            if retry_after_source not in ("provider", "backoff"):
+                raise ValueError("invalid retry_after_source")
+            raw_failures = data.get("failures")
+            if isinstance(raw_failures, bool):
+                raise ValueError("bool failures")
+            failures = min(max(int(raw_failures or 1), 1), 2_147_483_647)
+            detail = str(data.get("detail") or "")[:200]
+            raw_recorded_at = data.get("recorded_at")
+            if isinstance(raw_recorded_at, bool):
+                raise ValueError("bool recorded_at")
+            recorded_at = float(raw_recorded_at or 0.0)
+            if not math.isfinite(recorded_at):
+                recorded_at = 0.0
+            raw_reason = data.get("reason")
+            reason = raw_reason if isinstance(raw_reason, str) else None
+        except (json.JSONDecodeError, TypeError, ValueError, KeyError):
+            stats.skipped_invalid += 1
+            continue
+        if dry_run:
+            live_exists = await pg_conn.fetchval(
+                "SELECT 1 FROM core.provider_cooldowns "
+                "WHERE host_id = $1 AND expires_at > clock_timestamp()",
+                host_id,
+            )
+            if live_exists:
+                stats.skipped_existing += 1
+            else:
+                stats.migrated += 1
+            continue
+        tag = await pg_conn.execute(
+            "INSERT INTO core.provider_cooldowns "
+            "(host_id, reason, retry_after, retry_after_source, failures, "
+            "detail, recorded_at, expires_at, updated_at) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, "
+            "clock_timestamp() + ($8 * INTERVAL '1 millisecond'), clock_timestamp()) "
+            "ON CONFLICT (host_id) DO UPDATE SET "
+            "reason = EXCLUDED.reason, "
+            "retry_after = EXCLUDED.retry_after, "
+            "retry_after_source = EXCLUDED.retry_after_source, "
+            "failures = EXCLUDED.failures, "
+            "detail = EXCLUDED.detail, "
+            "recorded_at = EXCLUDED.recorded_at, "
+            "expires_at = EXCLUDED.expires_at, "
+            "updated_at = clock_timestamp() "
+            "WHERE core.provider_cooldowns.expires_at IS NOT NULL "
+            "AND core.provider_cooldowns.expires_at <= clock_timestamp()",
+            host_id,
+            reason,
+            retry_after,
+            retry_after_source,
+            failures,
+            detail,
+            recorded_at,
+            pttl,
+        )
+        if tag == "INSERT 0 1":
+            stats.migrated += 1
+            written_keys.append(host_id)
+        else:
+            stats.skipped_existing += 1
+        await _record_and_maybe_delete_redis_key(
+            redis_client,
+            full_key,
+            stats,
+            processed_keys,
+            dry_run=dry_run,
+            delete_migrated=delete_migrated,
+        )
+
+
 async def migrate_redis_to_postgres(
     redis_client: Any,
     pg_conn: Any,
@@ -762,6 +892,16 @@ async def migrate_redis_to_postgres(
             delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
             scan_count=scan_count,
         )
+        await _migrate_provider_cooldowns(
+            redis_client,
+            pg_conn,
+            report.families["provider_cooldowns"],
+            report.processed_redis_keys,
+            report.written_pg_keys["provider_cooldowns"],
+            dry_run=dry_run,
+            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            scan_count=scan_count,
+        )
 
     if not dry_run and hasattr(pg_conn, "transaction"):
         # Wrap all PG writes in a single transaction so a mid-run failure rolls
@@ -775,6 +915,7 @@ async def migrate_redis_to_postgres(
                 (SESSION_PREFIX, "session_bindings"),
                 (ONBOARD_PIN_PREFIX, "onboard_pins"),
                 (IDENTITY_ANCHOR_PREFIX, "identity_anchors"),
+                (HOST_COOLDOWN_PREFIX, "provider_cooldowns"),
             )
             for full_key in report.processed_redis_keys:
                 removed = await redis_client.delete(full_key)

@@ -19,12 +19,14 @@ class _FakePGConn:
     """In-memory stand-in for asyncpg.Connection enforcing live-row preservation
     while reclaiming expired shadow rows (``expires_at <= now()``)."""
 
-    def __init__(self):
+    def __init__(self, *, has_provider_cooldowns: bool = True):
         # Each entry stores {"expired": bool, ...}
         self.oauth: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
         self.pins: dict[str, dict] = {}
         self.anchors: dict[str, dict] = {}
+        self.cooldowns: dict[str, dict] = {}
+        self.has_provider_cooldowns = has_provider_cooldowns
         self.executed: list[tuple[str, tuple]] = []
 
     def _is_live(self, store: dict[str, dict], key: str) -> bool:
@@ -36,6 +38,8 @@ class _FakePGConn:
         return not entry.get("expired", False)
 
     async def fetchval(self, sql: str, *args):
+        if "to_regclass('core.provider_cooldowns')" in sql:
+            return "core.provider_cooldowns" if self.has_provider_cooldowns else None
         if "SELECT count(*)" in sql:
             keys = set(args[0])
             if "core.oauth_state" in sql:
@@ -46,6 +50,8 @@ class _FakePGConn:
                 return sum(1 for k in keys if k in self.pins)
             if "core.identity_anchors" in sql:
                 return sum(1 for k in keys if k in self.anchors)
+            if "core.provider_cooldowns" in sql:
+                return sum(1 for k in keys if k in self.cooldowns)
             return 0
         if "core.oauth_state" in sql:
             return 1 if self._is_live(self.oauth, args[0]) else None
@@ -55,6 +61,8 @@ class _FakePGConn:
             return 1 if self._is_live(self.pins, args[0]) else None
         if "core.identity_anchors" in sql:
             return 1 if self._is_live(self.anchors, args[0]) else None
+        if "core.provider_cooldowns" in sql:
+            return 1 if self._is_live(self.cooldowns, args[0]) else None
         return None
 
     async def fetch(self, sql: str, *args):
@@ -71,6 +79,9 @@ class _FakePGConn:
         if "DELETE FROM core.identity_anchors" in sql:
             removed = [k for k in args[0] if self.anchors.pop(k, None) is not None]
             return [{"fingerprint": k} for k in removed]
+        if "DELETE FROM core.provider_cooldowns" in sql:
+            removed = [k for k in args[0] if self.cooldowns.pop(k, None) is not None]
+            return [{"host_id": k} for k in removed]
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     async def execute(self, sql: str, *args):
@@ -119,6 +130,21 @@ class _FakePGConn:
                 "agent_uuid": agent_uuid,
                 "session_key": sk,
                 "client_session_id": csid,
+                "ttl_ms": ttl_ms,
+                "expired": False,
+            }
+            return "INSERT 0 1"
+        if "INSERT INTO core.provider_cooldowns" in sql:
+            host_id, reason, retry_after, source, failures, detail, recorded_at, ttl_ms = args
+            if self._is_live(self.cooldowns, host_id):
+                return "INSERT 0 0"
+            self.cooldowns[host_id] = {
+                "reason": reason,
+                "retry_after": retry_after,
+                "retry_after_source": source,
+                "failures": failures,
+                "detail": detail,
+                "recorded_at": recorded_at,
                 "ttl_ms": ttl_ms,
                 "expired": False,
             }
@@ -201,6 +227,61 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
         json.dumps({"agent_uuid": u1, "session_key": "orphan"}),
     )
 
+    # 5. Provider cooldowns: live + expired PG reclaim + live PG preserved + TTL-less orphan + invalid payload
+    await r.set(
+        "unitares:host_cooldown:codex:host-adapter",
+        json.dumps({
+            "reason": "quota",
+            "retry_after": 1999999999.0,
+            "retry_after_source": "provider",
+            "failures": 3,
+            "detail": "rate limited",
+            "recorded_at": 1999990000.0,
+        }),
+        ex=600,
+    )
+    pg.cooldowns["claude:expired-cd"] = {"reason": "old", "expired": True}
+    await r.set(
+        "unitares:host_cooldown:claude:expired-cd",
+        json.dumps({
+            "reason": "auth",
+            "retry_after": 1999998888.0,
+            "retry_after_source": "backoff",
+            "failures": 2,
+            "detail": "reclaimed",
+            "recorded_at": 1999990001.0,
+        }),
+        ex=600,
+    )
+    pg.cooldowns["gemini:live-cd"] = {"reason": "newer-pg", "expired": False}
+    await r.set(
+        "unitares:host_cooldown:gemini:live-cd",
+        json.dumps({
+            "reason": "older-redis",
+            "retry_after": 1999997777.0,
+            "retry_after_source": "backoff",
+            "failures": 1,
+        }),
+        ex=600,
+    )
+    await r.set(
+        "unitares:host_cooldown:orphan-nottl",
+        json.dumps({
+            "reason": "quota",
+            "retry_after": 1999996666.0,
+            "retry_after_source": "backoff",
+        }),
+    )
+    await r.set(
+        "unitares:host_cooldown:bad-source",
+        json.dumps({
+            "reason": "quota",
+            "retry_after": 1999995555.0,
+            "retry_after_source": "invalid",
+        }),
+        ex=600,
+    )
+
     # Dry-run with delete_migrated=True must neither write PG nor delete from Redis.
     dry = await mig.migrate_redis_to_postgres(r, pg, dry_run=True, delete_migrated=True)
     assert dry.dry_run is True
@@ -218,10 +299,14 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     assert dry.families["onboard_pins"].skipped_no_ttl == 1
     assert dry.families["identity_anchors"].migrated == 1
     assert dry.families["identity_anchors"].skipped_no_ttl == 1
+    assert dry.families["provider_cooldowns"].migrated == 2  # codex, claude:expired-cd
+    assert dry.families["provider_cooldowns"].skipped_existing == 1  # gemini:live-cd
+    assert dry.families["provider_cooldowns"].skipped_no_ttl == 1  # orphan-nottl
+    assert dry.families["provider_cooldowns"].skipped_invalid == 1  # bad-source
 
     # Apply without --delete-migrated: Redis keys stay intact, expired PG rows replaced.
     applied = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=False)
-    assert applied.total_migrated == 8
+    assert applied.total_migrated == 10
     assert applied.total_deleted_from_redis == 0
     assert pg.oauth["client:dcr-live"]["value"] == '{"newer":"pg"}'  # live PG preserved
     assert pg.oauth["client:dcr-expired"]["value"] == '{"live":"redis"}'  # expired PG reclaimed
@@ -232,16 +317,29 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     assert pg.pins["ua:expired-pin"]["client_session_id"] == "fresh-from-redis"
     assert "ua:orphan-nottl" not in pg.pins
     assert "ua:orphan-nottl" not in pg.anchors
+    assert pg.cooldowns["codex:host-adapter"]["reason"] == "quota"
+    assert pg.cooldowns["codex:host-adapter"]["retry_after_source"] == "provider"
+    assert pg.cooldowns["codex:host-adapter"]["failures"] == 3
+    assert pg.cooldowns["claude:expired-cd"]["detail"] == "reclaimed"
+    assert pg.cooldowns["gemini:live-cd"]["reason"] == "newer-pg"  # live PG preserved
+    assert "orphan-nottl" not in pg.cooldowns
+    assert "bad-source" not in pg.cooldowns
 
-    # Round-10 Codex #1: all 4 family SQL statements must use clock_timestamp()
-    # (never transaction-fixed now()) so PTTL expiry does not drift inside the
-    # migration transaction.
-    assert len(pg.executed) == 10
+    # Round-10 Codex #1 + Round-11 Codex #2: all 5 family SQL statements must
+    # use clock_timestamp() (never transaction-fixed now()) so PTTL expiry does
+    # not drift inside the migration transaction.
+    assert len(pg.executed) == 13
     seen_tables = set()
     for sql, _args in pg.executed:
         assert "clock_timestamp()" in sql, f"expected clock_timestamp() in SQL: {sql}"
         assert "now()" not in sql, f"transaction-fixed now() must not appear in SQL: {sql}"
-        for tbl in ("core.oauth_state", "core.session_bindings", "core.onboard_pins", "core.identity_anchors"):
+        for tbl in (
+            "core.oauth_state",
+            "core.session_bindings",
+            "core.onboard_pins",
+            "core.identity_anchors",
+            "core.provider_cooldowns",
+        ):
             if tbl in sql:
                 seen_tables.add(tbl)
     assert seen_tables == {
@@ -249,7 +347,36 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
         "core.session_bindings",
         "core.onboard_pins",
         "core.identity_anchors",
+        "core.provider_cooldowns",
     }
+    await r.aclose()
+
+
+@pytest.mark.asyncio
+async def test_provider_cooldowns_skips_gracefully_when_table_absent(capsys):
+    """Round-11 Codex #2: on a pre-090 DB without core.provider_cooldowns, skip
+    gracefully without deleting any unitares:host_cooldown:* Redis keys."""
+    r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    pg = _FakePGConn(has_provider_cooldowns=False)
+
+    await r.set(
+        "unitares:host_cooldown:codex:host-adapter",
+        json.dumps({
+            "reason": "quota",
+            "retry_after": 1999999999.0,
+            "retry_after_source": "provider",
+            "failures": 1,
+        }),
+        ex=600,
+    )
+
+    report = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=True)
+    assert report.families["provider_cooldowns"].scanned == 0
+    assert report.families["provider_cooldowns"].migrated == 0
+    assert report.written_pg_keys["provider_cooldowns"] == []
+    assert report.processed_redis_keys == []
+    assert await r.exists("unitares:host_cooldown:codex:host-adapter") == 1
+    assert "core.provider_cooldowns table not present" in capsys.readouterr().err
     await r.aclose()
 
 
@@ -379,6 +506,11 @@ async def test_rollback_revert_deletes_only_phase1_written_pg_keys_and_prevents_
     await r.set("session:s-rb", json.dumps({"agent_id": u1}), ex=1800)
     await r.set("recent_onboard:fp-rb", json.dumps({"agent_uuid": u1, "client_session_id": "s-rb"}), ex=900)
     await r.set("identity_anchor:fp-rb", json.dumps({"agent_uuid": u1, "session_key": "s-rb"}), ex=3600)
+    await r.set(
+        "unitares:host_cooldown:cd-rb",
+        json.dumps({"reason": "quota", "retry_after": 1999999999.0, "retry_after_source": "provider"}),
+        ex=600,
+    )
 
     # Phase 1 copy-only: writes new keys, skips preexisting-live.
     phase1 = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=False)
@@ -387,6 +519,7 @@ async def test_rollback_revert_deletes_only_phase1_written_pg_keys_and_prevents_
         "session_bindings": ["s-rb"],
         "onboard_pins": ["fp-rb"],
         "identity_anchors": ["fp-rb"],
+        "provider_cooldowns": ["cd-rb"],
     }
     assert "client:preexisting-live" not in phase1.written_pg_keys["oauth_state"]
 
@@ -403,20 +536,23 @@ async def test_rollback_revert_deletes_only_phase1_written_pg_keys_and_prevents_
 
     # Dry-run revert does not delete anything.
     dry_rev = await mig.revert_pg_keys(pg, loaded_pg, dry_run=True)
-    assert dry_rev["total_requested"] == 4
+    assert dry_rev["total_requested"] == 5
     assert dry_rev["total_reverted"] == 0
     assert "rt:revoke-during-rollback" in pg.oauth
+    assert "cd-rb" in pg.cooldowns
 
     # Rollback revert deletes ONLY Phase-1 written rows; preexisting live PG row and Redis stay intact!
     rev = await mig.revert_pg_keys(pg, loaded_pg, dry_run=False)
-    assert rev["total_requested"] == 4
-    assert rev["total_reverted"] == 4
+    assert rev["total_requested"] == 5
+    assert rev["total_reverted"] == 5
     assert "client:preexisting-live" in pg.oauth
     assert "rt:revoke-during-rollback" not in pg.oauth
     assert "s-rb" not in pg.sessions
     assert "fp-rb" not in pg.pins
     assert "fp-rb" not in pg.anchors
+    assert "cd-rb" not in pg.cooldowns
     assert await r.exists("unitares:oauth:rt:revoke-during-rollback") == 1
+    assert await r.exists("unitares:host_cooldown:cd-rb") == 1
 
     # Old Redis-backed release runs during rollback and revokes the refresh token in Redis.
     await r.delete("unitares:oauth:rt:revoke-during-rollback")
@@ -478,6 +614,9 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
     orphan_sk = f"mig-orphan-{tag}"
     fp = f"ua:mig-{tag}"
     fp_exp = f"ua:mig-exp-{tag}"
+    cd_host = f"mig-host-{tag}"
+    cd_exp_host = f"mig-host-exp-{tag}"
+    cd_orphan_host = f"mig-host-orphan-{tag}"
 
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     await r.set(f"unitares:oauth:{oauth_key}", '{"dcr":true}', ex=600)
@@ -488,6 +627,20 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
     await r.set(f"recent_onboard:{fp}", json.dumps({"agent_uuid": u1, "client_session_id": sk}), ex=600)
     await r.set(f"recent_onboard:{fp_exp}", json.dumps({"agent_uuid": u1, "client_session_id": "reclaimed-pin"}), ex=600)
     await r.set(f"identity_anchor:{fp}", json.dumps({"agent_uuid": u1, "session_key": sk, "client_session_id": sk}), ex=3600)
+    await r.set(
+        f"unitares:host_cooldown:{cd_host}",
+        json.dumps({"reason": "quota", "retry_after": 1999999999.0, "retry_after_source": "provider", "failures": 2, "detail": "rl"}),
+        ex=600,
+    )
+    await r.set(
+        f"unitares:host_cooldown:{cd_exp_host}",
+        json.dumps({"reason": "auth", "retry_after": 1999998888.0, "retry_after_source": "backoff", "failures": 4, "detail": "reclaimed-cd"}),
+        ex=600,
+    )
+    await r.set(
+        f"unitares:host_cooldown:{cd_orphan_host}",
+        json.dumps({"reason": "quota", "retry_after": 1999997777.0, "retry_after_source": "backoff"}),
+    )  # PTTL=-1 orphan
 
     async with _live_test_db_conn() as conn:
         try:
@@ -507,11 +660,18 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
                 "VALUES ($1, $2, 'expired-pin', now() - INTERVAL '5 minutes')",
                 fp_exp, u2,
             )
+            await conn.execute(
+                "INSERT INTO core.provider_cooldowns (host_id, reason, retry_after, retry_after_source, failures, detail, recorded_at, expires_at) "
+                "VALUES ($1, 'old', 100.0, 'backoff', 1, 'expired-cd', 0.0, now() - INTERVAL '5 minutes')",
+                cd_exp_host,
+            )
 
             first = await mig.migrate_redis_to_postgres(r, conn, dry_run=False, delete_migrated=True)
-            assert first.total_migrated == 7
+            assert first.total_migrated == 9
             assert first.families["session_bindings"].skipped_no_ttl == 1
-            assert first.total_deleted_from_redis == 8  # 7 migrated + 1 orphan pruned
+            assert first.families["provider_cooldowns"].migrated == 2
+            assert first.families["provider_cooldowns"].skipped_no_ttl == 1
+            assert first.total_deleted_from_redis == 11  # 9 migrated + 2 orphans pruned
 
             # Verify live rows AND reclaimed expired shadow rows landed in PG.
             oauth_row = await conn.fetchrow(
@@ -548,6 +708,28 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
             assert reclaimed_pin["client_session_id"] == "reclaimed-pin"
             assert reclaimed_pin["expires_at"] > datetime.now(timezone.utc)
 
+            cd_row = await conn.fetchrow(
+                "SELECT reason, retry_after_source, failures, detail, expires_at FROM core.provider_cooldowns WHERE host_id = $1",
+                cd_host,
+            )
+            assert cd_row["reason"] == "quota"
+            assert cd_row["retry_after_source"] == "provider"
+            assert cd_row["failures"] == 2
+            assert cd_row["expires_at"] > datetime.now(timezone.utc)
+
+            reclaimed_cd = await conn.fetchrow(
+                "SELECT detail, failures, expires_at FROM core.provider_cooldowns WHERE host_id = $1",
+                cd_exp_host,
+            )
+            assert reclaimed_cd["detail"] == "reclaimed-cd"
+            assert reclaimed_cd["failures"] == 4
+            assert reclaimed_cd["expires_at"] > datetime.now(timezone.utc)
+
+            assert await conn.fetchval(
+                "SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cd_orphan_host
+            ) == 0
+            assert await r.exists(f"unitares:host_cooldown:{cd_orphan_host}") == 0
+
             # Re-seed Redis with older value while PG row is live -> live PG row MUST NOT be overwritten!
             await conn.execute(
                 "UPDATE core.oauth_state SET value = $2 WHERE key = $1", oauth_key, '{"newer":true}'
@@ -562,14 +744,17 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
 
             # Live-PG rollback revert: removes ONLY first.written_pg_keys cleanly.
             rev = await mig.revert_pg_keys(conn, first.written_pg_keys, dry_run=False)
-            assert rev["total_reverted"] == 7
+            assert rev["total_reverted"] == 9
             assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_key) == 0
             assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", sk) == 0
             assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", fp) == 0
             assert await conn.fetchval("SELECT count(*) FROM core.identity_anchors WHERE fingerprint = $1", fp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cd_host) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cd_exp_host) == 0
         finally:
             await conn.execute("DELETE FROM core.oauth_state WHERE key = ANY($1::text[])", [oauth_key, oauth_exp_key])
             await conn.execute("DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])", [sk, sk_exp, orphan_sk])
             await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = ANY($1::text[])", [fp, fp_exp])
             await conn.execute("DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp)
+            await conn.execute("DELETE FROM core.provider_cooldowns WHERE host_id = ANY($1::text[])", [cd_host, cd_exp_host, cd_orphan_host])
     await r.aclose()

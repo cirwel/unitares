@@ -91,8 +91,8 @@ class RedisConfig:
     circuit_breaker_timeout: float = field(default_factory=lambda: float(os.getenv("REDIS_CIRCUIT_BREAKER_TIMEOUT", "30")))
 
     # Sentinel settings (for HA)
-    sentinel_hosts: Optional[str] = field(default_factory=lambda: os.getenv("REDIS_SENTINEL_HOSTS"))
-    sentinel_master: str = field(default_factory=lambda: os.getenv("REDIS_SENTINEL_MASTER", "mymaster"))
+    sentinel_hosts: Optional[str] = field(default_factory=lambda: os.getenv("REDIS_SENTINEL_HOSTS") or None)
+    sentinel_master: str = field(default_factory=lambda: os.getenv("REDIS_SENTINEL_MASTER", "").strip() or "mymaster")
 
     # Health check settings
     health_check_interval: float = 30.0  # Seconds between health checks

@@ -2077,9 +2077,9 @@ _compose() {{
     case "$*" in
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
-        *--revert-pg-keys-file*) cat > "{rb_stdin}"; echo "Legacy PostgreSQL revert (applied): 1/1 row(s) removed"; return 0 ;;
+        *--revert-pg-keys-file*) cat > "{rb_stdin}"; echo "Legacy PostgreSQL revert (applied): 2/2 row(s) removed"; return 0 ;;
         run*migrate_redis_to_postgres.py*)
-            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:keep"],"written_pg_keys":{{"oauth_state":["rt:keep"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[]}}}}\\n'
+            printf '{{"total_scanned":2,"total_migrated":2,"processed_redis_keys":["unitares:oauth:rt:keep","unitares:host_cooldown:codex:host-adapter"],"written_pg_keys":{{"oauth_state":["rt:keep"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":["codex:host-adapter"]}}}}\\n'
             return 0 ;;
     esac
     return 0
@@ -2100,7 +2100,9 @@ echo "STAGED_CLEANED=$([ -e "$staged" ] && echo no || echo yes)"
     assert "--delete-migrated" not in rb_text
     assert "--delete-keys-file" not in rb_text
     assert "--profile redis stop redis" not in rb_text
-    assert json.loads(rb_stdin.read_text())["written_pg_keys"]["oauth_state"] == ["rt:keep"]
+    reverted_payload = json.loads(rb_stdin.read_text())["written_pg_keys"]
+    assert reverted_payload["oauth_state"] == ["rt:keep"]
+    assert reverted_payload["provider_cooldowns"] == ["codex:host-adapter"]
     assert not (state_dir / "pending-redis-prune-unitares_test.json").exists()
 
 

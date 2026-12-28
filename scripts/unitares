@@ -1737,7 +1737,7 @@ _revert_legacy_redis_migration() {
     if [ -n "$journal_file" ]; then
         if ! written_count=$(python3 - "$journal_file" <<'PY'
 import json, sys
-ALLOWED = {"oauth_state", "session_bindings", "onboard_pins", "identity_anchors"}
+ALLOWED = {"oauth_state", "session_bindings", "onboard_pins", "identity_anchors", "provider_cooldowns"}
 with open(sys.argv[1], encoding="utf-8") as fh:
     data = json.load(fh)
 if not isinstance(data, dict) or "written_pg_keys" not in data:
@@ -1924,7 +1924,7 @@ if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
     sys.exit(1)
 written = data.get("written_pg_keys")
 if written is None:
-    written = {"oauth_state": [], "session_bindings": [], "onboard_pins": [], "identity_anchors": []}
+    written = {"oauth_state": [], "session_bindings": [], "onboard_pins": [], "identity_anchors": [], "provider_cooldowns": []}
 if not isinstance(written, dict):
     sys.stderr.write("error: migration JSON report has invalid written_pg_keys\n")
     sys.exit(1)
