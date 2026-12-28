@@ -345,6 +345,48 @@ def test_apply_file_resolves_includes_from_its_repository(mod, monkeypatch, tmp_
     assert capsys.readouterr().out.strip() == "REVIEWED SQL"
 
 
+def _fake_psql(tmp_path, monkeypatch, probe_reply: str):
+    """A psql that answers the search-path probe and records what a file ran with."""
+    seen = tmp_path / "pgoptions"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    psql = fake_bin / "psql"
+    psql.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys\n"
+        "if '-f' in sys.argv:\n"
+        f"    pathlib.Path({str(seen)!r}).write_text(os.environ.get('PGOPTIONS', '<unset>'))\n"
+        "elif 'ag_catalog' in sys.argv[-1]:\n"
+        f"    print({probe_reply!r})\n"
+    )
+    psql.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
+    return seen
+
+
+@pytest.mark.parametrize("probe_reply, inherited, expected", [
+    # A database with the graph: its operators go last on the path.
+    ('"$user", public', None, '-c search_path="$user",public,ag_catalog'),
+    ('"$user", public', "-c lock_timeout=5s", '-c lock_timeout=5s -c search_path="$user",public,ag_catalog'),
+    # No graph, already named, or a name this would have to quote: left alone.
+    ("", None, "<unset>"),
+    ("ag_catalog, public", None, "<unset>"),
+    ('"my schema", public', None, "<unset>"),
+])
+def test_apply_file_adds_the_graph_schema_to_the_search_path(
+    mod, monkeypatch, tmp_path, probe_reply, inherited, expected,
+):
+    seen = _fake_psql(tmp_path, monkeypatch, probe_reply)
+    monkeypatch.delenv("PGOPTIONS", raising=False)
+    if inherited:
+        monkeypatch.setenv("PGOPTIONS", inherited)
+        expected = expected if "search_path" in expected else inherited
+    migration = tmp_path / "001_x.sql"
+    migration.write_text("SELECT 1;\n")
+    assert mod.apply_file("postgresql://unused/test", migration)
+    assert seen.read_text() == expected
+
+
 def test_migration_lifecycle_ignores_startup_database_redirect(mod, monkeypatch, tmp_path):
     """Model a psqlrc reconnect: every read/write must use the explicit DSN."""
     state = tmp_path / "databases.json"
