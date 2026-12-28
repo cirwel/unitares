@@ -463,3 +463,65 @@ def test_unrelated_nonempty_homebrew_redis_does_not_block_default_provisioning(i
     )
     i.new().setup(apply=True)
     assert provision.read_journal(i.new().path)['stage'] == 'complete'
+
+
+def test_redis_endpoint_uses_configured_url_db_port_and_auth(installation, monkeypatch):
+    """Codex #2: preflight DBSIZE and bind_redis must target the actual host,
+    port, DB index, and auth from REDIS_URL rather than hardcoding DB 0."""
+    i = installation
+    p = provision.NativeProvisioner(i.brew)
+    p.env = dict(p.env, REDIS_URL='redis://:secretpw@127.0.0.1:6380/1')
+    p.env.pop('REDIS_ENABLED', None)
+    records = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.SERVICES}
+    for name in native.WRITERS:
+        binary = 'unitares-server' if name == 'unitares' else name
+        records[name]['command'] = str(i.brew.prefix / 'opt' / name / 'bin' / binary)
+    postgres = str(i.brew.prefix / 'opt/postgresql@17/bin/postgres')
+    records['postgresql@17']['command'] = f'LC_ALL="en_US.UTF-8" {postgres} -D {i.brew.prefix}/var/postgresql@17'
+    records['redis']['command'] = f"{i.brew.prefix}/opt/redis/bin/redis-server {i.brew.prefix}/etc/redis.conf"
+
+    redis_calls: list[tuple[list[str], dict[str, str]]] = []
+    db_sizes = {'0': '0', '1': '3'}  # DB 0 is empty, DB 1 has keys!
+
+    def fake_run(args, **kw):
+        if args[0] == 'ps':
+            return SimpleNamespace(returncode=0, stdout=postgres)
+        if 'redis-cli' in args[0]:
+            redis_calls.append((list(args), dict(kw.get('env') or {})))
+            db_idx = args[args.index('-n') + 1]
+            if 'DBSIZE' in args:
+                return SimpleNamespace(returncode=0, stdout=db_sizes[db_idx])
+            if 'EVAL' in args:
+                return SimpleNamespace(returncode=0, stdout='1')
+        return SimpleNamespace(returncode=0, stdout='')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(i.brew, 'info', lambda: records)
+        mp.setattr(i.brew, 'check_ports', lambda recs: None)
+        mp.setattr(provision.shutil, 'which', lambda *a, **kw: None)
+        mp.setattr(provision, 'run', fake_run)
+
+        # Non-empty DB 1 MUST be refused even though DB 0 is empty!
+        with pytest.raises(native.Refusal, match='Redis database 1 is nonempty'):
+            p.preflight()
+
+        assert len(redis_calls) == 1
+        argv, call_env = redis_calls[0]
+        assert argv[argv.index('-h') + 1] == '127.0.0.1'
+        assert argv[argv.index('-p') + 1] == '6380'
+        assert argv[argv.index('-n') + 1] == '1'
+        assert 'secretpw' not in argv  # password travels via env, never argv
+        assert call_env.get('REDISCLI_AUTH') == 'secretpw'
+        assert i.brew.ports['redis'] == 6380
+
+        # Empty DB 1 -> preflight passes and bind_redis targets -n 1 with REDISCLI_AUTH.
+        db_sizes['1'] = '0'
+        redis_calls.clear()
+        p.preflight()
+        p.state = {'install_id': 'inst-db1', 'config': {'REDIS_URL': 'redis://:secretpw@127.0.0.1:6380/1'}}
+        p.bind_redis()
+        assert len(redis_calls) == 2
+        bind_argv, bind_env = redis_calls[1]
+        assert bind_argv[bind_argv.index('-n') + 1] == '1'
+        assert bind_env.get('REDISCLI_AUTH') == 'secretpw'
+        assert 'EVAL' in bind_argv

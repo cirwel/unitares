@@ -215,7 +215,37 @@ SELECT json_build_object(
         redis_enabled = (source.get('REDIS_ENABLED') or '').strip().lower()
         if redis_enabled:
             return redis_enabled not in ('0', 'false', 'no', 'off')
-        return bool((source.get('REDIS_URL') or '').strip())
+        return bool(
+            (source.get('REDIS_URL') or '').strip()
+            or (source.get('REDIS_SENTINEL_HOSTS') or '').strip()
+        )
+
+    def _redis_endpoint(self) -> tuple[str, int, int, str | None]:
+        """Parse host, port, DB index, and optional password from REDIS_URL."""
+        from urllib.parse import unquote, urlsplit
+
+        source = (self.state or {}).get('config') or self.env
+        raw_url = (source.get('REDIS_URL') or '').strip()
+        if not raw_url:
+            return ('127.0.0.1', 6379, 0, None)
+        parsed = urlsplit(raw_url)
+        host = parsed.hostname or '127.0.0.1'
+        try:
+            port = parsed.port or 6379
+        except ValueError as exc:
+            raise Refusal(f'Invalid REDIS_URL port: {raw_url}') from exc
+        raw_db = (parsed.path or '').lstrip('/')
+        if not raw_db:
+            db = 0
+        else:
+            try:
+                db = int(raw_db)
+            except ValueError as exc:
+                raise Refusal(f'Invalid REDIS_URL database index: {raw_url}') from exc
+            if db < 0:
+                raise Refusal(f'Invalid REDIS_URL database index: {raw_url}')
+        password = unquote(parsed.password) if parsed.password is not None else None
+        return (host, port, db, password)
 
     def preflight(self):
         self.brew.check_installation()
@@ -234,7 +264,8 @@ SELECT json_build_object(
             if shlex.split(redis_record.get('command', '')) != [
                     str(self.brew.prefix / 'opt/redis/bin/redis-server'), str(self.brew.prefix / 'etc/redis.conf')]:
                 raise Refusal('Redis has a custom service command; use its own provisioning procedure.')
-            self.brew.ports = dict(zip(SERVICES, (5432, 6379, 8788, 8767)))
+            _, redis_port, _, _ = self._redis_endpoint()
+            self.brew.ports = dict(zip(SERVICES, (5432, redis_port, 8788, 8767)))
         else:
             self.brew.ports = dict(zip(REQUIRED_SERVICES, (5432, 8788, 8767)))
         self.brew.check_ports(records)
@@ -253,16 +284,27 @@ SELECT json_build_object(
             if {'postgres-age', 'unitares-postgres-age'} & set(result.stdout.splitlines()):
                 raise Refusal('Docker postgres-age is active; reuse that installation instead of provisioning another.')
         if redis_record is not None and redis_record.get('running'):
+            _, _, redis_db, _ = self._redis_endpoint()
             size = self.redis('DBSIZE')
             owned = (self.state is not None and size == '1'
                      and self.redis('GET', REDIS_INSTALL_KEY) == self.state['install_id'])
             if size != '0' and not owned:
-                raise Refusal('Redis database 0 is nonempty or unreadable; do not pair existing session state with a fresh database.')
+                raise Refusal(
+                    f'Redis database {redis_db} is nonempty or unreadable; '
+                    'do not pair existing session state with a fresh database.'
+                )
         return records
 
     def redis(self, *args):
-        result = run([str(self.brew.prefix / 'opt/redis/bin/redis-cli'), '-h', '127.0.0.1',
-                      '-p', '6379', '-n', '0', '--raw', *args], env=self.env)
+        host, port, db, password = self._redis_endpoint()
+        env = dict(self.env)
+        if password is not None:
+            env['REDISCLI_AUTH'] = password
+        result = run(
+            [str(self.brew.prefix / 'opt/redis/bin/redis-cli'), '-h', host,
+             '-p', str(port), '-n', str(db), '--raw', *args],
+            env=env,
+        )
         if result.returncode:
             raise Refusal('Cannot inspect the selected Redis database; no existing keys were changed.')
         return result.stdout.strip()

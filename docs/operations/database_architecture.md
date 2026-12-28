@@ -38,9 +38,10 @@ Stores the durable system of record:
 
 ### Redis (optional opt-in)
 
-Off unless configured (Compose: `REDIS_URL=redis://redis:6379/0` + `docker compose --profile redis up -d` / `COMPOSE_PROFILES=redis`; native/Homebrew: `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`):
+Off unless configured (Compose: `REDIS_URL=redis://redis:6379/0` + `docker compose --profile redis up -d` / `COMPOSE_PROFILES=redis`; native/Homebrew: `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`; Sentinel: `REDIS_SENTINEL_HOSTS`):
 
 - optional session/metadata acceleration cache (`session:*`, `agent_meta:*`)
+- ephemeral sticky transport bindings (`transport_binding:*`; falls back to cold resolution across restarts when Redis is disabled)
 - transitional read-through for pre-cutover Redis keys during rolling upgrades
 
 Without Redis, all durable session and runtime state stays in PostgreSQL.

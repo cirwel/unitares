@@ -58,13 +58,16 @@ def _resolve_redis_enabled() -> bool:
     Precedence:
     1. Explicit non-empty REDIS_ENABLED ("0"/"false"/"no"/"off" disables; any
        other non-empty value enables).
-    2. Otherwise enabled only when REDIS_URL is explicitly set (non-empty).
-       When neither is set, Redis is disabled (opt-in).
+    2. Otherwise enabled when REDIS_URL or REDIS_SENTINEL_HOSTS is explicitly
+       set (non-empty). When none of these are set, Redis is disabled (opt-in).
     """
     raw_enabled = os.getenv("REDIS_ENABLED", "").strip()
     if raw_enabled:
         return raw_enabled.lower() not in ("0", "false", "no", "off")
-    return bool(os.getenv("REDIS_URL", "").strip())
+    return bool(
+        os.getenv("REDIS_URL", "").strip()
+        or os.getenv("REDIS_SENTINEL_HOSTS", "").strip()
+    )
 
 
 @dataclass

@@ -141,5 +141,7 @@ any flag change as an identity change with its existing review requirements.
 ## Invariant
 
 PostgreSQL is the durable primary store for identities, session bindings,
-onboard pins, identity anchors, OAuth state, and provider cooldowns. Redis is
-optional and never required for session continuity.
+onboard pins, identity anchors, OAuth state, and provider cooldowns. Ephemeral
+sticky transport bindings (`transport_binding:*`) remain Redis-only when Redis
+is enabled (falling back to cold resolution across restarts when Redis is
+disabled). Redis is optional and never required for durable session continuity.

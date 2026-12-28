@@ -15,14 +15,16 @@ reclaimed by live Redis records:
 
 Supports both single-shot manual runs (``--delete-migrated``) and two-phase
 copy-then-prune cutover (Phase 1: ``--write-migrated-keys-file PATH`` or
-``--json`` leaves Redis untouched for rollback safety; Phase 2 after the new
-stack is healthy: ``--delete-keys-file PATH`` or ``-`` for stdin prunes only
-the migrated keys from Redis).
+``--json`` leaves Redis untouched for rollback safety; rollback if cutover
+fails: ``--revert-pg-keys-file PATH`` or ``-`` deletes ONLY the rows written
+in Phase 1 from PostgreSQL; Phase 2 after the new stack is healthy:
+``--delete-keys-file PATH`` or ``-`` for stdin prunes only the migrated keys
+from Redis).
 
 Usage:
     python3 scripts/migration/migrate_redis_to_postgres.py [--dry-run]
         [--delete-migrated | --write-migrated-keys-file PATH]
-        [--delete-keys-file PATH]
+        [--delete-keys-file PATH | --revert-pg-keys-file PATH]
         [--redis-url redis://redis:6379/0]
         [--database-url postgresql://...]
         [--json]
@@ -90,6 +92,14 @@ class MigrationReport:
         }
     )
     processed_redis_keys: list[str] = field(default_factory=list)
+    written_pg_keys: dict[str, list[str]] = field(
+        default_factory=lambda: {
+            "oauth_state": [],
+            "session_bindings": [],
+            "onboard_pins": [],
+            "identity_anchors": [],
+        }
+    )
 
     @property
     def total_scanned(self) -> int:
@@ -112,6 +122,7 @@ class MigrationReport:
             "total_deleted_from_redis": self.total_deleted_from_redis,
             "families": {name: stats.to_dict() for name, stats in self.families.items()},
             "processed_redis_keys": list(self.processed_redis_keys),
+            "written_pg_keys": {name: list(keys) for name, keys in self.written_pg_keys.items()},
         }
 
 
@@ -214,10 +225,76 @@ async def delete_redis_keys(
     return {"requested": len(unique_keys), "deleted_from_redis": deleted}
 
 
-def _write_keys_file(path: str, keys: list[str]) -> None:
+_PG_REVERT_TABLES: dict[str, tuple[str, str]] = {
+    "oauth_state": ("core.oauth_state", "key"),
+    "session_bindings": ("core.session_bindings", "session_key"),
+    "onboard_pins": ("core.onboard_pins", "fingerprint"),
+    "identity_anchors": ("core.identity_anchors", "fingerprint"),
+}
+
+
+async def revert_pg_keys(
+    pg_conn: Any,
+    written_pg_keys: dict[str, list[str]],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Rollback helper: delete ONLY the exact PG keys written in Phase 1.
+
+    Pre-existing live PG rows (which were skipped during Phase 1 and therefore
+    absent from ``written_pg_keys``) and all Redis keys remain untouched.
+    """
+    tables_out: dict[str, dict[str, int]] = {}
+    total_requested = 0
+    total_reverted = 0
+    for family, (table, pk_col) in _PG_REVERT_TABLES.items():
+        raw_keys = written_pg_keys.get(family) or []
+        unique = list(dict.fromkeys(k for k in raw_keys if isinstance(k, str) and k))
+        total_requested += len(unique)
+        if not unique:
+            tables_out[family] = {"requested": 0, "reverted": 0}
+            continue
+        if dry_run:
+            existing = int(
+                await pg_conn.fetchval(
+                    f"SELECT count(*) FROM {table} WHERE {pk_col} = ANY($1::text[])",
+                    unique,
+                )
+                or 0
+            )
+            tables_out[family] = {"requested": len(unique), "reverted": 0, "existing_in_pg": existing}
+            continue
+        rows = await pg_conn.fetch(
+            f"DELETE FROM {table} WHERE {pk_col} = ANY($1::text[]) RETURNING {pk_col}",
+            unique,
+        )
+        reverted = len(rows) if rows is not None else 0
+        total_reverted += reverted
+        tables_out[family] = {"requested": len(unique), "reverted": reverted}
+    return {
+        "dry_run": dry_run,
+        "total_requested": total_requested,
+        "total_reverted": total_reverted,
+        "tables": tables_out,
+    }
+
+
+def _write_keys_file(
+    path: str,
+    keys: list[str],
+    *,
+    written_pg_keys: dict[str, list[str]] | None = None,
+) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(keys, indent=2) + "\n", encoding="utf-8")
+    if written_pg_keys is not None:
+        payload: Any = {
+            "processed_redis_keys": list(keys),
+            "written_pg_keys": {name: list(vals) for name, vals in written_pg_keys.items()},
+        }
+    else:
+        payload = list(keys)
+    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 def _load_keys_file(path: str) -> list[str]:
@@ -228,6 +305,14 @@ def _load_keys_file(path: str) -> list[str]:
     stripped = raw.strip()
     if not stripped:
         return []
+    if stripped.startswith("{"):
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("processed_redis_keys"), list):
+            raise ValueError("keys file JSON object must contain a 'processed_redis_keys' list")
+        items = parsed["processed_redis_keys"]
+        if not all(isinstance(item, str) for item in items):
+            raise ValueError("'processed_redis_keys' must contain only strings")
+        return [item for item in items if item]
     if stripped.startswith("["):
         parsed = json.loads(stripped)
         if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
@@ -236,11 +321,38 @@ def _load_keys_file(path: str) -> list[str]:
     return [line.strip() for line in stripped.splitlines() if line.strip()]
 
 
+def _load_written_pg_keys_file(path: str) -> dict[str, list[str]]:
+    if path == "-":
+        raw = sys.stdin.read()
+    else:
+        raw = Path(path).read_text(encoding="utf-8")
+    stripped = raw.strip()
+    if not stripped:
+        return {name: [] for name in _PG_REVERT_TABLES}
+    parsed = json.loads(stripped)
+    if not isinstance(parsed, dict):
+        raise ValueError("revert keys file must be a JSON object")
+    source = parsed.get("written_pg_keys") if "written_pg_keys" in parsed else parsed
+    if not isinstance(source, dict):
+        raise ValueError("'written_pg_keys' must be a JSON object mapping table families to key lists")
+    unknown = set(source) - set(_PG_REVERT_TABLES)
+    if unknown:
+        raise ValueError(f"unknown table family in written_pg_keys: {sorted(unknown)}")
+    result: dict[str, list[str]] = {}
+    for family in _PG_REVERT_TABLES:
+        vals = source.get(family, [])
+        if not isinstance(vals, list) or not all(isinstance(item, str) for item in vals):
+            raise ValueError(f"written_pg_keys['{family}'] must be a list of strings")
+        result[family] = [item for item in vals if item]
+    return result
+
+
 async def _migrate_oauth_state(
     redis_client: Any,
     pg_conn: Any,
     stats: FamilyStats,
     processed_keys: list[str],
+    written_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -282,6 +394,7 @@ async def _migrate_oauth_state(
         )
         if tag == "INSERT 0 1":
             stats.migrated += 1
+            written_keys.append(key)
         else:
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
@@ -299,6 +412,7 @@ async def _migrate_session_bindings(
     pg_conn: Any,
     stats: FamilyStats,
     processed_keys: list[str],
+    written_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -394,6 +508,7 @@ async def _migrate_session_bindings(
         )
         if tag == "INSERT 0 1":
             stats.migrated += 1
+            written_keys.append(session_key)
         else:
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
@@ -411,6 +526,7 @@ async def _migrate_onboard_pins(
     pg_conn: Any,
     stats: FamilyStats,
     processed_keys: list[str],
+    written_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -484,6 +600,7 @@ async def _migrate_onboard_pins(
         )
         if tag == "INSERT 0 1":
             stats.migrated += 1
+            written_keys.append(fingerprint)
         else:
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
@@ -501,6 +618,7 @@ async def _migrate_identity_anchors(
     pg_conn: Any,
     stats: FamilyStats,
     processed_keys: list[str],
+    written_keys: list[str],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -579,6 +697,7 @@ async def _migrate_identity_anchors(
         )
         if tag == "INSERT 0 1":
             stats.migrated += 1
+            written_keys.append(fingerprint)
         else:
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
@@ -601,42 +720,71 @@ async def migrate_redis_to_postgres(
 ) -> MigrationReport:
     """Copy live legacy Redis keys into PostgreSQL without overwriting live rows."""
     report = MigrationReport(dry_run=dry_run, delete_migrated=(delete_migrated and not dry_run))
-    await _migrate_oauth_state(
-        redis_client,
-        pg_conn,
-        report.families["oauth_state"],
-        report.processed_redis_keys,
-        dry_run=dry_run,
-        delete_migrated=delete_migrated,
-        scan_count=scan_count,
-    )
-    await _migrate_session_bindings(
-        redis_client,
-        pg_conn,
-        report.families["session_bindings"],
-        report.processed_redis_keys,
-        dry_run=dry_run,
-        delete_migrated=delete_migrated,
-        scan_count=scan_count,
-    )
-    await _migrate_onboard_pins(
-        redis_client,
-        pg_conn,
-        report.families["onboard_pins"],
-        report.processed_redis_keys,
-        dry_run=dry_run,
-        delete_migrated=delete_migrated,
-        scan_count=scan_count,
-    )
-    await _migrate_identity_anchors(
-        redis_client,
-        pg_conn,
-        report.families["identity_anchors"],
-        report.processed_redis_keys,
-        dry_run=dry_run,
-        delete_migrated=delete_migrated,
-        scan_count=scan_count,
-    )
+
+    async def _run_all() -> None:
+        await _migrate_oauth_state(
+            redis_client,
+            pg_conn,
+            report.families["oauth_state"],
+            report.processed_redis_keys,
+            report.written_pg_keys["oauth_state"],
+            dry_run=dry_run,
+            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            scan_count=scan_count,
+        )
+        await _migrate_session_bindings(
+            redis_client,
+            pg_conn,
+            report.families["session_bindings"],
+            report.processed_redis_keys,
+            report.written_pg_keys["session_bindings"],
+            dry_run=dry_run,
+            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            scan_count=scan_count,
+        )
+        await _migrate_onboard_pins(
+            redis_client,
+            pg_conn,
+            report.families["onboard_pins"],
+            report.processed_redis_keys,
+            report.written_pg_keys["onboard_pins"],
+            dry_run=dry_run,
+            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            scan_count=scan_count,
+        )
+        await _migrate_identity_anchors(
+            redis_client,
+            pg_conn,
+            report.families["identity_anchors"],
+            report.processed_redis_keys,
+            report.written_pg_keys["identity_anchors"],
+            dry_run=dry_run,
+            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            scan_count=scan_count,
+        )
+
+    if not dry_run and hasattr(pg_conn, "transaction"):
+        # Wrap all PG writes in a single transaction so a mid-run failure rolls
+        # back cleanly; only delete from Redis (if --delete-migrated) AFTER the
+        # PG transaction commits.
+        async with pg_conn.transaction():
+            await _run_all()
+        if delete_migrated and report.processed_redis_keys:
+            prefix_to_family = (
+                (OAUTH_PREFIX, "oauth_state"),
+                (SESSION_PREFIX, "session_bindings"),
+                (ONBOARD_PIN_PREFIX, "onboard_pins"),
+                (IDENTITY_ANCHOR_PREFIX, "identity_anchors"),
+            )
+            for full_key in report.processed_redis_keys:
+                removed = await redis_client.delete(full_key)
+                if removed:
+                    for prefix, fam in prefix_to_family:
+                        if full_key.startswith(prefix):
+                            report.families[fam].deleted_from_redis += 1
+                            break
+    else:
+        await _run_all()
     return report
 
 
@@ -657,6 +805,52 @@ async def _wait_for_redis(redis_client: Any, *, timeout_seconds: float) -> None:
 
 
 async def _run_cli(args: argparse.Namespace) -> int:
+    if args.delete_keys_file and args.revert_pg_keys_file:
+        print(
+            "error: --delete-keys-file and --revert-pg-keys-file are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.revert_pg_keys_file:
+        written_pg_keys = _load_written_pg_keys_file(args.revert_pg_keys_file)
+        if not any(written_pg_keys.values()):
+            result: dict[str, Any] = {
+                "dry_run": args.dry_run,
+                "total_requested": 0,
+                "total_reverted": 0,
+                "tables": {name: {"requested": 0, "reverted": 0} for name in _PG_REVERT_TABLES},
+            }
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print("Legacy PostgreSQL revert: 0/0 row(s) removed")
+            return 0
+        import asyncpg
+
+        database_url = args.database_url or os.environ.get("DB_POSTGRES_URL")
+        if not database_url:
+            print(
+                "error: PostgreSQL DSN required via --database-url or DB_POSTGRES_URL",
+                file=sys.stderr,
+            )
+            return 2
+        pg_conn = await asyncpg.connect(database_url, timeout=10.0)
+        try:
+            async with pg_conn.transaction():
+                result = await revert_pg_keys(pg_conn, written_pg_keys, dry_run=args.dry_run)
+        finally:
+            await pg_conn.close()
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            mode = "dry-run" if args.dry_run else "applied"
+            print(
+                f"Legacy PostgreSQL revert ({mode}): "
+                f"{result['total_reverted']}/{result['total_requested']} row(s) removed"
+            )
+        return 0
+
     import redis.asyncio as aioredis
 
     redis_url = args.redis_url or os.environ.get("REDIS_URL") or "redis://localhost:6379/0"
@@ -664,25 +858,25 @@ async def _run_cli(args: argparse.Namespace) -> int:
     if args.delete_keys_file:
         keys = _load_keys_file(args.delete_keys_file)
         if not keys:
-            result = {"requested": 0, "deleted_from_redis": 0}
+            prune_result = {"requested": 0, "deleted_from_redis": 0}
             if args.json:
-                print(json.dumps(result, indent=2))
+                print(json.dumps(prune_result, indent=2))
             else:
                 print("Legacy Redis prune: 0/0 key(s) removed from Redis")
             return 0
         redis_client = aioredis.from_url(redis_url, decode_responses=True, socket_timeout=5.0)
         try:
             await _wait_for_redis(redis_client, timeout_seconds=args.redis_wait_seconds)
-            result = await delete_redis_keys(redis_client, keys, dry_run=args.dry_run)
+            prune_result = await delete_redis_keys(redis_client, keys, dry_run=args.dry_run)
         finally:
             await redis_client.aclose()
         if args.json:
-            print(json.dumps(result, indent=2))
+            print(json.dumps(prune_result, indent=2))
         else:
             mode = "dry-run" if args.dry_run else "applied"
             print(
                 f"Legacy Redis prune ({mode}): "
-                f"{result['deleted_from_redis']}/{result['requested']} key(s) removed from Redis"
+                f"{prune_result['deleted_from_redis']}/{prune_result['requested']} key(s) removed from Redis"
             )
         return 0
 
@@ -721,7 +915,11 @@ async def _run_cli(args: argparse.Namespace) -> int:
         await redis_client.aclose()
 
     if args.write_migrated_keys_file:
-        _write_keys_file(args.write_migrated_keys_file, report.processed_redis_keys)
+        _write_keys_file(
+            args.write_migrated_keys_file,
+            report.processed_redis_keys,
+            written_pg_keys=report.written_pg_keys,
+        )
 
     invalid_notes = [
         f"{name}={s.skipped_invalid}"
@@ -799,6 +997,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Phase-2 two-phase cutover: read Redis keys from PATH (or '-' for stdin) "
             "and delete ONLY those keys from Redis (no PostgreSQL connection needed)."
+        ),
+    )
+    parser.add_argument(
+        "--revert-pg-keys-file",
+        default=None,
+        help=(
+            "Rollback helper for two-phase cutover: read written_pg_keys JSON from "
+            "PATH (or '-' for stdin) and delete ONLY those rows written in Phase 1 "
+            "from PostgreSQL (leaving pre-existing live PG rows and Redis intact)."
         ),
     )
     parser.add_argument(

@@ -8,7 +8,10 @@
 # partial stage fails on the first-ever run:
 #   1. PostgreSQL + Apache AGE SQL dump (`governance_<ts>.sql.gz`), verified
 #      with `gzip -t` and pg_dump's completion trailer.
-#   2. Redis RDB snapshot (`redis_<ts>.rdb`) after a fresh `BGSAVE` advances
+#   2. Optional Redis RDB snapshot (`redis_<ts>.rdb`) when the Redis container
+#      is running (or opted in via `REDIS_URL`/`REDIS_SENTINEL_HOSTS`/
+#      `REDIS_ENABLED=1` or rollback `UNITARES_SESSION_MIRROR_APPLY=0`, in which
+#      case a stopped container fails closed): after a fresh `BGSAVE` advances
 #      `LASTSAVE` with `rdb_last_bgsave_status:ok`, verified in-container with
 #      `redis-check-rdb` (CRC64 + structure) and checked after copy for the
 #      `REDISdddd` header and `0xff` EOF marker.
@@ -25,6 +28,12 @@
 #      `PURGE_PRIOR_PLAINTEXT=1` after verifying `age -d` to delete older
 #      unencrypted archives from `$BACKUP_DIR`, and `LOCK_MAX_AGE_SEC` bounds
 #      unreadable cross-user locks under `hidepid=2`).
+#   5. Optional `BACKUP_SYNC_CMD`: receives `BACKUP_DIR`, `BACKUP_STAGE_DIR`,
+#      `PG_BACKUP`, `REDIS_BACKUP` (empty when Redis backup was skipped),
+#      `REDIS_BACKUP_INCLUDED` (`1` or `0`), `DATA_BACKUP`, and `MANIFEST_FILE`.
+#      Prefer copying `$BACKUP_STAGE_DIR`; any hook referencing `$REDIS_BACKUP`
+#      directly MUST guard `[ -n "$REDIS_BACKUP" ]` (or check
+#      `[ "$REDIS_BACKUP_INCLUDED" = "1" ]`) because Redis is optional.
 #
 # Note: `.env` itself is NOT copied into these archives; escrow deployment
 # credentials separately in a password manager or secret store.
@@ -249,8 +258,9 @@ _env_file_setting() {
 }
 
 redis_opted_in() {
-    local r_url="${REDIS_URL:-}" r_en="${REDIS_ENABLED:-}" mirror_apply="${UNITARES_SESSION_MIRROR_APPLY:-}"
+    local r_url="${REDIS_URL:-}" r_sent="${REDIS_SENTINEL_HOSTS:-}" r_en="${REDIS_ENABLED:-}" mirror_apply="${UNITARES_SESSION_MIRROR_APPLY:-}"
     [ -n "$r_url" ] || r_url="$(_env_file_setting REDIS_URL)"
+    [ -n "$r_sent" ] || r_sent="$(_env_file_setting REDIS_SENTINEL_HOSTS)"
     [ -n "$r_en" ] || r_en="$(_env_file_setting REDIS_ENABLED)"
     [ -n "$mirror_apply" ] || mirror_apply="$(_env_file_setting UNITARES_SESSION_MIRROR_APPLY)"
 
@@ -266,7 +276,7 @@ redis_opted_in() {
             *) return 0 ;;
         esac
     fi
-    [ -n "$r_url" ]
+    [ -n "$r_url" ] || [ -n "$r_sent" ]
 }
 
 redis_container_running() {
@@ -650,6 +660,7 @@ if [ -n "$BACKUP_SYNC_CMD" ]; then
         BACKUP_STAGE_DIR="$STAGE_DIR" \
         PG_BACKUP="$STAGE_PG_OUT" \
         REDIS_BACKUP="$STAGE_REDIS_OUT" \
+        REDIS_BACKUP_INCLUDED="$REDIS_CAPTURED" \
         DATA_BACKUP="$STAGE_DATA_OUT" \
         MANIFEST_FILE="$STAGE_MANIFEST" \
         sh -c "$BACKUP_SYNC_CMD"; then

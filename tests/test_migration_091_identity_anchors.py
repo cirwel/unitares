@@ -906,6 +906,61 @@ async def test_pg_lookup_exception_pre_onboard_tool_continues_unbound(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_pg_primary_write_failure_logs_warning_and_honors_nx_fail_closed(monkeypatch, caplog):
+    """Claude #2: When PG is primary (APPLY=1), PG binding write exceptions and
+    timeouts must log at WARNING level, and mint_guard=True with
+    UNITARES_NX_FAIL_CLOSED=1 must roll back _session_identities on PG failure."""
+    import asyncio
+    import logging
+    from src.mcp_handlers.identity import persistence
+    from src.mcp_handlers.identity.shared import _session_identities
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("UNITARES_NX_FAIL_CLOSED", "1")
+
+    sk = f"pg-fail-closed-{uuid.uuid4().hex[:8]}"
+    u_ghost = str(uuid.uuid4())
+    _session_identities.pop(sk, None)
+
+    failing_db = MagicMock()
+    failing_db.upsert_session_binding = AsyncMock(side_effect=RuntimeError("pg write boom"))
+
+    with caplog.at_level(logging.WARNING, logger="src.mcp_handlers.identity.persistence"), \
+         patch.object(persistence, "get_db", return_value=failing_db):
+        await persistence._cache_session(sk, u_ghost, mint_guard=True)
+
+    assert sk not in _session_identities, "UNITARES_NX_FAIL_CLOSED=1 must roll back in-memory slot on PG error"
+    assert any("PG session-binding write failed" in rec.message for rec in caplog.records)
+    assert any("S21A_PG_GUARD_FAIL_CLOSED" in rec.message for rec in caplog.records)
+
+    # Timeout path also logs WARNING and rolls back under UNITARES_NX_FAIL_CLOSED=1.
+    caplog.clear()
+    sk_to = f"pg-timeout-closed-{uuid.uuid4().hex[:8]}"
+    _session_identities.pop(sk_to, None)
+
+    async def _slow_upsert(*_a, **_kw):
+        await asyncio.sleep(5)
+        return "inserted"
+
+    slow_db = MagicMock()
+    slow_db.upsert_session_binding = AsyncMock(side_effect=_slow_upsert)
+    orig_timeout = persistence._PG_WRITE_TIMEOUT
+    try:
+        persistence._PG_WRITE_TIMEOUT = 0.05
+        with caplog.at_level(logging.WARNING, logger="src.mcp_handlers.identity.persistence"), \
+             patch.object(persistence, "get_db", return_value=slow_db):
+            await persistence._cache_session(sk_to, u_ghost, mint_guard=True)
+    finally:
+        persistence._PG_WRITE_TIMEOUT = orig_timeout
+
+    assert sk_to not in _session_identities, "UNITARES_NX_FAIL_CLOSED=1 must roll back in-memory slot on PG timeout"
+    assert any("PG session-binding write timed out" in rec.message for rec in caplog.records)
+    assert any("S21A_PG_GUARD_FAIL_CLOSED" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("redis_enabled", ["0", "1"])
 async def test_forget_unpersisted_identity_deletes_pg_binding(monkeypatch, redis_enabled):
     """Finding #5: _forget_unpersisted_identity must delete declined lazy

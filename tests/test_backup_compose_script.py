@@ -586,3 +586,35 @@ def test_backup_compose_reads_redis_opt_in_from_compose_env_file(tmp_path: Path)
     )
     assert res.returncode != 0
     assert "Redis is opted in" in res.stderr
+
+
+def test_backup_compose_sync_cmd_exports_redis_backup_included_flag(tmp_path: Path):
+    """Claude #6: BACKUP_SYNC_CMD receives REDIS_BACKUP_INCLUDED=0 with empty
+    REDIS_BACKUP when Redis is skipped, and REDIS_BACKUP_INCLUDED=1 with a real
+    path when Redis is captured."""
+    skipped_dir = tmp_path / "sync_skipped"
+    skipped_dir.mkdir()
+    skipped_out = skipped_dir / "sync_env.txt"
+    r_skip = _run_backup(
+        skipped_dir,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "BACKUP_SYNC_CMD": f'printf "INC=%s\\nREDIS=%s\\n" "$REDIS_BACKUP_INCLUDED" "$REDIS_BACKUP" > "{skipped_out}"',
+        },
+    )
+    assert r_skip.returncode == 0, r_skip.stderr
+    assert skipped_out.read_text() == "INC=0\nREDIS=\n"
+
+    cap_dir = tmp_path / "sync_captured"
+    cap_dir.mkdir()
+    cap_out = cap_dir / "sync_env.txt"
+    r_cap = _run_backup(
+        cap_dir,
+        {
+            "BACKUP_SYNC_CMD": f'printf "INC=%s\\nREDIS=%s\\n" "$REDIS_BACKUP_INCLUDED" "$REDIS_BACKUP" > "{cap_out}"',
+        },
+    )
+    assert r_cap.returncode == 0, r_cap.stderr
+    lines = dict(line.split("=", 1) for line in cap_out.read_text().splitlines())
+    assert lines["INC"] == "1"
+    assert "redis_" in lines["REDIS"]

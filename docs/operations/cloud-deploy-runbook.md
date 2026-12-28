@@ -326,6 +326,11 @@ together with [`scripts/ops/check_governance_backup_health.sh`](../../scripts/op
    ./scripts/ops/check_governance_backup_health.sh
    ```
 
+   Prefer syncing `"$BACKUP_STAGE_DIR"` as above; if a custom `BACKUP_SYNC_CMD`
+   references `$REDIS_BACKUP` directly, guard it with `[ -n "$REDIS_BACKUP" ]`
+   (or `[ "$REDIS_BACKUP_INCLUDED" = "1" ]`) because Redis is optional and
+   `$REDIS_BACKUP` is empty when the Redis container is not running.
+
    **Escrow `.env` separately** in your password manager or secret store:
    `backup_compose.sh` backs up container volumes, never `.env` (tunnel tokens,
    OAuth client secrets, bearer allowlists, and `POSTGRES_PASSWORD`).
@@ -334,17 +339,18 @@ together with [`scripts/ops/check_governance_backup_health.sh`](../../scripts/op
 drill per deployment on fresh volumes:
 1. Restore the PostgreSQL SQL dump (see *PostgreSQL + Apache AGE restore notes* below)
    and unpack `governance_data_<timestamp>.tar.gz` into `/app/data` (`secrets/`).
-2. Because `docker-compose.yml` runs `redis-server --appendonly yes` (and Redis 7+
+2. *(Only if Redis is opted in and `redis_<timestamp>.rdb` was captured)* Because
+   `docker-compose.yml` runs `redis-server --appendonly yes` (and Redis 7+
    ignores `dump.rdb` when AOF is enabled with no `appendonlydir`), bootstrap
    Redis from the RDB once before starting normal AOF mode: copy
    `redis_<timestamp>.rdb` into `/data/dump.rdb` on the fresh `redis-data`
-   volume, start Redis once with `--appendonly no` (`docker compose run --rm -d --name redis-restore redis redis-server --appendonly no`),
+   volume, start Redis once with `--appendonly no` (`docker compose --profile redis run --rm -d --name redis-restore redis redis-server --appendonly no`),
    run `docker exec redis-restore redis-cli BGREWRITEAOF` and wait for
    `aof_rewrite_in_progress:0`, then stop `redis-restore` and bring up the stack
-   normally (`docker compose up -d --wait`).
-3. Confirm both `docker compose exec -T redis redis-cli DBSIZE` (non-zero session /
-   OAuth state) and `start_session` / `check_working_state` against Postgres
-   identity history.
+   normally (`docker compose --profile redis up -d --wait`).
+3. Confirm `start_session` / `check_working_state` against Postgres identity
+   history (and `docker compose --profile redis exec -T redis redis-cli DBSIZE`
+   when Redis is enabled).
 
 ### PostgreSQL + Apache AGE restore notes
 

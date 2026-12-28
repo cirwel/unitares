@@ -67,6 +67,27 @@ class TestRedisConfig:
         assert config.enabled is False
         assert config.url == "redis://localhost:6379/0"
 
+    def test_config_enabled_when_sentinel_hosts_set(self):
+        """Claude #5: Setting REDIS_SENTINEL_HOSTS alone opts into Redis."""
+        with patch.dict(
+            "os.environ",
+            {"REDIS_SENTINEL_HOSTS": "host1:26379,host2:26379"},
+            clear=True,
+        ):
+            config = RedisConfig()
+        assert config.enabled is True
+        assert config.sentinel_hosts == "host1:26379,host2:26379"
+
+    def test_config_disabled_when_sentinel_hosts_set_but_redis_enabled_zero(self):
+        """Explicit REDIS_ENABLED=0 disables Redis even with REDIS_SENTINEL_HOSTS set."""
+        with patch.dict(
+            "os.environ",
+            {"REDIS_SENTINEL_HOSTS": "host1:26379", "REDIS_ENABLED": "0"},
+            clear=True,
+        ):
+            config = RedisConfig()
+        assert config.enabled is False
+
     def test_config_from_env(self):
         """Config reads from environment variables."""
         env = {

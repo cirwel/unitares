@@ -36,6 +36,17 @@ class _FakePGConn:
         return not entry.get("expired", False)
 
     async def fetchval(self, sql: str, *args):
+        if "SELECT count(*)" in sql:
+            keys = set(args[0])
+            if "core.oauth_state" in sql:
+                return sum(1 for k in keys if k in self.oauth)
+            if "core.session_bindings" in sql:
+                return sum(1 for k in keys if k in self.sessions)
+            if "core.onboard_pins" in sql:
+                return sum(1 for k in keys if k in self.pins)
+            if "core.identity_anchors" in sql:
+                return sum(1 for k in keys if k in self.anchors)
+            return 0
         if "core.oauth_state" in sql:
             return 1 if self._is_live(self.oauth, args[0]) else None
         if "core.session_bindings" in sql:
@@ -45,6 +56,22 @@ class _FakePGConn:
         if "core.identity_anchors" in sql:
             return 1 if self._is_live(self.anchors, args[0]) else None
         return None
+
+    async def fetch(self, sql: str, *args):
+        self.executed.append((sql, args))
+        if "DELETE FROM core.oauth_state" in sql:
+            removed = [k for k in args[0] if self.oauth.pop(k, None) is not None]
+            return [{"key": k} for k in removed]
+        if "DELETE FROM core.session_bindings" in sql:
+            removed = [k for k in args[0] if self.sessions.pop(k, None) is not None]
+            return [{"session_key": k} for k in removed]
+        if "DELETE FROM core.onboard_pins" in sql:
+            removed = [k for k in args[0] if self.pins.pop(k, None) is not None]
+            return [{"fingerprint": k} for k in removed]
+        if "DELETE FROM core.identity_anchors" in sql:
+            removed = [k for k in args[0] if self.anchors.pop(k, None) is not None]
+            return [{"fingerprint": k} for k in removed]
+        raise AssertionError(f"Unexpected SQL: {sql}")
 
     async def execute(self, sql: str, *args):
         self.executed.append((sql, args))
@@ -318,6 +345,78 @@ async def test_two_phase_copy_then_prune_preserves_redis_until_phase2(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_rollback_revert_deletes_only_phase1_written_pg_keys_and_prevents_resurrection(tmp_path):
+    """Claude #1: If cutover fails after Phase 1 and rolls back to the old
+    Redis-backed release, reverting written_pg_keys removes ONLY rows written
+    during Phase 1 (preserving pre-existing live PG rows and all Redis keys).
+    Tokens revoked in Redis during rollback are NOT resurrected on retry."""
+    r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    pg = _FakePGConn()
+    u1 = str(uuid.uuid4())
+
+    # Pre-existing live PG OAuth row must NOT be touched by rollback revert.
+    pg.oauth["client:preexisting-live"] = {"value": '{"pg":"live"}', "ttl_ms": 999999, "expired": False}
+    await r.set("unitares:oauth:client:preexisting-live", '{"redis":"older"}', ex=3600)
+    await r.set("unitares:oauth:rt:revoke-during-rollback", '{"token":"active"}', ex=3600)
+    await r.set("session:s-rb", json.dumps({"agent_id": u1}), ex=1800)
+    await r.set("recent_onboard:fp-rb", json.dumps({"agent_uuid": u1, "client_session_id": "s-rb"}), ex=900)
+    await r.set("identity_anchor:fp-rb", json.dumps({"agent_uuid": u1, "session_key": "s-rb"}), ex=3600)
+
+    # Phase 1 copy-only: writes new keys, skips preexisting-live.
+    phase1 = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=False)
+    assert phase1.written_pg_keys == {
+        "oauth_state": ["rt:revoke-during-rollback"],
+        "session_bindings": ["s-rb"],
+        "onboard_pins": ["fp-rb"],
+        "identity_anchors": ["fp-rb"],
+    }
+    assert "client:preexisting-live" not in phase1.written_pg_keys["oauth_state"]
+
+    # Persist combined two-phase envelope and verify both loaders parse it.
+    env_file = tmp_path / "staged.json"
+    mig._write_keys_file(
+        str(env_file),
+        phase1.processed_redis_keys,
+        written_pg_keys=phase1.written_pg_keys,
+    )
+    assert mig._load_keys_file(str(env_file)) == phase1.processed_redis_keys
+    loaded_pg = mig._load_written_pg_keys_file(str(env_file))
+    assert loaded_pg == phase1.written_pg_keys
+
+    # Dry-run revert does not delete anything.
+    dry_rev = await mig.revert_pg_keys(pg, loaded_pg, dry_run=True)
+    assert dry_rev["total_requested"] == 4
+    assert dry_rev["total_reverted"] == 0
+    assert "rt:revoke-during-rollback" in pg.oauth
+
+    # Rollback revert deletes ONLY Phase-1 written rows; preexisting live PG row and Redis stay intact!
+    rev = await mig.revert_pg_keys(pg, loaded_pg, dry_run=False)
+    assert rev["total_requested"] == 4
+    assert rev["total_reverted"] == 4
+    assert "client:preexisting-live" in pg.oauth
+    assert "rt:revoke-during-rollback" not in pg.oauth
+    assert "s-rb" not in pg.sessions
+    assert "fp-rb" not in pg.pins
+    assert "fp-rb" not in pg.anchors
+    assert await r.exists("unitares:oauth:rt:revoke-during-rollback") == 1
+
+    # Old Redis-backed release runs during rollback and revokes the refresh token in Redis.
+    await r.delete("unitares:oauth:rt:revoke-during-rollback")
+
+    # Retry migration: revoked token is NOT resurrected in PG; live session migrates cleanly!
+    retry = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=False)
+    assert "rt:revoke-during-rollback" not in pg.oauth
+    assert "s-rb" in pg.sessions
+    assert retry.families["session_bindings"].migrated == 1
+
+    # Empty revert file succeeds via CLI without needing DB_POSTGRES_URL.
+    empty_rev = tmp_path / "empty_rev.json"
+    empty_rev.write_text(json.dumps({"written_pg_keys": {}}), encoding="utf-8")
+    assert await mig._run_cli(mig._build_parser().parse_args(["--revert-pg-keys-file", str(empty_rev)])) == 0
+    await r.aclose()
+
+
+@pytest.mark.asyncio
 async def test_empty_redis_exits_cleanly_with_zero_counts():
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     pg = _FakePGConn()
@@ -438,9 +537,18 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
             await r.set(f"unitares:oauth:{oauth_key}", '{"stale-redis":true}', ex=600)
             second = await mig.migrate_redis_to_postgres(r, conn, dry_run=False, delete_migrated=True)
             assert second.total_migrated == 0
+            assert second.written_pg_keys["oauth_state"] == []
             assert second.families["oauth_state"].skipped_existing == 1
             assert await conn.fetchval("SELECT value FROM core.oauth_state WHERE key = $1", oauth_key) == '{"newer":true}'
             assert await r.exists(f"unitares:oauth:{oauth_key}") == 0
+
+            # Live-PG rollback revert: removes ONLY first.written_pg_keys cleanly.
+            rev = await mig.revert_pg_keys(conn, first.written_pg_keys, dry_run=False)
+            assert rev["total_reverted"] == 7
+            assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_key) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", sk) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", fp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.identity_anchors WHERE fingerprint = $1", fp) == 0
         finally:
             await conn.execute("DELETE FROM core.oauth_state WHERE key = ANY($1::text[])", [oauth_key, oauth_exp_key])
             await conn.execute("DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])", [sk, sk_exp, orphan_sk])

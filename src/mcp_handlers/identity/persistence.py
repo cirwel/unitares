@@ -237,6 +237,13 @@ async def _cache_session(
     # Redis caching so S21-a mint_guard collisions detected in PostgreSQL refuse
     # overwriting Redis as well. Latency-bounded with asyncio.wait_for so pool
     # bootstrap or saturation can never hang MCP handlers.
+    pg_is_primary = False
+    try:
+        from config.governance_config import session_mirror_apply_enabled
+        pg_is_primary = bool(session_mirror_apply_enabled())
+    except Exception:
+        pg_is_primary = False
+
     pg_outcome: Optional[str] = None
     try:
         pg_outcome = await asyncio.wait_for(
@@ -252,10 +259,27 @@ async def _cache_session(
             timeout=_PG_WRITE_TIMEOUT,
         )
     except asyncio.TimeoutError:
-        logger.debug(
-            "[IDENTITY] PG session-binding write timed out after %ss — skipped",
-            _PG_WRITE_TIMEOUT,
+        pg_outcome = "error"
+        if pg_is_primary or mint_guard:
+            logger.warning(
+                "[IDENTITY] PG session-binding write timed out after %ss "
+                "(primary=%s, mint_guard=%s)",
+                _PG_WRITE_TIMEOUT,
+                pg_is_primary,
+                mint_guard,
+            )
+        else:
+            logger.debug(
+                "[IDENTITY] PG session-binding write timed out after %ss — skipped",
+                _PG_WRITE_TIMEOUT,
+            )
+
+    if pg_outcome == "error" and mint_guard and _nx_fail_closed_enabled():
+        logger.warning(
+            "[S21A_PG_GUARD_FAIL_CLOSED] PG mint_guard write failed with "
+            "UNITARES_NX_FAIL_CLOSED=1 — refusing bind and rolling back in-memory slot",
         )
+        pg_outcome = "blocked"
 
     if pg_outcome == "blocked":
         # S21-a: PostgreSQL already holds a live binding for a different UUID.
@@ -317,15 +341,21 @@ async def _shadow_mirror_session_binding(
     """Write a durable session binding to PostgreSQL core.session_bindings.
 
     Gated on session_mirror_shadow_enabled() (default ON); no-op when explicitly
-    disabled. Returns the upsert outcome ("inserted", "updated", "blocked") or
-    None when skipped/failed. Failures are swallowed (logged at debug) so
-    transient DB issues never break the caller. Uses get_db() (ExecutorPool-
-    wrapped; the caller bounds latency with asyncio.wait_for).
+    disabled. Returns the upsert outcome ("inserted", "updated", "blocked"),
+    "error" on PG write failure, or None when disabled/unsupported. Failures
+    log at WARNING when PostgreSQL is the primary session store (or under
+    mint_guard) so primary write failures stay visible. Uses get_db()
+    (ExecutorPool-wrapped; the caller bounds latency with asyncio.wait_for).
     """
+    pg_is_primary = False
     try:
-        from config.governance_config import session_mirror_shadow_enabled
+        from config.governance_config import (
+            session_mirror_apply_enabled,
+            session_mirror_shadow_enabled,
+        )
         if not session_mirror_shadow_enabled():
             return None
+        pg_is_primary = bool(session_mirror_apply_enabled())
     except Exception:
         return None
     try:
@@ -356,8 +386,16 @@ async def _shadow_mirror_session_binding(
             return "blocked"
         return outcome if isinstance(outcome, str) else None
     except Exception as e:
-        logger.debug(f"session-binding PG write skipped: {e}")
-        return None
+        if pg_is_primary or mint_guard:
+            logger.warning(
+                "[IDENTITY] PG session-binding write failed (primary=%s, mint_guard=%s): %s",
+                pg_is_primary,
+                mint_guard,
+                e,
+            )
+        else:
+            logger.debug(f"session-binding PG write skipped: {e}")
+        return "error"
 
 
 def schedule_attested_bind_fingerprint_refresh(session_key: str, agent_uuid: str) -> None:
