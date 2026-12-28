@@ -499,3 +499,73 @@ async def test_compose_base_vs_full_overlay_embedding_runtime_routing(monkeypatc
     kg._graph_lock = None
     graph = await kg.get_knowledge_graph()
     assert type(graph) is KnowledgeGraphPostgres
+
+
+@pytest.mark.parametrize(
+    ("embedding_model", "expected_table", "expect_local_label"),
+    [
+        ("", "core.discovery_embeddings", True),
+        ("bge-m3", "core.discovery_embeddings_bge_m3", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_stats_embedding_coverage_uses_local_runtime_active(
+    monkeypatch, embedding_model, expected_table, expect_local_label
+):
+    """get_stats() embedding_coverage must use local_runtime_active() (not
+    local_runtime_selected()) so UNITARES_EMBEDDING_RUNTIME=numpy paired with
+    UNITARES_EMBEDDING_MODEL=bge-m3 inspects core.discovery_embeddings_bge_m3,
+    matching the backend factory."""
+    from contextlib import asynccontextmanager
+
+    from src import embeddings, local_embedding_model
+
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "numpy")
+    if embedding_model:
+        monkeypatch.setenv("UNITARES_EMBEDDING_MODEL", embedding_model)
+    else:
+        monkeypatch.delenv("UNITARES_EMBEDDING_MODEL", raising=False)
+    monkeypatch.setattr(embeddings, "EMBEDDINGS_TABLE", expected_table)
+
+    seen_queries: list[tuple[str, tuple]] = []
+
+    class _FakeConn:
+        async def fetchval(self, sql, *args):
+            seen_queries.append((sql, args))
+            if "FROM knowledge.discoveries" in sql:
+                return 3
+            return 1
+
+        async def fetch(self, sql, *args):
+            return []
+
+    class _FakeDB:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _FakeConn()
+
+        async def kg_tag_stats(self, **kwargs):
+            return {"by_tag": {}, "total_tags": 0, "total_tag_assignments": 0}
+
+    kg = KnowledgeGraphPostgres()
+    kg._db = _FakeDB()
+    kg._loaded = True
+    monkeypatch.setattr(kg, "_get_db", AsyncMock(return_value=kg._db))
+
+    stats = await kg.get_stats(epoch_scope="all", including_cold=True)
+    cov = stats["embedding_coverage"]
+    assert cov["active_table"] == expected_table
+    if expect_local_label:
+        assert cov["model_name"] == local_embedding_model.VECTOR_LABEL
+        assert any(
+            "WHERE model_name = $" in sql and local_embedding_model.VECTOR_LABEL in args
+            for sql, args in seen_queries
+        )
+    else:
+        assert "model_name" not in cov
+        assert any(
+            f"SELECT discovery_id FROM {expected_table}" in sql
+            for sql, _ in seen_queries
+        )

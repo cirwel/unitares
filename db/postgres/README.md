@@ -96,12 +96,15 @@ container is started in place with `docker compose start`, never rebuilt first):
    `089` while the existing container still has `age.so` (preserving discovery edges
    — `related`, `responds_to`, `supersedes` — in `knowledge.discovery_edges` and
    metadata columns in `knowledge.discoveries`; relational lineage lives in
-   `core.identities`). Before rebuilding `postgres-age`, it checks `pg_extension`
-   and fails closed if `age` is still installed (taking a safety backup first if
-   no pending migrations triggered one), leaving `postgres-age` running on its
-   current image with writers stopped.
+   `core.identities`). Before rebuilding `postgres-age`, it checks both
+   `pg_extension` and `session_preload_libraries` (cluster, database, role, and
+   role-in-database scopes) and fails closed if `age` is still installed or
+   preloaded (taking a safety backup first if `age` is installed and no pending
+   migrations triggered one), leaving `postgres-age` running on its current
+   image with writers stopped.
 2. **Step 2 — Drop the retired extension and finish the cutover:** Drop `age` and
-   remove `age` from `session_preload_libraries` inside the still-running container
+   remove `age` from `session_preload_libraries` across database, role, and
+   role-in-database scopes inside the still-running container
    (using your configured `POSTGRES_USER` / `POSTGRES_DB`, defaulting to
    `postgres` / `governance`; if other libraries are configured in
    `session_preload_libraries`, use `SET session_preload_libraries = '<lib1>', '<lib2>'`
@@ -110,7 +113,7 @@ container is started in place with `docker compose start`, never rebuilt first):
 
 ```bash
 docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "DROP EXTENSION IF EXISTS age CASCADE;"'
-docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "ALTER DATABASE \"${POSTGRES_DB:-governance}\" RESET session_preload_libraries; ALTER ROLE \"${POSTGRES_USER:-postgres}\" RESET session_preload_libraries;"'
+docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "ALTER DATABASE \"${POSTGRES_DB:-governance}\" RESET session_preload_libraries; ALTER ROLE \"${POSTGRES_USER:-postgres}\" RESET session_preload_libraries; ALTER ROLE \"${POSTGRES_USER:-postgres}\" IN DATABASE \"${POSTGRES_DB:-governance}\" RESET session_preload_libraries;"'
 ./scripts/unitares update --to <target>
 ```
 

@@ -1321,7 +1321,7 @@ class KnowledgeGraphPostgres:
 
             covered_clauses = list(clauses)
             covered_params = list(params)
-            if local_embedding_model.local_runtime_selected():
+            if local_embedding_model.local_runtime_active():
                 embed_table = "core.discovery_embeddings"
                 covered_params.append(local_embedding_model.VECTOR_LABEL)
                 covered_clauses.append(
@@ -1350,7 +1350,7 @@ class KnowledgeGraphPostgres:
                 "ratio": ratio,
                 "active_table": embed_table,
             }
-            if local_embedding_model.local_runtime_selected():
+            if local_embedding_model.local_runtime_active():
                 embedding_coverage["model_name"] = local_embedding_model.VECTOR_LABEL
         except Exception as exc:
             logger.debug(f"embedding coverage probe failed: {exc}")
