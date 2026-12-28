@@ -866,16 +866,44 @@ _TOOLS = (
     _Tool("Antigravity", "agy", ("mcp", "list")),
 )
 _PLUGIN_URL = "https://github.com/cirwel/unitares-governance-plugin"
+_TURN_ON = {
+    "codex": "to turn it on: set enabled = true under [mcp_servers.unitares] in ~/.codex/config.toml",
+    "agy": "to turn it on: agy mcp enable unitares",
+}
 
 
 class _Listing(NamedTuple):
-    connected: bool | None  # None: the tool could not say.
+    state: str | None  # "connected", "off" or "missing"; None: the tool could not say.
     plugin: bool
 
 
+def _ours(name: str) -> bool:
+    """A server entry for UNITARES: the person's own, or the plugin's."""
+    name = name.lower()
+    return name == "unitares" or name.startswith(("unitares-", "unitares_", "plugin:unitares-governance:"))
+
+
+def _servers(tool: _Tool, output: str) -> list[tuple[str, bool]] | None:
+    """(name, turned on) for each server in a tool's list, or None if unreadable."""
+    if tool.program == "codex":
+        try:
+            entries = json.loads(output)
+        except ValueError:
+            return None
+        if not isinstance(entries, list):
+            return None
+        return [(str(entry.get("name", "")), entry.get("enabled") is not False)
+                for entry in entries if isinstance(entry, dict)]
+    if tool.program == "agy":
+        # A table: NAME TYPE STATUS COMMAND/URL, after a header row.
+        rows = [line.split() for line in output.splitlines() if line.strip()]
+        return [(row[0], len(row) < 3 or row[2].lower() != "disabled") for row in rows if row[0] != "NAME"]
+    # Claude Code: one "name: command - status" line per server.
+    return [(match.group(1), True) for line in output.splitlines() if (match := re.match(r"(\S+): ", line))]
+
+
 def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
-    """What a tool's own server list says. Any entry that names UNITARES, the
-    person's or the plugin's, means the tool is connected already."""
+    """What a tool's own server list says about UNITARES."""
     try:
         # From this install's folder, which no tool trusts as a project, so
         # Claude Code lists its servers without starting each one to check it.
@@ -885,10 +913,12 @@ def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
         )
     except (OSError, subprocess.TimeoutExpired):
         return _Listing(None, False)
-    if done.returncode != 0:
+    servers = _servers(tool, done.stdout) if done.returncode == 0 else None
+    if servers is None:
         return _Listing(None, False)
-    text = done.stdout.lower()
-    return _Listing("unitares" in text, "unitares-governance" in text)
+    ours = [on for name, on in servers if _ours(name)]
+    plugin = any(name.lower().startswith(("plugin:unitares-governance:", "unitares-governance")) for name, _ in servers)
+    return _Listing("connected" if any(ours) else "off" if ours else "missing", plugin)
 
 
 def _agent_entry() -> list[str] | None:
@@ -999,6 +1029,9 @@ def _welcome(home: Path) -> None:
     """Connect this computer's agents, check the connection, say what to try."""
     from concurrent.futures import ThreadPoolExecutor
 
+    # A server installed another way leaves this install's folder unmade, and
+    # the tools are run from it.
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
     entry = _agent_entry()
     env = _entry_environment(home)
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
@@ -1007,6 +1040,8 @@ def _welcome(home: Path) -> None:
     if not found:
         print("No Claude Code, Codex or Antigravity on this computer. In another MCP client,")
         print(f"add this as a local (stdio) server command: {' '.join(entry or ['uvx', 'unitares'])}")
+        if env:
+            print(f"with these environment settings: {' '.join(f'{name}={value}' for name, value in env.items())}")
     else:
         print("Checking which agents are connected...", flush=True)
         with ThreadPoolExecutor(len(found)) as pool:
@@ -1015,10 +1050,16 @@ def _welcome(home: Path) -> None:
         width = max(len(tool.name) for tool, _ in found)
         missing = []
         for (tool, path), listing in zip(found, listings):
-            state = {True: "connected", False: "not connected", None: "could not check"}[listing.connected]
+            state = {
+                "connected": "connected", "off": "connected, but turned off in its settings",
+                "missing": "not connected", None: "could not check",
+            }[listing.state]
             print(f"  {tool.name:<{width}}  {state}")
-            if listing.connected is not True:
-                missing.append((tool, path, listing.connected is None))
+            if listing.state == "off":
+                # Turned off on purpose, perhaps, so it is not changed here.
+                print(f"  {'':<{width}}  {_TURN_ON.get(tool.program, 'turn it on in its settings')}")
+            if listing.state in ("missing", None):
+                missing.append((tool, path, listing.state is None))
         if missing and entry is None:
             print("To connect them, install uv (https://docs.astral.sh/uv/) and run this again.")
         elif missing:
@@ -1050,7 +1091,9 @@ def _welcome(home: Path) -> None:
         if problem is None:
             print("Checked: an agent's command reaches this server.")
         else:
-            print(f"Check failed: an agent's command got no answer ({problem}). See {home / 'server.log'}.")
+            log = home / "server.log"
+            print(f"Check failed: an agent's command got no answer ({problem})."
+                  + (f" See {log}." if log.exists() else ""))
     print()
     print("Try it: in a new agent session, ask")
     print('  "Save a note in unitares: hello from my first session."')
@@ -1058,10 +1101,11 @@ def _welcome(home: Path) -> None:
     print('  "What notes are in unitares?"')
     if not plugin:
         print()
-        print("Agents use UNITARES when you ask them to. For Claude Code, Codex or Antigravity")
-        print(f"to use it on their own, add the plugin: {_PLUGIN_URL}")
-        print("It brings its own connection: once it is in, remove the `unitares` entry")
-        print("(for example `claude mcp remove unitares -s user`), or every tool shows twice.")
+        print("Agents use UNITARES when you ask them to. To have them use it on their own,")
+        print(f"add the plugin: {_PLUGIN_URL}")
+        print("In Claude Code and Codex it brings its own connection, so once it is in, remove the")
+        print("entry added here (`claude mcp remove unitares -s user`, `codex mcp remove unitares`),")
+        print("or every tool shows twice. Antigravity keeps its entry.")
 
 
 def _installed_version() -> str:

@@ -1016,6 +1016,8 @@ def test_a_terminal_start_connects_the_agents_it_finds_and_says_what_to_try(tmp_
     assert "Checked: an agent's command reaches this server." in out
     assert '"What notes are in unitares?"' in out
     assert local_install._PLUGIN_URL in out
+    # Antigravity's plugin brings hooks only, so its entry stays.
+    assert "Antigravity keeps its entry." in out and "agy mcp remove" not in out
 
 
 def test_connected_agents_and_the_plugin_are_left_alone(tmp_path, monkeypatch, capsys):
@@ -1123,3 +1125,48 @@ def test_only_a_terminal_start_that_found_a_server_goes_on_to_connect_agents(mon
     monkeypatch.setattr(local_install, "_show_status", lambda home: 0)
     assert local_install.cli_main([]) == 0
     assert welcomed == [tmp_path]
+
+
+def test_only_a_server_named_for_unitares_counts_and_one_turned_off_is_said(tmp_path, monkeypatch, capsys):
+    _fake_tools(tmp_path, monkeypatch, {
+        # Another server that merely runs from a folder named after UNITARES.
+        "claude": "tools: python /home/x/projects/unitares-tools/serve.py - ✔ Connected\n",
+        "codex": json.dumps([{"name": "unitares", "enabled": False, "transport": {"type": "stdio"}}]),
+        "agy": "NAME      TYPE   STATUS    COMMAND/URL\nunitares  stdio  disabled  uvx unitares\n",
+    })
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda question: asked.append(question) or "n")
+
+    local_install._welcome(tmp_path)
+
+    out = capsys.readouterr().out
+    assert asked == ["Connect Claude Code now? [Y/n] "]
+    assert "Codex        connected, but turned off in its settings" in out
+    assert "Antigravity  connected, but turned off in its settings" in out
+    assert "to turn it on: agy mcp enable unitares" in out
+    assert "enabled = true under [mcp_servers.unitares]" in out
+    assert local_install._PLUGIN_URL in out  # A folder name is not the plugin.
+
+
+def test_a_server_installed_another_way_still_gets_its_agents_connected(tmp_path, monkeypatch, capsys):
+    # Joining Docker's server leaves this install's own folder unmade.
+    calls = _fake_tools(tmp_path, monkeypatch, {"claude": ""})
+    monkeypatch.setattr("builtins.input", lambda question: "y")
+    home = tmp_path / "not-made-yet"
+
+    local_install._welcome(home)
+
+    assert home.is_dir()
+    assert any(" add unitares " in call for call in _calls(calls))
+    assert "could not check" not in capsys.readouterr().out
+
+
+def test_another_mcp_client_is_told_the_settings_too(tmp_path, monkeypatch, capsys):
+    _fake_tools(tmp_path, monkeypatch, {})
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
+
+    local_install._welcome(tmp_path)
+
+    out = capsys.readouterr().out
+    assert f"server command: {tmp_path / 'bin' / 'uvx'} unitares\n" in out
+    assert "with these environment settings: UNITARES_LOCAL_PORT=18767\n" in out
