@@ -29,9 +29,10 @@ Both dense-only and hybrid RRF (`fuses_long_queries=True` for MiniLM, `<= 12`-te
 | `default_visible` | `bge_serving_auto` | `0.250` / `0.471` | `0.208` / `0.465` | `0.500` | `0.542` | `22/48` |
 | `default_visible` | `minilm_hybrid_rrf` | `0.431` / `0.482` | `0.250` / `0.462` | `0.542` | `0.542` | `22/48` |
 
-- Paired `nDCG@10` (`pilot_48`, `full_corpus`):
-  - Dense only (`minilm_dense - bge_dense`): `delta_mean = -0.0811`, 95% CI `[-0.1658, -0.0034]` (`3W / 11L / 34T`) — dense-only MiniLM trails `bge-m3` as expected.
-  - Serving (`minilm_hybrid_rrf - bge_serving_auto`): `delta_mean = -0.0125`, 95% CI `[-0.0877, +0.0598]` (`6W / 7L / 35T`) — **95% CI spans zero**, identical `Recall@20` (`0.979`) and `1/48` flat misses.
+- Paired `nDCG@10` (`pilot_48`):
+  - Full corpus, dense only (`minilm_dense - bge_dense`): `delta_mean = -0.0811`, 95% CI `[-0.1658, -0.0034]` (`3W / 11L / 34T`) — dense-only MiniLM trails `bge-m3` as expected.
+  - Full corpus, serving (`minilm_hybrid_rrf - bge_serving_auto`): `delta_mean = -0.0125`, 95% CI `[-0.0877, +0.0598]` (`6W / 7L / 35T`) — **95% CI spans zero**, identical `Recall@20` (`0.979`) and `1/48` flat misses.
+  - Default visible, serving (`minilm_hybrid_rrf - bge_serving_auto`): `delta_mean = +0.0106`, 95% CI `[-0.0376, +0.0588]` (`3W / 3L / 42T`) — 95% CI spans zero.
   - Long targets (`> 180` words, `n = 46`): `bge_serving_auto` `nDCG@10` mean `0.865` vs `minilm_hybrid_rrf` `0.860` (`Recall@20` identical `0.978`, `1/46` misses).
 
 ### 2. Broad Multi-Target Seed (`seed_22`, `n = 22`, `13 / 22` long targets `> 180` words)
@@ -46,9 +47,10 @@ Both dense-only and hybrid RRF (`fuses_long_queries=True` for MiniLM, `<= 12`-te
 | `default_visible` | `bge_serving_auto` | `0.324` / `0.343` | `0.134` / `0.421` | `0.311` | `0.417` | `10/22` |
 | `default_visible` | `minilm_hybrid_rrf` | `0.388` / `0.390` | `0.417` / `0.492` | `0.386` | `0.386` | `10/22` |
 
-- Paired `nDCG@10` (`seed_22`, `full_corpus`):
-  - Dense only (`minilm_dense - bge_dense`): `delta_mean = -0.1677`, 95% CI `[-0.3100, -0.0483]` (`0W / 9L / 13T`).
-  - Serving (`minilm_hybrid_rrf - bge_serving_auto`): `delta_mean = -0.0515`, 95% CI `[-0.1426, +0.0507]` (`2W / 7L / 13T`) — 95% CI spans zero, identical `1/22` misses, higher `Recall@5` (`0.871` vs `0.780`).
+- Paired `nDCG@10` (`seed_22`):
+  - Full corpus, dense only (`minilm_dense - bge_dense`): `delta_mean = -0.1677`, 95% CI `[-0.3100, -0.0483]` (`0W / 9L / 13T`).
+  - Full corpus, serving (`minilm_hybrid_rrf - bge_serving_auto`): `delta_mean = -0.0515`, 95% CI `[-0.1426, +0.0507]` (`2W / 7L / 13T`) — 95% CI spans zero, identical `1/22` misses, higher `Recall@5` (`0.871` vs `0.780`).
+  - Default visible, serving (`minilm_hybrid_rrf - bge_serving_auto`): `delta_mean = +0.0471`, 95% CI `[-0.0250, +0.1487]` (`2W / 2L / 18T`) — 95% CI spans zero.
 
 ## Decision Implication
 

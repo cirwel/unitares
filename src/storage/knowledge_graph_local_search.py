@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from src import local_embedding_model
-from src.knowledge_graph import DiscoveryNode, normalize_tags
+from src.knowledge_graph import normalize_tags
 from src.logging_utils import get_logger
 from src.mcp_handlers.knowledge.limits import EMBED_DETAILS_WINDOW
 from src.storage.knowledge_graph_postgres import KnowledgeGraphPostgres
@@ -201,6 +201,10 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                 create_tracked_task(self._catch_up(), name="kg_local_search")
 
     # --- searching ------------------------------------------------------------
+
+    def supports_semantic_search(self) -> bool:
+        """True: local search manages its own pure-NumPy runtime."""
+        return True
 
     async def semantic_search(
         self,

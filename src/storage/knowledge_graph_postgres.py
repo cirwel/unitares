@@ -6,7 +6,6 @@ This provides unified storage with the main database and better FTS than AGE.
 """
 
 from datetime import datetime, timedelta, timezone
-import asyncio
 import json
 import logging
 import math
@@ -597,6 +596,12 @@ class KnowledgeGraphPostgres:
 
         blended_results.sort(key=lambda x: x[1], reverse=True)
         return blended_results[:limit]
+
+    def supports_semantic_search(self) -> bool:
+        """True when an embedding runtime is available for this backend."""
+        from src.embeddings import embeddings_available
+
+        return embeddings_available()
 
     async def semantic_search(
         self,

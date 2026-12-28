@@ -136,6 +136,7 @@ DECLARE
     v_props JSONB;
     v_meta JSONB;
     v_disc_id TEXT;
+    v_dst_id TEXT;
     v_archived_at TIMESTAMPTZ;
     v_archive_reason TEXT;
     v_confidence REAL;
@@ -285,13 +286,13 @@ BEGIN
         ) LOOP
             BEGIN
                 v_disc_id := (v_rec.src_props::jsonb) ->> 'id';
-                v_archive_reason := (v_rec.dst_props::jsonb) ->> 'id';
+                v_dst_id := (v_rec.dst_props::jsonb) ->> 'id';
                 v_edge_props := COALESCE(v_rec.edge_props::jsonb, '{}'::jsonb);
             EXCEPTION WHEN OTHERS THEN
                 CONTINUE;
             END;
 
-            IF v_disc_id IS NULL OR v_archive_reason IS NULL OR v_disc_id = v_archive_reason THEN
+            IF v_disc_id IS NULL OR v_dst_id IS NULL OR v_disc_id = v_dst_id THEN
                 CONTINUE;
             END IF;
 
@@ -310,11 +311,11 @@ BEGIN
             END IF;
 
             IF EXISTS (SELECT 1 FROM knowledge.discoveries WHERE id = v_disc_id)
-               AND EXISTS (SELECT 1 FROM knowledge.discoveries WHERE id = v_archive_reason) THEN
+               AND EXISTS (SELECT 1 FROM knowledge.discoveries WHERE id = v_dst_id) THEN
                 INSERT INTO knowledge.discovery_edges (
                     src_id, dst_id, edge_type, response_type, weight, metadata
                 ) VALUES (
-                    v_disc_id, v_archive_reason, 'related', NULL, v_weight, v_edge_meta
+                    v_disc_id, v_dst_id, 'related', NULL, v_weight, v_edge_meta
                 )
                 ON CONFLICT (src_id, dst_id, edge_type) DO UPDATE SET
                     weight = CASE
@@ -325,14 +326,16 @@ BEGIN
                     metadata = COALESCE(knowledge.discovery_edges.metadata, EXCLUDED.metadata);
 
                 UPDATE knowledge.discoveries
-                SET related_to = array_append(COALESCE(related_to, ARRAY[]::text[]), v_archive_reason)
+                SET related_to = array_append(COALESCE(related_to, ARRAY[]::text[]), v_dst_id)
                 WHERE id = v_disc_id
-                  AND NOT (v_archive_reason = ANY(COALESCE(related_to, ARRAY[]::text[])));
+                  AND NOT (v_dst_id = ANY(COALESCE(related_to, ARRAY[]::text[])));
             END IF;
         END LOOP;
     END IF;
 
-    -- 3. Backfill AGE-only RESPONDS_TO edges into knowledge.discovery_edges.
+    -- 3. Backfill AGE-only RESPONDS_TO edges into both knowledge.discovery_edges
+    --    and knowledge.discoveries.response_to_id (when NULL) so SQL response-chain
+    --    traversal and kg_link_counts see imported replies.
     IF to_regclass(format('%I."RESPONDS_TO"', v_graph)) IS NOT NULL THEN
         FOR v_rec IN EXECUTE format(
             $q$
@@ -348,13 +351,13 @@ BEGIN
         ) LOOP
             BEGIN
                 v_disc_id := (v_rec.src_props::jsonb) ->> 'id';
-                v_archive_reason := (v_rec.dst_props::jsonb) ->> 'id';
+                v_dst_id := (v_rec.dst_props::jsonb) ->> 'id';
                 v_edge_props := COALESCE(v_rec.edge_props::jsonb, '{}'::jsonb);
             EXCEPTION WHEN OTHERS THEN
                 CONTINUE;
             END;
 
-            IF v_disc_id IS NULL OR v_archive_reason IS NULL OR v_disc_id = v_archive_reason THEN
+            IF v_disc_id IS NULL OR v_dst_id IS NULL OR v_disc_id = v_dst_id THEN
                 CONTINUE;
             END IF;
 
@@ -367,13 +370,19 @@ BEGIN
             END IF;
 
             IF EXISTS (SELECT 1 FROM knowledge.discoveries WHERE id = v_disc_id)
-               AND EXISTS (SELECT 1 FROM knowledge.discoveries WHERE id = v_archive_reason) THEN
+               AND EXISTS (SELECT 1 FROM knowledge.discoveries WHERE id = v_dst_id) THEN
                 INSERT INTO knowledge.discovery_edges (
                     src_id, dst_id, edge_type, response_type, weight
                 ) VALUES (
-                    v_disc_id, v_archive_reason, 'responds_to', v_resp_type, 1.0
+                    v_disc_id, v_dst_id, 'responds_to', v_resp_type, 1.0
                 )
                 ON CONFLICT (src_id, dst_id, edge_type) DO NOTHING;
+
+                UPDATE knowledge.discoveries
+                SET response_to_id = v_dst_id,
+                    response_type = COALESCE(response_type, v_resp_type)
+                WHERE id = v_disc_id
+                  AND response_to_id IS NULL;
             END IF;
         END LOOP;
     END IF;

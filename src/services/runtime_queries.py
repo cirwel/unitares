@@ -1302,12 +1302,25 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         # The `unitares` command brings its own model (src/local_embedding_model.py).
         from src import local_embedding_model
 
-        own_model = local_embedding_model.local_runtime_selected()
+        own_model = local_embedding_model.local_runtime_active()
         own_model_failed = own_model and local_embedding_model.failed()
         if local_embedding_model.on_private_database() or own_model:
             # Pure-NumPy local runtime overrides external model configuration.
             embedder_requested = False
             configured_embedder = local_embedding_model.MODEL_NAME if own_model else ""
+
+        pgvector_missing = False
+        if backend_name == "postgres" and not own_model and semantic_backend_ok:
+            primary_db_info = checks.get("primary_db", {}).get("info")
+            if isinstance(primary_db_info, dict):
+                missing_exts = primary_db_info.get("missing_extensions")
+                vector_ext_missing = isinstance(missing_exts, (list, tuple)) and "vector" in missing_exts
+                table_missing = primary_db_info.get("pgvector_table_available") is False
+                if vector_ext_missing or table_missing:
+                    semantic_backend_ok = False
+                    pgvector_missing = True
+
+        semantic_search_reachable = embedder_ok and semantic_backend_ok
         if semantic_search_reachable:
             kg_status = "healthy"
         elif own_model_failed:
@@ -1359,6 +1372,11 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         elif not embedder_ok:
             checks["knowledge_graph"]["warning"] = (
                 "Embedder service not loaded — semantic search unavailable."
+            )
+        elif pgvector_missing:
+            checks["knowledge_graph"]["warning"] = (
+                "Embedder is up but pgvector extension or embeddings table is missing; "
+                "set UNITARES_EMBEDDING_RUNTIME=numpy or install pgvector."
             )
         elif not semantic_backend_ok:
             checks["knowledge_graph"]["warning"] = (

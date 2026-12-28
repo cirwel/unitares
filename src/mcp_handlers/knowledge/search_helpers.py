@@ -561,7 +561,11 @@ def _validate_search_backend(state: _KnowledgeSearchState) -> tuple[bool, bool]:
     """Validate a forced mode and return semantic/FTS capability flags."""
     request = state.request
     graph = state.graph
-    has_semantic = hasattr(graph, "semantic_search")
+    supports_semantic_fn = getattr(type(graph), "supports_semantic_search", None)
+    if callable(supports_semantic_fn):
+        has_semantic = bool(supports_semantic_fn(graph))
+    else:
+        has_semantic = hasattr(graph, "semantic_search")
     has_fts = hasattr(graph, "full_text_search")
     backend_label = graph.__class__.__name__
 

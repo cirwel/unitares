@@ -25,7 +25,11 @@ import importlib.util
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from src.local_embedding_model import RUNTIME_ENV, local_runtime_selected, on_private_database
+from src.local_embedding_model import (
+    RUNTIME_ENV,
+    local_runtime_active,
+    on_private_database,
+)
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
@@ -36,19 +40,15 @@ def _embedding_runtime_disabled() -> bool:
     return os.getenv(RUNTIME_ENV, "").strip().lower() == "none"
 
 
-def _use_local_embedding_model() -> bool:
+def _use_local_embedding_model(model_key: str = "minilm") -> bool:
     """True when ``EmbeddingsService`` should delegate to the pure-NumPy model.
 
-    Never routes the legacy AGE backend into ``local_embedding_model`` because
-    only ``KnowledgeGraphLocalSearch`` (under ``postgres``) initializes it.
+    Never routes the legacy AGE backend or explicit non-MiniLM models (such as
+    ``bge-m3``) into the 384d pure-NumPy MiniLM runtime.
     """
     if on_private_database():
         return True
-    if not local_runtime_selected():
-        return False
-    from src.knowledge_graph import selected_backend_name
-
-    return selected_backend_name() != "age"
+    return local_runtime_active() and model_key == "minilm"
 
 
 # Model registry. Add entries here when introducing new embedders.
@@ -97,7 +97,7 @@ else:
 SENTENCE_TRANSFORMERS_AVAILABLE = (
     importlib.util.find_spec("sentence_transformers") is not None
 )
-if not SENTENCE_TRANSFORMERS_AVAILABLE and not on_private_database() and not local_runtime_selected():
+if not SENTENCE_TRANSFORMERS_AVAILABLE and not on_private_database() and not local_runtime_active():
     logger.warning(
         "sentence-transformers not available; semantic search falls back to "
         "Postgres FTS, the Docker quickstart's default. To enable it, add "
@@ -127,11 +127,15 @@ class EmbeddingsService:
         self._model: Optional[SentenceTransformer] = None
         self._load_lock: Optional[asyncio.Lock] = None
 
+    def _uses_local_model(self) -> bool:
+        """True when this service instance delegates to ``src/local_embedding_model``."""
+        return _use_local_embedding_model(self.model_key)
+
     async def _ensure_model(self) -> SentenceTransformer:
         """Lazy load model on first use."""
         if _embedding_runtime_disabled():
             raise RuntimeError("Embeddings runtime disabled (UNITARES_EMBEDDING_RUNTIME=none); model not ready")
-        if _use_local_embedding_model():
+        if self._uses_local_model():
             from src import local_embedding_model
 
             return local_embedding_model.get_model()  # Raises while it is off or loading.
@@ -258,8 +262,14 @@ class EmbeddingsService:
         return await loop.run_in_executor(None, _rank)
 
     def is_available(self) -> bool:
-        """Check if embeddings service is available."""
-        return embeddings_available()
+        """Check if embeddings service is available for this model."""
+        if _embedding_runtime_disabled():
+            return False
+        if self._uses_local_model():
+            from src import local_embedding_model
+
+            return local_embedding_model.local_runtime_selected() and local_embedding_model.ready()
+        return SENTENCE_TRANSFORMERS_AVAILABLE
 
 
 # Global singleton
@@ -288,7 +298,7 @@ def embeddings_available() -> bool:
     the pure-NumPy local model (src/local_embedding_model.py) is loaded."""
     if _embedding_runtime_disabled():
         return False
-    if _use_local_embedding_model():
+    if _use_local_embedding_model(DEFAULT_MODEL_KEY):
         from src import local_embedding_model
 
         return local_embedding_model.local_runtime_selected() and local_embedding_model.ready()

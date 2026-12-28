@@ -177,7 +177,7 @@ class ConceptExtractor:
         from src import local_embedding_model
         from src.embeddings import get_active_table_name
 
-        if local_embedding_model.local_runtime_selected():
+        if local_embedding_model.local_runtime_active():
             table = "core.discovery_embeddings"
             model_filter = local_embedding_model.VECTOR_LABEL
         else:

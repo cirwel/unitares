@@ -142,7 +142,18 @@ async def main():
     # Force the embeddings service to use the chosen model regardless of env.
     svc = EmbeddingsService(model_key=args.model)
     table = svc.table_name
-    print(f"Re-embedding corpus into {table} using {svc.model_name} ({svc.dim}d)")
+    stored_model_name = svc.model_name
+    if svc._uses_local_model():
+        from src import local_embedding_model
+
+        if not local_embedding_model.ready():
+            ok = await local_embedding_model.prepare()
+            if not ok:
+                raise SystemExit(
+                    f"Pure-NumPy local embedding model failed to initialize: {local_embedding_model.state()}"
+                )
+        stored_model_name = local_embedding_model.VECTOR_LABEL
+    print(f"Re-embedding corpus into {table} using {stored_model_name} ({svc.dim}d)")
     if args.dry_run:
         print("DRY RUN — no database writes will be performed.")
 
@@ -182,7 +193,7 @@ async def main():
             continue
 
         pairs = [(chunk[j][0], embeddings[j]) for j in range(len(chunk))]
-        n = await upsert_batch(db, table, svc.model_name, pairs)
+        n = await upsert_batch(db, table, stored_model_name, pairs)
         total += n
         elapsed = time.perf_counter() - t0
         print(f"  upserted {n} ({total}/{len(discoveries)} · {elapsed:.1f}s)")

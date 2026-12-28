@@ -263,7 +263,7 @@ def test_route_failure_is_a_500_without_detail(_local_posture, monkeypatch):
 
 
 def test_route_probe_failure_is_503_without_detail(_local_posture, monkeypatch):
-    monkeypatch.setattr("src.db.get_db", lambda: _DB([], fail_flow=kf.GraphProbeError("secret detail")))
+    monkeypatch.setattr("src.db.get_db", lambda: _DB([], fail_flow=ConnectionError("secret detail")))
     r = _client(("127.0.0.1", 50000)).get("/v1/knowledge/flow")
     assert r.status_code == 503
     body = r.json()

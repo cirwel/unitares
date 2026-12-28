@@ -223,6 +223,7 @@ def test_migration_089_preserves_triggers_and_backfills_edges():
     assert "INSERT INTO knowledge.discovery_edges" in sql
     assert 'RELATED_TO' in sql
     assert 'RESPONDS_TO' in sql
+    assert "SET response_to_id = v_dst_id" in sql
 
 
 def test_embedding_runtime_none_disables_nonembedded_embeddings(monkeypatch):
@@ -243,8 +244,103 @@ def test_age_backend_does_not_route_into_uninitialized_numpy_model(monkeypatch):
     monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "numpy")
     monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", True)
     monkeypatch.setattr(local_embedding_model, "_model", None)
+    assert local_embedding_model.local_runtime_active() is False
     assert embeddings._use_local_embedding_model() is False
     assert embeddings.embeddings_available() is True
+
+
+def test_explicit_bge_m3_service_ignores_numpy_minilm_runtime(monkeypatch):
+    from src import embeddings, local_embedding_model
+
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "numpy")
+    monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", True)
+    svc = embeddings.EmbeddingsService(model_key="bge-m3")
+    assert svc._uses_local_model() is False
+    assert svc.dim == 1024
+    assert svc.table_name == "core.discovery_embeddings_bge_m3"
+    assert svc.is_available() is True
+
+
+def test_postgres_without_embedder_reports_no_semantic_capability(monkeypatch):
+    from types import SimpleNamespace
+
+    from src import embeddings, local_embedding_model
+    from src.mcp_handlers.knowledge.handlers import _select_search_modes
+    from src.mcp_handlers.knowledge.search_helpers import (
+        _SearchParameterError,
+        _validate_search_backend,
+    )
+
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.delenv(local_embedding_model.RUNTIME_ENV, raising=False)
+    monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", False)
+
+    kg = KnowledgeGraphPostgres()
+    assert kg.supports_semantic_search() is False
+
+    forced_state = SimpleNamespace(
+        request=SimpleNamespace(search_mode_requested="semantic", arguments={}, query_term_count=1),
+        graph=kg,
+    )
+    with pytest.raises(_SearchParameterError, match="search_mode=semantic"):
+        _validate_search_backend(forced_state)
+
+    auto_state = SimpleNamespace(
+        request=SimpleNamespace(search_mode_requested="auto", arguments={}, query_term_count=2),
+        graph=kg,
+        hybrid_on=True,
+        use_semantic=False,
+        hybrid_path=False,
+        semantic_skipped_reason=None,
+        hybrid_skipped_reason=None,
+    )
+    has_semantic, has_fts = _validate_search_backend(auto_state)
+    assert has_semantic is False and has_fts is True
+    _select_search_modes(auto_state, has_semantic=has_semantic, has_fts=has_fts)
+    assert auto_state.use_semantic is False
+    assert auto_state.hybrid_path is False
+    assert "UNITARES_EMBEDDING_RUNTIME=numpy" in (auto_state.semantic_skipped_reason or "")
+
+
+@pytest.mark.asyncio
+async def test_health_check_degrades_when_pgvector_missing_on_postgres(monkeypatch):
+    from src import embeddings, local_embedding_model
+    from src.services.runtime_queries import get_health_check_data
+
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.delenv(local_embedding_model.RUNTIME_ENV, raising=False)
+    monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", True)
+
+    mock_db = MagicMock()
+    mock_db.init = AsyncMock()
+    mock_db.health_check = AsyncMock(
+        return_value={
+            "status": "degraded",
+            "missing_extensions": ["vector"],
+            "pgvector_table_available": False,
+        }
+    )
+
+    with (
+        patch("src.db.get_db", return_value=mock_db),
+        patch("src.cache.is_redis_available", return_value=False),
+        patch(
+            "src.services.runtime_queries._probe_lease_plane_boundary",
+            new_callable=AsyncMock,
+            return_value={"status": "unavailable"},
+        ),
+    ):
+        data = await get_health_check_data({"lite": False})
+
+    kg = data["checks"]["knowledge_graph"]
+    assert kg["status"] == "degraded"
+    assert kg["semantic_backend_available"] is False
+    assert kg["semantic_search_reachable"] is False
+    assert "pgvector" in kg["warning"]
 
 
 def test_discovery_node_hydrates_archived_fields():
