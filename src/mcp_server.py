@@ -153,8 +153,10 @@ _static_pkce_verifier: str | None = None
 if _oauth_issuer_url:
     try:
         from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+        from src.cache.redis_client import is_redis_enabled
         from src.oauth_provider import (
             GovernanceOAuthProvider,
+            PostgresOAuthStore,
             RedisOAuthStore,
             static_clients_from_env,
             static_pkce_verifier,
@@ -173,12 +175,15 @@ if _oauth_issuer_url:
             # Lets a confidential connector without PKCE sign in; see
             # StaticClientBasicAuthShim. Derived, never logged or stored.
             _static_pkce_verifier = static_pkce_verifier(_static_clients[0].client_secret)
+        _oauth_fallback_redis = RedisOAuthStore() if is_redis_enabled() else None
         _oauth_provider = GovernanceOAuthProvider(
             secret=_oauth_secret,
             auto_approve=_auto_approve,
             static_clients=_static_clients,
-            # Tokens and DCR clients survive restarts; memory-only if Redis is down.
-            store=RedisOAuthStore(),
+            # Tokens and DCR clients survive restarts in PostgreSQL; migration 090
+            # (core.oauth_state) is a prerequisite before cutover so writes land in
+            # PostgreSQL while legacy Redis keys remain readable until consumed or expired.
+            store=PostgresOAuthStore(fallback_redis=_oauth_fallback_redis),
             connector_registry=ConnectorRegistry(),
         )
         _auth_settings = AuthSettings(
