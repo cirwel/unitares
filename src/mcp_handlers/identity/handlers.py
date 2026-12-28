@@ -1714,7 +1714,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
             _mw_bound_uuid
             and (_proof_origin == "caller_asserted" or _has_header_session)
         )
-        or (_has_header_session and bool(arguments.get("name")))
+        or (_has_header_session and _nonblank(arguments.get("name")))
     )
     # Coerced once, before the S13 default and like handle_identity_v2's
     # resolver call, so a string "false" is treated exactly as False here,
@@ -1737,7 +1737,7 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
                 "defaulting to force_new=true"
             )
             return _identity_no_proof_refusal(
-                name_requested=bool(arguments.get("name"))
+                name_requested=_nonblank(arguments.get("name"))
             )
         force_new = True
         logger.info(

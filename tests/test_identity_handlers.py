@@ -2828,6 +2828,26 @@ class TestHandleOnboardV2:
         mock_db.upsert_agent.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["   ", 1, ["x"]])
+    async def test_strict_blank_or_non_string_name_is_not_a_name(
+        self, patch_onboard_deps, mock_db, mock_redis, name
+    ):
+        """A blank or non-string name is no name: with a session header that
+        has nothing bound it must not count toward proof, and the answer must
+        not claim a label was withheld."""
+        from src.mcp_handlers.identity import handlers
+        from src.mcp_handlers.identity.handlers import handle_identity_adapter
+
+        mock_redis.get.return_value = None
+        mock_db.get_session.return_value = None
+        with patch.object(handlers, "_has_valid_header_session", return_value=True):
+            data = parse_result(await handle_identity_adapter({"name": name}))
+
+        assert data["refused"] is True
+        assert "label_saved" not in data["surface_context"]
+        mock_db.upsert_agent.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_strict_name_only_identity_saves_no_label_and_names_no_neighbour(
         self, patch_onboard_deps, mock_db, mock_redis
     ):
