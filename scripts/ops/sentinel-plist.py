@@ -183,15 +183,17 @@ def _remaining_placeholders(value: Any) -> set[str]:
     return found
 
 
-def _governance_residents(path: Path) -> str:
+def _governance_residents(path: Path) -> str | None:
     try:
         env = _environment(_load_plist(path), path)
     except PlistConfigError:
-        return ""
+        return None
+    if "UNITARES_RESIDENTS" not in env:
+        return None
     value = env.get("UNITARES_RESIDENTS")
     if isinstance(value, str) and not PLACEHOLDER_RE.search(value):
         return value.strip()
-    return ""
+    return None
 
 
 def _existing_optional_values(path: Path) -> dict[str, str]:
@@ -255,7 +257,12 @@ def render_plist(
     if enforced_surface_kinds is None:
         enforced_surface_kinds = existing.get(ENFORCED_KINDS_KEY, "")
 
-    residents = _governance_residents(governance_plist) or existing.get("UNITARES_RESIDENTS", "")
+    gov_residents = _governance_residents(governance_plist)
+    residents = (
+        gov_residents
+        if gov_residents is not None
+        else existing.get("UNITARES_RESIDENTS", "")
+    )
 
     payload = _load_plist(template)
     payload = _replace_placeholders(
