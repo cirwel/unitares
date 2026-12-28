@@ -801,8 +801,14 @@ async def handle_identity_v2(
     identity() tool handler - simplified.
 
     Usage:
-        identity()              -> Returns your UUID and label (lazy, not persisted)
-        identity(name="X")      -> Sets your label to X, returns UUID (persists agent)
+        identity(client_session_id=...)           -> your UUID and label
+        identity(client_session_id=..., name="X") -> sets your label to X
+
+    A call that reaches here without resolving an existing agent creates one,
+    and handle_identity_adapter persists it before answering. Under strict
+    identity the adapter answers a call with no proof signal itself; such a
+    call gets here only when force_new or parent_agent_id asked for the mint.
+    A call that carried a signal resolving to no agent still gets here.
 
     This tool does NOT look up other agents. Use agent(action='get') for that.
     """
@@ -1056,7 +1062,13 @@ async def _try_resume_by_agent_uuid_direct(
     Never creates a ghost — missing/archived UUIDs return explicit errors.
     """
     _direct_uuid = arguments.get("agent_uuid")
-    if not (_direct_uuid and resume):
+    if not _direct_uuid:
+        return None
+    # A named UUID always goes through the ownership check below. The /mcp/
+    # schema fills an omitted `resume` with False, so keying this on `resume`
+    # let identity(agent_uuid=X) skip the check and mint a second agent. Only
+    # an explicit force_new, a request for a different agent, steps past it.
+    if not resume and coerce_bool(arguments.get("force_new"), default=False):
         return None
 
     # Identity Honesty Part C: PATH 0 must prove UUID ownership.
@@ -1516,6 +1528,93 @@ def _has_valid_header_session(signals: Any) -> bool:
     return False
 
 
+def _identity_no_proof_refusal(*, name_requested: bool) -> Sequence[TextContent]:
+    """The strict answer to identity() that proves nothing and asks for no mint.
+
+    Nothing is created and no agent is named: the server cannot tell a process
+    that never started a session from one that dropped its id on this call
+    without naming a binding it only inferred. Recovery leads with the
+    caller's own client_session_id, then the rebind for a process that lost
+    it, and offers the mint only to a process that never called
+    start_session: one that already holds an identity and mints again splits
+    its work across two.
+    """
+    from src.mcp_handlers.identity_bootstrap import (
+        DO_NOT_MINT_A_SECOND_IDENTITY,
+        FRESH_MINT_STEP,
+        REBIND_RETURNS_SESSION_ID,
+        SET_DISPLAY_NAME_CALL,
+        strict_identity_refusal_payload,
+    )
+
+    hint = (
+        "This identity() call carried no proof of which agent is asking, so "
+        "it names no agent and created none. If this process already called "
+        "start_session, repeat with identity(client_session_id=<the id it "
+        "returned>); if it no longer has that id but holds its uuid and "
+        "continuity_token, " + REBIND_RETURNS_SESSION_ID + ". Only a process "
+        "that never called start_session should start one: " + FRESH_MINT_STEP
+    )
+    if name_requested:
+        hint += (
+            " The display name was NOT saved: a name is a label for an agent "
+            "you already are, not a request for a new one. Set it with "
+            + SET_DISPLAY_NAME_CALL + ", or send it with the mint: "
+            "start_session(force_new=true, name='YourName')."
+        )
+    surface_context = {
+        "reason": "identity_call_without_proof",
+        "bound": False,
+        "minted": False,
+    }
+    if name_requested:
+        surface_context["label_saved"] = False
+    return success_response(strict_identity_refusal_payload(
+        "identity",
+        status="identity_required",
+        hint=hint,
+        next_step=(
+            "identity(client_session_id=<the id start_session returned>) to "
+            "read your binding; start_session(force_new=true) only if this "
+            "process never called start_session."
+        ),
+        safe_options=(
+            {
+                "action": "read_own_binding",
+                "call": "identity(client_session_id=<the id start_session returned>)",
+                "when": "This process already called start_session.",
+            },
+            {
+                "action": "rebind",
+                "call": "identity(agent_uuid=..., continuity_token=..., resume=true)",
+                "when": (
+                    "This process lost its client_session_id but still holds "
+                    "its uuid and continuity_token."
+                ),
+            },
+            {
+                "action": "start_fresh",
+                "call": "start_session(force_new=true)",
+                "when": "This process never called start_session on this server.",
+            },
+            {
+                "action": "stay_read_only",
+                "call": "check_working_state() or list_tools()",
+                "when": (
+                    "You only need to read; without your id "
+                    "check_working_state answers unbound."
+                ),
+            },
+        ),
+        do_not=(
+            "Do not repeat identity() without a client_session_id; it will "
+            "be answered the same way.",
+            DO_NOT_MINT_A_SECOND_IDENTITY,
+        ),
+        surface_context=surface_context,
+    ))
+
+
 @mcp_tool("identity", timeout=10.0, requires_identity="pre_onboard")
 async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """
@@ -1531,7 +1630,8 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
 
     Optional: Pass name='...' to set your display name.
     Optional: Pass model_type='...' to create distinct identity per model.
-    Optional: Pass resume=false to force a new identity (with predecessor link).
+    Optional: Pass resume=false to force a new identity (with predecessor link);
+              with agent_uuid it does not skip the ownership check.
     Optional: Pass force_new=true to create new identity with no predecessor link.
     Optional: Pass agent_uuid='...' plus a matching continuity_token to rebind
               a known identity. Bare UUID resume is hijack-shaped under strict
@@ -1569,10 +1669,20 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     from .credential_issuance import is_inferred_session_key
 
     _raw_csid = arguments.get("client_session_id")
+    # An id the transport wrote into the arguments (the REST fingerprint key,
+    # an onboard pin) is not something the caller sent, so it proves nothing
+    # here, as in _s13_freshness_gate. A session the caller named in a header
+    # still counts through the bound-session clause below.
+    try:
+        from ..context import get_csid_transport_injected
+        _csid_transport_injected = bool(get_csid_transport_injected())
+    except Exception:
+        _csid_transport_injected = False
     _usable_csid_proof = bool(
         isinstance(_raw_csid, str)
         and _raw_csid.strip()
         and not is_inferred_session_key(_raw_csid.strip())
+        and not _csid_transport_injected
     )
     _mw_res = arguments.get("_middleware_identity_result")
     _mw_bound_uuid = (
@@ -1601,6 +1711,22 @@ async def handle_identity_adapter(arguments: Dict[str, Any]) -> Sequence[TextCon
     # in the default below and there.
     force_new = coerce_bool(arguments.get("force_new"), default=False)
     if not _has_proof_signal and not force_new:
+        from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
+
+        # Under strict identity a call that proves nothing and asks for no
+        # mint gets an answer, not a new agent: the caller asked who it is,
+        # and creating one would change the answer (and leave a row nobody
+        # holds). A declared parent_agent_id is a mint request, as on onboard
+        # (#2670), so it keeps the default below.
+        if is_strict_identity_required() and not arguments.get("parent_agent_id"):
+            logger.info(
+                "[FRESH_INSTANCE] STRICT_IDENTITY_REQUIRED=true and identity() "
+                "has no caller-proof signal — answering unbound instead of "
+                "defaulting to force_new=true"
+            )
+            return _identity_no_proof_refusal(
+                name_requested=bool(arguments.get("name"))
+            )
         force_new = True
         logger.info(
             "[FRESH_INSTANCE] arg-less identity() with no proof signal — "
@@ -3007,7 +3133,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                 # path is fine — declared lineage or explicit force_new —
                 # but the implicit auto_onboard_no_session mint violates
                 # the ontology's "lineage declared, not auto-minted" rule.
-                # Default off; gated by env flag for staged rollout.
+                # Strict identity is the default (identity_bootstrap).
                 from src.mcp_handlers.identity_bootstrap import is_strict_identity_required
                 if (is_strict_identity_required()
                         and not _parent_agent_id

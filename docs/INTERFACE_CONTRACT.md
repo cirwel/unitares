@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.10.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.11.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1790,3 +1790,32 @@ consult can let a host read a project.
   `project_dir`.
 - **Compatibility:** additive, and off until the operator lists a project. A
   call without `project_dir` is unchanged apart from `reason`.
+
+## 3.11.0 (2026-12-28)
+
+`identity` with no proof signal names no agent under strict identity.
+
+- **Output:** under strict identity (the default) `identity` called with no
+  proof signal and no `force_new` returns `status: identity_required`,
+  `refused: true` and `surface_context` `{reason:
+  identity_call_without_proof, bound: false, minted: false}`. It creates no
+  agent and names none. With `name` it adds `label_saved: false` and saves no
+  name. It used to mint an agent and report on that one.
+- **Proof:** a `client_session_id` the REST route wrote into the call is not a
+  proof signal, so a bare REST `identity` call gets the same answer.
+- **`agent_uuid`:** a named UUID reaches the ownership check when `resume` is
+  omitted or false, unless `force_new=true`. Under
+  `UNITARES_IDENTITY_STRICT=strict` a bare UUID is refused and nothing is
+  minted; under `log` or `off` it resumes that UUID. It used to mint a second
+  agent.
+- **Unchanged:** `force_new=true` and a declared `parent_agent_id` mint on a
+  no-proof call; `STRICT_IDENTITY_REQUIRED=false` keeps the no-proof mint; a
+  caller-sent `client_session_id`, `agent_id` or session header that names no
+  agent still mints.
+- **Descriptions:** `identity` and `onboard` descriptions and the `identity`
+  parameter descriptions say the above. The `identity` input schema digest
+  and the surface digest move; no parameter is added or removed.
+- **Client action:** a client that used a bare `identity()` to register calls
+  `start_session(force_new=true)` (it accepts `name`). A client that reads
+  tool-usage records should expect bare `identity` calls as failures with
+  error type `identity_required`.

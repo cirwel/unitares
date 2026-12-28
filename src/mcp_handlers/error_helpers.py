@@ -45,8 +45,8 @@ RECOVERY_PATTERNS = {
         "action": "Pass the client_session_id start_session returned to this process",
         "related_tools": ["identity", "health_check"],
         "workflow": [
-            # An argument-less identity() mints before it reads, so it cannot
-            # report the binding this process already has.
+            # An argument-less identity() proves nothing, so it cannot report
+            # the binding this process already has.
             "1. Call identity(client_session_id='...') to check your current binding",
             "2. If this process never called start_session, call "
             "start_session(force_new=true) first",

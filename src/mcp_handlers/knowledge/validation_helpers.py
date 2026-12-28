@@ -949,7 +949,7 @@ def _authorize_store_discovery(state: _KnowledgeStoreState) -> None:
             recovery={
                 "action": "Ensure your session is bound to this agent",
                 "related_tools": ["identity"],
-                "workflow": "Pass client_session_id on this call to bind as yourself. identity(client_session_id=...) reports the binding; a bare identity() mints a new agent instead of reading yours.",
+                "workflow": "Pass client_session_id on this call to bind as yourself. identity(client_session_id=...) reports the binding; a bare identity() proves nothing and names no agent.",
             },
         )
     )
@@ -1265,7 +1265,7 @@ def _require_owned_binding(request: _KnowledgeUpdateRequest, agent_id: str) -> N
                     "workflow": (
                         "Pass client_session_id on this call to bind as yourself. "
                         "identity(client_session_id=...) reports the binding; a bare "
-                        "identity() mints a new agent instead of reading yours."
+                        "identity() proves nothing and names no agent."
                     ),
                 },
             )

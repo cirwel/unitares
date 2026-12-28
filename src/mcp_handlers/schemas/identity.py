@@ -8,9 +8,16 @@ class IdentityParams(AgentIdentityMixin):
     """
     Resolve this session's bound agent (pass client_session_id), or set a cosmetic display name.
     """
+    # A call with no proof (client_session_id, continuity_token, agent_uuid)
+    # and no force_new names no agent under strict identity, the default; with
+    # strict identity off it mints one. Kept out of the docstring: the schema
+    # description counts against the progressive tools/list byte ceiling.
     agent_uuid: Optional[str] = Field(
         default=None,
-        description="Resume a known identity by UUID directly. Skips session/name resolution. Returns error if not found."
+        description=(
+            "Rebind to a UUID you own; a bare UUID without continuity_token "
+            "is refused under strict identity. Errors if not found."
+        ),
     )
     name: Optional[str] = Field(
         default=None,
@@ -33,11 +40,11 @@ class IdentityParams(AgentIdentityMixin):
     )
     resume: Union[bool, str, None] = Field(
         default=False,
-        description="Explicitly resume existing identity"
+        description="Explicitly resume existing identity",
     )
     force_new: Union[bool, str, None] = Field(
         default=False,
-        description="Force new identity creation"
+        description="Force new identity creation",
     )
 
     @model_validator(mode='after')

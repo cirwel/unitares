@@ -20,7 +20,7 @@ If a matching cache exists:
 - do not pass `continuity_token` to `process_agent_update`; it is reserved for explicit PATH 0 ownership rebinds
 
 <!-- repo-specific: keep on plugin sync -->
-If current binding is unclear, call `identity(client_session_id=<your client_session_id>)` to inspect the active binding. Never call `identity()` with no arguments: a call carrying no proof argument is gated to a fresh mint, so it reports on a newly created identity instead of yours. Trust the answer only when `identity_assurance.caller_proven` is true.
+If current binding is unclear, call `identity(client_session_id=<your client_session_id>)` to inspect the active binding. Never call `identity()` with no arguments: a call carrying no proof argument names no agent (and with strict identity off it mints a new one), so it cannot report yours. Trust the answer only when `identity_assurance.caller_proven` is true.
 
 If you must rebind to a cached UUID, include a matching live `continuity_token`
 from the same process response: `identity(agent_uuid=<uuid>,
