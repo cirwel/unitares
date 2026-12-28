@@ -24,7 +24,9 @@ A full UNITARES deployment is several bound services. All bind loopback by defau
 | Gateway MCP | `8768` | `/mcp/` | Reduced surface for weak external clients (optional; not started by Compose) |
 | Lease plane | `8788` | `/v1/lease/*`, `/v1/effects`, `/v1/dialectic/*`, `/v1/msg/*` (bearer-auth, fail-closed); open `GET /health` | Elixir/OTP coordination for single-writer surfaces and governed effects |
 | PostgreSQL + AGE | `5432` | `postgresql://…/governance` | Canonical durable store — source of truth for identities, session bindings, onboard pins, identity anchors, OAuth state, cooldowns, findings, dialectic, and check-ins |
-| Redis | `6379` | `redis://…/0` | Optional opt-in acceleration cache (`--profile redis` in Compose, or set `REDIS_URL` / `REDIS_ENABLED=1`); off by default |
+| Redis | `6379` | `redis://…/0` | Optional opt-in acceleration cache (off by default; Compose: set `REDIS_URL=redis://redis:6379/0` in `.env` and start with `docker compose --profile redis up -d` or `COMPOSE_PROFILES=redis`; native/Homebrew: set `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`) |
+
+**Upgrading an existing Compose deployment:** `./scripts/unitares update` automatically runs `scripts/migration/migrate_redis_to_postgres.py` against any pre-existing `redis` container before disabling optional Redis. If you upgrade manually (`git pull && docker compose up -d`), run `scripts/migration/migrate_redis_to_postgres.py` before stopping Redis, or keep Redis attached during the rolling cutover by setting `REDIS_URL=redis://redis:6379/0` in `.env` and running `docker compose --profile redis up -d` until legacy OAuth clients and sessions age out.
 
 Full port map: [`../operations/DEFINITIVE_PORTS.md`](../operations/DEFINITIVE_PORTS.md).
 
@@ -119,7 +121,7 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 | `UNITARES_OAUTH_DYNAMIC_REGISTRATION` | Open dynamic client registration deliberately (`false` by default) |
 | `UNITARES_OAUTH_AUTO_APPROVE` | Approve newly registered dynamic clients during a bounded enrollment window (`false` by default) |
 | `UNITARES_TRUSTED_NETWORKS` | Extra CIDRs whose callers skip REST auth, added to the built-in loopback and private RFC1918 ranges |
-| `REDIS_URL` | Optional Redis URL (setting it opts into the Redis acceleration cache unless `REDIS_ENABLED=0`) |
+| `REDIS_URL` | Optional Redis URL (setting it opts into the Redis acceleration cache unless `REDIS_ENABLED=0`; under Compose use `redis://redis:6379/0` together with `--profile redis` / `COMPOSE_PROFILES=redis`, and natively use `redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`) |
 | `UNITARES_TOOL_ADVERTISEMENT` | `progressive` (default, small initial `tools/list`) or `full` |
 | `UNITARES_HTTP_API_TOKEN` / `UNITARES_OPERATOR_TOKENS` | Dashboard read / operator-write tokens |
 | `UNITARES_HTTP_AGENT_TOKENS` | Per-agent scoped tokens for a remote client on `/v1/tools/call` and `/api/findings`: `<agent_uuid>:sha256:<hex digest>[:<scope1+scope2>]` entries, comma-separated. Omitted scopes default to `checkin` (`process_agent_update`); optional scopes add `outcome` (`outcome_event`), `knowledge_store` (append-only non-permanent single `knowledge(action='store')` with low/medium severity), and `findings` (`POST /api/findings`, stamping server-verified `provenance_verified=true` and `verified_actor_agent_uuid`), with strict argument allowlists on `outcome` and `knowledge_store`. Tool calls require flat top-level arguments with explicit body `client_session_id` (wrapper keys and `X-Session-ID`-only injection are refused), and `findings`-only tokens cannot invoke `/v1/tools/call`. The server stores digests, never tokens; a malformed entry disables all of them ([`src/http_agent_tokens.py`](../../src/http_agent_tokens.py)) |

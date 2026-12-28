@@ -1977,3 +1977,83 @@ cmd_export "$@"
     argv = json.loads(record.read_text())
     assert argv[0] == "/repo/scripts/ops/export_record.py"
     assert argv[1:] == expected
+
+
+def test_migrate_legacy_redis_state_migrates_and_stops_preexisting_redis(tmp_path):
+    """Upgrading a Compose install that still has a legacy redis container and
+    no explicit REDIS_URL in .env must start redis if stopped, run
+    migrate_redis_to_postgres.py, and stop redis afterward."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\n")
+    log = tmp_path / "compose.log"
+
+    script = f'''
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_migrate_legacy_redis_state()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'postgres-age\\n'; return 0 ;;
+        "--profile redis start redis") return 0 ;;
+        run*migrate_redis_to_postgres.py*) echo "Legacy Redis -> PostgreSQL (applied): 3/3 key(s) migrated"; return 0 ;;
+        "--profile redis stop redis") return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED
+_migrate_legacy_redis_state
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "3/3 key(s) migrated" in out.stdout
+    calls = log.read_text().splitlines()
+    assert "--profile redis start redis" in calls
+    assert any("migrate_redis_to_postgres.py" in line and "--redis-url redis://redis:6379/0" in line for line in calls)
+    assert "--profile redis stop redis" in calls
+
+
+def test_migrate_legacy_redis_state_fails_closed_on_migration_error_and_skips_when_opted_in(tmp_path):
+    """Migration failure must return non-zero without stopping redis; explicit
+    REDIS_URL in .env must leave Redis untouched."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\n")
+    log = tmp_path / "compose_fail.log"
+
+    fail_script = f'''
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_migrate_legacy_redis_state()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*) echo "boom" >&2; return 1 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED
+_migrate_legacy_redis_state
+'''
+    fail = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True, timeout=30)
+    assert fail.returncode == 1
+    assert "refusing to orphan existing Redis state" in fail.stderr
+    assert "--profile redis stop redis" not in log.read_text()
+
+    # Explicit REDIS_URL in .env -> skip migration completely (no compose calls).
+    (repo / ".env").write_text("REDIS_URL=redis://redis:6379/0\n")
+    opt_log = tmp_path / "compose_optin.log"
+    opt_script = f'''
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_migrate_legacy_redis_state()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{ printf '%s\\n' "$*" >> "{opt_log}"; return 0; }}
+unset REDIS_URL REDIS_ENABLED
+_migrate_legacy_redis_state
+'''
+    opt = subprocess.run(["bash", "-c", opt_script], capture_output=True, text=True, timeout=30)
+    assert opt.returncode == 0
+    assert not opt_log.exists()

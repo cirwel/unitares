@@ -229,9 +229,24 @@ tool runs:
      ```
 
      Run `bootout` and `bootstrap` as separate commands, not chained on one
-     line. The deletion is targeted (never truncate other database tables or
-     flush Redis, which holds the live session store); pre-registered
-     connectors simply sign in again.
+     line. PostgreSQL holds durable OAuth state (`core.oauth_state`) and live
+     session bindings (`core.session_bindings`), while Redis (when enabled) is
+     an optional acceleration cache and rolling-cutover read-through layer;
+     keep the deletion targeted (never truncate other database tables or flush
+     a shared Redis instance). Pre-registered connectors simply sign in again.
+
+     **Upgrading an existing Compose deployment:** releases before optional
+     Redis stored OAuth tokens, DCR clients, and session bindings in the
+     Compose `redis` service. `./scripts/unitares update` automatically runs
+     `scripts/migration/migrate_redis_to_postgres.py` against any pre-existing
+     `redis` container before disabling Redis. Operators upgrading manually
+     (`git pull && docker compose up -d`) should either run
+     `scripts/migration/migrate_redis_to_postgres.py` before stopping Redis, or
+     keep Redis attached during the rolling cutover by setting
+     `REDIS_URL=redis://redis:6379/0` in `.env` and starting with
+     `docker compose --profile redis up -d` (or `COMPOSE_PROFILES=redis`) until
+     legacy OAuth clients and sessions age out. (On native/Homebrew host
+     installs, set `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`.)
 
    OAuth gates `/mcp` on **every** request by default, which locks out
    local clients that do not speak OAuth. To keep them working, give the

@@ -15,7 +15,8 @@
 #   - postgres-age      Postgres 18 + Apache AGE + pgvector  (internal only)
 #   - lease-plane       Exclusive surface leases + handoffs   (port 8788)
 #   - governance-mcp    UNITARES governance server            (port 8767)
-# Optional opt-in profile (`docker compose --profile redis up`):
+# Optional opt-in profile (set `REDIS_URL=redis://redis:6379/0` in `.env` and run
+# `docker compose --profile redis up -d`, or set `COMPOSE_PROFILES=redis`):
 #   - redis             Optional acceleration cache           (internal only)
 #
 # Published ports bind to 127.0.0.1 only. Postgres and Redis carry a default
@@ -78,9 +79,10 @@ services:
     restart: unless-stopped
 
   redis:
-    # Optional opt-in acceleration cache (`docker compose --profile redis up`).
-    # Durable session bindings, onboard pins, identity anchors, OAuth state,
-    # and provider cooldowns live in PostgreSQL.
+    # Optional opt-in acceleration cache: set `REDIS_URL=redis://redis:6379/0`
+    # in `.env` and start with `docker compose --profile redis up -d` (or set
+    # `COMPOSE_PROFILES=redis`). Durable session bindings, onboard pins,
+    # identity anchors, OAuth state, and provider cooldowns live in PostgreSQL.
     # Redis 8 accepts the existing Redis 7 RDB/AOF data on this named volume.
     # Before the first production rollout, follow the snapshot and restore-drill
     # procedure in docs/operations/cloud-deploy-runbook.md.
@@ -199,11 +201,14 @@ services:
       DB_BACKEND: postgres
       DB_AGE_GRAPH: governance_graph
       UNITARES_TOOL_ADVERTISEMENT: ${UNITARES_TOOL_ADVERTISEMENT:-progressive}
-      # Redis is optional opt-in (--profile redis, e.g. REDIS_URL=redis://redis:6379/0).
-      # Leaving REDIS_ENABLED empty disables Redis by default and lets REDIS_URL-only
-      # opt-in enable it automatically; explicit REDIS_ENABLED=0/1 overrides.
-      # Durable session bindings, onboard pins, identity anchors, OAuth state,
-      # and provider cooldowns live in PostgreSQL.
+      # Redis is optional opt-in under Compose: set REDIS_URL=redis://redis:6379/0
+      # in .env AND start with `docker compose --profile redis up -d` (or set
+      # COMPOSE_PROFILES=redis). Leaving REDIS_ENABLED empty disables Redis by
+      # default and lets REDIS_URL-only opt-in enable it automatically; explicit
+      # REDIS_ENABLED=0/1 overrides (note: REDIS_ENABLED=1 without REDIS_URL
+      # targets localhost:6379, which is for native/Homebrew host installs, not
+      # inside this container). Durable session bindings, onboard pins, identity
+      # anchors, OAuth state, and provider cooldowns live in PostgreSQL.
       REDIS_URL: ${REDIS_URL:-}
       REDIS_ENABLED: ${REDIS_ENABLED:-}
       # PostgreSQL rows stay the canonical KG store; the AGE backend also writes

@@ -904,3 +904,51 @@ async def test_forget_unpersisted_identity_deletes_pg_binding(monkeypatch, redis
     assert fake_db.delete_session_binding.await_count >= 1
     assert f"session:{sk}" not in redis_store
     _fallback_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_shadow_pin_observe_preserves_contextvars_across_asyncio_wait_for(monkeypatch):
+    """Codex #2: ContextVar mutations inside asyncio.wait_for run in a copied
+    Context on a child Task and are discarded on return. _shadow_pin_observe
+    must apply set_shadow_pin_observation in the calling task after wait_for."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from src.mcp_handlers.context import (
+        SessionSignals,
+        get_shadow_pin_observation,
+        set_shadow_pin_observation,
+    )
+    from src.mcp_handlers.identity import session as session_mod
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+
+    csid = "agent-ctxvar-123456"
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=1700)
+
+    async def _slow_pg_lookup(fp, *, refresh_ttl=False):
+        # Yield to ensure asyncio.wait_for executes inside its child Task
+        # with a copied contextvars.Context.
+        await asyncio.sleep(0)
+        return {
+            "agent_uuid": str(uuid.uuid4()),
+            "client_session_id": csid,
+            "expires_at": expires_at,
+        }
+
+    fake_db = MagicMock()
+    fake_db.lookup_onboard_pin_record_pg = _slow_pg_lookup
+
+    set_shadow_pin_observation(present=None, match=None, age_seconds=None)
+    signals = SessionSignals(
+        ip_ua_fingerprint="127.0.0.1:ctxvar12",
+        user_agent="test-ctxvar/1",
+    )
+    with patch("src.db.get_db", return_value=fake_db):
+        await session_mod._shadow_pin_observe(signals, {}, csid)
+
+    obs = get_shadow_pin_observation()
+    assert obs["pin_entry_present"] is True
+    assert obs["pin_fingerprint_match"] is True
+    assert isinstance(obs["pin_entry_age_seconds"], int)
+    assert obs["pin_entry_age_seconds"] >= 0

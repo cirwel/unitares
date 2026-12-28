@@ -11,8 +11,10 @@ The canonical Unitares database is whatever instance `DB_POSTGRES_URL` points to
 - PostgreSQL is the sole durable database backend (including session bindings,
   onboard pins, identity anchors, OAuth state, and provider cooldowns)
 - Apache AGE lives inside PostgreSQL for graph data
-- Redis is an optional opt-in acceleration cache (off by default unless
-  `REDIS_URL` or `REDIS_ENABLED=1` is configured).
+- Redis is an optional opt-in acceleration cache (off by default; Compose: set
+  `REDIS_URL=redis://redis:6379/0` in `.env` and start with
+  `docker compose --profile redis up -d` or `COMPOSE_PROFILES=redis`;
+  native/Homebrew: set `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`).
 - `data/audit_log.jsonl` is the append-only local audit record. Each entry is
   also written to PostgreSQL `audit.events` for indexed queries, but that write
   is best-effort (fire-and-forget, a failure is logged and not retried), so an
@@ -36,7 +38,7 @@ Stores the durable system of record:
 
 ### Redis (optional opt-in)
 
-Off unless `REDIS_URL` or `REDIS_ENABLED=1` is configured (`--profile redis` in Compose):
+Off unless configured (Compose: `REDIS_URL=redis://redis:6379/0` + `docker compose --profile redis up -d` / `COMPOSE_PROFILES=redis`; native/Homebrew: `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`):
 
 - optional session/metadata acceleration cache (`session:*`, `agent_meta:*`)
 - transitional read-through for pre-cutover Redis keys during rolling upgrades

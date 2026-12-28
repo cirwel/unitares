@@ -1430,6 +1430,57 @@ _rollback_code() {
     _backup_hint
 }
 
+_migrate_legacy_redis_state() {
+    # One-shot cutover for Compose deployments upgrading from releases where
+    # docker-compose.yml hardcoded REDIS_URL=redis://redis:6379/0: if a
+    # pre-existing redis container exists and the operator has not explicitly
+    # opted into keeping Redis attached via .env/environment, import its live
+    # OAuth/DCR/session/pin/anchor keys into PostgreSQL (ON CONFLICT DO NOTHING)
+    # before bringing up the lean stack without Redis. Fails closed on error so
+    # legacy state is never silently orphaned.
+    local root redis_url redis_enabled script
+    root="$(_repo_root)"
+    script="$root/scripts/migration/migrate_redis_to_postgres.py"
+    [ -f "$script" ] || return 0
+
+    redis_url="$(_env_value REDIS_URL "")"
+    redis_enabled="$(printf '%s' "$(_env_value REDIS_ENABLED "")" | tr '[:upper:]' '[:lower:]')"
+    case "$redis_enabled" in
+        1|true|yes|on) return 0 ;;
+    esac
+    if [ -n "$redis_url" ]; then
+        return 0
+    fi
+    if ! _compose --profile redis ps -a --services 2>/dev/null | grep -qx "redis"; then
+        return 0
+    fi
+
+    echo "… Migrating legacy Redis state into PostgreSQL"
+    if ! _compose --profile redis ps --status running --services 2>/dev/null | grep -qx "redis"; then
+        if ! _compose --profile redis start redis >/dev/null 2>&1; then
+            echo "error: could not start the legacy redis container to migrate its state into PostgreSQL." >&2
+            echo "       Keep Redis attached with REDIS_URL=redis://redis:6379/0 and 'docker compose --profile redis up -d', or inspect 'unitares logs redis'." >&2
+            return 1
+        fi
+    fi
+
+    local output rc=0
+    output=$(_compose run --rm --no-deps -T \
+        -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
+        governance-mcp python /tmp/migrate_redis_to_postgres.py \
+        --redis-url redis://redis:6379/0 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf '%s\n' "$output" >&2
+        echo "error: legacy Redis-to-PostgreSQL migration failed; refusing to orphan existing Redis state." >&2
+        return 1
+    fi
+    if [ -n "$output" ]; then
+        printf '  %s\n' "$output"
+    fi
+    _compose --profile redis stop redis >/dev/null 2>&1 || :
+    return 0
+}
+
 cmd_update() {
     local check_only=0 target="" assume_yes=0 reexeced=0 from_label="" from_sha="" reexec_target_sha=""
     if _has_homebrew_option "$@" || _is_homebrew_package; then
@@ -1537,7 +1588,7 @@ cmd_update() {
     if [ "$current_sha" = "$target_sha" ]; then
         if [ "$reexeced" = "1" ] && [ -n "$from_sha" ] && [ "$from_sha" != "$target_sha" ]; then
             local prev_label="${from_label:-$from_sha}"
-            if ! _migrate_quiesced "$target"; then
+            if ! _migrate_quiesced "$target" || ! _migrate_legacy_redis_state; then
                 echo "error: migrations did not complete for $target." >&2
                 _rollback_code "$root" "$prev_label" "$from_sha" "$target"
                 return 1
@@ -1550,7 +1601,7 @@ cmd_update() {
         echo "✓ Already on $target."
         _confirm "Apply any pending migrations, then rebuild and restart the stack on $target?"
         case $? in 0) ;; 2) return 1 ;; *) echo "Nothing changed."; return 0 ;; esac
-        if ! _migrate_quiesced "$target"; then
+        if ! _migrate_quiesced "$target" || ! _migrate_legacy_redis_state; then
             _recover_same_target_migration_failure "$target"
             return 1
         fi
@@ -1608,7 +1659,7 @@ cmd_update() {
 
     local rollback_label="${from_label:-$current}"
     local rollback_sha="${from_sha:-$current_sha}"
-    if ! _migrate_quiesced "$target"; then
+    if ! _migrate_quiesced "$target" || ! _migrate_legacy_redis_state; then
         echo "error: migrations did not complete for $target." >&2
         _rollback_code "$root" "$rollback_label" "$rollback_sha" "$target"
         return 1

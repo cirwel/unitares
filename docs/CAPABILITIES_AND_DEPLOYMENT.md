@@ -48,7 +48,7 @@ not target authorization.
 
 | Profile | Supplied services | What the operator supplies or verifies |
 |---|---|---|
-| Local single-operator Compose | PostgreSQL with AGE/pgvector, lease plane, HTTP/MCP server (optional Redis via `--profile redis`) | Client integration, inference providers, and participating reviewers. Use the verified release in the [quickstart](../README.md#install). |
+| Local single-operator Compose | PostgreSQL with AGE/pgvector, lease plane, HTTP/MCP server (optional Redis via `REDIS_URL=redis://redis:6379/0` + `--profile redis`) | Client integration, inference providers, and participating reviewers. Use the verified release in the [quickstart](../README.md#install). |
 | Private provider-hosted Glama bundle | Private PostgreSQL with AGE/pgvector, Redis, lease plane and HTTP runtime behind stdio; persistent `/data` | Glama runs the compute and stores the volume; the operator controls account configuration and credentials. Persistence, resource limits, and deployment validation must be verified. No model, automated reviewer fleet, or resident fleet is bundled. See [Glama installation](deployment/glama.md). |
 | Client connected to an existing server | MCP/HTTP access to the operator's deployment | Server provisioning, available integrations, access policy, and lifecycle hooks are the operator's responsibility. |
 | Bare process / incomplete dependencies | May initialize MCP and advertise tools | Unsupported for durable use: storage-backed calls need PostgreSQL. |

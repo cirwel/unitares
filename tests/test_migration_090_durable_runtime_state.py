@@ -417,3 +417,92 @@ async def test_live_pg_cleanup_expired_sessions_reaps_and_handles_missing_tables
                 "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
                 [bind_exp, bind_live, bind_perm],
             )
+
+
+@pytest.mark.asyncio
+async def test_postgres_oauth_store_delete_fails_closed_when_stale_redis_copy_survives():
+    """Opus #3: If set() fails to clear a legacy Redis copy, a subsequent
+    delete() whose legacy Redis delete also fails must return False instead of
+    reporting success while the stale Redis key can resurrect on next get()."""
+    from src.oauth_provider import OAuthStateStore, PostgresOAuthStore
+
+    class _FlakyRedisStore(OAuthStateStore):
+        def __init__(self):
+            self.data: dict[str, str] = {}
+            self.fail_delete = False
+
+        async def get(self, key: str) -> str | None:
+            return self.data.get(key)
+
+        async def set(self, key: str, value: str, ttl: int) -> bool:
+            self.data[key] = value
+            return True
+
+        async def delete(self, *keys: str) -> bool:
+            if self.fail_delete:
+                return False
+            for k in keys:
+                self.data.pop(k, None)
+            return True
+
+    pg_rows: dict[str, str] = {}
+
+    class _FakeConn:
+        async def execute(self, sql, *args, timeout=None):
+            pg_rows[args[0]] = args[1]
+            return "INSERT 0 1"
+
+        async def fetchval(self, sql, *args, timeout=None):
+            return pg_rows.get(args[0])
+
+        async def fetch(self, sql, *args, timeout=None):
+            deleted = []
+            for k in args[0]:
+                if k in pg_rows:
+                    pg_rows.pop(k)
+                    deleted.append({"key": k})
+            return deleted
+
+    class _FakeDB:
+        @asynccontextmanager
+        async def acquire(self, timeout=None):
+            yield _FakeConn()
+
+    fallback = _FlakyRedisStore()
+    fallback.data["refresh:tok1"] = '{"old":"redis"}'
+    store = PostgresOAuthStore(fallback_redis=fallback)
+    store._db = lambda: _FakeDB()
+
+    # 1. set() writes PG while legacy Redis cleanup fails -> key tracked as stale.
+    fallback.fail_delete = True
+    assert await store.set("refresh:tok1", '{"new":"pg"}', 300) is True
+    assert "refresh:tok1" in store._stale_redis_keys
+
+    # 2. delete() removes PG row, but legacy Redis delete STILL fails -> must
+    #    return False (fail closed) because the stale Redis copy can resurrect!
+    assert await store.delete("refresh:tok1") is False
+    assert await store.get("refresh:tok1") == '{"old":"redis"}'
+
+    # 3. Once legacy Redis recovers and delete() succeeds, stale marker clears.
+    fallback.fail_delete = False
+    assert await store.delete("refresh:tok1") is True
+    assert "refresh:tok1" not in store._stale_redis_keys
+    assert await store.get("refresh:tok1") is None
+
+    # 4. Clean post-cutover key (never in Redis) still deletes with True even if
+    #    legacy Redis later fails.
+    assert await store.set("refresh:tok2", '{"clean":"pg"}', 300) is True
+    assert "refresh:tok2" not in store._stale_redis_keys
+    fallback.fail_delete = True
+    assert await store.delete("refresh:tok2") is True
+
+    # 5. Legacy key read via get() read-through before a complete Redis outage
+    #    stays tracked in _stale_redis_keys across set(), so delete() still fails
+    #    closed while Redis is unreachable.
+    fallback.fail_delete = False
+    fallback.data["refresh:tok3"] = '{"legacy":"redis"}'
+    assert await store.get("refresh:tok3") == '{"legacy":"redis"}'
+    assert "refresh:tok3" in store._stale_redis_keys
+    fallback.fail_delete = True
+    assert await store.set("refresh:tok3", '{"updated":"pg"}', 300) is True
+    assert await store.delete("refresh:tok3") is False

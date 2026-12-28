@@ -1058,14 +1058,20 @@ async def _shadow_pin_observe(
     )
     if not candidates:
         return
+    from ..context import set_shadow_pin_observation
+
     if _session_pg_apply_enabled():
         pg_ok = True
         try:
-            pg_hit = await asyncio.wait_for(
+            pg_obs = await asyncio.wait_for(
                 _shadow_pin_observe_pg(candidates, resolved_key),
                 timeout=_PIN_PG_TIMEOUT,
             )
-            if pg_hit:
+            if pg_obs is not None:
+                present, match, age = pg_obs
+                set_shadow_pin_observation(
+                    present=present, match=match, age_seconds=age
+                )
                 return
         except asyncio.TimeoutError:
             pg_ok = False
@@ -1076,17 +1082,21 @@ async def _shadow_pin_observe(
         if not pg_ok:
             return
         if not _session_redis_enabled():
-            from ..context import set_shadow_pin_observation
             set_shadow_pin_observation(present=False, match=False, age_seconds=None)
             return
 
     if not _session_redis_enabled():
         return
     try:
-        await asyncio.wait_for(
+        redis_obs = await asyncio.wait_for(
             _shadow_pin_observe_inner(candidates, resolved_key),
             timeout=_PIN_REDIS_TIMEOUT,
         )
+        if redis_obs is not None:
+            present, match, age = redis_obs
+            set_shadow_pin_observation(
+                present=present, match=match, age_seconds=age
+            )
     except asyncio.TimeoutError:
         logger.debug("[SHADOW_PIN] observation lookup timed out")
     except Exception as e:  # noqa: BLE001 — best-effort observation
@@ -1096,15 +1106,18 @@ async def _shadow_pin_observe(
 async def _shadow_pin_observe_pg(
     candidates: list,
     resolved_key: str,
-) -> bool:
-    """Probe core.onboard_pins for shadow observation. Returns True on hit."""
+) -> Optional[tuple[bool, bool, Optional[int]]]:
+    """Probe core.onboard_pins for shadow observation.
+
+    Returns ``(present, match, age_seconds)`` on hit, else ``None``. ContextVar
+    writes happen in the caller (outside ``asyncio.wait_for``'s child Task).
+    """
     from src.db import get_db
-    from ..context import set_shadow_pin_observation
 
     db = get_db()
     lookup_fn = getattr(db, "lookup_onboard_pin_record_pg", None)
     if not callable(lookup_fn):
-        return False
+        return None
     for fp in candidates:
         res = lookup_fn(fp, refresh_ttl=False)
         rec = await res if inspect.isawaitable(res) else res
@@ -1122,26 +1135,26 @@ async def _shadow_pin_observe_pg(
             ttl_remaining = int((expires_at - now_dt).total_seconds())
             if ttl_remaining > 0:
                 age = max(0, _PIN_TTL - ttl_remaining)
-        set_shadow_pin_observation(
-            present=True,
-            match=(pinned_session_id == resolved_key),
-            age_seconds=age,
-        )
-        return True
-    return False
+        return (True, pinned_session_id == resolved_key, age)
+    return None
 
 
 async def _shadow_pin_observe_inner(
     candidates: list,
     resolved_key: str,
-) -> None:
+) -> Optional[tuple[bool, bool, Optional[int]]]:
+    """Probe legacy Redis onboard pins for shadow observation.
+
+    Returns ``(present, match, age_seconds)`` (or ``None`` when Redis is
+    unavailable). ContextVar writes happen in the caller outside
+    ``asyncio.wait_for``.
+    """
     from src.cache.redis_client import get_redis
-    from ..context import set_shadow_pin_observation
     import json as _json
 
     raw = await get_redis()
     if not raw:
-        return
+        return None
     for fp in candidates:
         pin_key = f"recent_onboard:{fp}"
         pin_data = await raw.get(pin_key)
@@ -1156,13 +1169,8 @@ async def _shadow_pin_observe_inner(
         age: Optional[int] = None
         if isinstance(ttl_remaining, int) and ttl_remaining > 0:
             age = max(0, _PIN_TTL - ttl_remaining)
-        set_shadow_pin_observation(
-            present=True,
-            match=(pinned_session_id == resolved_key),
-            age_seconds=age,
-        )
-        return
-    set_shadow_pin_observation(present=False, match=False, age_seconds=None)
+        return (True, pinned_session_id == resolved_key, age)
+    return (False, False, None)
 
 
 async def _derive_session_key_impl(

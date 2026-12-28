@@ -199,17 +199,26 @@ class PostgresOAuthStore(OAuthStateStore):
       PostgreSQL first and reads from ``fallback_redis`` only when PostgreSQL
       was reachable and returned ``None`` (never on PostgreSQL errors or
       timeouts, so an unreachable PostgreSQL revocation marker cannot be
-      bypassed), without writing back to PostgreSQL.
+      bypassed), without writing back to PostgreSQL. Any key observed in
+      ``fallback_redis`` is recorded in ``_stale_redis_keys`` until a
+      subsequent legacy Redis delete succeeds.
     - ``set()`` writes to PostgreSQL and best-effort clears any stale legacy
       Redis copy once the PostgreSQL write lands (logging a warning if the
-      legacy cleanup fails).
+      legacy cleanup fails). If legacy Redis cleanup fails, any key already
+      known to exist in ``fallback_redis`` (or still readable there) remains
+      tracked in ``_stale_redis_keys``; brand-new post-cutover keys created
+      while Redis is unreachable are not falsely marked stale so Redis outages
+      do not stall post-cutover token rotation.
     - ``delete()`` deletes from PostgreSQL with ``RETURNING key`` and also
       attempts ``fallback_redis.delete()``. If every requested key was present
-      and deleted in PostgreSQL (post-cutover keys), a legacy Redis outage does
-      not fail ``delete()``; if any requested key was absent from PostgreSQL
-      (possibly a pre-cutover legacy Redis-only key), both deletes must succeed
-      so a failed legacy Redis delete keeps the provider's consumed-refresh
-      guard active.
+      and deleted in PostgreSQL AND none is tracked in ``_stale_redis_keys``
+      (clean post-cutover keys), a legacy Redis outage does not fail
+      ``delete()``; if any requested key was absent from PostgreSQL (possibly a
+      pre-cutover legacy Redis-only key) or is tracked in ``_stale_redis_keys``
+      (a known surviving stale Redis copy that could resurrect on the next
+      ``get()``), both deletes must succeed so the provider's consumed-refresh
+      guard stays fail-closed. Disabling Redis after cutover removes
+      ``fallback_redis`` entirely.
     """
 
     def __init__(
@@ -219,6 +228,7 @@ class PostgresOAuthStore(OAuthStateStore):
     ):
         self._timeout = timeout
         self._fallback_redis = fallback_redis
+        self._stale_redis_keys: set[str] = set()
 
     def _db(self):
         from src.db import get_db
@@ -280,7 +290,10 @@ class PostgresOAuthStore(OAuthStateStore):
             return None
 
         try:
-            return await self._fallback_redis.get(key)
+            legacy_val = await self._fallback_redis.get(key)
+            if legacy_val is not None:
+                self._stale_redis_keys.add(key)
+            return legacy_val
         except Exception as exc:
             logger.warning("OAuth fallback Redis read failed (%s)", type(exc).__name__)
             return None
@@ -290,11 +303,24 @@ class PostgresOAuthStore(OAuthStateStore):
             return True
         ok = await self._set_pg(key, value, ttl)
         if ok and self._fallback_redis is not None:
+            cleanup_ok = False
             try:
-                if not await self._fallback_redis.delete(key):
+                cleanup_ok = bool(await self._fallback_redis.delete(key))
+                if not cleanup_ok:
                     logger.warning("OAuth fallback Redis cleanup after write returned False")
             except Exception as exc:
                 logger.warning("OAuth fallback Redis cleanup after write failed (%s)", type(exc).__name__)
+            if cleanup_ok:
+                self._stale_redis_keys.discard(key)
+            elif key not in self._stale_redis_keys:
+                # If legacy Redis is still readable and holds a copy of `key`
+                # (e.g. delete failed due to readonly/ACL), mark it stale so a
+                # subsequent delete() fails closed instead of letting it resurrect.
+                try:
+                    if await self._fallback_redis.get(key) is not None:
+                        self._stale_redis_keys.add(key)
+                except Exception:
+                    pass
         return ok
 
     async def delete(self, *keys: str) -> bool:
@@ -318,21 +344,26 @@ class PostgresOAuthStore(OAuthStateStore):
             logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
 
         missing_from_pg = [k for k in unique_keys if k not in pg_deleted]
+        stale_in_redis = [k for k in unique_keys if k in self._stale_redis_keys]
+        needs_redis_delete = bool(missing_from_pg or stale_in_redis)
         redis_ok = True
         if self._fallback_redis is not None:
             try:
                 redis_ok = bool(await self._fallback_redis.delete(*unique_keys))
             except Exception as exc:
                 redis_ok = False
-                if missing_from_pg:
+                if needs_redis_delete:
                     logger.warning("OAuth fallback Redis delete failed (%s)", type(exc).__name__)
                 else:
                     logger.debug("OAuth fallback Redis cleanup failed (%s)", type(exc).__name__)
             else:
-                if not redis_ok and not missing_from_pg:
+                if redis_ok:
+                    for k in unique_keys:
+                        self._stale_redis_keys.discard(k)
+                elif not needs_redis_delete:
                     logger.debug("OAuth fallback Redis cleanup returned False for PostgreSQL-owned keys")
 
-        if not missing_from_pg:
+        if not needs_redis_delete:
             return pg_ok
         return pg_ok and redis_ok
 

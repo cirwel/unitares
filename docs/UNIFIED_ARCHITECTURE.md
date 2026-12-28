@@ -120,7 +120,7 @@ LAN/tunnel exposure is opt-in via env vars (see [`integration/MCP_CLIENTS.md`](i
 | Agent orchestrator | `8789` | — | BEAM orchestrator used for dialectic reviewer dispatch (`src/mcp_handlers/dialectic/orchestrator_dispatch.py`) |
 | Dialectic-live | `8790` | — | Phoenix/LiveView view of dialectic sessions |
 | PostgreSQL + AGE | `5432` | `postgresql://…/governance` | Single source of truth (PG17 on the Homebrew deployment; the Docker image is PG18) |
-| Redis | `6379` | `redis://…/0` | Optional opt-in acceleration cache (`--profile redis` in Compose, or set `REDIS_URL`/`REDIS_ENABLED=1`). PostgreSQL is the primary durable store for identities, session bindings (`core.session_bindings`), onboard pins (`core.onboard_pins`), identity anchors (`core.identity_anchors`), OAuth state (`core.oauth_state`), and provider cooldowns (`core.provider_cooldowns`). |
+| Redis | `6379` | `redis://…/0` | Optional opt-in acceleration cache (Compose: set `REDIS_URL=redis://redis:6379/0` in `.env` and start with `docker compose --profile redis up -d` or `COMPOSE_PROFILES=redis`; native/Homebrew: set `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`). PostgreSQL is the primary durable store for identities, session bindings (`core.session_bindings`), onboard pins (`core.onboard_pins`), identity anchors (`core.identity_anchors`), OAuth state (`core.oauth_state`), and provider cooldowns (`core.provider_cooldowns`). |
 
 The authoritative port registry is [`operations/DEFINITIVE_PORTS.md`](operations/DEFINITIVE_PORTS.md). Setting `UNITARES_UDS_SOCKET` adds an optional kernel-attested Unix-socket listener for residents (`src/uds_listener.py`). The [interface contract](INTERFACE_CONTRACT.md) defines the transport-neutral capability names.
 
@@ -316,7 +316,9 @@ bearer-gated, fail-closed.
 +------------------------------+
 ```
 
-**Ownership is simple:** PostgreSQL+AGE is the single durable source of truth for all governance, identity, session-binding, onboard-pin, identity-anchor, OAuth, and cooldown state. Redis is an optional opt-in acceleration cache (enabled when `REDIS_URL` or `REDIS_ENABLED=1` is explicitly set, or via `docker compose --profile redis`).
+**Ownership is simple:** PostgreSQL+AGE is the single durable source of truth for all governance, identity, session-binding, onboard-pin, identity-anchor, OAuth, and cooldown state. Redis is an optional opt-in acceleration cache: under Docker Compose, set `REDIS_URL=redis://redis:6379/0` in `.env` **and** start with `docker compose --profile redis up -d` (or `COMPOSE_PROFILES=redis`); on native/Homebrew host installs, set `REDIS_URL=redis://127.0.0.1:6379/0` (or `REDIS_ENABLED=1`).
+
+**Upgrading an existing Compose deployment:** `./scripts/unitares update` automatically runs `scripts/migration/migrate_redis_to_postgres.py` against any pre-existing `redis` container before disabling optional Redis. Manual upgraders (`git pull && docker compose up -d`) should either run `scripts/migration/migrate_redis_to_postgres.py` before stopping Redis, or keep Redis attached during rolling cutover (`REDIS_URL=redis://redis:6379/0` in `.env` + `docker compose --profile redis up -d`) until legacy OAuth clients and sessions age out.
 
 ### asyncpg, Redis and the anyio scheduler
 
