@@ -1,19 +1,15 @@
 """
 Concept Extraction — Option D (Tags Seed, Embeddings Refine)
 
-Reads Tag→Discovery relationships from AGE, fetches embeddings from the
-active embedding table (``src.embeddings.get_active_table_name``), and produces Concept nodes by:
+Reads Tag→Discovery relationships from canonical SQL ``knowledge.discoveries``,
+fetches embeddings from the active embedding table
+(``src.embeddings.get_active_table_name``), and produces Concept rows in
+canonical PostgreSQL tables (``knowledge.concepts``,
+``knowledge.discovery_concepts``, ``knowledge.concept_relations``) by:
   1. Merging similar tags (co-occurrence + embedding cosine > threshold)
   2. Splitting broad tags into sub-Concepts (agglomerative clustering)
-  3. Writing Concept vertices and ABOUT/RELATES_TO edges to AGE
-  4. Deleting Concept vertices that this run did not produce
-
-A concept id is a hash of its tag group, so a cluster that gains or loses one
-tag gets a new id on the next run. Step 4 removes the vertices of earlier
-groupings; without it every regrouping left the old vertex and all of its
-edges behind. It does not remove edges of a concept that keeps its id: an
-ABOUT edge to a discovery that has left the tag group, or a RELATES_TO edge
-between two concepts that no longer share a discovery, stays.
+  3. Upserting Concept rows, syncing discovery_concepts, and upserting concept_relations
+  4. Deleting Concept rows that this run did not produce (cascading edges)
 """
 
 from __future__ import annotations
@@ -26,14 +22,6 @@ from typing import Any, Dict, List, Set
 import numpy as np
 
 from src.db import get_db
-from src.db.age_queries import (
-    create_about_edge,
-    create_concept_node,
-    create_concept_relates_to_edge,
-    query_delete_concept,
-    query_concept_ids,
-    query_tags_with_discoveries,
-)
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
@@ -161,17 +149,16 @@ class ConceptExtractor:
         return tag_embeddings, self._build_concepts(split_clusters, tag_discoveries)
 
     async def _fetch_tags_with_discoveries(self) -> Dict[str, List[str]]:
-        """Phase 1: Get {tag_name: [discovery_id, ...]} from AGE."""
+        """Phase 1: Get {tag_name: [discovery_id, ...]} from canonical SQL."""
         db = get_db()
-        q, p = query_tags_with_discoveries()
-        rows = await db.graph_query(q, p)
+        rows = await db.kg_tags_with_discoveries()
 
         tag_map: Dict[str, List[str]] = defaultdict(list)
         for row in rows:
-            tag_name = row.get("tag_name")
-            discovery_id = row.get("discovery_id")
+            tag_name = row.get("tag_name") if isinstance(row, dict) else row["tag_name"]
+            discovery_id = row.get("discovery_id") if isinstance(row, dict) else row["discovery_id"]
             if tag_name and discovery_id:
-                tag_map[tag_name].append(discovery_id)
+                tag_map[str(tag_name)].append(str(discovery_id))
 
         # Filter: only tags with enough discoveries
         return {
@@ -183,12 +170,19 @@ class ConceptExtractor:
     async def _fetch_embeddings(
         self, discovery_ids: Set[str]
     ) -> Dict[str, np.ndarray]:
-        """Fetch embeddings from the active pgvector table."""
+        """Fetch embeddings from the active embedding table (vector or real[])."""
         if not discovery_ids:
             return {}
 
+        from src import local_embedding_model
         from src.embeddings import get_active_table_name
-        table = get_active_table_name()
+
+        if local_embedding_model.local_runtime_selected():
+            table = "core.discovery_embeddings"
+            model_filter = local_embedding_model.VECTOR_LABEL
+        else:
+            table = get_active_table_name()
+            model_filter = None
 
         db = get_db()
         result: Dict[str, np.ndarray] = {}
@@ -199,16 +193,29 @@ class ConceptExtractor:
             chunk = id_list[i : i + 500]
             placeholders = ", ".join(f"${j + 1}" for j in range(len(chunk)))
             async with db.acquire() as conn:
-                rows = await conn.fetch(
-                    f"SELECT discovery_id, embedding::text FROM {table} "
-                    f"WHERE discovery_id IN ({placeholders})",
-                    *chunk,
-                )
+                if model_filter:
+                    rows = await conn.fetch(
+                        f"SELECT discovery_id, embedding FROM {table} "
+                        f"WHERE discovery_id IN ({placeholders}) AND model_name = ${len(chunk) + 1}",
+                        *chunk,
+                        model_filter,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        f"SELECT discovery_id, embedding FROM {table} "
+                        f"WHERE discovery_id IN ({placeholders})",
+                        *chunk,
+                    )
             for row in rows:
-                vec_str = row["embedding"]
-                # Parse pgvector text format: "[0.1,0.2,...]"
-                vec = np.fromstring(vec_str.strip("[]"), sep=",", dtype=np.float32)
-                result[row["discovery_id"]] = vec
+                emb = row["embedding"]
+                if emb is None:
+                    continue
+                if isinstance(emb, str):
+                    vec = np.fromstring(emb.strip("[]"), sep=",", dtype=np.float32)
+                else:
+                    vec = np.asarray(emb, dtype=np.float32)
+                if vec.size > 0:
+                    result[row["discovery_id"]] = vec
 
         return result
 
@@ -411,12 +418,11 @@ class ConceptExtractor:
         concepts: List[Dict[str, Any]],
         written: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Phase 8: Delete Concept vertices this run did not produce.
+        """Phase 8: Delete Concept rows this run did not produce.
 
-        Each stale vertex goes in its own query with its edges, so no single
-        statement holds the graph for long. Nothing is deleted unless every
-        planned concept was written and no vertex or edge write failed: a run
-        that could not write its own output must not remove the previous run's.
+        ON DELETE CASCADE on ``knowledge.discovery_concepts`` and
+        ``knowledge.concept_relations`` removes dependent edges atomically.
+        Nothing is deleted unless every planned concept was written cleanly.
         """
         result: Dict[str, Any] = {"deleted": 0, "skipped": None, "failures": 0}
         if not concepts:
@@ -432,8 +438,7 @@ class ConceptExtractor:
         db = get_db()
         current = {c["concept_id"] for c in concepts}
         try:
-            q, p = query_concept_ids()
-            rows = await db.graph_query(q, p)
+            rows = await db.kg_list_concept_ids()
         except Exception as e:
             logger.warning(
                 "[CONCEPT_EXTRACTION] could not list concepts to prune: "
@@ -443,8 +448,6 @@ class ConceptExtractor:
             result["failures"] = 1
             return result
 
-        # ``RETURN c.id`` decodes to one bare string per row. Any other shape
-        # means the listing cannot be trusted, so nothing is deleted.
         if any(not isinstance(r, str) for r in rows):
             logger.warning(
                 "[CONCEPT_EXTRACTION] concept listing returned a non-string id; "
@@ -455,31 +458,26 @@ class ConceptExtractor:
             return result
 
         stale = sorted(set(rows) - current)
-        for concept_id in stale:
-            try:
-                q, p = query_delete_concept(concept_id)
-                result["deleted"] += len(await db.graph_query(q, p))
-            except Exception as e:
-                if not result["failures"]:
-                    logger.warning(
-                        "[CONCEPT_EXTRACTION] stale concept delete failed for "
-                        f"{concept_id}: {type(e).__name__}: {e} "
-                        "(later failures are counted, not logged)"
-                    )
-                result["failures"] += 1
+        if not stale:
+            return result
+
+        try:
+            deleted_ids = await db.kg_delete_concepts(stale)
+            result["deleted"] = len(deleted_ids)
+        except Exception as e:
+            logger.warning(
+                "[CONCEPT_EXTRACTION] stale concept delete failed: "
+                f"{type(e).__name__}: {e}"
+            )
+            result["failures"] = len(stale)
         return result
 
     async def _write_to_graph(
         self,
         concepts: List[Dict[str, Any]],
         tag_discoveries: Dict[str, List[str]],
-    ) -> Dict[str, int]:
-        """Phase 7: Write Concepts, ABOUT edges, and RELATES_TO edges to AGE.
-
-        A failed write is counted, and the first failure of each kind is logged
-        at WARNING with its error. Failures used to be logged at debug only, so
-        a run that wrote nothing looked the same as a run that never happened.
-        """
+    ) -> Dict[str, Any]:
+        """Phase 7: Persist Concepts, discovery_concepts, and concept_relations in SQL."""
         db = get_db()
         concept_count = 0
         about_count = 0
@@ -495,29 +493,27 @@ class ConceptExtractor:
                 )
             failures[kind] += 1
 
-        # Create Concept nodes and ABOUT edges
         for concept in concepts:
+            cid = concept["concept_id"]
             try:
-                q, p = create_concept_node(
-                    concept["concept_id"],
+                written_about = await db.kg_upsert_concept_and_members(
+                    cid,
                     concept["label"],
-                    source_tags=concept["source_tags"],
+                    list(concept["source_tags"]),
+                    list(concept["discovery_ids"]),
                 )
-                await db.graph_query(q, p)
                 concept_count += 1
-
-                # ABOUT edges from discoveries to concept
-                for disc_id in concept["discovery_ids"]:
-                    try:
-                        q, p = create_about_edge(disc_id, concept["concept_id"])
-                        await db.graph_query(q, p)
-                        about_count += 1
-                    except Exception as e:
-                        _record_failure("about_edge", disc_id, e)
+                about_count += int(written_about or 0)
             except Exception as e:
-                _record_failure("concept_node", concept["concept_id"], e)
+                _record_failure("concept_node", cid, e)
 
-        # RELATES_TO edges between concepts sharing discoveries
+        planned_ids = [c["concept_id"] for c in concepts]
+        if planned_ids and not failures:
+            try:
+                await db.kg_clear_concept_relations(planned_ids)
+            except Exception as e:
+                _record_failure("relates_to_edge", "clear", e)
+
         for i in range(len(concepts)):
             for j in range(i + 1, len(concepts)):
                 shared = set(concepts[i]["discovery_ids"]) & set(
@@ -529,12 +525,11 @@ class ConceptExtractor:
                         len(concepts[j]["discovery_ids"]),
                     )
                     try:
-                        q, p = create_concept_relates_to_edge(
+                        await db.kg_upsert_concept_relation(
                             concepts[i]["concept_id"],
                             concepts[j]["concept_id"],
-                            strength=round(strength, 3),
+                            round(strength, 3),
                         )
-                        await db.graph_query(q, p)
                         relates_count += 1
                     except Exception as e:
                         _record_failure(

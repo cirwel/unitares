@@ -137,6 +137,40 @@ VALID_DISCOVERY_STATUSES = frozenset({
 
 VALID_SEVERITIES = frozenset({"low", "medium", "high", "critical"})
 
+# Status multipliers for search ranking - resolved/archived/cold entries rank lower.
+# cold is long-term storage (queryable only with include_cold) and ranks below
+# archived so that, when explicitly surfaced, it never outranks live tiers.
+STATUS_MULTIPLIERS: Dict[str, float] = {
+    "open": 1.0,
+    "resolved": 0.6,
+    "archived": 0.3,
+    "cold": 0.2,
+    "disputed": 0.5,
+}
+
+
+def build_discovery_metadata(discovery: "DiscoveryNode") -> Optional[Dict[str, Any]]:
+    """Build canonical metadata payload for size-bound validation and legacy mirrors."""
+    metadata: Dict[str, Any] = {}
+
+    if discovery.related_to:
+        metadata["related_to"] = discovery.related_to
+    if discovery.references_files:
+        metadata["references_files"] = discovery.references_files
+    if discovery.confidence is not None:
+        metadata["confidence"] = discovery.confidence
+    if discovery.provenance:
+        metadata["provenance"] = discovery.provenance
+    if discovery.provenance_chain:
+        metadata["provenance_chain"] = discovery.provenance_chain
+    if discovery.response_to:
+        metadata["response_to"] = {
+            "discovery_id": discovery.response_to.discovery_id,
+            "response_type": discovery.response_to.response_type,
+        }
+
+    return metadata or None
+
 # Statuses that reopen a discovery. A closure class names the standard a
 # closure rests on, so a row that is open again cannot keep one: migration 064
 # (and 071, which kept that half) refuses a class on these two statuses. Every
@@ -481,6 +515,18 @@ def backend_supports_semantic_search() -> bool:
         except Exception:
             return False
     if name == "postgres":
-        from src.local_embedding_model import local_runtime_selected
-        return local_runtime_selected()
+        from src.local_embedding_model import (
+            RUNTIME_ENV,
+            local_runtime_selected,
+            on_private_database,
+        )
+        if on_private_database():
+            return local_runtime_selected()
+        if os.getenv(RUNTIME_ENV, "").strip().lower() == "none":
+            return False
+        try:
+            from src.storage.knowledge_graph import KnowledgeGraphPostgres
+            return hasattr(KnowledgeGraphPostgres, "semantic_search")
+        except Exception:
+            return False
     return False

@@ -250,8 +250,8 @@ class KnowledgeGraphMixin:
                     id, agent_id, type, summary, details, tags, severity, status,
                     references_files, related_to, response_to_id, response_type,
                     provenance, provenance_chain, created_at, epoch,
-                    closure_class, closure_evidence
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                    closure_class, closure_evidence, confidence
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
             """
             upsert_sql = insert_sql + """
                 ON CONFLICT (id) DO UPDATE SET
@@ -262,6 +262,7 @@ class KnowledgeGraphMixin:
                     provenance_chain = EXCLUDED.provenance_chain,
                     closure_class = EXCLUDED.closure_class,
                     closure_evidence = EXCLUDED.closure_evidence,
+                    confidence = EXCLUDED.confidence,
                     updated_at = now()
             """
             insert_only_sql = insert_sql + """
@@ -289,10 +290,86 @@ class KnowledgeGraphMixin:
                 # store it; the upsert follows status, as above.
                 getattr(discovery, 'closure_class', None),
                 closure_evidence_to_json(getattr(discovery, 'closure_evidence', None)),
+                getattr(discovery, 'confidence', None),
             )
             from src.knowledge_notices import proven_recipient, set_notice_actor
 
             actor = proven_recipient()
+
+            async def _sync_tags_and_edges() -> None:
+                await conn.execute(
+                    "DELETE FROM knowledge.discovery_tags WHERE discovery_id = $1",
+                    discovery.id,
+                )
+                tags_list = discovery.tags or []
+                if tags_list:
+                    await conn.executemany(
+                        """
+                        INSERT INTO knowledge.discovery_tags (discovery_id, tag)
+                        VALUES ($1, $2)
+                        ON CONFLICT (discovery_id, tag) DO NOTHING
+                        """,
+                        [(discovery.id, tag) for tag in tags_list],
+                    )
+                await conn.execute(
+                    """
+                    DELETE FROM knowledge.discovery_edges
+                    WHERE src_id = $1 AND edge_type IN ('related', 'responds_to')
+                    """,
+                    discovery.id,
+                )
+                edge_rows = []
+                if response_to_id:
+                    edge_rows.append(
+                        (
+                            discovery.id,
+                            response_to_id,
+                            "responds_to",
+                            response_type,
+                            1.0,
+                            created_at,
+                            discovery.agent_id,
+                            None,
+                        )
+                    )
+                for related_id in (discovery.related_to or []):
+                    if related_id and related_id != discovery.id:
+                        edge_rows.append(
+                            (
+                                discovery.id,
+                                related_id,
+                                "related",
+                                None,
+                                1.0,
+                                created_at,
+                                discovery.agent_id,
+                                None,
+                            )
+                        )
+                if edge_rows:
+                    dst_ids = list({row[1] for row in edge_rows})
+                    existing = await conn.fetch(
+                        "SELECT id FROM knowledge.discoveries WHERE id = ANY($1::text[])",
+                        dst_ids,
+                    )
+                    existing_set = {r["id"] for r in existing}
+                    edge_rows = [row for row in edge_rows if row[1] in existing_set]
+                    if edge_rows:
+                        await conn.executemany(
+                            """
+                            INSERT INTO knowledge.discovery_edges (
+                                src_id, dst_id, edge_type, response_type, weight,
+                                created_at, created_by, metadata
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                            ON CONFLICT (src_id, dst_id, edge_type) DO UPDATE SET
+                                response_type = EXCLUDED.response_type,
+                                weight = EXCLUDED.weight,
+                                created_at = EXCLUDED.created_at,
+                                created_by = EXCLUDED.created_by,
+                                metadata = EXCLUDED.metadata
+                            """,
+                            edge_rows,
+                        )
 
             async def _run_write() -> None:
                 if must_be_new:
@@ -303,12 +380,11 @@ class KnowledgeGraphMixin:
                         raise DiscoveryIdCollision(discovery.id)
                 else:
                     await conn.execute(upsert_sql, *args)
+                await _sync_tags_and_edges()
 
-            if actor:
-                async with conn.transaction():
+            async with conn.transaction():
+                if actor:
                     await set_notice_actor(conn, actor)
-                    await _run_write()
-            else:
                 await _run_write()
 
     async def kg_query(
@@ -964,7 +1040,7 @@ class KnowledgeGraphMixin:
     def _row_to_discovery_dict(self, row) -> Dict[str, Any]:
         """Convert a database row to discovery dict."""
         d = dict(row)
-        for ts_field in ['created_at', 'updated_at', 'resolved_at']:
+        for ts_field in ['created_at', 'updated_at', 'resolved_at', 'archived_at']:
             if d.get(ts_field) and hasattr(d[ts_field], 'isoformat'):
                 d[ts_field] = d[ts_field].isoformat()
         if 'created_at' in d:
@@ -1412,6 +1488,161 @@ class KnowledgeGraphMixin:
                 FROM knowledge.discoveries WHERE id = $1
                 """,
                 discovery_id,
+            )
+
+    async def kg_prefix_suggestions(
+        self,
+        prefix: str,
+        limit: int = 5,
+    ) -> List[str]:
+        """Return discovery IDs starting with ``prefix`` (literal match, no LIKE wildcards)."""
+        if not prefix:
+            return []
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id
+                FROM knowledge.discoveries
+                WHERE starts_with(id, $1)
+                ORDER BY id ASC
+                LIMIT $2
+                """,
+                prefix,
+                max(1, min(int(limit), 20)),
+            )
+        return [str(r["id"]) for r in rows if r.get("id")]
+
+    async def kg_query_knowledge_flow(self, limit: int = 25) -> List[Dict[str, Any]]:
+        """Return top directed cross-agent (builder, source, links) pairs from canonical SQL."""
+        sql = """
+            WITH directed_links AS (
+                SELECT src_id, dst_id
+                FROM knowledge.discovery_edges
+                WHERE edge_type = 'related'
+                UNION
+                SELECT d.id AS src_id, rel AS dst_id
+                FROM knowledge.discoveries d
+                CROSS JOIN LATERAL unnest(COALESCE(d.related_to, ARRAY[]::text[])) AS rel
+                WHERE rel IS NOT NULL AND rel <> '' AND rel <> d.id
+            )
+            SELECT
+                src.agent_id AS builder,
+                dst.agent_id AS source,
+                COUNT(*)::bigint AS links
+            FROM directed_links l
+            JOIN knowledge.discoveries src ON src.id = l.src_id
+            JOIN knowledge.discoveries dst ON dst.id = l.dst_id
+            WHERE src.agent_id IS NOT NULL
+              AND dst.agent_id IS NOT NULL
+              AND src.agent_id <> dst.agent_id
+            GROUP BY src.agent_id, dst.agent_id
+            ORDER BY links DESC, src.agent_id ASC, dst.agent_id ASC
+            LIMIT $1
+        """
+        async with self.acquire() as conn:
+            rows = await conn.fetch(sql, max(1, min(int(limit), 100)))
+        return [dict(r) for r in rows]
+
+    async def kg_tags_with_discoveries(self) -> List[Dict[str, Any]]:
+        """Return all (tag_name, discovery_id) pairs from canonical SQL discoveries."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT expanded.tag AS tag_name, d.id AS discovery_id
+                FROM knowledge.discoveries d
+                CROSS JOIN LATERAL unnest(COALESCE(d.tags, ARRAY[]::text[])) AS expanded(tag)
+                WHERE expanded.tag IS NOT NULL AND expanded.tag <> ''
+                """
+            )
+        return [dict(r) for r in rows]
+
+    async def kg_list_concept_ids(self) -> List[str]:
+        """Return all persisted concept IDs from ``knowledge.concepts``."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch("SELECT concept_id FROM knowledge.concepts")
+        return [r["concept_id"] for r in rows]
+
+    async def kg_delete_concepts(self, concept_ids: List[str]) -> List[str]:
+        """Delete stale concepts by ID (cascades membership and relation edges)."""
+        if not concept_ids:
+            return []
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                "DELETE FROM knowledge.concepts WHERE concept_id = ANY($1::text[]) RETURNING concept_id",
+                concept_ids,
+            )
+        return [r["concept_id"] for r in rows]
+
+    async def kg_upsert_concept_and_members(
+        self,
+        concept_id: str,
+        label: str,
+        source_tags: List[str],
+        discovery_ids: List[str],
+    ) -> int:
+        """Upsert one concept row and replace its ``knowledge.discovery_concepts`` links."""
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO knowledge.concepts (concept_id, label, source_tags, updated_at)
+                VALUES ($1, $2, $3, now())
+                ON CONFLICT (concept_id) DO UPDATE SET
+                    label = EXCLUDED.label,
+                    source_tags = EXCLUDED.source_tags,
+                    updated_at = now()
+                """,
+                concept_id,
+                label,
+                list(source_tags),
+            )
+            await conn.execute(
+                "DELETE FROM knowledge.discovery_concepts WHERE concept_id = $1",
+                concept_id,
+            )
+            if discovery_ids:
+                await conn.executemany(
+                    """
+                    INSERT INTO knowledge.discovery_concepts (discovery_id, concept_id)
+                    VALUES ($1, $2)
+                    ON CONFLICT (discovery_id, concept_id) DO NOTHING
+                    """,
+                    [(disc_id, concept_id) for disc_id in discovery_ids],
+                )
+        return len(discovery_ids)
+
+    async def kg_clear_concept_relations(self, concept_ids: List[str]) -> None:
+        """Delete existing relations involving any of ``concept_ids``."""
+        if not concept_ids:
+            return
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                DELETE FROM knowledge.concept_relations
+                WHERE src_concept_id = ANY($1::text[]) OR dst_concept_id = ANY($1::text[])
+                """,
+                concept_ids,
+            )
+
+    async def kg_upsert_concept_relation(
+        self,
+        src_concept_id: str,
+        dst_concept_id: str,
+        strength: float,
+    ) -> None:
+        """Upsert a pairwise concept relation strength."""
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO knowledge.concept_relations (
+                    src_concept_id, dst_concept_id, strength, updated_at
+                ) VALUES ($1, $2, $3, now())
+                ON CONFLICT (src_concept_id, dst_concept_id) DO UPDATE SET
+                    strength = EXCLUDED.strength,
+                    updated_at = now()
+                """,
+                src_concept_id,
+                dst_concept_id,
+                strength,
             )
 
     async def kg_ids_needing_vector(self, model_name: str, *, after: str, limit: int) -> List[str]:

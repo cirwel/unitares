@@ -2737,11 +2737,14 @@ class KnowledgeGraphAGESearchMixin:
                     UPDATE {_DISCOVERIES_TABLE}
                     SET status = 'archived',
                         resolved_at = COALESCE(resolved_at, now()),
+                        archived_at = now(),
+                        archive_reason = $2,
                         updated_at = now()
                     WHERE id = ANY($1::text[])
                     RETURNING id
                     """,
                     discovery_ids,
+                    reason,
                 )
             archived_ids = {r["id"] for r in rows}
             errors = [

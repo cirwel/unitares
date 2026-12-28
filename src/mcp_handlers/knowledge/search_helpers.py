@@ -554,7 +554,7 @@ def how_to_enable_semantic() -> str:
     """The setting that gives this install a backend with semantic search."""
     if os.getenv("UNITARES_EMBEDDED_DATABASE", "") == "1":
         return "set search_by_meaning = true in settings.toml and restart"
-    return "set UNITARES_KNOWLEDGE_BACKEND=age"
+    return "set UNITARES_EMBEDDING_RUNTIME=numpy (or configure a pgvector embedding model)"
 
 
 def _validate_search_backend(state: _KnowledgeSearchState) -> tuple[bool, bool]:

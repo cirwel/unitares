@@ -23,7 +23,9 @@ from src.knowledge_graph import (
     DiscoveryIdCollision,
     DiscoveryNode,
     ResponseTo,  # noqa: F401
+    STATUS_MULTIPLIERS as _SHARED_STATUS_MULTIPLIERS,
     apply_closure_reopen_rule,
+    build_discovery_metadata as _shared_build_discovery_metadata,
     closure_evidence_from_stored,
     closure_evidence_to_json,
 )
@@ -158,25 +160,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
     @staticmethod
     def _build_discovery_metadata(discovery: DiscoveryNode) -> Optional[Dict[str, Any]]:
         """Build metadata payload stored on the AGE discovery node."""
-        metadata: Dict[str, Any] = {}
-
-        if discovery.related_to:
-            metadata["related_to"] = discovery.related_to
-        if discovery.references_files:
-            metadata["references_files"] = discovery.references_files
-        if discovery.confidence is not None:
-            metadata["confidence"] = discovery.confidence
-        if discovery.provenance:
-            metadata["provenance"] = discovery.provenance
-        if discovery.provenance_chain:
-            metadata["provenance_chain"] = discovery.provenance_chain
-        if discovery.response_to:
-            metadata["response_to"] = {
-                "discovery_id": discovery.response_to.discovery_id,
-                "response_type": discovery.response_to.response_type,
-            }
-
-        return metadata or None
+        return _shared_build_discovery_metadata(discovery)
 
     async def _persist_discovery_row(
         self,
@@ -208,13 +192,13 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 created_at, updated_at, resolved_at,
                 summary, details, tags, references_files, related_to,
                 response_to_id, response_type, provenance, provenance_chain, epoch,
-                closure_class, closure_evidence
+                closure_class, closure_evidence, confidence
             ) VALUES (
                 $1, $2, $3, $4, $5,
                 $6, $7, $8,
                 $9, $10, $11, $12, $13,
                 $14, $15, $16, $17, $18,
-                $19, $20
+                $19, $20, $21
             )
         """
         upsert_sql = insert_sql + """
@@ -237,7 +221,8 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
                 provenance_chain = EXCLUDED.provenance_chain,
                 epoch = EXCLUDED.epoch,
                 closure_class = EXCLUDED.closure_class,
-                closure_evidence = EXCLUDED.closure_evidence
+                closure_evidence = EXCLUDED.closure_evidence,
+                confidence = EXCLUDED.confidence
         """
         insert_only_sql = insert_sql + """
             ON CONFLICT (id) DO NOTHING
@@ -269,6 +254,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
             # rather than tripping discoveries_closure_class_requires_closed.
             discovery.closure_class,
             closure_evidence_to_json(discovery.closure_evidence),
+            discovery.confidence,
         )
         from src.knowledge_notices import set_notice_actor
 
@@ -1729,15 +1715,7 @@ class KnowledgeGraphAGE(KnowledgeGraphAGESearchMixin):
 
 
     # Status multipliers for search ranking - resolved/archived/cold entries rank lower.
-    # cold is long-term storage (queryable only with include_cold) and ranks below
-    # archived so that, when explicitly surfaced, it never outranks live tiers.
-    STATUS_MULTIPLIERS = {
-        "open": 1.0,
-        "resolved": 0.6,
-        "archived": 0.3,
-        "cold": 0.2,
-        "disputed": 0.5,
-    }
+    STATUS_MULTIPLIERS = _SHARED_STATUS_MULTIPLIERS
 
 
 
