@@ -169,10 +169,10 @@ other three questions because T3 had enough evidence to answer them.
   T3 + optional UNITARES <strong>5<small>/6</small></strong>
   <span aria-hidden="true"><span><i class="hit"></i><i class="hit"></i></span><span><i class="hit"></i><i></i></span><span><i class="hit"></i><i class="hit"></i></span></span>
 </div>
-<div class="retrieval-topics" aria-hidden="true"><span>Connector</span><span>Migration</span><span>Fallback</span></div>
+<div class="retrieval-topics" aria-hidden="true"><span>Remote</span><span>Migration</span><span>Fallback</span></div>
 <details>
 <summary>Why did the migration answers differ?</summary>
-<p><strong>Connector.</strong> Both models in both groups recovered the requirement to preserve remote access.</p>
+<p><strong>Remote.</strong> Both models in both groups recovered the requirement to preserve remote access when changing a connection.</p>
 <p><strong>Migration.</strong> Both Claude answers distinguished the plan from the last verified state. Both Gemini answers said none of the steps had run. The handoff listed steps as pending or optional. It couldn't establish what had happened on the machine.</p>
 <p><strong>Fallback.</strong> All four agents distinguished the decision to keep Discord from the suggestion to keep a second tool.</p>
 </details>
@@ -230,10 +230,16 @@ the freeze.
 ## Study limits
 
 We used Gemini 4 Neon High and Claude Opus 5.6 in fresh T3 Code sessions.
-Some sessions overlapped. The first two retrieval tests used one project.
 We matched the question, model and reasoning setting within each pair.
-We told agents when to search and allowed up to two searches and three
-reads. In those tests each condition ran once per question.
+Some sessions overlapped.
+
+In the first two retrieval tests, we told agents when to search and
+allowed up to two searches and three reads in one project. Each
+condition ran once per question.
+
+In the third test, agents could search two T3 projects. Each agent
+could make up to ten calls in any mix of searches and reads. Both
+models tried each question once per condition.
 
 We set the scoring rules before each test. In the handoff test and its
 T3 follow-up, an agent had to establish what the user chose. We accepted

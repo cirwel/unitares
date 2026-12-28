@@ -132,7 +132,7 @@ def test_decision_case_study_is_linked_and_renders_the_comparison(tmp_path):
     # misses as well as the totals so a swapped topic cannot silently pass.
     for panel, topics, scores in (
         (split, ["Accounts", "Portal", "Timeouts"], ["000000", "111011"]),
-        (available, ["Connector", "Migration", "Fallback"], ["111011", "111011"]),
+        (available, ["Remote", "Migration", "Fallback"], ["111011", "111011"]),
     ):
         assert [s.text for s in panel.findall("div[@class='retrieval-topics']/span")] == topics
         assert [s.text.rstrip(".") for s in panel.findall("details/p/strong")] == topics
