@@ -1,0 +1,1 @@
+- **migrations:** migration 089 failed on every database that has the Apache AGE graph, with `operator does not exist: ag_catalog.graphid = ag_catalog.graphid`, and a deploy that applied it stopped there. It now compares graph ids as text, as migration 086 does. Databases without the graph were not affected.

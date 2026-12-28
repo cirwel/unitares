@@ -269,6 +269,8 @@ BEGIN
         END IF;
     END LOOP;
 
+    -- Graph ids are compared as text, as in migration 086: their equality
+    -- operator lives in ag_catalog, which is not on a migration's search_path.
     -- 2. Backfill AGE-only RELATED_TO edges (including manual link_discoveries
     --    weight/reason metadata) into knowledge.discovery_edges and related_to.
     IF to_regclass(format('%I."RELATED_TO"', v_graph)) IS NOT NULL THEN
@@ -279,8 +281,8 @@ BEGIN
                 t.properties::text AS dst_props,
                 e.properties::text AS edge_props
             FROM %I."RELATED_TO" e
-            JOIN %I."Discovery" s ON s.id = e.start_id
-            JOIN %I."Discovery" t ON t.id = e.end_id
+            JOIN %I."Discovery" s ON s.id::text = e.start_id::text
+            JOIN %I."Discovery" t ON t.id::text = e.end_id::text
             $q$,
             v_graph, v_graph, v_graph
         ) LOOP
@@ -344,8 +346,8 @@ BEGIN
                 t.properties::text AS dst_props,
                 e.properties::text AS edge_props
             FROM %I."RESPONDS_TO" e
-            JOIN %I."Discovery" s ON s.id = e.start_id
-            JOIN %I."Discovery" t ON t.id = e.end_id
+            JOIN %I."Discovery" s ON s.id::text = e.start_id::text
+            JOIN %I."Discovery" t ON t.id::text = e.end_id::text
             $q$,
             v_graph, v_graph, v_graph
         ) LOOP
