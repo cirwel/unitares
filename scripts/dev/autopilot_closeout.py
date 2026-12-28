@@ -4,7 +4,6 @@
 This command keeps the existing safety boundaries in ``workspace_closeout.py``
 but bundles the checks agents otherwise repeat by hand:
 
-- unresolved Watcher output
 - optional test-cache execution
 - workspace closeout and optional branch hygiene
 - optional ship.sh plan or explicit ship execution
@@ -17,8 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass

@@ -8,7 +8,6 @@ Reports the local residue that tends to make agent sessions drift:
 - fully merged local branch deletion candidates
 - old stashes
 - open GitHub PRs, when ``gh`` is available
-- unresolved watcher output, when the watcher script is available
 
 The command never mutates git state. It is intentionally safe to run from
 hooks, shell aliases, and a half-configured fresh checkout.
@@ -22,7 +21,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
