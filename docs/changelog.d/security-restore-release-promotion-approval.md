@@ -1,0 +1,1 @@
+- **release-promotion:** restored the human `release-promotion` environment approval gate and fail-closed reviewer checks in `.github/workflows/promote-release.yml` (reverts #3600).
