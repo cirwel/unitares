@@ -33,7 +33,7 @@ On/off switches in `settings.toml`, for the one-command install.
 | Flag | Reader fallback(s) | Purpose | Read at |
 |---|---|---|---|
 | `UNITARES_CHECKIN_ASSESSOR` | `'eisv'` | Return the operator-selected check-in assessor, ``eisv`` or ``none`` | src/checkin_assessor.py |
-| `UNITARES_EMBEDDING_RUNTIME` | `''` | True on the `unitares` command's own database with this model switched on. | src/local_embedding_model.py |
+| `UNITARES_EMBEDDING_RUNTIME` | `''` | True when the pure-NumPy local MiniLM runtime is enabled | src/local_embedding_model.py |
 | `UNITARES_FILE_LEASES_ENABLED` | `'1'` | Answer the plugin while the main server runs, on a private database only | src/lease_plane/file_claims.py |
 | `UNITARES_HOST_ADAPTER_ENABLED` | `''` | Opt-in flag | src/mcp_handlers/support/host_adapter.py |
 
@@ -88,7 +88,7 @@ for someone running a server.
 | `UNITARES_DASHBOARD_ORIGIN` | `''` | Read the passkey relying party; unset means passkey sign-in is off | src/dashboard_auth.py |
 | `UNITARES_DASHBOARD_RP_ID` | `''` | Read the passkey relying party; unset means passkey sign-in is off | src/dashboard_auth.py |
 | `UNITARES_DIALECTIC_BEAM_RESOLUTION` | `'0'` | True iff the operator has flipped UNITARES_DIALECTIC_BEAM_RESOLUTION on. | src/mcp_handlers/dialectic/beam_resolve_client.py |
-| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:50); `''` (src/embeddings.py:276) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
+| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:70); `''` (src/embeddings.py:300) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
 | `UNITARES_ENABLE_GRAPH_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:79); `False` (src/retrieval.py:89) | True when related-finding expansion should run | src/retrieval.py |
 | `UNITARES_ENABLE_HYBRID` | `False` | True when hybrid RRF retrieval should run | src/retrieval.py |
 | `UNITARES_ENABLE_RELATED_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:77); `False` (src/retrieval.py:78) | True when related-finding expansion should run | src/retrieval.py |

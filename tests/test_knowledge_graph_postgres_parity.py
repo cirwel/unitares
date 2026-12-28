@@ -1,0 +1,269 @@
+"""Parity tests for unified KnowledgeGraphPostgres (no Apache AGE required)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import numpy as np
+import pytest
+
+from src.knowledge_graph import DiscoveryNode, build_discovery_metadata
+from src.storage.knowledge_graph_local_search import KnowledgeGraphLocalSearch, _decode_vector
+from src.storage.knowledge_graph_postgres import KnowledgeGraphPostgres
+
+
+class _Tx:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class _Acquire:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def __aenter__(self):
+        return self._conn
+
+    async def __aexit__(self, *a):
+        return False
+
+
+def _mock_db_with_conn(conn):
+    db = MagicMock()
+    db._pool = object()
+    db.acquire = MagicMock(return_value=_Acquire(conn))
+    conn.transaction = MagicMock(return_value=_Tx())
+    return db
+
+
+def test_migration_089_declares_parity_columns_and_concept_tables():
+    sql = (
+        Path(__file__).resolve().parents[1]
+        / "db/postgres/migrations/089_knowledge_postgres_parity.sql"
+    ).read_text()
+    for token in (
+        "ADD COLUMN IF NOT EXISTS confidence REAL",
+        "ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",
+        "ADD COLUMN IF NOT EXISTS archive_reason TEXT",
+        "idx_knowledge_discoveries_id_pattern",
+        "knowledge.concepts",
+        "knowledge.discovery_concepts",
+        "knowledge.concept_relations",
+        "VALUES (89, 'knowledge_postgres_parity')",
+    ):
+        assert token in sql
+
+
+def test_dict_to_discovery_hydrates_confidence():
+    kg = KnowledgeGraphPostgres()
+    node = kg._dict_to_discovery(
+        {
+            "id": "2026-12-27T01:00:00+00:00",
+            "agent_id": "agent-1",
+            "type": "insight",
+            "summary": "s",
+            "confidence": 0.85,
+        }
+    )
+    assert node.confidence == 0.85
+    meta = build_discovery_metadata(node)
+    assert meta == {"confidence": 0.85}
+
+
+@pytest.mark.asyncio
+async def test_archive_discoveries_batch_updates_archived_fields():
+    conn = AsyncMock()
+    conn.fetch = AsyncMock(return_value=[{"id": "d1"}])
+    db = _mock_db_with_conn(conn)
+    kg = KnowledgeGraphPostgres()
+    kg._db = db
+
+    res = await kg.archive_discoveries_batch(["d1", "d2"], reason="r1_public_kg_ttl")
+    assert res["archived"] == 1
+    assert res["success"] is False
+    assert len(res["errors"]) == 1 and res["errors"][0]["id"] == "d2"
+    sql = conn.fetch.await_args.args[0]
+    assert "archived_at = now()" in sql
+    assert "archive_reason = $2" in sql
+
+
+@pytest.mark.asyncio
+async def test_link_discoveries_writes_sql_edge_and_related_to():
+    conn = AsyncMock()
+    conn.fetch = AsyncMock(
+        return_value=[
+            {"id": "d1", "agent_id": "a1"},
+            {"id": "d2", "agent_id": "a2"},
+        ]
+    )
+    conn.execute = AsyncMock(return_value=None)
+    db = _mock_db_with_conn(conn)
+    kg = KnowledgeGraphPostgres()
+    kg._db = db
+
+    res = await kg.link_discoveries("d1", "d2", reason="extends", strength=0.8, bidirectional=True)
+    assert res["success"] is True
+    assert len(res["edges_created"]) == 2
+    executed_sqls = [call.args[0] for call in conn.execute.await_args_list]
+    assert sum("INSERT INTO knowledge.discovery_edges" in s for s in executed_sqls) == 2
+    assert sum("array_append" in s for s in executed_sqls) == 2
+
+
+@pytest.mark.asyncio
+async def test_connectivity_scores_use_sql_link_counts():
+    db = MagicMock()
+    db.kg_link_counts = AsyncMock(
+        return_value=[
+            {"id": "d1", "related": 4, "responds": 2, "superseded": 0},
+            {"id": "d2", "related": 4, "responds": 2, "superseded": 1},
+        ]
+    )
+    kg = KnowledgeGraphPostgres()
+    kg._db = db
+
+    scores = await kg.get_connectivity_scores_batch(["d1", "d2", "d3"])
+    assert scores["d1"] > 0.0
+    assert scores["d2"] == pytest.approx(scores["d1"] * 0.5)
+    assert scores["d3"] == 0.0
+    assert await kg.get_connectivity_score("d1") == pytest.approx(scores["d1"])
+
+
+@pytest.mark.asyncio
+async def test_health_check_and_get_stats_include_total_edges():
+    conn = AsyncMock()
+    conn.fetchval = AsyncMock(side_effect=[10, 25])
+    db = _mock_db_with_conn(conn)
+    db.kg_tag_stats = AsyncMock(
+        return_value={"by_tag": {"postgres": 3}, "total_tags": 1, "total_tag_assignments": 3}
+    )
+    kg = KnowledgeGraphPostgres()
+    kg._db = db
+
+    hc = await kg.health_check()
+    assert hc["status"] == "healthy"
+    assert hc["total_discoveries"] == 10
+    assert hc["total_edges"] == 25
+    assert hc["total_tags"] == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_not_found_uses_sql_starts_with_prefix():
+    from src.mcp_handlers.knowledge.validation_helpers import _discovery_not_found
+
+    db = MagicMock()
+    db.kg_prefix_suggestions = AsyncMock(return_value=["2026-12-27T01:00:00+00:00"])
+    graph = MagicMock()
+    graph._get_db = AsyncMock(return_value=db)
+
+    reply = await _discovery_not_found("2026-12-27", graph)
+    assert "2026-12-27T01:00:00+00:00" in reply.text
+    db.kg_prefix_suggestions.assert_awaited_once_with("2026-12-27", limit=5)
+
+
+def test_decode_vector_handles_both_pgvector_text_and_real_array():
+    v1 = _decode_vector("[0.5, -0.5, 0.25]")
+    v2 = _decode_vector([0.5, -0.5, 0.25])
+    assert v1 is not None and v2 is not None
+    assert np.allclose(v1, v2)
+
+
+@pytest.mark.asyncio
+async def test_local_search_refresh_binds_pgvector_cast_and_avoids_update_trigger(monkeypatch):
+    from src import local_embedding_model
+
+    fake_model = MagicMock()
+    fake_model.encode.return_value = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+    monkeypatch.setattr(local_embedding_model, "_model", fake_model)
+
+    tx = AsyncMock()
+    tx.__aenter__ = AsyncMock(return_value=None)
+    tx.__aexit__ = AsyncMock(return_value=False)
+
+    conn = AsyncMock()
+    conn.fetchval = AsyncMock(return_value="vector")
+    conn.execute = AsyncMock(return_value=None)
+    conn.transaction = MagicMock(return_value=tx)
+    db = _mock_db_with_conn(conn)
+    db.kg_text_revision = AsyncMock(return_value={"summary": "hi", "details": "there", "revision": "2026-12-27"})
+
+    kg = KnowledgeGraphLocalSearch()
+    kg._db = db
+    await kg._refresh_embedding("d1")
+
+    assert conn.execute.await_count == 2
+    delete_sql, delete_id = conn.execute.await_args_list[0].args
+    assert "DELETE FROM core.discovery_embeddings WHERE discovery_id = $1" in delete_sql
+    assert delete_id == "d1"
+
+    insert_sql, did, vec_param, model_name, rev = conn.execute.await_args_list[1].args
+    assert "$2::vector" in insert_sql
+    assert "ON CONFLICT" not in insert_sql
+    assert isinstance(vec_param, str) and vec_param.startswith("[")
+    assert did == "d1" and model_name == local_embedding_model.VECTOR_LABEL and rev == "2026-12-27"
+
+
+def test_migration_089_preserves_triggers_and_backfills_edges():
+    from pathlib import Path
+
+    sql = (
+        Path(__file__).resolve().parents[1]
+        / "db"
+        / "postgres"
+        / "migrations"
+        / "089_knowledge_postgres_parity.sql"
+    ).read_text()
+    assert "DISABLE TRIGGER trg_knowledge_discoveries_updated_at" in sql
+    assert "ENABLE TRIGGER trg_knowledge_discoveries_updated_at" in sql
+    assert "DISABLE TRIGGER discoveries_change_notice" in sql
+    assert "ENABLE TRIGGER discoveries_change_notice" in sql
+    assert "INSERT INTO knowledge.discovery_edges" in sql
+    assert 'RELATED_TO' in sql
+    assert 'RESPONDS_TO' in sql
+
+
+def test_embedding_runtime_none_disables_nonembedded_embeddings(monkeypatch):
+    from src import embeddings, local_embedding_model
+
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "none")
+    monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", True)
+    assert embeddings.embeddings_available() is False
+
+
+def test_age_backend_does_not_route_into_uninitialized_numpy_model(monkeypatch):
+    from src import embeddings, local_embedding_model
+
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "age")
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "numpy")
+    monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", True)
+    monkeypatch.setattr(local_embedding_model, "_model", None)
+    assert embeddings._use_local_embedding_model() is False
+    assert embeddings.embeddings_available() is True
+
+
+def test_discovery_node_hydrates_archived_fields():
+    kg = KnowledgeGraphPostgres()
+    node = kg._dict_to_discovery(
+        {
+            "id": "d-arch",
+            "agent_id": "a1",
+            "type": "note",
+            "summary": "old",
+            "status": "archived",
+            "archived_at": "2026-12-27T00:00:00+00:00",
+            "archive_reason": "r1_public_kg_ttl",
+            "confidence": 0.9,
+        }
+    )
+    assert node.archived_at == "2026-12-27T00:00:00+00:00"
+    assert node.archive_reason == "r1_public_kg_ttl"
+    assert node.confidence == 0.9
+    as_dict = node.to_dict()
+    assert as_dict["archived_at"] == "2026-12-27T00:00:00+00:00"
+    assert as_dict["archive_reason"] == "r1_public_kg_ttl"

@@ -25,10 +25,30 @@ import importlib.util
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from src.local_embedding_model import on_private_database
+from src.local_embedding_model import RUNTIME_ENV, local_runtime_selected, on_private_database
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
+
+
+def _embedding_runtime_disabled() -> bool:
+    """True when the operator explicitly switched embeddings off via ``UNITARES_EMBEDDING_RUNTIME=none``."""
+    return os.getenv(RUNTIME_ENV, "").strip().lower() == "none"
+
+
+def _use_local_embedding_model() -> bool:
+    """True when ``EmbeddingsService`` should delegate to the pure-NumPy model.
+
+    Never routes the legacy AGE backend into ``local_embedding_model`` because
+    only ``KnowledgeGraphLocalSearch`` (under ``postgres``) initializes it.
+    """
+    if on_private_database():
+        return True
+    if not local_runtime_selected():
+        return False
+    from src.knowledge_graph import selected_backend_name
+
+    return selected_backend_name() != "age"
 
 
 # Model registry. Add entries here when introducing new embedders.
@@ -77,7 +97,7 @@ else:
 SENTENCE_TRANSFORMERS_AVAILABLE = (
     importlib.util.find_spec("sentence_transformers") is not None
 )
-if not SENTENCE_TRANSFORMERS_AVAILABLE and not on_private_database():
+if not SENTENCE_TRANSFORMERS_AVAILABLE and not on_private_database() and not local_runtime_selected():
     logger.warning(
         "sentence-transformers not available; semantic search falls back to "
         "Postgres FTS, the Docker quickstart's default. To enable it, add "
@@ -109,7 +129,9 @@ class EmbeddingsService:
 
     async def _ensure_model(self) -> SentenceTransformer:
         """Lazy load model on first use."""
-        if on_private_database():
+        if _embedding_runtime_disabled():
+            raise RuntimeError("Embeddings runtime disabled (UNITARES_EMBEDDING_RUNTIME=none); model not ready")
+        if _use_local_embedding_model():
             from src import local_embedding_model
 
             return local_embedding_model.get_model()  # Raises while it is off or loading.
@@ -263,8 +285,10 @@ async def get_embeddings_service() -> EmbeddingsService:
 
 def embeddings_available() -> bool:
     """Whether text can be embedded now: sentence-transformers is installed, or
-    the default install's own model (src/local_embedding_model.py) is loaded."""
-    if on_private_database():
+    the pure-NumPy local model (src/local_embedding_model.py) is loaded."""
+    if _embedding_runtime_disabled():
+        return False
+    if _use_local_embedding_model():
         from src import local_embedding_model
 
         return local_embedding_model.local_runtime_selected() and local_embedding_model.ready()

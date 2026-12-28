@@ -1304,9 +1304,8 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
 
         own_model = local_embedding_model.local_runtime_selected()
         own_model_failed = own_model and local_embedding_model.failed()
-        if local_embedding_model.on_private_database():
-            # Only its own switch counts there, not another model that happens
-            # to be named in the environment or installed.
+        if local_embedding_model.on_private_database() or own_model:
+            # Pure-NumPy local runtime overrides external model configuration.
             embedder_requested = False
             configured_embedder = local_embedding_model.MODEL_NAME if own_model else ""
         if semantic_search_reachable:
