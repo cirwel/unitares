@@ -143,32 +143,14 @@ class RedisOAuthStore(OAuthStateStore):
         return await asyncio.wait_for(get_redis(), timeout=self._timeout)
 
     async def get(self, key: str) -> str | None:
-        val, _ = await self.get_with_ttl(key)
-        return val
-
-    async def get_with_ttl(self, key: str) -> tuple[str | None, int | None]:
-        """Read value and remaining positive TTL in seconds, or ``(None, None)``."""
         try:
             redis = await self._redis()
             if redis is None:
-                return None, None
-            full_key = self.PREFIX + key
-            val = await asyncio.wait_for(redis.get(full_key), timeout=self._timeout)
-            if val is None:
-                return None, None
-            ttl: int | None = None
-            ttl_fn = getattr(redis, "ttl", None)
-            if callable(ttl_fn):
-                try:
-                    raw_ttl = await asyncio.wait_for(ttl_fn(full_key), timeout=self._timeout)
-                    if isinstance(raw_ttl, int) and raw_ttl > 0:
-                        ttl = raw_ttl
-                except Exception:
-                    ttl = None
-            return val, ttl
+                return None
+            return await asyncio.wait_for(redis.get(self.PREFIX + key), timeout=self._timeout)
         except Exception as exc:
             logger.warning("OAuth store read failed (%s); using memory only", type(exc).__name__)
-            return None, None
+            return None
 
     async def set(self, key: str, value: str, ttl: int) -> bool:
         if ttl <= 0:
@@ -210,13 +192,14 @@ class PostgresOAuthStore(OAuthStateStore):
     memory-only. No negative-lookup or extra L1 cache lives in this store.
 
     When ``fallback_redis`` is supplied for zero-disruption cutover:
-    - ``get()`` checks PostgreSQL first; on a miss it reads through to
-      ``fallback_redis`` and best-effort backfills PostgreSQL with the
-      remaining TTL (or a bounded default).
+    - ``get()`` is pure read-through: it checks PostgreSQL first and, on a
+      miss, reads from ``fallback_redis`` without writing back to PostgreSQL
+      (so an in-flight read can never recreate a concurrently deleted key).
     - ``set()`` writes to PostgreSQL and best-effort clears any stale legacy
       Redis copy once the PostgreSQL write lands.
-    - ``delete()`` deletes from PostgreSQL and best-effort deletes from
-      ``fallback_redis`` so revoked tokens cannot resurrect from legacy Redis.
+    - ``delete()`` deletes from both PostgreSQL and ``fallback_redis`` and
+      returns ``True`` only when both deletes succeed, so a failed legacy Redis
+      delete keeps the provider's consumed-refresh guard active.
     """
 
     def __init__(
@@ -231,10 +214,6 @@ class PostgresOAuthStore(OAuthStateStore):
         from src.db import get_db
 
         return get_db()
-
-    @staticmethod
-    def _fallback_backfill_ttl(key: str) -> int:
-        return 86400 if key.startswith("client:") else 3600
 
     async def _set_pg(self, key: str, value: str, ttl: int) -> bool:
         if ttl <= 0:
@@ -262,12 +241,9 @@ class PostgresOAuthStore(OAuthStateStore):
             return False
 
     async def get(self, key: str) -> str | None:
-        pg_available = True
         try:
             db = self._db()
-            if db is None:
-                pg_available = False
-            else:
+            if db is not None:
                 async with db.acquire(timeout=self._timeout) as conn:
                     val = await conn.fetchval(
                         "SELECT value FROM core.oauth_state "
@@ -278,34 +254,16 @@ class PostgresOAuthStore(OAuthStateStore):
                 if val is not None:
                     return val
         except Exception as exc:
-            pg_available = False
             logger.warning("OAuth Postgres store read failed (%s); using memory only", type(exc).__name__)
 
         if self._fallback_redis is None:
             return None
 
         try:
-            get_with_ttl = getattr(self._fallback_redis, "get_with_ttl", None)
-            if callable(get_with_ttl):
-                legacy_val, legacy_ttl = await get_with_ttl(key)
-            else:
-                legacy_val = await self._fallback_redis.get(key)
-                legacy_ttl = None
+            return await self._fallback_redis.get(key)
         except Exception as exc:
             logger.warning("OAuth fallback Redis read failed (%s)", type(exc).__name__)
             return None
-
-        if legacy_val is None:
-            return None
-
-        if pg_available:
-            backfill_ttl = (
-                legacy_ttl
-                if isinstance(legacy_ttl, int) and legacy_ttl > 0
-                else self._fallback_backfill_ttl(key)
-            )
-            await self._set_pg(key, legacy_val, backfill_ttl)
-        return legacy_val
 
     async def set(self, key: str, value: str, ttl: int) -> bool:
         if ttl <= 0:
@@ -335,12 +293,14 @@ class PostgresOAuthStore(OAuthStateStore):
         except Exception as exc:
             logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
 
+        redis_ok = True
         if self._fallback_redis is not None:
             try:
-                await self._fallback_redis.delete(*keys)
+                redis_ok = bool(await self._fallback_redis.delete(*keys))
             except Exception as exc:
+                redis_ok = False
                 logger.warning("OAuth fallback Redis delete failed (%s)", type(exc).__name__)
-        return pg_ok
+        return pg_ok and redis_ok
 
 
 def _digest(token: str) -> str:

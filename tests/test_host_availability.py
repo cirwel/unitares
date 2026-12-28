@@ -567,9 +567,11 @@ async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, pg_db):
 
 
 @pytest.mark.asyncio
-async def test_load_from_redis_compat_wrapper_reads_pg_and_legacy_redis(monkeypatch, pg_db):
-    """load_from_redis() delegates to load_from_store() and also adopts any
-    legacy Redis key for hosts not already present in PostgreSQL."""
+async def test_load_from_store_restores_pg_and_legacy_redis_when_redis_enabled(monkeypatch, pg_db):
+    """Codex #3 / Claude #5: production startup (restore_host_cooldowns ->
+    load_from_store) restores legacy Redis cooldowns when Redis is enabled."""
+    from src import background_maintenance_tasks
+
     fakeredis = pytest.importorskip("fakeredis")
     import fakeredis.aioredis
 
@@ -578,6 +580,7 @@ async def test_load_from_redis_compat_wrapper_reads_pg_and_legacy_redis(monkeypa
     async def _redis():
         return fake_redis
 
+    monkeypatch.setattr(ha, "_redis_configured", lambda: True)
     monkeypatch.setattr(ha, "_get_redis", _redis)
     now = 1_000_000.0
     pg_db.seed("codex:host-adapter", {
@@ -591,10 +594,113 @@ async def test_load_from_redis_compat_wrapper_reads_pg_and_legacy_redis(monkeypa
         }),
     )
 
-    adopted = await ha.load_from_redis(now=now)
+    # load_from_store() (and restore_host_cooldowns()) adopts both PG and legacy Redis.
+    adopted = await ha.load_from_store(now=now)
     assert adopted == 2
     assert ha.cooldown("codex:host-adapter", now=now + 1)["detail"] == "pg row"
     assert ha.cooldown("claude:host-adapter", now=now + 1)["detail"] == "legacy redis"
+
+    # restore_host_cooldowns() delegates to load_from_store() and restores legacy Redis too.
+    _restart()
+    monkeypatch.setattr(ha.time, "time", lambda: now)
+    await background_maintenance_tasks.restore_host_cooldowns()
+    assert ha.cooldown("claude:host-adapter", now=now + 1)["detail"] == "legacy redis"
+
+    # load_from_redis() remains a thin alias for load_from_store().
+    _restart()
+    assert await ha.load_from_redis(now=now) == 2
+
+
+@pytest.mark.asyncio
+async def test_load_from_store_and_clear_make_zero_redis_calls_when_redis_disabled(
+    monkeypatch, pg_db
+):
+    """When Redis is disabled, load_from_store() and clear_async() never call _get_redis."""
+    async def _boom():
+        raise AssertionError("Redis must not be called when disabled")
+
+    monkeypatch.setattr(ha, "_redis_configured", lambda: False)
+    monkeypatch.setattr(ha, "_get_redis", _boom)
+
+    now = 1_000_000.0
+    pg_db.seed("codex:host-adapter", {
+        "reason": "quota", "retry_after": now + 3600, "retry_after_source": "provider",
+        "failures": 1, "detail": "pg only", "recorded_at": now})
+    assert await ha.load_from_store(now=now) == 1
+    await ha.clear_async("codex:host-adapter")
+    assert "codex:host-adapter" not in pg_db.rows
+
+
+@pytest.mark.asyncio
+async def test_clear_async_removes_legacy_redis_key_when_redis_enabled(monkeypatch, pg_db):
+    """Clearing a recovered host deletes any legacy Redis key too so restart cannot resurrect it."""
+    fakeredis = pytest.importorskip("fakeredis")
+    import fakeredis.aioredis
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    async def _redis():
+        return fake_redis
+
+    monkeypatch.setattr(ha, "_redis_configured", lambda: True)
+    monkeypatch.setattr(ha, "_get_redis", _redis)
+    now = 1_000_000.0
+    legacy_key = ha.REDIS_KEY_PREFIX + "claude:host-adapter"
+    await fake_redis.set(
+        legacy_key,
+        json.dumps({
+            "reason": "quota", "retry_after": now + 3600, "retry_after_source": "provider",
+            "failures": 1, "detail": "legacy", "recorded_at": now,
+        }),
+    )
+    assert await ha.load_from_store(now=now) == 1
+    await ha.clear_async("claude:host-adapter")
+    assert await fake_redis.get(legacy_key) is None
+
+    _restart()
+    assert await ha.load_from_store(now=now + 1) == 0
+
+
+@pytest.mark.asyncio
+async def test_slow_acquire_is_bounded_by_db_timeout_and_warns(monkeypatch, caplog):
+    """Claude #4: slow _ensure_pool()/acquire() is bounded to DB_TIMEOUT_S and logs WARNING."""
+    import logging
+
+    class _SlowAcquireDB:
+        @asynccontextmanager
+        async def acquire(self, *, timeout=None):
+            await asyncio.sleep(5.0)
+            yield self
+
+    monkeypatch.setattr(ha, "_get_db", lambda: _SlowAcquireDB())
+    monkeypatch.setattr(ha, "DB_TIMEOUT_S", 0.05)
+
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="src.mcp_handlers.support.host_availability"):
+        view = await ha.record_unavailable_async(
+            "codex:host-adapter", QUOTA, now=1_000_000.0
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    assert view["reason"] == "quota"
+    assert "timed out after 0.05s" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_connection_timeout_or_exhausted_logs_warning(monkeypatch, caplog):
+    """PostgresBackend translates acquire timeout into ConnectionError; log at WARNING."""
+    import logging
+
+    class _PoolExhaustedDB:
+        @asynccontextmanager
+        async def acquire(self, *, timeout=None):
+            raise ConnectionError("PostgreSQL connection pool exhausted.")
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(ha, "_get_db", lambda: _PoolExhaustedDB())
+    with caplog.at_level(logging.WARNING, logger="src.mcp_handlers.support.host_availability"):
+        assert await ha.load_from_store(now=1_000_000.0) == 0
+    assert "timed out/exhausted" in caplog.text
 
 
 def test_redis_configured_reads_public_redis_client_switch(monkeypatch):

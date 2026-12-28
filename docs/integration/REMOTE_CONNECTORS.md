@@ -104,19 +104,21 @@ tool runs:
      Dynamic Client Registration is closed by default; when an operator opens
      it, a DCR-capable client (e.g. Claude.ai custom connector) leaves
      client_id/client_secret blank and self-registers. Client registrations and issued tokens are
-     kept in Redis (keys `unitares:oauth:*`, token keys are SHA-256 digests,
-     TTLs follow token lifetimes), so a restart does not sign connectors out;
-     with Redis unavailable they fall back to per-client-bounded memory and
-     reset on restart. One client's token-cache churn cannot evict another
+     kept in PostgreSQL (table `core.oauth_state` via `PostgresOAuthStore`;
+     token keys are SHA-256 digests, TTLs follow token lifetimes), with
+     optional read-through fallback to legacy Redis keys (`unitares:oauth:*`)
+     when Redis is enabled, so a restart does not sign connectors out;
+     with PostgreSQL unavailable they fall back to per-client-bounded memory
+     and reset on restart. One client's token-cache churn cannot evict another
      client's live tokens until dynamically registered clients' cached
      tokens reach a global cap well above single-operator use; past it the
-     oldest of those leave memory and reload from Redis on their next use.
+     oldest of those leave memory and reload from PostgreSQL on their next use.
      The separate dynamic-client cache is globally bounded, and evicting a
-     client also drops its cached tokens; without Redis, churn during an open
-     registration window can evict a cached registration and require that
+     client also drops its cached tokens; without PostgreSQL, churn during an
+     open registration window can evict a cached registration and require that
      client to register again. Used refresh tokens are remembered per client,
      and dynamically registered clients' ones globally, up to a cap. A used
-     token whose Redis delete failed is kept in that record until it expires,
+     token whose store delete failed is kept in that record until it expires,
      so if failed deletes fill it, further refresh grants are refused with
      `invalid_request` until entries expire or the server restarts. Static
      and managed connectors are exempt from every global cap, so open
@@ -139,8 +141,8 @@ tool runs:
      ```
 
      A configured static client is explicitly approved. It comes from the environment on every start (it is
-     never written to Redis, so rotating its secret takes effect on the next
-     restart); its tokens persist like any other. The token
+     never written to the OAuth store, so rotating its secret takes effect on
+     the next restart); its tokens persist like any other. The token
      endpoint accepts its secret either in the form body or as HTTP Basic.
      A connector that sends no PKCE (the likely reason Google's custom MCP
      connector failed to link; unconfirmed, which is what the log below is
@@ -197,31 +199,35 @@ tool runs:
      expire, up to an hour); revoking a **refresh** token ends only that one. Give each connector its own client via DCR
      if either matters. Alternatively, open registration and approval briefly
      to add a DCR connector and close both again: a registration that received a token
-     is kept in Redis and remains approved for later sign-ins while that
-     stored registration exists. `POST /register` alone writes
-     nothing to Redis, but while registration and approval are open, anyone
-     can still register, sign in and obtain a token,
-     which writes a client and its tokens to Redis. Closing either control
+     is kept in PostgreSQL (`core.oauth_state`) and remains approved for later
+     sign-ins while that stored registration exists. `POST /register` alone
+     writes nothing to PostgreSQL, but while registration and approval are
+     open, anyone can still register, sign in and obtain a token,
+     which writes a client and its tokens to `core.oauth_state`. Closing either control
      stops that enrollment path; close both to make the operator posture
      unambiguous. Closing them bounds **new** registrations only: a DCR
      client that has received a token stays admitted, and later token issuance
      renews its registration for 30 days. A client idle beyond that window must
      be enrolled again. To evict every client and token, **stop** the
-     server, delete the OAuth keys, then start it. Deleting while it runs
+     server, clear `core.oauth_state` (and any legacy `unitares:oauth:*` keys
+     if Redis is enabled), then start it. Deleting while it runs
      does not work: the process still holds the tokens in memory and writes
      them back on the next refresh or sign-in. With launchd (KeepAlive
      would respawn it, so unload rather than kill):
 
      ```bash
      launchctl bootout gui/$(id -u)/com.unitares.governance-mcp
+     psql "$DB_POSTGRES_URL" -c "DELETE FROM core.oauth_state;"
+     # If Redis is enabled and may still hold legacy cutover keys:
      R="${REDIS_URL:-redis://localhost:6379/0}"   # the server's REDIS_URL
      redis-cli -u "$R" --scan --pattern 'unitares:oauth:*' | xargs -r redis-cli -u "$R" del
      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.unitares.governance-mcp.plist
      ```
 
      Run `bootout` and `bootstrap` as separate commands, not chained on one
-     line. The deletion is targeted (never flush Redis, which holds the live
-     session store); pre-registered connectors simply sign in again.
+     line. The deletion is targeted (never truncate other database tables or
+     flush Redis, which holds the live session store); pre-registered
+     connectors simply sign in again.
 
    OAuth gates `/mcp` on **every** request by default, which locks out
    local clients that do not speak OAuth. To keep them working, give the
@@ -330,10 +336,13 @@ Three things make a lockout harder than it needs to be:
   network position; for REST specifically, `UNITARES_REST_STRICT=0` restores the
   bypass.
 
-OAuth state now survives a restart (`src/oauth_provider.py`, `RedisOAuthStore`),
-so a restart is no longer a way to clear it. To sign every OAuth client out,
-stop the server, delete the `unitares:oauth:*` keys, then start it (targeted —
-never flush Redis, which holds the live session store; steps above). Deleting
+OAuth state now survives a restart (`src/oauth_provider.py`,
+`PostgresOAuthStore` backed by `core.oauth_state`, with optional read-through
+fallback to legacy Redis `unitares:oauth:*` keys when Redis is enabled), so a
+restart is no longer a way to clear it. To sign every OAuth client out, stop
+the server, delete all rows from `core.oauth_state` (and delete any legacy
+`unitares:oauth:*` keys if Redis is enabled — targeted, never flush Redis,
+which holds the live session store; steps above), then start it. Deleting
 while it runs is undone by its next token issuance. There is no per-client
 sign-out by default: the revocation endpoint is not mounted.
 

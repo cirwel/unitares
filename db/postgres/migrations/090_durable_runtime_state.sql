@@ -39,43 +39,46 @@ COMMENT ON TABLE core.provider_cooldowns IS
 
 -- Extend migration 051's reaper so expired rows across sessions, mirrors, and
 -- the two durable runtime-state tables are physically deleted.
--- Permanent session_bindings rows (expires_at IS NULL) are never reaped.
+-- Guard optional/later-migration tables with to_regclass() + dynamic EXECUTE so
+-- calling core.cleanup_expired_sessions() during fresh-DB bootstrap (e.g. from
+-- migration 045 before migration 051 creates session_bindings/onboard_pins)
+-- never fails on missing relations. Permanent session_bindings rows
+-- (expires_at IS NULL) are never reaped.
 CREATE OR REPLACE FUNCTION core.cleanup_expired_sessions()
 RETURNS INTEGER AS $$
 DECLARE
-    v_count INTEGER;
+    v_count INTEGER := 0;
+    v_sub   INTEGER := 0;
 BEGIN
-    WITH deleted_sessions AS (
-        DELETE FROM core.sessions
-        WHERE expires_at < now() OR (is_active = FALSE AND last_active < now() - INTERVAL '1 hour')
-        RETURNING 1
-    ),
-    deleted_bindings AS (
-        DELETE FROM core.session_bindings
-        WHERE expires_at IS NOT NULL AND expires_at < now()
-        RETURNING 1
-    ),
-    deleted_pins AS (
-        DELETE FROM core.onboard_pins
-        WHERE expires_at < now()
-        RETURNING 1
-    ),
-    deleted_oauth AS (
-        DELETE FROM core.oauth_state
-        WHERE expires_at < now()
-        RETURNING 1
-    ),
-    deleted_cooldowns AS (
-        DELETE FROM core.provider_cooldowns
-        WHERE expires_at < now()
-        RETURNING 1
-    )
-    SELECT (SELECT COUNT(*) FROM deleted_sessions)
-         + (SELECT COUNT(*) FROM deleted_bindings)
-         + (SELECT COUNT(*) FROM deleted_pins)
-         + (SELECT COUNT(*) FROM deleted_oauth)
-         + (SELECT COUNT(*) FROM deleted_cooldowns)
-      INTO v_count;
+    DELETE FROM core.sessions
+    WHERE expires_at < now() OR (is_active = FALSE AND last_active < now() - INTERVAL '1 hour');
+    GET DIAGNOSTICS v_sub = ROW_COUNT;
+    v_count := v_count + v_sub;
+
+    IF to_regclass('core.session_bindings') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.session_bindings WHERE expires_at IS NOT NULL AND expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.onboard_pins') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.onboard_pins WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.oauth_state') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.oauth_state WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.provider_cooldowns') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.provider_cooldowns WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
     RETURN v_count;
 END;
 $$ LANGUAGE plpgsql;

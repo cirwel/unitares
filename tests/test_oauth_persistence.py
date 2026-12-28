@@ -1106,38 +1106,74 @@ async def test_provider_survives_restart_with_postgres_store(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_postgres_store_reads_through_legacy_redis_and_backfills_pg(monkeypatch):
+async def test_postgres_store_reads_through_legacy_redis_without_backfill(monkeypatch):
+    """Pure read-through: PG miss reads from legacy Redis without writing back to PG."""
     fake_pg = _FakeOAuthPG()
     fake_redis = _FakeRedis()
-    fake_redis.ttls = {}
-
-    async def _ttl(key):
-        return fake_redis.ttls.get(key, -1)
-
-    fake_redis.ttl = _ttl
     monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
     _patch_redis(monkeypatch, fake_redis)
 
     legacy = RedisOAuthStore()
     await legacy.set("at:tok1", "legacy-token", 1200)
-    fake_redis.ttls["unitares:oauth:at:tok1"] = 900
     await legacy.set("client:c1", "legacy-client", 5000)
-    # No positive TTL reported for client:c1 -> uses bounded 86400s default.
-    fake_redis.ttls["unitares:oauth:client:c1"] = -1
 
     store = PostgresOAuthStore(fallback_redis=legacy)
     assert await store.get("at:tok1") == "legacy-token"
-    assert fake_pg.rows["at:tok1"][0] == "legacy-token"
-    assert fake_pg.ttls["at:tok1"] == 900
-
     assert await store.get("client:c1") == "legacy-client"
-    assert fake_pg.rows["client:c1"][0] == "legacy-client"
-    assert fake_pg.ttls["client:c1"] == 86400
+    # No write-on-read backfill into PostgreSQL.
+    assert "at:tok1" not in fake_pg.rows
+    assert "client:c1" not in fake_pg.rows
 
-    # Subsequent reads hit PostgreSQL even if legacy Redis is cleared.
-    fake_redis.data.clear()
-    assert await store.get("at:tok1") == "legacy-token"
-    assert await store.get("client:c1") == "legacy-client"
+    # Writing through set() persists in PG and clears the legacy Redis copy.
+    assert await store.set("at:tok1", "fresh-pg", 1200) is True
+    assert fake_pg.rows["at:tok1"][0] == "fresh-pg"
+    assert "unitares:oauth:at:tok1" not in fake_redis.data
+    assert await store.get("at:tok1") == "fresh-pg"
+
+
+@pytest.mark.asyncio
+async def test_postgres_store_concurrent_get_and_delete_cannot_recreate_row(monkeypatch):
+    """Codex #2 / Claude #3: an in-flight get() reading legacy Redis while
+    delete() runs must never recreate the deleted key in PostgreSQL."""
+    import asyncio
+
+    fake_pg = _FakeOAuthPG()
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+    _patch_redis(monkeypatch, fake_redis)
+
+    legacy = RedisOAuthStore()
+    await legacy.set("rt:raced", "legacy-rt", 3600)
+
+    read_entered = asyncio.Event()
+    release_read = asyncio.Event()
+
+    class _GatedFallback(OAuthStateStore):
+        async def get(self, key):
+            val = await legacy.get(key)
+            read_entered.set()
+            await release_read.wait()
+            return val
+
+        async def set(self, key, value, ttl):
+            return await legacy.set(key, value, ttl)
+
+        async def delete(self, *keys):
+            return await legacy.delete(*keys)
+
+    store = PostgresOAuthStore(fallback_redis=_GatedFallback())
+    get_task = asyncio.create_task(store.get("rt:raced"))
+    await read_entered.wait()
+
+    # Delete lands while get() is suspended after reading legacy Redis.
+    assert await store.delete("rt:raced") is True
+    release_read.set()
+    await get_task
+
+    # PG must remain empty and subsequent get() must return None.
+    assert "rt:raced" not in fake_pg.rows
+    assert "unitares:oauth:rt:raced" not in fake_redis.data
+    assert await store.get("rt:raced") is None
 
 
 @pytest.mark.asyncio
@@ -1152,9 +1188,7 @@ async def test_postgres_store_delete_removes_both_pg_and_legacy_redis(monkeypatc
     await legacy.set("rt:revoked", "old-refresh", 3600)
 
     store = PostgresOAuthStore(fallback_redis=legacy)
-    # Read-through migrates into PG while legacy Redis still holds the key.
     assert await store.get("rt:revoked") == "old-refresh"
-    assert "rt:revoked" in fake_pg.rows
     assert "unitares:oauth:rt:revoked" in fake_redis.data
 
     # Delete removes from both PG and legacy Redis so a subsequent read cannot resurrect it.
@@ -1163,18 +1197,15 @@ async def test_postgres_store_delete_removes_both_pg_and_legacy_redis(monkeypatc
     assert "unitares:oauth:rt:revoked" not in fake_redis.data
     assert await store.get("rt:revoked") is None
 
-    # Writing a new value to PG also clears any stale legacy Redis key.
-    await legacy.set("at:overwrite", "stale-redis", 3600)
-    assert await store.set("at:overwrite", "fresh-pg", 3600) is True
-    assert "unitares:oauth:at:overwrite" not in fake_redis.data
-    assert await store.get("at:overwrite") == "fresh-pg"
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redis_client", [None, _FakeRedis(fail=True)], ids=["absent", "failing"])
 async def test_postgres_store_degrades_cleanly_when_fallback_redis_unavailable(
     monkeypatch, redis_client
 ):
+    """When fallback_redis is configured but unreachable/failing, PG reads and
+    writes still succeed, while delete() returns False so callers do not drop
+    consumed-token guards when a legacy Redis key may still exist."""
     fake_pg = _FakeOAuthPG()
     monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
     _patch_redis(monkeypatch, redis_client)
@@ -1183,5 +1214,49 @@ async def test_postgres_store_degrades_cleanly_when_fallback_redis_unavailable(
     assert await store.set("at:pgonly", "v1", 60) is True
     assert await store.get("at:pgonly") == "v1"
     assert await store.get("at:miss") is None
-    assert await store.delete("at:pgonly") is True
+    # PG row is still deleted, but delete() reports False because fallback_redis failed.
+    assert await store.delete("at:pgonly") is False
+    assert "at:pgonly" not in fake_pg.rows
     assert await store.get("at:pgonly") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["returns_false", "raises"])
+async def test_postgres_store_delete_failure_in_fallback_keeps_refresh_guard(
+    monkeypatch, caplog, mode
+):
+    """Codex #1 / Claude #1: if fallback_redis.delete() returns False or raises,
+    PostgresOAuthStore.delete() returns False so exchange_refresh_token keeps
+    store_deleted=False and logs the error."""
+    import logging
+
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+
+    class _FailingFallback(OAuthStateStore):
+        async def get(self, key):
+            return None
+
+        async def set(self, key, value, ttl):
+            return False
+
+        async def delete(self, *keys):
+            if mode == "raises":
+                raise ConnectionError("redis unreachable")
+            return False
+
+    store = PostgresOAuthStore(fallback_redis=_FailingFallback())
+    provider = GovernanceOAuthProvider(store=store)
+    client = _dcr_client("pg-guard-1")
+    await provider.register_client(client)
+    tokens = await _sign_in(provider, client)
+
+    entry = await provider.load_refresh_token(client, tokens.refresh_token)
+    assert entry is not None
+    with caplog.at_level(logging.ERROR, logger="src.oauth_provider"):
+        await provider.exchange_refresh_token(client, entry, [])
+
+    digest = _digest(tokens.refresh_token)
+    assert digest in provider._consumed_refresh
+    assert provider._consumed_refresh[digest][2] is False  # store_deleted=False retained
+    assert any("could NOT be deleted" in r.getMessage() for r in caplog.records)
