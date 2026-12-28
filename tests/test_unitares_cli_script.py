@@ -1977,3 +1977,102 @@ cmd_export "$@"
     argv = json.loads(record.read_text())
     assert argv[0] == "/repo/scripts/ops/export_record.py"
     assert argv[1:] == expected
+
+
+def test_migrate_quiesced_runs_migrations_before_image_swap_and_blocks_while_age_installed(tmp_path):
+    """On an already-running postgres-age container, _migrate_quiesced runs
+    backup + migrations BEFORE swapping the image, then fails closed if 'age'
+    is still in pg_extension so migration 089 runs with age.so present and
+    pg_dump is not broken by a premature swap."""
+    events = tmp_path / "events.log"
+    script = f'''
+eval "$(sed -n '/^_db_schema_version()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p;/^_rollback_code()/,/^}}/p' "{CLI}")"
+_migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+_compose() {{
+    printf 'compose %s\\n' "$*" >> "{events}"
+    case "$*" in
+        "ps --status running --services")
+            printf 'postgres-age\\n'
+            return 0
+            ;;
+        *"SELECT COALESCE(MAX(version), 0)"*)
+            echo 88
+            return 0
+            ;;
+        *"pg_extension WHERE extname = 'age'"*)
+            echo t
+            return 0
+            ;;
+    esac
+    return 0
+}}
+_backup_db() {{ printf 'backup %s\\n' "$1" >> "{events}"; BACKUP_FILE=/tmp/fake.sql.gz; return 0; }}
+_migrations() {{
+    printf 'migrations %s\\n' "$*" >> "{events}"
+    if [ "$#" -eq 0 ]; then
+        echo "1 pending migration (089)"
+    fi
+    return 0
+}}
+_migrate_quiesced v5.3.0
+rc=$?
+printf 'rc=%d blocked=%s\\n' "$rc" "${{MIGRATION_AGE_SWAP_BLOCKED:-0}}" >> "{events}"
+_recover_same_target_migration_failure v5.3.0
+exit "$rc"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 1
+    assert "Apache AGE is still installed in pg_extension" in out.stderr
+    assert "DROP EXTENSION IF EXISTS age CASCADE;" in out.stderr
+    assert "RESET session_preload_libraries" in out.stderr
+    assert "Leaving postgres-age running on its current image" in out.stderr
+    trace = events.read_text().splitlines()
+    # Backup and --apply ran on the existing container; no image swap happened.
+    assert "backup v5.3.0" in trace
+    assert "migrations --apply --dialectic-writers-quiesced" in trace
+    assert not any("up -d --build --wait postgres-age" in line for line in trace)
+    assert not any("up -d --no-build --wait" in line for line in trace)
+    assert "rc=1 blocked=1" in trace
+
+
+def test_migrate_quiesced_swaps_running_postgres_after_age_is_dropped(tmp_path):
+    """Once 'age' is absent from pg_extension on an already-running
+    postgres-age container, _migrate_quiesced runs migrations first and then
+    updates postgres-age to the new image."""
+    events = tmp_path / "events.log"
+    script = f'''
+eval "$(sed -n '/^_db_schema_version()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+_migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+_compose() {{
+    printf 'compose %s\\n' "$*" >> "{events}"
+    case "$*" in
+        "ps --status running --services")
+            printf 'postgres-age\\n'
+            return 0
+            ;;
+        *"SELECT COALESCE(MAX(version), 0)"*)
+            echo 89
+            return 0
+            ;;
+        *"pg_extension WHERE extname = 'age'"*)
+            echo f
+            return 0
+            ;;
+    esac
+    return 0
+}}
+_backup_db() {{ printf 'backup %s\\n' "$1" >> "{events}"; return 0; }}
+_migrations() {{
+    printf 'migrations %s\\n' "$*" >> "{events}"
+    echo "No pending migrations"
+    return 0
+}}
+_migrate_quiesced v5.3.0
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    trace = events.read_text().splitlines()
+    idx_mig = next(i for i, line in enumerate(trace) if line.startswith("migrations"))
+    idx_age = next(i for i, line in enumerate(trace) if "pg_extension WHERE extname = 'age'" in line)
+    idx_up = next(i for i, line in enumerate(trace) if "compose up -d --build --wait postgres-age" in line)
+    assert idx_mig < idx_age < idx_up

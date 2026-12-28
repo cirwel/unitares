@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import getpass
 import hashlib
 import json
 import os
@@ -32,12 +33,22 @@ except ImportError:  # pragma: no cover - exercised by installed-package CI
 
 
 TAP = "cirwel/unitares"
-FORMULAE = (
+REQUIRED_FORMULAE = (
     "unitares",
     "unitares-lease-plane",
+)
+OPTIONAL_FORMULAE = (
     "unitares-pgvector",
 )
+RETIRED_FORMULAE = (
+    "apache-age",
+    "unitares-age",
+)
+FORMULAE = REQUIRED_FORMULAE + OPTIONAL_FORMULAE
 QUALIFIED_FORMULAE = tuple(f"{TAP}/{name}" for name in FORMULAE)
+_ALLOWED_JOURNAL_FORMULAE = frozenset(
+    (*REQUIRED_FORMULAE, *OPTIONAL_FORMULAE, *RETIRED_FORMULAE)
+)
 JOURNAL_VERSION = 1
 BACKUP_INDEX_VERSION = 1
 CLEANUP_JOURNAL_VERSION = 1
@@ -63,6 +74,16 @@ class NativeUpdater:
         self.journal_path = self.state_dir / "native-update.json"
         self.backup_index_path = self.state_dir / "native-update-backups.json"
         self.cleanup_journal_path = self.state_dir / "native-update-cleanup.json"
+        self._active_formulae: tuple[str, ...] | None = None
+
+    def _active_formula_names(
+        self, mapping: dict[str, dict[str, object]] | None = None
+    ) -> tuple[str, ...]:
+        if mapping is not None:
+            return tuple(name for name in FORMULAE if name in mapping)
+        if self._active_formulae is not None:
+            return self._active_formulae
+        return FORMULAE
 
     def _brew_process(self, *args: str, timeout: int = 1800, refresh: bool = False):
         env = dict(self.brew.env, HOMEBREW_NO_ANALYTICS="1")
@@ -94,16 +115,24 @@ class NativeUpdater:
             raise Refusal(
                 "Homebrew returned an unreadable UNITARES package inventory."
             ) from exc
-        if set(by_name) != set(FORMULAE):
+        if not set(REQUIRED_FORMULAE) <= set(by_name):
             raise Refusal(
                 "Homebrew did not return the complete managed UNITARES package set."
             )
         inventory: dict[str, dict[str, object]] = {}
         for name in FORMULAE:
-            formula = by_name[name]
+            formula = by_name.get(name)
+            if formula is None:
+                if name in OPTIONAL_FORMULAE:
+                    continue
+                raise Refusal(
+                    "Homebrew did not return the complete managed UNITARES package set."
+                )
+            installed = formula.get("installed") or []
+            if name in OPTIONAL_FORMULAE and not installed:
+                continue
             if formula.get("tap") != TAP:
                 raise Refusal(f"{name} is not owned by the {TAP} tap.")
-            installed = formula.get("installed") or []
             linked = str(formula.get("linked_keg") or "")
             if not installed or not linked:
                 raise Refusal(
@@ -114,6 +143,7 @@ class NativeUpdater:
                 "target": _target_version(formula),
                 "pinned": bool(formula.get("pinned")),
             }
+        self._active_formulae = tuple(name for name in FORMULAE if name in inventory)
         return inventory
 
     def repair_managed_links(self) -> None:
@@ -128,17 +158,26 @@ class NativeUpdater:
             raise Refusal(
                 "Homebrew returned an unreadable UNITARES package inventory."
             ) from exc
-        if set(by_name) != set(FORMULAE):
+        if not set(REQUIRED_FORMULAE) <= set(by_name):
             raise Refusal(
                 "Homebrew did not return the complete managed UNITARES package set."
             )
         if len(FORMULAE) != len(QUALIFIED_FORMULAE):
             raise Refusal("The managed Homebrew formula configuration is inconsistent.")
         for name, qualified in zip(FORMULAE, QUALIFIED_FORMULAE):
-            formula = by_name[name]
+            formula = by_name.get(name)
+            if formula is None:
+                if name in OPTIONAL_FORMULAE:
+                    continue
+                raise Refusal(
+                    "Homebrew did not return the complete managed UNITARES package set."
+                )
+            installed = formula.get("installed") or []
+            if name in OPTIONAL_FORMULAE and not installed:
+                continue
             if formula.get("tap") != TAP:
                 raise Refusal(f"{name} is not owned by the {TAP} tap.")
-            if not formula.get("installed"):
+            if not installed:
                 raise Refusal(
                     f"The interrupted update left no installed {name} keg. Reinstall that managed formula, "
                     "then run `unitares update --resume`."
@@ -234,11 +273,15 @@ class NativeUpdater:
                     "The native update journal is incomplete; preserve and inspect it."
                 )
             target = state["target"]
-            if set(target) != set(FORMULAE) or any(
-                not isinstance(target[name], dict)
-                or not isinstance(target[name].get("target"), str)
-                or not isinstance(target[name].get("installed"), str)
-                for name in FORMULAE
+            target_keys = set(target)
+            if (
+                not (set(REQUIRED_FORMULAE) <= target_keys <= _ALLOWED_JOURNAL_FORMULAE)
+                or any(
+                    not isinstance(target[name], dict)
+                    or not isinstance(target[name].get("target"), str)
+                    or not isinstance(target[name].get("installed"), str)
+                    for name in target
+                )
             ):
                 raise Refusal("The native update journal has an invalid package plan.")
         return state
@@ -792,6 +835,100 @@ class NativeUpdater:
             raise Refusal("The installed migration planner refused the database state.")
         return "No pending migrations" not in output, output
 
+    @staticmethod
+    def _quote_ident(name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
+
+    def clear_legacy_age_session_preload(self) -> list[str]:
+        """Reset legacy session_preload_libraries='age' settings before AGE removal.
+
+        Older v5.2.0 Homebrew installs set ``session_preload_libraries='age'`` on
+        the application role/database. Leaving that GUC in ``pg_db_role_setting``
+        locks out connections once ``apache-age`` / ``unitares-age`` is removed.
+        """
+        rows = self._database_value(
+            "SELECT COALESCE(d.datname, '') || E'\\t' || COALESCE(rl.rolname, '') "
+            "FROM pg_db_role_setting s "
+            "LEFT JOIN pg_database d ON d.oid = s.setdatabase "
+            "LEFT JOIN pg_roles rl ON rl.oid = s.setrole "
+            "WHERE ((s.setdatabase = 0 OR d.datname = current_database()) "
+            "AND (s.setrole = 0 OR rl.rolname = current_user) "
+            "AND (s.setdatabase <> 0 OR s.setrole <> 0)) "
+            "AND EXISTS ("
+            "SELECT 1 FROM unnest(s.setconfig) AS cfg "
+            "WHERE cfg LIKE 'session_preload_libraries=%' "
+            "AND cfg ~ '(^|=|[,[:space:]])age([,[:space:]]|$)'"
+            ")"
+        )
+        if not rows:
+            return []
+        statements: list[str] = []
+        for line in rows.splitlines():
+            if "\t" not in line:
+                continue
+            datname, rolname = line.split("\t", 1)
+            if rolname and datname:
+                statements.append(
+                    f"ALTER ROLE {self._quote_ident(rolname)} "
+                    f"IN DATABASE {self._quote_ident(datname)} "
+                    "RESET session_preload_libraries;"
+                )
+            elif rolname:
+                statements.append(
+                    f"ALTER ROLE {self._quote_ident(rolname)} "
+                    "RESET session_preload_libraries;"
+                )
+            elif datname:
+                statements.append(
+                    f"ALTER DATABASE {self._quote_ident(datname)} "
+                    "RESET session_preload_libraries;"
+                )
+        if not statements:
+            return []
+        reset_sql = "\n".join(statements)
+        psql = self.brew.prefix / "opt/postgresql@17/bin/psql"
+        public_url, env = self.brew.database_environment()
+        result = run(
+            [str(psql), "-X", "-Atq", "-v", "ON_ERROR_STOP=1", public_url, "-c", reset_sql],
+            env=env,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            # session_preload_libraries is superuser-only; retry via the local
+            # Homebrew PostgreSQL 17 administrator role.
+            admin_env = {k: v for k, v in self.brew.env.items() if not k.startswith("PG")}
+            admin_env.update(PGCONNECT_TIMEOUT="5", PGPASSFILE="/dev/null")
+            result = run(
+                [
+                    str(psql),
+                    "-X",
+                    "-w",
+                    "-h",
+                    "127.0.0.1",
+                    "-p",
+                    "5432",
+                    "-U",
+                    getpass.getuser(),
+                    "-d",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-Atq",
+                    "-c",
+                    reset_sql,
+                ],
+                env=admin_env,
+                timeout=30,
+            )
+        if result.returncode != 0:
+            raise Refusal(
+                "Legacy session_preload_libraries='age' is still set in PostgreSQL and could not be reset automatically. "
+                "Run as a PostgreSQL superuser before removing Apache AGE:\n  "
+                + "\n  ".join(statements)
+            )
+        print("✓ Cleared legacy Apache AGE session_preload_libraries setting(s).")
+        return statements
+
     def apply_migrations(self) -> None:
         self.verify_quiesced()
         public_url, env = self.brew.database_environment()
@@ -818,9 +955,10 @@ class NativeUpdater:
                 "Database migrations did not complete. The new package remains installed and both writers "
                 "remain stopped; repair forward, then run `unitares update --resume`."
             )
+        self.clear_legacy_age_session_preload()
 
     def managed_pins(self, action: str) -> None:
-        for name in FORMULAE:
+        for name in self._active_formula_names():
             result = run([self.brew.brew, action, name], env=self.brew.env, timeout=60)
             # unpin is allowed to report that a formula was not pinned; pin is
             # idempotent on current Homebrew. Other failures are actionable.
@@ -853,6 +991,7 @@ class NativeUpdater:
         self._secure_state_dir(create=True)
         log_path = self.state_dir / "native-update-homebrew.log"
         env = dict(self.brew.env, HOMEBREW_NO_INSTALL_CLEANUP="1")
+        qualified = tuple(f"{TAP}/{name}" for name in self._active_formula_names())
         try:
             fd = os.open(
                 log_path,
@@ -861,7 +1000,7 @@ class NativeUpdater:
             )
             with os.fdopen(fd, "w") as output:
                 result = subprocess.run(
-                    [self.brew.brew, "upgrade", "--formula", *QUALIFIED_FORMULAE],
+                    [self.brew.brew, "upgrade", "--formula", *qualified],
                     env=env,
                     text=True,
                     stdout=output,
@@ -882,14 +1021,17 @@ class NativeUpdater:
             )
 
     def install_packages(self, target: dict[str, dict[str, object]]) -> None:
+        active = self._active_formula_names(target)
+        self._active_formulae = active
         self.managed_pins("unpin")
         try:
             self._upgrade_packages()
             installed = self.inventory()
             mismatches = [
                 name
-                for name in FORMULAE
-                if installed[name]["installed"] != target[name]["target"]
+                for name in active
+                if name not in installed
+                or installed[name]["installed"] != target[name]["target"]
             ]
             if mismatches:
                 raise Refusal(
@@ -940,7 +1082,7 @@ class NativeUpdater:
         self, inventory: dict[str, dict[str, object]], *, local_metadata: bool
     ) -> None:
         print("Installation: Homebrew")
-        for name in FORMULAE:
+        for name in self._active_formula_names(inventory):
             item = inventory[name]
             suffix = (
                 "" if item["installed"] == item["target"] else f" → {item['target']}"
@@ -1031,10 +1173,15 @@ class NativeUpdater:
         self.repair_managed_links()
         self.managed_pins("pin")
         live = self.inventory()
+        active_names = tuple(
+            name for name in FORMULAE if name in live or name in state["target"]
+        )
         changed = [
             name
-            for name in FORMULAE
-            if live[name]["installed"] != state["target"][name]["installed"]
+            for name in active_names
+            if name not in live
+            or name not in state["target"]
+            or live[name]["installed"] != state["target"][name]["installed"]
         ]
         if changed:
             raise Refusal(
@@ -1134,7 +1281,10 @@ class NativeUpdater:
             self.write_journal(state)
         if state["stage"] == "backed_up":
             self.verify_quiesced()
-            package_inventory = state["target"]
+            active_in_journal = self._active_formula_names(state["target"])
+            package_inventory = {
+                name: state["target"][name] for name in active_in_journal
+            }
             if loaded_from_journal:
                 # Tap metadata can change between any interrupted journal stage
                 # and this recovery. Resolve it again before package changes and
@@ -1142,9 +1292,11 @@ class NativeUpdater:
                 self.refresh_tap()
                 self.repair_managed_links()
                 refreshed = self.inventory()
+                active = self._active_formula_names(refreshed)
                 targets_changed = any(
-                    refreshed[name]["target"] != state["target"][name]["target"]
-                    for name in FORMULAE
+                    name not in state["target"]
+                    or refreshed[name]["target"] != state["target"][name]["target"]
+                    for name in active
                 )
                 self.report(refreshed, local_metadata=False)
                 if targets_changed and not self._confirm(
@@ -1160,17 +1312,21 @@ class NativeUpdater:
                     state.setdefault("superseded_targets", []).append(
                         {
                             name: state["target"][name]["target"]
-                            for name in FORMULAE
+                            for name in active
+                            if name in state["target"]
                         }
                     )
-                for name in FORMULAE:
-                    state["target"][name]["target"] = refreshed[name]["target"]
+                for name in active:
+                    if name in state["target"]:
+                        state["target"][name]["target"] = refreshed[name]["target"]
+                    else:
+                        state["target"][name] = dict(refreshed[name])
                 package_inventory = {
                     name: {
                         **state["target"][name],
                         "installed": refreshed[name]["installed"],
                     }
-                    for name in FORMULAE
+                    for name in active
                 }
             if loaded_from_journal and initial_stage == "backed_up":
                 # A prior package attempt may have been interrupted. Refresh

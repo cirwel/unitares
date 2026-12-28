@@ -786,10 +786,24 @@ class PostgresBackend(
             try:
                 from src.embeddings import get_active_table_name
 
-                regclass = await conn.fetchval(
-                    "SELECT to_regclass($1)", get_active_table_name()
+                pgvector_table_available = bool(
+                    await conn.fetchval(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM pg_extension WHERE extname = 'vector'
+                        ) AND EXISTS (
+                            SELECT 1
+                            FROM pg_attribute a
+                            JOIN pg_type t ON t.oid = a.atttypid
+                            WHERE a.attrelid = to_regclass($1)
+                              AND a.attname = 'embedding'
+                              AND NOT a.attisdropped
+                              AND t.typname = 'vector'
+                        )
+                        """,
+                        get_active_table_name(),
+                    )
                 )
-                pgvector_table_available = regclass is not None
             except Exception:
                 pgvector_table_available = None
 

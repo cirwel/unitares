@@ -1310,14 +1310,29 @@ _backup_hint() {
     return 0
 }
 
+_db_has_age_extension() {
+    # Check whether Apache AGE is still installed in pg_extension on the running
+    # postgres-age container. Prints 't' or 'f' (or empty on mock stubs) and
+    # returns non-zero if psql itself fails.
+    _compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc \
+        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'age')" 2>/dev/null | tr -d '[:space:]'
+}
+
 _migrate_quiesced() {
     # Apply this checkout's pending migrations with nothing else writing: stop
-    # the services that write to the database, start the database on this
-    # release's image, back it up when migrations are pending, then apply.
+    # the services that write to the database, back it up when migrations are
+    # pending, then apply.
+    #
+    # When postgres-age is ALREADY running (e.g. upgrading a v5.2.0 deployment
+    # whose container still carries age.so), run backup and migrations BEFORE
+    # rebuilding/restarting postgres-age so migration 089 can backfill AGE
+    # edges while age.so is present, then fail closed if 'age' is still
+    # installed in pg_extension before swapping to the no-AGE PG18 image.
     # The caller brings the stack back up on success. On failure it restarts
-    # only when the protected dialectic frontier is proven unchanged; otherwise
-    # both writers stay stopped for forward repair.
-    local target="$1" plan apply_rc
+    # only when the protected dialectic frontier is proven unchanged (and no
+    # AGE-image swap guard fired); otherwise both writers stay stopped.
+    local target="$1" plan apply_rc pg_already_running=0 has_age=""
+    MIGRATION_AGE_SWAP_BLOCKED=0
     if MIGRATION_RUNNING_BEFORE=$(_compose ps --status running --services 2>/dev/null); then
         MIGRATION_RUNNING_BEFORE_OK=1
     else
@@ -1334,22 +1349,51 @@ _migrate_quiesced() {
         echo "error: could not confirm governance-mcp and lease-plane stopped, so nothing was migrated." >&2
         return 1
     fi
-    echo "… Starting the database"
-    _compose up -d --build --wait postgres-age >/dev/null || { echo "error: the database did not start; see: unitares logs postgres-age" >&2; return 1; }
+    if printf '%s\n' "$running" | grep -qx postgres-age; then
+        pg_already_running=1
+    else
+        echo "… Starting the database"
+        _compose up -d --build --wait postgres-age >/dev/null || { echo "error: the database did not start; see: unitares logs postgres-age" >&2; return 1; }
+    fi
     MIGRATION_SCHEMA_BEFORE=$(_db_schema_version)
     MIGRATION_SCHEMA_AFTER="$MIGRATION_SCHEMA_BEFORE"
     plan=$(_migrations) || { printf '%s\n' "$plan"; return 1; }
-    case "$plan" in
-        *"No pending migrations"*) echo "  No pending migrations."; return 0 ;;
-    esac
-    printf '%s\n' "$plan"
-    _backup_db "$target" || return 1
-    echo "… Applying database migrations"
-    MIGRATION_APPLY_ATTEMPTED=1
     apply_rc=0
-    _migrations --apply --dialectic-writers-quiesced || apply_rc=$?
-    MIGRATION_SCHEMA_AFTER=$(_db_schema_version)
-    return "$apply_rc"
+    case "$plan" in
+        *"No pending migrations"*)
+            echo "  No pending migrations."
+            ;;
+        *)
+            printf '%s\n' "$plan"
+            _backup_db "$target" || return 1
+            echo "… Applying database migrations"
+            MIGRATION_APPLY_ATTEMPTED=1
+            _migrations --apply --dialectic-writers-quiesced || apply_rc=$?
+            MIGRATION_SCHEMA_AFTER=$(_db_schema_version)
+            if [ "$apply_rc" -ne 0 ]; then
+                return "$apply_rc"
+            fi
+            ;;
+    esac
+    if [ "$pg_already_running" = "1" ]; then
+        if ! has_age=$(_db_has_age_extension); then
+            echo "error: could not verify whether Apache AGE is still installed in pg_extension; refusing to swap the database image." >&2
+            return 1
+        fi
+        if [ "$has_age" = "t" ]; then
+            MIGRATION_AGE_SWAP_BLOCKED=1
+            echo "error: Apache AGE is still installed in pg_extension on the running postgres-age container." >&2
+            echo "       Migration 089 has preserved all AGE graph data in PostgreSQL knowledge.* tables." >&2
+            echo "       Switching to the no-AGE PostgreSQL 18 image before dropping 'age' will break future pg_dump." >&2
+            echo "       Drop the retired extension and reset any AGE session_preload_libraries inside the still-running container, then re-run 'unitares update --to ${target}':" >&2
+            echo "         docker compose exec -T postgres-age psql -U postgres -d governance -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" >&2
+            echo "         docker compose exec -T postgres-age psql -U postgres -d governance -c \"ALTER DATABASE governance RESET session_preload_libraries; ALTER ROLE postgres RESET session_preload_libraries;\"" >&2
+            return 1
+        fi
+        echo "… Updating the database container"
+        _compose up -d --build --wait postgres-age >/dev/null || { echo "error: the database did not start; see: unitares logs postgres-age" >&2; return 1; }
+    fi
+    return 0
 }
 
 _dialectic_frontier_advanced() {
@@ -1382,6 +1426,12 @@ _recover_same_target_migration_failure() {
     # to a newer release, a bare `_compose up` would build and start the new
     # release's services over a partly migrated database (#2891).
     local target="$1"
+    if [ "${MIGRATION_AGE_SWAP_BLOCKED:-0}" = "1" ]; then
+        echo "       Leaving postgres-age running on its current image with governance-mcp and lease-plane stopped." >&2
+        _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
+        _backup_hint
+        return 1
+    fi
     if _dialectic_frontier_advanced; then
         echo "error: migrations did not complete on $target." >&2
         echo "       REFUSING to restart existing images: the protected dialectic schema frontier advanced or cannot be proven unchanged." >&2
@@ -1412,6 +1462,13 @@ _rollback_code() {
     # forward-only: old Python sweepers are not generation-fenced and pre-078
     # BEAM assumes a uniqueness constraint that 078 removes.
     local root="$1" current="$2" current_sha="$3" target="$4"
+    if [ "${MIGRATION_AGE_SWAP_BLOCKED:-0}" = "1" ]; then
+        echo "       Leaving ${target} checked out and postgres-age running on its current image with writers stopped." >&2
+        echo "       Drop Apache AGE as instructed above, then re-run 'unitares update --to ${target}'." >&2
+        _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
+        _backup_hint
+        return 1
+    fi
     if _dialectic_frontier_advanced; then
         echo "       REFUSING automatic code rollback: the protected schema advanced or could not be proven unchanged (before=${MIGRATION_SCHEMA_BEFORE:-unknown}, after=${MIGRATION_SCHEMA_AFTER:-unknown})." >&2
         echo "       Leaving $target checked out and both dialectic writers stopped; pre-frontier code must not run on this schema." >&2
@@ -1532,6 +1589,7 @@ cmd_update() {
     MIGRATION_SCHEMA_BEFORE=""
     MIGRATION_SCHEMA_AFTER=""
     MIGRATION_APPLY_ATTEMPTED=0
+    MIGRATION_AGE_SWAP_BLOCKED=0
     MIGRATION_RUNNING_BEFORE=""
     MIGRATION_RUNNING_BEFORE_OK=0
     if [ "$current_sha" = "$target_sha" ]; then

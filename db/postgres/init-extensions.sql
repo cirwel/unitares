@@ -4,7 +4,6 @@
 -- Required core extensions (ship in stock PostgreSQL contrib)
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
 -- Optional: pgvector for vector similarity search (e.g. bge-m3 / HNSW)
 DO $$
@@ -15,4 +14,4 @@ BEGIN
 END $$;
 
 -- Log success
-DO $$ BEGIN RAISE NOTICE 'Extensions initialized: pgcrypto, pg_trgm, uuid-ossp (+ optional vector)'; END $$;
+DO $$ BEGIN RAISE NOTICE 'Extensions initialized: pgcrypto, pg_trgm (+ optional vector)'; END $$;

@@ -1,8 +1,8 @@
-"""all-MiniLM-L6-v2 on NumPy, for the install that brings its own database.
+"""all-MiniLM-L6-v2 on NumPy, for zero-extension semantic search on PostgreSQL.
 
-The `unitares` command searches findings by meaning without PyTorch: this runs
-the same model file sentence-transformers does, through NumPy, and returns the
-same vectors (scripts/ci/meaning_search_check.py compares them). The model is
+Searches findings by meaning without PyTorch or pgvector: this runs the same
+model file sentence-transformers does, through NumPy, and returns the same
+vectors (scripts/ci/meaning_search_check.py compares them). The model is
 fetched in the background on first start and checked against the pinned digests
 below. Until it is there, search uses words only.
 
@@ -10,7 +10,12 @@ Why not a package: sentence-transformers needs PyTorch, onnxruntime has no
 wheel for Intel Macs, and tokenizers 1.0 replaced the calls that other
 packages still use. This model and its vocabulary do not change.
 
-Selected by UNITARES_EMBEDDING_RUNTIME=numpy, which src/local_install.py sets.
+Selected by ``UNITARES_EMBEDDING_RUNTIME=numpy``. All four install surfaces
+configure this explicitly (``uvx`` via ``src/local_install.py``, Homebrew via
+``scripts/install/homebrew_services.py``, Docker Compose via
+``docker-compose.yml``, and Glama via ``docker/glama/supervise.py``); leaving
+the variable unset keeps the runtime off on bare checkouts and test runs so
+tests never trigger model downloads.
 """
 
 from __future__ import annotations
