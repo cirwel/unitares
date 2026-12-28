@@ -1604,7 +1604,7 @@ async def handle_get_discovery_details(arguments: Dict[str, Any]) -> Sequence[Te
                 # Backend doesn't support chain traversal
                 response["response_chain"] = {
                     "error": "Response chain traversal not supported by current backend",
-                    "note": "Use AGE backend (UNITARES_KNOWLEDGE_BACKEND=age) for full graph features"
+                    "note": "Configure the PostgreSQL knowledge backend for response chain traversal"
                 }
 
         await _broadcast_knowledge_read(

@@ -161,16 +161,14 @@ class TestNoEmbeddingsSkipsGracefully:
         """Missing embeddings don't crash — returns skipped status."""
         extractor = ConceptExtractor()
 
+        mock_conn = AsyncMock()
+        mock_conn.fetch = AsyncMock(return_value=[])
+
         mock_db = MagicMock()
-        # graph_query returns tag-discovery pairs but no embeddings exist
-        mock_db.graph_query = AsyncMock(return_value=[
+        mock_db.kg_tags_with_discoveries = AsyncMock(return_value=[
             {"tag_name": "python", "discovery_id": "d1"},
             {"tag_name": "python", "discovery_id": "d2"},
         ])
-
-        mock_conn = AsyncMock()
-        mock_conn.fetch = AsyncMock(return_value=[])  # no embeddings
-
         mock_db.acquire = MagicMock(return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_conn),
             __aexit__=AsyncMock(return_value=False),
@@ -186,15 +184,14 @@ class TestNoEmbeddingsSkipsGracefully:
 class TestEndToEndMock:
     @pytest.mark.asyncio
     async def test_full_pipeline_with_mocked_db(self):
-        """Full pipeline with mocked DB returns expected Concepts."""
+        """Full SQL pipeline with mocked DB returns expected Concepts."""
         extractor = ConceptExtractor(
             merge_cosine_threshold=0.75,
             merge_co_occurrence_min=2,
             split_min_discoveries=100,  # high threshold to avoid splits
         )
 
-        # Phase 1: Tags with discoveries
-        graph_rows = [
+        tag_rows = [
             {"tag_name": "python", "discovery_id": "d1"},
             {"tag_name": "python", "discovery_id": "d2"},
             {"tag_name": "python", "discovery_id": "d3"},
@@ -204,7 +201,6 @@ class TestEndToEndMock:
             {"tag_name": "rust", "discovery_id": "d5"},
         ]
 
-        # Phase 2: Embeddings — python and py3 are similar, rust is different
         embedding_rows = [
             {"discovery_id": "d1", "embedding": "[1.0,0.0,0.0]"},
             {"discovery_id": "d2", "embedding": "[0.98,0.1,0.0]"},
@@ -213,19 +209,15 @@ class TestEndToEndMock:
             {"discovery_id": "d5", "embedding": "[0.0,0.95,0.1]"},
         ]
 
-        mock_db = MagicMock()
-        mock_db.graph_query = AsyncMock(side_effect=[
-            graph_rows,  # Phase 1: tag query
-            [],  # Phase 7: concept node 1
-            [], [], [],  # Phase 7: ABOUT edges for concept 1
-            [],  # Phase 7: concept node 2
-            [], [],  # Phase 7: ABOUT edges for concept 2
-            [],  # Phase 8: concept id listing (the two concepts share no discovery)
-        ])
-
         mock_conn = AsyncMock()
         mock_conn.fetch = AsyncMock(return_value=embedding_rows)
 
+        mock_db = MagicMock()
+        mock_db.kg_tags_with_discoveries = AsyncMock(return_value=tag_rows)
+        mock_db.kg_upsert_concept_and_members = AsyncMock(side_effect=lambda _c, _l, _t, ids: len(ids))
+        mock_db.kg_replace_concept_relations = AsyncMock(side_effect=lambda _ids, rels: len(rels))
+        mock_db.kg_list_concept_ids = AsyncMock(return_value=[])
+        mock_db.kg_delete_concepts = AsyncMock(return_value=[])
         mock_db.acquire = MagicMock(return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_conn),
             __aexit__=AsyncMock(return_value=False),
@@ -273,22 +265,44 @@ class TestWriteFailuresAreSurfaced:
             {"concept_id": "c2", "label": "b", "source_tags": ["b"], "discovery_ids": ["d2"]},
         ]
         mock_db = MagicMock()
-        mock_db.graph_query = AsyncMock(side_effect=RuntimeError("boom"))
+        mock_db.kg_upsert_concept_and_members = AsyncMock(side_effect=RuntimeError("boom"))
+        mock_db.kg_replace_concept_relations = AsyncMock(side_effect=AssertionError("should not run after concept failure"))
 
         with patch("src.concept_extraction.get_db", return_value=mock_db), \
                 patch("src.concept_extraction.logger") as mock_logger:
             written = await extractor._write_to_graph(concepts, {})
 
         assert written["concepts"] == 0
-        assert written["failures"] == {"concept_node": 2, "relates_to_edge": 1}
+        assert written["failures"] == {"concept_node": 2}
         # One warning per failure kind, not one per failed write.
-        assert mock_logger.warning.call_count == 2
+        assert mock_logger.warning.call_count == 1
         assert "boom" in mock_logger.warning.call_args_list[0].args[0]
+
+    @pytest.mark.asyncio
+    async def test_relation_replace_failure_is_recorded(self):
+        extractor = ConceptExtractor()
+        concepts = [
+            {"concept_id": "c1", "label": "a", "source_tags": ["a"], "discovery_ids": ["d1", "d2"]},
+            {"concept_id": "c2", "label": "b", "source_tags": ["b"], "discovery_ids": ["d2"]},
+        ]
+        mock_db = MagicMock()
+        mock_db.kg_upsert_concept_and_members = AsyncMock(side_effect=lambda _c, _l, _t, ids: len(ids))
+        mock_db.kg_replace_concept_relations = AsyncMock(side_effect=RuntimeError("rel boom"))
+
+        with patch("src.concept_extraction.get_db", return_value=mock_db), \
+                patch("src.concept_extraction.logger") as mock_logger:
+            written = await extractor._write_to_graph(concepts, {})
+
+        assert written["concepts"] == 2
+        assert written["relates_to_edges"] == 0
+        assert written["failures"] == {"relates_to_edge": 1}
+        assert mock_logger.warning.call_count == 1
+        assert "rel boom" in mock_logger.warning.call_args_list[0].args[0]
 
     @pytest.mark.asyncio
     async def test_partial_failure_reports_completed_with_errors(self):
         extractor = ConceptExtractor(split_min_discoveries=100)
-        graph_rows = [
+        tag_rows = [
             {"tag_name": "python", "discovery_id": "d1"},
             {"tag_name": "python", "discovery_id": "d2"},
         ]
@@ -296,15 +310,13 @@ class TestWriteFailuresAreSurfaced:
             {"discovery_id": "d1", "embedding": "[1.0,0.0,0.0]"},
             {"discovery_id": "d2", "embedding": "[0.98,0.1,0.0]"},
         ]
-        mock_db = MagicMock()
-        mock_db.graph_query = AsyncMock(side_effect=[
-            graph_rows,  # Phase 1
-            [],  # concept node
-            [],  # ABOUT d1
-            RuntimeError("edge refused"),  # ABOUT d2
-        ])
+
         mock_conn = AsyncMock()
         mock_conn.fetch = AsyncMock(return_value=embedding_rows)
+        mock_db = MagicMock()
+        mock_db.kg_tags_with_discoveries = AsyncMock(return_value=tag_rows)
+        mock_db.kg_upsert_concept_and_members = AsyncMock(side_effect=RuntimeError("edge refused"))
+        mock_db.kg_list_concept_ids = AsyncMock(side_effect=AssertionError("prune should not run"))
         mock_db.acquire = MagicMock(return_value=AsyncMock(
             __aenter__=AsyncMock(return_value=mock_conn),
             __aexit__=AsyncMock(return_value=False),
@@ -314,13 +326,9 @@ class TestWriteFailuresAreSurfaced:
             result = await extractor.run()
 
         assert result["status"] == "completed_with_errors"
-        assert result["concepts_created"] == 1
-        assert result["about_edges_created"] == 1
-        assert result["write_failures"] == {"about_edge": 1}
-        # A failed edge write means the run's own output is incomplete, so the
-        # previous run's concepts are left alone and the graph is not listed.
-        assert mock_db.graph_query.await_count == 4
-        assert result["stale_prune_skipped"] == "a write failed"
+        assert result["concepts_created"] == 0
+        assert result["write_failures"] == {"concept_node": 1}
+        assert result["stale_prune_skipped"] == "not every planned concept was written"
         assert result["stale_prune_failures"] == 0
         assert result["stale_concepts_deleted"] == 0
 
@@ -348,21 +356,9 @@ class TestBackgroundTaskSurfacesErrors:
 
 
 class TestStaleConceptsArePruned:
-    """A regrouped cluster gets a new id; the run must remove the old vertex."""
+    """A regrouped cluster gets a new id; the run must remove old concept rows."""
 
-    @staticmethod
-    def _db(graph_side_effect, embedding_rows):
-        mock_db = MagicMock()
-        mock_db.graph_query = AsyncMock(side_effect=graph_side_effect)
-        mock_conn = AsyncMock()
-        mock_conn.fetch = AsyncMock(return_value=embedding_rows)
-        mock_db.acquire = MagicMock(return_value=AsyncMock(
-            __aenter__=AsyncMock(return_value=mock_conn),
-            __aexit__=AsyncMock(return_value=False),
-        ))
-        return mock_db
-
-    GRAPH_ROWS = [
+    TAG_ROWS = [
         {"tag_name": "python", "discovery_id": "d1"},
         {"tag_name": "python", "discovery_id": "d2"},
     ]
@@ -371,30 +367,39 @@ class TestStaleConceptsArePruned:
         {"discovery_id": "d2", "embedding": "[0.98,0.1,0.0]"},
     ]
 
+    def _db(self, *, list_ids, delete_ids=None, upsert_error=None):
+        mock_conn = AsyncMock()
+        mock_conn.fetch = AsyncMock(return_value=self.EMBEDDINGS)
+        mock_db = MagicMock()
+        mock_db.kg_tags_with_discoveries = AsyncMock(return_value=self.TAG_ROWS)
+        if upsert_error is not None:
+            mock_db.kg_upsert_concept_and_members = AsyncMock(side_effect=upsert_error)
+        else:
+            mock_db.kg_upsert_concept_and_members = AsyncMock(side_effect=lambda _c, _l, _t, ids: len(ids))
+        mock_db.kg_replace_concept_relations = AsyncMock(side_effect=lambda _ids, rels: len(rels))
+        mock_db.kg_list_concept_ids = AsyncMock(return_value=list_ids)
+        if isinstance(delete_ids, Exception):
+            mock_db.kg_delete_concepts = AsyncMock(side_effect=delete_ids)
+        else:
+            mock_db.kg_delete_concepts = AsyncMock(side_effect=lambda stale: list(stale) if delete_ids is None else delete_ids)
+        mock_db.acquire = MagicMock(return_value=AsyncMock(
+            __aenter__=AsyncMock(return_value=mock_conn),
+            __aexit__=AsyncMock(return_value=False),
+        ))
+        return mock_db
+
     @pytest.mark.asyncio
     async def test_deletes_only_concepts_this_run_did_not_produce(self):
         extractor = ConceptExtractor(split_min_discoveries=100)
         current_id = extractor._build_concepts(
             [["python"]], {"python": ["d1", "d2"]}
         )[0]["concept_id"]
-        calls = []
+        mock_db = self._db(list_ids=[current_id, "stale-a", "stale-b"])
 
-        async def graph_query(cypher, params=None):
-            calls.append((cypher, params))
-            if "TAGGED" in cypher:
-                return self.GRAPH_ROWS
-            if "DETACH DELETE" in cypher:
-                return [params["concept_id"]]
-            if "RETURN c.id" in cypher:
-                return [current_id, "stale-a", "stale-b"]
-            return []
-
-        mock_db = self._db(graph_query, self.EMBEDDINGS)
         with patch("src.concept_extraction.get_db", return_value=mock_db):
             result = await extractor.run()
 
-        deleted = [p["concept_id"] for c, p in calls if "DETACH DELETE" in c]
-        assert deleted == ["stale-a", "stale-b"]
+        mock_db.kg_delete_concepts.assert_awaited_once_with(["stale-a", "stale-b"])
         assert result["status"] == "completed"
         assert result["stale_concepts_deleted"] == 2
         assert result["stale_prune_skipped"] is None
@@ -402,67 +407,36 @@ class TestStaleConceptsArePruned:
     @pytest.mark.asyncio
     async def test_no_delete_when_a_planned_concept_was_not_written(self):
         extractor = ConceptExtractor(split_min_discoveries=100)
-        calls = []
+        mock_db = self._db(list_ids=["stale-a"], upsert_error=RuntimeError("db refused"))
 
-        async def graph_query(cypher, params=None):
-            calls.append(cypher)
-            if "TAGGED" in cypher:
-                return self.GRAPH_ROWS
-            if "MERGE (c:Concept" in cypher:
-                raise RuntimeError("graph refused")
-            return ["stale-a"]
-
-        mock_db = self._db(graph_query, self.EMBEDDINGS)
         with patch("src.concept_extraction.get_db", return_value=mock_db):
             result = await extractor.run()
 
-        assert not any("RETURN c.id" in c for c in calls)
+        mock_db.kg_list_concept_ids.assert_not_called()
         assert result["stale_concepts_deleted"] == 0
         assert result["stale_prune_skipped"] == "not every planned concept was written"
 
     @pytest.mark.asyncio
     async def test_delete_failure_is_counted_and_reported(self):
         extractor = ConceptExtractor(split_min_discoveries=100)
+        mock_db = self._db(list_ids=["stale-a", "stale-b"], delete_ids=RuntimeError("delete refused"))
 
-        async def graph_query(cypher, params=None):
-            if "TAGGED" in cypher:
-                return self.GRAPH_ROWS
-            if "DETACH DELETE" in cypher:
-                if params["concept_id"] == "stale-a":
-                    raise RuntimeError("delete refused")
-                return [params["concept_id"]]
-            if "RETURN c.id" in cypher:
-                return ["stale-a", "stale-b"]
-            return []
-
-        mock_db = self._db(graph_query, self.EMBEDDINGS)
         with patch("src.concept_extraction.get_db", return_value=mock_db):
             result = await extractor.run()
 
         assert result["status"] == "completed_with_errors"
-        assert result["stale_concepts_deleted"] == 1
-        assert result["stale_prune_failures"] == 1
+        assert result["stale_concepts_deleted"] == 0
+        assert result["stale_prune_failures"] == 2
 
     @pytest.mark.asyncio
     async def test_unexpected_listing_shape_deletes_nothing(self):
         extractor = ConceptExtractor(split_min_discoveries=100)
-        calls = []
+        mock_db = self._db(list_ids=["stale-a", {"id": "stale-b"}])
 
-        async def graph_query(cypher, params=None):
-            calls.append(cypher)
-            if "TAGGED" in cypher:
-                return self.GRAPH_ROWS
-            if "DETACH DELETE" in cypher:
-                return [params["concept_id"]]
-            if "RETURN c.id" in cypher:
-                return ["stale-a", {"id": "stale-b"}]
-            return []
-
-        mock_db = self._db(graph_query, self.EMBEDDINGS)
         with patch("src.concept_extraction.get_db", return_value=mock_db):
             result = await extractor.run()
 
-        assert not any("DETACH DELETE" in c for c in calls)
+        mock_db.kg_delete_concepts.assert_not_called()
         assert result["status"] == "completed_with_errors"
         assert result["stale_prune_skipped"] == "concept listing had an unexpected shape"
         assert result["stale_concepts_deleted"] == 0

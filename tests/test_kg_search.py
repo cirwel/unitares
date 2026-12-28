@@ -1708,7 +1708,7 @@ class TestDiscoveryNotFound:
         from src.mcp_handlers.knowledge.handlers import _discovery_not_found
 
         mock_db = AsyncMock()
-        mock_db.graph_query = AsyncMock(return_value=[])
+        mock_db.kg_prefix_suggestions = AsyncMock(return_value=[])
         mock_graph._get_db = AsyncMock(return_value=mock_db)
 
         result = await _discovery_not_found("2026-nonexistent", mock_graph)
@@ -1725,9 +1725,9 @@ class TestDiscoveryNotFound:
         from src.mcp_handlers.knowledge.handlers import _discovery_not_found
 
         mock_db = AsyncMock()
-        mock_db.graph_query = AsyncMock(return_value=[
-            {"d.id": "2026-01-01T00:00:00.123456"},
-            {"d.id": "2026-01-01T00:00:00.789012"},
+        mock_db.kg_prefix_suggestions = AsyncMock(return_value=[
+            "2026-01-01T00:00:00.123456",
+            "2026-01-01T00:00:00.789012",
         ])
         mock_graph._get_db = AsyncMock(return_value=mock_db)
 
@@ -1918,7 +1918,7 @@ class TestDiscoveryNotFoundAdditional:
         from src.mcp_handlers.knowledge.handlers import _discovery_not_found
 
         mock_db = AsyncMock()
-        mock_db.graph_query = AsyncMock(return_value=[
+        mock_db.kg_prefix_suggestions = AsyncMock(return_value=[
             "2026-01-01T00:00:00.111111",
             "2026-01-01T00:00:00.222222",
         ])
