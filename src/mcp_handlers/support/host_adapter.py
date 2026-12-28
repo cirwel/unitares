@@ -737,12 +737,35 @@ def _extract_antigravity_result(output_lines: List[str]) -> tuple[str, Dict[str,
 
 
 def _extract_hermes_result(output_lines: List[str]) -> tuple[str, Dict[str, Any]]:
-    """Unwrap the one-shot hermes client's envelope; see hermes_cli_client.py."""
+    """Unwrap the one-shot hermes client's envelope; see hermes_cli_client.py.
+
+    ``agent_runner.ex`` flushes oversized stdout lines at 65,536-byte chunks
+    without inserting separators. When a single large envelope is split across
+    consecutive entries in ``output_lines``, reassemble contiguous fragments
+    starting at ``{`` so large answers do not fail to parse.
+    """
     payload: Dict[str, Any] = {}
     for candidate in reversed(_codex_jsonl_payloads(output_lines)):
         if candidate.get("schema") == _HERMES_RESULT_SCHEMA:
             payload = candidate
             break
+    if not payload and output_lines:
+        for start in range(len(output_lines) - 1, -1, -1):
+            if not output_lines[start].lstrip().startswith("{"):
+                continue
+            for end in range(len(output_lines), start, -1):
+                joined = "".join(output_lines[start:end]).strip()
+                if not joined.endswith("}"):
+                    continue
+                try:
+                    value = json.loads(joined)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(value, dict) and value.get("schema") == _HERMES_RESULT_SCHEMA:
+                    payload = value
+                    break
+            if payload:
+                break
     if not payload:
         return "", {
             "models_used": [],

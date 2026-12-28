@@ -277,7 +277,7 @@ def _executable(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
-def find_cli(name: str, override: str, home: str) -> str | None:
+def find_cli(name: str, override: str, home: str, *, hermes_home: str = "") -> str | None:
     """The CLI's own path (a symlink stays a symlink), or None."""
     if override:
         candidate = Path(os.path.expanduser(override))
@@ -286,6 +286,10 @@ def find_cli(name: str, override: str, home: str) -> str | None:
         return os.path.abspath(candidate) if _executable(candidate) else None
     search_dirs: list[Path] = []
     if name == "hermes":
+        if hermes_home:
+            hh = Path(os.path.expanduser(hermes_home))
+            if hh.is_absolute():
+                search_dirs.append(hh / "hermes-agent" / ".hermes" / "bin")
         search_dirs.append(Path(home) / ".hermes" / "hermes-agent" / ".hermes" / "bin")
     search_dirs.extend((Path(home) / ".local" / "bin", Path("/opt/homebrew/bin"),
                         Path("/usr/local/bin"), Path("/usr/bin")))
@@ -780,15 +784,19 @@ def main(argv: list[str] | None = None) -> int:
     sources = [read_env_files([path]) for path in args.env_file]
     sources += [read_plist_env(path) for path in args.launchd_plist]
     names = (*(override for _, override in CLIS.values()),
-             "UNITARES_HERMES_PROVIDER", "UNITARES_HERMES_MODEL",
+             "HERMES_HOME", "UNITARES_HERMES_PROVIDER", "UNITARES_HERMES_MODEL",
              "UNITARES_CODEX_APP_SERVER_INSTRUMENTATION", "UNITARES_GOVERNANCE_URL",
              "GOVERNANCE_URL", "UNITARES_INFERENCE_HOSTS_FILE",
              *reviewer_config.REVIEWER_PROFILE_SETTINGS)
     settings = server_settings(sources, names, (reviewer_config.MCP_BEARER_ENV,
                                                 reviewer_config.DEFAULT_EXTERNAL_KEY_ENV))
+    hermes_home = settings.get("HERMES_HOME", "").strip() or os.environ.get("HERMES_HOME", "").strip()
     found: dict[str, str | None] = {}
     for host, (name, override) in CLIS.items():
-        found[host] = find_cli(name, settings.get(override, "").strip(), account.pw_dir)
+        found[host] = find_cli(
+            name, settings.get(override, "").strip(), account.pw_dir,
+            hermes_home=hermes_home if host == "hermes" else "",
+        )
         if found[host] is None:
             print(f"orchestrator-profiles: no {name} CLI found; host.{host} omitted",
                   file=sys.stderr)

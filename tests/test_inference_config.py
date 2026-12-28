@@ -88,13 +88,47 @@ def test_defaults_without_a_file_name():
     ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, codex:host-adapter] }\n", "jobs.consult.thorough.prefer", "twice"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [external:acme/nope] }\n", "jobs.consult.thorough.prefer", "declared nowhere"),
     ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
-     " hermes:host-adapter, hf:router] }\n", "jobs.dialectic_reviewer.prefer", "at most 4"),
+     " hf:router] }\n", "jobs.dialectic_reviewer.prefer", "at most 3"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
+     " hermes:host-adapter, hf:router] }\n", "jobs.consult.thorough.prefer", "at most 4"),
 ])
 def test_each_error_names_where_it_failed(text, where, needle):
     with pytest.raises(ic.InferenceConfigError) as exc:
         ic.parse_text(text)
     assert exc.value.where == where, str(exc.value)
     assert needle in exc.value.problem
+
+
+def test_consult_thorough_accepts_four_builtin_hosts():
+    cfg = ic.parse_text(
+        "version: 1\njobs:\n  consult.thorough:\n"
+        "    prefer: [claude:host-adapter, codex:host-adapter, antigravity:host-adapter, hermes:host-adapter]\n"
+    )
+    assert len(cfg.jobs["consult.thorough"].prefer) == 4
+
+
+def test_hermes_default_family_follows_env_override_unless_declared(tmp_path):
+    assert ic.host_family("hermes:host-adapter", {}) == "zhipu"
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "openai/gpt-5.4"}) == "openai"
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "anthropic/claude-opus-4-6"}) == "anthropic"
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_MODEL": "custom/acme-model"}) == "unknown"
+    assert ic.host_family("hermes:host-adapter", {"UNITARES_HERMES_PROVIDER": "openrouter"}) == "unknown"
+
+    cfg_path = _write(tmp_path, "version: 1\nhosts:\n  hermes:host-adapter: { family: other:acme }\n")
+    assert ic.host_family(
+        "hermes:host-adapter",
+        {ic.HOSTS_FILE_ENV: str(cfg_path), "UNITARES_HERMES_MODEL": "openai/gpt-5.4"},
+    ) == "other:acme"
+
+    plain_path = _write(tmp_path, "version: 1\n")
+    assert ic.host_family(
+        "hermes:host-adapter",
+        {ic.HOSTS_FILE_ENV: str(plain_path), "UNITARES_HERMES_MODEL": "openai/gpt-5.4"},
+    ) == "openai"
+    assert ic.host_family(
+        "hermes:host-adapter",
+        {ic.HOSTS_FILE_ENV: str(plain_path), "UNITARES_HERMES_MODEL": "z-ai/glm-5.3"},
+    ) == "zhipu"
 
 
 def test_collect_families_job_may_list_four():

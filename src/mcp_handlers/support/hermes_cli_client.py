@@ -53,7 +53,9 @@ PROVIDER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 DEFAULT_TIMEOUT_S = 225
 MAX_TIMEOUT_S = 3600
-KILL_GRACE_S = 5
+# Bounded so SIGTERM wait + post-SIGKILL reap stay well inside the host
+# adapter's 8-second outer grace window.
+KILL_GRACE_S = 3
 
 TEXT_ONLY = (
     "\n\nDo not run commands, read files, or use any tools. Everything you need "
@@ -166,6 +168,9 @@ def parse_stream_json(stdout: str) -> dict[str, Any]:
     session_id: str | None = None
     disallowed_tools: list[str] = []
     result_frame: dict[str, Any] | None = None
+    result_frame_count = 0
+    first_error: str | None = None
+    stream_error: str | None = None
     text_deltas: list[str] = []
 
     for line in stdout.splitlines():
@@ -195,6 +200,12 @@ def parse_stream_json(stdout: str) -> dict[str, Any]:
             name = str(frame.get("name") or "unknown").strip() or "unknown"
             disallowed_tools.append(name)
         elif ftype == "result":
+            result_frame_count += 1
+            raw_err = frame.get("error")
+            if isinstance(raw_err, str) and raw_err.strip() and first_error is None:
+                first_error = raw_err.strip()
+            if "exit_code" in frame and type(frame.get("exit_code")) is not int:
+                stream_error = "Hermes CLI result frame has non-integer exit_code"
             result_frame = frame
             if init_model is None:
                 m = frame.get("model")
@@ -204,11 +215,16 @@ def parse_stream_json(stdout: str) -> dict[str, Any]:
             if isinstance(sid, str) and sid.strip():
                 session_id = sid.strip()
 
+    if result_frame_count > 1 and stream_error is None:
+        stream_error = (
+            f"Hermes CLI emitted {result_frame_count} terminal result frames (expected 1)"
+        )
+
     response = ""
     tokens: dict[str, int] = {}
     duration_ms: int | None = None
     result_exit: int | None = None
-    error: str | None = None
+    error: str | None = first_error
 
     if result_frame is not None:
         raw_text = result_frame.get("text")
@@ -228,11 +244,6 @@ def parse_stream_json(stdout: str) -> dict[str, Any]:
         raw_exit = result_frame.get("exit_code")
         if type(raw_exit) is int:
             result_exit = raw_exit
-        raw_err = result_frame.get("error")
-        if isinstance(raw_err, str) and raw_err.strip():
-            error = raw_err.strip()
-    elif text_deltas:
-        response = "".join(text_deltas)
 
     return {
         "model": init_model,
@@ -242,8 +253,10 @@ def parse_stream_json(stdout: str) -> dict[str, Any]:
         "duration_ms": duration_ms,
         "result_exit_code": result_exit,
         "error": error,
+        "stream_error": stream_error,
         "disallowed_tools": disallowed_tools,
-        "has_result_frame": result_frame is not None,
+        "has_result_frame": result_frame_count == 1,
+        "result_frame_count": result_frame_count,
     }
 
 
@@ -372,21 +385,39 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             return 124
 
         parsed = parse_stream_json(stdout or "")
-        proc_exit = proc.returncode if proc.returncode is not None else 1
-        effective_exit = parsed["result_exit_code"] if parsed["result_exit_code"] is not None else proc_exit
-        if effective_exit < 0:
-            effective_exit = 128 - effective_exit
+        raw_proc_exit = proc.returncode if proc.returncode is not None else 1
+        norm_proc_exit = raw_proc_exit if raw_proc_exit >= 0 else 128 - raw_proc_exit
+        raw_result_exit = parsed["result_exit_code"]
+        norm_result_exit = (
+            0
+            if raw_result_exit is None
+            else (raw_result_exit if raw_result_exit >= 0 else 128 - raw_result_exit)
+        )
+        # Process failure always wins over a zero frame exit_code so a crashing
+        # CLI cannot report exit status 0 or mask its real exit code.
+        effective_exit = norm_proc_exit if norm_proc_exit != 0 else norm_result_exit
 
         error = parsed["error"]
         if parsed["disallowed_tools"]:
             names = ", ".join(dict.fromkeys(parsed["disallowed_tools"]))
             error = f"Hermes attempted disallowed tool(s) in read-only lane: {names}"
-        elif not error and (proc_exit != 0 or effective_exit != 0):
+        elif not error and parsed["stream_error"]:
+            error = parsed["stream_error"]
+        elif not error and (norm_proc_exit != 0 or norm_result_exit != 0):
             error = _error_headline(stderr or "") or f"Hermes CLI exited with status {effective_exit}"
+        elif not error and not parsed["has_result_frame"]:
+            error = "Hermes CLI stream ended without a terminal result frame"
         elif not error and not parsed["response"].strip():
             error = "Hermes CLI returned an empty response"
 
-        ok = proc_exit == 0 and effective_exit == 0 and error is None and bool(parsed["response"].strip())
+        ok = (
+            norm_proc_exit == 0
+            and norm_result_exit == 0
+            and parsed["has_result_frame"]
+            and parsed["stream_error"] is None
+            and error is None
+            and bool(parsed["response"].strip())
+        )
         exit_code = 0 if ok else (effective_exit if effective_exit > 0 else 1)
         _emit(out, {
             "schema": RESULT_SCHEMA,

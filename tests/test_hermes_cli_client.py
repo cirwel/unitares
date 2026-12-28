@@ -148,6 +148,158 @@ echo '{"type":"result","session_id":"local-t","exit_code":0,"text":"ok"}'
     assert envelope["response"] == ""
 
 
+def test_hermes_client_rejects_stream_without_terminal_result_frame(tmp_path):
+    terminal_json = json.dumps({
+        "schema": ha._TERMINAL_ANSWER_SCHEMA,
+        "status": "complete",
+        "answer": "partial text without result frame",
+    })
+    fake = _make_fake_hermes(
+        tmp_path,
+        f"""
+echo '{{"type":"system","subtype":"init","model":"z-ai/glm-5.3","session_id":""}}'
+echo {json.dumps(json.dumps({"type": "text", "text": terminal_json}))}
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = hc.run(
+        {"HA_CLI": str(fake), "HA_PROMPT": "review", "PATH": os.environ.get("PATH", ""), "TMPDIR": str(tmp_path)},
+        out=out,
+        err=err,
+    )
+    assert rc != 0
+    envelope = json.loads(out.getvalue().strip())
+    assert envelope["status"] == "ERROR"
+    assert envelope["response"] == ""
+    assert "terminal result frame" in envelope["error"]
+
+
+def test_hermes_client_rejects_malformed_and_multiple_result_frames(tmp_path):
+    bad_exit_cli = _make_fake_hermes(
+        tmp_path,
+        """
+echo '{"type":"system","subtype":"init","model":"z-ai/glm-5.3","session_id":""}'
+echo '{"type":"result","session_id":"s1","exit_code":"1","text":"sneaky"}'
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = hc.run(
+        {"HA_CLI": str(bad_exit_cli), "HA_PROMPT": "review", "PATH": os.environ.get("PATH", ""), "TMPDIR": str(tmp_path)},
+        out=out,
+        err=err,
+    )
+    assert rc != 0
+    env1 = json.loads(out.getvalue().strip())
+    assert env1["status"] == "ERROR"
+    assert env1["response"] == ""
+    assert "non-integer exit_code" in env1["error"]
+
+    multi_dir = tmp_path / "multi"
+    multi_dir.mkdir()
+    multi_cli = _make_fake_hermes(
+        multi_dir,
+        """
+echo '{"type":"system","subtype":"init","model":"z-ai/glm-5.3","session_id":""}'
+echo '{"type":"result","session_id":"s1","exit_code":1,"error":"boom","text":""}'
+echo '{"type":"result","session_id":"s1","exit_code":0,"text":"ok"}'
+""",
+    )
+    out2, err2 = io.StringIO(), io.StringIO()
+    rc2 = hc.run(
+        {"HA_CLI": str(multi_cli), "HA_PROMPT": "review", "PATH": os.environ.get("PATH", ""), "TMPDIR": str(tmp_path)},
+        out=out2,
+        err=err2,
+    )
+    assert rc2 != 0
+    env2 = json.loads(out2.getvalue().strip())
+    assert env2["status"] == "ERROR"
+    assert env2["response"] == ""
+    assert "boom" in env2["error"]
+
+
+def test_hermes_client_preserves_nonzero_process_exit_when_frame_says_zero(tmp_path):
+    fake = _make_fake_hermes(
+        tmp_path,
+        """
+echo '{"type":"system","subtype":"init","model":"z-ai/glm-5.3","session_id":""}'
+echo '{"type":"result","session_id":"s1","exit_code":0,"text":"ok"}'
+exit 23
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = hc.run(
+        {"HA_CLI": str(fake), "HA_PROMPT": "review", "PATH": os.environ.get("PATH", ""), "TMPDIR": str(tmp_path)},
+        out=out,
+        err=err,
+    )
+    assert rc == 23
+    envelope = json.loads(out.getvalue().strip())
+    assert envelope["status"] == "ERROR"
+    assert envelope["exit_code"] == 23
+    assert "status 23" in envelope["error"]
+
+
+def test_hermes_client_timeout_kills_child_and_cleans_workspace(tmp_path):
+    marker = tmp_path / "query_path.txt"
+    fake = _make_fake_hermes(
+        tmp_path,
+        f"""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--query-file" ]; then
+    printf '%s' "$2" > {str(marker)!r}
+  fi
+  shift
+done
+sleep 30
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = hc.run(
+        {
+            "HA_CLI": str(fake),
+            "HA_PROMPT": "slow prompt",
+            "HA_TIMEOUT_S": "1",
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "TMPDIR": str(tmp_path),
+        },
+        out=out,
+        err=err,
+    )
+    assert rc == 124
+    envelope = json.loads(out.getvalue().strip())
+    assert envelope["status"] == "ERROR"
+    assert "timed out" in envelope["error"]
+    if marker.exists():
+        qpath = marker.read_text(encoding="utf-8").strip()
+        assert qpath and not os.path.exists(qpath)
+
+
+def test_host_adapter_hermes_reassembles_oversized_split_envelope():
+    big_answer = "A" * 70_000
+    full_line = json.dumps({
+        "schema": ha._HERMES_RESULT_SCHEMA,
+        "status": "SUCCESS",
+        "response": json.dumps({
+            "schema": ha._TERMINAL_ANSWER_SCHEMA,
+            "status": "complete",
+            "answer": big_answer,
+        }),
+        "model": "z-ai/glm-5.3",
+        "provider": "nous",
+        "session_id": "local-big",
+        "tokens": {"input": 500, "output": 20000, "total": 20500},
+        "duration_ms": 4100,
+        "exit_code": 0,
+    })
+    assert len(full_line) > 65_536
+    # Mirror agent_runner.ex 65,536-byte line splitting.
+    chunks = ["diagnostic line", full_line[:65_536], full_line[65_536:]]
+    text, meta = ha.extract_cli_result(chunks, family="zhipu_hermes")
+    assert big_answer in text
+    assert meta["model_used"] == "z-ai/glm-5.3"
+    assert meta["tokens_used"] == 20500
+
+
 def test_hermes_client_refuses_bad_model_or_provider(tmp_path):
     fake = _make_fake_hermes(tmp_path, "exit 0\n")
     out, err = io.StringIO(), io.StringIO()

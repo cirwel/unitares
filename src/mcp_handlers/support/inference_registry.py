@@ -456,7 +456,7 @@ def _static_hosts() -> list[InferenceHost]:
                 "(~/.hermes/hermes-agent/.hermes/bin/hermes, PATH, ~/.local/bin/hermes, "
                 "or UNITARES_HERMES_CLI), and AGENT_ORCHESTRATOR_BEARER_TOKEN where "
                 "the orchestrator runs it. Exact provider-reported model IDs, token "
-                "usage, session id, and latency are returned as evidence."
+                "usage, and latency are returned as evidence."
             ),
         ),
     ]
