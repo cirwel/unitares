@@ -31,6 +31,7 @@ from src.mcp_handlers.middleware import resolve_identity, DispatchContext
 def _reset_env(monkeypatch):
     monkeypatch.delenv("UNITARES_SESSION_FINGERPRINT_CHECK", raising=False)
     monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
+    monkeypatch.setenv("REDIS_ENABLED", "1")
     yield
 
 

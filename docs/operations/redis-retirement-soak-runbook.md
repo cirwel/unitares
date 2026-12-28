@@ -104,23 +104,21 @@ Reads a JSON summary. What the fields mean:
 
 Why birth-cohort and not a full snapshot: comparing all keys conflates real dropped writes with expiry-race noise (independent Redis/PG TTL clocks) and never converges to 1.0. The cohort window excludes the mid-flight and freshly-reaped tails. Run it a few times across the soak; look for a stable high ratio, not one reading.
 
-## ⚠️ What is NOT yet measured: the keep/drop question
+## Phase 1B keep/drop resolution (settled 2026-12-27)
 
-The parity checker answers **"is the mirror faithful enough to read from?"** (the APPLY-flip gate). It does **not** answer the separate **Phase 1B question: is `core.session_bindings` worth keeping at all, vs. a simpler pins-only design?**
-
-The old proposed metric was *how often would dropping the ephemeral binding mirror
-cause a cold-mint that neither `core.sessions` (PATH 2) nor a live onboard pin would
-have covered?* That counter is not built, and the current keyed-id resolver also
-makes the old question incomplete: a valid keyed id can authenticate without a
-stored binding, while the mirror can still supply its binding-time fingerprint.
-
-Before proposing additional instrumentation, separate two questions: which legacy
-or transient binding populations need durable continuity, and which callers need
-the existing fallback fingerprint evidence? Evaluate a replacement design against
-both. A low count cannot authorize deleting an identity capability, and parity
-cannot settle either question. Retain the current behavior while an explicit
-identity design review resolves the migration; do not extend soak time as if it
-were progress toward a missing measurement.
+Before cutover, the parity checker answered **"is the mirror faithful enough to
+read from?"** without settling whether `core.session_bindings` should stay
+alongside `core.onboard_pins` or be dropped in favor of a pins-only design. That
+question is now settled in favor of **retaining `core.session_bindings` as the
+durable PostgreSQL session-binding store** (alongside `core.onboard_pins`,
+`core.identity_anchors`, `core.oauth_state`, and `core.provider_cooldowns`) so
+Redis can become fully optional without losing non-keyed session continuity or
+binding-time fingerprint checks (`#802`). This follows the operator's 2026-12-27
+convergence directive (KG `2026-12-28T07:39:22.587940+00:00`: *"whats the
+solution, either i give or they give and sounds like i should give because how
+can i propogate something i dont use or not know how sgnostic users come across
+unitares?"*, *"so redis is necessary? and age is redundant and wont be
+needed?"*, *"proceed all"*).
 
 ## Step 5 — the read flip (completed)
 

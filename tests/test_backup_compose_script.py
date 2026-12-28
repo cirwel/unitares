@@ -9,6 +9,8 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 BACKUP_SCRIPT = ROOT / "scripts" / "ops" / "backup_compose.sh"
 HEALTH_SCRIPT = ROOT / "scripts" / "ops" / "check_governance_backup_health.sh"
@@ -146,8 +148,13 @@ def _run_backup(tmp_path: Path, extra_env: dict[str, str] | None = None) -> subp
         "BACKUP_KEEP_PLAINTEXT",
         "PURGE_PRIOR_PLAINTEXT",
         "BACKUP_SYNC_CMD",
+        "REDIS_URL",
+        "REDIS_ENABLED",
+        "UNITARES_SESSION_MIRROR_APPLY",
+        "COMPOSE_ENV_FILE",
     ):
         env.pop(key, None)
+    env["COMPOSE_ENV_FILE"] = str(tmp_path / "nonexistent.env")
     if extra_env:
         env.update(extra_env)
 
@@ -543,3 +550,39 @@ out.write_bytes(b"AGE-ENCRYPTED:" + src.read_bytes())
     assert list(enc_dir.glob("redis_*")) == []
     assert len(list(enc_dir.glob("governance_data_*.tar.gz.age"))) == 1
     assert _run_health(enc_dir).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "opt_in_env",
+    [
+        {"REDIS_URL": "redis://redis:6379/0"},
+        {"REDIS_ENABLED": "1"},
+        {"UNITARES_SESSION_MIRROR_APPLY": "0"},
+    ],
+    ids=["redis_url", "redis_enabled", "rollback_apply_0"],
+)
+def test_backup_compose_fails_closed_when_redis_opted_in_but_container_down(
+    tmp_path: Path, opt_in_env: dict[str, str]
+):
+    """Claude #8: When Redis is opted in via env or .env (or rollback mode),
+    a stopped/missing Redis container must fail the backup closed instead of
+    writing status=ok."""
+    res = _run_backup(tmp_path, {"FAKE_REDIS_RUNNING": "false", **opt_in_env})
+    assert res.returncode != 0
+    assert "Redis is opted in" in res.stderr
+    backup_dir = tmp_path / "backups"
+    assert list(backup_dir.glob("governance_*.sql.gz")) == []
+    status = json.loads((backup_dir / "last_backup_status.json").read_text())
+    assert status["status"] == "error"
+    assert _run_health(backup_dir).returncode != 0
+
+
+def test_backup_compose_reads_redis_opt_in_from_compose_env_file(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("REDIS_URL=redis://redis:6379/0\n", encoding="utf-8")
+    res = _run_backup(
+        tmp_path,
+        {"FAKE_REDIS_RUNNING": "missing", "COMPOSE_ENV_FILE": str(env_file)},
+    )
+    assert res.returncode != 0
+    assert "Redis is opted in" in res.stderr

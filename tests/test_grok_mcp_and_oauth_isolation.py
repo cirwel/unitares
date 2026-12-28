@@ -349,6 +349,20 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_preserve_labels_and
     async def fake_set_pin(base_fp, agent_uuid, stable_sid, **kw):
         pin_calls.append((base_fp, agent_uuid, stable_sid))
 
+    bindings_by_key: dict[str, dict] = {}
+
+    async def fake_upsert_binding(session_key, agent_uuid, **kw):
+        if kw.get("mint_guard") and session_key in bindings_by_key and bindings_by_key[session_key]["agent_uuid"] != agent_uuid:
+            return "blocked"
+        bindings_by_key[session_key] = {
+            "session_key": session_key,
+            "agent_uuid": agent_uuid,
+            "public_agent_id": kw.get("public_agent_id"),
+            "display_agent_id": kw.get("display_agent_id"),
+            "bind_ip_ua": kw.get("bind_ip_ua"),
+        }
+        return "inserted"
+
     db = MagicMock()
     db.create_or_get_thread = AsyncMock(side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1})
     db.claim_thread_position = AsyncMock(return_value=1)
@@ -357,6 +371,9 @@ async def test_two_fresh_oauth_onboards_get_distinct_threads_preserve_labels_and
     db.get_identity = AsyncMock(side_effect=lambda uid: identities_by_uuid.get(uid))
     db.get_agent = AsyncMock(side_effect=lambda uid: agents_by_uuid.get(uid))
     db.get_session = AsyncMock(side_effect=lambda sk: sessions_by_key.get(sk))
+    db.get_session_binding = AsyncMock(side_effect=lambda sk: bindings_by_key.get(sk))
+    db.upsert_session_binding = AsyncMock(side_effect=fake_upsert_binding)
+    db.refresh_session_binding_ttl = AsyncMock(return_value=True)
     db.upsert_identity = AsyncMock(side_effect=fake_upsert_identity)
     db.upsert_agent = AsyncMock(side_effect=fake_upsert_agent)
     db.create_session = AsyncMock(side_effect=fake_create_session)
@@ -489,6 +506,20 @@ async def test_nonstrict_stateless_oauth_followup_writes_do_not_fragment_identit
         )
         return True
 
+    bindings_by_key: dict[str, dict] = {}
+
+    async def fake_upsert_binding(session_key, agent_uuid, **kw):
+        if kw.get("mint_guard") and session_key in bindings_by_key and bindings_by_key[session_key]["agent_uuid"] != agent_uuid:
+            return "blocked"
+        bindings_by_key[session_key] = {
+            "session_key": session_key,
+            "agent_uuid": agent_uuid,
+            "public_agent_id": kw.get("public_agent_id"),
+            "display_agent_id": kw.get("display_agent_id"),
+            "bind_ip_ua": kw.get("bind_ip_ua"),
+        }
+        return "inserted"
+
     db = MagicMock()
     db.create_or_get_thread = AsyncMock(side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1})
     db.claim_thread_position = AsyncMock(return_value=1)
@@ -497,6 +528,9 @@ async def test_nonstrict_stateless_oauth_followup_writes_do_not_fragment_identit
     db.get_identity = AsyncMock(side_effect=lambda uid: identities_by_uuid.get(uid))
     db.get_agent = AsyncMock(side_effect=lambda uid: agents_by_uuid.get(uid))
     db.get_session = AsyncMock(side_effect=lambda sk: sessions_by_key.get(sk))
+    db.get_session_binding = AsyncMock(side_effect=lambda sk: bindings_by_key.get(sk))
+    db.upsert_session_binding = AsyncMock(side_effect=fake_upsert_binding)
+    db.refresh_session_binding_ttl = AsyncMock(return_value=True)
     db.upsert_identity = AsyncMock(side_effect=fake_upsert_identity)
     db.upsert_agent = AsyncMock(side_effect=fake_upsert_agent)
     db.create_session = AsyncMock(side_effect=fake_create_session)
@@ -697,6 +731,20 @@ async def _live_oauth_pin_env(monkeypatch, oauth_client_id: str):
         )
         return {"bound": True}
 
+    bindings_by_key: dict[str, dict] = {}
+
+    async def fake_upsert_binding(session_key, agent_uuid, **kw):
+        if kw.get("mint_guard") and session_key in bindings_by_key and bindings_by_key[session_key]["agent_uuid"] != agent_uuid:
+            return "blocked"
+        bindings_by_key[session_key] = {
+            "session_key": session_key,
+            "agent_uuid": agent_uuid,
+            "public_agent_id": kw.get("public_agent_id"),
+            "display_agent_id": kw.get("display_agent_id"),
+            "bind_ip_ua": kw.get("bind_ip_ua"),
+        }
+        return "inserted"
+
     db = MagicMock()
     db.create_or_get_thread = AsyncMock(side_effect=lambda tid, *a, **k: {"thread_id": tid, "created": True, "next_node_seq": 1})
     db.claim_thread_position = AsyncMock(return_value=1)
@@ -705,12 +753,16 @@ async def _live_oauth_pin_env(monkeypatch, oauth_client_id: str):
     db.get_identity = AsyncMock(side_effect=lambda uid: identities_by_uuid.get(uid))
     db.get_agent = AsyncMock(side_effect=lambda uid: agents_by_uuid.get(uid))
     db.get_session = AsyncMock(side_effect=lambda sk: sessions_by_key.get(sk))
+    db.get_session_binding = AsyncMock(side_effect=lambda sk: bindings_by_key.get(sk))
+    db.upsert_session_binding = AsyncMock(side_effect=fake_upsert_binding)
+    db.refresh_session_binding_ttl = AsyncMock(return_value=True)
     db.upsert_identity = AsyncMock(side_effect=fake_upsert_identity)
     db.upsert_agent = AsyncMock(side_effect=fake_upsert_agent)
     db.create_session = AsyncMock(side_effect=fake_create_session)
     db.update_session_activity = AsyncMock(return_value=True)
     db.is_substrate_earned = AsyncMock(return_value=False)
 
+    monkeypatch.setenv("REDIS_ENABLED", "1")
     srv = SimpleNamespace(agent_metadata={}, load_metadata_async=AsyncMock())
     sig_tok = set_session_signals(
         _oauth_signals(

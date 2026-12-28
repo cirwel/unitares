@@ -1468,7 +1468,7 @@ _migrate_legacy_redis_state() {
     output=$(_compose run --rm --no-deps -T \
         -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
         governance-mcp python /tmp/migrate_redis_to_postgres.py \
-        --redis-url redis://redis:6379/0 2>&1) || rc=$?
+        --redis-url redis://redis:6379/0 --delete-migrated 2>&1) || rc=$?
     if [ "$rc" -ne 0 ]; then
         printf '%s\n' "$output" >&2
         echo "error: legacy Redis-to-PostgreSQL migration failed; refusing to orphan existing Redis state." >&2

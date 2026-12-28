@@ -174,6 +174,10 @@ class TestSharedPinOperations:
     REST path).
     """
 
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
+
     @pytest.mark.asyncio
     async def test_set_and_lookup_roundtrip(self):
         """Pin set by set_onboard_pin() should be retrievable by lookup_onboard_pin()."""
@@ -441,6 +445,10 @@ class TestSharedPinOperations:
 class TestOnboardPinSetting:
     """Tests that onboard() sets the Redis pin correctly via set_onboard_pin()."""
 
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
+
     @pytest.mark.asyncio
     async def test_onboard_sets_redis_pin(self):
         """After onboard, a recent_onboard:{base_fp} Redis key should be set."""
@@ -478,6 +486,10 @@ class TestOnboardPinSetting:
 
 class TestDispatchPinLookup:
     """Tests for pin-lookup injection in dispatch_tool() via lookup_onboard_pin()."""
+
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
 
     @pytest.mark.asyncio
     async def test_pin_injects_client_session_id(self):

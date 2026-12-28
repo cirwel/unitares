@@ -316,9 +316,13 @@ bearer-gated, fail-closed.
 +------------------------------+
 ```
 
-**Ownership is simple:** PostgreSQL+AGE is the single durable source of truth for all governance, identity, session-binding, onboard-pin, identity-anchor, OAuth, and cooldown state. Redis is an optional opt-in acceleration cache: under Docker Compose, set `REDIS_URL=redis://redis:6379/0` in `.env` **and** start with `docker compose --profile redis up -d` (or `COMPOSE_PROFILES=redis`); on native/Homebrew host installs, set `REDIS_URL=redis://127.0.0.1:6379/0` (or `REDIS_ENABLED=1`).
+**Ownership is simple:** PostgreSQL+AGE is the single durable source of truth for all governance, identity, session-binding, onboard-pin, identity-anchor, OAuth, and cooldown state. Redis is an optional opt-in acceleration cache: under Docker Compose, set `REDIS_URL=redis://redis:6379/0` in `.env` **and** start with `docker compose --profile redis up -d` (or `COMPOSE_PROFILES=redis`); on native/Homebrew host installs, set `REDIS_URL=redis://127.0.0.1:6379/0` (or `REDIS_ENABLED=1`). This supersedes the 2026-06-28 permanent-Redis posture per the operator's 2026-12-27 convergence directive (KG `2026-12-28T07:39:22.587940+00:00`: *"whats the solution, either i give or they give and sounds like i should give because how can i propogate something i dont use or not know how sgnostic users come across unitares?"*, *"so redis is necessary? and age is redundant and wont be needed?"*, *"proceed all"*).
 
-**Upgrading an existing Compose deployment:** `./scripts/unitares update` automatically runs `scripts/migration/migrate_redis_to_postgres.py` against any pre-existing `redis` container before disabling optional Redis. Manual upgraders (`git pull && docker compose up -d`) should either run `scripts/migration/migrate_redis_to_postgres.py` before stopping Redis, or keep Redis attached during rolling cutover (`REDIS_URL=redis://redis:6379/0` in `.env` + `docker compose --profile redis up -d`) until legacy OAuth clients and sessions age out.
+**Upgrading an existing Compose deployment:** `./scripts/unitares update` automatically runs `scripts/migration/migrate_redis_to_postgres.py --delete-migrated` against any pre-existing `redis` container before disabling optional Redis. Manual upgraders (`git pull && docker compose up -d`) should either run `scripts/migration/migrate_redis_to_postgres.py --delete-migrated` before stopping Redis, or keep Redis attached during rolling cutover (`REDIS_URL=redis://redis:6379/0` in `.env` + `docker compose --profile redis up -d`) until legacy OAuth clients and sessions age out.
+
+**Upgrading an existing native / Homebrew install with Redis:** after applying database migrations, migrate live Redis OAuth/session/pin/anchor keys before stopping Redis:
+`python3 scripts/migration/migrate_redis_to_postgres.py --redis-url redis://127.0.0.1:6379/0 --database-url "$DB_POSTGRES_URL" --delete-migrated`
+(or keep `REDIS_URL=redis://127.0.0.1:6379/0` in `native.env` / `.env` during rolling cutover until legacy OAuth clients and sessions age out).
 
 ### asyncpg, Redis and the anyio scheduler
 

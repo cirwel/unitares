@@ -12,6 +12,13 @@
 > - **This strikes Phase 2's "remove `redis_client.py` / drop the `redis` dependency / `brew services stop redis`"** and reclassifies **Surface D (metadata cache)** and **Surface E (distributed lock)** as **NOT safe deletions** (see row notes). Under multi-process, per-worker in-process copies *break*: cache = N× the ~17s hydrate tax + cross-worker stale skew; `src/cache/rate_limiter.py` = each worker independently allows the full limit → real ceiling N× configured (a correctness bug); `distributed_lock` = no actual mutual exclusion. Phase 0's "safe deletions now" therefore shrinks to genuinely dead code only (the `identity_notifications` reader, the false `rate_limiter` PG-backend comment).
 > - **New prerequisite the decision creates (separate from retirement):** going multi-process requires auditing every in-process global that is currently load-bearing and confirming its cross-process backstop — notably the **`_session_identities` slot guard** (`persistence.py:116-121`, today's load-bearing mint guard) and the in-memory `src/rate_limiter.py`. The slot guard's cross-process backstop is `create_session`'s `ON CONFLICT DO NOTHING` (argued *stronger* in §S21-a) — verify that before worker #2 ships, do not assume it.
 
+> **2026-12-27 operator convergence directive (supersedes 2026-06-28 permanent-Redis posture; KG `2026-12-28T07:39:22.587940+00:00`).** To align the reference deployment with what agnostic users actually install and eliminate unnecessary operational dependencies, the operator directed moving durable runtime state (session bindings, onboard pins, identity anchors, OAuth state, provider cooldowns) to PostgreSQL-primary and making Redis strictly optional opt-in:
+> - *"whats the solution, either i give or they give and sounds like i should give because how can i propogate something i dont use or not know how sgnostic users come across unitares?"*
+> - *"so redis is necessary? and age is redundant and wont be needed?"*
+> - *"proceed all"*
+>
+> All durable session/identity/OAuth/cooldown surfaces now live in PostgreSQL (`core.session_bindings`, `core.onboard_pins`, `core.identity_anchors`, `core.oauth_state`, `core.provider_cooldowns`); Redis remains available as an optional opt-in acceleration cache (off by default).
+
 ## Summary
 
 Redis in the unitares server is **not the intended system of record** — BEAM (the coordination destination) uses none, and every role *should* be a cache over Postgres. But it has silently become the **de-facto primary store** for the majority of session, transport-binding, and onboard-pin state, because the dual-write to Postgres was only ever wired on the onboard/write path, not the default resolve path. Retiring Redis is a real data-path migration, not a deletion.

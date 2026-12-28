@@ -20,8 +20,9 @@ seams stay visible instead of being rediscovered each incident.
   │  dispatch_tool →      │ ◀─────────────────────────── │ (ID, audit, KG, │
   │  middleware → handler │                              │  durable state) │
   └──────────────────────┘                              └─────────────────┘
-     ▲   │  /ws/eisv            Redis (primary runtime session bindings;
-     │   │                        degraded local-only mode without it)
+     ▲   │  /ws/eisv            Redis (optional opt-in acceleration cache;
+     │   │                        off by default — PostgreSQL holds durable
+     │   │                        sessions, pins, anchors, OAuth, cooldowns)
      │   ▼
   Optional resident agents (observers; any configured in UNITARES_RESIDENTS,
      e.g. the reference Watcher · Sentinel · Vigil · Chronicler in agents/)
@@ -40,7 +41,7 @@ per handler.
 |---|---|---|
 | MCP Streamable HTTP (`:8767`) | clients ↔ hub | tool calls / results |
 | asyncpg via `ExecutorPool` | hub ↔ PostgreSQL+AGE | identity, audit trail, KG |
-| Redis continuity | hub ↔ runtime store | primary live client→agent/session bindings, metadata TTL; degraded local-only fallback is demo-only |
+| Redis (optional) | hub ↔ opt-in cache | optional session/metadata acceleration cache & rolling-cutover read-through; off by default (PostgreSQL is authoritative for live bindings) |
 | WebSocket `/ws/eisv` | hub → Sentinel | real-time EISV event stream |
 | REST `/v1/tools/call` | agents → hub | check-ins, KG writes |
 | local files (gitignored) | agent ↔ itself | `data/watcher/`, `data/*_state`, `~/.unitares/anchors/` |

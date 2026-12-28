@@ -227,6 +227,48 @@ fail() {
     exit 1
 }
 
+_env_file_setting() {
+    local key="$1" env_file="${COMPOSE_ENV_FILE:-}"
+    if [ -z "$env_file" ]; then
+        local script_dir
+        script_dir="$(cd "$(dirname "$0")" && pwd)"
+        if [ -r "$script_dir/../../.env" ]; then
+            env_file="$script_dir/../../.env"
+        fi
+    fi
+    if [ -n "$env_file" ] && [ -r "$env_file" ]; then
+        local line val
+        line=$(grep -E "^[[:space:]]*${key}=" "$env_file" | tail -n 1 || true)
+        if [ -n "$line" ]; then
+            val="${line#*=}"
+            val="${val%\"}"; val="${val#\"}"
+            val="${val%\'}"; val="${val#\'}"
+            printf '%s' "$val"
+        fi
+    fi
+}
+
+redis_opted_in() {
+    local r_url="${REDIS_URL:-}" r_en="${REDIS_ENABLED:-}" mirror_apply="${UNITARES_SESSION_MIRROR_APPLY:-}"
+    [ -n "$r_url" ] || r_url="$(_env_file_setting REDIS_URL)"
+    [ -n "$r_en" ] || r_en="$(_env_file_setting REDIS_ENABLED)"
+    [ -n "$mirror_apply" ] || mirror_apply="$(_env_file_setting UNITARES_SESSION_MIRROR_APPLY)"
+
+    local apply_lc en_lc
+    apply_lc=$(printf '%s' "$mirror_apply" | tr '[:upper:]' '[:lower:]')
+    case "$apply_lc" in
+        0|false|off|no) return 0 ;;
+    esac
+    en_lc=$(printf '%s' "$r_en" | tr '[:upper:]' '[:lower:]')
+    if [ -n "$en_lc" ]; then
+        case "$en_lc" in
+            0|false|off|no) return 1 ;;
+            *) return 0 ;;
+        esac
+    fi
+    [ -n "$r_url" ]
+}
+
 redis_container_running() {
     [ -n "$REDIS_CONTAINER" ] || return 1
     local state
@@ -567,6 +609,8 @@ if redis_container_running; then
         fail "Redis BGSAVE or RDB verification failed"
     fi
     REDIS_CAPTURED=1
+elif redis_opted_in; then
+    fail "Redis is opted in (REDIS_URL/REDIS_ENABLED/UNITARES_SESSION_MIRROR_APPLY=0) but container '${REDIS_CONTAINER:-<unset>}' is not running"
 else
     log "Redis container '${REDIS_CONTAINER:-<unset>}' is not running; skipping optional Redis snapshot"
 fi

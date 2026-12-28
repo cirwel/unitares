@@ -1292,19 +1292,8 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         "corrected: a static hint inventory has no observed failure-rate "
         "denominator; review caller/profile reachability and severity separately",
     ),
-    (
-        re.compile(
-            r"Redis[^.\n]{0,40}de-facto primary"
-            r"|de-facto primary (?:runtime )?session(?:/identity)? store"
-            r"|Redis[^.\n]{0,30}not optional"
-            r"|only in degraded local-only mode without Redis",
-            re.IGNORECASE,
-        ),
-        "corrected: PostgreSQL is the primary durable store for identities, "
-        "session bindings, onboard pins, identity anchors, OAuth state, and "
-        "provider cooldowns; Redis is an optional opt-in cache — see "
-        "UNIFIED_ARCHITECTURE.md and the registry",
-    ),
+    # The stale Redis-primary rule lives in _CONTESTED_PARAGRAPH_CLAIMS below so
+    # wrapped multi-line prose (like PLAYBOOK.md) is caught too.
     (
         # Case-sensitive on purpose: lowercase "age" is an ordinary word.
         re.compile(
@@ -1517,6 +1506,20 @@ _CONTESTED_PARAGRAPH_CLAIMS: list[tuple[re.Pattern, str]] = [
         "corrected (#3436): a loop cooldown refuses check-ins only under "
         "enforce; under observe a detected loop is recorded as advice. See "
         "STOP_PATHS.md",
+    ),
+    (
+        re.compile(
+            r"Redis[^.]{0,40}de-facto\s+primary"
+            r"|de-facto\s+primary\s+(?:runtime\s+)?session(?:/identity)?\s+store"
+            r"|Redis[^.]{0,30}not\s+optional"
+            r"|only\s+in\s+degraded\s+local-only\s+mode\s+without\s+Redis"
+            r"|without\s+Redis\s+only\s+in\s+degraded\s+local-only\s+mode",
+            re.IGNORECASE,
+        ),
+        "corrected: PostgreSQL is the primary durable store for identities, "
+        "session bindings, onboard pins, identity anchors, OAuth state, and "
+        "provider cooldowns; Redis is an optional opt-in cache — see "
+        "UNIFIED_ARCHITECTURE.md and the registry",
     ),
 ]
 

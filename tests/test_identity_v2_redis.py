@@ -68,7 +68,7 @@ def mock_db():
 
 
 @pytest.fixture
-def patch_identity_deps(session_cache, mock_db, fake_redis):
+def patch_identity_deps(session_cache, mock_db, fake_redis, monkeypatch):
     """
     Patch identity_v2 dependencies: Redis via SessionCache, PostgreSQL via mock_db.
 
@@ -76,6 +76,7 @@ def patch_identity_deps(session_cache, mock_db, fake_redis):
     get_db is imported at module level.
     _cache_session also does 'from src.cache.redis_client import get_redis' locally.
     """
+    monkeypatch.setenv("REDIS_ENABLED", "1")
     async def _get_fake_raw():
         return fake_redis
 
@@ -331,6 +332,10 @@ class TestForceNew:
 # ============================================================================
 
 class TestCacheSession:
+
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
 
     @pytest.mark.asyncio
     async def test_cache_with_display_agent_id(self, fake_redis):

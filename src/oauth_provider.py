@@ -184,6 +184,10 @@ class RedisOAuthStore(OAuthStateStore):
             return False
 
 
+_OAUTH_TOMBSTONE = "__UNITARES_OAUTH_DELETED__"
+_OAUTH_TOMBSTONE_TTL_SECONDS = 30 * 86400
+
+
 class PostgresOAuthStore(OAuthStateStore):
     """Durable OAuth state in PostgreSQL ``core.oauth_state`` with per-row TTLs.
 
@@ -199,26 +203,24 @@ class PostgresOAuthStore(OAuthStateStore):
       PostgreSQL first and reads from ``fallback_redis`` only when PostgreSQL
       was reachable and returned ``None`` (never on PostgreSQL errors or
       timeouts, so an unreachable PostgreSQL revocation marker cannot be
-      bypassed), without writing back to PostgreSQL. Any key observed in
-      ``fallback_redis`` is recorded in ``_stale_redis_keys`` until a
-      subsequent legacy Redis delete succeeds.
-    - ``set()`` writes to PostgreSQL and best-effort clears any stale legacy
-      Redis copy once the PostgreSQL write lands (logging a warning if the
-      legacy cleanup fails). If legacy Redis cleanup fails, any key already
-      known to exist in ``fallback_redis`` (or still readable there) remains
-      tracked in ``_stale_redis_keys``; brand-new post-cutover keys created
-      while Redis is unreachable are not falsely marked stale so Redis outages
-      do not stall post-cutover token rotation.
-    - ``delete()`` deletes from PostgreSQL with ``RETURNING key`` and also
-      attempts ``fallback_redis.delete()``. If every requested key was present
-      and deleted in PostgreSQL AND none is tracked in ``_stale_redis_keys``
-      (clean post-cutover keys), a legacy Redis outage does not fail
-      ``delete()``; if any requested key was absent from PostgreSQL (possibly a
-      pre-cutover legacy Redis-only key) or is tracked in ``_stale_redis_keys``
-      (a known surviving stale Redis copy that could resurrect on the next
-      ``get()``), both deletes must succeed so the provider's consumed-refresh
-      guard stays fail-closed. Disabling Redis after cutover removes
-      ``fallback_redis`` entirely.
+      bypassed), without writing back to PostgreSQL. An unexpired durable
+      delete tombstone (``_OAUTH_TOMBSTONE``) in PostgreSQL returns ``None``
+      immediately without consulting ``fallback_redis``.
+    - ``set()`` writes to PostgreSQL (overwriting any prior tombstone) and
+      best-effort clears any stale legacy Redis copy once the PostgreSQL write
+      lands (logging a warning if the legacy cleanup fails).
+    - ``delete()`` deletes from ``fallback_redis`` first when configured:
+      - If ``fallback_redis.delete()`` succeeds (or ``fallback_redis is None``),
+        the rows are physically deleted from PostgreSQL.
+      - If ``fallback_redis.delete()`` fails, any live PostgreSQL rows for the
+        requested keys are atomically converted into durable 30-day tombstones
+        (``_OAUTH_TOMBSTONE``) rather than deleted. If every requested key had
+        a live PostgreSQL row converted to a tombstone, ``delete()`` returns
+        ``True`` (so post-cutover refresh rotation survives a Redis outage and
+        neither a server restart nor Redis recovery can resurrect the deleted
+        key). If any requested key was absent from PostgreSQL (a legacy
+        Redis-only key whose Redis deletion failed), ``delete()`` returns
+        ``False`` so the provider's consumed-refresh guard stays fail-closed.
     """
 
     def __init__(
@@ -228,7 +230,6 @@ class PostgresOAuthStore(OAuthStateStore):
     ):
         self._timeout = timeout
         self._fallback_redis = fallback_redis
-        self._stale_redis_keys: set[str] = set()
 
     def _db(self):
         from src.db import get_db
@@ -282,6 +283,8 @@ class PostgresOAuthStore(OAuthStateStore):
             )
             pg_ok = ran
             if val is not None:
+                if val == _OAUTH_TOMBSTONE:
+                    return None
                 return val
         except Exception as exc:
             logger.warning("OAuth Postgres store read failed (%s); using memory only", type(exc).__name__)
@@ -290,10 +293,7 @@ class PostgresOAuthStore(OAuthStateStore):
             return None
 
         try:
-            legacy_val = await self._fallback_redis.get(key)
-            if legacy_val is not None:
-                self._stale_redis_keys.add(key)
-            return legacy_val
+            return await self._fallback_redis.get(key)
         except Exception as exc:
             logger.warning("OAuth fallback Redis read failed (%s)", type(exc).__name__)
             return None
@@ -303,69 +303,94 @@ class PostgresOAuthStore(OAuthStateStore):
             return True
         ok = await self._set_pg(key, value, ttl)
         if ok and self._fallback_redis is not None:
-            cleanup_ok = False
             try:
-                cleanup_ok = bool(await self._fallback_redis.delete(key))
-                if not cleanup_ok:
+                if not await self._fallback_redis.delete(key):
                     logger.warning("OAuth fallback Redis cleanup after write returned False")
             except Exception as exc:
                 logger.warning("OAuth fallback Redis cleanup after write failed (%s)", type(exc).__name__)
-            if cleanup_ok:
-                self._stale_redis_keys.discard(key)
-            elif key not in self._stale_redis_keys:
-                # If legacy Redis is still readable and holds a copy of `key`
-                # (e.g. delete failed due to readonly/ACL), mark it stale so a
-                # subsequent delete() fails closed instead of letting it resurrect.
-                try:
-                    if await self._fallback_redis.get(key) is not None:
-                        self._stale_redis_keys.add(key)
-                except Exception:
-                    pass
         return ok
 
     async def delete(self, *keys: str) -> bool:
         if not keys:
             return True
         unique_keys = list(dict.fromkeys(keys))
+
+        if self._fallback_redis is None:
+            try:
+                _, ran = await self._run_pg(
+                    lambda conn: conn.fetch(
+                        "DELETE FROM core.oauth_state WHERE key = ANY($1::text[]) RETURNING key",
+                        unique_keys,
+                        timeout=self._timeout,
+                    )
+                )
+                return bool(ran)
+            except Exception as exc:
+                logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
+                return False
+
+        redis_ok = False
+        try:
+            redis_ok = bool(await self._fallback_redis.delete(*unique_keys))
+        except Exception as exc:
+            redis_ok = False
+            logger.debug("OAuth fallback Redis delete failed (%s)", type(exc).__name__)
+
+        if redis_ok:
+            try:
+                _, ran = await self._run_pg(
+                    lambda conn: conn.fetch(
+                        "DELETE FROM core.oauth_state WHERE key = ANY($1::text[]) RETURNING key",
+                        unique_keys,
+                        timeout=self._timeout,
+                    )
+                )
+                return bool(ran)
+            except Exception as exc:
+                logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
+                return False
+
+        # Legacy Redis delete failed: convert live PostgreSQL rows into durable
+        # 30-day tombstones so neither restarts nor Redis recovery can resurrect
+        # a deleted/consumed token from a stale Redis copy. Keys absent from PG
+        # (legacy Redis-only keys) are not tombstoned and cause delete() to
+        # return False (fail-closed).
         pg_ok = False
-        pg_deleted: set[str] = set()
+        tombstoned: set[str] = set()
         try:
             rows, ran = await self._run_pg(
                 lambda conn: conn.fetch(
-                    "DELETE FROM core.oauth_state WHERE key = ANY($1::text[]) RETURNING key",
+                    "UPDATE core.oauth_state "
+                    "SET value = $2, "
+                    "    expires_at = GREATEST("
+                    "        COALESCE(expires_at, now()), "
+                    "        now() + ($3 * INTERVAL '1 second')"
+                    "    ), "
+                    "    updated_at = now() "
+                    "WHERE key = ANY($1::text[]) "
+                    "  AND expires_at > now() "
+                    "RETURNING key",
                     unique_keys,
+                    _OAUTH_TOMBSTONE,
+                    _OAUTH_TOMBSTONE_TTL_SECONDS,
                     timeout=self._timeout,
                 )
             )
             pg_ok = ran
             if ran and rows:
-                pg_deleted = {str(r["key"]) for r in rows}
+                tombstoned = {str(r["key"]) for r in rows}
         except Exception as exc:
-            logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
+            logger.warning("OAuth Postgres store tombstone update failed (%s)", type(exc).__name__)
+            return False
 
-        missing_from_pg = [k for k in unique_keys if k not in pg_deleted]
-        stale_in_redis = [k for k in unique_keys if k in self._stale_redis_keys]
-        needs_redis_delete = bool(missing_from_pg or stale_in_redis)
-        redis_ok = True
-        if self._fallback_redis is not None:
-            try:
-                redis_ok = bool(await self._fallback_redis.delete(*unique_keys))
-            except Exception as exc:
-                redis_ok = False
-                if needs_redis_delete:
-                    logger.warning("OAuth fallback Redis delete failed (%s)", type(exc).__name__)
-                else:
-                    logger.debug("OAuth fallback Redis cleanup failed (%s)", type(exc).__name__)
-            else:
-                if redis_ok:
-                    for k in unique_keys:
-                        self._stale_redis_keys.discard(k)
-                elif not needs_redis_delete:
-                    logger.debug("OAuth fallback Redis cleanup returned False for PostgreSQL-owned keys")
-
-        if not needs_redis_delete:
-            return pg_ok
-        return pg_ok and redis_ok
+        missing_from_pg = [k for k in unique_keys if k not in tombstoned]
+        if missing_from_pg:
+            logger.warning(
+                "OAuth fallback Redis delete failed for %d key(s) absent from PostgreSQL",
+                len(missing_from_pg),
+            )
+            return False
+        return bool(pg_ok)
 
 
 def _digest(token: str) -> str:

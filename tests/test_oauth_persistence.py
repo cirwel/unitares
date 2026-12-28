@@ -988,6 +988,16 @@ class _FakeOAuthPG:
         assert "core.oauth_state" in sql
         assert "RETURNING key" in sql
         self.query_timeouts.append(timeout)
+        now = time.monotonic()
+        if sql.lstrip().upper().startswith("UPDATE"):
+            keys, tombstone, ttl_seconds = args[0], args[1], int(args[2])
+            updated = []
+            for k in keys:
+                entry = self.rows.get(k)
+                if entry is not None and entry[1] > now:
+                    self.rows[k] = (tombstone, max(entry[1], now + ttl_seconds))
+                    updated.append({"key": k})
+            return updated
         deleted = []
         for k in args[0]:
             if k in self.rows:
@@ -1221,9 +1231,12 @@ async def test_postgres_store_degrades_cleanly_when_fallback_redis_unavailable(
     assert await store.set("at:pgonly", "v1", 60) is True
     assert await store.get("at:pgonly") == "v1"
     assert await store.get("at:miss") is None
-    # PG-owned key deleted via RETURNING key -> returns True despite Redis outage.
+    # PG-owned key converted to durable tombstone via UPDATE ... RETURNING key
+    # -> returns True despite Redis outage and prevents resurrection.
+    from src.oauth_provider import _OAUTH_TOMBSTONE
+
     assert await store.delete("at:pgonly") is True
-    assert "at:pgonly" not in fake_pg.rows
+    assert fake_pg.rows["at:pgonly"][0] == _OAUTH_TOMBSTONE
     assert await store.get("at:pgonly") is None
     # Key NOT in PG (may live in legacy Redis) -> returns False when Redis fails.
     assert await store.delete("rt:legacy-only") is False

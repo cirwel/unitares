@@ -29,6 +29,7 @@ import pytest
 def _reset_modes(monkeypatch):
     monkeypatch.delenv("UNITARES_SESSION_FINGERPRINT_CHECK", raising=False)
     monkeypatch.delenv("UNITARES_PREFIX_BIND_FINGERPRINT", raising=False)
+    monkeypatch.setenv("REDIS_ENABLED", "1")
     yield
 
 

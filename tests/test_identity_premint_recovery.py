@@ -156,7 +156,8 @@ class _Stack:
 
 
 @pytest.fixture(autouse=True)
-def _clean_transport_cache():
+def _clean_transport_cache(monkeypatch):
+    monkeypatch.setenv("REDIS_ENABLED", "1")
     _transport_identity_cache.clear()
     yield
     _transport_identity_cache.clear()

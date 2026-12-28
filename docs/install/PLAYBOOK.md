@@ -16,8 +16,8 @@
 
 ## What you'll have when you're done
 
-- Apache AGE + pgvector running on Homebrew PostgreSQL 17, with a `governance` database initialized.
-- Redis running locally for production-grade session and identity continuity.
+- Apache AGE + pgvector running on Homebrew PostgreSQL 17, with a `governance` database initialized (source of truth for identities, session bindings, onboard pins, identity anchors, OAuth state, and cooldowns).
+- (Optional) Redis running locally as an opt-in acceleration cache (disabled by default unless `REDIS_URL` or `REDIS_ENABLED=1` is set).
 - `python src/mcp_server.py` running on `127.0.0.1:8767`, listening on the MCP transport (`/mcp/`), REST (`/v1/tools/call`), and the dashboard (`/dashboard`).
 - A successful round-trip: fresh session → check-in → verdict.
 - (Optional) A LaunchAgent so the server restarts at login.
@@ -41,10 +41,11 @@
 ## Step 1 — Install Homebrew packages
 
 ```bash
-brew install postgresql@17 redis python@3.14 git
+brew install postgresql@17 python@3.14 git
 export PATH="$(brew --prefix postgresql@17)/bin:$PATH"
 brew services start postgresql@17
-brew services start redis
+# Optional acceleration cache (off by default):
+# brew install redis && brew services start redis
 ```
 
 The [Homebrew core pgvector formula](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/p/pgvector.rb)
@@ -60,17 +61,31 @@ version. PostgreSQL 17's bin directory also selects the matching `psql` and
 ```bash
 pg_isready -h localhost -p 5432
 # /tmp:5432 - accepting connections
-
-redis-cli ping
-# PONG
 ```
 
 **If `pg_isready` says "no response":** wait 5 seconds (Postgres takes a moment to start) and retry. If still failing, `brew services list | grep postgresql` should show `started`. If it says `error`, run `brew services restart postgresql@17` and check `~/Library/Logs/Homebrew/postgresql@17/server.log`.
 
-**If `redis-cli ping` does not print `PONG`:** run
-`brew services restart redis` and retry. The server can start without Redis only
-in degraded local-only mode; that is acceptable for a demo, not durable
-operator continuity.
+**Optional Redis cache:** PostgreSQL holds durable session bindings, onboard
+pins, identity anchors, OAuth state, and provider cooldowns without Redis. Only
+install and start Redis if you want the optional acceleration cache (enable it
+with `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`, and verify with
+`redis-cli ping` → `PONG`).
+
+**Upgrading an existing native / Homebrew install with Redis:** if your prior
+install ran Redis on `localhost:6379` with `REDIS_URL` unset, apply database
+migrations first and then migrate live OAuth, session, pin, and anchor keys
+into PostgreSQL before stopping Redis:
+
+```bash
+python3 scripts/migration/migrate_redis_to_postgres.py \
+  --redis-url redis://127.0.0.1:6379/0 \
+  --database-url "$DB_POSTGRES_URL" \
+  --delete-migrated
+```
+
+Alternatively, keep `REDIS_URL=redis://127.0.0.1:6379/0` in `native.env` (or
+`.env`) during the rolling cutover until legacy OAuth clients and sessions age
+out.
 
 ---
 

@@ -420,11 +420,14 @@ async def test_live_pg_cleanup_expired_sessions_reaps_and_handles_missing_tables
 
 
 @pytest.mark.asyncio
-async def test_postgres_oauth_store_delete_fails_closed_when_stale_redis_copy_survives():
-    """Opus #3: If set() fails to clear a legacy Redis copy, a subsequent
-    delete() whose legacy Redis delete also fails must return False instead of
-    reporting success while the stale Redis key can resurrect on next get()."""
-    from src.oauth_provider import OAuthStateStore, PostgresOAuthStore
+async def test_postgres_oauth_store_durable_tombstone_prevents_resurrection_across_restart():
+    """Codex #3: When fallback_redis.delete() fails, PostgresOAuthStore.delete()
+    writes a durable PG tombstone (_OAUTH_TOMBSTONE) for live PG-owned keys so
+    that even across a fresh process restart and Redis recovery, get() still
+    returns None (never resurrecting the deleted/consumed token), while set()
+    later overwrites the tombstone cleanly. Legacy Redis-only keys absent from
+    PG still fail closed (return False)."""
+    from src.oauth_provider import OAuthStateStore, PostgresOAuthStore, _OAUTH_TOMBSTONE
 
     class _FlakyRedisStore(OAuthStateStore):
         def __init__(self):
@@ -445,17 +448,30 @@ async def test_postgres_oauth_store_delete_fails_closed_when_stale_redis_copy_su
                 self.data.pop(k, None)
             return True
 
-    pg_rows: dict[str, str] = {}
+    pg_rows: dict[str, tuple[str, float]] = {}
 
     class _FakeConn:
         async def execute(self, sql, *args, timeout=None):
-            pg_rows[args[0]] = args[1]
+            pg_rows[args[0]] = (args[1], time.monotonic() + int(args[2]))
             return "INSERT 0 1"
 
         async def fetchval(self, sql, *args, timeout=None):
-            return pg_rows.get(args[0])
+            entry = pg_rows.get(args[0])
+            if entry is None or entry[1] <= time.monotonic():
+                return None
+            return entry[0]
 
         async def fetch(self, sql, *args, timeout=None):
+            now = time.monotonic()
+            if sql.lstrip().upper().startswith("UPDATE"):
+                keys, tombstone, ttl_seconds = args[0], args[1], int(args[2])
+                updated = []
+                for k in keys:
+                    entry = pg_rows.get(k)
+                    if entry is not None and entry[1] > now:
+                        pg_rows[k] = (tombstone, max(entry[1], now + int(ttl_seconds)))
+                        updated.append({"key": k})
+                return updated
             deleted = []
             for k in args[0]:
                 if k in pg_rows:
@@ -469,40 +485,32 @@ async def test_postgres_oauth_store_delete_fails_closed_when_stale_redis_copy_su
             yield _FakeConn()
 
     fallback = _FlakyRedisStore()
-    fallback.data["refresh:tok1"] = '{"old":"redis"}'
+    fallback.data["refresh:dual"] = '{"old":"redis"}'
+    fallback.data["refresh:redis_only"] = '{"legacy":"only"}'
     store = PostgresOAuthStore(fallback_redis=fallback)
     store._db = lambda: _FakeDB()
 
-    # 1. set() writes PG while legacy Redis cleanup fails -> key tracked as stale.
+    # 1. Dual-stored key written to PG while Redis cleanup fails -> old copy survives in Redis.
     fallback.fail_delete = True
-    assert await store.set("refresh:tok1", '{"new":"pg"}', 300) is True
-    assert "refresh:tok1" in store._stale_redis_keys
+    assert await store.set("refresh:dual", '{"new":"pg"}', 300) is True
+    assert fallback.data["refresh:dual"] == '{"old":"redis"}'
 
-    # 2. delete() removes PG row, but legacy Redis delete STILL fails -> must
-    #    return False (fail closed) because the stale Redis copy can resurrect!
-    assert await store.delete("refresh:tok1") is False
-    assert await store.get("refresh:tok1") == '{"old":"redis"}'
+    # 2. delete() during Redis outage converts PG row into durable tombstone and returns True.
+    assert await store.delete("refresh:dual") is True
+    assert pg_rows["refresh:dual"][0] == _OAUTH_TOMBSTONE
+    assert await store.get("refresh:dual") is None
 
-    # 3. Once legacy Redis recovers and delete() succeeds, stale marker clears.
+    # 3. Simulate full server restart (brand-new PostgresOAuthStore instance) + Redis recovery:
+    #    stale Redis copy is STILL there, yet get() MUST return None (zero resurrection)!
     fallback.fail_delete = False
-    assert await store.delete("refresh:tok1") is True
-    assert "refresh:tok1" not in store._stale_redis_keys
-    assert await store.get("refresh:tok1") is None
+    restarted_store = PostgresOAuthStore(fallback_redis=fallback)
+    restarted_store._db = lambda: _FakeDB()
+    assert await restarted_store.get("refresh:dual") is None
 
-    # 4. Clean post-cutover key (never in Redis) still deletes with True even if
-    #    legacy Redis later fails.
-    assert await store.set("refresh:tok2", '{"clean":"pg"}', 300) is True
-    assert "refresh:tok2" not in store._stale_redis_keys
-    fallback.fail_delete = True
-    assert await store.delete("refresh:tok2") is True
+    # 4. A subsequent set() cleanly overwrites the tombstone.
+    assert await restarted_store.set("refresh:dual", '{"reissued":"pg"}', 300) is True
+    assert await restarted_store.get("refresh:dual") == '{"reissued":"pg"}'
 
-    # 5. Legacy key read via get() read-through before a complete Redis outage
-    #    stays tracked in _stale_redis_keys across set(), so delete() still fails
-    #    closed while Redis is unreachable.
-    fallback.fail_delete = False
-    fallback.data["refresh:tok3"] = '{"legacy":"redis"}'
-    assert await store.get("refresh:tok3") == '{"legacy":"redis"}'
-    assert "refresh:tok3" in store._stale_redis_keys
+    # 5. Legacy Redis-only key absent from PG fails closed when Redis delete fails.
     fallback.fail_delete = True
-    assert await store.set("refresh:tok3", '{"updated":"pg"}', 300) is True
-    assert await store.delete("refresh:tok3") is False
+    assert await restarted_store.delete("refresh:redis_only") is False

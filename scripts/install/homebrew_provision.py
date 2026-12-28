@@ -209,6 +209,14 @@ SELECT json_build_object(
         except (ValueError, TypeError, KeyError) as exc:
             raise Refusal('The connected database is not this Homebrew PostgreSQL 17 cluster with a local administrator.') from exc
 
+    def _redis_opted_in(self) -> bool:
+        """True only when Redis is explicitly opted in via config or environment."""
+        source = (self.state or {}).get('config') or self.env
+        redis_enabled = (source.get('REDIS_ENABLED') or '').strip().lower()
+        if redis_enabled:
+            return redis_enabled not in ('0', 'false', 'no', 'off')
+        return bool((source.get('REDIS_URL') or '').strip())
+
     def preflight(self):
         self.brew.check_installation()
         self.brew.check_update_barrier()
@@ -220,7 +228,8 @@ SELECT json_build_object(
         if postgres_command != [str(self.brew.prefix / 'opt/postgresql@17/bin/postgres'),
                                 '-D', str(self.brew.prefix / 'var/postgresql@17')]:
             raise Refusal('PostgreSQL has a custom service command; use its own provisioning procedure.')
-        redis_record = records.get('redis')
+        use_redis = self._redis_opted_in()
+        redis_record = records.get('redis') if use_redis else None
         if redis_record is not None:
             if shlex.split(redis_record.get('command', '')) != [
                     str(self.brew.prefix / 'opt/redis/bin/redis-server'), str(self.brew.prefix / 'etc/redis.conf')]:
@@ -322,10 +331,11 @@ return 0
         snapshot = self.snapshot() if records['postgresql@17'].get('running') else None
         if not existing and snapshot and (snapshot['role'] or snapshot['database']):
             raise Refusal('The unitares role or database already exists; refusing to adopt partial or foreign state.')
-        redis_record = records.get('redis')
+        use_redis = self._redis_opted_in()
+        redis_record = records.get('redis') if use_redis else None
         redis_present = redis_record is not None
         if not apply:
-            print('Plan: verify/start Homebrew PostgreSQL 17 (and optional Redis if present); create a dedicated non-superuser role and database; '
+            print('Plan: verify/start Homebrew PostgreSQL 17 (and optional Redis if opted in); create a dedicated non-superuser role and database; '
                   'bootstrap only this installation; publish private native.env. Writers remain stopped.')
             if snapshot is None:
                 print('Database preflight pending: PostgreSQL is stopped. No changes made.')
@@ -350,6 +360,9 @@ return 0
             install_id = str(uuid.uuid4())
             config = self.brew.default_configuration(
                 'postgresql://unitares:' + secrets.token_urlsafe(32) + '@127.0.0.1:5432/unitares')
+            if use_redis:
+                config['REDIS_URL'] = (self.env.get('REDIS_URL') or '').strip() or 'redis://127.0.0.1:6379/0'
+                config['REDIS_ENABLED'] = '1'
             config['UNITARES_INSTALL_ID'] = install_id
             self.state = dict(version=1, install_id=install_id, prefix=str(self.brew.prefix),
                               cluster=snapshot['cluster'], admin=self.admin, source_hash=source_hash,

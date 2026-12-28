@@ -3,16 +3,19 @@
 
 Moves pre-cutover Redis keys from an existing UNITARES deployment into the
 durable PostgreSQL tables introduced in migrations 051, 090, and 091,
-preserving remaining per-key TTLs (`PTTL`) and never overwriting newer
-PostgreSQL rows (`ON CONFLICT DO NOTHING`):
+preserving remaining per-key TTLs (`PTTL`). Live PostgreSQL rows
+(`expires_at > now()`) and permanent rows (`expires_at IS NULL`) are never
+overwritten, while expired PostgreSQL shadow rows (`expires_at <= now()`) are
+reclaimed by live Redis records:
 
 - ``unitares:oauth:*``  -> ``core.oauth_state``
-- ``session:*``         -> ``core.session_bindings``
-- ``recent_onboard:*``  -> ``core.onboard_pins``
-- ``identity_anchor:*`` -> ``core.identity_anchors``
+- ``session:*``         -> ``core.session_bindings`` (TTL-less orphans skipped)
+- ``recent_onboard:*``  -> ``core.onboard_pins`` (TTL-less orphans skipped)
+- ``identity_anchor:*`` -> ``core.identity_anchors`` (TTL-less orphans skipped)
 
 Usage:
     python3 scripts/migration/migrate_redis_to_postgres.py [--dry-run]
+        [--delete-migrated]
         [--redis-url redis://redis:6379/0]
         [--database-url postgresql://...]
         [--json]
@@ -38,8 +41,6 @@ ONBOARD_PIN_PREFIX = "recent_onboard:"
 IDENTITY_ANCHOR_PREFIX = "identity_anchor:"
 
 DEFAULT_OAUTH_TTL_MS = 30 * 86400 * 1000
-DEFAULT_PIN_TTL_MS = 1800 * 1000
-DEFAULT_ANCHOR_TTL_MS = 14400 * 1000
 
 
 @dataclass
@@ -48,7 +49,9 @@ class FamilyStats:
     migrated: int = 0
     skipped_existing: int = 0
     skipped_expired: int = 0
+    skipped_no_ttl: int = 0
     skipped_invalid: int = 0
+    deleted_from_redis: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -56,13 +59,16 @@ class FamilyStats:
             "migrated": self.migrated,
             "skipped_existing": self.skipped_existing,
             "skipped_expired": self.skipped_expired,
+            "skipped_no_ttl": self.skipped_no_ttl,
             "skipped_invalid": self.skipped_invalid,
+            "deleted_from_redis": self.deleted_from_redis,
         }
 
 
 @dataclass
 class MigrationReport:
     dry_run: bool = False
+    delete_migrated: bool = False
     families: dict[str, FamilyStats] = field(
         default_factory=lambda: {
             "oauth_state": FamilyStats(),
@@ -80,11 +86,17 @@ class MigrationReport:
     def total_migrated(self) -> int:
         return sum(f.migrated for f in self.families.values())
 
+    @property
+    def total_deleted_from_redis(self) -> int:
+        return sum(f.deleted_from_redis for f in self.families.values())
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "dry_run": self.dry_run,
+            "delete_migrated": self.delete_migrated,
             "total_scanned": self.total_scanned,
             "total_migrated": self.total_migrated,
+            "total_deleted_from_redis": self.total_deleted_from_redis,
             "families": {name: stats.to_dict() for name, stats in self.families.items()},
         }
 
@@ -144,15 +156,19 @@ async def _read_key_and_pttl(redis_client: Any, key: str) -> tuple[str | None, i
     return val, pttl
 
 
-def _resolve_ttl_ms(pttl: int, *, default_ms: int | None) -> int | None:
-    """Resolve Redis PTTL (ms) to a positive ms duration, None (permanent), or -2 (expired)."""
-    if pttl == -2:
-        return -2
-    if pttl == -1:
-        return default_ms
-    if pttl <= 0:
-        return -2
-    return pttl
+async def _maybe_delete_redis_key(
+    redis_client: Any,
+    full_key: str,
+    stats: FamilyStats,
+    *,
+    dry_run: bool,
+    delete_migrated: bool,
+) -> None:
+    if dry_run or not delete_migrated:
+        return
+    removed = await redis_client.delete(full_key)
+    if removed:
+        stats.deleted_from_redis += 1
 
 
 async def _migrate_oauth_state(
@@ -161,6 +177,7 @@ async def _migrate_oauth_state(
     stats: FamilyStats,
     *,
     dry_run: bool,
+    delete_migrated: bool,
     scan_count: int,
 ) -> None:
     for full_key in await _scan_keys(redis_client, f"{OAUTH_PREFIX}*", scan_count=scan_count):
@@ -170,15 +187,16 @@ async def _migrate_oauth_state(
             stats.skipped_invalid += 1
             continue
         val, pttl = await _read_key_and_pttl(redis_client, full_key)
-        ttl_ms = _resolve_ttl_ms(pttl, default_ms=DEFAULT_OAUTH_TTL_MS)
-        if val is None or ttl_ms == -2:
+        if val is None or pttl == -2 or (pttl != -1 and pttl <= 0):
             stats.skipped_expired += 1
             continue
+        ttl_ms = DEFAULT_OAUTH_TTL_MS if pttl == -1 else pttl
         if dry_run:
-            exists = await pg_conn.fetchval(
-                "SELECT 1 FROM core.oauth_state WHERE key = $1", key
+            live_exists = await pg_conn.fetchval(
+                "SELECT 1 FROM core.oauth_state WHERE key = $1 AND expires_at > now()",
+                key,
             )
-            if exists:
+            if live_exists:
                 stats.skipped_existing += 1
             else:
                 stats.migrated += 1
@@ -186,7 +204,12 @@ async def _migrate_oauth_state(
         tag = await pg_conn.execute(
             "INSERT INTO core.oauth_state (key, value, expires_at, updated_at) "
             "VALUES ($1, $2, now() + ($3 * INTERVAL '1 millisecond'), now()) "
-            "ON CONFLICT (key) DO NOTHING",
+            "ON CONFLICT (key) DO UPDATE SET "
+            "value = EXCLUDED.value, "
+            "expires_at = EXCLUDED.expires_at, "
+            "updated_at = now() "
+            "WHERE core.oauth_state.expires_at IS NOT NULL "
+            "AND core.oauth_state.expires_at <= now()",
             key,
             val,
             ttl_ms,
@@ -195,6 +218,9 @@ async def _migrate_oauth_state(
             stats.migrated += 1
         else:
             stats.skipped_existing += 1
+        await _maybe_delete_redis_key(
+            redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+        )
 
 
 async def _migrate_session_bindings(
@@ -203,6 +229,7 @@ async def _migrate_session_bindings(
     stats: FamilyStats,
     *,
     dry_run: bool,
+    delete_migrated: bool,
     scan_count: int,
 ) -> None:
     for full_key in await _scan_keys(redis_client, f"{SESSION_PREFIX}*", scan_count=scan_count):
@@ -212,9 +239,16 @@ async def _migrate_session_bindings(
             stats.skipped_invalid += 1
             continue
         val, pttl = await _read_key_and_pttl(redis_client, full_key)
-        ttl_ms = _resolve_ttl_ms(pttl, default_ms=None)
-        if val is None or ttl_ms == -2:
+        if val is None or pttl == -2 or (pttl != -1 and pttl <= 0):
             stats.skipped_expired += 1
+            continue
+        if pttl == -1:
+            # Matches background_maintenance_tasks._session_cleanup_pass:
+            # TTL-less session:* keys in Redis are orphans, never permanent bindings.
+            stats.skipped_no_ttl += 1
+            await _maybe_delete_redis_key(
+                redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+            )
             continue
         try:
             data = json.loads(val)
@@ -229,11 +263,12 @@ async def _migrate_session_bindings(
             stats.skipped_invalid += 1
             continue
         if dry_run:
-            exists = await pg_conn.fetchval(
-                "SELECT 1 FROM core.session_bindings WHERE session_key = $1",
+            live_exists = await pg_conn.fetchval(
+                "SELECT 1 FROM core.session_bindings "
+                "WHERE session_key = $1 AND (expires_at IS NULL OR expires_at > now())",
                 session_key,
             )
-            if exists:
+            if live_exists:
                 stats.skipped_existing += 1
             else:
                 stats.migrated += 1
@@ -248,50 +283,45 @@ async def _migrate_session_bindings(
         bind_count = _parse_bind_count(data.get("bind_count", 1))
         bound_at = _parse_bound_at(data.get("bound_at"))
 
-        if ttl_ms is None:
-            tag = await pg_conn.execute(
-                "INSERT INTO core.session_bindings "
-                "(session_key, agent_uuid, public_agent_id, display_agent_id, "
-                "api_key_hash, spawn_reason, bind_ip_ua, trajectory_required, "
-                "bind_count, bound_at, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()), NULL) "
-                "ON CONFLICT (session_key) DO NOTHING",
-                session_key,
-                agent_uuid,
-                public_agent_id if isinstance(public_agent_id, str) else None,
-                display_agent_id if isinstance(display_agent_id, str) else None,
-                api_key_hash if isinstance(api_key_hash, str) else None,
-                spawn_reason if isinstance(spawn_reason, str) else None,
-                bind_ip_ua if isinstance(bind_ip_ua, str) else None,
-                trajectory_required,
-                bind_count,
-                bound_at,
-            )
-        else:
-            tag = await pg_conn.execute(
-                "INSERT INTO core.session_bindings "
-                "(session_key, agent_uuid, public_agent_id, display_agent_id, "
-                "api_key_hash, spawn_reason, bind_ip_ua, trajectory_required, "
-                "bind_count, bound_at, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()), "
-                "now() + ($11 * INTERVAL '1 millisecond')) "
-                "ON CONFLICT (session_key) DO NOTHING",
-                session_key,
-                agent_uuid,
-                public_agent_id if isinstance(public_agent_id, str) else None,
-                display_agent_id if isinstance(display_agent_id, str) else None,
-                api_key_hash if isinstance(api_key_hash, str) else None,
-                spawn_reason if isinstance(spawn_reason, str) else None,
-                bind_ip_ua if isinstance(bind_ip_ua, str) else None,
-                trajectory_required,
-                bind_count,
-                bound_at,
-                ttl_ms,
-            )
+        tag = await pg_conn.execute(
+            "INSERT INTO core.session_bindings "
+            "(session_key, agent_uuid, public_agent_id, display_agent_id, "
+            "api_key_hash, spawn_reason, bind_ip_ua, trajectory_required, "
+            "bind_count, bound_at, expires_at) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()), "
+            "now() + ($11 * INTERVAL '1 millisecond')) "
+            "ON CONFLICT (session_key) DO UPDATE SET "
+            "agent_uuid = EXCLUDED.agent_uuid, "
+            "public_agent_id = EXCLUDED.public_agent_id, "
+            "display_agent_id = EXCLUDED.display_agent_id, "
+            "api_key_hash = EXCLUDED.api_key_hash, "
+            "spawn_reason = EXCLUDED.spawn_reason, "
+            "bind_ip_ua = EXCLUDED.bind_ip_ua, "
+            "trajectory_required = EXCLUDED.trajectory_required, "
+            "bind_count = EXCLUDED.bind_count, "
+            "bound_at = EXCLUDED.bound_at, "
+            "expires_at = EXCLUDED.expires_at "
+            "WHERE core.session_bindings.expires_at IS NOT NULL "
+            "AND core.session_bindings.expires_at <= now()",
+            session_key,
+            agent_uuid,
+            public_agent_id if isinstance(public_agent_id, str) else None,
+            display_agent_id if isinstance(display_agent_id, str) else None,
+            api_key_hash if isinstance(api_key_hash, str) else None,
+            spawn_reason if isinstance(spawn_reason, str) else None,
+            bind_ip_ua if isinstance(bind_ip_ua, str) else None,
+            trajectory_required,
+            bind_count,
+            bound_at,
+            pttl,
+        )
         if tag == "INSERT 0 1":
             stats.migrated += 1
         else:
             stats.skipped_existing += 1
+        await _maybe_delete_redis_key(
+            redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+        )
 
 
 async def _migrate_onboard_pins(
@@ -300,6 +330,7 @@ async def _migrate_onboard_pins(
     stats: FamilyStats,
     *,
     dry_run: bool,
+    delete_migrated: bool,
     scan_count: int,
 ) -> None:
     for full_key in await _scan_keys(
@@ -311,9 +342,14 @@ async def _migrate_onboard_pins(
             stats.skipped_invalid += 1
             continue
         val, pttl = await _read_key_and_pttl(redis_client, full_key)
-        ttl_ms = _resolve_ttl_ms(pttl, default_ms=DEFAULT_PIN_TTL_MS)
-        if val is None or ttl_ms == -2:
+        if val is None or pttl == -2 or (pttl != -1 and pttl <= 0):
             stats.skipped_expired += 1
+            continue
+        if pttl == -1:
+            stats.skipped_no_ttl += 1
+            await _maybe_delete_redis_key(
+                redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+            )
             continue
         try:
             data = json.loads(val)
@@ -334,11 +370,12 @@ async def _migrate_onboard_pins(
             stats.skipped_invalid += 1
             continue
         if dry_run:
-            exists = await pg_conn.fetchval(
-                "SELECT 1 FROM core.onboard_pins WHERE fingerprint = $1",
+            live_exists = await pg_conn.fetchval(
+                "SELECT 1 FROM core.onboard_pins "
+                "WHERE fingerprint = $1 AND expires_at > now()",
                 fingerprint,
             )
-            if exists:
+            if live_exists:
                 stats.skipped_existing += 1
             else:
                 stats.migrated += 1
@@ -346,16 +383,24 @@ async def _migrate_onboard_pins(
         tag = await pg_conn.execute(
             "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) "
             "VALUES ($1, $2, $3, now() + ($4 * INTERVAL '1 millisecond')) "
-            "ON CONFLICT (fingerprint) DO NOTHING",
+            "ON CONFLICT (fingerprint) DO UPDATE SET "
+            "agent_uuid = EXCLUDED.agent_uuid, "
+            "client_session_id = EXCLUDED.client_session_id, "
+            "expires_at = EXCLUDED.expires_at "
+            "WHERE core.onboard_pins.expires_at IS NOT NULL "
+            "AND core.onboard_pins.expires_at <= now()",
             fingerprint,
             agent_uuid,
             client_session_id,
-            ttl_ms,
+            pttl,
         )
         if tag == "INSERT 0 1":
             stats.migrated += 1
         else:
             stats.skipped_existing += 1
+        await _maybe_delete_redis_key(
+            redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+        )
 
 
 async def _migrate_identity_anchors(
@@ -364,6 +409,7 @@ async def _migrate_identity_anchors(
     stats: FamilyStats,
     *,
     dry_run: bool,
+    delete_migrated: bool,
     scan_count: int,
 ) -> None:
     for full_key in await _scan_keys(
@@ -375,9 +421,14 @@ async def _migrate_identity_anchors(
             stats.skipped_invalid += 1
             continue
         val, pttl = await _read_key_and_pttl(redis_client, full_key)
-        ttl_ms = _resolve_ttl_ms(pttl, default_ms=DEFAULT_ANCHOR_TTL_MS)
-        if val is None or ttl_ms == -2:
+        if val is None or pttl == -2 or (pttl != -1 and pttl <= 0):
             stats.skipped_expired += 1
+            continue
+        if pttl == -1:
+            stats.skipped_no_ttl += 1
+            await _maybe_delete_redis_key(
+                redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+            )
             continue
         try:
             data = json.loads(val)
@@ -399,11 +450,12 @@ async def _migrate_identity_anchors(
             stats.skipped_invalid += 1
             continue
         if dry_run:
-            exists = await pg_conn.fetchval(
-                "SELECT 1 FROM core.identity_anchors WHERE fingerprint = $1",
+            live_exists = await pg_conn.fetchval(
+                "SELECT 1 FROM core.identity_anchors "
+                "WHERE fingerprint = $1 AND expires_at > now()",
                 fingerprint,
             )
-            if exists:
+            if live_exists:
                 stats.skipped_existing += 1
             else:
                 stats.migrated += 1
@@ -412,17 +464,27 @@ async def _migrate_identity_anchors(
             "INSERT INTO core.identity_anchors "
             "(fingerprint, agent_uuid, session_key, client_session_id, expires_at, updated_at) "
             "VALUES ($1, $2, $3, $4, now() + ($5 * INTERVAL '1 millisecond'), now()) "
-            "ON CONFLICT (fingerprint) DO NOTHING",
+            "ON CONFLICT (fingerprint) DO UPDATE SET "
+            "agent_uuid = EXCLUDED.agent_uuid, "
+            "session_key = EXCLUDED.session_key, "
+            "client_session_id = EXCLUDED.client_session_id, "
+            "expires_at = EXCLUDED.expires_at, "
+            "updated_at = now() "
+            "WHERE core.identity_anchors.expires_at IS NOT NULL "
+            "AND core.identity_anchors.expires_at <= now()",
             fingerprint,
             agent_uuid,
             session_key,
             client_session_id if isinstance(client_session_id, str) else None,
-            ttl_ms,
+            pttl,
         )
         if tag == "INSERT 0 1":
             stats.migrated += 1
         else:
             stats.skipped_existing += 1
+        await _maybe_delete_redis_key(
+            redis_client, full_key, stats, dry_run=dry_run, delete_migrated=delete_migrated
+        )
 
 
 async def migrate_redis_to_postgres(
@@ -430,15 +492,17 @@ async def migrate_redis_to_postgres(
     pg_conn: Any,
     *,
     dry_run: bool = False,
+    delete_migrated: bool = False,
     scan_count: int = 200,
 ) -> MigrationReport:
-    """Copy live legacy Redis keys into PostgreSQL without overwriting newer rows."""
-    report = MigrationReport(dry_run=dry_run)
+    """Copy live legacy Redis keys into PostgreSQL without overwriting live rows."""
+    report = MigrationReport(dry_run=dry_run, delete_migrated=(delete_migrated and not dry_run))
     await _migrate_oauth_state(
         redis_client,
         pg_conn,
         report.families["oauth_state"],
         dry_run=dry_run,
+        delete_migrated=delete_migrated,
         scan_count=scan_count,
     )
     await _migrate_session_bindings(
@@ -446,6 +510,7 @@ async def migrate_redis_to_postgres(
         pg_conn,
         report.families["session_bindings"],
         dry_run=dry_run,
+        delete_migrated=delete_migrated,
         scan_count=scan_count,
     )
     await _migrate_onboard_pins(
@@ -453,6 +518,7 @@ async def migrate_redis_to_postgres(
         pg_conn,
         report.families["onboard_pins"],
         dry_run=dry_run,
+        delete_migrated=delete_migrated,
         scan_count=scan_count,
     )
     await _migrate_identity_anchors(
@@ -460,6 +526,7 @@ async def migrate_redis_to_postgres(
         pg_conn,
         report.families["identity_anchors"],
         dry_run=dry_run,
+        delete_migrated=delete_migrated,
         scan_count=scan_count,
     )
     return report
@@ -475,7 +542,9 @@ async def _wait_for_redis(redis_client: Any, *, timeout_seconds: float) -> None:
         except Exception as exc:
             last_err = exc
             if asyncio.get_running_loop().time() >= deadline:
-                raise RuntimeError(f"Redis did not become ready within {timeout_seconds:.0f}s: {last_err}") from last_err
+                raise RuntimeError(
+                    f"Redis did not become ready within {timeout_seconds:.0f}s: {last_err}"
+                ) from last_err
             await asyncio.sleep(0.5)
 
 
@@ -501,6 +570,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             redis_client,
             pg_conn,
             dry_run=args.dry_run,
+            delete_migrated=args.delete_migrated,
             scan_count=args.scan_count,
         )
     finally:
@@ -514,12 +584,15 @@ async def _run_cli(args: argparse.Namespace) -> int:
         verb = "would migrate" if report.dry_run else "migrated"
         parts = [
             f"{name}: {s.migrated}/{s.scanned} {verb} "
-            f"(existing={s.skipped_existing}, expired={s.skipped_expired}, invalid={s.skipped_invalid})"
+            f"(existing={s.skipped_existing}, expired={s.skipped_expired}, "
+            f"no_ttl={s.skipped_no_ttl}, invalid={s.skipped_invalid}, "
+            f"deleted_redis={s.deleted_from_redis})"
             for name, s in report.families.items()
         ]
         print(
             f"Legacy Redis -> PostgreSQL ({'dry-run' if report.dry_run else 'applied'}): "
-            f"{report.total_migrated}/{report.total_scanned} key(s) {verb} "
+            f"{report.total_migrated}/{report.total_scanned} key(s) {verb}, "
+            f"{report.total_deleted_from_redis} removed from Redis "
             f"[{'; '.join(parts)}]"
         )
     return 0
@@ -542,7 +615,16 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Inspect Redis and PostgreSQL without inserting any rows.",
+        help="Inspect Redis and PostgreSQL without inserting or deleting any keys.",
+    )
+    parser.add_argument(
+        "--delete-migrated",
+        action="store_true",
+        help=(
+            "Delete each processed key (migrated, live-existing, or TTL-less orphan) "
+            "from Redis after PostgreSQL commits, preventing later re-import of "
+            "consumed tokens or unbound sessions. Ignored under --dry-run."
+        ),
     )
     parser.add_argument(
         "--scan-count",

@@ -96,6 +96,9 @@ def test_flags_stale_redis_primary_wording(tmp_path, monkeypatch, doc_health):
         "Redis — de-facto primary session/identity store, not optional.",
         "The server can boot only in degraded local-only mode without Redis.",
         "Redis is not optional in production.",
+        # Wrapped multi-line paragraph (as in the old PLAYBOOK.md wording).
+        "The server can start without Redis only\nin degraded local-only mode; demo only.",
+        "Redis remains the\nde-facto primary session store.",
     ],
 )
 def test_flags_other_stale_redis_postures(

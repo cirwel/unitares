@@ -80,13 +80,14 @@ def mock_raw_redis():
 
 
 @pytest.fixture
-def patch_all_deps(mock_db, mock_redis, mock_raw_redis):
+def patch_all_deps(mock_db, mock_redis, mock_raw_redis, monkeypatch):
     """
     Patch all identity_v2 external dependencies: Redis, PostgreSQL, raw Redis.
 
     This fixture resets the module-level _redis_cache so _get_redis() re-initializes,
     and patches get_db, get_session_cache, and raw get_redis.
     """
+    monkeypatch.setenv("REDIS_ENABLED", "1")
     async def _get_raw():
         return mock_raw_redis
 
@@ -526,7 +527,7 @@ class TestUnifiedDeriveSessionKey:
 
         set_shadow_pin_observation(present=None, match=None, age_seconds=None)
 
-        with patch.dict("os.environ", {"UNITARES_CONTINUITY_TOKEN_SECRET": "test-secret"}, clear=False):
+        with patch.dict("os.environ", {"UNITARES_CONTINUITY_TOKEN_SECRET": "test-secret", "REDIS_ENABLED": "1"}, clear=False):
             token = create_continuity_token(
                 "11111111-2222-3333-4444-555555555555",
                 "agent-shadow-test:claude",
@@ -570,7 +571,7 @@ class TestUnifiedDeriveSessionKey:
 
         set_shadow_pin_observation(present=None, match=None, age_seconds=None)
 
-        with patch.dict("os.environ", {"UNITARES_CONTINUITY_TOKEN_SECRET": "test-secret"}, clear=False):
+        with patch.dict("os.environ", {"UNITARES_CONTINUITY_TOKEN_SECRET": "test-secret", "REDIS_ENABLED": "1"}, clear=False):
             token = create_continuity_token(
                 "11111111-2222-3333-4444-555555555555",
                 "agent-A:claude",
@@ -609,7 +610,7 @@ class TestUnifiedDeriveSessionKey:
 
         set_shadow_pin_observation(present=None, match=None, age_seconds=None)
 
-        with patch.dict("os.environ", {"UNITARES_CONTINUITY_TOKEN_SECRET": "test-secret"}, clear=False):
+        with patch.dict("os.environ", {"UNITARES_CONTINUITY_TOKEN_SECRET": "test-secret", "REDIS_ENABLED": "1"}, clear=False):
             token = create_continuity_token(
                 "11111111-2222-3333-4444-555555555555",
                 "agent-A:claude",
@@ -707,7 +708,7 @@ class TestUnifiedDeriveSessionKey:
         from src.mcp_handlers.identity.handlers import derive_session_key, create_continuity_token
         from src.mcp_handlers.context import SessionSignals
 
-        with patch.dict("os.environ", {"UNITARES_CONTINUITY_TOKEN_SECRET": "test-secret"}, clear=False):
+        with patch.dict("os.environ", {"UNITARES_CONTINUITY_TOKEN_SECRET": "test-secret", "REDIS_ENABLED": "1"}, clear=False):
             token = create_continuity_token(
                 "11111111-2222-3333-4444-555555555555",
                 "agent-A:claude",
@@ -1308,6 +1309,10 @@ class TestResolveForceNew:
 
 class TestCacheSession:
 
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
+
     @pytest.mark.asyncio
     async def test_cache_with_display_agent_id_uses_raw_redis(self, mock_raw_redis):
         """When display_agent_id differs from UUID, uses raw Redis setex."""
@@ -1599,6 +1604,10 @@ class TestGetRedisExceptionPath:
 
 class TestRedisTtlRefreshException:
 
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
+
     @pytest.mark.asyncio
     async def test_ttl_refresh_failure_does_not_break_result(self, mock_db, mock_redis):
         """If TTL refresh fails, the cached result is still returned."""
@@ -1659,6 +1668,10 @@ class TestPgSessionActivityException:
 # ============================================================================
 
 class TestCacheSessionEdgeCases:
+
+    @pytest.fixture(autouse=True)
+    def _enable_redis(self, monkeypatch):
+        monkeypatch.setenv("REDIS_ENABLED", "1")
 
     @pytest.mark.asyncio
     async def test_raw_redis_none_falls_back_to_bind(self):

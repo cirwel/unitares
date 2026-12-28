@@ -191,6 +191,7 @@ def test_config_publication_interruption_preserves_credentials(installation, mon
 
 def test_redis_changed_during_bootstrap_blocks_configuration_publication(installation, monkeypatch):
     i = installation
+    i.brew.env['REDIS_ENABLED'] = '1'
     calls = []
     def bind(self):
         calls.append('binding')
@@ -331,6 +332,8 @@ def test_sql_redacts_credentials_and_rechecks_cluster_on_mutating_connection(ins
 ])
 def test_preflight_refuses_conflicts_before_any_mutation(installation, monkeypatch, problem, expected_match):
     i = installation
+    if problem.startswith('redis-'):
+        i.brew.env['REDIS_ENABLED'] = '1'
     p = provision.NativeProvisioner(i.brew)
     records = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.SERVICES}
     for name in native.WRITERS:
@@ -423,3 +426,40 @@ def test_preflight_succeeds_without_redis_record(installation, monkeypatch):
     out = p.preflight()
     assert out is records
     assert 'redis' not in i.brew.ports
+
+
+def test_unrelated_nonempty_homebrew_redis_does_not_block_default_provisioning(installation, monkeypatch):
+    """Claude #6: When Redis is disabled (default), an unrelated Homebrew redis
+    service running with nonempty db 0 or custom command must not block
+    preflight or provisioning."""
+    i = installation
+    p = provision.NativeProvisioner(i.brew)
+    records = {name: {'running': name not in native.WRITERS, 'pid': 123} for name in native.SERVICES}
+    for name in native.WRITERS:
+        binary = 'unitares-server' if name == 'unitares' else name
+        records[name]['command'] = str(i.brew.prefix / 'opt' / name / 'bin' / binary)
+    postgres = str(i.brew.prefix / 'opt/postgresql@17/bin/postgres')
+    records['postgresql@17']['command'] = f'LC_ALL="en_US.UTF-8" {postgres} -D {i.brew.prefix}/var/postgresql@17'
+    records['redis']['command'] = '/custom/unrelated/redis-server'
+    with monkeypatch.context() as mp:
+        mp.setattr(i.brew, 'info', lambda: records)
+        mp.setattr(i.brew, 'check_ports', lambda recs: None)
+        mp.setattr(provision.shutil, 'which', lambda *a, **kw: None)
+        mp.setattr(
+            provision, 'run', lambda args, **kw: SimpleNamespace(returncode=0, stdout=postgres)
+        )
+        mp.setattr(
+            p, 'redis', lambda *args: (_ for _ in ()).throw(AssertionError('must not inspect unrelated redis'))
+        )
+
+        out = p.preflight()
+        assert out is records
+        assert 'redis' not in i.brew.ports
+
+    # Full provisioning also completes without calling bind_redis when Redis is disabled.
+    monkeypatch.setattr(
+        type(i.new()), 'bind_redis',
+        lambda self: (_ for _ in ()).throw(AssertionError('must not bind unrelated redis')),
+    )
+    i.new().setup(apply=True)
+    assert provision.read_journal(i.new().path)['stage'] == 'complete'

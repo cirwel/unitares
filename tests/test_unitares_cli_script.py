@@ -2011,7 +2011,12 @@ _migrate_legacy_redis_state
     assert "3/3 key(s) migrated" in out.stdout
     calls = log.read_text().splitlines()
     assert "--profile redis start redis" in calls
-    assert any("migrate_redis_to_postgres.py" in line and "--redis-url redis://redis:6379/0" in line for line in calls)
+    assert any(
+        "migrate_redis_to_postgres.py" in line
+        and "--redis-url redis://redis:6379/0" in line
+        and "--delete-migrated" in line
+        for line in calls
+    )
     assert "--profile redis stop redis" in calls
 
 
