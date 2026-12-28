@@ -3154,6 +3154,7 @@ _db_has_age_preload >/dev/null
     ext_sql, preload_sql, file_sql = queries
     assert "shared_preload_libraries" in preload_sql
     assert "source <> 'command line'" in preload_sql
+    assert "current_user" not in preload_sql and "current_database()" not in preload_sql
     assert "pg_file_settings" in file_sql and "shared_preload_libraries" in file_sql
 
     conn = await asyncpg.connect(TEST_DB_URL)
@@ -3165,7 +3166,9 @@ _db_has_age_preload >/dev/null
         if preload_val == "c":
             file_val = await conn.fetchval(file_sql)
             assert isinstance(file_val, bool), f"expected bool from {file_sql!r}, got {file_val!r}"
-        # If connected as superuser, verify preload_sql also succeeds as a non-superuser role!
+        # If connected as superuser, verify preload_sql also succeeds as a
+        # non-superuser role AND detects session_preload_libraries='age' set on
+        # ANY other role in pg_db_role_setting (inside a rolled-back transaction).
         is_super = await conn.fetchval(
             "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
         )
@@ -3174,6 +3177,19 @@ _db_has_age_preload >/dev/null
                 await conn.execute("SET LOCAL ROLE pg_read_all_stats")
                 non_super_val = await conn.fetchval(preload_sql)
                 assert non_super_val in ("t", "f")
+
+            tr = conn.transaction()
+            await tr.start()
+            try:
+                await conn.execute("CREATE ROLE unitares_other_age_role")
+                await conn.execute(
+                    "ALTER ROLE unitares_other_age_role SET session_preload_libraries = 'age'"
+                )
+                assert await conn.fetchval(preload_sql) == "t"
+                await conn.execute("SET LOCAL ROLE pg_read_all_stats")
+                assert await conn.fetchval(preload_sql) == "t"
+            finally:
+                await tr.rollback()
     finally:
         await conn.close()
 
@@ -3683,3 +3699,150 @@ def test_non_data_named_volumes_ignored_by_postgres_mount_guard(tmp_path):
     )
     assert upd_res.returncode == 0, upd_res.stderr
     assert "up -d --build --wait postgres-age" in log.read_text()
+
+
+def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
+    """Custom PGDATA (dict or list environment) must resolve PostgreSQL storage
+    mounts symmetrically, detect named volumes and non-empty bind mounts after
+    `docker compose down`, fail closed on anonymous/unsupported PGDATA mounts,
+    and allow matching containers with non-data volumes cleanly."""
+    env, log = _fake_bin(tmp_path, launchd=False, compose=True, services="")
+    repo, _ = _checkout_on_release(tmp_path)
+    proj = repo.name.lower()
+    cfg_file = tmp_path / "cfg.json"
+    mounts_file = tmp_path / "mounts.json"
+
+    # Case 1: Custom PGDATA=/pgdata + named volume at /pgdata after `compose down` -> blocked.
+    vol_name = f"{proj}_custom-pgdata"
+    cfg_file.write_text(json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "environment": {"PGDATA": "/pgdata"},
+                "volumes": [
+                    {"type": "volume", "source": "custom-pgdata", "target": "/pgdata"},
+                    {"type": "volume", "source": "pg-config", "target": "/etc/postgresql"},
+                ],
+            }
+        },
+        "volumes": {
+            "custom-pgdata": {"name": vol_name},
+            "pg-config": {"name": f"{proj}_pg-config"},
+        },
+    }))
+    docker_bin = tmp_path / "bin" / "docker"
+    docker_bin.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "[ \"$1 $2\" = \"compose version\" ] && exit 0\n"
+        'case "$*" in '
+        f'*"config --format json"*) cat "{cfg_file}"; exit 0 ;; '
+        '*"ps -a --services"*) exit 0 ;; '
+        '*"ps --status running --services"*) exit 0 ;; '
+        f'"volume inspect"*{vol_name}*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
+        '"volume inspect"*) echo "Error: No such volume" >&2; exit 1 ;; '
+        "esac\nexit 0\n"
+    )
+    docker_bin.chmod(0o755)
+
+    res1 = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res1.returncode == 1
+    assert f"persistent postgres-age volume already exists ({vol_name})" in res1.stderr
+    assert " up " not in log.read_text()
+
+    # Case 2: List-form PGDATA=/pgdata + non-empty bind mount at /pgdata after `compose down` -> blocked.
+    bind_dir = tmp_path / "srv_pgdata"
+    bind_dir.mkdir()
+    (bind_dir / "PG_VERSION").write_text("17\n")
+    cfg_file.write_text(json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "environment": ["PGDATA=/pgdata"],
+                "volumes": [
+                    {"type": "bind", "source": str(bind_dir), "target": "/pgdata"},
+                ],
+            }
+        },
+    }))
+    log.unlink(missing_ok=True)
+    res2 = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res2.returncode == 1
+    assert f"bind:{bind_dir.resolve()}" in res2.stderr
+    assert " up " not in log.read_text()
+
+    # Case 3: Anonymous / unsupported mount covering PGDATA -> fail closed (exit 1, no compose up).
+    for bad_mount in (
+        {"type": "volume", "target": "/pgdata"},
+        {"type": "tmpfs", "target": "/pgdata"},
+        "/pgdata",
+    ):
+        cfg_file.write_text(json.dumps({
+            "name": proj,
+            "services": {
+                "postgres-age": {
+                    "environment": {"PGDATA": "/pgdata"},
+                    "volumes": [bad_mount],
+                }
+            },
+        }))
+        log.unlink(missing_ok=True)
+        res3 = subprocess.run(
+            [str(repo / "scripts" / "unitares"), "start"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert res3.returncode == 1, f"expected fail-closed for {bad_mount!r}"
+        assert "could not inspect Docker Compose configuration" in res3.stderr
+        assert " up " not in log.read_text()
+
+    # Case 4: Existing container with matching custom PGDATA mount + non-data volume -> succeeds.
+    cfg_file.write_text(json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "environment": {"PGDATA": "/pgdata/18/docker"},
+                "volumes": [
+                    {"type": "volume", "source": "custom-pgdata", "target": "/pgdata"},
+                    {"type": "volume", "source": "pg-config", "target": "/etc/postgresql"},
+                ],
+            }
+        },
+        "volumes": {
+            "custom-pgdata": {"name": vol_name},
+            "pg-config": {"name": f"{proj}_pg-config"},
+        },
+    }))
+    mounts_file.write_text(json.dumps([
+        {"Type": "volume", "Name": vol_name, "Destination": "/pgdata"},
+        {"Type": "volume", "Name": f"{proj}_pg-config", "Destination": "/etc/postgresql"},
+    ]))
+    docker_bin.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "[ \"$1 $2\" = \"compose version\" ] && exit 0\n"
+        'case "$*" in '
+        f'*"config --format json"*) cat "{cfg_file}"; exit 0 ;; '
+        '*"ps -a --services"*) printf \'postgres-age\\ngovernance-mcp\\n\'; exit 0 ;; '
+        '*"ps --status running --services"*) printf \'postgres-age\\n\'; exit 0 ;; '
+        '*"ps -a -q postgres-age"*) printf \'cid-pg\\n\'; exit 0 ;; '
+        f'"inspect --format"*Mounts*) cat "{mounts_file}"; exit 0 ;; '
+        f'"volume inspect"*{vol_name}*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
+        '"volume inspect"*) echo "Error: No such volume" >&2; exit 1 ;; '
+        '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
+        '*"pg_db_role_setting"*) echo f; exit 0 ;; '
+        "esac\nexit 0\n"
+    )
+    docker_bin.chmod(0o755)
+    log.unlink(missing_ok=True)
+    res4 = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res4.returncode == 0, res4.stderr
+    assert "up -d --wait" in log.read_text()

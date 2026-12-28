@@ -1348,11 +1348,13 @@ _wait_for_postgres() {
 }
 
 _compose_postgres_meta() {
-    # Resolve the effective Compose project name, every named Docker volume and
-    # bind mount targeting PostgreSQL data (/var/lib/postgresql[/*]), and
-    # whether Compose command/entrypoint passes an Apache AGE preload flag for
-    # services.postgres-age from `_compose config --format json`.
-    # Fails closed (exit 2) if Compose config cannot be resolved or parsed.
+    # Resolve the effective Compose project name, effective PostgreSQL data
+    # directory (PGDATA / -D / data_directory, defaulting to /var/lib/postgresql),
+    # every named Docker volume and bind mount covering or inside that data path,
+    # and whether Compose command/entrypoint passes an Apache AGE preload flag
+    # for services.postgres-age from `_compose config --format json`.
+    # Fails closed (exit 2) if Compose config cannot be resolved/parsed, if
+    # PGDATA is invalid, or if a data-path mount cannot be safely identified.
     local cfg_json root
     cfg_json=$(_compose config --format json 2>/dev/null) || return 2
     [ -n "$cfg_json" ] || return 2
@@ -1381,10 +1383,6 @@ repo_root = os.environ.get("UNITARES_REPO_ROOT") or os.getcwd()
 resolved_vols = set()
 resolved_binds = set()
 
-def is_pg_data_target(target: str) -> bool:
-    t = target.rstrip("/") or "/"
-    return t == "/var/lib/postgresql" or t.startswith("/var/lib/postgresql/")
-
 PRELOAD_KEYS = (
     "shared_preload_libraries",
     "session_preload_libraries",
@@ -1392,7 +1390,24 @@ PRELOAD_KEYS = (
     "session-preload-libraries",
 )
 
+DATA_DIR_KEYS = (
+    "data_directory",
+    "data-directory",
+)
+
 SHELL_NAMES = ("sh", "bash", "dash", "ash", "zsh")
+
+def tokenize_cmd(raw_cmd):
+    if not raw_cmd:
+        return []
+    if isinstance(raw_cmd, str):
+        try:
+            return shlex.split(raw_cmd)
+        except ValueError:
+            return raw_cmd.split()
+    if isinstance(raw_cmd, list):
+        return [str(x) for x in raw_cmd]
+    return []
 
 def list_has_age_token(raw: str) -> bool:
     strip_chars = " \t\r\n\"\x27"
@@ -1408,17 +1423,18 @@ def kv_has_age_preload(expr: str) -> bool:
     key, val = expr.split("=", 1)
     return key.strip().lower() in PRELOAD_KEYS and list_has_age_token(val)
 
+def kv_data_dir(expr: str):
+    if "=" not in expr:
+        return None
+    key, val = expr.split("=", 1)
+    if key.strip().lower() in DATA_DIR_KEYS:
+        cleaned = val.strip(" \t\r\n\"\x27")
+        return cleaned if cleaned else None
+    return None
+
 def args_have_age_preload(raw_cmd) -> bool:
-    if not raw_cmd:
-        return False
-    if isinstance(raw_cmd, str):
-        try:
-            tokens = shlex.split(raw_cmd)
-        except ValueError:
-            tokens = raw_cmd.split()
-    elif isinstance(raw_cmd, list):
-        tokens = [str(x) for x in raw_cmd]
-    else:
+    tokens = tokenize_cmd(raw_cmd)
+    if not tokens:
         return False
     saw_shell = False
     i = 0
@@ -1454,26 +1470,120 @@ def args_have_age_preload(raw_cmd) -> bool:
         i += 1
     return False
 
+def args_data_dir(raw_cmd):
+    tokens = tokenize_cmd(raw_cmd)
+    if not tokens:
+        return None
+    found = None
+    saw_shell = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if os.path.basename(tok) in SHELL_NAMES:
+            saw_shell = True
+        if tok == "-D":
+            if i + 1 < len(tokens) and tokens[i + 1].strip():
+                found = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("-D") and len(tok) > 2:
+            found = tok[2:].strip()
+        elif tok == "-c":
+            if i + 1 < len(tokens):
+                nxt = tokens[i + 1]
+                dd = kv_data_dir(nxt)
+                if dd:
+                    found = dd
+                elif saw_shell:
+                    nested = args_data_dir(nxt)
+                    if nested:
+                        found = nested
+            i += 2
+            continue
+        elif saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
+            if i + 1 < len(tokens):
+                nested = args_data_dir(tokens[i + 1])
+                if nested:
+                    found = nested
+            i += 2
+            continue
+        elif tok.startswith("-c") and len(tok) > 2:
+            dd = kv_data_dir(tok[2:])
+            if dd:
+                found = dd
+        elif tok.startswith("--"):
+            body = tok[2:]
+            if "=" in body:
+                dd = kv_data_dir(body)
+                if dd:
+                    found = dd
+            elif body.strip().lower() in DATA_DIR_KEYS:
+                if i + 1 < len(tokens) and tokens[i + 1].strip():
+                    found = tokens[i + 1].strip(" \t\r\n\"\x27")
+                i += 2
+                continue
+        i += 1
+    return found
+
+def extract_env_pgdata(raw_env):
+    if isinstance(raw_env, dict):
+        val = raw_env.get("PGDATA")
+        return str(val).strip() if val is not None else ""
+    if isinstance(raw_env, list):
+        for item in raw_env:
+            s = str(item)
+            if s.startswith("PGDATA="):
+                return s.split("=", 1)[1].strip()
+    return ""
+
+raw_pgdata = args_data_dir(pg.get("command")) or args_data_dir(pg.get("entrypoint")) or extract_env_pgdata(pg.get("environment"))
+if raw_pgdata:
+    if not raw_pgdata.startswith("/"):
+        sys.exit(2)
+    pgdata_root = os.path.normpath(raw_pgdata)
+    if pgdata_root == "/":
+        sys.exit(2)
+else:
+    pgdata_root = "/var/lib/postgresql"
+
+def is_pg_data_target(target: str) -> bool:
+    t = target.strip()
+    if not t or not t.startswith("/"):
+        return False
+    t = os.path.normpath(t)
+    if t == "/":
+        return False
+    return t == pgdata_root or pgdata_root.startswith(t + "/") or t.startswith(pgdata_root + "/")
+
 for mount in pg.get("volumes") or []:
     mtype = None
     source = ""
     target = ""
     if isinstance(mount, dict):
-        mtype = mount.get("type")
+        mtype = str(mount.get("type") or "").strip().lower()
         source = str(mount.get("source") or "").strip()
         target = str(mount.get("target") or "").strip()
-    elif isinstance(mount, str) and ":" in mount:
-        parts = mount.split(":")
-        source = parts[0].strip()
-        target = parts[1].strip() if len(parts) >= 2 else ""
-        if source.startswith(("/", ".", "~")):
-            mtype = "bind"
+    elif isinstance(mount, str):
+        if ":" in mount:
+            parts = mount.split(":")
+            source = parts[0].strip()
+            target = parts[1].strip() if len(parts) >= 2 else ""
+            if not source:
+                mtype = "volume"
+            elif source.startswith(("/", ".", "~")):
+                mtype = "bind"
+            else:
+                mtype = "volume"
         else:
             mtype = "volume"
+            source = ""
+            target = mount.strip()
     else:
+        sys.exit(2)
+    if not is_pg_data_target(target):
         continue
-    if not source or not is_pg_data_target(target):
-        continue
+    if mtype not in ("volume", "bind") or not source:
+        sys.exit(2)
     if mtype == "volume":
         vcfg = top_vols.get(source)
         if isinstance(vcfg, dict) and vcfg.get("name"):
@@ -1483,8 +1593,9 @@ for mount in pg.get("volumes") or []:
             effective = str(ext["name"]).strip() if isinstance(ext, dict) and ext.get("name") else source
         else:
             effective = f"{project}_{source}"
-        if effective:
-            resolved_vols.add(effective)
+        if not effective:
+            sys.exit(2)
+        resolved_vols.add(effective)
     elif mtype == "bind":
         expanded = os.path.expanduser(source)
         if not os.path.isabs(expanded):
@@ -1493,6 +1604,7 @@ for mount in pg.get("volumes") or []:
 
 has_age_preload = args_have_age_preload(pg.get("command")) or args_have_age_preload(pg.get("entrypoint"))
 print(f"project={project}")
+print(f"pgdata={pgdata_root}")
 print(f"compose_age_preload={1 if has_age_preload else 0}")
 for v in sorted(resolved_vols):
     print(f"volume={v}")
@@ -1711,9 +1823,10 @@ _guard_absent_postgres_volume() {
 }
 
 _container_postgres_mounts_match_config() {
-    # Verify that the existing postgres-age container's actual /var/lib/postgresql*
-    # mounts match the named volume(s) and bind mount(s) configured by
-    # `_compose config --format json`. Returns:
+    # Verify that the existing postgres-age container's actual PostgreSQL data
+    # mounts (covering or inside the effective PGDATA path) match the named
+    # volume(s) and bind mount(s) configured by `_compose config --format json`.
+    # Returns:
     #   0 — actual container mounts match configured Compose mounts
     #   1 — configured mounts differ from the running container's mounts
     #   2 — container, mount, or Compose config inspection failed (fail closed)
@@ -1732,8 +1845,13 @@ except Exception:
 if not isinstance(mounts, list):
     sys.exit(2)
 cfg_set = set()
+pgdata_root = "/var/lib/postgresql"
 for line in (os.environ.get("UNITARES_COMPOSE_META") or "").splitlines():
-    if line.startswith("volume="):
+    if line.startswith("pgdata="):
+        p = line[len("pgdata="):].strip()
+        if p:
+            pgdata_root = os.path.normpath(p)
+    elif line.startswith("volume="):
         v = line[len("volume="):].strip()
         if v:
             cfg_set.add(("volume", v))
@@ -1743,8 +1861,13 @@ for line in (os.environ.get("UNITARES_COMPOSE_META") or "").splitlines():
             cfg_set.add(("bind", os.path.realpath(b)))
 
 def is_pg_data_dest(dest: str) -> bool:
-    d = dest.rstrip("/") or "/"
-    return d == "/var/lib/postgresql" or d.startswith("/var/lib/postgresql/")
+    d = dest.strip()
+    if not d or not d.startswith("/"):
+        return False
+    d = os.path.normpath(d)
+    if d == "/":
+        return False
+    return d == pgdata_root or pgdata_root.startswith(d + "/") or d.startswith(pgdata_root + "/")
 
 actual_set = set()
 for m in mounts:
@@ -1756,12 +1879,16 @@ for m in mounts:
     mtype = str(m.get("Type") or "").strip().lower()
     if mtype == "volume":
         name = str(m.get("Name") or "").strip()
-        if name:
-            actual_set.add(("volume", name))
+        if not name:
+            sys.exit(2)
+        actual_set.add(("volume", name))
     elif mtype == "bind":
         src = str(m.get("Source") or "").strip()
-        if src:
-            actual_set.add(("bind", os.path.realpath(src)))
+        if not src:
+            sys.exit(2)
+        actual_set.add(("bind", os.path.realpath(src)))
+    else:
+        sys.exit(2)
 
 sys.exit(0 if actual_set == cfg_set else 1)
 ' || rc=$?
@@ -1883,15 +2010,17 @@ _db_has_age_extension() {
 
 _db_has_age_preload() {
     # Check whether any active or persisted session_preload_libraries or
-    # shared_preload_libraries setting affecting this database/role/cluster
-    # still references Apache AGE. Prints 't' or 'f' and fails closed
-    # (non-zero) if psql fails or returns anything unexpected.
+    # shared_preload_libraries setting anywhere in this PostgreSQL instance
+    # (all databases, all roles, role-in-database overrides, server settings,
+    # and pg_file_settings when readable) still references Apache AGE.
+    # Prints 't' or 'f' and fails closed (non-zero) if psql fails or returns
+    # anything unexpected.
     # Query 1 runs on any role (pg_db_role_setting + pg_settings) and returns
     # 'c' when clean and the caller has SELECT privilege on pg_file_settings,
     # triggering Query 2 to catch un-restarted ALTER SYSTEM / postgresql.conf
     # entries without raising permission errors on non-superuser roles.
     local out sql file_sql
-    sql="SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles rl ON rl.oid = s.setrole CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE (s.setdatabase = 0 OR d.datname = current_database()) AND (s.setrole = 0 OR rl.rolname = current_user) AND cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM pg_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND source <> 'command line' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) THEN 't' WHEN has_table_privilege('pg_catalog.pg_file_settings', 'SELECT') THEN 'c' ELSE 'f' END"
+    sql="SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM pg_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND source <> 'command line' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) THEN 't' WHEN has_table_privilege('pg_catalog.pg_file_settings', 'SELECT') THEN 'c' ELSE 'f' END"
     out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc "$sql" 2>/dev/null) || return $?
     out=$(printf '%s' "$out" | tr -d '[:space:]')
     case "$out" in
@@ -2058,6 +2187,8 @@ _migrate_quiesced() {
             echo "       Clear 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
         fi
         echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"ALTER DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" IN DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries;\"" >&2
+        echo "       To inspect any other roles or databases in this PostgreSQL instance that still preload 'age':" >&2
+        echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"SELECT d.datname, r.rolname, s.setconfig FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles r ON r.oid = s.setrole WHERE array_to_string(s.setconfig, ',') LIKE '%age%';\"" >&2
         echo "       If 'age' was configured server-wide, also run ALTER SYSTEM RESET session_preload_libraries; ALTER SYSTEM RESET shared_preload_libraries; SELECT pg_reload_conf(); (and restart postgres-age if shared_preload_libraries was set, or remove it from postgresql.conf)." >&2
         return 1
     fi

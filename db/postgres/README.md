@@ -101,9 +101,10 @@ container is started in place with `docker compose start`, never rebuilt first):
    `core.identities`, and `089` creates empty `knowledge.concepts` tables
    without backfilling AGE `Concept`/`ABOUT`/`RELATES_TO` vertices. Before
    rebuilding `postgres-age`, `unitares update` checks `pg_extension`,
-   `session_preload_libraries` (cluster, database, current role, and current
-   role-in-database scopes), and `shared_preload_libraries` (including
-   `pg_file_settings` when readable) and fails closed if `age` is still
+   `session_preload_libraries` (cluster-wide and across all databases, roles,
+   and role-in-database overrides in `pg_db_role_setting`), and
+   `shared_preload_libraries` (including `pg_file_settings` when readable) and
+   fails closed if `age` is still
    installed or preloaded (taking a safety backup first if `age` is installed
    and no pending migrations triggered one), leaving `postgres-age` running on
    its current image with writers stopped. Note that unattended
@@ -128,6 +129,8 @@ container is started in place with `docker compose start`, never rebuilt first):
 ```bash
 docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "DROP EXTENSION IF EXISTS age CASCADE;"'
 docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "ALTER DATABASE \"${POSTGRES_DB:-governance}\" RESET session_preload_libraries; ALTER ROLE \"${POSTGRES_USER:-postgres}\" RESET session_preload_libraries; ALTER ROLE \"${POSTGRES_USER:-postgres}\" IN DATABASE \"${POSTGRES_DB:-governance}\" RESET session_preload_libraries;"'
+# If other roles or databases in this instance still preload 'age', inspect them with:
+docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "SELECT d.datname, r.rolname, s.setconfig FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles r ON r.oid = s.setrole WHERE array_to_string(s.setconfig, '\'','\'') LIKE '\''%age%'\'';"'
 ./scripts/unitares update --to <target>
 ```
 
