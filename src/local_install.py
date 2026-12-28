@@ -867,20 +867,23 @@ _TOOLS = (
 )
 _PLUGIN_URL = "https://github.com/cirwel/unitares-governance-plugin"
 _TURN_ON = {
-    "codex": "to turn it on: set enabled = true under [mcp_servers.unitares] in ~/.codex/config.toml",
-    "agy": "to turn it on: agy mcp enable unitares",
+    "codex": "to turn it on: set enabled = true under [mcp_servers.{name}] in ~/.codex/config.toml",
+    "agy": "to turn it on: agy mcp enable {name}",
 }
 
 
 class _Listing(NamedTuple):
     state: str | None  # "connected", "off" or "missing"; None: the tool could not say.
     plugin: bool
+    off: str = "unitares"  # The name of an entry that is turned off.
 
 
 def _ours(name: str) -> bool:
-    """A server entry for UNITARES: the person's own, or the plugin's."""
+    """An entry for this server: the person's own, or the plugin's under its
+    old name or its new one. The SQLite trial (`unitares-trial`) is another
+    server, so a tool that has only that is offered this one."""
     name = name.lower()
-    return name == "unitares" or name.startswith(("unitares-", "unitares_", "plugin:unitares-governance:"))
+    return name in ("unitares", "unitares-governance") or name.startswith("plugin:unitares-governance:")
 
 
 def _servers(tool: _Tool, output: str) -> list[tuple[str, bool]] | None:
@@ -916,9 +919,11 @@ def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
     servers = _servers(tool, done.stdout) if done.returncode == 0 else None
     if servers is None:
         return _Listing(None, False)
-    ours = [on for name, on in servers if _ours(name)]
+    ours = [(name, on) for name, on in servers if _ours(name)]
     plugin = any(name.lower().startswith(("plugin:unitares-governance:", "unitares-governance")) for name, _ in servers)
-    return _Listing("connected" if any(ours) else "off" if ours else "missing", plugin)
+    if any(on for _, on in ours):
+        return _Listing("connected", plugin)
+    return _Listing("off", plugin, ours[0][0]) if ours else _Listing("missing", plugin)
 
 
 def _agent_entry() -> list[str] | None:
@@ -1016,22 +1021,32 @@ def _listed(names: list[str]) -> str:
     return " and ".join(names) if len(names) < 3 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
-def _ask(question: str) -> bool:
-    try:
-        answer = input(f"{question} [Y/n] ").strip().lower()
-    except EOFError:
-        print()
+def _ask(question: str, wait: float = 120.0) -> bool:
+    """A yes-or-no answer, yes by default. No answer in time is a no: an agent
+    that runs commands in a terminal of its own could otherwise wait forever."""
+    import select
+
+    print(f"{question} [Y/n] ", end="", flush=True)
+    ready, _, _ = select.select([sys.stdin], [], [], wait)
+    line = sys.stdin.readline() if ready else ""
+    if not line.endswith("\n"):
+        print("\n(no answer, so nothing was changed)" if not ready else "")
         return False
-    return answer in ("", "y", "yes")
+    return line.strip().lower() in ("", "y", "yes")
 
 
-def _welcome(home: Path) -> None:
-    """Connect this computer's agents, check the connection, say what to try."""
+def _welcome(home: Path, port: int) -> None:
+    """Set up this computer's agents, check the connection, say what to try.
+
+    The first time in full. After that, plugin users among others type
+    `unitares` after each restart, so only what still needs doing is shown.
+    """
     from concurrent.futures import ThreadPoolExecutor
 
     # A server installed another way leaves this install's folder unmade, and
     # the tools are run from it.
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    first = not (home / "welcomed").exists()
     entry = _agent_entry()
     env = _entry_environment(home)
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
@@ -1043,7 +1058,7 @@ def _welcome(home: Path) -> None:
         if env:
             print(f"with these environment settings: {' '.join(f'{name}={value}' for name, value in env.items())}")
     else:
-        print("Checking which agents are connected...", flush=True)
+        print("Checking which agents are set up...", flush=True)
         with ThreadPoolExecutor(len(found)) as pool:
             listings = list(pool.map(lambda found_tool: _listing(found_tool[1], found_tool[0], home), found))
         plugin = any(listing.plugin for listing in listings)
@@ -1051,20 +1066,24 @@ def _welcome(home: Path) -> None:
         missing = []
         for (tool, path), listing in zip(found, listings):
             state = {
-                "connected": "connected", "off": "connected, but turned off in its settings",
-                "missing": "not connected", None: "could not check",
+                "connected": "set up", "off": "set up, but turned off in its settings",
+                "missing": "not set up", None: "could not check",
             }[listing.state]
             print(f"  {tool.name:<{width}}  {state}")
             if listing.state == "off":
                 # Turned off on purpose, perhaps, so it is not changed here.
-                print(f"  {'':<{width}}  {_TURN_ON.get(tool.program, 'turn it on in its settings')}")
+                hint = _TURN_ON.get(tool.program, "turn it on in its settings").format(name=listing.off)
+                print(f"  {'':<{width}}  {hint}")
             if listing.state in ("missing", None):
                 missing.append((tool, path, listing.state is None))
         if missing and entry is None:
-            print("To connect them, install uv (https://docs.astral.sh/uv/) and run this again.")
+            print("To set them up, install uv (https://docs.astral.sh/uv/) and run this again.")
         elif missing:
-            offered = [(tool, path) for tool, path, unknown in missing if not unknown]
-            if offered and _ask(f"Connect {_listed([tool.name for tool, _ in offered])} now?"):
+            offered = [(tool, path) for tool, path, unknown in missing if not unknown] if first else []
+            if offered:
+                print("This adds a server named unitares to each, for every folder;")
+                print("`<tool> mcp remove unitares` takes it out again.")
+            if offered and _ask(f"Set up {_listed([tool.name for tool, _ in offered])} now?"):
                 for tool, path in offered:
                     command = _add_command(tool, path, entry, env)
                     try:
@@ -1077,35 +1096,40 @@ def _welcome(home: Path) -> None:
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         failure = str(exc)
                     if failure is None:
-                        print(f"  {tool.name}: connected. Its next new session can use UNITARES.")
+                        print(f"  {tool.name}: set up. Its next new session can use UNITARES.")
                     else:
-                        print(f"  {tool.name}: did not connect ({failure}). By hand: {_shown(command, tool)}")
+                        print(f"  {tool.name}: not set up ({failure}). By hand: {_shown(command, tool)}")
                 offered = []
-            later = [(tool, path) for tool, path, unknown in missing if unknown] + offered
+            later = [(tool, path) for tool, path, unknown in missing if unknown or not first] + offered
             if later:
-                print("To connect by hand:")
+                print("To set up by hand:")
                 for tool, path in later:
                     print(f"  {_shown(_add_command(tool, path, entry, env), tool)}")
     if entry is not None:
         problem = _entry_answers(entry, env)
-        if problem is None:
-            print("Checked: an agent's command reaches this server.")
-        else:
+        command = " ".join([Path(entry[0]).name, *entry[1:]])
+        if problem is not None:
             log = home / "server.log"
-            print(f"Check failed: an agent's command got no answer ({problem})."
-                  + (f" See {log}." if log.exists() else ""))
+            print(f"Check failed: `{command}` got no answer ({problem})." + (f" See {log}." if log.exists() else ""))
+        elif first:
+            print(f"Checked: `{command}`, the command these entries run, reaches this server.")
+    if not first:
+        return
+    (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
     print()
     print("Try it: in a new agent session, ask")
     print('  "Save a note in unitares: hello from my first session."')
     print("then, in another new session,")
     print('  "What notes are in unitares?"')
+    print(f"Saved notes also show on the dashboard, under Discoveries: http://127.0.0.1:{port}/dashboard")
     if not plugin:
         print()
         print("Agents use UNITARES when you ask them to. To have them use it on their own,")
         print(f"add the plugin: {_PLUGIN_URL}")
         print("In Claude Code and Codex it brings its own connection, so once it is in, remove the")
-        print("entry added here (`claude mcp remove unitares -s user`, `codex mcp remove unitares`),")
-        print("or every tool shows twice. Antigravity keeps its entry.")
+        print("entry set up here (`claude mcp remove unitares -s user`, `codex mcp remove unitares`),")
+        print("or every tool shows twice. The plugin does not start the server: after that, type")
+        print("`uvx unitares` after each restart. Antigravity keeps its entry.")
 
 
 def _installed_version() -> str:
@@ -1145,7 +1169,7 @@ def cli_main(argv: list[str] | None = None) -> int:
         if interactive:
             code = _show_status(server_home())
             if code == 0:
-                _welcome(server_home())
+                _welcome(server_home(), port)
             return code
         import anyio
 
