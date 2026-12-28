@@ -2489,51 +2489,18 @@ def eligible_families(authors: set[str], families: set[str]) -> list[str]:
     return sorted(set(_FAMILY_TOKENS) - set(authors) - set(families))
 
 
-_CLASSIFICATION_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_INLINE_CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
+# Same pattern as pr-babysitter.sh, _ship_resume.py, and check_detection_record.py
+# (plus optional emphasis around the label/value) across the full PR body so the
+# enforcing gate never fails open on any declaration another parser accepts.
 _CLASSIFICATION_RE = re.compile(
     r"\b(?:classification|class)(?:\*{1,2}|_{1,2})?\s*:\s*[*_` ]*(fix|capability)\b",
     re.IGNORECASE,
 )
 
 
-def _plain_body_lines(body: str):
-    """Body lines outside fenced code blocks and block quotes."""
-    fence = ""
-    for line in (body or "").splitlines():
-        run = _CLASSIFICATION_FENCE_RE.match(line)
-        if run:
-            marker = run.group(1)
-            if not fence:
-                if not (marker[0] == "`" and "`" in run.group(2)):
-                    fence = marker
-                continue
-            if marker[0] == fence[0] and len(marker) >= len(fence) and not run.group(2).strip():
-                fence = ""
-            continue
-        if fence or line.lstrip().startswith(">"):
-            continue
-        yield line
-
-
 def pr_classifications(body: str) -> set[str]:
-    """Declared PR classifications (`fix`, `capability`) outside fenced code,
-    block quotes, and inline code mentions embedded in prose."""
-    found: set[str] = set()
-    for line in _plain_body_lines(body):
-        stripped = line.strip()
-        if re.fullmatch(r"`[^`\n]+`", stripped):
-            candidate = stripped[1:-1]
-        else:
-            # Strip inline code spans wrapping the label itself (e.g. prose
-            # mentioning `Classification: capability`), while keeping
-            # `Classification: `capability`` where only the value is backticked.
-            candidate = _INLINE_CODE_SPAN_RE.sub(
-                lambda m: "" if ":" in m.group(0) else m.group(0), line
-            )
-        for match in _CLASSIFICATION_RE.finditer(candidate):
-            found.add(match.group(1).lower())
-    return found
+    """Declared PR classifications (`fix`, `capability`) across the PR body."""
+    return {match.group(1).lower() for match in _CLASSIFICATION_RE.finditer(body or "")}
 
 
 def is_capability_pr(body: str) -> bool:
@@ -2561,22 +2528,31 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
 
     Author families are excluded even when recorded on the PR, and unknown PR
     authorship fails closed on sensitive/capability diffs (matching waiver semantics).
+    On a capability PR, a neutral (missing/failed) check is also elevated to
+    action_required so an unreviewed capability PR outside second_family_paths
+    cannot merge under branch protection.
     The message states the facts an operator needs (who passed, who wrote it,
     who could still review) and no command: when no family outside the
     authors remains, the way forward is an operator decision, not a rerun.
     It names that decision in words (a waiver with a line allowance, and the
     one thing that rules it out), because "needs an operator decision" alone
     was read on #3222 as "no route exists"."""
-    if conclusion != "success" or (not sensitive and not capability):
-        return conclusion, desc
-    independent = independent_families(families, authors)
-    if len(independent) >= 2:
+    if not sensitive and not capability:
         return conclusion, desc
     if sensitive:
         more = f" (+{len(sensitive) - 1} more)" if len(sensitive) > 1 else ""
         subject = f"security-sensitive path {sensitive[0]}{more}"
     else:
         subject = "capability PR"
+    if conclusion != "success":
+        if capability and conclusion == "neutral":
+            return ("action_required",
+                    f"{subject}: needs passing reviews from two independent model families "
+                    f"({desc})")
+        return conclusion, desc
+    independent = independent_families(families, authors)
+    if len(independent) >= 2:
+        return conclusion, desc
     if not authors:
         have = ", ".join(sorted(families)) or "none"
         return ("action_required",
@@ -2712,10 +2688,10 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
     if held:
         return f"{held[0]} is part of the review gate and cannot be waived"
     if lines is None:
-        return "the size of the change on the sensitive paths could not be read"
+        return "the size of the change on the two-family scope could not be read"
     cap = max(policy["max_changed_lines"], allow_lines or 0)
     if lines > cap:
-        return (f"{lines} changed lines on the sensitive paths exceeds the waivable "
+        return (f"{lines} changed lines on the two-family scope exceeds the waivable "
                 f"limit of {cap}; get a second family, split the PR, or the operator "
                 "deliberately allows this size for this diff (waive --allow-lines)")
     return None
@@ -4208,6 +4184,13 @@ def _advance_ref(ref: str, new: str) -> str:
     return "stuck"
 
 
+# Live PR body captured during completed_review_exit handoff, keyed by
+# (repo, pr, diff_key), so second_family_pass sees body edits (such as
+# Classification: fix -> capability) made while inference was running without
+# changing completed_review_exit's call signature.
+_REFRESHED_PR_BODIES: dict[tuple[str, int, str], str] = {}
+
+
 def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) -> int:
     """A completed review must still describe the PR we are handing back."""
     if result:
@@ -4219,6 +4202,7 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
     try:
         info = pr_view(pr)
         require_open(pr, info)
+        _REFRESHED_PR_BODIES[(repo, pr, key)] = info.get("body") or ""
         base_refspec = f"+refs/heads/{info['baseRefName']}:{base_ref}"
         git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
             base_refspec, f"+refs/pull/{pr}/head:{head_ref}")
@@ -5197,6 +5181,9 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     # treated as sensitive rather than as "nothing changed".
     sensitive = (sensitive_paths(changed, base_policy_paths(base)) if changed is not None
                  else ["(changed paths unreadable)"])
+    refreshed_body = _REFRESHED_PR_BODIES.pop((repo, pr, key), None)
+    if refreshed_body is not None:
+        args._pr_body = refreshed_body
     capability = is_capability_pr(getattr(args, "_pr_body", "") or "")
     if not sensitive and not capability:
         return result
@@ -5806,7 +5793,7 @@ def cmd_waive(args) -> int:
     allow = getattr(args, "allow_lines", None)
     if allow is not None and lines is not None and allow < lines:
         print(f"[review] cannot waive: --allow-lines {allow} is below the {lines} changed "
-              "line(s) on the sensitive paths")
+              "line(s) on the two-family scope")
         return 1
     refusal = waiver_refusal(changed, waiver_paths, families, lines, policy, authors, allow)
     if refusal:
@@ -6448,7 +6435,7 @@ def cmd_ci(args) -> int:
         except SystemExit:
             print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
     held = second_family_check(conclusion, desc, sensitive, families, authors, capability=capability)
-    if held[0] != conclusion:
+    if conclusion == "success" and held[0] != conclusion:
         target_paths = waiver_target_paths(changed, sensitive, capability)
         held = apply_waiver(
             held, comments, key, changed, sensitive, families,

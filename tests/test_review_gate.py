@@ -8772,30 +8772,40 @@ def test_a_long_review_keeps_its_verdict_line_with_other_line_endings(real_floor
     assert rg.record_reviewed(rec, body)
 
 
-def test_critical_workflows_are_listed_in_second_family_paths():
+def test_every_privileged_or_write_workflow_is_in_second_family_paths():
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
     globs = rg.second_family_paths()
-    expected = (
-        ".github/workflows/agent-pr-relay.yml",
-        ".github/workflows/operator-login-agent-pr.yml",
-        ".github/workflows/promote-release.yml",
-        ".github/workflows/homebrew-release-sync.yml",
-        ".github/workflows/homebrew-tap-publish.yml",
-        ".github/workflows/publish-server-pypi.yml",
-        ".github/workflows/publish-sdk.yml",
-        ".github/workflows/publish-container.yml",
-        ".github/workflows/publish-mcp-registry.yml",
-        ".github/workflows/plugin-skill-sync.yml",
-        ".github/workflows/draft-base-refresh.yml",
-        ".github/workflows/codeql.yml",
+    required = {
         ".github/workflows/repo-scope.yml",
-        ".github/workflows/detection-record.yml",
-        ".github/workflows/automerge-disarm.yml",
-        ".github/workflows/merge-content-check.yml",
-        ".github/workflows/orphan-push-guard.yml",
         ".github/workflows/release-seams.yml",
-    )
-    for wf in expected:
-        assert rg.sensitive_paths([wf], globs) == [wf], f"{wf} missing from second_family_paths"
+    }
+    for wf_path in sorted((repo_root / ".github" / "workflows").glob("*.yml")):
+        text = wf_path.read_text(encoding="utf-8")
+        data = yaml.safe_load(text) or {}
+        on_block = data.get(True, data.get("on", {})) or {}
+        triggers = set(on_block.keys()) if isinstance(on_block, dict) else {str(on_block)}
+        has_write = False
+        has_env = False
+
+        def _has_write_perm(perms) -> bool:
+            return isinstance(perms, dict) and any(v == "write" for v in perms.values())
+
+        if _has_write_perm(data.get("permissions")):
+            has_write = True
+        for job in (data.get("jobs") or {}).values():
+            if isinstance(job, dict):
+                if _has_write_perm(job.get("permissions")):
+                    has_write = True
+                if "environment" in job:
+                    has_env = True
+        has_secrets = bool(re.search(r"\bsecrets\.", text))
+        if has_write or has_env or has_secrets or "pull_request_target" in triggers or "workflow_run" in triggers:
+            required.add(str(wf_path.relative_to(repo_root)))
+
+    missing = [wf for wf in sorted(required) if rg.sensitive_paths([wf], globs) != [wf]]
+    assert missing == [], f"privileged/write workflows missing from second_family_paths: {missing}"
 
 
 @pytest.mark.parametrize("body,expected", [
@@ -8803,31 +8813,45 @@ def test_critical_workflows_are_listed_in_second_family_paths():
     ("Class: capability\n", True),
     ("**Classification:** `capability`\n", True),
     ("`Classification: capability`\n", True),
+    ("- `Classification: capability`\n", True),
+    ("`Classification: capability` — adds tool X\n", True),
+    ("> Classification: capability\n", True),
+    ("```\nClassification: capability\n```\n", True),
     ("Classification: fix\nClassification: capability\n", True),
     ("Classification: fix\n", False),
-    ("Enforces two-family review on `Classification: capability` PRs.\n\nClassification: fix\n", False),
-    ("> Classification: capability\n\nClassification: fix\n", False),
-    ("```\nClassification: capability\n```\n\nClassification: fix\n", False),
     ("No classification here.\n", False),
 ])
-def test_is_capability_pr_parses_declarations_and_ignores_quoted_mentions(body, expected):
+def test_is_capability_pr_matches_repo_wide_classification_rules(body, expected):
     assert rg.is_capability_pr(body) is expected
+
+
+def test_waiver_target_paths_covers_all_changed_files_for_capability_prs():
+    mixed = ["src/oauth_provider.py", "src/new_tool.py", "tests/test_new_tool.py"]
+    assert rg.waiver_target_paths(mixed, ["src/oauth_provider.py"], capability=False) == ["src/oauth_provider.py"]
+    assert rg.waiver_target_paths(mixed, ["src/oauth_provider.py"], capability=True) == mixed
+    assert rg.waiver_target_paths(["src/new_tool.py"], [], capability=True) == ["src/new_tool.py"]
+    assert rg.waiver_target_paths(None, ["(changed paths unreadable)"], capability=True) == ["(changed paths unreadable)"]
+    assert rg.sensitive_changed_lines("origin/master", "HEAD", []) is None
 
 
 def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(monkeypatch, capsys):
     plain = ["src/new_feature.py"]
     key = "a" * 64
+    measured_paths: list[list[str]] = []
 
-    def run_ci(body, comments, lines=5):
+    def run_ci(body, comments, lines=5, changed=None):
+        files = plain if changed is None else changed
+        measured_paths.clear()
         monkeypatch.setattr(rg, "gh_json", lambda *a: {
             "state": "open", "head": {"sha": "h", "ref": "codex/new-feature"},
             "base": {"ref": "master"}, "body": body,
         })
         monkeypatch.setattr(rg, "git", lambda *a, **k: "")
-        monkeypatch.setattr(rg, "changed_paths", lambda *a: plain)
+        monkeypatch.setattr(rg, "changed_paths", lambda *a: files)
         monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
         monkeypatch.setattr(rg, "base_waiver_policy", lambda base: rg.waiver_policy())
-        monkeypatch.setattr(rg, "sensitive_changed_lines", lambda *a: lines)
+        monkeypatch.setattr(rg, "sensitive_changed_lines",
+                            lambda base, head, paths: measured_paths.append(list(paths)) or lines)
         monkeypatch.setattr(rg, "diff_key", lambda *a: key)
         monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
         monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
@@ -8848,14 +8872,28 @@ def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(
         _comment(full_record(key, "CLEAN", 0, False, "codex")),
     ]
 
-    # Ordinary fix PR outside second_family_paths passes with 1 independent family.
+    # Unreviewed capability PR fails closed as action_required (not neutral) and cannot be waived.
+    waiver = _waiver_with(key, authors="openai")
+    unreviewed = run_ci(cap_body, [])
+    assert unreviewed[3] == "action_required" and "capability PR:" in unreviewed[4]
+    unreviewed_with_waiver = run_ci(cap_body, [waiver], lines=3)
+    assert unreviewed_with_waiver[3] == "action_required"
+
+    # Ordinary fix PR outside second_family_paths passes with 1 independent family (and stays neutral if unreviewed).
+    assert run_ci(fix_body, [])[3] == "neutral"
     assert run_ci(fix_body, one_claude)[3] == "success"
 
     # Capability PR outside second_family_paths is held with 1 family or with self-review.
     held = run_ci(cap_body, one_claude)
     assert held[3] == "action_required" and "capability PR:" in held[4]
+    assert measured_paths == [plain]
     held_self = run_ci(cap_body, self_plus_one)
     assert held_self[3] == "action_required" and "excluded author family: openai" in held_self[4]
+
+    # Capability PR touching BOTH a small sensitive path and another file counts ALL changed paths for waiver size.
+    mixed = ["src/oauth_provider.py", "src/new_feature.py"]
+    run_ci(cap_body, [*one_claude, waiver], lines=50, changed=mixed)
+    assert measured_paths == [mixed]
 
     # Capability PR passes with 2 independent families outside authors.
     assert run_ci(cap_body, two_indep)[3] == "success"
@@ -8871,19 +8909,23 @@ def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(
     assert posted[0][3] == "action_required" and "authors: unknown" in posted[0][4]
 
     # Bounded operator waiver lifts a small capability PR hold and refuses a large one.
-    waiver = _waiver_with(key, authors="openai")
     waived = run_ci(cap_body, [*one_claude, waiver], lines=8)
     assert waived[3] == "success" and "waived by the operator" in waived[4] and "capability PR" in waived[4]
+    assert measured_paths == [plain]
     too_big = run_ci(cap_body, [*one_claude, waiver], lines=50)
     assert too_big[3] == "action_required"
 
-    # Local second_family_pass enforces the same hold on capability PRs.
+    # Local second_family_pass enforces the same hold on capability PRs, including when
+    # completed_review_exit refreshed the PR body from fix -> capability mid-review.
     _second_family_env(
         monkeypatch, changed=plain, families={"anthropic"},
         candidates=("claude", "codex", "antigravity"), authors=("openai",),
     )
-    args = SimpleNamespace(base="origin/master", branch="codex/new-feature", budget=30, _pr_body=cap_body)
+    args = SimpleNamespace(base="origin/master", branch="codex/new-feature", budget=30, _pr_body=fix_body)
+    rg._REFRESHED_PR_BODIES[("o/r", 1, key)] = cap_body
     assert rg.second_family_pass(args, "o/r", 1, key, "h", 0) == rg.NEEDS_SECOND_FAMILY
+    assert ("o/r", 1, key) not in rg._REFRESHED_PR_BODIES
+    assert args._pr_body == cap_body
     out = capsys.readouterr().out
     assert "classified as capability" in out and "--reviewer antigravity" in out
     assert rg.second_family_pass(args, "o/r", 1, key, "h", 0, passed_family="google") == 0

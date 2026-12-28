@@ -1040,12 +1040,22 @@ still_approved() {  # <pr> <head>
 # is not SUCCESS; empty when all passed. MISSING and PENDING are normal for
 # about a minute after a base update, while the review gate re-evaluates.
 unmet_required_checks() {
-  local check state unmet="" checks="$REQUIRED_CHECKS" auth=""
-  # Review is advisory, except on an auth path (auth_path below): there it is
-  # required whatever PR_QUEUE_REQUIRED_CHECKS says.
+  local check state unmet="" checks="$REQUIRED_CHECKS" auth="" cap_req=""
+  # Review is advisory, except on an auth/second-family path (auth_path below)
+  # or a PR declaring Classification: capability: there it is required whatever
+  # PR_QUEUE_REQUIRED_CHECKS says.
   case " $checks " in
     *" review "*) ;;
-    *) auth=$(auth_path "$(jq -r .headRefOid <<<"$1")") && checks+=" review" || auth="" ;;
+    *)
+      if auth=$(auth_path "$(jq -r .headRefOid <<<"$1")"); then
+        checks+=" review"
+      else
+        auth=""
+        if jq -e '((.body // "") | test("\\b(?:classification|class)(?:\\*{1,2}|_{1,2})?\\s*:\\s*[*_` ]*capability\\b"; "i"))' <<<"$1" >/dev/null 2>&1; then
+          cap_req="1"
+          checks+=" review"
+        fi
+      fi ;;
   esac
   for check in $checks; do
     state=$(q -r --arg c "$check" '[rollup[] | select((.name // .context) == $c)
@@ -1055,6 +1065,7 @@ unmet_required_checks() {
     [ "$state" = "SUCCESS" ] && continue
     unmet+=" $check=$state"
     [ "$check" = "review" ] && [ -n "$auth" ] && unmet+=" (required on an auth path: $auth)"
+    [ "$check" = "review" ] && [ -n "$cap_req" ] && unmet+=" (required on a capability PR)"
   done
   echo "${unmet# }"
 }
@@ -1531,9 +1542,10 @@ while read -r pr; do
   fi
   # Every declared draft must state a single classification (`fix` or
   # `capability`, operator ruling 2026-11-21); an unclassified body or one
-  # stating both is skipped. A `capability` PR requires two reviewer families
-  # outside the authors, which `review` only enforces on `second_family_paths`
-  # (without a waiver), so an unlisted capability diff is not auto-promoted.
+  # stating both is skipped. `review` enforces two independent model families
+  # on all `capability` PRs, and `ready-when-validated` auto-promotion stays
+  # restricted to `second_family_paths` drafts (owners mark unlisted capability
+  # drafts ready directly once both families and CI pass).
   declared_class=$(jq -r '[(.body // "") | match("\\b(?:classification|class)\\s*:\\s*[*` ]*(fix|capability)\\b"; "gi")
                            | .captures[0].string | ascii_downcase]
                           | unique | if length == 1 then .[0] else "" end' <<<"$pr")
@@ -1546,7 +1558,7 @@ while read -r pr; do
   if [ "$declared_class" = "capability" ]; then
     if [ "$auth_state" != "ok" ] || ! auth_path "$head" >/dev/null; then
       log "#$n declared ready as Classification: capability outside two-family review paths; skipped"
-      notify "$n" declared-capability-unlisted "$head" "not promoted: \`$READY_LABEL\` promotes a \`Classification: capability\` draft only when its diff touches a \`scripts/dev/review_policy.json\` \`second_family_paths\` file (so the \`review\` check enforces two model families). On unlisted paths, get two reviewer families first, record both in the PR body, and mark ready with \`$LABEL\` directly."
+      notify "$n" declared-capability-unlisted "$head" "not promoted: \`$READY_LABEL\` auto-promotes a \`Classification: capability\` draft only when its diff touches a \`scripts/dev/review_policy.json\` \`second_family_paths\` file. On unlisted capability PRs, \`review\` still enforces two independent model families; mark the PR ready and apply \`$LABEL\` directly once both families and CI pass."
       record_observation "$pr" declared needs_owner declared-capability-unlisted "not promoted: Classification: capability outside second_family_paths; needs two families then manual ready + $LABEL"
       continue
     fi

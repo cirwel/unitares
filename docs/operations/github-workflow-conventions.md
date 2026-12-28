@@ -284,10 +284,12 @@ veto by removing the label.
   [governance-sensitive surfaces](../dev/GOVERNANCE_SENSITIVITY.md). The PR body
   must state exactly one classification, `Classification: fix` or
   `Classification: capability`. The queue promotes a `capability` draft only when the
-  diff touches a `second_family_paths` file and `review` passed without a waiver
-  (so two model families are enforced), whereas on an unlisted `capability` or
-  auth path `review` passes on one family and the owner marks ready after both
-  families have passed. Removing the label withdraws the declaration.
+  diff touches a `second_family_paths` file and `review` passed without a waiver;
+  on an unlisted `capability` PR, `review` also enforces two independent model
+  families (including blocking unreviewed PRs), and the owner marks ready and
+  applies `approved-to-merge` once both families and CI pass. On an unlisted auth
+  or identity-enforcement `fix` diff, `review` passes on one family and the owner
+  gets the second family before marking ready. Removing the label withdraws the declaration.
 
   If the owner cannot return, the operator may override readiness or assign a
   named successor by UNITARES agent UUID. A direct readiness override must be
@@ -828,12 +830,14 @@ for the original answer and raw diagnostics.
 that touches a path listed in `scripts/dev/review_policy.json` (OAuth, identity
 and auth, the MCP authorization gate, lease and effect authorization, the
 strong-model host adapter and Antigravity client, the dialectic reviewer's
-backends, the review gate itself with its provider switch, credential-bearing /
-release / publish / PR-relay / security workflows, and every file in the
-governance-sensitivity manifest; `_boundary` in the file says what is
-deliberately left off) — or any PR whose body declares `Classification: capability`
-— needs a passing full review from **two different model families** before
-the `review` check goes green. The gate excludes every contributing author
+backends, the review gate itself with its provider switch, every GitHub workflow
+with write permissions, deployment environments, secrets, `pull_request_target`,
+or `workflow_run` triggers plus `repo-scope.yml` and `release-seams.yml`, and
+every file in the governance-sensitivity manifest; `_boundary` in the file says
+what is deliberately left off) — or any PR whose body declares
+`Classification: capability` — needs a passing full review from **two different
+model families** before the `review` check goes green (unreviewed capability PRs
+fail closed as `action_required` instead of `neutral`). The gate excludes every contributing author
 family. Native Codex and the Codex CLI count as OpenAI, Claude as Anthropic
 and Gemini as Google. For Antigravity, the recorded model determines
 the family. Hosted GPT-OSS through Antigravity counts as OpenAI. Gemma
@@ -876,8 +880,10 @@ path (a help string, a renamed symbol), the operator can run
   or the recorded set of author families changes. Editing the PR signature,
   amending commit attribution, or advancing the target branch can change that
   set even when the diff stays the same.
-- **Size.** The gate counts the changed lines on the sensitive paths from git
-  and refuses past 20 (`waiver.max_changed_lines` in the policy file, read from
+- **Size.** The gate counts the changed lines on the two-family scope from git
+  (the listed `second_family_paths` files on a `fix` PR, or all changed files on
+  a `capability` PR even when it also touches a small listed path) and refuses
+  past 20 (`waiver.max_changed_lines` in the policy file, read from
   the base ref). For a larger change the operator can raise the cap for that
   one diff with `--allow-lines N` (N at least the changed lines). That is for
   the case two families cannot cover, typically a PR co-written by two
