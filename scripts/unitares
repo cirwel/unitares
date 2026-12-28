@@ -1348,8 +1348,8 @@ _wait_for_postgres() {
 }
 
 _compose_postgres_meta() {
-    # Resolve the effective Compose project name, every named Docker volume,
-    # any bind-mounted PostgreSQL data directory (/var/lib/postgresql[/*]), and
+    # Resolve the effective Compose project name, every named Docker volume and
+    # bind mount targeting PostgreSQL data (/var/lib/postgresql[/*]), and
     # whether Compose command/entrypoint passes an Apache AGE preload flag for
     # services.postgres-age from `_compose config --format json`.
     # Fails closed (exit 2) if Compose config cannot be resolved or parsed.
@@ -1472,7 +1472,7 @@ for mount in pg.get("volumes") or []:
             mtype = "volume"
     else:
         continue
-    if not source:
+    if not source or not is_pg_data_target(target):
         continue
     if mtype == "volume":
         vcfg = top_vols.get(source)
@@ -1485,7 +1485,7 @@ for mount in pg.get("volumes") or []:
             effective = f"{project}_{source}"
         if effective:
             resolved_vols.add(effective)
-    elif mtype == "bind" and is_pg_data_target(target):
+    elif mtype == "bind":
         expanded = os.path.expanduser(source)
         if not os.path.isabs(expanded):
             expanded = os.path.join(repo_root, expanded)
