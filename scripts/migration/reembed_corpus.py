@@ -95,37 +95,127 @@ async def ensure_table_exists(db, table_qualified: str) -> None:
         )
 
 
-async def fetch_all_ids(db) -> list[tuple[str, str, str]]:
+async def embedding_column_is_vector(db, table_qualified: str) -> bool:
+    """Return True when ``table_qualified.embedding`` is a pgvector column."""
+    schema, _, table = table_qualified.partition(".")
+    async with db.acquire() as conn:
+        udt = await conn.fetchval(
+            """
+            SELECT udt_name
+            FROM information_schema.columns
+            WHERE table_schema = $1
+              AND table_name = $2
+              AND column_name = 'embedding'
+            """,
+            schema,
+            table,
+        )
+    return udt == "vector"
+
+
+async def fetch_all_ids(db) -> list[tuple]:
     async with db.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, summary, COALESCE(details, '') AS details FROM knowledge.discoveries ORDER BY created_at DESC"
+            """
+            SELECT
+                id,
+                summary,
+                COALESCE(details, '') AS details,
+                COALESCE(updated_at, created_at) AS revision
+            FROM knowledge.discoveries
+            ORDER BY created_at DESC
+            """
         )
-    return [(r["id"], r["summary"], r["details"]) for r in rows]
+    return [(r["id"], r["summary"], r["details"], r["revision"]) for r in rows]
+
+
+async def fetch_already_embedded(
+    db,
+    table_qualified: str,
+    *,
+    local_mode: bool,
+    model_name: str,
+) -> set[str]:
+    """Return discovery IDs that already have an up-to-date vector in ``table_qualified``.
+
+    In pure-NumPy local mode, rows must match both ``model_name`` (``VECTOR_LABEL``)
+    and the discovery's current revision so legacy sentence-transformers rows or
+    stale edits are never skipped during recovery.
+    """
+    async with db.acquire() as conn:
+        if local_mode:
+            rows = await conn.fetch(
+                f"""
+                SELECT e.discovery_id
+                FROM {table_qualified} e
+                JOIN knowledge.discoveries d ON d.id = e.discovery_id
+                WHERE e.model_name = $1
+                  AND e.updated_at IS NOT DISTINCT FROM COALESCE(d.updated_at, d.created_at)
+                """,
+                model_name,
+            )
+        else:
+            rows = await conn.fetch(f"SELECT discovery_id FROM {table_qualified}")
+    return {r["discovery_id"] for r in rows}
 
 
 async def upsert_batch(
     db,
     table_qualified: str,
     model_name: str,
-    batch: list[tuple[str, list[float]]],
+    batch: list[tuple],
+    *,
+    column_is_vector: bool = True,
+    local_mode: bool = False,
 ) -> int:
     if not batch:
         return 0
     rows_ok = 0
     async with db.acquire() as conn:
-        for discovery_id, embedding in batch:
-            embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
-            await conn.execute(
-                f"""
-                INSERT INTO {table_qualified} (discovery_id, embedding, model_name)
-                VALUES ($1, $2::vector, $3)
-                ON CONFLICT (discovery_id) DO UPDATE SET
-                    embedding = EXCLUDED.embedding,
-                    model_name = EXCLUDED.model_name,
-                    updated_at = now()
-                """,
-                discovery_id, embedding_str, model_name,
-            )
+        for item in batch:
+            discovery_id = item[0]
+            embedding = item[1]
+            revision = item[2] if len(item) > 2 else None
+            if column_is_vector:
+                vec_param = "[" + ",".join(f"{x:.7g}" if local_mode else str(x) for x in embedding) + "]"
+                cast = "$2::vector"
+            else:
+                vec_param = [float(x) for x in embedding]
+                cast = "$2::real[]"
+
+            if local_mode:
+                # Match KnowledgeGraphLocalSearch._refresh_embedding: DELETE + INSERT
+                # avoids pgvector's BEFORE UPDATE trg_discovery_embeddings_updated_at
+                # trigger so the discovery's exact revision survives in updated_at.
+                async with conn.transaction():
+                    await conn.execute(
+                        f"DELETE FROM {table_qualified} WHERE discovery_id = $1",
+                        discovery_id,
+                    )
+                    await conn.execute(
+                        f"""
+                        INSERT INTO {table_qualified} (discovery_id, embedding, model_name, updated_at)
+                        VALUES ($1, {cast}, $3, $4)
+                        """,
+                        discovery_id,
+                        vec_param,
+                        model_name,
+                        revision,
+                    )
+            else:
+                await conn.execute(
+                    f"""
+                    INSERT INTO {table_qualified} (discovery_id, embedding, model_name)
+                    VALUES ($1, {cast}, $3)
+                    ON CONFLICT (discovery_id) DO UPDATE SET
+                        embedding = EXCLUDED.embedding,
+                        model_name = EXCLUDED.model_name,
+                        updated_at = now()
+                    """,
+                    discovery_id,
+                    vec_param,
+                    model_name,
+                )
             rows_ok += 1
     return rows_ok
 
@@ -142,19 +232,38 @@ async def main():
     # Force the embeddings service to use the chosen model regardless of env.
     svc = EmbeddingsService(model_key=args.model)
     table = svc.table_name
-    print(f"Re-embedding corpus into {table} using {svc.model_name} ({svc.dim}d)")
+    use_local = svc._uses_local_model()
+    stored_model_name = svc.model_name
+    if use_local:
+        from src import local_embedding_model
+
+        if not local_embedding_model.ready():
+            try:
+                await asyncio.to_thread(local_embedding_model.prepare)
+            except Exception as exc:
+                raise SystemExit(
+                    f"Pure-NumPy local embedding model failed to initialize: {exc}"
+                ) from exc
+            if not local_embedding_model.ready():
+                raise SystemExit(
+                    f"Pure-NumPy local embedding model not ready after prepare(): "
+                    f"{local_embedding_model.state()}"
+                )
+        stored_model_name = local_embedding_model.VECTOR_LABEL
+    print(f"Re-embedding corpus into {table} using {stored_model_name} ({svc.dim}d)")
     if args.dry_run:
         print("DRY RUN — no database writes will be performed.")
 
     db = get_db()
     await ensure_table_exists(db, table)
+    col_is_vec = await embedding_column_is_vector(db, table) if use_local else True
 
     all_discoveries = await fetch_all_ids(db)
-    already: set = set()
+    already: set[str] = set()
     if not args.rebuild:
-        async with db.acquire() as conn:
-            rows = await conn.fetch(f"SELECT discovery_id FROM {table}")
-        already = {r["discovery_id"] for r in rows}
+        already = await fetch_already_embedded(
+            db, table, local_mode=use_local, model_name=stored_model_name
+        )
     discoveries = select_targets(all_discoveries, already, args.rebuild, args.limit)
     if args.rebuild:
         print(f"Found {len(all_discoveries)} discoveries; rebuild mode embeds "
@@ -173,7 +282,7 @@ async def main():
     bs = args.batch_size
     for i in range(0, len(discoveries), bs):
         chunk = discoveries[i : i + bs]
-        texts = [build_text(s, d) for _, s, d in chunk]
+        texts = [build_text(item[1], item[2]) for item in chunk]
         embeddings = await svc.embed_batch(texts, batch_size=bs)
 
         if args.dry_run:
@@ -181,8 +290,18 @@ async def main():
             print(f"  [dry-run] would upsert {len(chunk)} (processed {total}/{len(discoveries)})")
             continue
 
-        pairs = [(chunk[j][0], embeddings[j]) for j in range(len(chunk))]
-        n = await upsert_batch(db, table, svc.model_name, pairs)
+        pairs = [
+            (chunk[j][0], embeddings[j], chunk[j][3] if len(chunk[j]) > 3 else None)
+            for j in range(len(chunk))
+        ]
+        n = await upsert_batch(
+            db,
+            table,
+            stored_model_name,
+            pairs,
+            column_is_vector=col_is_vec,
+            local_mode=use_local,
+        )
         total += n
         elapsed = time.perf_counter() - t0
         print(f"  upserted {n} ({total}/{len(discoveries)} · {elapsed:.1f}s)")

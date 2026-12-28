@@ -120,6 +120,12 @@ _THOROUGH_HOST_ROUTES = {
         "antigravity_host_adapter",
         "operator_authorized_external",
     ),
+    "hermes:host-adapter": (
+        "agent_orchestrator",
+        "hermes:host-adapter",
+        "hermes_host_adapter",
+        "operator_authorized_external",
+    ),
 }
 
 _STANDARD_HOST_ROUTES = {
@@ -346,6 +352,8 @@ def _family_of(value: Any) -> str | None:
         tokens & {"argon", "agy"}
     ):
         return "google"
+    if any(m in text for m in ("zhipu", "z-ai", "zai", "chatglm")) or "glm" in tokens:
+        return "zhipu"
     return None
 
 
