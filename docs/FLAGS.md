@@ -237,6 +237,9 @@ ordinary install does not need them.
 | `UNITARES_GOVERNED_EFFECT_BINDING_FILE_WRITE` | `None (no reader fallback)` | Default-off per-effect binding gate for file_write | src/http_routes/effects.py |
 | `UNITARES_HARNESS_ONBOARDING` | `''` | Whether a harness may ask this server for an identity: ``welcome`` or ``agent_only``; unset, ``welcome`` on loopback and ``agent_only`` beyo | src/identity/harness_onboarding.py |
 | `UNITARES_HEALTH_PROBE_INTERVAL_SECONDS` | `None (no reader fallback)` | Periodically run the deep health check and cache the result | src/background_tasks.py |
+| `UNITARES_HERMES_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_HERMES_MODEL` | `''` | Default model for hermes:host-adapter | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_HERMES_PROVIDER` | `''` | Default provider for hermes:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_HOST_ADAPTER_DIRECT` | `''` | read by runs_directly() | src/mcp_handlers/support/direct_runner.py |
 | `UNITARES_HTTP_CORS_ALLOW_ORIGIN` | `None (no reader fallback)` | read by _configure_middleware() | src/services/mcp_transport_service.py |
 | `UNITARES_IDENTITY_ANCHOR_RECOVERY` | `'1'` | Whether pre-mint anchor/pin recovery runs (UNITARES_IDENTITY_ANCHOR_RECOVERY) | src/mcp_handlers/identity/session.py |

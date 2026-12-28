@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.10.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.11.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1790,3 +1790,15 @@ consult can let a host read a project.
   `project_dir`.
 - **Compatibility:** additive, and off until the operator lists a project. A
   call without `project_dir` is unchanged apart from `reason`.
+
+## 3.11.0 (2026-12-28)
+
+Minor release adding `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous Portal `z-ai/glm-5.3`) to `consult`, `delegate_inference`, and `list_inference_hosts`.
+
+- **Affected:**
+  - `list_inference_hosts` adds `hermes:host-adapter` (`provider_kind: "hermes_host_adapter"`, `family: "zhipu"` by default or derived from `UNITARES_HERMES_MODEL` unless declared in the hosts file, `extension: "agent_orchestrator"`), and `provider_kind`'s parameter description lists `hermes_host_adapter`.
+  - `consult` accepts `host_id="hermes:host-adapter"` (auto-inferring `effort="thorough"`) and includes it in valid `host_ids` alongside `claude:host-adapter`, `codex:host-adapter`, and `antigravity:host-adapter`; `host_ids`'s full description names `hermes:host-adapter`. Like Antigravity, Hermes answers from the brief and does not read a `project_dir`.
+  - `inference_config` adds `JOB_NAME_HOST_CAP["consult.thorough"] = 4` so `consult.thorough` can list all four built-in thorough hosts, while `JOB_HOST_CAP["first_answer"]` (and `dialectic_reviewer`) remains `3`.
+- **Compatibility:** additive. On servers with a `consult.thorough` job in the inference hosts file, existing callers are unchanged unless the operator adds `hermes:host-adapter` to `consult.thorough.prefer`. Without a `consult.thorough` job, an installed and available `hermes` CLI joins the eligible thorough peers (when adapters are enabled via `UNITARES_HOST_ADAPTER_ENABLED=1` or, in direct mode, `other_models` in `settings.toml`), so `consult(effort="thorough")` without an explicit `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED` when multiple peers are eligible.
+- **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and the overall `surface_sha256` move because `provider_kind`'s description changed. `consult`'s progressive brief schema is unchanged (39,168 / 39,200 B).
+- **Client action:** none required. Callers wishing to consult GLM-5.3 via Hermes Agent can pass `host_id="hermes:host-adapter"` (or include it in `host_ids`) with `privacy="cloud_allowed"`.
