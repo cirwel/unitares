@@ -200,12 +200,13 @@ async def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]]) -> Seque
     Each step is defined in middleware.py for testability.
     """
     from .middleware import PRE_DISPATCH_STEPS, POST_VALIDATION_STEPS, POST_EXECUTION_STEPS
+    from src.services.checkin_intake_notices import with_notices
     from src.services.tool_dispatch_service import run_tool_dispatch_pipeline
 
-    return await run_tool_dispatch_pipeline(
+    return await with_notices(name, arguments, lambda: run_tool_dispatch_pipeline(
         name=name,
         arguments=arguments,
         pre_steps=PRE_DISPATCH_STEPS,
         post_steps=POST_VALIDATION_STEPS,
         post_execution_steps=POST_EXECUTION_STEPS,
-    )
+    ))
