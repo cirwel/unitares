@@ -392,37 +392,44 @@ def test_discovery_node_hydrates_archived_fields():
 
 
 @pytest.mark.parametrize(
-    ("vector_and_column_present", "expected"),
-    [(True, True), (False, False)],
+    ("has_vector_ext", "embedding_typname", "expected_pgvector", "expected_embeddings"),
+    [
+        (True, "vector", True, True),
+        (False, "_float4", False, True),
+        (False, None, False, False),
+    ],
 )
 @pytest.mark.asyncio
 async def test_postgres_backend_health_check_pgvector_table_available_checks_extension_and_column_type(
-    vector_and_column_present, expected
+    has_vector_ext, embedding_typname, expected_pgvector, expected_embeddings
 ):
-    """pgvector_table_available must check pg_extension + vector column type,
-    not merely to_regclass(), so a plain-Postgres real[] table reports False."""
+    """pgvector_table_available must stay True only for pgvector columns, while
+    embeddings_table_available reports True for both pgvector and real[] (_float4)
+    tables and False when the active table is absent."""
     from contextlib import asynccontextmanager
 
     from src.db.postgres_backend import PostgresBackend
 
     conn = MagicMock()
-    conn.fetchrow = AsyncMock(
-        return_value={
-            "schema_version": 89,
-            "identity_count": 1,
-            "active_session_count": 0,
+    seen_queries: list[tuple[str, tuple]] = []
+
+    async def fake_fetchrow(query, *args):
+        if "schema_migrations" in query:
+            return {
+                "schema_version": 89,
+                "identity_count": 1,
+                "active_session_count": 0,
+            }
+        seen_queries.append((query, args))
+        return {
+            "has_vector_ext": has_vector_ext,
+            "embedding_typname": embedding_typname,
         }
-    )
+
+    conn.fetchrow = fake_fetchrow
     conn.fetch = AsyncMock(
         return_value=[{"extname": "pgcrypto"}, {"extname": "pg_trgm"}]
     )
-    seen_queries: list[tuple[str, tuple]] = []
-
-    async def fake_fetchval(query, *args):
-        seen_queries.append((query, args))
-        return vector_and_column_present
-
-    conn.fetchval = fake_fetchval
 
     backend = PostgresBackend.__new__(PostgresBackend)
     backend._pool = MagicMock()
@@ -443,12 +450,64 @@ async def test_postgres_backend_health_check_pgvector_table_available_checks_ext
     assert health["missing_extensions"] == []
     assert health["age_available"] is False
     assert health["age_graph"] is None
-    assert health["pgvector_table_available"] is expected
+    assert health["pgvector_table_available"] is expected_pgvector
+    assert health["embeddings_table_available"] is expected_embeddings
     assert len(seen_queries) == 1
     sql, args = seen_queries[0]
     assert "pg_extension WHERE extname = 'vector'" in sql
-    assert "t.typname = 'vector'" in sql
+    assert "pg_attribute" in sql
     assert args == ("core.discovery_embeddings",)
+
+
+@pytest.mark.parametrize(
+    ("embeddings_table_available", "expected_status", "expected_reachable"),
+    [
+        (True, "healthy", True),
+        (False, "degraded", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_health_check_data_uses_embeddings_table_available_on_plain_postgres(
+    monkeypatch, embeddings_table_available, expected_status, expected_reachable
+):
+    """When pgvector is absent (pgvector_table_available=False) but the active
+    table exists as real[] (embeddings_table_available=True) and
+    sentence-transformers is installed, knowledge_graph health must be healthy;
+    when embeddings_table_available=False (e.g. bge-m3 without pgvector), it
+    must report degraded."""
+    from src import embeddings, local_embedding_model
+    from src.services.runtime_queries import get_health_check_data
+
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.delenv(local_embedding_model.RUNTIME_ENV, raising=False)
+    monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", True)
+
+    mock_db = MagicMock()
+    mock_db.init = AsyncMock()
+    mock_db.health_check = AsyncMock(
+        return_value={
+            "status": "healthy",
+            "missing_extensions": [],
+            "pgvector_table_available": False,
+            "embeddings_table_available": embeddings_table_available,
+        }
+    )
+
+    with (
+        patch("src.db.get_db", return_value=mock_db),
+        patch("src.cache.is_redis_available", return_value=False),
+        patch(
+            "src.services.runtime_queries._probe_lease_plane_boundary",
+            new_callable=AsyncMock,
+            return_value={"status": "unavailable"},
+        ),
+    ):
+        data = await get_health_check_data({"lite": False})
+
+    kg = data["checks"]["knowledge_graph"]
+    assert kg["status"] == expected_status
+    assert kg["semantic_backend_available"] is expected_reachable
+    assert kg["semantic_search_reachable"] is expected_reachable
 
 
 @pytest.mark.asyncio

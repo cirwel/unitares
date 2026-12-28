@@ -1346,14 +1346,16 @@ _wait_for_postgres() {
 }
 
 _compose_postgres_meta() {
-    # Resolve the effective Compose project name and every named Docker volume
-    # mounted by services.postgres-age from `_compose config --format json`.
+    # Resolve the effective Compose project name, every named Docker volume, and
+    # any bind-mounted PostgreSQL data directory (/var/lib/postgresql[/*]) used
+    # by services.postgres-age from `_compose config --format json`.
     # Fails closed (exit 2) if Compose config cannot be resolved or parsed.
-    local cfg_json
+    local cfg_json root
     cfg_json=$(_compose config --format json 2>/dev/null) || return 2
     [ -n "$cfg_json" ] || return 2
-    printf '%s' "$cfg_json" | python3 -c '
-import json, sys
+    root="$(_repo_root)"
+    printf '%s' "$cfg_json" | UNITARES_REPO_ROOT="$root" python3 -c '
+import json, os, sys
 try:
     cfg = json.load(sys.stdin)
 except Exception:
@@ -1372,33 +1374,56 @@ if not isinstance(pg, dict):
 top_vols = cfg.get("volumes") or {}
 if not isinstance(top_vols, dict):
     top_vols = {}
-resolved = set()
+repo_root = os.environ.get("UNITARES_REPO_ROOT") or os.getcwd()
+resolved_vols = set()
+resolved_binds = set()
+
+def is_pg_data_target(target: str) -> bool:
+    t = target.rstrip("/") or "/"
+    return t == "/var/lib/postgresql" or t.startswith("/var/lib/postgresql/")
+
 for mount in pg.get("volumes") or []:
+    mtype = None
+    source = ""
+    target = ""
     if isinstance(mount, dict):
-        if mount.get("type") != "volume":
-            continue
+        mtype = mount.get("type")
         source = str(mount.get("source") or "").strip()
+        target = str(mount.get("target") or "").strip()
     elif isinstance(mount, str) and ":" in mount:
-        source = mount.split(":", 1)[0].strip()
-        if not source or source.startswith(("/", ".", "~")):
-            continue
+        parts = mount.split(":")
+        source = parts[0].strip()
+        target = parts[1].strip() if len(parts) >= 2 else ""
+        if source.startswith(("/", ".", "~")):
+            mtype = "bind"
+        else:
+            mtype = "volume"
     else:
         continue
     if not source:
         continue
-    vcfg = top_vols.get(source)
-    if isinstance(vcfg, dict) and vcfg.get("name"):
-        effective = str(vcfg["name"]).strip()
-    elif isinstance(vcfg, dict) and vcfg.get("external"):
-        ext = vcfg["external"]
-        effective = str(ext["name"]).strip() if isinstance(ext, dict) and ext.get("name") else source
-    else:
-        effective = f"{project}_{source}"
-    if effective:
-        resolved.add(effective)
+    if mtype == "volume":
+        vcfg = top_vols.get(source)
+        if isinstance(vcfg, dict) and vcfg.get("name"):
+            effective = str(vcfg["name"]).strip()
+        elif isinstance(vcfg, dict) and vcfg.get("external"):
+            ext = vcfg["external"]
+            effective = str(ext["name"]).strip() if isinstance(ext, dict) and ext.get("name") else source
+        else:
+            effective = f"{project}_{source}"
+        if effective:
+            resolved_vols.add(effective)
+    elif mtype == "bind" and is_pg_data_target(target):
+        expanded = os.path.expanduser(source)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(repo_root, expanded)
+        resolved_binds.add(os.path.realpath(expanded))
+
 print(f"project={project}")
-for v in sorted(resolved):
+for v in sorted(resolved_vols):
     print(f"volume={v}")
+for b in sorted(resolved_binds):
+    print(f"bind={b}")
 ' || return 2
 }
 
@@ -1417,35 +1442,86 @@ _compose_postgres_volumes() {
 }
 
 _postgres_volume_fingerprint() {
-    # Inspect every effective named volume mounted by services.postgres-age and
-    # print sorted `Name|CreatedAt` lines. Returns:
-    #   0 — at least one effective volume exists in Docker
-    #   1 — none of the effective volumes exist (fresh install)
-    #   2 — Compose config or Docker volume inspection failed (fail closed)
-    local vols vol info err_msg errfile
-    vols=$(_compose_postgres_volumes) || return 2
-    [ -n "$vols" ] || return 1
+    # Inspect every effective named volume and bind-mounted PostgreSQL data
+    # directory mounted by services.postgres-age and print sorted fingerprint
+    # lines (`<Name>|<CreatedAt>` for volumes, `bind|<realpath>|<id>` for
+    # non-empty bind directories). Returns:
+    #   0 — at least one effective volume or non-empty bind directory exists
+    #   1 — none exist / all bind directories are missing or empty (fresh)
+    #   2 — Compose config, Docker inspection, or bind check failed (fail closed)
+    local meta line vol bind_dir info err_msg errfile bind_rc
+    meta=$(_compose_postgres_meta) || return 2
     local -a found=()
     errfile=$(mktemp) || return 2
-    while IFS= read -r vol; do
-        [ -n "$vol" ] || continue
-        if info=$(docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$vol" 2>"$errfile"); then
-            info=$(printf '%s' "$info" | tr -d '\r\n')
-            if [ -z "$info" ] || [ "${info#*|}" = "$info" ] || [ -z "${info#*|}" ]; then
-                rm -f "$errfile"
-                return 2
-            fi
-            found+=("$info")
-        else
-            err_msg=$(cat "$errfile" 2>/dev/null || true)
-            if printf '%s' "$err_msg" | grep -qi "no such volume"; then
-                :
-            else
-                rm -f "$errfile"
-                return 2
-            fi
-        fi
-    done <<< "$vols"
+    while IFS= read -r line; do
+        case "$line" in
+            volume=*)
+                vol="${line#volume=}"
+                [ -n "$vol" ] || continue
+                if info=$(docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$vol" 2>"$errfile"); then
+                    info=$(printf '%s' "$info" | tr -d '\r\n')
+                    if [ -z "$info" ] || [ "${info#*|}" = "$info" ] || [ -z "${info#*|}" ]; then
+                        rm -f "$errfile"
+                        return 2
+                    fi
+                    found+=("$info")
+                else
+                    err_msg=$(cat "$errfile" 2>/dev/null || true)
+                    if printf '%s' "$err_msg" | grep -qi "no such volume"; then
+                        :
+                    else
+                        rm -f "$errfile"
+                        return 2
+                    fi
+                fi
+                ;;
+            bind=*)
+                bind_dir="${line#bind=}"
+                [ -n "$bind_dir" ] || continue
+                bind_rc=0
+                info=$(python3 -c '
+import os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.exists():
+    sys.exit(1)
+if not p.is_dir():
+    sys.exit(2)
+try:
+    entries = list(p.iterdir())
+except OSError:
+    sys.exit(2)
+if not entries:
+    sys.exit(1)
+real = os.path.realpath(p)
+pg_ver = None
+for candidate in (p / "PG_VERSION", p / "data" / "PG_VERSION"):
+    if candidate.is_file():
+        pg_ver = candidate
+        break
+if pg_ver is None:
+    for child in sorted(entries, key=lambda c: c.name):
+        if child.is_dir():
+            for sub in (child / "PG_VERSION", child / "docker" / "PG_VERSION"):
+                if sub.is_file():
+                    pg_ver = sub
+                    break
+        if pg_ver is not None:
+            break
+st = os.stat(pg_ver) if pg_ver is not None else os.stat(p)
+tag = f"pgv:{st.st_ino}:{st.st_mtime_ns}" if pg_ver is not None else f"dir:{st.st_ino}:{st.st_mtime_ns}"
+print(f"bind|{real}|{tag}")
+' "$bind_dir" 2>/dev/null) || bind_rc=$?
+                if [ "$bind_rc" -eq 0 ] && [ -n "$info" ]; then
+                    found+=("$info")
+                elif [ "$bind_rc" -eq 1 ]; then
+                    :
+                else
+                    rm -f "$errfile"
+                    return 2
+                fi
+                ;;
+        esac
+    done <<< "$meta"
     rm -f "$errfile"
     if [ "${#found[@]}" -eq 0 ]; then
         return 1
@@ -1525,7 +1601,7 @@ _guard_absent_postgres_volume() {
     MIGRATION_AGE_SWAP_BLOCKED=1
     MIGRATION_PG_CONTAINER_EXISTED=0
     if [ "$vol_rc" -eq 0 ]; then
-        vol_list=$(printf '%s\n' "$fp" | cut -d'|' -f1 | paste -sd ', ' -)
+        vol_list=$(printf '%s\n' "$fp" | awk -F'|' '$1=="bind" {print "bind:" $2; next} {print $1}' | paste -sd ', ' -)
         echo "error: no postgres-age container exists, but persistent postgres-age volume already exists (${vol_list})." >&2
         echo "       Starting the new no-AGE PostgreSQL 18 image directly on an existing AGE volume would skip migration 089 AGE backfill and break future pg_dump." >&2
         echo "       If Apache AGE has NOT yet been dropped from this volume:" >&2
@@ -1615,12 +1691,12 @@ _db_has_age_extension() {
 }
 
 _db_has_age_preload() {
-    # Check whether any active session_preload_libraries setting (cluster,
-    # database, role, or role-in-database scope) still references Apache AGE.
-    # Prints 't' or 'f' and fails closed (non-zero) if psql fails or returns
-    # anything other than 't'/'f'.
+    # Check whether any active session_preload_libraries setting affecting this
+    # database or active role (cluster, database, current role, or current role
+    # in current database) still references Apache AGE. Prints 't' or 'f' and
+    # fails closed (non-zero) if psql fails or returns anything other than 't'/'f'.
     local out sql
-    sql="SELECT EXISTS (SELECT 1 FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE (s.setdatabase = 0 OR d.datname = current_database()) AND cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM unnest(string_to_array(btrim(COALESCE(current_setting('session_preload_libraries', true), ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age'))"
+    sql="SELECT EXISTS (SELECT 1 FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_roles rl ON rl.oid = s.setrole CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE (s.setdatabase = 0 OR d.datname = current_database()) AND (s.setrole = 0 OR rl.rolname = current_user) AND cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM unnest(string_to_array(btrim(COALESCE(current_setting('session_preload_libraries', true), ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age'))"
     out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc "$sql" 2>/dev/null) || return $?
     out=$(printf '%s' "$out" | tr -d '[:space:]')
     case "$out" in
@@ -1750,9 +1826,10 @@ _migrate_quiesced() {
         if [ "$has_age" = "t" ]; then
             echo "error: Apache AGE is still installed in pg_extension on the running postgres-age container." >&2
             if [[ "${MIGRATION_SCHEMA_AFTER:-}" =~ ^[0-9]+$ ]] && [ "$((10#${MIGRATION_SCHEMA_AFTER}))" -ge 89 ]; then
-                echo "       Migration 089 (schema $((10#${MIGRATION_SCHEMA_AFTER}))) has preserved discovery edges (related, responds_to, supersedes) in knowledge.discovery_edges; relational lineage lives in core.identities." >&2
+                echo "       Migrations 086 (SUPERSEDES) and 089 (RELATED_TO, RESPONDS_TO) backfill discovery edges from governance_graph (or the sole auto-detected AGE graph schema) into knowledge.discovery_edges (schema $((10#${MIGRATION_SCHEMA_AFTER}))); relational lineage lives in core.identities, and 089 creates empty knowledge.concepts tables without backfilling AGE Concept/ABOUT/RELATES_TO vertices." >&2
+                echo "       Verify knowledge.discovery_edges and confirm your pre-drop backup (especially if you used a custom or multi-graph DB_AGE_GRAPH setup) before running DROP EXTENSION." >&2
             else
-                echo "       WARNING: schema version is ${MIGRATION_SCHEMA_AFTER:-unknown} (< 89); ensure migration 089 has applied before dropping Apache AGE so discovery edges are backfilled into knowledge.discovery_edges." >&2
+                echo "       WARNING: schema version is ${MIGRATION_SCHEMA_AFTER:-unknown} (< 89); ensure migrations 086 and 089 have applied and verify knowledge.discovery_edges before dropping Apache AGE." >&2
             fi
             echo "       Switching to the no-AGE PostgreSQL 18 image before dropping 'age' will break future pg_dump." >&2
             echo "       Drop the retired extension and remove 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
@@ -1763,6 +1840,7 @@ _migrate_quiesced() {
             echo "       Clear 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
         fi
         echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"ALTER DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" IN DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries;\"" >&2
+        echo "       If 'age' was configured server-wide, also run ALTER SYSTEM RESET session_preload_libraries; SELECT pg_reload_conf(); (or remove it from postgresql.conf)." >&2
         return 1
     fi
     MIGRATION_AGE_SWAP_BLOCKED=0
@@ -1808,13 +1886,29 @@ _recover_same_target_migration_failure() {
         if [ "${MIGRATION_PG_CONTAINER_EXISTED:-0}" = "1" ]; then
             if [ "${MIGRATION_AGE_EXTENSION_FOUND:-0}" = "1" ]; then
                 echo "       Leaving postgres-age running on its current image with governance-mcp and lease-plane stopped." >&2
+                _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
+            elif _dialectic_frontier_advanced; then
+                echo "       REFUSING to restart existing images: the protected dialectic schema frontier advanced or cannot be proven unchanged." >&2
+                echo "       Leaving postgres-age on its current image with governance-mcp and lease-plane stopped." >&2
+                _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
             else
-                echo "       Leaving postgres-age on its current image with governance-mcp and lease-plane stopped (refusing to recreate postgres-age before Apache AGE absence is verified)." >&2
+                local svc to_start=()
+                for svc in ${MIGRATION_RUNNING_BEFORE:-}; do
+                    to_start+=("$svc")
+                done
+                if [ "${MIGRATION_RUNNING_BEFORE_OK:-0}" = "1" ] && [ "${#to_start[@]}" -gt 0 ]; then
+                    echo "       Leaving postgres-age on its current image (refusing compose up before Apache AGE absence is verified); restarting pre-existing containers in place with 'compose start'…" >&2
+                    _compose start "${to_start[@]}" >/dev/null 2>&1 \
+                        || echo "       The stack did not restart either; see: unitares logs" >&2
+                else
+                    echo "       Leaving postgres-age on its current image with governance-mcp and lease-plane stopped (refusing to recreate postgres-age before Apache AGE absence is verified)." >&2
+                    _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
+                fi
             fi
         else
             echo "       Leaving the existing postgres-age-data volume untouched (no database container started)." >&2
+            _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
         fi
-        _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
         _backup_hint
         return 1
     fi

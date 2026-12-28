@@ -784,35 +784,44 @@ class PostgresBackend(
             missing_extensions = await self._missing_required_extensions(conn)
 
             pgvector_table_available: Optional[bool] = None
+            embeddings_table_available: Optional[bool] = None
             try:
                 from src.embeddings import get_active_table_name
 
-                pgvector_table_available = bool(
-                    await conn.fetchval(
-                        """
-                        SELECT EXISTS (
+                embed_row = await conn.fetchrow(
+                    """
+                    SELECT
+                        EXISTS (
                             SELECT 1 FROM pg_extension WHERE extname = 'vector'
-                        ) AND EXISTS (
-                            SELECT 1
+                        ) AS has_vector_ext,
+                        (
+                            SELECT t.typname
                             FROM pg_attribute a
                             JOIN pg_type t ON t.oid = a.atttypid
                             WHERE a.attrelid = to_regclass($1)
                               AND a.attname = 'embedding'
                               AND NOT a.attisdropped
-                              AND t.typname = 'vector'
-                        )
-                        """,
-                        get_active_table_name(),
-                    )
+                            LIMIT 1
+                        ) AS embedding_typname
+                    """,
+                    get_active_table_name(),
+                )
+                has_vector_ext = bool(embed_row and embed_row["has_vector_ext"])
+                typname = embed_row["embedding_typname"] if embed_row else None
+                pgvector_table_available = has_vector_ext and typname == "vector"
+                embeddings_table_available = pgvector_table_available or (
+                    typname in ("_float4", "_float8")
                 )
             except Exception:
                 pgvector_table_available = None
+                embeddings_table_available = None
 
             return {
                 # None (the check failed) is unverified, so it is not healthy.
                 "status": "healthy" if missing_extensions == [] else "degraded",
                 "missing_extensions": missing_extensions,
                 "pgvector_table_available": pgvector_table_available,
+                "embeddings_table_available": embeddings_table_available,
                 "backend": "postgres",
                 "db_url": self._db_url.split("@")[-1] if "@" in self._db_url else "***",  # Hide credentials
                 "pool_size": self._pool.get_size(),

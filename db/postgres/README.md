@@ -92,24 +92,33 @@ pre-existing `postgres-age` container is present (running or stopped — a stopp
 container is started in place with `docker compose start`, never rebuilt first):
 
 1. **Step 1 — Backup & migrate on the existing container:** `unitares update` stops
-   `governance-mcp` and `lease-plane`, backs up the database, and applies migration
-   `089` while the existing container still has `age.so` (preserving discovery edges
-   — `related`, `responds_to`, `supersedes` — in `knowledge.discovery_edges` and
-   metadata columns in `knowledge.discoveries`; relational lineage lives in
-   `core.identities`). Before rebuilding `postgres-age`, it checks both
-   `pg_extension` and `session_preload_libraries` (cluster, database, role, and
+   `governance-mcp` and `lease-plane`, backs up the database, and applies pending
+   migrations (including `086` for `SUPERSEDES` and `089` for `RELATED_TO` and
+   `RESPONDS_TO`) while the existing container still has `age.so`. Migrations
+   `086` and `089` backfill discovery edges from `governance_graph` (or the sole
+   auto-detected AGE graph schema) into `knowledge.discovery_edges` and add
+   metadata columns to `knowledge.discoveries`; relational lineage lives in
+   `core.identities`, and `089` creates empty `knowledge.concepts` tables
+   without backfilling AGE `Concept`/`ABOUT`/`RELATES_TO` vertices. Before
+   rebuilding `postgres-age`, `unitares update` checks both `pg_extension` and
+   `session_preload_libraries` (cluster, database, current role, and current
    role-in-database scopes) and fails closed if `age` is still installed or
    preloaded (taking a safety backup first if `age` is installed and no pending
    migrations triggered one), leaving `postgres-age` running on its current
    image with writers stopped.
-2. **Step 2 — Drop the retired extension and finish the cutover:** Drop `age` and
-   remove `age` from `session_preload_libraries` across database, role, and
-   role-in-database scopes inside the still-running container
+2. **Step 2 — Verify, drop the retired extension, and finish the cutover:**
+   Verify `knowledge.discovery_edges` and confirm your pre-drop backup
+   (especially if you used a custom or multi-graph `DB_AGE_GRAPH` setup), then
+   drop `age` and remove `age` from `session_preload_libraries` across database,
+   role, and role-in-database scopes inside the still-running container
    (using your configured `POSTGRES_USER` / `POSTGRES_DB`, defaulting to
    `postgres` / `governance`; if other libraries are configured in
    `session_preload_libraries`, use `SET session_preload_libraries = '<lib1>', '<lib2>'`
-   instead of `RESET`), then re-run `unitares update --to <target>` to switch
-   `postgres-age` to the no-AGE PostgreSQL 18 image and bring the stack back up:
+   instead of `RESET`; if `age` was configured server-wide, also run
+   `ALTER SYSTEM RESET session_preload_libraries; SELECT pg_reload_conf();` or
+   remove it from `postgresql.conf`), then re-run `unitares update --to <target>`
+   to switch `postgres-age` to the no-AGE PostgreSQL 18 image and bring the stack
+   back up:
 
 ```bash
 docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "DROP EXTENSION IF EXISTS age CASCADE;"'

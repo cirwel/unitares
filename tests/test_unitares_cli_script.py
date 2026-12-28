@@ -2056,10 +2056,13 @@ exit "$rc"
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
     assert out.returncode == 1
     assert "Apache AGE is still installed in pg_extension" in out.stderr
-    assert "discovery edges (related, responds_to, supersedes) in knowledge.discovery_edges" in out.stderr
+    assert "Migrations 086 (SUPERSEDES) and 089 (RELATED_TO, RESPONDS_TO)" in out.stderr
+    assert "without backfilling AGE Concept/ABOUT/RELATES_TO" in out.stderr
+    assert "Verify knowledge.discovery_edges and confirm your pre-drop backup" in out.stderr
     assert "DROP EXTENSION IF EXISTS age CASCADE;" in out.stderr
     assert "RESET session_preload_libraries" in out.stderr
     assert "SET session_preload_libraries" in out.stderr
+    assert "ALTER SYSTEM RESET session_preload_libraries; SELECT pg_reload_conf();" in out.stderr
     assert "Leaving postgres-age running on its current image" in out.stderr
     trace = events.read_text().splitlines()
     # Backup and --apply ran on the existing container; no image swap happened.
@@ -2641,15 +2644,16 @@ exit "$rc"
     roll_slice = trace[idx_roll:]
     assert "backup-fail v5.3.0" in trace
     assert "rc=1 blocked=1 found=0" in trace
+    assert "compose start postgres-age" in same_slice
     assert not any("compose up " in line for line in same_slice)
     assert any("git -C" in line and "checkout --quiet --detach abcdef" in line for line in roll_slice)
     assert any("compose up -d --build --wait" in line for line in roll_slice)
 
 
 def test_migrate_quiesced_early_stop_failure_blocks_unverified_same_target_restart(tmp_path):
-    """On an unverified install (no age-free marker), even an early
-    stop-writers failure must keep MIGRATION_AGE_SWAP_BLOCKED=1 so same-target
-    recovery never runs `compose up ... postgres-age`."""
+    """On an unverified install (no age-free marker), an early stop-writers
+    failure keeps MIGRATION_AGE_SWAP_BLOCKED=1 so same-target recovery restores
+    pre-existing containers via `compose start` and NEVER runs `compose up`."""
     events = tmp_path / "events.log"
     script = f'''
 export UNITARES_STATE_DIR="{tmp_path}/state"
@@ -2680,6 +2684,7 @@ exit "$rc"
     assert "Leaving postgres-age on its current image" in out.stderr
     trace = events.read_text().splitlines()
     assert "rc=1 blocked=1 existed=1" in trace
+    assert "compose start postgres-age governance-mcp" in trace
     assert not any("compose up " in line for line in trace)
 
 
@@ -3068,3 +3073,99 @@ _db_has_age_preload >/dev/null
             assert isinstance(val, bool), f"expected bool from {sql!r}, got {val!r}"
     finally:
         await conn.close()
+
+
+def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_replace(tmp_path):
+    """A bind mount targeting /var/lib/postgresql/data must be treated as fresh
+    only when missing/empty, blocked before `compose up` when non-empty and
+    unverified, allowed after `compose down` when its bind fingerprint matches
+    the stamp, and fail-closed again if PG_VERSION is replaced."""
+    env, log = _fake_bin(tmp_path, launchd=False, compose=True, services="")
+    repo, _ = _checkout_on_release(tmp_path)
+    bind_dir = tmp_path / "srv_pgdata"
+    bind_dir.mkdir()
+    proj = repo.name.lower()
+    cfg_json = json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "volumes": [
+                    {"type": "bind", "source": str(bind_dir), "target": "/var/lib/postgresql/data"},
+                    {"type": "bind", "source": str(repo / "db" / "postgres"), "target": "/docker-entrypoint-initdb.d/unitares"},
+                ]
+            }
+        },
+        "volumes": {},
+    })
+    container_state = tmp_path / "container_present"
+    docker_bin = tmp_path / "bin" / "docker"
+    docker_bin.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "[ \"$1 $2\" = \"compose version\" ] && exit 0\n"
+        f'case "$*" in '
+        f'*"config --format json"*) printf \'%s\\n\' \'{cfg_json}\'; exit 0 ;; '
+        f'*"ps -a --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\ngovernance-mcp\\n\'; fi; exit 0 ;; '
+        f'*"ps --status running --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\n\'; fi; exit 0 ;; '
+        '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
+        '*"pg_db_role_setting"*) echo f; exit 0 ;; '
+        "esac\nexit 0\n"
+    )
+    docker_bin.chmod(0o755)
+    env.pop("UNITARES_AGE_VOLUME_VERIFIED", None)
+
+    # 1) Empty bind dir -> fresh install -> allowed.
+    empty_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert empty_res.returncode == 0, empty_res.stderr
+    assert "up -d --wait" in log.read_text()
+
+    # 2) Non-empty bind dir with PG_VERSION (no container, no stamp) -> blocked!
+    pg_version = bind_dir / "PG_VERSION"
+    pg_version.write_text("17\n")
+    log.unlink(missing_ok=True)
+    blocked_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert blocked_res.returncode == 1
+    assert f"bind:{os.path.realpath(bind_dir)}" in blocked_res.stderr
+    assert " up " not in log.read_text()
+
+    # 3) Running container verifies has_age=f & has_age_preload=f -> writes bind fingerprint stamp.
+    container_state.write_text("1")
+    log.unlink(missing_ok=True)
+    ok_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert ok_res.returncode == 0, ok_res.stderr
+    marker = tmp_path / "state" / "no-age-verified" / f"{proj}.stamp"
+    assert marker.exists()
+    assert marker.read_text().strip().startswith(f"bind|{os.path.realpath(bind_dir)}|pgv:")
+
+    # 4) `docker compose down` with SAME bind dir -> stamp matches -> succeeds.
+    container_state.unlink()
+    log.unlink(missing_ok=True)
+    down_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert down_res.returncode == 0, down_res.stderr
+    assert "up -d --wait" in log.read_text()
+
+    # 5) Replace PG_VERSION (new inode/mtime, e.g. restored from AGE backup) -> stamp invalidated -> blocked!
+    pg_version.unlink()
+    pg_version.write_text("17\n")
+    st = os.stat(pg_version)
+    os.utime(pg_version, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    log.unlink(missing_ok=True)
+    replaced_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert replaced_res.returncode == 1
+    assert f"bind:{os.path.realpath(bind_dir)}" in replaced_res.stderr
+    assert " up " not in log.read_text()

@@ -1314,12 +1314,20 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         if backend_name == "postgres" and not own_model and semantic_backend_ok:
             primary_db_info = checks.get("primary_db", {}).get("info")
             if isinstance(primary_db_info, dict):
-                missing_exts = primary_db_info.get("missing_extensions")
-                vector_ext_missing = isinstance(missing_exts, (list, tuple)) and "vector" in missing_exts
-                table_missing = primary_db_info.get("pgvector_table_available") is False
-                if vector_ext_missing or table_missing:
-                    semantic_backend_ok = False
-                    pgvector_missing = True
+                if "embeddings_table_available" in primary_db_info:
+                    if primary_db_info.get("embeddings_table_available") is False:
+                        semantic_backend_ok = False
+                        pgvector_missing = True
+                else:
+                    missing_exts = primary_db_info.get("missing_extensions")
+                    vector_ext_missing = (
+                        isinstance(missing_exts, (list, tuple))
+                        and "vector" in missing_exts
+                    )
+                    table_missing = primary_db_info.get("pgvector_table_available") is False
+                    if vector_ext_missing or table_missing:
+                        semantic_backend_ok = False
+                        pgvector_missing = True
 
         semantic_search_reachable = embedder_ok and semantic_backend_ok
         if semantic_search_reachable:
