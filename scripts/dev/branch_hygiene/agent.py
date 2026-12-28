@@ -475,7 +475,7 @@ def _sweep_inner(repo: Path, dry_run: bool = True) -> SweepReport:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="vigil-hygiene weekly branch sweep")
+    parser = argparse.ArgumentParser(description="Weekly branch hygiene sweep")
     parser.add_argument(
         "--repo",
         default=os.environ.get("UNITARES_REPO", str(Path(__file__).resolve().parents[3])),

@@ -9,6 +9,7 @@
     sed -e "s|__UNITARES_ROOT__|$HOME/projects/unitares|g" \
         -e "s|__HOME__|$HOME|g" \
         -e "s|__PYTHON3__|$(command -v python3)|g" \
+        -e "s|__UNITARES_RESIDENTS__|Sentinel|g" \
         scripts/ops/com.unitares.sentinel.plist.template \
         > ~/Library/LaunchAgents/com.unitares.sentinel.plist
     launchctl load ~/Library/LaunchAgents/com.unitares.sentinel.plist
@@ -52,10 +53,11 @@
     <key>EnvironmentVariables</key>
     <dict>
         <!-- Must match UNITARES_RESIDENTS on the governance-mcp plist so the
-             SDK recognizes this resident's substrate emissions. Empty = no
-             named residents (user-agnostic install). -->
+             SDK recognizes this resident's substrate emissions. Substitute your
+             deployment's resident roster (at minimum "Sentinel" when running
+             this agent). -->
         <key>UNITARES_RESIDENTS</key>
-        <string></string>
+        <string>__UNITARES_RESIDENTS__</string>
         <key>PYTHONPATH</key>
         <string>__UNITARES_ROOT__</string>
         <key>PATH</key>

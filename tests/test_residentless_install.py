@@ -475,11 +475,12 @@ def test_ops_plists_contain_no_personal_fleet_roster():
 
     for path in plist_files:
         text = path.read_text(encoding="utf-8")
-        # Every shipped plist/template must default UNITARES_RESIDENTS to empty.
+        # Every shipped plist/template must leave UNITARES_RESIDENTS empty or as an
+        # explicit placeholder — never a hardcoded personal fleet roster.
         for match in residents_key_re.finditer(text):
             val = match.group(1).strip()
-            assert val == "", (
-                f"{path.name} ships non-empty UNITARES_RESIDENTS={val!r}"
+            assert val in ("", "__UNITARES_RESIDENTS__"), (
+                f"{path.name} ships hardcoded UNITARES_RESIDENTS={val!r}"
             )
         # governance-mcp.plist must not name any fleet identity (including Sentinel);
         # sibling plists (which include the Sentinel subsystem templates) must not

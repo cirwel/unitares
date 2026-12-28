@@ -85,10 +85,10 @@
     <key>EnvironmentVariables</key>
     <dict>
         <!-- Must match UNITARES_RESIDENTS on the governance-mcp plist so the
-             SDK recognizes this resident's substrate emissions. Empty = no
-             named residents (user-agnostic install). -->
+             SDK recognizes this resident's substrate emissions. Filled from the
+             installed governance plist by sentinel-plist.py. -->
         <key>UNITARES_RESIDENTS</key>
-        <string></string>
+        <string>__UNITARES_RESIDENTS__</string>
         <key>HOME</key>
         <string>__HOME__</string>
         <key>LANG</key>

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import stat
@@ -210,6 +209,14 @@ def test_stage_all_plan_classifies_dirty_worktree_without_staging(ship_repo: Pat
     staged = run(["git", "diff", "--cached", "--name-only"], ship_repo)
     assert "?? src/" in status.stdout
     assert staged.stdout == ""
+
+
+def test_direct_ship_commits_clean_message(ship_repo: Path) -> None:
+    stage_file(ship_repo, "agents/foo.py")
+    stdout, message = run_direct_ship(ship_repo, env={**os.environ})
+    assert "Watcher-Findings:" not in message
+    assert message.strip() == "test: change"
+    assert "Watcher-Findings" not in stdout
 
 
 def _stub_skills_sync(repo: Path, exit_code: int) -> None:
