@@ -444,10 +444,14 @@ def test_status_any_locked_detects_partially_locked_tree_and_unlock_writes_lease
             now_ts = int(__import__("time").time())
             cur_boot = mod._boot_time_epoch()
             assert cur_boot > 0
-            monkeypatch.setattr(mod, "_pid_is_live_lock_holder", lambda _p: False)
+            monkeypatch.setattr(mod, "_pid_is_live_lock_holder", lambda _p, **_kw: False)
             cur_lease = state / f"{mod._tree_key(repo)}.run.999998"
             cur_lease.write_text(f"999998\n{now_ts}\n{leader.pid}\n{cur_boot}\n", encoding="utf-8")
             assert mod._other_live_leases(state, mod._tree_key(repo), ignore_pid=None) is True
+            # status --any-locked reports active leases (exit 0) so deploy-lib acquires its own lease.
+            st_leased = _run_lock(env, "status", "--any-locked", str(repo))
+            assert st_leased.returncode == 0
+            assert "leased" in st_leased.stdout
             cur_lease.unlink()
 
             prior_lease = state / f"{mod._tree_key(repo)}.run.999999"
@@ -458,6 +462,17 @@ def test_status_any_locked_detects_partially_locked_tree_and_unlock_writes_lease
         finally:
             leader.terminate()
             leader.wait(timeout=5)
+
+        # Wrapper PID started AFTER lease_ts + 30 must be rejected as a recycled PID.
+        monkeypatch.setattr(
+            mod.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                a[0], 0, f"{os.getuid()} 00:05 python3 deploy-tree-lock run x -- true\n", ""
+            ),
+        )
+        assert mod._pid_is_live_lock_holder(os.getpid(), lease_ts=1000, recorded_boot=1000) is False
+        monkeypatch.undo()
 
         # Unsearchable tracked subdir or checkout root must fail closed (never silently report locked/unlocked).
         if os.geteuid() != 0:
