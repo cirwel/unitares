@@ -1483,6 +1483,53 @@ class TestErrorHandling:
         assert registry.get_inference_host("hf:router")["cooldown"] is None
 
     @pytest.mark.asyncio
+    async def test_hf_success_uses_bounded_deferred_cooldown_clear(self, monkeypatch):
+        """A successful HF inference returns once the inline clear budget elapses
+        without cancelling clear_async (pinning run_model_inference -> _clear_hf_cooldown_bounded)."""
+        import asyncio
+        from src.mcp_handlers.support import host_availability as ha
+        from src.mcp_handlers.support import inference_registry as registry
+
+        release = asyncio.Event()
+        completed = asyncio.Event()
+        cancelled = False
+
+        async def _hung_clear(host_id: str) -> None:
+            nonlocal cancelled
+            try:
+                await release.wait()
+                completed.set()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        monkeypatch.setenv("HF_TOKEN", "hf_test_token")
+        monkeypatch.setattr(registry, "_ollama_available", lambda: False)
+        monkeypatch.setattr(_mi, "_ollama_available", lambda: False)
+        monkeypatch.setattr(_mi, "OPENAI_AVAILABLE", True)
+        monkeypatch.setattr(_mi, "_HF_COOLDOWN_CLEAR_BUDGET_S", 0.02)
+        monkeypatch.setattr(ha, "clear_async", _hung_clear)
+        client = MagicMock()
+        client.chat.completions.create.return_value = _make_mock_response()
+        monkeypatch.setattr(_mi, "OpenAI", lambda **kwargs: client)
+
+        outcome = await asyncio.wait_for(
+            _mi.run_model_inference(_mi.CallModelRequest(
+                prompt="hello", requesting_agent_uuid=None, provider="hf",
+            )),
+            timeout=1.0,
+        )
+        assert outcome.ok
+        assert not cancelled
+        assert not completed.is_set()
+
+        release.set()
+        await asyncio.wait_for(completed.wait(), timeout=1.0)
+        assert not cancelled
+        await asyncio.sleep(0)
+        assert not _mi._deferred_cooldown_tasks
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("provider,status", [
         ("hf", 403), ("hf", 404), ("hf", 500), ("hf", None), ("ollama", 402),
     ])

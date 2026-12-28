@@ -612,17 +612,22 @@ async def test_clear_async_runs_pg_and_legacy_redis_deletes_concurrently(
 
 
 @pytest.mark.asyncio
-async def test_hf_clear_bounded_defers_without_cancelling_slow_clear(monkeypatch):
+async def test_hf_clear_bounded_defers_and_coalesces_slow_clear(monkeypatch):
     """model_inference._clear_hf_cooldown_bounded returns after its inline budget
-    without cancelling clear_async, so slow DB deletes and warnings still finish."""
+    without cancelling clear_async, coalesces redundant concurrent clears to one
+    in-flight task, and keeps the shielded clear alive on caller cancellation."""
     from src.mcp_handlers.support import model_inference
 
     release = asyncio.Event()
     completed = asyncio.Event()
+    started = asyncio.Event()
+    calls = 0
     cancelled = False
 
     async def _slow_clear(host_id: str) -> None:
-        nonlocal cancelled
+        nonlocal calls, cancelled
+        calls += 1
+        started.set()
         try:
             await release.wait()
             completed.set()
@@ -631,17 +636,35 @@ async def test_hf_clear_bounded_defers_without_cancelling_slow_clear(monkeypatch
             raise
 
     monkeypatch.setattr(ha, "clear_async", _slow_clear)
-    finished = await model_inference._clear_hf_cooldown_bounded(budget_s=0.02)
-    assert finished is False
+    # First call times out past inline budget -> defers without cancelling.
+    finished_1 = await model_inference._clear_hf_cooldown_bounded(budget_s=0.02)
+    assert finished_1 is False
+    assert calls == 1
+    assert not cancelled
+
+    # Second overlapping call coalesces onto the single in-flight clear task.
+    finished_2 = await model_inference._clear_hf_cooldown_bounded(budget_s=0.02)
+    assert finished_2 is False
+    assert calls == 1
+
+    # Third caller cancelled mid-wait -> re-raises CancelledError, clear stays alive.
+    waiter = asyncio.create_task(model_inference._clear_hf_cooldown_bounded(budget_s=5.0))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
     assert not cancelled
     assert not completed.is_set()
 
     release.set()
     await asyncio.wait_for(completed.wait(), timeout=1.0)
     assert not cancelled
-    # Wait a tick for the done callback to drain the tracking set.
+    assert calls == 1
+    # Wait a tick for the done callback to drain tracking state.
     await asyncio.sleep(0)
     assert not model_inference._deferred_cooldown_tasks
+    assert asyncio.get_running_loop() not in model_inference._inflight_hf_clears
 
 
 @pytest.mark.asyncio

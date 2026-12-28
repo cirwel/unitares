@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import inspect
 import os
 import time
+import weakref
 
 from ..utils import success_response, error_response, require_argument
 from ..decorators import mcp_tool
@@ -54,10 +55,19 @@ logger = get_logger(__name__)
 
 _HF_COOLDOWN_CLEAR_BUDGET_S = host_availability.REDIS_TIMEOUT_S
 _deferred_cooldown_tasks: set[asyncio.Task] = set()
+_inflight_hf_clears: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Task]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _on_deferred_cooldown_done(task: asyncio.Task) -> None:
+def _on_hf_clear_done(task: asyncio.Task) -> None:
     _deferred_cooldown_tasks.discard(task)
+    try:
+        loop = task.get_loop()
+        if _inflight_hf_clears.get(loop) is task:
+            _inflight_hf_clears.pop(loop, None)
+    except Exception:
+        pass
     if task.cancelled():
         return
     exc = task.exception()
@@ -66,23 +76,30 @@ def _on_deferred_cooldown_done(task: asyncio.Task) -> None:
 
 
 async def _clear_hf_cooldown_bounded(
-    budget_s: float = _HF_COOLDOWN_CLEAR_BUDGET_S,
+    budget_s: float | None = None,
 ) -> bool:
     """Await ``host_availability.clear_async('hf:router')`` up to ``budget_s``.
 
+    Single-flight coalesced per event loop so a PostgreSQL hang cannot build a
+    backlog of redundant clears ahead of a later ``record_unavailable_async``.
     Matches the pre-PostgreSQL inline budget (1s) without cancelling the
     underlying clear on slow/hung DB or lock contention: past ``budget_s``,
     ``clear_async`` continues as a tracked background task so both the
     in-process ``clear()`` and the once-per-host stale-copy warning still run.
     Returns True if the clear finished within ``budget_s``, False if deferred.
     """
-    task = asyncio.ensure_future(host_availability.clear_async("hf:router"))
+    budget = _HF_COOLDOWN_CLEAR_BUDGET_S if budget_s is None else budget_s
+    loop = asyncio.get_running_loop()
+    task = _inflight_hf_clears.get(loop)
+    if task is None or task.done():
+        task = asyncio.ensure_future(host_availability.clear_async("hf:router"))
+        _inflight_hf_clears[loop] = task
+        task.add_done_callback(_on_hf_clear_done)
     try:
-        await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, budget_s))
+        await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, budget))
         return True
     except asyncio.CancelledError:
         _deferred_cooldown_tasks.add(task)
-        task.add_done_callback(_on_deferred_cooldown_done)
         raise
     except TimeoutError:
         if task.done() and not task.cancelled():
@@ -91,11 +108,10 @@ async def _clear_hf_cooldown_bounded(
                 logger.warning("HF cooldown clear failed: %r", exc)
             return True
         _deferred_cooldown_tasks.add(task)
-        task.add_done_callback(_on_deferred_cooldown_done)
         logger.debug(
             "[HOST_COOLDOWN] hf:router cooldown clear exceeded %.1fs inline budget; "
             "continuing in background",
-            budget_s,
+            budget,
         )
         return False
     except Exception as exc:  # noqa: BLE001 — bookkeeping is best-effort

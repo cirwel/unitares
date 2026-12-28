@@ -245,8 +245,9 @@ def _redis_configured() -> bool:
         return False
 
 
-#: What ``_bounded_pg`` / ``_bounded`` return when the store was reached for
-#: but the call failed, so ``clear_async`` can tell it from "store disabled".
+#: Sentinel returned by ``_bounded_pg`` / ``_bounded`` on timeout or error
+#: (distinguished from ``None`` so callers can tell a failed query apart from
+#: an absent/empty result).
 _FAILED = object()
 
 
