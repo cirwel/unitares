@@ -233,6 +233,11 @@ SELECT json_build_object(
         # homebrew_services.configure() enforces, so invalid URLs/ports fail in
         # preflight() before PostgreSQL role/DB mutation begins.
         parsed, port = local_url(effective_url, ('redis',), 6379)
+        if parsed.query or parsed.fragment:
+            raise Refusal(
+                'REDIS_URL query/fragment options are not supported for Homebrew provisioning; '
+                'specify the database index in the URL path (e.g. redis://127.0.0.1:6379/0).'
+            )
         host = parsed.hostname or '127.0.0.1'
         raw_db = (parsed.path or '').lstrip('/')
         if not raw_db:
@@ -241,9 +246,9 @@ SELECT json_build_object(
             try:
                 db = int(raw_db)
             except ValueError as exc:
-                raise Refusal(f'Invalid REDIS_URL database index: {effective_url}') from exc
+                raise Refusal(f'Invalid REDIS_URL database index: {raw_db!r}') from exc
             if db < 0:
-                raise Refusal(f'Invalid REDIS_URL database index: {effective_url}')
+                raise Refusal(f'Invalid REDIS_URL database index: {raw_db!r}')
         password = unquote(parsed.password) if parsed.password is not None else None
         return (host, port, db, password)
 

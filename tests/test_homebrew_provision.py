@@ -571,3 +571,32 @@ def test_opt_in_redis_missing_formula_or_invalid_port_fails_in_preflight_before_
             p_bad_port.setup(apply=True)
     assert sql_calls == []
     assert not p_bad_port.path.exists()
+
+    # (c) REDIS_URL query options (e.g. ?db=1) must be rejected in preflight() so
+    # preflight cannot inspect DB 0 while runtime redis.from_url() targets DB 1!
+    p_query = provision.NativeProvisioner(i.brew)
+    p_query.env = dict(p_query.env, REDIS_URL='redis://:topsecretpw@127.0.0.1:6379/0?db=1')
+    p_query.env.pop('REDIS_ENABLED', None)
+    with monkeypatch.context() as mp:
+        mp.setattr(i.brew, 'info', lambda: records_no_redis)
+        mp.setattr(provision.NativeProvisioner, 'sql', forbid_sql)
+        with pytest.raises(native.Refusal, match='query/fragment options are not supported') as exc_q:
+            p_query.setup(apply=True)
+    assert 'topsecretpw' not in str(exc_q.value)
+    assert sql_calls == []
+
+    # (d) Invalid or negative REDIS_URL DB indexes must never leak credentials in Refusal!
+    for bad_url in (
+        'redis://:topsecretpw@127.0.0.1:6379/not-a-db',
+        'redis://:topsecretpw@127.0.0.1:6379/-1',
+    ):
+        p_bad_db = provision.NativeProvisioner(i.brew)
+        p_bad_db.env = dict(p_bad_db.env, REDIS_URL=bad_url)
+        p_bad_db.env.pop('REDIS_ENABLED', None)
+        with monkeypatch.context() as mp:
+            mp.setattr(i.brew, 'info', lambda: records_no_redis)
+            mp.setattr(provision.NativeProvisioner, 'sql', forbid_sql)
+            with pytest.raises(native.Refusal, match='Invalid REDIS_URL database index') as exc_db:
+                p_bad_db.setup(apply=True)
+        assert 'topsecretpw' not in str(exc_db.value)
+        assert sql_calls == []
