@@ -772,3 +772,108 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
             await conn.execute("DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp)
             await conn.execute("DELETE FROM core.provider_cooldowns WHERE host_id = ANY($1::text[])", [cd_host, cd_exp_host, cd_orphan_host])
     await r.aclose()
+
+
+def test_cli_exit_codes_distinguish_pre_commit_rollback_from_post_commit_failures(
+    tmp_path, monkeypatch, capsys
+):
+    """Round-20 Codex #1:
+    - Confirmed pre-commit rollback -> exit 3 (EXIT_PRE_COMMIT_ROLLBACK).
+    - Rollback failure or commit failure -> exit 1 (ambiguous, NOT 3).
+    - Post-commit connection close warning -> still exits 0.
+    - Post-commit keys-file write error -> exits 1 (NOT 3)."""
+    import asyncpg
+    import redis.asyncio as aioredis
+
+    class _FakeTx:
+        def __init__(self, *, fail_commit=False, fail_rollback=False):
+            self.fail_commit = fail_commit
+            self.fail_rollback = fail_rollback
+            self.started = False
+            self.committed = False
+            self.rolled_back = False
+
+        async def start(self):
+            self.started = True
+
+        async def commit(self):
+            if self.fail_commit:
+                raise RuntimeError("commit network drop")
+            self.committed = True
+
+        async def rollback(self):
+            if self.fail_rollback:
+                raise RuntimeError("rollback network drop")
+            self.rolled_back = True
+
+    class _TxPGConn(_FakePGConn):
+        def __init__(self, *, fail_execute=False, fail_commit=False, fail_rollback=False, fail_close=False):
+            super().__init__()
+            self.fail_execute = fail_execute
+            self.fail_close = fail_close
+            self.tx = _FakeTx(fail_commit=fail_commit, fail_rollback=fail_rollback)
+
+        def transaction(self):
+            return self.tx
+
+        async def execute(self, sql: str, *args):
+            if self.fail_execute:
+                raise RuntimeError("mid-tx sql error")
+            return await super().execute(sql, *args)
+
+        async def close(self):
+            if self.fail_close:
+                raise RuntimeError("close hiccup")
+
+    def _run_case(pg_conn, *, fail_redis_close=False, extra_args=None):
+        fake_r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        orig_aclose = fake_r.aclose
+
+        async def _aclose():
+            await orig_aclose()
+            if fail_redis_close:
+                raise RuntimeError("redis close hiccup")
+
+        fake_r.aclose = _aclose
+
+        async def _seed_and_connect(*_a, **_kw):
+            await fake_r.set("unitares:oauth:rt:1", '{"v":1}', ex=600)
+            return pg_conn
+
+        monkeypatch.setattr(aioredis, "from_url", lambda *a, **kw: fake_r)
+        monkeypatch.setattr(asyncpg, "connect", _seed_and_connect)
+        argv = ["--redis-url", "redis://fake:6379/0", "--database-url", "postgresql://fake/db", "--json"]
+        if extra_args:
+            argv.extend(extra_args)
+        return mig.main(argv)
+
+    # 1. Pre-commit SQL error with clean rollback -> exit 3!
+    pg1 = _TxPGConn(fail_execute=True)
+    assert _run_case(pg1) == mig.EXIT_PRE_COMMIT_ROLLBACK
+    assert pg1.tx.rolled_back is True
+    assert pg1.tx.committed is False
+
+    # 2. Pre-commit SQL error where rollback ALSO fails -> exit 1 (ambiguous, NOT 3!).
+    pg2 = _TxPGConn(fail_execute=True, fail_rollback=True)
+    assert _run_case(pg2) == 1
+
+    # 3. Ambiguous error during COMMIT -> exit 1 (NOT 3!).
+    pg3 = _TxPGConn(fail_commit=True)
+    assert _run_case(pg3) == 1
+
+    # 4. Post-commit close warnings do NOT convert committed migration into non-zero!
+    pg4 = _TxPGConn(fail_close=True)
+    capsys.readouterr()
+    assert _run_case(pg4, fail_redis_close=True) == 0
+    captured = capsys.readouterr()
+    assert pg4.tx.committed is True
+    assert "warning: PostgreSQL connection close failed" in captured.err
+    assert "warning: Redis client close failed" in captured.err
+    assert json.loads(captured.out)["total_migrated"] == 1
+
+    # 5. Post-commit report write error -> exit 1 (NOT 3!).
+    pg5 = _TxPGConn()
+    blocked_path = tmp_path / "not_a_dir"
+    blocked_path.write_text("file")
+    assert _run_case(pg5, extra_args=["--write-migrated-keys-file", str(blocked_path / "sub.json")]) == 1
+    assert pg5.tx.committed is True

@@ -20,11 +20,48 @@ def _write_fake_docker(bin_dir: Path, state_dir: Path) -> Path:
     fake_docker = bin_dir / "fake-docker"
     fake_docker.write_text(
         f"""#!/usr/bin/env python3
-import io, os, sys, tarfile
+import io, json, os, re, sys, tarfile
 from pathlib import Path
 
 state = Path({str(state_dir)!r})
 args = sys.argv[1:]
+
+if args[0] == "compose" and "config" in args and "--format" in args:
+    if os.environ.get("FAKE_COMPOSE_CONFIG_FAIL") == "1":
+        sys.stderr.write("compose config failed\\n")
+        sys.exit(1)
+    override_json = os.environ.get("FAKE_COMPOSE_CONFIG_JSON")
+    if override_json:
+        print(override_json)
+        sys.exit(0)
+    env_file = None
+    if "--env-file" in args:
+        env_file = args[args.index("--env-file") + 1]
+    file_vars = {{}}
+    if env_file and env_file != "/dev/null" and Path(env_file).is_file():
+        for raw_line in Path(env_file).read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r"^\\s*(?:export\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*=(.*)$", raw_line)
+            if not m:
+                continue
+            k, raw = m.group(1), m.group(2).lstrip()
+            if not raw or raw.startswith("#"):
+                file_vars[k] = ""
+            elif raw[0] in ("'", '"'):
+                q = raw[0]
+                end = raw.find(q, 1)
+                file_vars[k] = raw[1:end] if end != -1 else raw[1:]
+            else:
+                file_vars[k] = re.sub(r"\\s+#.*$", "", raw).strip()
+    resolved = {{}}
+    for k in ("REDIS_URL", "REDIS_SENTINEL_HOSTS", "REDIS_ENABLED", "UNITARES_SESSION_MIRROR_APPLY"):
+        if k in os.environ:
+            resolved[k] = os.environ[k]
+        elif k in file_vars:
+            resolved[k] = file_vars[k]
+        else:
+            resolved[k] = ""
+    print(json.dumps({{"services": {{"governance-mcp": {{"environment": resolved}}}}}}))
+    sys.exit(0)
 
 if args[0] == "inspect":
     running_mode = os.environ.get("FAKE_REDIS_RUNNING", "true")
@@ -153,6 +190,9 @@ def _run_backup(tmp_path: Path, extra_env: dict[str, str] | None = None) -> subp
         "REDIS_ENABLED",
         "UNITARES_SESSION_MIRROR_APPLY",
         "COMPOSE_ENV_FILE",
+        "COMPOSE_PROJECT_DIR",
+        "FAKE_COMPOSE_CONFIG_FAIL",
+        "FAKE_COMPOSE_CONFIG_JSON",
     ):
         env.pop(key, None)
     env["COMPOSE_ENV_FILE"] = str(tmp_path / "nonexistent.env")
@@ -679,3 +719,102 @@ def test_backup_compose_sync_cmd_exports_redis_backup_included_flag(tmp_path: Pa
     lines = dict(line.split("=", 1) for line in cap_out.read_text().splitlines())
     assert lines["INC"] == "1"
     assert "redis_" in lines["REDIS"]
+
+
+def test_backup_compose_reads_effective_compose_overrides_and_fails_closed_on_config_error(tmp_path: Path):
+    """Round-20 Codex #2: backup_compose.sh must read effective governance-mcp
+    environment via `docker compose config --format json` so overrides /
+    env_file opt-ins are caught even when `.env` omits them, and compose config
+    failures fail closed instead of silently skipping Redis."""
+    # 1. Override / env_file sets REDIS_ENABLED=1 (or APPLY=0) even with empty `.env` -> fails closed!
+    for label, env_payload in (
+        ("override_redis_enabled", {"REDIS_ENABLED": "1"}),
+        ("override_apply_zero_list", ["UNITARES_SESSION_MIRROR_APPLY=0"]),
+    ):
+        sub = tmp_path / label
+        sub.mkdir()
+        cfg = json.dumps({"services": {"governance-mcp": {"environment": env_payload}}})
+        res = _run_backup(
+            sub,
+            {
+                "FAKE_REDIS_RUNNING": "missing",
+                "FAKE_COMPOSE_CONFIG_JSON": cfg,
+            },
+        )
+        assert res.returncode != 0
+        assert "Redis is opted in" in res.stderr
+        assert list((sub / "backups").glob("governance_*.sql.gz")) == []
+
+    # 2. `docker compose config --format json` failure -> fails closed (never skips Redis silently)!
+    cfg_fail = tmp_path / "compose_cfg_fail"
+    cfg_fail.mkdir()
+    res_fail = _run_backup(
+        cfg_fail,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "FAKE_COMPOSE_CONFIG_FAIL": "1",
+        },
+    )
+    assert res_fail.returncode != 0
+    assert "docker compose config --format json" in res_fail.stderr
+    assert list((cfg_fail / "backups").glob("governance_*.sql.gz")) == []
+    status = json.loads((cfg_fail / "backups" / "last_backup_status.json").read_text())
+    assert status["status"] == "error"
+
+    # 3. Real `docker compose` check (when docker CLI is installed): an override
+    #    file setting UNITARES_SESSION_MIRROR_APPLY=0 via `env_file` is caught
+    #    even with an empty `.env`!
+    import shutil
+
+    real_docker = shutil.which("docker")
+    if real_docker and subprocess.run([real_docker, "compose", "version"], capture_output=True).returncode == 0:
+        proj = tmp_path / "real_compose_override"
+        proj.mkdir()
+        (proj / "docker-compose.yml").write_text(
+            "services:\n"
+            "  governance-mcp:\n"
+            "    image: alpine:latest\n"
+            "    environment:\n"
+            "      REDIS_URL: ${REDIS_URL:-}\n"
+            "      REDIS_ENABLED: ${REDIS_ENABLED:-}\n",
+            encoding="utf-8",
+        )
+        (proj / "extra.env").write_text("UNITARES_SESSION_MIRROR_APPLY=0\n", encoding="utf-8")
+        (proj / "docker-compose.override.yml").write_text(
+            "services:\n"
+            "  governance-mcp:\n"
+            "    env_file:\n"
+            "      - extra.env\n",
+            encoding="utf-8",
+        )
+        (proj / ".env").write_text("", encoding="utf-8")
+
+        # Delegate `compose` to real docker while mocking inspect/exec/cp.
+        wrapper_dir = tmp_path / "hybrid_bin"
+        wrapper_dir.mkdir()
+        hybrid_inner = tmp_path / "hybrid_inner"
+        hybrid_inner.mkdir()
+        hybrid_state = tmp_path / "hybrid_state"
+        hybrid_state.mkdir()
+        real_override_run = tmp_path / "real_override_run"
+        real_override_run.mkdir()
+        fake_docker = _write_fake_docker(hybrid_inner, hybrid_state)
+        hybrid = wrapper_dir / "hybrid-docker"
+        hybrid.write_text(
+            f"#!/bin/sh\n"
+            f'if [ "$1" = "compose" ]; then exec "{real_docker}" "$@"; fi\n'
+            f'exec "{fake_docker}" "$@"\n',
+            encoding="utf-8",
+        )
+        hybrid.chmod(0o755)
+        res_real = _run_backup(
+            real_override_run,
+            {
+                "DOCKER_BIN": str(hybrid),
+                "FAKE_REDIS_RUNNING": "missing",
+                "COMPOSE_PROJECT_DIR": str(proj),
+                "COMPOSE_ENV_FILE": str(proj / ".env"),
+            },
+        )
+        assert res_real.returncode != 0
+        assert "Redis is opted in" in res_real.stderr

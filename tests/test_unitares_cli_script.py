@@ -2754,6 +2754,7 @@ def test_migrate_legacy_redis_state_fails_closed_and_honors_redis_enabled_preced
     (repo / ".env").write_text("POSTGRES_DB=governance\n")
     log = tmp_path / "compose_fail.log"
 
+    # (a) Confirmed pre-commit rollback (exit 3) leaves rollback enabled and cleans staging.
     fail_script = f'''
 export UNITARES_STATE_DIR="{state_dir}"
 eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
@@ -2764,17 +2765,57 @@ _compose() {{
         "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
-        run*migrate_redis_to_postgres.py*) echo "boom" >&2; return 1 ;;
+        run*migrate_redis_to_postgres.py*) echo "boom pre-commit" >&2; return 3 ;;
     esac
     return 0
 }}
 unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
 _migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
 '''
     fail = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True, timeout=30)
-    assert fail.returncode == 1
+    assert "RC=1 BLOCKED=0" in fail.stdout
     assert "refusing to orphan existing Redis state" in fail.stderr
     assert "--profile redis stop redis" not in log.read_text()
+
+    # (b) Round-20 Codex #1: ANY non-3 non-zero exit (e.g. 1, 137/SIGKILL)
+    # cannot confirm pre-commit rollback -> MUST block automatic rollback,
+    # retain non-empty staging output, and refuse _rollback_code!
+    for crash_rc in (1, 137):
+        amb_state = tmp_path / f"state_amb_{crash_rc}"
+        amb_log = tmp_path / f"compose_amb_{crash_rc}.log"
+        amb_script = f'''
+export UNITARES_STATE_DIR="{amb_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{amb_log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{amb_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*) printf 'partial-post-commit-out\\n'; echo "crash {crash_rc}" >&2; return {crash_rc} ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+_rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+'''
+        amb = subprocess.run(["bash", "-c", amb_script], capture_output=True, text=True, timeout=30)
+        assert "RC=1 BLOCKED=1" in amb.stdout, amb.stderr
+        assert f"exited {crash_rc} without confirming pre-commit rollback" in amb.stderr
+        assert "REFUSING automatic code rollback" in amb.stderr
+        amb_text = amb_log.read_text()
+        assert "GIT_CALLED:" not in amb_text
+        assert "stop governance-mcp lease-plane" in amb_text
+        retained = list(amb_state.glob(".redis-mig-out.*"))
+        assert len(retained) == 1 and "partial-post-commit-out" in retained[0].read_text()
 
     # Resolved governance-mcp environment (dict OR list form): REDIS_URL,
     # REDIS_SENTINEL_HOSTS, or UNITARES_SESSION_MIRROR_APPLY=0 opt in (skip migration).

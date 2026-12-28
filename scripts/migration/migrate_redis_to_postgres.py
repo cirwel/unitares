@@ -72,6 +72,17 @@ HOST_COOLDOWN_PREFIX = "unitares:host_cooldown:"
 
 DEFAULT_OAUTH_TTL_MS = 30 * 86400 * 1000
 
+# Dedicated exit code emitted ONLY when migration failed BEFORE attempting
+# PostgreSQL COMMIT and any open transaction was confirmed rolled back cleanly
+# (zero PG rows written). Any other non-zero exit (1, 4, 137/SIGKILL, etc.)
+# must be treated by callers as ambiguous/post-commit (rollback blocked).
+EXIT_PRE_COMMIT_ROLLBACK = 3
+
+
+class PreCommitMigrationError(RuntimeError):
+    """Raised ONLY when migration failed before PostgreSQL COMMIT was attempted
+    and any open PostgreSQL transaction was confirmed rolled back cleanly."""
+
 
 @dataclass
 class FamilyStats:
@@ -921,11 +932,27 @@ async def migrate_redis_to_postgres(
         )
 
     if not dry_run and hasattr(pg_conn, "transaction"):
-        # Wrap all PG writes in a single transaction so a mid-run failure rolls
-        # back cleanly; only delete from Redis (if --delete-migrated) AFTER the
-        # PG transaction commits.
-        async with pg_conn.transaction():
+        # Wrap all PG writes in a single explicit transaction so a pre-commit
+        # failure rolls back cleanly and raises PreCommitMigrationError (exit 3).
+        # Errors during/after commit (or if rollback itself fails) raise a normal
+        # exception (non-3 exit) so callers block rollback by default.
+        tr = pg_conn.transaction()
+        await tr.start()
+        commit_attempted = False
+        try:
             await _run_all()
+            commit_attempted = True
+            await tr.commit()
+        except BaseException as exc:
+            if not commit_attempted:
+                try:
+                    await tr.rollback()
+                except BaseException as rb_exc:
+                    raise RuntimeError(
+                        f"migration failed ({exc}) and PostgreSQL rollback could not be confirmed ({rb_exc})"
+                    ) from exc
+                raise PreCommitMigrationError(str(exc)) from exc
+            raise
         if delete_migrated and report.processed_redis_keys:
             prefix_to_family = (
                 (OAUTH_PREFIX, "oauth_state"),
@@ -1058,8 +1085,11 @@ async def _run_cli(args: argparse.Namespace) -> int:
     redis_client = aioredis.from_url(redis_url, decode_responses=True, socket_timeout=5.0)
     pg_conn = None
     try:
-        await _wait_for_redis(redis_client, timeout_seconds=args.redis_wait_seconds)
-        pg_conn = await asyncpg.connect(database_url, timeout=10.0)
+        try:
+            await _wait_for_redis(redis_client, timeout_seconds=args.redis_wait_seconds)
+            pg_conn = await asyncpg.connect(database_url, timeout=10.0)
+        except Exception as exc:
+            raise PreCommitMigrationError(str(exc)) from exc
         report = await migrate_redis_to_postgres(
             redis_client,
             pg_conn,
@@ -1068,9 +1098,23 @@ async def _run_cli(args: argparse.Namespace) -> int:
             scan_count=args.scan_count,
         )
     finally:
+        # Never turn a committed migration into a non-zero exit on connection
+        # teardown errors; log a warning to stderr instead.
         if pg_conn is not None:
-            await pg_conn.close()
-        await redis_client.aclose()
+            try:
+                await pg_conn.close()
+            except Exception as close_exc:
+                print(
+                    f"warning: PostgreSQL connection close failed after migration: {close_exc}",
+                    file=sys.stderr,
+                )
+        try:
+            await redis_client.aclose()
+        except Exception as close_exc:
+            print(
+                f"warning: Redis client close failed after migration: {close_exc}",
+                file=sys.stderr,
+            )
 
     if args.write_migrated_keys_file:
         _write_keys_file(
@@ -1203,6 +1247,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return asyncio.run(_run_cli(args))
+    except PreCommitMigrationError as exc:
+        print(
+            f"error: Redis-to-PostgreSQL migration rolled back before commit: {exc}",
+            file=sys.stderr,
+        )
+        return EXIT_PRE_COMMIT_ROLLBACK
     except Exception as exc:
         print(f"error: Redis-to-PostgreSQL migration failed: {exc}", file=sys.stderr)
         return 1

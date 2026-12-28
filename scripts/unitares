@@ -2053,11 +2053,27 @@ _migrate_legacy_redis_state() {
         if [ -s "$err_file" ]; then
             cat "$err_file" >&2
         fi
-        if [ -s "$raw_out" ]; then
-            cat "$raw_out" >&2
+        if [ "$rc" -eq 3 ]; then
+            # Exit 3 = migrate_redis_to_postgres.py explicitly confirmed pre-commit
+            # rollback (zero PG rows committed); safe to clean up staging and allow
+            # automatic rollback.
+            if [ -s "$raw_out" ]; then
+                cat "$raw_out" >&2
+            fi
+            rm -f "$raw_out" "$err_file" "$tmp_journal"
+            echo "error: legacy Redis-to-PostgreSQL migration failed before commit (rolled back cleanly); refusing to orphan existing Redis state." >&2
+            return 1
         fi
-        rm -f "$raw_out" "$err_file" "$tmp_journal"
-        echo "error: legacy Redis-to-PostgreSQL migration failed; refusing to orphan existing Redis state." >&2
+        # Default-closed for ANY other non-zero exit (1, 4, 137/SIGKILL, post-commit
+        # report write failure, container crash): PG commit status cannot be confirmed
+        # rolled back, so block automatic rollback to the old Redis-backed release and
+        # retain any staging output for forward recovery.
+        rm -f "$err_file" "$tmp_journal"
+        if [ ! -s "$raw_out" ]; then
+            rm -f "$raw_out"
+        fi
+        LEGACY_REDIS_ROLLBACK_BLOCKED=1
+        echo "error: legacy Redis-to-PostgreSQL migration exited $rc without confirming pre-commit rollback; blocking automatic rollback (staging output retained at $raw_out if non-empty)." >&2
         return 1
     fi
     # PostgreSQL transaction committed cleanly: any subsequent journaling

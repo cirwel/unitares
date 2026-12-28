@@ -236,73 +236,91 @@ fail() {
     exit 1
 }
 
-_env_file_setting() {
-    local key="$1" env_file="${COMPOSE_ENV_FILE:-}"
-    if [ -z "$env_file" ]; then
+_compose_config_json() {
+    # Run `docker compose config --format json` against the checkout's project
+    # directory so overrides (`docker-compose.override.yml`), `env_file`, `.env`,
+    # inline comments, and exported shell variables resolve identically to
+    # Docker Compose itself.
+    local project_dir="${COMPOSE_PROJECT_DIR:-}"
+    if [ -z "$project_dir" ]; then
         local script_dir
         script_dir="$(cd "$(dirname "$0")" && pwd)"
-        if [ -r "$script_dir/../../.env" ]; then
-            env_file="$script_dir/../../.env"
+        project_dir="$(cd "$script_dir/../.." && pwd)"
+    fi
+    local -a cmd=("$DOCKER_BIN" compose --project-directory "$project_dir")
+    if [ "${COMPOSE_ENV_FILE+set}" = "set" ] && [ -n "$COMPOSE_ENV_FILE" ]; then
+        if [ -r "$COMPOSE_ENV_FILE" ]; then
+            cmd+=(--env-file "$COMPOSE_ENV_FILE")
+        else
+            cmd+=(--env-file /dev/null)
         fi
     fi
-    if [ -n "$env_file" ] && [ -r "$env_file" ]; then
-        python3 - "$key" "$env_file" <<'PY'
-import re, sys
-
-key, path = sys.argv[1], sys.argv[2]
-pat = re.compile(r"^\s*(?:export\s+)?" + re.escape(key) + r"\s*=(.*)$")
-result = ""
-with open(path, encoding="utf-8", errors="replace") as fh:
-    for raw_line in fh:
-        m = pat.match(raw_line.rstrip("\r\n"))
-        if not m:
-            continue
-        raw = m.group(1).lstrip()
-        if not raw or raw.startswith("#"):
-            result = ""
-            continue
-        if raw[0] in ("'", '"'):
-            quote = raw[0]
-            buf = []
-            i = 1
-            while i < len(raw):
-                ch = raw[i]
-                if quote == '"' and ch == "\\" and i + 1 < len(raw):
-                    buf.append(raw[i + 1])
-                    i += 2
-                    continue
-                if ch == quote:
-                    break
-                buf.append(ch)
-                i += 1
-            result = "".join(buf)
-        else:
-            result = re.sub(r"\s+#.*$", "", raw).strip()
-sys.stdout.write(result)
-PY
-    fi
+    cmd+=(config --format json)
+    "${cmd[@]}" 2>/dev/null
 }
 
 redis_opted_in() {
-    local r_url="" r_sent="" r_en="" mirror_apply=""
-    if [ "${REDIS_URL+set}" = "set" ]; then r_url="$REDIS_URL"; else r_url="$(_env_file_setting REDIS_URL)"; fi
-    if [ "${REDIS_SENTINEL_HOSTS+set}" = "set" ]; then r_sent="$REDIS_SENTINEL_HOSTS"; else r_sent="$(_env_file_setting REDIS_SENTINEL_HOSTS)"; fi
-    if [ "${REDIS_ENABLED+set}" = "set" ]; then r_en="$REDIS_ENABLED"; else r_en="$(_env_file_setting REDIS_ENABLED)"; fi
-    if [ "${UNITARES_SESSION_MIRROR_APPLY+set}" = "set" ]; then mirror_apply="$UNITARES_SESSION_MIRROR_APPLY"; else mirror_apply="$(_env_file_setting UNITARES_SESSION_MIRROR_APPLY)"; fi
-
-    local apply_lc en_lc
-    en_lc=$(printf '%s' "$r_en" | tr '[:upper:]' '[:lower:]')
-    if [ -n "$en_lc" ]; then
-        case "$en_lc" in
-            0|false|off|no) return 1 ;;
-            *) return 0 ;;
-        esac
+    # Inspect effective `governance-mcp` environment from Compose config JSON.
+    # Exit codes:
+    #   0 = Redis opted in (or legacy Redis-first rollback requested)
+    #   1 = Redis NOT opted in (safe to skip optional Redis snapshot)
+    #   2 = Compose config inspection failed (caller MUST fail closed!)
+    local compose_json py_rc=0
+    if ! compose_json=$(_compose_config_json); then
+        return 2
     fi
-    apply_lc=$(printf '%s' "$mirror_apply" | tr '[:upper:]' '[:lower:]')
-    case "$apply_lc" in
-        0|false|off|no) return 0 ;;
-    esac
-    [ -n "$r_url" ] || [ -n "$r_sent" ]
+    printf '%s' "$compose_json" | python3 -c '
+import json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+services = data.get("services")
+if not isinstance(services, dict):
+    sys.exit(2)
+svc = services.get("governance-mcp")
+if not isinstance(svc, dict):
+    sys.exit(2)
+
+raw_env = svc.get("environment")
+env: dict[str, str] = {}
+if raw_env is None:
+    pass
+elif isinstance(raw_env, dict):
+    for k, v in raw_env.items():
+        if isinstance(k, str):
+            env[k] = "" if v is None else str(v)
+elif isinstance(raw_env, list):
+    for item in raw_env:
+        if not isinstance(item, str):
+            continue
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+        else:
+            env[item] = ""
+else:
+    sys.exit(2)
+
+# Precedence matches src/cache/redis_client.py (_resolve_redis_enabled) +
+# rollback safety (UNITARES_SESSION_MIRROR_APPLY=0):
+raw_enabled = env.get("REDIS_ENABLED", "").strip().lower()
+if raw_enabled:
+    sys.exit(1 if raw_enabled in ("0", "false", "no", "off") else 0)
+
+if env.get("REDIS_URL", "").strip() or env.get("REDIS_SENTINEL_HOSTS", "").strip():
+    sys.exit(0)
+
+mirror_apply = env.get("UNITARES_SESSION_MIRROR_APPLY", "").strip().lower()
+if mirror_apply in ("0", "false", "no", "off"):
+    sys.exit(0)
+
+sys.exit(1)
+' || py_rc=$?
+    return "$py_rc"
 }
 
 redis_container_running() {
@@ -645,10 +663,16 @@ if redis_container_running; then
         fail "Redis BGSAVE or RDB verification failed"
     fi
     REDIS_CAPTURED=1
-elif redis_opted_in; then
-    fail "Redis is opted in (REDIS_URL/REDIS_ENABLED/UNITARES_SESSION_MIRROR_APPLY=0) but container '${REDIS_CONTAINER:-<unset>}' is not running"
 else
-    log "Redis container '${REDIS_CONTAINER:-<unset>}' is not running; skipping optional Redis snapshot"
+    redis_opt_rc=0
+    redis_opted_in || redis_opt_rc=$?
+    if [ "$redis_opt_rc" -eq 0 ]; then
+        fail "Redis is opted in (REDIS_URL/REDIS_SENTINEL_HOSTS/REDIS_ENABLED/UNITARES_SESSION_MIRROR_APPLY=0) but container '${REDIS_CONTAINER:-<unset>}' is not running"
+    elif [ "$redis_opt_rc" -ne 1 ]; then
+        fail "could not inspect effective governance-mcp Redis configuration via 'docker compose config --format json'; refusing to skip Redis backup"
+    else
+        log "Redis container '${REDIS_CONTAINER:-<unset>}' is not running; skipping optional Redis snapshot"
+    fi
 fi
 if ! dump_governance_data "$STAGE_DATA"; then
     fail "governance-data archive failed"
