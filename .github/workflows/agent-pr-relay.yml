@@ -5,8 +5,8 @@ name: Agent PR Relay
 # they open are authored by it (#2874, #3717). This reopens such a PR under the
 # unitares-pr-relay App so its author is an App and an operator-authored PR
 # keeps meaning the operator. The original is closed with a link. Branch,
-# commits and owner footer carry over unchanged; the new body says the branch
-# was pushed through the operator login, so the relay records the credential
+# commits and owner footer carry over unchanged; the new body says the PR
+# was opened through the operator login, so the relay records the credential
 # path instead of hiding it (docs/operations/github-workflow-conventions.md,
 # "Agent PRs through the operator login").
 #
