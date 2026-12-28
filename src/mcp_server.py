@@ -155,7 +155,7 @@ if _oauth_issuer_url:
         from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
         from src.oauth_provider import (
             GovernanceOAuthProvider,
-            RedisOAuthStore,
+            PostgresOAuthStore,
             static_clients_from_env,
             static_pkce_verifier,
         )
@@ -177,8 +177,8 @@ if _oauth_issuer_url:
             secret=_oauth_secret,
             auto_approve=_auto_approve,
             static_clients=_static_clients,
-            # Tokens and DCR clients survive restarts; memory-only if Redis is down.
-            store=RedisOAuthStore(),
+            # Tokens and DCR clients survive restarts; memory-only if PostgreSQL is down.
+            store=PostgresOAuthStore(),
             connector_registry=ConnectorRegistry(),
         )
         _auth_settings = AuthSettings(

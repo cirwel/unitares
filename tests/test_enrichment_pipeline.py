@@ -19,7 +19,7 @@ from src.mcp_handlers.updates.pipeline import (
 
 class TestEnrichmentRegistration:
     def test_all_enrichments_registered(self):
-        assert get_enrichment_count() == 34
+        assert get_enrichment_count() == 33
 
     def test_enrichment_order_is_unique(self):
         orders = [e.order for e in _ENRICHMENTS]
@@ -328,7 +328,8 @@ class TestLiteModeSkipping:
         # Side-effect enrichments must NOT be lite_safe — confirms intent.
         assert names_to_lite_safe.get("enrich_websocket_broadcast") is False
         assert names_to_lite_safe.get("enrich_basin_tracking") is False
-        assert names_to_lite_safe.get("enrich_identity_notifications") is False
+        # Dead Redis LRANGE enrichment was removed (zero writers).
+        assert "enrich_identity_notifications" not in names_to_lite_safe
 
 
 class TestLearningContextCoherenceProvenance:
