@@ -3096,3 +3096,75 @@ _finalize_legacy_redis_cutover
     assert r_d.returncode == 1
     assert "unpruned Redis storage still exists" in r_d.stderr
     assert pending_file.is_file(), "pending-prune journal must be preserved even when retired stamp exists"
+
+
+def test_pending_prune_journal_fsyncs_file_and_parent_dir_and_fails_closed(tmp_path):
+    """Round-22 Codex #1: publishing pending-redis-prune-<project>.json must
+    os.fsync BOTH the journal file descriptor (before os.replace) and its
+    parent directory descriptor (after os.replace), and fail closed (blocking
+    rollback and preventing writer startup) if fsync fails."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_fsync"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_fsync\n")
+
+    site_dir = tmp_path / "site_spy"
+    site_dir.mkdir()
+    fsync_log = tmp_path / "fsync.log"
+    (site_dir / "sitecustomize.py").write_text(
+        "import os, stat\n"
+        "_orig_fsync = os.fsync\n"
+        "def _spy_fsync(fd):\n"
+        "    st = os.fstat(fd)\n"
+        "    kind = 'DIR' if stat.S_ISDIR(st.st_mode) else ('REG' if stat.S_ISREG(st.st_mode) else 'OTHER')\n"
+        "    log_path = os.environ.get('FSYNC_SPY_LOG')\n"
+        "    if log_path:\n"
+        "        with open(log_path, 'a', encoding='utf-8') as f:\n"
+        "            f.write(kind + '\\n')\n"
+        "    fail_on = os.environ.get('FSYNC_FAIL_ON', '')\n"
+        "    if fail_on and fail_on == kind:\n"
+        "        raise OSError(5, 'simulated EIO on ' + kind)\n"
+        "    return _orig_fsync(fd)\n"
+        "os.fsync = _spy_fsync\n",
+        encoding="utf-8",
+    )
+
+    def _run(fail_on: str, run_state: Path):
+        script = f'''
+export PYTHONPATH="{site_dir}${{PYTHONPATH:+:$PYTHONPATH}}"
+export FSYNC_SPY_LOG="{fsync_log}"
+export FSYNC_FAIL_ON="{fail_on}"
+export UNITARES_STATE_DIR="{run_state}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:1"],"written_pg_keys":{{"oauth_state":["rt:1"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+rc=$?
+echo "RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+'''
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    # 1. Happy path: fsyncs regular file fd FIRST, then parent directory fd!
+    ok = _run("", state_dir)
+    assert "RC=0 BLOCKED=0" in ok.stdout, ok.stderr
+    assert (state_dir / "pending-redis-prune-unitares_fsync.json").is_file()
+    assert fsync_log.read_text(encoding="utf-8").splitlines() == ["REG", "DIR"]
+
+    # 2. Failure on either file fsync OR directory fsync fails closed & blocks rollback!
+    for fail_kind in ("REG", "DIR"):
+        fsync_log.unlink(missing_ok=True)
+        bad_state = tmp_path / f"state_fsync_fail_{fail_kind}"
+        bad = _run(fail_kind, bad_state)
+        assert "RC=1 BLOCKED=1" in bad.stdout, bad.stderr
+        assert "blocking automatic rollback" in bad.stderr

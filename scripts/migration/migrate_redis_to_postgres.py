@@ -16,7 +16,8 @@ are never overwritten, while expired PostgreSQL shadow rows
 
 IMPORTANT — QUIESCE WRITERS BEFORE RUNNING:
 Stop ALL UNITARES server writers (``governance-mcp``, LaunchAgent, or
-``brew services stop unitares-mcp``) BEFORE running this script and keep
+``brew services stop unitares`` — plus ``unitares-lease-plane`` if running)
+BEFORE running this script and keep
 writers stopped until cutover completes (while keeping PostgreSQL and Redis
 running). Running against a live Redis-primary server risks OAuth refresh
 rotations racing the scan — leaving the consumed token in PostgreSQL while its
@@ -71,6 +72,7 @@ IDENTITY_ANCHOR_PREFIX = "identity_anchor:"
 HOST_COOLDOWN_PREFIX = "unitares:host_cooldown:"
 
 DEFAULT_OAUTH_TTL_MS = 30 * 86400 * 1000
+_REDIS_OP_TIMEOUT = 10.0
 
 # Dedicated exit code emitted ONLY when migration failed BEFORE attempting
 # PostgreSQL COMMIT and any open transaction was confirmed rolled back cleanly
@@ -190,7 +192,10 @@ async def _scan_keys(redis_client: Any, pattern: str, *, scan_count: int = 200) 
     seen: set[str] = set()
     cursor: Any = 0
     while True:
-        cursor, batch = await redis_client.scan(cursor=cursor, match=pattern, count=scan_count)
+        cursor, batch = await asyncio.wait_for(
+            redis_client.scan(cursor=cursor, match=pattern, count=scan_count),
+            timeout=_REDIS_OP_TIMEOUT,
+        )
         for raw_key in batch:
             key = _decode_str(raw_key)
             if key and key not in seen:
@@ -202,11 +207,11 @@ async def _scan_keys(redis_client: Any, pattern: str, *, scan_count: int = 200) 
 
 
 async def _read_key_and_pttl(redis_client: Any, key: str) -> tuple[str | None, int]:
-    raw_val = await redis_client.get(key)
+    raw_val = await asyncio.wait_for(redis_client.get(key), timeout=_REDIS_OP_TIMEOUT)
     val = _decode_str(raw_val)
     if val is None:
         return None, -2
-    pttl = int(await redis_client.pttl(key))
+    pttl = int(await asyncio.wait_for(redis_client.pttl(key), timeout=_REDIS_OP_TIMEOUT))
     return val, pttl
 
 
@@ -224,7 +229,7 @@ async def _record_and_maybe_delete_redis_key(
     processed_keys.append(full_key)
     if not delete_migrated:
         return
-    removed = await redis_client.delete(full_key)
+    removed = await asyncio.wait_for(redis_client.delete(full_key), timeout=_REDIS_OP_TIMEOUT)
     if removed:
         stats.deleted_from_redis += 1
 
@@ -245,12 +250,16 @@ async def delete_redis_keys(
         existing = 0
         for i in range(0, len(unique_keys), step):
             batch = unique_keys[i : i + step]
-            existing += int(await redis_client.exists(*batch))
+            existing += int(
+                await asyncio.wait_for(redis_client.exists(*batch), timeout=_REDIS_OP_TIMEOUT)
+            )
         return {"requested": len(unique_keys), "deleted_from_redis": 0, "existing_in_redis": existing}
     deleted = 0
     for i in range(0, len(unique_keys), step):
         batch = unique_keys[i : i + step]
-        deleted += int(await redis_client.delete(*batch))
+        deleted += int(
+            await asyncio.wait_for(redis_client.delete(*batch), timeout=_REDIS_OP_TIMEOUT)
+        )
     return {"requested": len(unique_keys), "deleted_from_redis": deleted}
 
 
@@ -962,7 +971,10 @@ async def migrate_redis_to_postgres(
                 (HOST_COOLDOWN_PREFIX, "provider_cooldowns"),
             )
             for full_key in report.processed_redis_keys:
-                removed = await redis_client.delete(full_key)
+                removed = await asyncio.wait_for(
+                    redis_client.delete(full_key),
+                    timeout=_REDIS_OP_TIMEOUT,
+                )
                 if removed:
                     for prefix, fam in prefix_to_family:
                         if full_key.startswith(prefix):
@@ -977,8 +989,12 @@ async def _wait_for_redis(redis_client: Any, *, timeout_seconds: float) -> None:
     deadline = asyncio.get_running_loop().time() + max(1.0, timeout_seconds)
     last_err: Exception | None = None
     while True:
+        remaining = deadline - asyncio.get_running_loop().time()
         try:
-            await redis_client.ping()
+            await asyncio.wait_for(
+                redis_client.ping(),
+                timeout=max(0.1, min(_REDIS_OP_TIMEOUT, remaining)),
+            )
             return
         except Exception as exc:
             last_err = exc
@@ -1054,7 +1070,13 @@ async def _run_cli(args: argparse.Namespace) -> int:
             await _wait_for_redis(redis_client, timeout_seconds=args.redis_wait_seconds)
             prune_result = await delete_redis_keys(redis_client, keys, dry_run=args.dry_run)
         finally:
-            await redis_client.aclose()
+            try:
+                await asyncio.wait_for(redis_client.aclose(), timeout=_REDIS_OP_TIMEOUT)
+            except Exception as close_exc:
+                print(
+                    f"warning: Redis client close failed after prune: {close_exc}",
+                    file=sys.stderr,
+                )
         if args.json:
             print(json.dumps(prune_result, separators=(",", ":")))
         else:
@@ -1109,7 +1131,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
         try:
-            await redis_client.aclose()
+            await asyncio.wait_for(redis_client.aclose(), timeout=_REDIS_OP_TIMEOUT)
         except Exception as close_exc:
             print(
                 f"warning: Redis client close failed after migration: {close_exc}",
@@ -1162,8 +1184,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Idempotently migrate legacy UNITARES Redis runtime state into PostgreSQL. "
             "IMPORTANT: stop all UNITARES server writers (governance-mcp / LaunchAgent / "
-            "brew services stop unitares-mcp) BEFORE running this tool so live OAuth "
-            "refresh rotations or session writes cannot race the scan."
+            "brew services stop unitares, plus unitares-lease-plane if running) BEFORE "
+            "running this tool so live OAuth refresh rotations or session writes cannot "
+            "race the scan."
         ),
         epilog=(
             "Manual cutover sequence (writers MUST stay stopped during steps 1-2): "

@@ -1741,9 +1741,25 @@ _write_legacy_redis_retired_stamp() {
     mkdir -p "$state_dir" 2>/dev/null || return 1
     chmod 700 "$state_dir" 2>/dev/null || :
     tmp_stamp=$(mktemp "${state_dir}/.redis-retired.XXXXXX" 2>/dev/null) || return 1
-    printf '%s\n' "$fp" > "$tmp_stamp" || { rm -f "$tmp_stamp"; return 1; }
-    chmod 600 "$tmp_stamp" 2>/dev/null || :
-    mv "$tmp_stamp" "$stamp_file" || { rm -f "$tmp_stamp"; return 1; }
+    if ! python3 - "$tmp_stamp" "$stamp_file" "$fp" <<'PY'
+import os, sys
+tmp_path, dst_path, content = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    fh.write(content + "\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+os.chmod(tmp_path, 0o600)
+os.replace(tmp_path, dst_path)
+dir_fd = os.open(os.path.dirname(os.path.abspath(dst_path)), os.O_RDONLY)
+try:
+    os.fsync(dir_fd)
+finally:
+    os.close(dir_fd)
+PY
+    then
+        rm -f "$tmp_stamp"
+        return 1
+    fi
     return 0
 }
 
@@ -2084,9 +2100,10 @@ _migrate_legacy_redis_state() {
     fi
     rm -f "$err_file"
 
-    parse_out=$(python3 - "$raw_out" "$tmp_journal" <<'PY'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as fh:
+    parse_out=$(python3 - "$raw_out" "$tmp_journal" "$pending_file" <<'PY'
+import json, os, sys
+raw_path, tmp_path, dst_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(raw_path, encoding="utf-8") as fh:
     raw = fh.read()
 start = raw.find("{")
 end = raw.rfind("}")
@@ -2104,18 +2121,28 @@ if written is None:
 if not isinstance(written, dict):
     sys.stderr.write("error: migration JSON report has invalid written_pg_keys\n")
     sys.exit(1)
-with open(sys.argv[2], "w", encoding="utf-8") as fh:
-    json.dump({"processed_redis_keys": keys, "written_pg_keys": written}, fh, separators=(",", ":"))
 total_mig = int(data.get("total_migrated", 0))
 total_scan = int(data.get("total_scanned", 0))
 written_count = sum(len(v) for v in written.values() if isinstance(v, list))
+if keys or written_count > 0:
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump({"processed_redis_keys": keys, "written_pg_keys": written}, fh, separators=(",", ":"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, dst_path)
+    dir_fd = os.open(os.path.dirname(os.path.abspath(dst_path)), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 print(f"{len(keys)}|{written_count}|Legacy Redis -> PostgreSQL (staged copy): {total_mig}/{total_scan} key(s) migrated, {len(keys)} key(s) staged for post-cutover prune")
 PY
     ) || parse_rc=$?
     if [ "$parse_rc" -ne 0 ]; then
         rm -f "$tmp_journal"
         LEGACY_REDIS_ROLLBACK_BLOCKED=1
-        echo "error: legacy Redis-to-PostgreSQL migration committed to PostgreSQL but emitted an unreadable report (raw output retained at $raw_out); blocking automatic rollback." >&2
+        echo "error: legacy Redis-to-PostgreSQL migration committed to PostgreSQL but failed to parse or durably sync cutover journal (raw output retained at $raw_out); blocking automatic rollback." >&2
         return 1
     fi
     rm -f "$raw_out"
@@ -2128,12 +2155,6 @@ PY
         printf '  %s\n' "$summary"
     fi
     if [ "${key_count:-0}" -gt 0 ] || [ "${written_count:-0}" -gt 0 ]; then
-        if ! mv "$tmp_journal" "$pending_file"; then
-            LEGACY_REDIS_ROLLBACK_BLOCKED=1
-            echo "error: legacy Redis-to-PostgreSQL migration committed to PostgreSQL but failed to finalize durable journal $pending_file (staged copy retained at $tmp_journal); blocking automatic rollback." >&2
-            return 1
-        fi
-        chmod 600 "$pending_file" 2>/dev/null || :
         rm -f "$(_legacy_redis_retired_stamp_file)"
         LEGACY_REDIS_KEYS_FILE="$pending_file"
     else

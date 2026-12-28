@@ -73,7 +73,8 @@ with `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`, and verify with
 
 **Upgrading an existing native / Homebrew install with Redis:** if your prior
 install ran Redis on `localhost:6379` with `REDIS_URL` unset, **stop all
-UNITARES server writers first** (e.g. `brew services stop unitares-mcp` or
+UNITARES server writers first** (e.g. `brew services stop unitares` — plus
+`brew services stop unitares-lease-plane` if running — or
 `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.unitares.governance-mcp.plist`)
 while keeping PostgreSQL and Redis running so live OAuth refresh rotations
 cannot race the scan. Then apply database migrations, run the migration tool,
@@ -81,13 +82,13 @@ start the upgraded PostgreSQL-primary server, and stop/retire Redis:
 
 ```bash
 # 1. Stop UNITARES server writers first (keep PostgreSQL & Redis running)
-#    e.g. brew services stop unitares-mcp  (or launchctl bootout ...)
+#    e.g. brew services stop unitares && brew services stop unitares-lease-plane  (or launchctl bootout ...)
 # 2. Apply database migrations, then migrate live Redis keys into PostgreSQL:
 python3 scripts/migration/migrate_redis_to_postgres.py \
   --redis-url redis://127.0.0.1:6379/0 \
   --database-url "$DB_POSTGRES_URL" \
   --delete-migrated
-# 3. Start the upgraded PostgreSQL-primary server, then stop/retire Redis.
+# 3. Start the upgraded PostgreSQL-primary server (e.g. brew services start unitares), then stop/retire Redis.
 ```
 
 Alternatively, keep `REDIS_URL=redis://127.0.0.1:6379/0` in `native.env` (or

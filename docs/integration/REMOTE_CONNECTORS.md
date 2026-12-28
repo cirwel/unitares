@@ -253,13 +253,14 @@ tool runs:
      `COMPOSE_PROFILES=redis`) until legacy OAuth clients and sessions age out.
 
      **Upgrading an existing native / Homebrew install with Redis:** **stop all
-     UNITARES server writers first** (e.g. `brew services stop unitares-mcp` or
-     `launchctl bootout`) while keeping PostgreSQL and Redis up, apply database
-     migrations, run:
+     UNITARES server writers first** (e.g. `brew services stop unitares` — plus
+     `unitares-lease-plane` if running — or `launchctl bootout`) while keeping
+     PostgreSQL and Redis up, apply database migrations, run:
      `python3 scripts/migration/migrate_redis_to_postgres.py --redis-url redis://127.0.0.1:6379/0 --database-url "$DB_POSTGRES_URL" --delete-migrated`,
-     then start the upgraded PostgreSQL-primary server and stop/retire Redis
-     (or keep `REDIS_URL=redis://127.0.0.1:6379/0` in `native.env`/`.env`
-     during a rolling cutover until legacy OAuth clients and sessions age out).
+     then start the upgraded PostgreSQL-primary server (`brew services start unitares`)
+     and stop/retire Redis (or keep `REDIS_URL=redis://127.0.0.1:6379/0` in
+     `native.env`/`.env` during a rolling cutover until legacy OAuth clients
+     and sessions age out).
 
    OAuth gates `/mcp` on **every** request by default, which locks out
    local clients that do not speak OAuth. To keep them working, give the

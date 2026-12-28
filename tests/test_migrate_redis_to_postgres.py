@@ -877,3 +877,93 @@ def test_cli_exit_codes_distinguish_pre_commit_rollback_from_post_commit_failure
     blocked_path.write_text("file")
     assert _run_case(pg5, extra_args=["--write-migrated-keys-file", str(blocked_path / "sub.json")]) == 1
     assert pg5.tx.committed is True
+
+
+@pytest.mark.parametrize("hang_op", ["scan", "get", "pttl", "delete"])
+def test_stalled_redis_awaits_time_out_cleanly(monkeypatch, hang_op):
+    """Round-22 Codex #3: every Redis await (scan/get/pttl/delete) is bounded
+    by asyncio.wait_for(..., timeout=_REDIS_OP_TIMEOUT); pre-commit stalls
+    roll back PG and exit 3 (EXIT_PRE_COMMIT_ROLLBACK), while post-commit
+    delete stalls time out cleanly without hanging."""
+    import asyncio
+    import asyncpg
+    import redis.asyncio as aioredis
+
+    monkeypatch.setattr(mig, "_REDIS_OP_TIMEOUT", 0.05)
+
+    class _StallTx:
+        def __init__(self):
+            self.committed = False
+            self.rolled_back = False
+
+        async def start(self):
+            pass
+
+        async def commit(self):
+            self.committed = True
+
+        async def rollback(self):
+            self.rolled_back = True
+
+    class _StallPG(_FakePGConn):
+        def __init__(self):
+            super().__init__()
+            self.tx = _StallTx()
+
+        def transaction(self):
+            return self.tx
+
+        async def close(self):
+            pass
+
+    class _HangingRedis:
+        async def ping(self):
+            return True
+
+        async def scan(self, cursor=0, match="*", count=200):
+            if hang_op == "scan":
+                await asyncio.sleep(5.0)
+            if match == f"{mig.OAUTH_PREFIX}*":
+                return (0, [f"{mig.OAUTH_PREFIX}rt:stall"])
+            return (0, [])
+
+        async def get(self, key):
+            if hang_op == "get":
+                await asyncio.sleep(5.0)
+            return '{"v":1}'
+
+        async def pttl(self, key):
+            if hang_op == "pttl":
+                await asyncio.sleep(5.0)
+            return 60000
+
+        async def delete(self, *keys):
+            if hang_op == "delete":
+                await asyncio.sleep(5.0)
+            return len(keys)
+
+        async def aclose(self):
+            pass
+
+    pg_conn = _StallPG()
+    fake_r = _HangingRedis()
+
+    async def _connect(*_a, **_kw):
+        return pg_conn
+
+    monkeypatch.setattr(aioredis, "from_url", lambda *a, **kw: fake_r)
+    monkeypatch.setattr(asyncpg, "connect", _connect)
+
+    argv = ["--redis-url", "redis://fake:6379/0", "--database-url", "postgresql://fake/db", "--json"]
+    if hang_op == "delete":
+        argv.append("--delete-migrated")
+    rc = mig.main(argv)
+
+    if hang_op in ("scan", "get", "pttl"):
+        assert rc == mig.EXIT_PRE_COMMIT_ROLLBACK
+        assert pg_conn.tx.rolled_back is True
+        assert pg_conn.tx.committed is False
+    else:
+        # Post-commit --delete-migrated stall times out cleanly with non-3 exit!
+        assert rc == 1
+        assert pg_conn.tx.committed is True
