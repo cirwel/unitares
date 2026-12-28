@@ -33,7 +33,7 @@ On/off switches in `settings.toml`, for the one-command install.
 | Flag | Reader fallback(s) | Purpose | Read at |
 |---|---|---|---|
 | `UNITARES_CHECKIN_ASSESSOR` | `'eisv'` | Return the operator-selected check-in assessor, ``eisv`` or ``none`` | src/checkin_assessor.py |
-| `UNITARES_EMBEDDING_RUNTIME` | `''` | True on the `unitares` command's own database with this model switched on. | src/local_embedding_model.py |
+| `UNITARES_EMBEDDING_RUNTIME` | `''` | True when the pure-NumPy local MiniLM runtime is enabled | src/local_embedding_model.py |
 | `UNITARES_FILE_LEASES_ENABLED` | `'1'` | Answer the plugin while the main server runs, on a private database only | src/lease_plane/file_claims.py |
 | `UNITARES_HOST_ADAPTER_ENABLED` | `''` | Opt-in flag | src/mcp_handlers/support/host_adapter.py |
 
@@ -88,7 +88,7 @@ for someone running a server.
 | `UNITARES_DASHBOARD_ORIGIN` | `''` | Read the passkey relying party; unset means passkey sign-in is off | src/dashboard_auth.py |
 | `UNITARES_DASHBOARD_RP_ID` | `''` | Read the passkey relying party; unset means passkey sign-in is off | src/dashboard_auth.py |
 | `UNITARES_DIALECTIC_BEAM_RESOLUTION` | `'0'` | True iff the operator has flipped UNITARES_DIALECTIC_BEAM_RESOLUTION on. | src/mcp_handlers/dialectic/beam_resolve_client.py |
-| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:50); `''` (src/embeddings.py:276) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
+| `UNITARES_EMBEDDING_MODEL` | varies: `'minilm'` (src/embeddings.py:70); `''` (src/embeddings.py:310) | Return the normalized `UNITARES_EMBEDDING_MODEL` value | src/embeddings.py |
 | `UNITARES_ENABLE_GRAPH_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:79); `False` (src/retrieval.py:89) | True when related-finding expansion should run | src/retrieval.py |
 | `UNITARES_ENABLE_HYBRID` | `False` | True when hybrid RRF retrieval should run | src/retrieval.py |
 | `UNITARES_ENABLE_RELATED_EXPANSION` | varies: `None (no reader fallback)` (src/retrieval.py:77); `False` (src/retrieval.py:78) | True when related-finding expansion should run | src/retrieval.py |
@@ -104,7 +104,7 @@ for someone running a server.
 | `UNITARES_IDENTITY_STRICT` | varies: `'strict'` (config/governance_config.py:1687); `IDENTITY_STRICT_MODE` (config/governance_config.py:1696) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
 | `UNITARES_INFERENCE_HOSTS_FILE` | `None (no reader fallback)` | Load the operator's inference hosts file, or the shipped defaults when none is named | src/inference_config.py |
 | `UNITARES_I_DYNAMICS` | `'linear'` | Returns the I-channel dynamics mode | governance_core/parameters.py |
-| `UNITARES_KNOWLEDGE_BACKEND` | `'auto'` | Get global knowledge graph instance (singleton) | src/knowledge_graph.py |
+| `UNITARES_KNOWLEDGE_BACKEND` | `'auto'` | Get global knowledge graph instance (singleton) | src/knowledge_graph.py, src/local_embedding_model.py |
 | `UNITARES_LEASE_ATTESTATION_AUDIENCE` | `None (no reader fallback)` | Return the exact lease-plane deployment this token may authorize. | src/lease_attestation.py |
 | `UNITARES_LEASE_ATTESTATION_ISSUER` | `None (no reader fallback)` | read by configured_issuer() | src/lease_attestation.py |
 | `UNITARES_LEASE_ATTESTATION_SIGNING_KEY` | `None (no reader fallback)` | Load the operator's 32-byte Ed25519 seed; never generate implicitly. | src/lease_attestation.py |
@@ -237,6 +237,9 @@ ordinary install does not need them.
 | `UNITARES_GOVERNED_EFFECT_BINDING_FILE_WRITE` | `None (no reader fallback)` | Default-off per-effect binding gate for file_write | src/http_routes/effects.py |
 | `UNITARES_HARNESS_ONBOARDING` | `''` | Whether a harness may ask this server for an identity: ``welcome`` or ``agent_only``; unset, ``welcome`` on loopback and ``agent_only`` beyo | src/identity/harness_onboarding.py |
 | `UNITARES_HEALTH_PROBE_INTERVAL_SECONDS` | `None (no reader fallback)` | Periodically run the deep health check and cache the result | src/background_tasks.py |
+| `UNITARES_HERMES_CLI` | `''` | Return the operator-pinned CLI path for a known adapter, if any | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_HERMES_MODEL` | `''` | Default model for hermes:host-adapter | src/mcp_handlers/support/host_adapter.py |
+| `UNITARES_HERMES_PROVIDER` | `''` | Default provider for hermes:host-adapter | src/mcp_handlers/support/host_adapter.py |
 | `UNITARES_HOST_ADAPTER_DIRECT` | `''` | read by runs_directly() | src/mcp_handlers/support/direct_runner.py |
 | `UNITARES_HTTP_CORS_ALLOW_ORIGIN` | `None (no reader fallback)` | read by _configure_middleware() | src/services/mcp_transport_service.py |
 | `UNITARES_IDENTITY_ANCHOR_RECOVERY` | `'1'` | Whether pre-mint anchor/pin recovery runs (UNITARES_IDENTITY_ANCHOR_RECOVERY) | src/mcp_handlers/identity/session.py |

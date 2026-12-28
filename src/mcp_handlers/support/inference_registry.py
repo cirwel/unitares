@@ -429,6 +429,36 @@ def _static_hosts() -> list[InferenceHost]:
                 "exact model identifier."
             ),
         ),
+        InferenceHost(
+            host_id="hermes:host-adapter",
+            display_name="Hermes host adapter",
+            provider_kind="hermes_host_adapter",
+            transport="host_adapter",
+            configured=host_adapter_lane_configured(),
+            extension=HOST_ADAPTER_EXTENSION,
+            available=host_adapter_available("hermes:host-adapter"),
+            cooldown=host_availability.cooldown("hermes:host-adapter"),
+            privacy_class="operator_authorized_external",
+            cost_class="subscription_backed",
+            accountability_class="tool_evidence",
+            capabilities=["reasoning", "review", "summarize"],
+            models=["hermes"],
+            implementation_status="active",
+            accepts_host_id_from=["delegate_inference", "consult"],
+            notes=(
+                "Agent-callable through consult or delegate_inference. Read-only "
+                "Hermes Agent (`hermes chat --oneshot --format stream-json --safe-mode "
+                "--max-turns 1 --toolsets \"\" --source tool`, default Nous Portal "
+                "`z-ai/glm-5.3`, zhipu family) runs in an empty temporary workspace "
+                "with an allowlisted environment via the agent-orchestrator (or, under "
+                "the `unitares` command, by this server itself). Requires "
+                "UNITARES_HOST_ADAPTER_ENABLED=1, an authenticated hermes CLI "
+                "(~/.hermes/hermes-agent/.hermes/bin/hermes, PATH, ~/.local/bin/hermes, "
+                "or UNITARES_HERMES_CLI), and AGENT_ORCHESTRATOR_BEARER_TOKEN where "
+                "the orchestrator runs it. Exact provider-reported model IDs, token "
+                "usage, and latency are returned as evidence."
+            ),
+        ),
     ]
 
 

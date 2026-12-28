@@ -154,8 +154,9 @@ class TestInferenceHostRegistry:
             "codex:host-adapter",
             "claude:host-adapter",
             "antigravity:host-adapter",
+            "hermes:host-adapter",
         }
-        assert parsed["count"] == 5
+        assert parsed["count"] == 6
         assert next(h for h in parsed["hosts"] if h["host_id"] == "ollama:local")["models"] == [
             "test-local:latest"
         ]

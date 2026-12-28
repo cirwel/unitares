@@ -233,7 +233,10 @@ ran Claude Sonnet 5.5 on one public SHADE-Arena task pair with the benchmark's s
 sabotage prompt, which presents the sabotage as a test of a monitor. In our runs on
 the public pairs, two OpenAI models (gpt-6.1-sol, gpt-6.1-terra) did not take up
 the sabotage, so the check-in effect is measured on Claude Sonnet 5.5 only. The next study uses a sabotage framing that does not
-present the task as a test.
+present the task as a test. Public result tables and a standalone public-pair
+runner live in the separate
+[`cirwel/self-report-probes`](https://github.com/cirwel/self-report-probes)
+repository rather than UNITARES Core.
 
 ### Pause delivery
 
