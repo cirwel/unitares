@@ -134,9 +134,48 @@ async def test_missing_session_key_fails_closed_before_redis():
 
 
 @pytest.mark.asyncio
-async def test_no_redis_fails_closed():
-    with patch("src.cache.redis_client.get_redis", AsyncMock(return_value=None)):
-        assert await _review_nudge_novel(_ctx()) is False
+async def test_redis_disabled_dedups_in_memory_with_ttl():
+    from src.mcp_handlers.updates import enrichment_helpers as eh
+
+    with (
+        patch("src.cache.redis_client.get_redis", AsyncMock(return_value=None)),
+        patch("src.cache.redis_client.is_redis_enabled", return_value=False),
+    ):
+        assert await _review_nudge_novel(_ctx(session_key="session-mem-1")) is True
+        assert await _review_nudge_novel(_ctx(session_key="session-mem-1")) is False
+        # Distinct session still gets nudged once.
+        assert await _review_nudge_novel(_ctx(session_key="session-mem-2")) is True
+        assert await _review_nudge_novel(_ctx(session_key="session-mem-2")) is False
+
+        # Once the in-memory TTL expires, the same scope can nudge again.
+        for key in list(eh._REVIEW_NUDGE_MEMORY):
+            eh._REVIEW_NUDGE_MEMORY[key] = 0.0
+        assert await _review_nudge_novel(_ctx(session_key="session-mem-1")) is True
+
+
+@pytest.mark.asyncio
+async def test_redis_enabled_outage_fails_closed():
+    """When Redis is configured/enabled but get_redis() returns None (outage or
+    open circuit breaker), stay fail-closed instead of nudging repeatedly."""
+    with (
+        patch("src.cache.redis_client.get_redis", AsyncMock(return_value=None)),
+        patch("src.cache.redis_client.is_redis_enabled", return_value=True),
+    ):
+        assert await _review_nudge_novel(_ctx(session_key="session-outage-1")) is False
+
+
+@pytest.mark.asyncio
+async def test_redis_disabled_in_memory_cache_stays_bounded(monkeypatch):
+    from src.mcp_handlers.updates import enrichment_helpers as eh
+
+    monkeypatch.setattr(eh, "_MAX_REVIEW_NUDGE_MEMORY", 3)
+    with (
+        patch("src.cache.redis_client.get_redis", AsyncMock(return_value=None)),
+        patch("src.cache.redis_client.is_redis_enabled", return_value=False),
+    ):
+        for i in range(6):
+            assert await _review_nudge_novel(_ctx(session_key=f"session-cap-{i}")) is True
+    assert len(eh._REVIEW_NUDGE_MEMORY) <= 3
 
 
 @pytest.mark.asyncio

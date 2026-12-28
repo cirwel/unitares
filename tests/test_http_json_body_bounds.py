@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src import dashboard_auth
-from src.http_routes import access, effects, findings, lease_identity, metrics_api
+from src.http_routes import access, effects, file_claims, findings, lease_identity, metrics_api
 from src.http_routes import substrate
 from src.mcp_handlers import wave3a_admin
 from src.services import http_request_parser as parser
@@ -93,6 +93,7 @@ _ROUTES = [
     (lease_identity.http_verify_lease_holder, _SMALL),
     (lease_identity.http_attest_lease_holder, _SMALL),
     (wave3a_admin._set_route, _SMALL),
+    (file_claims.http_check_file_claims, _INGEST),
     (findings.http_record_finding, _INGEST),
     (metrics_api.http_post_metric, _INGEST),
     (substrate.http_record_bridge_event, _INGEST),

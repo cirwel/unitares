@@ -470,7 +470,14 @@ def _parse_single_store_request(
     is_anonymous_writer: bool,
 ) -> _KnowledgeStoreRequest:
     """Validate the fields needed before opening the graph backend."""
-    discovery_type = _normalize_discovery_type(arguments.get("discovery_type", "note"))
+    # params_step.model_dump() materializes omitted Optional fields as None, so
+    # .get("discovery_type", "note") returns None rather than the advertised
+    # default. Treat a missing or null type as note; invalid values still fail
+    # the enum check below.
+    raw_discovery_type = arguments.get("discovery_type")
+    if raw_discovery_type is None:
+        raw_discovery_type = "note"
+    discovery_type = _normalize_discovery_type(raw_discovery_type)
     if discovery_type not in VALID_DISCOVERY_TYPES:
         raise _StoreResponseError(
             _invalid_enum_response(
@@ -1597,7 +1604,7 @@ async def handle_get_discovery_details(arguments: Dict[str, Any]) -> Sequence[Te
                 # Backend doesn't support chain traversal
                 response["response_chain"] = {
                     "error": "Response chain traversal not supported by current backend",
-                    "note": "Use AGE backend (UNITARES_KNOWLEDGE_BACKEND=age) for full graph features"
+                    "note": "Configure the PostgreSQL knowledge backend for response chain traversal"
                 }
 
         await _broadcast_knowledge_read(

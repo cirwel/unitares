@@ -369,7 +369,7 @@ class TestSyncStateRecallEnvelope:
 
 class TestProgressiveSurfaceAndUpdateBriefs:
     def test_progressive_surface_keeps_discovery_id_dropped_from_search_shared_memory(self):
-        assert len(PROGRESSIVE_MODE_TOOLS) == 13
+        assert len(PROGRESSIVE_MODE_TOOLS) == 14
         schema_resp = json.loads(
             asyncio.run(handle_describe_tool({"tool_name": "search_shared_memory", "lite": False}))[0].text
         )

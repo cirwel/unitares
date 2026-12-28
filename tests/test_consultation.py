@@ -150,6 +150,7 @@ class TestConsultSchema:
             "host_id",
             "host_ids",
             "model",
+            "project_dir",
         }
         with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
             ConsultParams(brief="help", provider="hf")
@@ -1976,8 +1977,18 @@ async def test_allow_degraded_treats_a_live_usage_limit_like_a_cooldown(monkeypa
 @pytest.mark.parametrize("host_id", tuple(co._SELECTABLE_HOST_ROUTES))
 @pytest.mark.parametrize("omit_effort", [False, True])
 async def test_pinned_host_reaches_existing_service_and_is_recorded(
-    monkeypatch, audit_sinks, host_id, omit_effort
+    monkeypatch, tmp_path, audit_sinks, host_id, omit_effort
 ):
+    from src import inference_config
+
+    all_hosts_path = tmp_path / "all-thorough-hosts.json"
+    all_hosts_path.write_text(json.dumps({"version": 1, "jobs": {"consult.thorough": {
+        "prefer": list(co._THOROUGH_HOST_ROUTES),
+    }}}))
+    all_hosts_path.chmod(0o600)
+    monkeypatch.setenv(inference_config.HOSTS_FILE_ENV, str(all_hosts_path))
+    inference_config._cache.update(key=None, result=None)
+
     route, _, _, privacy_class = co._SELECTABLE_HOST_ROUTES[host_id]
     completed = _completed(route=route, host_id=host_id, privacy_class=privacy_class)
     standard = AsyncMock(return_value=completed)

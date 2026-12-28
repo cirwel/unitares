@@ -57,6 +57,7 @@ def test_claude_backend_disables_tools_and_preserves_provenance(monkeypatch):
     assert result.cost_usd == 0.025
     shell_command = captured["args"][2]
     assert "--safe-mode" in shell_command
+    assert "--restricted" in shell_command
     assert '--tools ""' in shell_command
     assert "--no-session-persistence" in shell_command
     assert "--output-format json" in shell_command

@@ -19,7 +19,8 @@ DEP="$SB/deploy"
 STATE="$SB/state"
 REV_FILE="$STATE/com.unitares.agent-orchestrator.running-rev"
 export TEST_TRACE="$SB/trace"
-mkdir -p "$SB/ops" "$REPO/elixir/agent_orchestrator" "$REPO/elixir/unitares_sdk"
+mkdir -p "$SB/ops" "$REPO/elixir/agent_orchestrator" "$REPO/elixir/unitares_sdk" \
+  "$REPO/scripts/ops" "$REPO/src/mcp_handlers/support"
 cp "$ROOT/scripts/ops/deploy-orchestrator.sh" "$SB/ops/"
 cat > "$SB/ops/deploy-lib.sh" <<'SH'
 deploy_lib_acquire_lock() { :; }
@@ -112,6 +113,25 @@ commit elixir/unitares_sdk/sdk.ex sdk-change
 run 0 401
 [ "$rc" = 0 ] && restarted || fail 'SDK change did not restart'
 ok 'an SDK-only change restarts'
+
+commit scripts/ops/orchestrator-profiles.py generator
+run 0 401
+[ "$rc" = 0 ] && restarted || fail 'launch-profile generator change did not restart'
+commit src/mcp_handlers/support/codex_app_server_client.py client
+run 0 401
+[ "$rc" = 0 ] && restarted || fail 'launched client change did not restart'
+commit src/other.py unrelated-python
+run 0 401
+[ "$rc" = 0 ] && ! restarted || fail 'unrelated Python change restarted'
+ok 'launch-profile code restarts and unrelated Python does not'
+
+out="$(env -u UNITARES_REPO -u UNITARES_ORCHESTRATOR_DEPLOY bash "$SB/ops/deploy-orchestrator.sh" --runtime-paths)" \
+  || fail '--runtime-paths needs configuration'
+case " $out " in
+  *' elixir/agent_orchestrator '*' scripts/ops/orchestrator-profiles.py '*) ;;
+  *) fail '--runtime-paths does not list what the orchestrator runs' ;;
+esac
+ok '--runtime-paths prints the list without any configuration'
 
 echo 0123456789012345678901234567890123456789 > "$REV_FILE"
 run 0 401

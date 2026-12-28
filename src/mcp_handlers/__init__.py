@@ -112,6 +112,8 @@ from .support.model_inference import (
 )
 from .support.delegated_inference import handle_delegate_inference
 from .support.consultation import handle_consult
+# Files an agent says it is working on
+from .support.file_claim import handle_file_claim
 # Outcome Events - EISV validation infrastructure (Feb 2026)
 from .observability.outcome_events import handle_outcome_event
 # Resident Progress - sentinel push-based pulse (Phase 1)
@@ -198,12 +200,13 @@ async def dispatch_tool(name: str, arguments: Optional[Dict[str, Any]]) -> Seque
     Each step is defined in middleware.py for testability.
     """
     from .middleware import PRE_DISPATCH_STEPS, POST_VALIDATION_STEPS, POST_EXECUTION_STEPS
+    from src.services.checkin_intake_notices import with_notices
     from src.services.tool_dispatch_service import run_tool_dispatch_pipeline
 
-    return await run_tool_dispatch_pipeline(
+    return await with_notices(name, arguments, lambda: run_tool_dispatch_pipeline(
         name=name,
         arguments=arguments,
         pre_steps=PRE_DISPATCH_STEPS,
         post_steps=POST_VALIDATION_STEPS,
         post_execution_steps=POST_EXECUTION_STEPS,
-    )
+    ))

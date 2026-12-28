@@ -31,7 +31,7 @@ Nothing binds an identity or checks in for it.
 | Direct MCP | Any Streamable HTTP MCP client, with a server already running | [Config below](#direct-mcp-configuration) |
 | Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
 | REST | Scripts, CLIs, non-MCP clients | `POST /v1/tools/call` ([call shape](../manual/03-running-the-server.md#33-transports--three-ways-to-call-it)) |
-| Hosted connector | Claude.ai, ChatGPT, Perplexity over public HTTPS | [Remote and hosted connectors](REMOTE_CONNECTORS.md): tunnel or proxy, Host allowlist, Bearer or OAuth |
+| Hosted connector | Claude.ai, ChatGPT, Perplexity, Cursor's hosted agents over public HTTPS | [Remote and hosted connectors](REMOTE_CONNECTORS.md): tunnel or proxy, Host allowlist, Bearer or OAuth |
 | Gateway (`:8768`) | Weak external clients that need a reduced tool surface | Optional; not started by Compose. It forwards to `:8767` and exposes six tools: `status`, `checkin`, `search`, `note`, `query`, `help`. It cannot start a session: for a write that needs an identity, pass a `client_session_id` from `start_session` on `:8767` |
 
 ### Layers that add the lifecycle
@@ -122,12 +122,16 @@ a different name on each route:
 | Route | Tool name | Allow rule |
 |---|---|---|
 | Your own entry named `unitares` (one-command install or direct MCP) | `mcp__unitares__sync_state` | `mcp__unitares__*` |
-| Governance plugin | `mcp__plugin_unitares-governance_unitares-governance__sync_state` | `mcp__plugin_unitares-governance_unitares-governance__*` |
+| Governance plugin | `mcp__plugin_unitares-governance_unitares__sync_state` | `mcp__plugin_unitares-governance_unitares__*` |
 
 A permission rule matches one name only. If you move from your own entry to the
 plugin, rules written for the old name stop matching and Claude Code asks for
 approval on every call. Add the plugin rule to `permissions.allow` in
 `~/.claude/settings.json` and delete the old one.
+
+Plugin versions through 0.4.96 named their server `unitares-governance`, so their
+tools begin with `mcp__plugin_unitares-governance_unitares-governance__`. After
+updating, change that prefix in your existing rules and keep each rule's scope.
 
 A `*` rule approves every tool on the server in every project, including the
 ones that write. For narrower access, name tools one at a time or put the rule

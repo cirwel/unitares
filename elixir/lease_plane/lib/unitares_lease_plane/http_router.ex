@@ -301,6 +301,15 @@ defmodule UnitaresLeasePlane.HTTPRouter do
           reason: "transient lease-plane error; nothing was committed"
         })
 
+      {:error, :spawn_profile_not_allowed} ->
+        json(conn, 422, %{
+          ok: false,
+          error: "spawn_profile_not_allowed",
+          reason:
+            "the launch profile is not listed in " <>
+              "UNITARES_GOVERNED_EFFECT_SPAWN_PROFILES; nothing was spawned"
+        })
+
       {:error, :path_outside_allowed_roots} ->
         json(conn, 422, %{
           ok: false,
@@ -731,6 +740,28 @@ defmodule UnitaresLeasePlane.HTTPRouter do
       end
     else
       json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is off"})
+    end
+  end
+
+  # ---------- /v1/checkin-intake/notice ----------
+  # Records that the Python server received a check-in, or what came of
+  # one. Nothing is delivered. Off unless UNITARES_CHECKIN_INTAKE=observe.
+  post "/v1/checkin-intake/notice" do
+    alias UnitaresLeasePlane.CheckinIntake
+
+    if CheckinIntake.observing?() do
+      case CheckinIntake.notice(conn.body_params) do
+        :ok ->
+          json(conn, 202, %{ok: true})
+
+        {:error, {:invalid, detail}} ->
+          json(conn, 422, %{ok: false, error: "schema_invalid", detail: detail})
+
+        {:error, reason} when reason in [:full, :fenced, :not_running, :unavailable] ->
+          json(conn, 503, %{ok: false, error: "intake_" <> Atom.to_string(reason)})
+      end
+    else
+      json(conn, 404, %{ok: false, error: "not_found", reason: "checkin intake is not observing"})
     end
   end
 
@@ -1680,6 +1711,12 @@ defmodule UnitaresLeasePlane.HTTPRouter do
 
       not (is_binary(to_holder_agent_uuid) and byte_size(to_holder_agent_uuid) > 0) ->
         {:error, "to_holder_agent_uuid required"}
+
+      not valid_uuid?(lease_id) ->
+        {:error, "lease_id must be a valid UUID"}
+
+      not valid_uuid?(to_holder_agent_uuid) ->
+        {:error, "to_holder_agent_uuid must be a valid UUID"}
 
       is_nil(to_holder_issuer) and not IdentityBinding.single_or_no_trusted_issuer?() ->
         {:error, "to_holder_issuer required when multiple trusted issuers are configured"}
