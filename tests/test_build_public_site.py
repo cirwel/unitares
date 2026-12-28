@@ -77,6 +77,83 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     assert "docs/public-site/index.md" in landing
 
 
+def test_decision_case_study_is_linked_and_renders_the_comparison(tmp_path):
+    from xml.etree import ElementTree
+
+    build(tmp_path, None)
+    landing = (tmp_path / "index.html").read_text(encoding="utf-8")
+    study = (tmp_path / "decision-retrieval.html").read_text(encoding="utf-8")
+    assert 'href="decision-retrieval.html"' in landing.split("<main", 1)[1]
+    assert 'href="decision-retrieval.html" class="active">Case study</a>' in study
+    assert "docs/public-site/decision-retrieval.md" in study
+
+    # Each block corresponds to a question in the expandable list, in order.
+    def figure(name):
+        start = study.index(f'<figure class="{name}">')
+        end = study.index("</figure>", start) + len("</figure>")
+        return ElementTree.fromstring(study[start:end])
+
+    chart = figure("retrieval")
+    handoffs, shared = chart.findall("div/section")
+    for section in (handoffs, shared):
+        assert len(section.findall("details/ol/li")) == 5
+    for row, (label, supported) in zip(
+        chart.findall("div/section/div"),
+        [
+            ("Handoff alone", [3]),
+            ("Handoff + UNITARES", [1, 2, 3, 4, 5]),
+            ("T3 conversation search", [1, 2, 3, 4]),
+            ("UNITARES search", [1, 2, 3, 4, 5]),
+        ],
+        strict=True,
+    ):
+        assert row.text.strip() == label
+        assert "".join(row.find("strong").itertext()) == f"{len(supported)}/5"
+        blocks = row.findall("span[@aria-hidden='true']/i")
+        assert len(blocks) == 5
+        assert [
+            i for i, block in enumerate(blocks, 1) if block.get("class") == "hit"
+        ] == supported
+    assert "Reviewer model" in handoffs.findall("details/ol/li")[2].findtext("strong")
+    assert "unknown" in shared.findall("details/ol/li")[4].findtext("strong")
+    trace = figure("retrieval-trace").findall("ol/li/b")
+    assert [point.text for point in trace] == ["122", "126", "128"]
+    assert "last available read" in trace[0].tail
+    assert "proposes a feature freeze" in trace[1].tail
+    assert "keep Discord as a fallback" in trace[2].tail
+
+    assert 'href="#searching-across-sessions"' in study
+    assert 'id="searching-across-sessions"' in study
+    live = figure("retrieval retrieval-live")
+    assert "Claude on the left and Gemini on the right" in live.findtext("figcaption/span")
+    split, available = live.findall("div/section")
+    totals = {"T3 alone": 0, "T3 + optional UNITARES": 0}
+    # Two models per topic, always Claude then Gemini. Check the specific
+    # misses as well as the totals so a swapped topic cannot silently pass.
+    for panel, topics, scores in (
+        (split, ["Accounts", "Portal", "Timeouts"], ["000000", "111011"]),
+        (available, ["Remote", "Migration", "Fallback"], ["111011", "111011"]),
+    ):
+        assert [s.text for s in panel.findall("div[@class='retrieval-topics']/span")] == topics
+        assert [s.text.rstrip(".") for s in panel.findall("details/p/strong")] == topics
+        for row, label, expected in zip(panel.findall("div[strong]"), totals, scores, strict=True):
+            assert row.text.strip() == label
+            pairs = row.findall("span[@aria-hidden='true']/span")
+            assert [len(pair.findall("i")) for pair in pairs] == [2, 2, 2]
+            blocks = "".join("1" if block.get("class") == "hit" else "0" for pair in pairs for block in pair)
+            assert blocks == expected
+            assert "".join(row.find("strong").itertext()) == f"{expected.count('1')}/6"
+            totals[label] += blocks.count("1")
+
+    prose = " ".join(study.split())
+    assert f"<strong>{totals['T3 + optional UNITARES']} complete answers out of 12</strong>" in prose
+    assert f"compared with <strong>{totals['T3 alone']} out of 12</strong>" in prose
+
+    assert 'id="study-limits"' in study
+    assert "t3-thread://" not in study
+    assert "/Users/" not in study
+
+
 def test_build_renders_readonly_demo_from_journey_fixture(tmp_path):
     import html
     import json
@@ -325,7 +402,7 @@ def test_build_generates_viewer_from_glossary_markdown(tmp_path):
     # Viewer and generated pages share the CIRWEL house register (light cream +
     # oxblood, dark bistre + verdigris) and the shared cirwel-impression toggle,
     # rather than the retired GitHub-dark blue palette.
-    for page_name in ("index.html", "demo.html", "glossary.html", "glossary-viewer.html"):
+    for page_name in ("index.html", "demo.html", "decision-retrieval.html", "glossary.html", "glossary-viewer.html"):
         html_doc = (tmp_path / page_name).read_text(encoding="utf-8")
         assert "245 241 232" in html_doc, page_name
         assert "122 31 31" in html_doc, page_name
@@ -404,7 +481,8 @@ def test_every_internal_link_and_image_resolves(tmp_path):
         pages[path.name] = Page()
         pages[path.name].feed(text)
     assert set(pages) == {
-        "index.html", "demo.html", "glossary.html", "glossary-viewer.html", "drift-audit.html",
+        "index.html", "demo.html", "decision-retrieval.html",
+        "glossary.html", "glossary-viewer.html", "drift-audit.html",
     }
     for name, page in pages.items():
         # The brand goes to this site's own front page, not off-site.

@@ -792,13 +792,20 @@ async def handle_process_agent_update(arguments: Dict[str, Any]) -> Sequence[Tex
 
     ctx = UpdateContext(arguments=arguments, mcp_server=mcp_server)
 
+    from src.services.checkin_intake_notices import note_handler_reached
+
+    note_handler_reached(ctx)
+
     try:
         result = await run_process_update_workflow(ctx, serializer=success_response)
         # Keep the ephemeral-agent presence lease fresh on the check-in path so
         # the archival liveness gate can distinguish a live ephemeral agent from
         # an exited one. Residents + raw-MCP agents bypass onboard, so liveness
         # belongs here. Fire-and-forget; never affects the check-in result.
-        _schedule_agent_presence_heartbeat(ctx)
+        # Not for a lookup, well formed or not: it may be made for an agent that
+        # has exited.
+        if arguments.get("receipt_only") is None or arguments["receipt_only"] is False:
+            _schedule_agent_presence_heartbeat(ctx)
         return result
     except PermissionError as e:
         return [error_response(

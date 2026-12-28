@@ -30,6 +30,12 @@ Codex:
 codex mcp add unitares -- uvx unitares
 ```
 
+Hermes Agent (lifecycle plugin via [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter)):
+
+```bash
+hermes plugins install cirwel/unitares-host-adapter
+```
+
 The first start downloads about 100 MB and creates the database, so on a slow connection type `uvx unitares` in a terminal once before connecting an agent. The first agent starts the server and later ones share it, so what one agent saves, the next can find. Typed in a terminal, `uvx unitares` also prints the address of the dashboard. `uvx unitares status` shows where your data and settings are, and `uvx unitares stop` stops the server and keeps your data.
 
 - [Documentation and source](https://github.com/cirwel/unitares)
@@ -37,3 +43,5 @@ The first start downloads about 100 MB and creates the database, so on a slow co
 - [What is and is not shown to work](https://github.com/cirwel/unitares/blob/master/docs/EVIDENCE_AND_LIMITS.md)
 
 An early project by an independent researcher, under the Apache License 2.0.
+
+<!-- mcp-name: io.github.cirwel/unitares -->

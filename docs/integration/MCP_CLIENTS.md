@@ -31,7 +31,7 @@ Nothing binds an identity or checks in for it.
 | Direct MCP | Any Streamable HTTP MCP client, with a server already running | [Config below](#direct-mcp-configuration) |
 | Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
 | REST | Scripts, CLIs, non-MCP clients | `POST /v1/tools/call` ([call shape](../manual/03-running-the-server.md#33-transports--three-ways-to-call-it)) |
-| Hosted connector | Claude.ai, ChatGPT, Perplexity over public HTTPS | [Remote and hosted connectors](REMOTE_CONNECTORS.md): tunnel or proxy, Host allowlist, Bearer or OAuth |
+| Hosted connector | Claude.ai, ChatGPT, Perplexity, Cursor's hosted agents over public HTTPS | [Remote and hosted connectors](REMOTE_CONNECTORS.md): tunnel or proxy, Host allowlist, Bearer or OAuth |
 | Gateway (`:8768`) | Weak external clients that need a reduced tool surface | Optional; not started by Compose. It forwards to `:8767` and exposes six tools: `status`, `checkin`, `search`, `note`, `query`, `help`. It cannot start a session: for a write that needs an identity, pass a `client_session_id` from `start_session` on `:8767` |
 
 ### Layers that add the lifecycle

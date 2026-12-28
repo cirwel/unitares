@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 
@@ -37,6 +38,7 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
         "agy mcp add unitares -- uvx unitares",
         "claude mcp add --scope user unitares -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
+        "hermes plugins install cirwel/unitares-host-adapter",
     ]
     pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
     assert pypi_blocks == blocks
@@ -95,3 +97,9 @@ def test_readme_offers_a_no_install_path_and_complements_git_and_handoffs() -> N
     assert README.index(demo) < README.index("## Install")
     assert "Do not install UNITARES" not in README
     assert "works alongside Git, issue trackers, handoff notes" in README
+
+
+def test_pypi_readme_carries_mcp_registry_ownership_marker() -> None:
+    """Keep the PyPI ownership marker pinned to server.json's name for registry package validation."""
+    server_name = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))["name"]
+    assert f"<!-- mcp-name: {server_name} -->" in PYPI_README

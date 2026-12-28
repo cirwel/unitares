@@ -91,6 +91,7 @@ def test_federation_contract_names_live_negotiation_and_lifecycle_envelope():
     contract = build_interface_contract()
     federation = contract["federation"]
 
+    assert contract["schema"] == "unitares.interface-contract.v1"
     assert contract["version"] == INTERFACE_CONTRACT_VERSION
     assert federation["negotiation"] == {
         "tool": "list_tools",
@@ -294,3 +295,21 @@ def test_complete_catalog_preserves_every_registered_capability(first_party_tool
     from src.mcp_handlers.tool_stability import AGENT_WORKFLOW_ALIASES
     names = {tool.name for tool in get_public_tool_definitions()}
     assert names == set(get_tool_registry()) | set(AGENT_WORKFLOW_ALIASES)
+
+
+def test_typed_refusals_take_precedence_over_success_across_transports():
+    from src.identity.harness_onboarding import harness_onboarding_declined_payload
+    from src.mcp_handlers.identity_bootstrap import strict_identity_refusal_payload
+
+    lifecycle = get_interface_contract_summary()["federation"]["lifecycle"]
+    refusal = lifecycle["refusal_envelope"]
+    assert refusal["takes_precedence_over"] == "success"
+    assert refusal["retry_with_mint"] is False
+    assert refusal["constants"] == {"refused": True}
+    for payload in (
+        strict_identity_refusal_payload("record_result"),
+        harness_onboarding_declined_payload("start_session"),
+    ):
+        for result in (payload, dict(payload, success=True)):
+            assert set(refusal["required"]) <= result.keys()
+            assert refusal["constants"].items() <= result.items()

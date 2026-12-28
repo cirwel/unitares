@@ -2174,12 +2174,21 @@ async def _apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, 
         invoked = getattr(ctx, "original_name", None)
         if not invoked or not is_experience_alias(invoked):
             return result
+        # The review alias can carry an explicit router action. A read
+        # is a session result, never an acknowledgement of a new review.
+        if invoked == "request_review" and arguments.get("action") in ("list", "get"):
+            return result
 
         if not (isinstance(result, (list, tuple)) and result and hasattr(result[0], "text")):
             return result
         payload = json.loads(result[0].text)
         if not isinstance(payload, dict):
             return result
+        # A receipt_only answer is already small, and its assessment status is
+        # what was asked for. The envelope would drop that status, and would
+        # tell a caller whose check-in was not found to keep its receipt.
+        if name == "process_agent_update" and payload.get("receipt_only") is True:
+            return _refusal_with_friendly_tool(payload, invoked, result)
         checkpoint_error = (
             name == "process_agent_update"
             and "checkpoint" in _harvest_payload(payload)

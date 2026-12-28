@@ -328,6 +328,7 @@ def test_invoke_claude_is_safe_and_model_is_env_quoted(monkeypatch):
     assert spawn_spec["env"]["HA_CLI"] == "/usr/bin/claude"
     shell_command = spawn_spec["args"][1]
     assert "--safe-mode" in shell_command
+    assert "--restricted" in shell_command
     assert '--tools ""' in shell_command
     assert "--no-session-persistence" in shell_command
     assert "--output-format json" in shell_command
@@ -1182,7 +1183,7 @@ def test_host_profiles_match_the_generator():
     document = generator.build_profiles(
         repo_root="/opt/unitares", python="/usr/bin/python3", user="op",
         claude_cli="/usr/bin/claude", codex_cli="/usr/bin/codex",
-        antigravity_cli="/usr/bin/agy")
+        antigravity_cli="/usr/bin/agy", hermes_cli="/usr/bin/hermes")
 
     for host_id, name in ha._HOST_PROFILES.items():
         declared = document["profiles"][name]["vars"]
@@ -1332,3 +1333,29 @@ def test_claude_reporting_status_and_model_substitution_classification():
         model_used=None,
         models_used=[],
     ) == ("unobservable", None)
+
+
+@pytest.mark.parametrize("model", ["", "claude-opus-5-5"])
+def test_claude_shell_command_runs_confined_in_a_fresh_empty_directory(tmp_path, model):
+    import os
+    import subprocess
+
+    from src.mcp_handlers.support.host_adapter import claude_shell_command
+
+    cli = tmp_path / "claude"
+    cli.write_text('#!/bin/sh\npwd\nls -A | wc -l\nprintf "%s\\n" "$@"\nexit 7\n')
+    cli.chmod(0o755)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    proc = subprocess.run(
+        ["/bin/sh", "-c", claude_shell_command("XX")], cwd=tmp_path, capture_output=True, text=True,
+        env={"PATH": os.environ["PATH"], "TMPDIR": str(scratch), "XX_CLI": str(cli),
+             "XX_PROMPT": 'a "$HOME" b', "XX_MODEL": model},
+    )
+    where, entries, *argv = proc.stdout.splitlines()
+    assert proc.returncode == 7
+    assert os.path.realpath(where).startswith(os.path.realpath(scratch) + os.sep)
+    assert int(entries) == 0 and list(scratch.iterdir()) == []
+    assert argv[:4] == ["--safe-mode", "--restricted", "-p", 'a "$HOME" b']
+    assert argv[4:6] == ["--tools", ""]
+    assert argv[-2:] == (["--model", model] if model else ["--output-format", "json"])

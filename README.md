@@ -34,7 +34,7 @@ UNITARES is a server you run yourself. Your agents write to it and read from it,
 - **File claims.** The [plugin](#connect-your-agent) for Claude Code, Codex and Antigravity blocks an edit to a file that another cooperating session has claimed.
 - **Reviews that last.** Objections and open conditions stay attached to the work across restarts.
 - **Second opinions.** Before committing to a plan, an agent can [ask a different model](#ask-another-model) what is wrong with it.
-- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them. What an agent says about its own result is kept as a claim; only a result the server observed itself, or one that arrived from outside the agent, is treated as evidence.
+- **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them.
 
 A new session can look up what earlier ones found, what is still open, and how things turned out. UNITARES speaks MCP, the standard way AI tools connect to outside services, and plain HTTP.
 
@@ -42,6 +42,16 @@ A new session can look up what earlier ones found, what is still open, and how t
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-preview-dark.png">
   <img src="docs/assets/dashboard-preview-light.png" alt="The UNITARES dashboard listing findings from several agents, each marked open or resolved, with who found it and when (made-up example data)">
 </picture>
+
+## Reports are graded, not trusted
+
+An agent can say its work succeeded and be wrong. UNITARES keeps what an agent says apart from what was checked.
+
+- **A claim stays a claim.** When an agent reports its own result, the record says so and gives it little weight, even with references attached. The higher grades are for results the server observed itself, or that arrived from outside the agent. An agent cannot give itself one.
+- **Writing takes an identity.** By default, the server refuses a write it cannot tie to a registered agent, so nothing goes on record without an author.
+- **Self-rated drift is not scored.** An agent can report how far it thinks it has drifted. The number is noted, but it does not enter the agent's score.
+
+[Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) says what this does and does not protect against.
 
 ## Ask another model
 
@@ -83,9 +93,15 @@ Codex:
 codex mcp add unitares -- uvx unitares
 ```
 
+Hermes Agent (lifecycle plugin):
+
+```bash
+hermes plugins install cirwel/unitares-host-adapter
+```
+
 The first start downloads about 100 MB and creates the database, and an agent may stop waiting for it (Claude Code does after 30 seconds), so on a slow connection type `uvx unitares` in a terminal once first. It then downloads a small search model, about 91 MB, in the background ([how to turn it off](docs/manual/02-install.md)). The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
-Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
+Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Antigravity pairs `agy mcp add` above with the plugin's hook installer; Hermes Agent uses `hermes plugins install cirwel/unitares-host-adapter` (plus optional direct MCP config in `~/.hermes/config.yaml`). Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
 
 The [install guide](docs/manual/02-install.md) covers settings, updates, removing it, and running it on a server that other machines connect to.
 
@@ -94,7 +110,7 @@ The [install guide](docs/manual/02-install.md) covers settings, updates, removin
 | You use | Start here |
 |---|---|
 | Claude Code, Codex, Antigravity, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds advisory per-file edit leases for Claude Code, Codex, and Antigravity |
-| Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) |
+| Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) (`hermes plugins install cirwel/unitares-host-adapter`) |
 | Any other MCP client | [MCP setup](docs/integration/MCP_CLIENTS.md) |
 | Your own Python agent | [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) |
 

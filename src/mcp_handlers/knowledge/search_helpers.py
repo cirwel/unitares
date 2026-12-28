@@ -554,14 +554,18 @@ def how_to_enable_semantic() -> str:
     """The setting that gives this install a backend with semantic search."""
     if os.getenv("UNITARES_EMBEDDED_DATABASE", "") == "1":
         return "set search_by_meaning = true in settings.toml and restart"
-    return "set UNITARES_KNOWLEDGE_BACKEND=age"
+    return "set UNITARES_EMBEDDING_RUNTIME=numpy (or configure a pgvector embedding model)"
 
 
 def _validate_search_backend(state: _KnowledgeSearchState) -> tuple[bool, bool]:
     """Validate a forced mode and return semantic/FTS capability flags."""
     request = state.request
     graph = state.graph
-    has_semantic = hasattr(graph, "semantic_search")
+    supports_semantic_fn = getattr(type(graph), "supports_semantic_search", None)
+    if callable(supports_semantic_fn):
+        has_semantic = bool(supports_semantic_fn(graph))
+    else:
+        has_semantic = hasattr(graph, "semantic_search")
     has_fts = hasattr(graph, "full_text_search")
     backend_label = graph.__class__.__name__
 

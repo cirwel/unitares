@@ -43,8 +43,11 @@ callable.
 - `identity(client_session_id=...)` — confirm runtime identity and continuity
   resolution; never call with no arguments, and pass `continuity_token` for
   proof-owned UUID rebinds.
-- `health_check()` — operator-facing server health check; discover and invoke
-  through `use_tool` under progressive advertisement.
+- `health_check()` returns a cached summary on MCP. Pass your `client_session_id`
+  for component checks and `lite=false` for full detail. Invoke through
+  `use_tool` under progressive advertisement. Process details from
+  `admin(action="server_info")` and the `detect_stuck_agents` sweep also
+  require diagnostic access. Automatic recovery requires an operator token.
 - `search_shared_memory(query=...)` — search existing knowledge before creating
   new entries.
 - `store_finding(...)` — store a durable discovery, root cause, or correction.
@@ -71,8 +74,9 @@ callable.
   (`list_inference_hosts`): `effort="standard"` queries a local host, while
   `effort="thorough"` or `host_ids=[...]` (2–3 hosts in parallel) requires
   `privacy="cloud_allowed"` and the opt-in CLI host-adapter extension. Cap at
-  one consult per design decision. A host is given only the brief, never your files
-  or repository: paste the diff, text and source excerpts in. A failure with
+  one consult per design decision. A host is given only the brief: paste the diff,
+  text and source excerpts in. With `project_dir` the Claude and Codex hosts can
+  also read one project the operator listed, but not its git history. A failure with
   `failure.upstream.hint` means the host ran but gave no usable answer, which is
   usually the brief, not an outage; follow `recovery.action`.
 - `dialectic()` — structured review router (`get`, `list`, `quick`, `request`,
@@ -81,8 +85,12 @@ callable.
   authority and needs no reviewer slot. `reconcile_effect` is operator-only
   recovery for a durable terminal effect (inspect first, apply only untouched
   pending work, never replay an applying or unknown-partial effect
-  automatically). Advertised in the complete catalog because `request_review`
-  pins `action="request"`.
+  automatically). `request_review` defaults to `action="request"` and also
+  preserves explicit `list` and `get` reads. Its advertised schema covers
+  opening a review. For reads from a schema-driven client, use
+  `use_tool(tool_name="dialectic", arguments={"action":"list"})` or supply
+  `{"action":"get","session_id":"…"}`. Leave `check_timeout` off for a
+  read-only `get`. Use the router for all other actions.
 - `export()` — export session history.
 
 ## Specialized Tools
