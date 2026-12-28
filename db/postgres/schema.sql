@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS core.identities (
     disabled_at         TIMESTAMPTZ NULL,
     last_activity_at    TIMESTAMPTZ NULL,
 
-    -- Lineage (shortcut; full lineage in AGE graph)
+    -- Lineage (canonical; traversed via recursive CTE in lineage_reachability.py)
     parent_agent_id     TEXT NULL REFERENCES core.agents(id),
     spawn_reason        TEXT NULL,
 
