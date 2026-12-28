@@ -31,12 +31,27 @@ BEGIN
             )
         $ddl$;
 
-        EXECUTE $ddl$
-            CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_bge_m3_hnsw
-                ON core.discovery_embeddings_bge_m3
-                USING hnsw (embedding vector_cosine_ops)
-                WITH (m = 16, ef_construction = 64)
-        $ddl$;
+        IF EXISTS (
+            SELECT 1
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_type t ON t.oid = a.atttypid
+            WHERE n.nspname = 'core'
+              AND c.relname = 'discovery_embeddings_bge_m3'
+              AND a.attname = 'embedding'
+              AND NOT a.attisdropped
+              AND t.typname = 'vector'
+        ) THEN
+            EXECUTE $ddl$
+                CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_bge_m3_hnsw
+                    ON core.discovery_embeddings_bge_m3
+                    USING hnsw (embedding vector_cosine_ops)
+                    WITH (m = 16, ef_construction = 64)
+            $ddl$;
+        ELSE
+            RAISE NOTICE 'Skipping vector cosine index on core.discovery_embeddings_bge_m3: existing embedding column is not pgvector (table predates pgvector).';
+        END IF;
 
         IF EXISTS (
             SELECT 1 FROM pg_proc p

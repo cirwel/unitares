@@ -37,12 +37,27 @@ BEGIN
             )
         $ddl$;
 
-        EXECUTE $ddl$
-            CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_hnsw
-                ON core.discovery_embeddings
-                USING hnsw (embedding vector_cosine_ops)
-                WITH (m = 16, ef_construction = 64)
-        $ddl$;
+        IF EXISTS (
+            SELECT 1
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_type t ON t.oid = a.atttypid
+            WHERE n.nspname = 'core'
+              AND c.relname = 'discovery_embeddings'
+              AND a.attname = 'embedding'
+              AND NOT a.attisdropped
+              AND t.typname = 'vector'
+        ) THEN
+            EXECUTE $ddl$
+                CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_hnsw
+                    ON core.discovery_embeddings
+                    USING hnsw (embedding vector_cosine_ops)
+                    WITH (m = 16, ef_construction = 64)
+            $ddl$;
+        ELSE
+            RAISE NOTICE 'Skipping vector cosine index on core.discovery_embeddings: existing embedding column is not pgvector (table predates pgvector).';
+        END IF;
     ELSE
         CREATE TABLE IF NOT EXISTS core.discovery_embeddings (
             discovery_id        TEXT PRIMARY KEY,
@@ -74,12 +89,24 @@ BEGIN
 END $$;
 
 -- =============================================================================
--- HELPER FUNCTIONS (pgvector functions created only when vector exists)
+-- HELPER FUNCTIONS (pgvector functions created only when vector column exists)
 -- =============================================================================
 
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')
+       AND EXISTS (
+           SELECT 1
+           FROM pg_attribute a
+           JOIN pg_class c ON c.oid = a.attrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_type t ON t.oid = a.atttypid
+           WHERE n.nspname = 'core'
+             AND c.relname = 'discovery_embeddings'
+             AND a.attname = 'embedding'
+             AND NOT a.attisdropped
+             AND t.typname = 'vector'
+       ) THEN
         -- Semantic search function
         -- Returns discovery_ids with similarity scores, ordered by similarity desc
         EXECUTE $fn$

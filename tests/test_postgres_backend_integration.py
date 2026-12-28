@@ -1379,3 +1379,236 @@ class TestVerifyApiKey:
     async def test_verify_key_nonexistent_agent(self, backend):
         result = await backend.verify_api_key("nonexistent", "any_key")
         assert result is False
+
+
+# ============================================================================
+# Optional pgvector Schema Reapplication Idempotency
+# ============================================================================
+
+
+class TestEmbeddingsSchemaIdempotency:
+
+    @staticmethod
+    def _extract_schema_embeddings_block(sql: str) -> str:
+        """Extract the verbatim `DO $$ ... END $$;` block creating
+        `core.discovery_embeddings` from `db/postgres/schema.sql`."""
+        import re
+
+        m = re.search(
+            r"DO \$\$\s*BEGIN\s*IF EXISTS \(SELECT 1 FROM pg_extension WHERE extname = 'vector'\).*?END \$\$;",
+            sql,
+            re.DOTALL,
+        )
+        assert m is not None, "Could not locate core.discovery_embeddings DO block in schema.sql"
+        return m.group(0)
+
+    def test_hnsw_index_creation_guarded_by_column_type_in_all_embedding_schemas(self):
+        """All three schema files that declare HNSW indexes must verify the
+        existing `embedding` column has pg_type.typname = 'vector' first so
+        installing pgvector later never breaks schema reapplication."""
+        for rel in (
+            "db/postgres/schema.sql",
+            "db/postgres/embeddings_schema.sql",
+            "db/postgres/embeddings_bge_m3_schema.sql",
+        ):
+            sql = (project_root / rel).read_text(encoding="utf-8")
+            assert "USING hnsw" in sql, rel
+            assert "t.typname = 'vector'" in sql, rel
+            assert "RAISE NOTICE 'Skipping vector cosine index" in sql, rel
+            assert sql.index("t.typname = 'vector'") < sql.index("USING hnsw"), rel
+
+    @pytest.mark.asyncio
+    async def test_reapply_embedding_schemas_with_pgvector_over_existing_real_array_tables(self, backend):
+        """Installing pgvector after tables were created with real[] columns
+        must allow reapplying schema.sql's embeddings block, embeddings_schema.sql,
+        and embeddings_bge_m3_schema.sql without failing on vector_cosine_ops."""
+        conn = await asyncpg.connect(TEST_DB_URL, timeout=5)
+        notices: list[str] = []
+
+        def _on_log(_conn, message):
+            notices.append(str(message))
+
+        conn.add_log_listener(_on_log)
+        try:
+            has_avail = await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')"
+            )
+            if not has_avail:
+                pytest.skip("pgvector extension not available on local PostgreSQL")
+
+            tr = conn.transaction()
+            await tr.start()
+            try:
+                await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                await conn.execute("DROP TABLE IF EXISTS core.discovery_embeddings CASCADE")
+                await conn.execute("DROP TABLE IF EXISTS core.discovery_embeddings_bge_m3 CASCADE")
+                await conn.execute(
+                    """
+                    CREATE TABLE core.discovery_embeddings (
+                        discovery_id TEXT PRIMARY KEY,
+                        embedding real[] NOT NULL,
+                        model_name TEXT NOT NULL DEFAULT 'all-MiniLM-L6-v2',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """
+                )
+                await conn.execute(
+                    """
+                    CREATE TABLE core.discovery_embeddings_bge_m3 (
+                        discovery_id TEXT PRIMARY KEY,
+                        embedding real[] NOT NULL,
+                        model_name TEXT NOT NULL DEFAULT 'BAAI/bge-m3',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """
+                )
+
+                schema_block = self._extract_schema_embeddings_block(
+                    (project_root / "db/postgres/schema.sql").read_text(encoding="utf-8")
+                )
+                await conn.execute(schema_block)
+                await conn.execute(
+                    (project_root / "db/postgres/embeddings_schema.sql").read_text(encoding="utf-8")
+                )
+                await conn.execute(
+                    (project_root / "db/postgres/embeddings_bge_m3_schema.sql").read_text(encoding="utf-8")
+                )
+
+                for tbl in ("discovery_embeddings", "discovery_embeddings_bge_m3"):
+                    typname = await conn.fetchval(
+                        """
+                        SELECT t.typname
+                        FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        JOIN pg_type t ON t.oid = a.atttypid
+                        WHERE n.nspname = 'core' AND c.relname = $1
+                          AND a.attname = 'embedding' AND NOT a.attisdropped
+                        """,
+                        tbl,
+                    )
+                    assert typname == "_float4", f"{tbl} column changed unexpectedly: {typname}"
+
+                hnsw_indexes = await conn.fetch(
+                    """
+                    SELECT indexname FROM pg_indexes
+                    WHERE schemaname = 'core'
+                      AND indexname IN (
+                          'idx_discovery_embeddings_cosine',
+                          'idx_discovery_embeddings_hnsw',
+                          'idx_discovery_embeddings_bge_m3_hnsw'
+                      )
+                    """
+                )
+                assert hnsw_indexes == []
+                joined_notices = "\n".join(notices)
+                assert "Skipping vector cosine index on core.discovery_embeddings:" in joined_notices
+                assert "Skipping vector cosine index on core.discovery_embeddings_bge_m3:" in joined_notices
+            finally:
+                await tr.rollback()
+        finally:
+            conn.remove_log_listener(_on_log)
+            await conn.close()
+
+    @pytest.mark.asyncio
+    async def test_fresh_embedding_schemas_with_pgvector_create_vector_columns_and_hnsw_indexes(self, backend):
+        """Fresh schema application with pgvector installed creates vector
+        columns and HNSW indexes across all three SQL scripts."""
+        conn = await asyncpg.connect(TEST_DB_URL, timeout=5)
+        try:
+            has_avail = await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')"
+            )
+            if not has_avail:
+                pytest.skip("pgvector extension not available on local PostgreSQL")
+
+            tr = conn.transaction()
+            await tr.start()
+            try:
+                await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                await conn.execute("DROP TABLE IF EXISTS core.discovery_embeddings CASCADE")
+                await conn.execute("DROP TABLE IF EXISTS core.discovery_embeddings_bge_m3 CASCADE")
+
+                schema_block = self._extract_schema_embeddings_block(
+                    (project_root / "db/postgres/schema.sql").read_text(encoding="utf-8")
+                )
+                await conn.execute(schema_block)
+                await conn.execute(
+                    (project_root / "db/postgres/embeddings_schema.sql").read_text(encoding="utf-8")
+                )
+                await conn.execute(
+                    (project_root / "db/postgres/embeddings_bge_m3_schema.sql").read_text(encoding="utf-8")
+                )
+
+                for tbl in ("discovery_embeddings", "discovery_embeddings_bge_m3"):
+                    typname = await conn.fetchval(
+                        """
+                        SELECT t.typname
+                        FROM pg_attribute a
+                        JOIN pg_class c ON c.oid = a.attrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        JOIN pg_type t ON t.oid = a.atttypid
+                        WHERE n.nspname = 'core' AND c.relname = $1
+                          AND a.attname = 'embedding' AND NOT a.attisdropped
+                        """,
+                        tbl,
+                    )
+                    assert typname == "vector", f"{tbl} expected vector, got {typname}"
+
+                hnsw_indexes = {
+                    r["indexname"]
+                    for r in await conn.fetch(
+                        """
+                        SELECT indexname FROM pg_indexes
+                        WHERE schemaname = 'core'
+                          AND indexname IN (
+                              'idx_discovery_embeddings_cosine',
+                              'idx_discovery_embeddings_hnsw',
+                              'idx_discovery_embeddings_bge_m3_hnsw'
+                          )
+                        """
+                    )
+                }
+                assert hnsw_indexes == {
+                    "idx_discovery_embeddings_cosine",
+                    "idx_discovery_embeddings_hnsw",
+                    "idx_discovery_embeddings_bge_m3_hnsw",
+                }
+            finally:
+                await tr.rollback()
+        finally:
+            await conn.close()
+
+    @pytest.mark.asyncio
+    async def test_bundled_schema_sql_embeddings_block_executes_cleanly_in_postgres(self, backend):
+        """local_install._bundled_sql(schema.sql) must remain valid PL/pgSQL
+        after stripping HNSW indexes and substituting vector(384) -> real[]."""
+        from src import local_install
+
+        bundled = local_install._bundled_sql(project_root / "db/postgres/schema.sql")
+        block = self._extract_schema_embeddings_block(bundled)
+        conn = await asyncpg.connect(TEST_DB_URL, timeout=5)
+        try:
+            tr = conn.transaction()
+            await tr.start()
+            try:
+                await conn.execute("DROP TABLE IF EXISTS core.discovery_embeddings CASCADE")
+                await conn.execute(block)
+                typname = await conn.fetchval(
+                    """
+                    SELECT t.typname
+                    FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    JOIN pg_type t ON t.oid = a.atttypid
+                    WHERE n.nspname = 'core' AND c.relname = 'discovery_embeddings'
+                      AND a.attname = 'embedding' AND NOT a.attisdropped
+                    """
+                )
+                assert typname == "_float4"
+            finally:
+                await tr.rollback()
+        finally:
+            await conn.close()

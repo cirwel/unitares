@@ -349,10 +349,27 @@ BEGIN
             updated_at          TIMESTAMPTZ DEFAULT NOW()
         );
 
-        -- HNSW index for fast cosine similarity search
-        CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_cosine
-            ON core.discovery_embeddings
-            USING hnsw (embedding vector_cosine_ops);
+        -- HNSW index for fast cosine similarity search (only when the existing
+        -- embedding column is actually pgvector's `vector`, not a pre-pgvector `real[]`).
+        IF EXISTS (
+            SELECT 1
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_type t ON t.oid = a.atttypid
+            WHERE n.nspname = 'core'
+              AND c.relname = 'discovery_embeddings'
+              AND a.attname = 'embedding'
+              AND NOT a.attisdropped
+              AND t.typname = 'vector'
+        ) THEN
+            NULL;
+            CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_cosine
+                ON core.discovery_embeddings
+                USING hnsw (embedding vector_cosine_ops);
+        ELSE
+            RAISE NOTICE 'Skipping vector cosine index on core.discovery_embeddings: existing embedding column is not pgvector (table predates pgvector).';
+        END IF;
     ELSE
         CREATE TABLE IF NOT EXISTS core.discovery_embeddings (
             discovery_id        TEXT PRIMARY KEY,
