@@ -40,6 +40,8 @@ SELECT * FROM cypher('governance', $$
 $$) AS (reply_id agtype, depth agtype);
 
 -- 4) Agent lineage: ancestry chain (variable depth)
+-- HISTORICAL / FROZEN: the AGE SPAWNED writer was retired in PR #3750;
+-- query relational core.identities.parent_agent_id for live lineage.
 -- Replace $AGENT_ID with a real agent id, e.g. cursor-opus-exploration-20251213
 SELECT * FROM cypher('governance', $$
   MATCH path = (root:Agent)-[:SPAWNED*0..10]->(a:Agent {id: '$AGENT_ID'})
