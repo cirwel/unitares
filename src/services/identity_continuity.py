@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, Optional
+
+_REDIS_PROBE_TIMEOUT_SECONDS = 2.0
 
 
 def _pg_primary_sessions_enabled() -> bool:
@@ -34,13 +37,17 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
 
         redis_configured = bool(is_redis_enabled())
         if redis_configured:
-            client = await get_redis()
+            client = await asyncio.wait_for(
+                get_redis(), timeout=_REDIS_PROBE_TIMEOUT_SECONDS
+            )
             if client is not None:
                 ping = getattr(client, "ping", None)
                 if callable(ping):
                     res = ping()
                     if hasattr(res, "__await__"):
-                        res = await res
+                        res = await asyncio.wait_for(
+                            res, timeout=_REDIS_PROBE_TIMEOUT_SECONDS
+                        )
                     redis_operational = bool(res)
                 else:
                     redis_operational = True

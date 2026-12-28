@@ -160,3 +160,26 @@ def test_identity_continuity_warns_when_apply_enabled_without_shadow(monkeypatch
     assert status["session_binding_source_of_truth"] == "in-memory"
     assert status["degraded_capabilities"]
     assert "UNITARES_SESSION_MIRROR_SHADOW" in status["warning"]
+
+
+@pytest.mark.asyncio
+async def test_probe_identity_continuity_bounds_stalled_redis_ping_with_timeout(monkeypatch):
+    import asyncio
+    import src.services.identity_continuity as ic
+
+    class _StalledRedis:
+        async def ping(self):
+            await asyncio.Future()
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.setattr(ic, "_REDIS_PROBE_TIMEOUT_SECONDS", 0.05)
+    with patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.get_redis", return_value=_StalledRedis()):
+        status = await asyncio.wait_for(ic.probe_identity_continuity_status(), timeout=1.0)
+
+    assert status["mode"] == "postgres"
+    assert status["status"] == "warning"
+    assert status["redis_present"] is False
+    assert status["configured_but_unavailable"] is True
+    assert "unreachable" in status["warning"].lower()
+    assert "configured but unavailable" in status["capabilities"]["metadata_cache"].lower()
