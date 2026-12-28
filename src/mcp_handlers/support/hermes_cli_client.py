@@ -231,8 +231,6 @@ def parse_stream_json(stdout: str) -> dict[str, Any]:
         raw_err = result_frame.get("error")
         if isinstance(raw_err, str) and raw_err.strip():
             error = raw_err.strip()
-    elif text_deltas:
-        response = "".join(text_deltas)
 
     return {
         "model": init_model,
@@ -383,10 +381,18 @@ def run(environ: dict[str, str], out: TextIO = sys.stdout, err: TextIO = sys.std
             error = f"Hermes attempted disallowed tool(s) in read-only lane: {names}"
         elif not error and (proc_exit != 0 or effective_exit != 0):
             error = _error_headline(stderr or "") or f"Hermes CLI exited with status {effective_exit}"
+        elif not error and not parsed["has_result_frame"]:
+            error = "Hermes CLI stream ended without a terminal result frame"
         elif not error and not parsed["response"].strip():
             error = "Hermes CLI returned an empty response"
 
-        ok = proc_exit == 0 and effective_exit == 0 and error is None and bool(parsed["response"].strip())
+        ok = (
+            proc_exit == 0
+            and effective_exit == 0
+            and parsed["has_result_frame"]
+            and error is None
+            and bool(parsed["response"].strip())
+        )
         exit_code = 0 if ok else (effective_exit if effective_exit > 0 else 1)
         _emit(out, {
             "schema": RESULT_SCHEMA,

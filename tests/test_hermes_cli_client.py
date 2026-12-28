@@ -148,6 +148,32 @@ echo '{"type":"result","session_id":"local-t","exit_code":0,"text":"ok"}'
     assert envelope["response"] == ""
 
 
+def test_hermes_client_rejects_stream_without_terminal_result_frame(tmp_path):
+    terminal_json = json.dumps({
+        "schema": ha._TERMINAL_ANSWER_SCHEMA,
+        "status": "complete",
+        "answer": "partial text without result frame",
+    })
+    fake = _make_fake_hermes(
+        tmp_path,
+        f"""
+echo '{{"type":"system","subtype":"init","model":"z-ai/glm-5.3","session_id":""}}'
+echo {json.dumps(json.dumps({"type": "text", "text": terminal_json}))}
+""",
+    )
+    out, err = io.StringIO(), io.StringIO()
+    rc = hc.run(
+        {"HA_CLI": str(fake), "HA_PROMPT": "review", "PATH": os.environ.get("PATH", ""), "TMPDIR": str(tmp_path)},
+        out=out,
+        err=err,
+    )
+    assert rc != 0
+    envelope = json.loads(out.getvalue().strip())
+    assert envelope["status"] == "ERROR"
+    assert envelope["response"] == ""
+    assert "terminal result frame" in envelope["error"]
+
+
 def test_hermes_client_refuses_bad_model_or_provider(tmp_path):
     fake = _make_fake_hermes(tmp_path, "exit 0\n")
     out, err = io.StringIO(), io.StringIO()
