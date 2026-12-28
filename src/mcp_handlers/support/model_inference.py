@@ -106,7 +106,8 @@ async def _clear_hf_cooldown_bounded(
         await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, budget))
         return True
     except asyncio.CancelledError:
-        _deferred_cooldown_tasks.add(task)
+        if not task.done():
+            _deferred_cooldown_tasks.add(task)
         raise
     except TimeoutError:
         if task.done() and not task.cancelled():
