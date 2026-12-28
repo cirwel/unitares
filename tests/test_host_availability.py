@@ -566,10 +566,14 @@ async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, pg_db):
 
 
 @pytest.mark.asyncio
-async def test_clear_async_runs_pg_and_legacy_redis_deletes_concurrently(monkeypatch):
+async def test_clear_async_runs_pg_and_legacy_redis_deletes_concurrently(
+    monkeypatch, caplog
+):
     """PG and legacy Redis deletes overlap via asyncio.gather (deterministic rendezvous)."""
     pg_entered = asyncio.Event()
     redis_entered = asyncio.Event()
+    pg_rendezvous_ok = False
+    redis_rendezvous_ok = False
 
     class _BarrierDeleteDB:
         @asynccontextmanager
@@ -577,14 +581,18 @@ async def test_clear_async_runs_pg_and_legacy_redis_deletes_concurrently(monkeyp
             yield self
 
         async def execute(self, sql, *args, timeout=None):
+            nonlocal pg_rendezvous_ok
             pg_entered.set()
             await asyncio.wait_for(redis_entered.wait(), timeout=1.0)
+            pg_rendezvous_ok = True
             return "DELETE 1"
 
     class _BarrierDeleteRedis:
         async def delete(self, *keys):
+            nonlocal redis_rendezvous_ok
             redis_entered.set()
             await asyncio.wait_for(pg_entered.wait(), timeout=1.0)
+            redis_rendezvous_ok = True
             return 1
 
     async def _redis():
@@ -594,10 +602,46 @@ async def test_clear_async_runs_pg_and_legacy_redis_deletes_concurrently(monkeyp
     monkeypatch.setattr(ha, "_redis_configured", lambda: True)
     monkeypatch.setattr(ha, "_get_redis", _redis)
 
-    # Sequential execution would deadlock on the first barrier and time out;
-    # concurrent execution via asyncio.gather completes immediately.
-    await ha.clear_async("codex:host-adapter")
-    assert pg_entered.is_set() and redis_entered.is_set()
+    # Sequential execution times out on the first barrier and leaves its
+    # rendezvous flag False (and logs "was not deleted"); concurrent execution
+    # via asyncio.gather completes both barriers cleanly.
+    with caplog.at_level("WARNING", logger=ha.__name__):
+        await ha.clear_async("codex:host-adapter")
+    assert pg_rendezvous_ok and redis_rendezvous_ok
+    assert "was not deleted" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_hf_clear_bounded_defers_without_cancelling_slow_clear(monkeypatch):
+    """model_inference._clear_hf_cooldown_bounded returns after its inline budget
+    without cancelling clear_async, so slow DB deletes and warnings still finish."""
+    from src.mcp_handlers.support import model_inference
+
+    release = asyncio.Event()
+    completed = asyncio.Event()
+    cancelled = False
+
+    async def _slow_clear(host_id: str) -> None:
+        nonlocal cancelled
+        try:
+            await release.wait()
+            completed.set()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    monkeypatch.setattr(ha, "clear_async", _slow_clear)
+    finished = await model_inference._clear_hf_cooldown_bounded(budget_s=0.02)
+    assert finished is False
+    assert not cancelled
+    assert not completed.is_set()
+
+    release.set()
+    await asyncio.wait_for(completed.wait(), timeout=1.0)
+    assert not cancelled
+    # Wait a tick for the done callback to drain the tracking set.
+    await asyncio.sleep(0)
+    assert not model_inference._deferred_cooldown_tasks
 
 
 @pytest.mark.asyncio

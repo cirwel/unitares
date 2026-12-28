@@ -52,6 +52,56 @@ from src.mcp_handlers.context import get_context_resolved_agent_id
 from .inference_outcome import InferenceOutcome, record_inference_call
 logger = get_logger(__name__)
 
+_HF_COOLDOWN_CLEAR_BUDGET_S = host_availability.REDIS_TIMEOUT_S
+_deferred_cooldown_tasks: set[asyncio.Task] = set()
+
+
+def _on_deferred_cooldown_done(task: asyncio.Task) -> None:
+    _deferred_cooldown_tasks.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("Deferred HF cooldown clear failed: %r", exc)
+
+
+async def _clear_hf_cooldown_bounded(
+    budget_s: float = _HF_COOLDOWN_CLEAR_BUDGET_S,
+) -> bool:
+    """Await ``host_availability.clear_async('hf:router')`` up to ``budget_s``.
+
+    Matches the pre-PostgreSQL inline budget (1s) without cancelling the
+    underlying clear on slow/hung DB or lock contention: past ``budget_s``,
+    ``clear_async`` continues as a tracked background task so both the
+    in-process ``clear()`` and the once-per-host stale-copy warning still run.
+    Returns True if the clear finished within ``budget_s``, False if deferred.
+    """
+    task = asyncio.ensure_future(host_availability.clear_async("hf:router"))
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, budget_s))
+        return True
+    except asyncio.CancelledError:
+        _deferred_cooldown_tasks.add(task)
+        task.add_done_callback(_on_deferred_cooldown_done)
+        raise
+    except TimeoutError:
+        if task.done() and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("HF cooldown clear failed: %r", exc)
+            return True
+        _deferred_cooldown_tasks.add(task)
+        task.add_done_callback(_on_deferred_cooldown_done)
+        logger.debug(
+            "[HOST_COOLDOWN] hf:router cooldown clear exceeded %.1fs inline budget; "
+            "continuing in background",
+            budget_s,
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001 — bookkeeping is best-effort
+        logger.warning("HF cooldown clear failed: %r", exc)
+        return True
+
 # Check if OpenAI SDK available (Ollama and HF Inference Providers expose
 # OpenAI-compatible APIs that this client speaks). Keep the historical
 # module-level ``OpenAI`` patch seam, but point it at the async client: the
@@ -768,7 +818,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         tokens_used = response.usage.total_tokens if hasattr(response, 'usage') else 0
         model_used = getattr(response, 'model', model)
         if provider == "hf":
-            await host_availability.clear_async("hf:router")
+            await _clear_hf_cooldown_bounded()
         
         # Estimate Energy cost (simple: +0.01 per call; refine later based on tokens)
         # Free/local models (llama, qwen, gemma): minimal cost.
