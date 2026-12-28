@@ -43,9 +43,10 @@ source_files:
 ## What It Is
 
 Shared institutional memory across all agents, backed by PostgreSQL (canonical
-rows) with Apache AGE (graph edges under `UNITARES_KNOWLEDGE_BACKEND=age`,
-required by the server either way except under the `unitares` command; native installs default to `postgres`
-full-text search, and the `unitares` command also searches by meaning, without AGE). Discoveries persist across sessions for every agent.
+rows, edges, and semantic/hybrid search via `pgvector` or pure-NumPy
+`UNITARES_EMBEDDING_RUNTIME=numpy`), with Apache AGE graph edges enabled under
+`UNITARES_KNOWLEDGE_BACKEND=age` (required by the server either way except under
+the `unitares` command). Discoveries persist across sessions for every agent.
 
 ## Search Before Creating
 

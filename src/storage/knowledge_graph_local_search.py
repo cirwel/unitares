@@ -1,29 +1,27 @@
-"""Search by meaning for the install that brings its own database.
+"""Pure-NumPy local semantic search over PostgreSQL.
 
-That PostgreSQL runs without extensions: no AGE, and no pgvector, whose bundled
-x86 build crashes on processors without AVX-512 (src/local_install.py). So the
-vectors sit in core.discovery_embeddings as plain ``real[]`` and are compared
-here, in memory. One server is the only writer, so memory and table agree.
+Runs ``all-MiniLM-L6-v2`` directly through NumPy (no PyTorch, no Apache AGE,
+no ``pgvector`` required). Works on both extension-free PostgreSQL databases
+(where ``core.discovery_embeddings.embedding`` is ``real[]``) and existing
+``pgvector`` databases (where ``embedding`` is ``vector(384)``).
 
-Used only when ``local_embedding_model.local_runtime_selected()``; every other install keeps the
-backend it chose.
+Selected when ``local_embedding_model.local_runtime_selected()`` is true
+(``UNITARES_EMBEDDING_RUNTIME=numpy``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import itertools
-import math
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 
 from src import local_embedding_model
-from src.knowledge_graph import DiscoveryNode, normalize_tags
+from src.knowledge_graph import normalize_tags
 from src.logging_utils import get_logger
 from src.mcp_handlers.knowledge.limits import EMBED_DETAILS_WINDOW
-from src.storage.knowledge_graph_age import KnowledgeGraphAGE
 from src.storage.knowledge_graph_postgres import KnowledgeGraphPostgres
 
 logger = get_logger(__name__)
@@ -34,32 +32,34 @@ RETRY_DELAYS_S = (2, 10, 60, 300)  # The last one repeats.
 
 
 def _text(summary: Optional[str], details: Optional[str]) -> str:
-    """What is embedded: the same text the AGE backend embeds."""
+    """What is embedded: the same text the pgvector path embeds."""
     return f"{summary or ''}\n{details[:EMBED_DETAILS_WINDOW] if details else ''}"
 
 
+def _decode_vector(raw: Any) -> Optional[np.ndarray]:
+    """Decode either a ``real[]`` sequence or a ``pgvector`` text literal."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        vec = np.fromstring(raw.strip("[]"), sep=",", dtype=np.float32)
+        return vec if vec.size > 0 else None
+    vec = np.asarray(raw, dtype=np.float32)
+    return vec if vec.size > 0 else None
+
+
 class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
-    """The PostgreSQL backend plus ``semantic_search`` over in-memory vectors."""
+    """The unified PostgreSQL backend using pure-NumPy in-memory vectors."""
 
-    # Ranking and refresh scheduling are the AGE backend's own code, so the two
-    # order the same findings the same way. None of them touches the graph; if
-    # the AGE backend ever goes, they move here first.
-    STATUS_MULTIPLIERS = KnowledgeGraphAGE.STATUS_MULTIPLIERS
-    _blend_with_connectivity = KnowledgeGraphAGE._blend_with_connectivity
-    _schedule_embedding_refresh = KnowledgeGraphAGE._schedule_embedding_refresh
-    _run_embedding_refresh = KnowledgeGraphAGE._run_embedding_refresh
-
-    # Words are fused in however long the question is: this database is small,
-    # and a long question may hold the one error code that matters.
+    # Words are fused in however long the question is: MiniLM truncates at
+    # 256 tokens, so FTS RRF covers exact identifiers and longer technical text.
     fuses_long_queries = True
 
     def __init__(self) -> None:
         super().__init__()
-        self._embedding_refresh_running: set[str] = set()
-        self._embedding_refresh_again: set[str] = set()
         self._vectors: Dict[str, np.ndarray] = {}
         self._missed: set[str] = set()  # Findings whose last refresh failed.
         self._catching_up = False
+        self._column_is_vector: Optional[bool] = None
 
     async def load(self) -> None:
         await super().load()
@@ -68,6 +68,25 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         create_tracked_task(self._bring_vectors_up(), name="kg_local_search")
 
     # --- keeping vectors ------------------------------------------------------
+
+    async def _embedding_column_is_vector(self, conn: Any) -> bool:
+        """Detect whether ``core.discovery_embeddings.embedding`` is pgvector or real[]."""
+        if self._column_is_vector is not None:
+            return self._column_is_vector
+        try:
+            udt = await conn.fetchval(
+                """
+                SELECT udt_name
+                FROM information_schema.columns
+                WHERE table_schema = 'core'
+                  AND table_name = 'discovery_embeddings'
+                  AND column_name = 'embedding'
+                """
+            )
+            self._column_is_vector = (udt == "vector")
+        except Exception:
+            self._column_is_vector = False
+        return self._column_is_vector
 
     async def _bring_vectors_up(self) -> None:
         """Get the model, read stored vectors, then embed what has none yet.
@@ -106,7 +125,9 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                 local_embedding_model.VECTOR_LABEL,
             )
         for row in rows:
-            self._vectors.setdefault(row["discovery_id"], np.asarray(row["embedding"], np.float32))
+            vec = _decode_vector(row["embedding"])
+            if vec is not None:
+                self._vectors.setdefault(row["discovery_id"], vec)
 
     async def _backfill(self) -> None:
         db = await self._get_db()
@@ -144,17 +165,31 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
             model = local_embedding_model.get_model()
             vector = await asyncio.to_thread(model.encode, _text(row["summary"], row["details"]))
             async with db.acquire() as conn:
-                await conn.execute(
-                    f"""
-                    INSERT INTO {TABLE} (discovery_id, embedding, model_name, updated_at)
-                    VALUES ($1, $2::real[], $3, $4)
-                    ON CONFLICT (discovery_id) DO UPDATE SET
-                        embedding = EXCLUDED.embedding,
-                        model_name = EXCLUDED.model_name,
-                        updated_at = EXCLUDED.updated_at
-                    """,
-                    discovery_id, vector.tolist(), local_embedding_model.VECTOR_LABEL, row["revision"],
-                )
+                if await self._embedding_column_is_vector(conn):
+                    vec_param: Any = "[" + ",".join(f"{x:.7g}" for x in vector.tolist()) + "]"
+                    cast = "$2::vector"
+                else:
+                    vec_param = vector.tolist()
+                    cast = "$2::real[]"
+                # DELETE + INSERT inside one transaction instead of ON CONFLICT DO UPDATE:
+                # pgvector installs carry trg_discovery_embeddings_updated_at (BEFORE UPDATE),
+                # which overwrites updated_at with now() and would make kg_ids_needing_vector()
+                # treat the stored discovery revision as perpetually stale.
+                async with conn.transaction():
+                    await conn.execute(
+                        f"DELETE FROM {TABLE} WHERE discovery_id = $1",
+                        discovery_id,
+                    )
+                    await conn.execute(
+                        f"""
+                        INSERT INTO {TABLE} (discovery_id, embedding, model_name, updated_at)
+                        VALUES ($1, {cast}, $3, $4)
+                        """,
+                        discovery_id,
+                        vec_param,
+                        local_embedding_model.VECTOR_LABEL,
+                        row["revision"],
+                    )
             self._vectors[discovery_id] = vector
             self._missed.discard(discovery_id)
         except Exception as exc:  # noqa: BLE001 - the saved finding stands
@@ -165,42 +200,11 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
 
                 create_tracked_task(self._catch_up(), name="kg_local_search")
 
-    async def add_discovery(self, discovery: DiscoveryNode, *, must_be_new: bool = False) -> None:
-        await super().add_discovery(discovery, must_be_new=must_be_new)
-        self._schedule_embedding_refresh(discovery.id, op="store")
-
-    async def update_discovery(self, discovery_id: str, updates: Dict[str, Any]) -> bool:
-        updated = await super().update_discovery(discovery_id, updates)
-        if updated and ("summary" in updates or "details" in updates):
-            self._schedule_embedding_refresh(discovery_id)
-        return updated
-
-    async def supersede_discovery_atomic(
-        self, new_id: str, old_id: str, status_updates: Dict[str, Any], *, resolve_updates: Optional[Any] = None
-    ) -> Dict[str, Any]:
-        result = await super().supersede_discovery_atomic(
-            new_id, old_id, status_updates, resolve_updates=resolve_updates
-        )
-        if result.get("details_updated"):  # Closing notes are added to the details.
-            self._schedule_embedding_refresh(old_id)
-        return result
-
     # --- searching ------------------------------------------------------------
 
-    async def get_connectivity_scores_batch(self, discovery_ids: List[str]) -> Dict[str, float]:
-        """The AGE backend's score, counted from the findings' own link columns."""
-        if not discovery_ids:
-            return {}
-        db = await self._get_db()
-        rows = await db.kg_link_counts(discovery_ids)
-        return {
-            row["id"]: min(
-                1.0,
-                math.log1p(min(row["related"] + 2 * row["responds"], 50)) / math.log1p(100)
-                * 0.5 ** row["superseded"],
-            )
-            for row in rows
-        }
+    def supports_semantic_search(self) -> bool:
+        """True: local search manages its own pure-NumPy runtime."""
+        return True
 
     async def semantic_search(
         self,
@@ -218,8 +222,8 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         created_before: Optional[datetime] = None,
         filters: Optional[Dict[str, Any]] = None,
     ) -> Any:
-        """Same contract as KnowledgeGraphAGE.semantic_search, including the
-        ``([], {"error": ...})`` reply while the model is not there."""
+        """Same contract as KnowledgeGraphPostgres.semantic_search, returning
+        ``([], {"error": ...})`` while the local model is not yet ready."""
         if not local_embedding_model.ready():
             return [], {"error": "embeddings_unavailable", "message": local_embedding_model.state()}
         floor = 0.3 if min_similarity is None else min_similarity
@@ -228,7 +232,9 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         allowed = await db.kg_ids_matching(
             agent_id=filters.get("agent_id") or agent_id,
             tags=normalize_tags(tags) if tags else None,
-            created_after=created_after, created_before=created_before, filters=filters,
+            created_after=created_after,
+            created_before=created_before,
+            filters=filters,
         )
         ids = [found for found in list(self._vectors) if found in allowed]
         if not ids:
