@@ -1348,16 +1348,17 @@ _wait_for_postgres() {
 }
 
 _compose_postgres_meta() {
-    # Resolve the effective Compose project name, every named Docker volume, and
-    # any bind-mounted PostgreSQL data directory (/var/lib/postgresql[/*]) used
-    # by services.postgres-age from `_compose config --format json`.
+    # Resolve the effective Compose project name, every named Docker volume,
+    # any bind-mounted PostgreSQL data directory (/var/lib/postgresql[/*]), and
+    # whether Compose command/entrypoint passes an Apache AGE preload flag for
+    # services.postgres-age from `_compose config --format json`.
     # Fails closed (exit 2) if Compose config cannot be resolved or parsed.
     local cfg_json root
     cfg_json=$(_compose config --format json 2>/dev/null) || return 2
     [ -n "$cfg_json" ] || return 2
     root="$(_repo_root)"
     printf '%s' "$cfg_json" | UNITARES_REPO_ROOT="$root" python3 -c '
-import json, os, sys
+import json, os, shlex, sys
 try:
     cfg = json.load(sys.stdin)
 except Exception:
@@ -1383,6 +1384,75 @@ resolved_binds = set()
 def is_pg_data_target(target: str) -> bool:
     t = target.rstrip("/") or "/"
     return t == "/var/lib/postgresql" or t.startswith("/var/lib/postgresql/")
+
+PRELOAD_KEYS = (
+    "shared_preload_libraries",
+    "session_preload_libraries",
+    "shared-preload-libraries",
+    "session-preload-libraries",
+)
+
+SHELL_NAMES = ("sh", "bash", "dash", "ash", "zsh")
+
+def list_has_age_token(raw: str) -> bool:
+    strip_chars = " \t\r\n\"\x27"
+    val = raw.strip(strip_chars)
+    for part in val.split(","):
+        if part.strip(strip_chars).lower() in ("age", "$libdir/age"):
+            return True
+    return False
+
+def kv_has_age_preload(expr: str) -> bool:
+    if "=" not in expr:
+        return False
+    key, val = expr.split("=", 1)
+    return key.strip().lower() in PRELOAD_KEYS and list_has_age_token(val)
+
+def args_have_age_preload(raw_cmd) -> bool:
+    if not raw_cmd:
+        return False
+    if isinstance(raw_cmd, str):
+        try:
+            tokens = shlex.split(raw_cmd)
+        except ValueError:
+            tokens = raw_cmd.split()
+    elif isinstance(raw_cmd, list):
+        tokens = [str(x) for x in raw_cmd]
+    else:
+        return False
+    saw_shell = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if os.path.basename(tok) in SHELL_NAMES:
+            saw_shell = True
+        if tok == "-c":
+            if i + 1 < len(tokens):
+                nxt = tokens[i + 1]
+                if kv_has_age_preload(nxt) or (saw_shell and args_have_age_preload(nxt)):
+                    return True
+            i += 2
+            continue
+        if saw_shell and tok.startswith("-") and not tok.startswith("--") and tok.endswith("c") and len(tok) > 2:
+            if i + 1 < len(tokens) and args_have_age_preload(tokens[i + 1]):
+                return True
+            i += 2
+            continue
+        if tok.startswith("-c") and len(tok) > 2:
+            if kv_has_age_preload(tok[2:]):
+                return True
+        elif tok.startswith("--"):
+            body = tok[2:]
+            if "=" in body:
+                if kv_has_age_preload(body):
+                    return True
+            elif body.strip().lower() in PRELOAD_KEYS:
+                if i + 1 < len(tokens) and list_has_age_token(tokens[i + 1]):
+                    return True
+                i += 2
+                continue
+        i += 1
+    return False
 
 for mount in pg.get("volumes") or []:
     mtype = None
@@ -1421,12 +1491,28 @@ for mount in pg.get("volumes") or []:
             expanded = os.path.join(repo_root, expanded)
         resolved_binds.add(os.path.realpath(expanded))
 
+has_age_preload = args_have_age_preload(pg.get("command")) or args_have_age_preload(pg.get("entrypoint"))
 print(f"project={project}")
+print(f"compose_age_preload={1 if has_age_preload else 0}")
 for v in sorted(resolved_vols):
     print(f"volume={v}")
 for b in sorted(resolved_binds):
     print(f"bind={b}")
 ' || return 2
+}
+
+_compose_has_age_preload() {
+    # Return 0 (true) if the effective Compose config for services.postgres-age
+    # supplies an Apache AGE preload flag in command or entrypoint; return 1
+    # when absent; return 2 if Compose config cannot be resolved/parsed.
+    local meta val
+    meta=$(_compose_postgres_meta) || return 2
+    val=$(printf '%s\n' "$meta" | sed -n 's/^compose_age_preload=//p' | head -n 1)
+    case "$val" in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 _compose_project_name() {
@@ -1719,7 +1805,21 @@ _guard_postgres_age_before_up() {
     # postgres-age-data volume onto the new no-AGE PostgreSQL 18 image while
     # Apache AGE is still installed in pg_extension or referenced in
     # session_preload_libraries.
-    local context="${1:-start}" target="${2:-}" all_services running_services has_age="" has_age_preload=""
+    local context="${1:-start}" target="${2:-}" all_services running_services has_age="" has_age_preload="" compose_preload_rc=0
+    _compose_has_age_preload || compose_preload_rc=$?
+    if [ "$compose_preload_rc" -eq 0 ]; then
+        _clear_age_free_marker
+        MIGRATION_AGE_SWAP_BLOCKED=1
+        MIGRATION_AGE_EXTENSION_FOUND=1
+        echo "error: Compose configuration for postgres-age still passes an Apache AGE preload flag in command/entrypoint (shared_preload_libraries or session_preload_libraries)." >&2
+        echo "       Starting the no-AGE PostgreSQL 18 image with an AGE preload flag will fail on startup." >&2
+        echo "       Remove the 'age' preload flag from your Compose override (command/entrypoint) and re-run 'unitares start'." >&2
+        return 1
+    elif [ "$compose_preload_rc" -ne 1 ]; then
+        MIGRATION_AGE_SWAP_BLOCKED=1
+        echo "error: could not inspect Docker Compose configuration or Docker volumes for 'postgres-age'; refusing to start or recreate postgres-age." >&2
+        return 1
+    fi
     if ! all_services=$(_compose ps -a --services 2>/dev/null); then
         MIGRATION_AGE_SWAP_BLOCKED=1
         MIGRATION_PG_CONTAINER_EXISTED=0
@@ -1871,8 +1971,22 @@ _migrate_quiesced() {
             return 1
         fi
     else
-        local fresh_vol_rc=0
+        local fresh_vol_rc=0 compose_preload_rc=0
         _guard_absent_postgres_volume update "$target" || return 1
+        _compose_has_age_preload || compose_preload_rc=$?
+        if [ "$compose_preload_rc" -eq 0 ]; then
+            _clear_age_free_marker
+            MIGRATION_AGE_SWAP_BLOCKED=1
+            MIGRATION_AGE_EXTENSION_FOUND=1
+            echo "error: Compose configuration for postgres-age still passes an Apache AGE preload flag in command/entrypoint (shared_preload_libraries or session_preload_libraries)." >&2
+            echo "       Starting the no-AGE PostgreSQL 18 image with an AGE preload flag will fail on startup." >&2
+            echo "       Remove the 'age' preload flag from your Compose override (command/entrypoint) and re-run 'unitares update --to ${target}'." >&2
+            return 1
+        elif [ "$compose_preload_rc" -ne 1 ]; then
+            MIGRATION_AGE_SWAP_BLOCKED=1
+            echo "error: could not inspect Docker Compose configuration for postgres-age preload flags; refusing to start postgres-age." >&2
+            return 1
+        fi
         _has_existing_postgres_volume || fresh_vol_rc=$?
         if [ "$fresh_vol_rc" -eq 1 ] || _is_age_free_marked; then
             MIGRATION_AGE_SWAP_BLOCKED=0
@@ -1945,6 +2059,21 @@ _migrate_quiesced() {
         fi
         echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"ALTER DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" IN DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries;\"" >&2
         echo "       If 'age' was configured server-wide, also run ALTER SYSTEM RESET session_preload_libraries; ALTER SYSTEM RESET shared_preload_libraries; SELECT pg_reload_conf(); (and restart postgres-age if shared_preload_libraries was set, or remove it from postgresql.conf)." >&2
+        return 1
+    fi
+    local compose_preload_rc=0
+    _compose_has_age_preload || compose_preload_rc=$?
+    if [ "$compose_preload_rc" -eq 0 ]; then
+        _clear_age_free_marker
+        MIGRATION_AGE_SWAP_BLOCKED=1
+        MIGRATION_AGE_EXTENSION_FOUND=1
+        echo "error: Compose configuration for postgres-age still passes an Apache AGE preload flag in command/entrypoint (shared_preload_libraries or session_preload_libraries)." >&2
+        echo "       Switching to the no-AGE PostgreSQL 18 image with an AGE preload flag in Compose command/entrypoint will fail on startup." >&2
+        echo "       Remove the 'age' preload flag from your Compose override (command/entrypoint) and re-run 'unitares update --to ${target}'." >&2
+        return 1
+    elif [ "$compose_preload_rc" -ne 1 ]; then
+        MIGRATION_AGE_SWAP_BLOCKED=1
+        echo "error: could not inspect Docker Compose configuration for postgres-age preload flags; refusing to swap the database image." >&2
         return 1
     fi
     if [ "$pg_preexisting" = "1" ]; then
@@ -2052,7 +2181,11 @@ _rollback_code() {
     # BEAM assumes a uniqueness constraint that 078 removes.
     local root="$1" current="$2" current_sha="$3" target="$4"
     if [ "${MIGRATION_AGE_EXTENSION_FOUND:-0}" = "1" ]; then
-        echo "       Leaving ${target} checked out and postgres-age running on its current image with writers stopped." >&2
+        if [ "${MIGRATION_PG_CONTAINER_EXISTED:-0}" = "1" ]; then
+            echo "       Leaving ${target} checked out and postgres-age running on its current image with writers stopped." >&2
+        else
+            echo "       Leaving ${target} checked out without starting postgres-age." >&2
+        fi
         echo "       Clear Apache AGE as instructed above, then re-run 'unitares update --to ${target}'." >&2
         _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
         _backup_hint
