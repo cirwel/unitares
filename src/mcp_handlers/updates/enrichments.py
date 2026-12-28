@@ -8,7 +8,6 @@ enrichment failure never crashes the update.
 
 import asyncio
 import hashlib  # noqa: F401
-import json
 import os
 from datetime import datetime, timezone  # noqa: F401
 from typing import Any, Optional  # noqa: F401
@@ -1232,53 +1231,11 @@ async def enrich_mirror_signals(ctx: UpdateContext) -> None:
     """
     await _enrich_mirror_signals_impl(ctx)
 
-# ─── Identity Notifications ──────────────────────────────────────────
+# ─── Redis Timeout Constant ──────────────────────────────────────────
 
-# P004: bound every Redis await in this MCP-handler path. The anyio<->asyncpg/
-# Redis seam can stall an await indefinitely (see CLAUDE.md "Known Issue"); an
-# unguarded await here would hang the whole update-enrichment pipeline. This is a
-# best-effort surfacing of pending notifications, so on timeout we degrade to
-# "no notifications this turn" rather than block. Mirrors the
-# _REDIS_RECOVERY_TIMEOUT idiom in mcp_handlers/middleware/identity_step.py.
+# Bounded timeout for optional Redis enrichment dedup awaits (referenced by
+# enrichment_helpers._redis_notif_timeout).
 _REDIS_NOTIF_TIMEOUT = 0.5
-
-
-@enrichment(order=250)
-async def enrich_identity_notifications(ctx: UpdateContext) -> None:
-    """Surface pending identity notifications (e.g., session accessed from elsewhere)."""
-    try:
-        from src.cache.redis_client import get_redis
-
-        redis = await get_redis()
-        if not redis:
-            return
-
-        key = f"identity_notifications:{ctx.agent_uuid}"
-        notifications = await asyncio.wait_for(
-            redis.lrange(key, 0, -1), timeout=_REDIS_NOTIF_TIMEOUT
-        )
-        if not notifications:
-            return
-
-        parsed = []
-        for n in notifications:
-            try:
-                parsed.append(json.loads(n) if isinstance(n, (str, bytes)) else n)
-            except Exception:
-                parsed.append({"message": str(n)})
-
-        if parsed:
-            ctx.response_data["_identity_notifications"] = parsed
-            # Clear after delivery
-            await asyncio.wait_for(redis.delete(key), timeout=_REDIS_NOTIF_TIMEOUT)
-
-    except asyncio.TimeoutError:
-        logger.debug(
-            "identity notifications check timed out after %.3fs (degrading to none)",
-            _REDIS_NOTIF_TIMEOUT,
-        )
-    except Exception as e:
-        logger.debug(f"Could not check identity notifications: {e}")
 
 
 # ─── Thread Identity ───────────────────────────────────────────────────

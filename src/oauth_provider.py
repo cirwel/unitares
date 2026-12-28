@@ -183,6 +183,83 @@ class RedisOAuthStore(OAuthStateStore):
             return False
 
 
+class PostgresOAuthStore(OAuthStateStore):
+    """Durable OAuth state in PostgreSQL ``core.oauth_state`` with per-row TTLs.
+
+    Keys keep the provider's existing SHA-256 token digests (never raw tokens).
+    Acquisition and statement deadlines are forwarded to asyncpg on its
+    executor loop via ``timeout=...``; any DB error or timeout fails soft to
+    memory-only. No negative-lookup or extra L1 cache lives in this store.
+    """
+
+    def __init__(self, timeout: float = 2.0):
+        self._timeout = timeout
+
+    def _db(self):
+        from src.db import get_db
+
+        return get_db()
+
+    async def get(self, key: str) -> str | None:
+        try:
+            db = self._db()
+            if db is None:
+                return None
+            async with db.acquire(timeout=self._timeout) as conn:
+                return await conn.fetchval(
+                    "SELECT value FROM core.oauth_state "
+                    "WHERE key = $1 AND expires_at > now()",
+                    key,
+                    timeout=self._timeout,
+                )
+        except Exception as exc:
+            logger.warning("OAuth Postgres store read failed (%s); using memory only", type(exc).__name__)
+            return None
+
+    async def set(self, key: str, value: str, ttl: int) -> bool:
+        if ttl <= 0:
+            return True
+        try:
+            db = self._db()
+            if db is None:
+                return False
+            async with db.acquire(timeout=self._timeout) as conn:
+                await conn.execute(
+                    "INSERT INTO core.oauth_state (key, value, expires_at, updated_at) "
+                    "VALUES ($1, $2, now() + ($3 * INTERVAL '1 second'), now()) "
+                    "ON CONFLICT (key) DO UPDATE SET "
+                    "value = EXCLUDED.value, "
+                    "expires_at = EXCLUDED.expires_at, "
+                    "updated_at = now()",
+                    key,
+                    value,
+                    int(ttl),
+                    timeout=self._timeout,
+                )
+            return True
+        except Exception as exc:
+            logger.warning("OAuth Postgres store write failed (%s); state is memory-only", type(exc).__name__)
+            return False
+
+    async def delete(self, *keys: str) -> bool:
+        if not keys:
+            return True
+        try:
+            db = self._db()
+            if db is None:
+                return False
+            async with db.acquire(timeout=self._timeout) as conn:
+                await conn.execute(
+                    "DELETE FROM core.oauth_state WHERE key = ANY($1::text[])",
+                    list(keys),
+                    timeout=self._timeout,
+                )
+            return True
+        except Exception as exc:
+            logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
+            return False
+
+
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 

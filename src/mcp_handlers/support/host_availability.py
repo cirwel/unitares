@@ -20,14 +20,16 @@ This module learns availability from failures the adapter already sees:
   next success.
 
 Reads stay in process: ``host_adapter_available`` is sync and on the hot
-path, so ``cooldown`` never touches Redis. Each cooldown is also written
-through to Redis (``unitares:host_cooldown:<host_id>``, TTL = time left in
-the window) by the ``*_async`` variants the async call sites use, and
-``load_from_redis`` refills the cache at startup, so a gov restart no longer
-forgets that a provider is at its limit and spends a failed call finding out
-again. Redis is a copy, never a dependency: every await is bounded, and
-Redis down or slow means the in-process behaviour, never an exception.
-Nothing polls a provider.
+path, so ``cooldown`` never touches the database. Each cooldown is also
+written through to PostgreSQL (``core.provider_cooldowns``, with ``expires_at``
+= end of the window) by the ``*_async`` variants the async call sites use, and
+``load_from_store`` (with ``load_from_redis`` kept as a compatibility wrapper)
+refills the cache at startup, so a gov restart no longer forgets that a
+provider is at its limit and spends a failed call finding out again.
+PostgreSQL is a durable copy, never a hard dependency on the hot path:
+acquisition and statement timeouts are bounded, and a down or slow database
+falls back to in-process behaviour, never an exception. Nothing polls a
+provider.
 
 The HTTP HF router uses the same cooldown store after observed 401/402/429
 responses. A token alone does not prove an account has usable credits.
@@ -81,11 +83,13 @@ _CLOCK_RESET = re.compile(
     re.IGNORECASE,
 )
 
-#: Redis copy of each live cooldown; the key expires with the window.
+#: Legacy Redis key prefix (kept for backwards-compatible startup fallback in
+#: ``load_from_redis``).
 REDIS_KEY_PREFIX = "unitares:host_cooldown:"
-#: Bound on every Redis await (CLAUDE.md "Substrate Tax"). A cooldown copy is
-#: worth far less than a stalled inference call.
+#: Bound on every legacy Redis await.
 REDIS_TIMEOUT_S = 1.0
+#: Acquisition and statement timeout for PostgreSQL cooldown persistence.
+DB_TIMEOUT_S = 2.0
 
 _lock = threading.Lock()
 # host_id -> {"reason", "retry_after" (epoch s), "retry_after_source",
@@ -208,19 +212,33 @@ def clear(host_id: str) -> None:
         _state.pop(host_id, None)
 
 
-# --- Redis copy ------------------------------------------------------------
+# --- Durable PostgreSQL store (primary) & legacy Redis fallback -----------
+
+
+def _get_db() -> Any:
+    """The shared PostgreSQL backend, or None. Tests replace this seam."""
+    from src.db import get_db
+
+    return get_db()
+
+
+def _db_configured() -> bool:
+    """Whether a PostgreSQL backend is expected to be configured."""
+    try:
+        return _get_db() is not None
+    except Exception:
+        return True
 
 
 async def _get_redis() -> Any:
-    """The shared Redis client, or None. Tests replace this seam."""
+    """The shared Redis client, or None. Kept for legacy ``load_from_redis``."""
     from src.cache.redis_client import get_redis
 
     return await get_redis()
 
 
 def _redis_configured() -> bool:
-    """Whether Redis is meant to be in use (``REDIS_ENABLED`` not off). A None
-    client then means unreachable or circuit-open, not "no Redis here"."""
+    """Whether Redis is meant to be in use (``REDIS_ENABLED`` not off)."""
     try:
         from src.cache.redis_client import is_redis_enabled
 
@@ -229,9 +247,32 @@ def _redis_configured() -> bool:
         return False
 
 
-#: What ``_bounded`` returns when Redis was reached for but the call failed,
-#: so a caller that must know (``clear_async``) can tell it from "no Redis".
+#: What ``_bounded_pg`` / ``_bounded`` return when the store was reached for
+#: but the call failed, so ``clear_async`` can tell it from "store disabled".
 _FAILED = object()
+
+
+async def _bounded_pg(op, what: str) -> Any:
+    """Acquire a PostgreSQL connection under ``DB_TIMEOUT_S`` and run ``op(conn)``.
+
+    Returns ``None`` when no DB backend is configured, ``_FAILED`` on timeout
+    or error; never raises. Deadlines are forwarded to asyncpg on its executor
+    loop via ``timeout=DB_TIMEOUT_S`` rather than caller-loop ``wait_for``.
+    """
+    try:
+        db = _get_db()
+        if db is None:
+            return None
+        async with db.acquire(timeout=DB_TIMEOUT_S) as conn:
+            return await op(conn)
+    except TimeoutError:
+        logger.warning(
+            "[HOST_COOLDOWN] Postgres %s timed out after %ss; in-process only",
+            what, DB_TIMEOUT_S,
+        )
+    except Exception as exc:  # fail soft: the in-process state is authoritative here
+        logger.debug("[HOST_COOLDOWN] Postgres %s failed: %s", what, exc)
+    return _FAILED
 
 
 async def _bounded(op, what: str) -> Any:
@@ -255,7 +296,7 @@ async def _bounded(op, what: str) -> Any:
 
 
 def _decode(raw: Any) -> Optional[dict[str, Any]]:
-    """A stored entry, or None when it is missing or not one of ours."""
+    """A stored JSON entry (legacy Redis), or None when missing/malformed."""
     if raw is None:
         return None
     try:
@@ -268,6 +309,26 @@ def _decode(raw: Any) -> Optional[dict[str, Any]]:
         entry["reason"] = entry.get("reason")
         entry["detail"] = str(entry.get("detail") or "")[:200]
         return entry
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def _decode_row(row: Any) -> Optional[dict[str, Any]]:
+    """Decode a ``core.provider_cooldowns`` row into the internal dict shape."""
+    if row is None:
+        return None
+    try:
+        source = row["retry_after_source"]
+        if source not in ("provider", "backoff"):
+            return None
+        return {
+            "reason": row["reason"],
+            "retry_after": float(row["retry_after"]),
+            "retry_after_source": source,
+            "failures": max(int(row["failures"] or 1), 1),
+            "detail": str(row["detail"] or "")[:200],
+            "recorded_at": float(row["recorded_at"] or 0.0),
+        }
     except (TypeError, ValueError, KeyError, AttributeError):
         return None
 
@@ -306,23 +367,34 @@ def _adopt(host_id: str, incoming: Optional[dict[str, Any]], now: float) -> bool
         return True
 
 
-async def _pull(host_id: str, now: float) -> None:
-    raw = await _bounded(lambda r: r.get(REDIS_KEY_PREFIX + host_id), f"read {host_id}")
-    if raw is not _FAILED:
-        _adopt(host_id, _decode(raw), now)
+async def _pull_pg(host_id: str, now: float) -> None:
+    """Pull a single host's cooldown from ``core.provider_cooldowns``."""
+    async def _query(conn: Any) -> Any:
+        return await conn.fetchrow(
+            "SELECT host_id, reason, retry_after, retry_after_source, "
+            "failures, detail, recorded_at "
+            "FROM core.provider_cooldowns "
+            "WHERE host_id = $1 AND expires_at > now()",
+            host_id,
+            timeout=DB_TIMEOUT_S,
+        )
+
+    row = await _bounded_pg(_query, f"read {host_id}")
+    if row is not _FAILED and row is not None:
+        _adopt(host_id, _decode_row(row), now)
 
 
 # Per event loop, per host: one async write sequence at a time. Overlapping
 # calls for one host (a success and a limit failure in flight together) would
-# otherwise race their SET and DEL over the network, and completion order,
-# not observation order, would decide what a restart reloads.
+# otherwise race their UPSERT and DELETE over the network, and completion
+# order, not observation order, would decide what a restart reloads.
 _write_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
 
 
 # Hosts whose recovery delete was skipped and already logged; cleared once a
-# delete for the host lands, so one Redis outage logs once per host.
+# delete for the host lands, so one DB outage logs once per host.
 _stale_copy_warned: set[str] = set()
 
 
@@ -331,65 +403,132 @@ def _write_lock(host_id: str) -> asyncio.Lock:
     return per_loop.setdefault(host_id, asyncio.Lock())
 
 
-async def _sync(host_id: str, now: float) -> Any:
-    """Make the Redis copy match the cache's current view of ``host_id``:
-    SET while a window is live, DEL otherwise. Called under the host's write
-    lock, so the last sequence to run writes the final state."""
+async def _sync_pg(host_id: str, now: float) -> Any:
+    """Make ``core.provider_cooldowns`` match the cache's view of ``host_id``:
+    UPSERT while a window is live, DELETE otherwise. Called under the host's
+    write lock, so the last sequence to run writes the final state."""
     with _lock:
         entry = dict(_state.get(host_id) or {})
     ttl = math.ceil(entry.get("retry_after", 0) - now)
-    key = REDIS_KEY_PREFIX + host_id
     if ttl <= 0:
-        return await _bounded(lambda r: r.delete(key), f"delete {host_id}")
-    payload = json.dumps(entry, sort_keys=True)
-    return await _bounded(lambda r: r.set(key, payload, ex=ttl), f"write {host_id}")
+        async def _delete(conn: Any) -> Any:
+            return await conn.execute(
+                "DELETE FROM core.provider_cooldowns WHERE host_id = $1",
+                host_id,
+                timeout=DB_TIMEOUT_S,
+            )
+
+        return await _bounded_pg(_delete, f"delete {host_id}")
+
+    async def _upsert(conn: Any) -> Any:
+        return await conn.execute(
+            "INSERT INTO core.provider_cooldowns "
+            "(host_id, reason, retry_after, retry_after_source, failures, "
+            "detail, recorded_at, expires_at, updated_at) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, "
+            "now() + ($8 * INTERVAL '1 second'), now()) "
+            "ON CONFLICT (host_id) DO UPDATE SET "
+            "reason = EXCLUDED.reason, "
+            "retry_after = EXCLUDED.retry_after, "
+            "retry_after_source = EXCLUDED.retry_after_source, "
+            "failures = EXCLUDED.failures, "
+            "detail = EXCLUDED.detail, "
+            "recorded_at = EXCLUDED.recorded_at, "
+            "expires_at = EXCLUDED.expires_at, "
+            "updated_at = now()",
+            host_id,
+            entry.get("reason"),
+            float(entry["retry_after"]),
+            entry["retry_after_source"],
+            int(entry.get("failures", 1)),
+            str(entry.get("detail") or "")[:200],
+            float(entry.get("recorded_at", 0.0)),
+            int(ttl),
+            timeout=DB_TIMEOUT_S,
+        )
+
+    return await _bounded_pg(_upsert, f"write {host_id}")
 
 
 async def record_unavailable_async(
     host_id: str, classified: dict[str, Any], *, detail: str = "",
     now: Optional[float] = None,
 ) -> dict[str, Any]:
-    """``record_unavailable`` with the Redis copy: sync the cache from Redis
-    first (another process or a previous run may hold a live window), apply
-    the window rules, then write the result through."""
+    """``record_unavailable`` with PostgreSQL persistence: sync the cache from
+    ``core.provider_cooldowns`` first (another process or a previous run may
+    hold a live window), apply the window rules, then write the result through."""
     now = time.time() if now is None else now
     async with _write_lock(host_id):
-        await _pull(host_id, now)
+        await _pull_pg(host_id, now)
         view = record_unavailable(host_id, classified, detail=detail, now=now)
-        await _sync(host_id, now)
+        await _sync_pg(host_id, now)
     return view
 
 
 async def clear_async(host_id: str) -> None:
-    """``clear`` with the Redis copy removed too, so a restart after a
+    """``clear`` with the PostgreSQL row removed too, so a restart after a
     recovered provider does not bring back its old window.
 
-    If the delete fails, the copy outlives the recovery: a restart before
-    its TTL runs out reloads the window, and the host is refused until it
-    lapses (at most the 12h cap; consult fails over meanwhile). That is
-    logged, because nothing else would show why a working host is cooling."""
+    If the delete fails, the stored row outlives the recovery: a restart before
+    it expires reloads the window, and the host is refused until it lapses (at
+    most the 12h cap; consult fails over meanwhile). That is logged once per
+    host until a delete lands."""
     async with _write_lock(host_id):
         clear(host_id)
-        result = await _sync(host_id, time.time())
-    # Unreachable or circuit-open Redis returns no client: a copy written
-    # while it was up is just as undeleted as after a failed DEL. The cache
-    # cannot say whether a copy exists (startup may not have reached Redis),
-    # so every skipped delete counts, logged once per host until one lands.
-    skipped = result is _FAILED or (result is None and _redis_configured())
+        result = await _sync_pg(host_id, time.time())
+    skipped = result is _FAILED or (result is None and _db_configured())
     if not skipped:
         _stale_copy_warned.discard(host_id)
     elif host_id not in _stale_copy_warned:
         _stale_copy_warned.add(host_id)
         logger.warning(
-            "[HOST_COOLDOWN] %s recovered but its Redis copy %s%s was not deleted; "
-            "a restart before it expires reloads the old window",
-            host_id, REDIS_KEY_PREFIX, host_id)
+            "[HOST_COOLDOWN] %s recovered but its stored cooldown in "
+            "core.provider_cooldowns was not deleted; a restart before it "
+            "expires reloads the old window",
+            host_id,
+        )
+
+
+async def load_from_store(*, now: Optional[float] = None) -> int:
+    """Refill the cache from PostgreSQL ``core.provider_cooldowns`` at startup;
+    returns how many live cooldowns were adopted. DB unavailable means 0 and
+    in-process behaviour."""
+    now = time.time() if now is None else now
+
+    async def _read_all(conn: Any) -> list[Any]:
+        return await conn.fetch(
+            "SELECT host_id, reason, retry_after, retry_after_source, "
+            "failures, detail, recorded_at "
+            "FROM core.provider_cooldowns "
+            "WHERE expires_at > now()",
+            timeout=DB_TIMEOUT_S,
+        )
+
+    rows = await _bounded_pg(_read_all, "startup load")
+    if rows is _FAILED or not rows:
+        rows = []
+    adopted = 0
+    for row in rows:
+        try:
+            host_id = str(row["host_id"])
+        except (KeyError, TypeError):
+            continue
+        if _adopt(host_id, _decode_row(row), now):
+            adopted += 1
+    if adopted:
+        logger.info("[HOST_COOLDOWN] Restored %d provider cooldown(s) from PostgreSQL", adopted)
+    return adopted
 
 
 async def load_from_redis(*, now: Optional[float] = None) -> int:
-    """Refill the cache from Redis at startup; returns how many live
-    cooldowns were adopted. Redis down means 0 and in-process behaviour."""
+    """Compatibility wrapper calling ``load_from_store()``.
+
+    If Redis is explicitly reachable and still holds legacy
+    ``unitares:host_cooldown:*`` keys for hosts not already restored from
+    PostgreSQL, adopts them as a one-way rollout fallback.
+    """
     now = time.time() if now is None else now
+    adopted = await load_from_store(now=now)
 
     async def _read_all(redis: Any) -> list[tuple[str, Any]]:
         keys = [key async for key in redis.scan_iter(match=REDIS_KEY_PREFIX + "*")]
@@ -397,17 +536,17 @@ async def load_from_redis(*, now: Optional[float] = None) -> int:
             return []
         return list(zip(keys, await redis.mget(keys)))
 
-    rows = await _bounded(_read_all, "startup load")
+    rows = await _bounded(_read_all, "legacy startup load")
     if rows is _FAILED or not rows:
-        rows = []
-    adopted = 0
+        return adopted
+    redis_adopted = 0
     for key, raw in rows:
-        key = key.decode() if isinstance(key, (bytes, bytearray)) else str(key)
-        if _adopt(key[len(REDIS_KEY_PREFIX):], _decode(raw), now):
-            adopted += 1
-    if adopted:
-        logger.info("[HOST_COOLDOWN] Restored %d provider cooldown(s) from Redis", adopted)
-    return adopted
+        key_str = key.decode() if isinstance(key, (bytes, bytearray)) else str(key)
+        if _adopt(key_str[len(REDIS_KEY_PREFIX):], _decode(raw), now):
+            redis_adopted += 1
+    if redis_adopted:
+        logger.info("[HOST_COOLDOWN] Restored %d legacy provider cooldown(s) from Redis", redis_adopted)
+    return adopted + redis_adopted
 
 
 def _public(host_id: str, entry: dict[str, Any]) -> dict[str, Any]:

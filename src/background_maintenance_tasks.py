@@ -212,6 +212,29 @@ async def principal_rollup_sweeper_task(interval_seconds: float = 60.0):
 
 _SESSION_CLEANUP_REDIS_TIMEOUT_S = 2.0
 
+_DURABLE_STATE_REAP_STATEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "core.session_bindings",
+        "DELETE FROM core.session_bindings WHERE expires_at IS NOT NULL AND expires_at < now()",
+    ),
+    (
+        "core.onboard_pins",
+        "DELETE FROM core.onboard_pins WHERE expires_at < now()",
+    ),
+    (
+        "core.oauth_state",
+        "DELETE FROM core.oauth_state WHERE expires_at < now()",
+    ),
+    (
+        "core.provider_cooldowns",
+        "DELETE FROM core.provider_cooldowns WHERE expires_at < now()",
+    ),
+    (
+        "core.identity_anchors",
+        "DELETE FROM core.identity_anchors WHERE expires_at < now()",
+    ),
+)
+
 
 async def _session_cleanup_pass() -> tuple[int, int, int]:
     """Run one cleanup pass. Returns ``(pg_deleted, redis_deleted, redis_live_kept)``.
@@ -231,6 +254,12 @@ async def _session_cleanup_pass() -> tuple[int, int, int]:
     key whose TTL cannot be read is left alone. The PG rows are deleted exactly
     as before.
 
+    Also physically reaps expired rows from ``core.session_bindings`` (non-NULL
+    ``expires_at``), ``core.onboard_pins``, ``core.oauth_state``,
+    ``core.provider_cooldowns``, and ``core.identity_anchors`` outside the
+    ``core.sessions`` transaction so missing tables on unmigrated/mocked DBs
+    fail soft without rolling back session cleanup.
+
     Live 2026-09-01 to 09-07: three discord-bridge session keys were stranded
     this way. Each flood of misses began right after a cleanup pass that
     deleted one Redis key, and lasted until the bridge restarted.
@@ -238,6 +267,7 @@ async def _session_cleanup_pass() -> tuple[int, int, int]:
     pg_deleted = 0
     redis_deleted = 0
     redis_live_kept = 0
+    durable_deleted = 0
 
     expired_session_keys = []
     try:
@@ -252,8 +282,26 @@ async def _session_cleanup_pass() -> tuple[int, int, int]:
                 expired_session_keys = [r["session_id"] for r in rows]
                 result = await conn.execute("DELETE FROM core.sessions WHERE expires_at <= now()")
                 pg_deleted = int(result.split()[-1]) if result else 0
+
+            for table_name, sql in _DURABLE_STATE_REAP_STATEMENTS:
+                try:
+                    reaped = await conn.execute(sql)
+                    if isinstance(reaped, str) and reaped.startswith("DELETE "):
+                        durable_deleted += int(reaped.split()[-1])
+                except Exception as reap_err:
+                    logger.debug(
+                        "[SESSION_CLEANUP] Durable-state reap skipped for %s: %s",
+                        table_name,
+                        reap_err,
+                    )
     except Exception as e:
         logger.warning(f"[SESSION_CLEANUP] PG cleanup failed: {e}")
+
+    if durable_deleted:
+        logger.info(
+            "[SESSION_CLEANUP] Reaped %d expired durable-state row(s)",
+            durable_deleted,
+        )
 
     if expired_session_keys:
         try:
@@ -570,8 +618,8 @@ async def substrate_claims_refresh(interval_s: float = 60.0):
 
 
 async def restore_host_cooldowns():
-    """Refill provider cooldowns from Redis so a restart does not spend one
-    failed call per provider still at its limit. Fail-soft inside."""
+    """Refill provider cooldowns from PostgreSQL so a restart does not spend
+    one failed call per provider still at its limit. Fail-soft inside."""
     from src.mcp_handlers.support import host_availability
 
-    await host_availability.load_from_redis()
+    await host_availability.load_from_store()

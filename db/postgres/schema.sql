@@ -141,6 +141,46 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON core.sessions(expires_at) 
 CREATE INDEX IF NOT EXISTS idx_sessions_active ON core.sessions(is_active, last_active DESC);
 
 -- -----------------------------------------------------------------------------
+-- Durable runtime state (migration 090): OAuth state, provider cooldowns,
+-- and fallback identity anchors
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS core.oauth_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_state_expires
+    ON core.oauth_state (expires_at);
+
+CREATE TABLE IF NOT EXISTS core.provider_cooldowns (
+    host_id            TEXT PRIMARY KEY,
+    reason             TEXT,
+    retry_after        DOUBLE PRECISION NOT NULL,
+    retry_after_source TEXT NOT NULL CHECK (retry_after_source IN ('provider', 'backoff')),
+    failures           INTEGER NOT NULL DEFAULT 1,
+    detail             TEXT NOT NULL DEFAULT '',
+    recorded_at        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    expires_at         TIMESTAMPTZ NOT NULL,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_cooldowns_expires
+    ON core.provider_cooldowns (expires_at);
+
+CREATE TABLE IF NOT EXISTS core.identity_anchors (
+    fingerprint       TEXT PRIMARY KEY,
+    agent_uuid        TEXT NOT NULL CHECK (agent_uuid ~ '^[0-9a-fA-F-]{36}$'),
+    client_session_id TEXT NOT NULL,
+    expires_at        TIMESTAMPTZ NOT NULL,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_identity_anchors_expires
+    ON core.identity_anchors (expires_at);
+
+-- -----------------------------------------------------------------------------
 -- Agent State (EISV metrics, regime, coherence)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS core.agent_state (

@@ -128,26 +128,79 @@ def test_a_guess_never_overwrites_a_stated_reset_in_its_window():
     assert entry["reason"] == "quota"
 
 
-# --- Redis copy: a restart remembers a provider at its limit ---------------
+# --- Durable PostgreSQL store: a restart remembers a provider at its limit ---
 
-fakeredis = pytest.importorskip("fakeredis")
 import asyncio  # noqa: E402
+from contextlib import asynccontextmanager  # noqa: E402
 import json  # noqa: E402
-
-import fakeredis.aioredis  # noqa: E402
+import time  # noqa: E402
 
 QUOTA = {"reason": "quota", "stated_reset": None}
 
 
+class _FakeCooldownDB:
+    """In-memory fake PostgreSQL backend implementing core.provider_cooldowns SQL."""
+
+    def __init__(self):
+        self.rows: dict[str, dict] = {}
+        self.acquire_timeouts: list[float | None] = []
+        self.query_timeouts: list[float | None] = []
+
+    @asynccontextmanager
+    async def acquire(self, *, timeout=None):
+        self.acquire_timeouts.append(timeout)
+        yield self
+
+    def seed(self, host_id: str, row: dict, *, ttl: float = 3600.0) -> None:
+        self.rows[host_id] = {
+            "host_id": host_id,
+            **row,
+            "_ttl": ttl,
+            "_expires_mono": time.monotonic() + ttl,
+        }
+
+    async def fetchrow(self, sql: str, host_id: str, *, timeout=None):
+        assert "core.provider_cooldowns" in sql
+        assert "expires_at > now()" in sql
+        self.query_timeouts.append(timeout)
+        row = self.rows.get(host_id)
+        if row is None or row["_expires_mono"] <= time.monotonic():
+            return None
+        return dict(row)
+
+    async def fetch(self, sql: str, *, timeout=None):
+        assert "core.provider_cooldowns" in sql
+        assert "expires_at > now()" in sql
+        self.query_timeouts.append(timeout)
+        now_m = time.monotonic()
+        return [dict(r) for r in self.rows.values() if r["_expires_mono"] > now_m]
+
+    async def execute(self, sql: str, *args, timeout=None):
+        assert "core.provider_cooldowns" in sql
+        self.query_timeouts.append(timeout)
+        if sql.lstrip().upper().startswith("DELETE"):
+            self.rows.pop(args[0], None)
+            return "DELETE 1"
+        host_id, reason, retry_after, source, failures, detail, recorded_at, ttl = args
+        self.rows[host_id] = {
+            "host_id": host_id,
+            "reason": reason,
+            "retry_after": retry_after,
+            "retry_after_source": source,
+            "failures": failures,
+            "detail": detail,
+            "recorded_at": recorded_at,
+            "_ttl": ttl,
+            "_expires_mono": time.monotonic() + ttl,
+        }
+        return "INSERT 0 1"
+
+
 @pytest.fixture
-def redis(monkeypatch):
-    """A fake Redis in place of the live one (conftest cuts the live one off)."""
-    fake = fakeredis.aioredis.FakeRedis(decode_responses=True)
-
-    async def _fake():
-        return fake
-
-    monkeypatch.setattr(ha, "_get_redis", _fake)
+def pg_db(monkeypatch):
+    """A fake PostgreSQL backend in place of the live one."""
+    fake = _FakeCooldownDB()
+    monkeypatch.setattr(ha, "_get_db", lambda: fake)
     return fake
 
 
@@ -157,28 +210,30 @@ def _restart():
 
 
 @pytest.mark.asyncio
-async def test_a_cooldown_survives_a_restart(redis):
+async def test_a_cooldown_survives_a_restart(pg_db):
     now = 1_000_000.0
     view = await ha.record_unavailable_async(
         "codex:host-adapter", {"reason": "quota", "stated_reset": now + 3600},
         detail="usage limit", now=now)
-    key = ha.REDIS_KEY_PREFIX + "codex:host-adapter"
-    assert 3590 <= await redis.ttl(key) <= 3600  # TTL = retry_after - now
+    stored = pg_db.rows["codex:host-adapter"]
+    assert 3590 <= stored["_ttl"] <= 3600  # expires_at TTL = retry_after - now
+    assert all(t == ha.DB_TIMEOUT_S for t in pg_db.acquire_timeouts)
+    assert all(t == ha.DB_TIMEOUT_S for t in pg_db.query_timeouts)
 
     _restart()
     assert ha.cooldown("codex:host-adapter", now=now + 60) is None  # cache empty
-    assert await ha.load_from_redis(now=now + 60) == 1
+    assert await ha.load_from_store(now=now + 60) == 1
     restored = ha.cooldown("codex:host-adapter", now=now + 60)
     assert restored == view  # same window, source, reason and failure count
     assert ha.cooldown("codex:host-adapter", now=now + 3601) is None
 
 
 @pytest.mark.asyncio
-async def test_a_restored_window_follows_the_window_rules(redis):
+async def test_a_restored_window_follows_the_window_rules(pg_db):
     now = 1_000_000.0
     await ha.record_unavailable_async("claude:host-adapter", QUOTA, now=now)
     _restart()
-    await ha.load_from_redis(now=now + 1)
+    await ha.load_from_store(now=now + 1)
     # Inside the restored window a further guess changes nothing...
     await ha.record_unavailable_async("claude:host-adapter", QUOTA, now=now + 2)
     assert ha._state["claude:host-adapter"]["retry_after"] == now + ha.BACKOFF_BASE_S
@@ -187,19 +242,19 @@ async def test_a_restored_window_follows_the_window_rules(redis):
     await ha.record_unavailable_async(
         "claude:host-adapter", {"reason": "quota", "stated_reset": now + 120}, now=now + 3)
     _restart()
-    await ha.load_from_redis(now=now + 4)
+    await ha.load_from_store(now=now + 4)
     entry = ha._state["claude:host-adapter"]
     assert entry["retry_after"] == now + 120 and entry["retry_after_source"] == "provider"
 
 
 @pytest.mark.asyncio
-async def test_the_backoff_keeps_counting_across_a_restart(redis):
+async def test_the_backoff_keeps_counting_across_a_restart(pg_db):
     """The failure count comes back with the window, so the first failure
     after a restored window lapses backs off one step longer, not from 30m."""
     now = 1_000_000.0
     await ha.record_unavailable_async("claude:host-adapter", QUOTA, now=now)
     _restart()
-    await ha.load_from_redis(now=now + 1)
+    await ha.load_from_store(now=now + 1)
     after = now + ha.BACKOFF_BASE_S + 1  # the restored window has lapsed
     view = await ha.record_unavailable_async("claude:host-adapter", QUOTA, now=after)
     assert view["consecutive_failures"] == 2
@@ -207,10 +262,10 @@ async def test_the_backoff_keeps_counting_across_a_restart(redis):
 
 
 @pytest.mark.asyncio
-async def test_a_write_syncs_a_window_it_did_not_know_about(redis):
+async def test_a_write_syncs_a_window_it_did_not_know_about(pg_db):
     """Another process (or the run before a restart whose load lost the race
     with the first call) holds a stated reset: a local guess must not replace
-    it in Redis."""
+    it in PostgreSQL."""
     now = 1_000_000.0
     await ha.record_unavailable_async(
         "codex:host-adapter", {"reason": "quota", "stated_reset": now + 7200}, now=now)
@@ -219,79 +274,74 @@ async def test_a_write_syncs_a_window_it_did_not_know_about(redis):
         "codex:host-adapter", {"reason": "auth", "stated_reset": None}, now=now + 5)
     assert view["retry_after_source"] == "provider"
     assert view["reason"] == "quota"
-    stored = json.loads(await redis.get(ha.REDIS_KEY_PREFIX + "codex:host-adapter"))
-    assert stored["retry_after"] == now + 7200
+    assert pg_db.rows["codex:host-adapter"]["retry_after"] == now + 7200
 
 
 @pytest.mark.asyncio
-async def test_a_stored_window_is_still_capped_at_twelve_hours(redis):
+async def test_a_stored_window_is_still_capped_at_twelve_hours(pg_db):
     now = 1_000_000.0
-    await redis.set(ha.REDIS_KEY_PREFIX + "codex:host-adapter", json.dumps({
+    pg_db.seed("codex:host-adapter", {
         "reason": "quota", "retry_after": now + 7 * 86400, "retry_after_source": "provider",
-        "failures": 1, "detail": "", "recorded_at": now}))
-    await ha.load_from_redis(now=now)
+        "failures": 1, "detail": "", "recorded_at": now})
+    await ha.load_from_store(now=now)
     assert ha._state["codex:host-adapter"]["retry_after"] == now + ha.STATED_RESET_CAP_S
 
 
 @pytest.mark.asyncio
-async def test_lapsed_and_foreign_copies_are_ignored(redis):
+async def test_lapsed_and_malformed_rows_are_ignored(pg_db):
     now = 1_000_000.0
-    await redis.set(ha.REDIS_KEY_PREFIX + "claude:host-adapter", json.dumps({
+    pg_db.seed("claude:host-adapter", {
         "reason": "quota", "retry_after": now - 1, "retry_after_source": "backoff",
-        "failures": 1}))
-    await redis.set(ha.REDIS_KEY_PREFIX + "codex:host-adapter", "not json")
-    await redis.set(ha.REDIS_KEY_PREFIX + "antigravity:host-adapter", json.dumps({
-        "retry_after": now + 60, "retry_after_source": "made-up"}))
-    assert await ha.load_from_redis(now=now) == 0
+        "failures": 1, "detail": "", "recorded_at": now - 10})
+    pg_db.seed("codex:host-adapter", {
+        "reason": "quota", "retry_after": "not-a-float", "retry_after_source": "backoff",
+        "failures": 1, "detail": "", "recorded_at": now})
+    pg_db.seed("antigravity:host-adapter", {
+        "reason": "quota", "retry_after": now + 60, "retry_after_source": "made-up",
+        "failures": 1, "detail": "", "recorded_at": now})
+    assert await ha.load_from_store(now=now) == 0
     assert ha._state == {}
 
 
 @pytest.mark.asyncio
-async def test_clear_removes_the_copy_so_a_restart_does_not_resurrect_it(redis):
+async def test_clear_removes_the_row_so_a_restart_does_not_resurrect_it(pg_db):
     now = 1_000_000.0
     await ha.record_unavailable_async("claude:host-adapter", QUOTA, now=now)
     await ha.clear_async("claude:host-adapter")
-    assert await redis.get(ha.REDIS_KEY_PREFIX + "claude:host-adapter") is None
+    assert "claude:host-adapter" not in pg_db.rows
     _restart()
-    assert await ha.load_from_redis(now=now + 1) == 0
+    assert await ha.load_from_store(now=now + 1) == 0
 
 
-class _BrokenRedis:
-    async def get(self, *a, **k):
-        raise ConnectionError("redis down")
-
-    set = delete = mget = get
-
-    def scan_iter(self, *a, **k):
-        raise ConnectionError("redis down")
+class _BrokenDB:
+    @asynccontextmanager
+    async def acquire(self, *, timeout=None):
+        raise ConnectionError("postgres down")
+        yield  # pragma: no cover
 
 
-class _HangingRedis:
-    async def get(self, *a, **k):
-        await asyncio.sleep(3600)
+class _TimeoutDB:
+    @asynccontextmanager
+    async def acquire(self, *, timeout=None):
+        yield self
 
-    set = delete = mget = get
+    async def fetchrow(self, *a, **k):
+        raise TimeoutError("statement timeout")
 
-    async def scan_iter(self, *a, **k):
-        await asyncio.sleep(3600)
-        yield ""
+    fetch = execute = fetchrow
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client", [None, _BrokenRedis(), _HangingRedis()],
-                         ids=["absent", "raising", "hanging"])
-async def test_redis_down_means_in_process_behaviour(monkeypatch, client):
-    async def _redis():
-        return client
-
-    monkeypatch.setattr(ha, "_get_redis", _redis)
-    monkeypatch.setattr(ha, "REDIS_TIMEOUT_S", 0.05)
+@pytest.mark.parametrize("db", [None, _BrokenDB(), _TimeoutDB()],
+                         ids=["absent", "raising", "timeout"])
+async def test_db_down_means_in_process_behaviour(monkeypatch, db):
+    monkeypatch.setattr(ha, "_get_db", lambda: db)
     now = 1_000_000.0
     view = await ha.record_unavailable_async(
         "codex:host-adapter", {"reason": "quota", "stated_reset": now + 600}, now=now)
     assert view["retry_after_source"] == "provider"
     assert ha.cooldown("codex:host-adapter", now=now + 1) is not None
-    assert await ha.load_from_redis(now=now + 1) == 0
+    assert await ha.load_from_store(now=now + 1) == 0
     assert ha.cooldown("codex:host-adapter", now=now + 1) is not None  # load kept it
     await ha.clear_async("codex:host-adapter")
     assert ha.cooldown("codex:host-adapter", now=now + 1) is None
@@ -299,10 +349,7 @@ async def test_redis_down_means_in_process_behaviour(monkeypatch, client):
 
 @pytest.mark.asyncio
 async def test_a_failed_delete_on_recovery_is_logged(monkeypatch, caplog):
-    async def _redis():
-        return _BrokenRedis()
-
-    monkeypatch.setattr(ha, "_get_redis", _redis)
+    monkeypatch.setattr(ha, "_get_db", lambda: _BrokenDB())
     await ha.clear_async("codex:host-adapter")
     assert "was not deleted" in caplog.text
 
@@ -321,24 +368,25 @@ def test_an_older_stated_reset_arriving_late_does_not_replace_a_newer_one():
 
 @pytest.mark.asyncio
 async def test_concurrent_stated_resets_keep_the_later_statement(monkeypatch):
-    """The same race end to end: the first caller's Redis read is slow."""
-    fake = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    """The same race end to end: the first caller's DB read is slow."""
+    fake = _FakeCooldownDB()
     slow_once = {"left": 1}
 
     class _SlowFirstRead:
-        def __getattr__(self, name):
-            return getattr(fake, name)
+        @asynccontextmanager
+        async def acquire(self, *, timeout=None):
+            yield self
 
-        async def get(self, key):
+        async def fetchrow(self, sql, host_id, *, timeout=None):
             if slow_once["left"]:
                 slow_once["left"] -= 1
                 await asyncio.sleep(0.05)
-            return await fake.get(key)
+            return await fake.fetchrow(sql, host_id, timeout=timeout)
 
-    async def _redis():
-        return _SlowFirstRead()
+        async def execute(self, sql, *args, timeout=None):
+            return await fake.execute(sql, *args, timeout=timeout)
 
-    monkeypatch.setattr(ha, "_get_redis", _redis)
+    monkeypatch.setattr(ha, "_get_db", lambda: _SlowFirstRead())
     now = 1_000_000.0
     first = ha.record_unavailable_async(
         "codex:host-adapter", {"reason": "quota", "stated_reset": now + 3600}, now=now)
@@ -346,57 +394,53 @@ async def test_concurrent_stated_resets_keep_the_later_statement(monkeypatch):
         "codex:host-adapter", {"reason": "quota", "stated_reset": now + 600}, now=now + 1)
     await asyncio.gather(first, second)
     assert ha._state["codex:host-adapter"]["retry_after"] == now + 600
-    stored = json.loads(await fake.get(ha.REDIS_KEY_PREFIX + "codex:host-adapter"))
-    assert stored["retry_after"] == now + 600
+    assert fake.rows["codex:host-adapter"]["retry_after"] == now + 600
 
 
-class _SlowOp:
-    """Fake Redis whose named operation is delayed once, to force the network
-    completion order the opposite way round from the call order."""
+class _SlowOpDB:
+    """Fake PG backend whose named SQL operation is delayed once, to force
+    network completion order the opposite way round from call order."""
 
-    def __init__(self, fake, slow: str):
+    def __init__(self, fake: _FakeCooldownDB, slow: str):
         self._fake, self._slow, self._left = fake, slow, 1
 
-    def __getattr__(self, name):
-        attr = getattr(self._fake, name)
-        if name != self._slow:
-            return attr
+    @asynccontextmanager
+    async def acquire(self, *, timeout=None):
+        yield self
 
-        async def _delayed(*a, **k):
-            if self._left:
-                self._left -= 1
-                await asyncio.sleep(0.05)
-            return await attr(*a, **k)
+    async def fetchrow(self, sql, host_id, *, timeout=None):
+        return await self._fake.fetchrow(sql, host_id, timeout=timeout)
 
-        return _delayed
+    async def execute(self, sql, *args, timeout=None):
+        op = "delete" if sql.lstrip().upper().startswith("DELETE") else "upsert"
+        if op == self._slow and self._left:
+            self._left -= 1
+            await asyncio.sleep(0.05)
+        return await self._fake.execute(sql, *args, timeout=timeout)
 
 
 async def _race(monkeypatch, slow: str, first, second):
-    fake = fakeredis.aioredis.FakeRedis(decode_responses=True)
-    client = _SlowOp(fake, slow)
-
-    async def _redis():
-        return client
-
-    monkeypatch.setattr(ha, "_get_redis", _redis)
+    fake = _FakeCooldownDB()
+    client = _SlowOpDB(fake, slow)
+    monkeypatch.setattr(ha, "_get_db", lambda: client)
     task = asyncio.ensure_future(first())
     await asyncio.sleep(0.01)  # the first call is now inside its slow operation
     await second()
     await task
-    return await fake.get(ha.REDIS_KEY_PREFIX + "codex:host-adapter")
+    return fake.rows.get("codex:host-adapter")
 
 
 @pytest.mark.asyncio
 async def test_a_slow_write_cannot_resurrect_a_window_a_newer_success_cleared(monkeypatch):
-    """Codex review (P2): a failure's SET that lands after a newer success's
-    DEL would reload a cleared window on the next restart."""
+    """Codex review (P2): a failure's UPSERT that lands after a newer success's
+    DELETE would reload a cleared window on the next restart."""
     stored = await _race(
-        monkeypatch, "set",
+        monkeypatch, "upsert",
         lambda: ha.record_unavailable_async("codex:host-adapter", QUOTA),
         lambda: ha.clear_async("codex:host-adapter"),
     )
     assert ha.cooldown("codex:host-adapter") is None
-    assert stored is None  # Redis agrees with the process
+    assert stored is None  # PostgreSQL agrees with the process
 
 
 @pytest.mark.asyncio
@@ -413,16 +457,12 @@ async def test_a_slow_delete_cannot_erase_a_newer_failure(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured, warned", [(True, True), (False, False)],
                          ids=["unreachable", "disabled"])
-async def test_recovery_without_a_redis_client_is_logged_unless_redis_is_off(
+async def test_recovery_without_a_db_client_is_logged_unless_db_is_off(
         monkeypatch, caplog, configured, warned):
-    """Codex review (P2): an unreachable or circuit-open Redis gives no
-    client, which skips the delete as surely as a failed DEL. The cache is not
-    consulted: startup may have missed a copy that still exists."""
-    async def _no_client():
-        return None
-
-    monkeypatch.setattr(ha, "_get_redis", _no_client)
-    monkeypatch.setattr(ha, "_redis_configured", lambda: configured)
+    """An unavailable DB skips the delete as surely as a failed DELETE; logged
+    once per host until a delete lands."""
+    monkeypatch.setattr(ha, "_get_db", lambda: None)
+    monkeypatch.setattr(ha, "_db_configured", lambda: configured)
     await ha.clear_async("codex:host-adapter")  # nothing in the cache
     assert ("was not deleted" in caplog.text) is warned
     caplog.clear()
@@ -431,20 +471,47 @@ async def test_recovery_without_a_redis_client_is_logged_unless_redis_is_off(
 
 
 @pytest.mark.asyncio
-async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, redis):
-    async def _no_client():
-        return None
-
-    real = ha._get_redis
-    monkeypatch.setattr(ha, "_redis_configured", lambda: True)
-    monkeypatch.setattr(ha, "_get_redis", _no_client)
+async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, pg_db):
+    monkeypatch.setattr(ha, "_db_configured", lambda: True)
+    monkeypatch.setattr(ha, "_get_db", lambda: None)
     await ha.clear_async("codex:host-adapter")
-    monkeypatch.setattr(ha, "_get_redis", real)  # Redis back: delete lands
+    monkeypatch.setattr(ha, "_get_db", lambda: pg_db)  # DB back: delete lands
     await ha.clear_async("codex:host-adapter")
     caplog.clear()
-    monkeypatch.setattr(ha, "_get_redis", _no_client)  # a second outage
+    monkeypatch.setattr(ha, "_get_db", lambda: None)  # a second outage
     await ha.clear_async("codex:host-adapter")
     assert "was not deleted" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_load_from_redis_compat_wrapper_reads_pg_and_legacy_redis(monkeypatch, pg_db):
+    """load_from_redis() delegates to load_from_store() and also adopts any
+    legacy Redis key for hosts not already present in PostgreSQL."""
+    fakeredis = pytest.importorskip("fakeredis")
+    import fakeredis.aioredis
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    async def _redis():
+        return fake_redis
+
+    monkeypatch.setattr(ha, "_get_redis", _redis)
+    now = 1_000_000.0
+    pg_db.seed("codex:host-adapter", {
+        "reason": "quota", "retry_after": now + 3600, "retry_after_source": "provider",
+        "failures": 2, "detail": "pg row", "recorded_at": now})
+    await fake_redis.set(
+        ha.REDIS_KEY_PREFIX + "claude:host-adapter",
+        json.dumps({
+            "reason": "auth", "retry_after": now + 1800, "retry_after_source": "backoff",
+            "failures": 1, "detail": "legacy redis", "recorded_at": now,
+        }),
+    )
+
+    adopted = await ha.load_from_redis(now=now)
+    assert adopted == 2
+    assert ha.cooldown("codex:host-adapter", now=now + 1)["detail"] == "pg row"
+    assert ha.cooldown("claude:host-adapter", now=now + 1)["detail"] == "legacy redis"
 
 
 def test_redis_configured_reads_public_redis_client_switch(monkeypatch):
