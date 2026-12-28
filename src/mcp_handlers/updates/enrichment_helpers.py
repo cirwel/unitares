@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -89,6 +90,48 @@ def _redis_notif_timeout() -> float:
 _REVIEW_NUDGE_CONF_CEILING = 0.4
 _REVIEW_NUDGE_COMPLEXITY_FLOOR = 0.8
 _REVIEW_NUDGE_TTL_SECONDS = GovernanceConfig.SESSION_TTL_SECONDS
+
+# Bounded in-process TTL fallback caches used when Redis is not configured
+# (get_redis() returns None). Keys expire monotonically and evict oldest-expiring
+# entries at capacity so Redis-free deployments still dedup within a process.
+_MAX_REVIEW_NUDGE_MEMORY = 4096
+_MAX_KG_SURFACED_MEMORY = 4096
+_REVIEW_NUDGE_MEMORY: dict[str, float] = {}
+_KG_SURFACED_MEMORY: dict[tuple[str, str], float] = {}
+
+
+def _ttl_cache_claim(
+    cache: dict[Any, float],
+    key: Any,
+    ttl_seconds: float,
+    max_entries: int,
+    *,
+    now: Optional[float] = None,
+) -> bool:
+    """Claim ``key`` in a bounded in-memory TTL dict.
+
+    Returns True when ``key`` was absent or expired (and stores its new
+    expiry), False when a live entry already exists.
+    """
+    ts = time.monotonic() if now is None else now
+    existing = cache.get(key)
+    if existing is not None and existing > ts:
+        return False
+    if len(cache) >= max_entries and key not in cache:
+        expired = [k for k, exp in cache.items() if exp <= ts]
+        for k in expired:
+            cache.pop(k, None)
+        while len(cache) >= max_entries:
+            oldest_key = min(cache, key=cache.__getitem__)
+            cache.pop(oldest_key, None)
+    cache[key] = ts + float(ttl_seconds)
+    return True
+
+
+def _reset_enrichment_dedup_caches_for_tests() -> None:
+    """Clear process-local enrichment dedup fallback caches (tests only)."""
+    _REVIEW_NUDGE_MEMORY.clear()
+    _KG_SURFACED_MEMORY.clear()
 
 _QUERY_STOPWORDS = frozenset({
     "about", "after", "again", "against", "because", "been", "before", "being",
@@ -1183,30 +1226,41 @@ def _review_nudge_trigger(ctx: UpdateContext) -> Optional[str]:
 
 
 async def _review_nudge_novel(ctx: UpdateContext) -> bool:
-    """True when this agent has not been nudged this session (Redis SET NX).
+    """True when this agent has not been nudged this session.
 
-    FAIL-CLOSED — no Redis, timeout, or error means no nudge. This deliberately
-    inverts _dedupe_surfaced_kg's fail-open: for a prior discovery, missing a
-    relevant lead is the harm; for a suggestion, repetition is the harm — a
-    nudge that keeps firing trains the reader to ignore the channel.
+    Uses Redis SET NX when Redis is available. When Redis is intentionally
+    disabled (``is_redis_enabled()`` is False), falls back to a bounded
+    in-process TTL cache so Redis-free deployments still dedup without failing
+    closed. When Redis IS enabled, an unavailable client (``get_redis()``
+    returning None during an outage/open circuit breaker), a Redis error or
+    timeout, or a missing session key fails closed (False) so outages never
+    cause repetitive nudges.
     """
     try:
         session_key = str(ctx.session_key or "").strip()
         if not session_key:
             return False
         # Scope dedup to the resolved session, without placing the session proof
-        # itself in a Redis key. The TTL matches the canonical session binding:
+        # itself in a cache key. The TTL matches the canonical session binding:
         # once that binding expires, reusing the same caller token is a new
         # server-side session for dedup purposes.
         session_scope = hashlib.sha256(session_key.encode("utf-8")).hexdigest()
-        from src.cache.redis_client import get_redis
+        dedup_key = f"review_nudge:{ctx.agent_uuid}:{session_scope}"
+        from src.cache.redis_client import get_redis, is_redis_enabled
 
         redis = await get_redis()
         if not redis:
+            if not is_redis_enabled():
+                return _ttl_cache_claim(
+                    _REVIEW_NUDGE_MEMORY,
+                    dedup_key,
+                    _REVIEW_NUDGE_TTL_SECONDS,
+                    _MAX_REVIEW_NUDGE_MEMORY,
+                )
             return False
         added = await asyncio.wait_for(
             redis.set(
-                f"review_nudge:{ctx.agent_uuid}:{session_scope}",
+                dedup_key,
                 "1",
                 nx=True,
                 ex=_REVIEW_NUDGE_TTL_SECONDS,
@@ -1221,11 +1275,10 @@ async def _review_nudge_novel(ctx: UpdateContext) -> bool:
 async def _dedupe_surfaced_kg(ctx: UpdateContext, results: list) -> list:
     """Drop discoveries already surfaced to this agent this session (novelty gate).
 
-    Backed by a per-agent Redis set with a session-scope TTL so a given prior
-    discovery is offered at most once — what reaches the agent is always new to
-    it, not the same strong match re-surfaced every cadence tick. Fail-open: if
-    Redis is unavailable or an entry carries no discovery_id, the entry is kept
-    (better to occasionally repeat than to silently swallow a relevant nudge).
+    Uses a per-agent Redis set with a session-scope TTL when Redis is up, and
+    falls back to a bounded in-process TTL cache when Redis is absent so
+    Redis-free deployments still suppress repeat proactive nudges. Entries
+    without a ``discovery_id`` or Redis errors remain fail-open.
     """
     if not results:
         return results
@@ -1234,7 +1287,21 @@ async def _dedupe_surfaced_kg(ctx: UpdateContext, results: list) -> list:
 
         redis = await get_redis()
         if not redis:
-            return results
+            agent_key = str(ctx.agent_uuid or "")
+            fresh: list = []
+            for entry in results:
+                did = entry.get("discovery_id")
+                if not did:
+                    fresh.append(entry)
+                    continue
+                if _ttl_cache_claim(
+                    _KG_SURFACED_MEMORY,
+                    (agent_key, str(did)),
+                    _KG_SURFACED_TTL_SECONDS,
+                    _MAX_KG_SURFACED_MEMORY,
+                ):
+                    fresh.append(entry)
+            return fresh
 
         key = f"kg_surfaced:{ctx.agent_uuid}"
         fresh: list = []
