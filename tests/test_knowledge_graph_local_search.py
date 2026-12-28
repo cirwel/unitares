@@ -456,3 +456,119 @@ async def test_local_search_incremental_refresh_picks_up_cross_process_inserts_a
     # DB refresh failure is non-fatal and falls back to cached vectors.
     raise_on_refresh = True
     assert await search_summaries("connection refused") == ["Database pool exhausted"]
+
+
+@pytest.mark.asyncio
+async def test_semantic_search_survives_concurrent_vector_eviction_in_worker(monkeypatch):
+    """Concurrent eviction from self._vectors while the worker thread encodes
+    the query must NOT raise KeyError / embeddings_failed."""
+    import asyncio
+    import threading
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+
+    from src import local_embedding_model
+
+    base_model = FakeModel()
+    entered_encode = threading.Event()
+    allow_finish = threading.Event()
+
+    class _PausingModel:
+        def encode(self, text: str):
+            entered_encode.set()
+            assert allow_finish.wait(timeout=5.0), "concurrent eviction did not run"
+            return base_model.encode(text)
+
+    monkeypatch.setattr(local_embedding_model, "ready", lambda: True)
+    monkeypatch.setattr(local_embedding_model, "get_model", lambda: _PausingModel())
+
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+    discoveries = {
+        "d1": {
+            "id": "d1",
+            "agent_id": "a",
+            "type": "insight",
+            "summary": "Login cookies vanish",
+            "details": "",
+            "status": "open",
+            "severity": "low",
+            "tags": [],
+            "timestamp": now.isoformat(),
+        },
+        "d2": {
+            "id": "d2",
+            "agent_id": "a",
+            "type": "insight",
+            "summary": "Database pool exhausted",
+            "details": "",
+            "status": "open",
+            "severity": "low",
+            "tags": [],
+            "timestamp": now.isoformat(),
+        },
+    }
+    embeddings_table = {
+        "d1": {
+            "discovery_id": "d1",
+            "embedding": base_model.encode("Login cookies vanish\n").tolist(),
+            "model_name": local_embedding_model.VECTOR_LABEL,
+            "updated_at": now,
+        },
+        "d2": {
+            "discovery_id": "d2",
+            "embedding": base_model.encode("Database pool exhausted\n").tolist(),
+            "model_name": local_embedding_model.VECTOR_LABEL,
+            "updated_at": now,
+        },
+    }
+
+    class _Conn:
+        async def fetch(self, sql, *args):
+            model_name = args[0]
+            if "SELECT discovery_id, updated_at" in sql and "embedding" not in sql:
+                return [
+                    {"discovery_id": row["discovery_id"], "updated_at": row["updated_at"]}
+                    for row in embeddings_table.values()
+                    if row["model_name"] == model_name
+                ]
+            return [row for row in embeddings_table.values() if row["model_name"] == model_name]
+
+    class _Db:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+        async def kg_ids_matching(self, **kwargs):
+            return set(discoveries.keys())
+
+        async def kg_get_discoveries_by_ids(self, ids):
+            return {did: discoveries[did] for did in ids if did in discoveries}
+
+    graph = local.KnowledgeGraphLocalSearch()
+    graph._db = _Db()
+    await graph._read_stored()
+    assert set(graph._vectors) == {"d1", "d2"}
+
+    async def evict_while_encoding():
+        await asyncio.to_thread(entered_encode.wait, 5.0)
+        assert entered_encode.is_set()
+        # Evict d1 from DB + in-memory cache via _refresh_vectors_from_db while
+        # rank() is paused inside model.encode(query).
+        del embeddings_table["d1"]
+        await graph._refresh_vectors_from_db()
+        assert "d1" not in graph._vectors
+        allow_finish.set()
+
+    search_task = asyncio.create_task(
+        graph.semantic_search(
+            "connection refused",
+            connectivity_weight=0.0,
+            temporal_decay=False,
+            status_weight=False,
+        )
+    )
+    evict_task = asyncio.create_task(evict_while_encoding())
+    result, _ = await asyncio.gather(search_task, evict_task)
+
+    assert isinstance(result, list), f"unexpected error tuple: {result!r}"
+    assert [node.summary for node, _ in result] == ["Database pool exhausted"]

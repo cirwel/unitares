@@ -302,18 +302,22 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         if not allowed:
             return []
         await self._refresh_vectors_from_db()
-        ids = [found for found in list(self._vectors) if found in allowed]
-        if not ids:
+        snapshot = [
+            (found, vec)
+            for found, vec in list(self._vectors.items())
+            if found in allowed
+        ]
+        if not snapshot:
             return []
 
         # More than asked for, because links, age and status reorder them below.
-        candidates = len(ids) if exclude_orphans else max(4 * limit, 100)
+        candidates = len(snapshot) if exclude_orphans else max(4 * limit, 100)
 
         def rank() -> List[tuple[str, float]]:
             wanted = local_embedding_model.get_model().encode(query)
-            scores = np.stack([self._vectors[found] for found in ids]) @ wanted
+            scores = np.stack([vec for _, vec in snapshot]) @ wanted
             best = np.argsort(-scores, kind="stable")[:candidates]
-            return [(ids[i], float(scores[i])) for i in best if scores[i] >= floor]
+            return [(snapshot[i][0], float(scores[i])) for i in best if scores[i] >= floor]
 
         try:
             scored = await asyncio.to_thread(rank)
