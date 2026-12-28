@@ -8770,3 +8770,121 @@ def test_a_long_review_keeps_its_verdict_line_with_other_line_endings(real_floor
     assert "(truncated; full text in the local .review-cache)" in body
     assert body.rstrip().endswith("VERDICT: FINDINGS(1)") and len(body) < 65536
     assert rg.record_reviewed(rec, body)
+
+
+def test_critical_workflows_are_listed_in_second_family_paths():
+    globs = rg.second_family_paths()
+    expected = (
+        ".github/workflows/agent-pr-relay.yml",
+        ".github/workflows/operator-login-agent-pr.yml",
+        ".github/workflows/promote-release.yml",
+        ".github/workflows/homebrew-release-sync.yml",
+        ".github/workflows/homebrew-tap-publish.yml",
+        ".github/workflows/publish-server-pypi.yml",
+        ".github/workflows/publish-sdk.yml",
+        ".github/workflows/publish-container.yml",
+        ".github/workflows/publish-mcp-registry.yml",
+        ".github/workflows/plugin-skill-sync.yml",
+        ".github/workflows/draft-base-refresh.yml",
+        ".github/workflows/codeql.yml",
+        ".github/workflows/repo-scope.yml",
+        ".github/workflows/detection-record.yml",
+        ".github/workflows/automerge-disarm.yml",
+        ".github/workflows/merge-content-check.yml",
+        ".github/workflows/orphan-push-guard.yml",
+        ".github/workflows/release-seams.yml",
+    )
+    for wf in expected:
+        assert rg.sensitive_paths([wf], globs) == [wf], f"{wf} missing from second_family_paths"
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("Classification: capability\n", True),
+    ("Class: capability\n", True),
+    ("**Classification:** `capability`\n", True),
+    ("`Classification: capability`\n", True),
+    ("Classification: fix\nClassification: capability\n", True),
+    ("Classification: fix\n", False),
+    ("Enforces two-family review on `Classification: capability` PRs.\n\nClassification: fix\n", False),
+    ("> Classification: capability\n\nClassification: fix\n", False),
+    ("```\nClassification: capability\n```\n\nClassification: fix\n", False),
+    ("No classification here.\n", False),
+])
+def test_is_capability_pr_parses_declarations_and_ignores_quoted_mentions(body, expected):
+    assert rg.is_capability_pr(body) is expected
+
+
+def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(monkeypatch, capsys):
+    plain = ["src/new_feature.py"]
+    key = "a" * 64
+
+    def run_ci(body, comments, lines=5):
+        monkeypatch.setattr(rg, "gh_json", lambda *a: {
+            "state": "open", "head": {"sha": "h", "ref": "codex/new-feature"},
+            "base": {"ref": "master"}, "body": body,
+        })
+        monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+        monkeypatch.setattr(rg, "changed_paths", lambda *a: plain)
+        monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
+        monkeypatch.setattr(rg, "base_waiver_policy", lambda base: rg.waiver_policy())
+        monkeypatch.setattr(rg, "sensitive_changed_lines", lambda *a: lines)
+        monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+        monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+        monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+        posted = []
+        monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+        assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+        return posted[0]
+
+    cap_body = "Adds a new tool.\n\nClassification: capability\n\n" + _signed("gpt-6.3-astra")
+    fix_body = "Fixes a bug.\n\nClassification: fix\n\n" + _signed("gpt-6.3-astra")
+    one_claude = [_comment(full_record(key, "CLEAN", 0, False, "claude"))]
+    two_indep = [
+        _comment(full_record(key, "CLEAN", 0, False, "claude")),
+        _comment(full_record(key, "CLEAN", 0, False, "antigravity", model="gemini-4-neon-high")),
+    ]
+    self_plus_one = [
+        _comment(full_record(key, "CLEAN", 0, False, "claude")),
+        _comment(full_record(key, "CLEAN", 0, False, "codex")),
+    ]
+
+    # Ordinary fix PR outside second_family_paths passes with 1 independent family.
+    assert run_ci(fix_body, one_claude)[3] == "success"
+
+    # Capability PR outside second_family_paths is held with 1 family or with self-review.
+    held = run_ci(cap_body, one_claude)
+    assert held[3] == "action_required" and "capability PR:" in held[4]
+    held_self = run_ci(cap_body, self_plus_one)
+    assert held_self[3] == "action_required" and "excluded author family: openai" in held_self[4]
+
+    # Capability PR passes with 2 independent families outside authors.
+    assert run_ci(cap_body, two_indep)[3] == "success"
+
+    # Capability PR with unknown authorship fails closed even with 2 reviewer families.
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {
+        "state": "open", "head": {"sha": "h", "ref": "feature/unsigned"},
+        "base": {"ref": "master"}, "body": "Classification: capability\n",
+    })
+    posted = []
+    monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    assert posted[0][3] == "action_required" and "authors: unknown" in posted[0][4]
+
+    # Bounded operator waiver lifts a small capability PR hold and refuses a large one.
+    waiver = _waiver_with(key, authors="openai")
+    waived = run_ci(cap_body, [*one_claude, waiver], lines=8)
+    assert waived[3] == "success" and "waived by the operator" in waived[4] and "capability PR" in waived[4]
+    too_big = run_ci(cap_body, [*one_claude, waiver], lines=50)
+    assert too_big[3] == "action_required"
+
+    # Local second_family_pass enforces the same hold on capability PRs.
+    _second_family_env(
+        monkeypatch, changed=plain, families={"anthropic"},
+        candidates=("claude", "codex", "antigravity"), authors=("openai",),
+    )
+    args = SimpleNamespace(base="origin/master", branch="codex/new-feature", budget=30, _pr_body=cap_body)
+    assert rg.second_family_pass(args, "o/r", 1, key, "h", 0) == rg.NEEDS_SECOND_FAMILY
+    out = capsys.readouterr().out
+    assert "classified as capability" in out and "--reviewer antigravity" in out
+    assert rg.second_family_pass(args, "o/r", 1, key, "h", 0, passed_family="google") == 0
+

@@ -1,0 +1,1 @@
+- **review-gate:** enforced two independent non-author model families on `Classification: capability` PRs regardless of path, and added credential-bearing, release/publish, PR-relay, and security/merge-gate GitHub workflows to `scripts/dev/review_policy.json` `second_family_paths`.

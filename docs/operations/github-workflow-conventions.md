@@ -61,16 +61,17 @@ veto by removing the label.
   2026-11-21, KG decision `2026-11-21T09:46:38.842814+00:00`) is held as a
   draft for the operator: its gate is two reviewer families outside the
   authors, and its owner marks it ready and labels it once both have passed. On
-  a `second_family_paths` file the `review` check enforces that.
+  a `second_family_paths` file or any `Classification: capability` PR, the
+  `review` check enforces that.
   `review_policy.json` deliberately leaves some files with an access decision
   off that list (its `_boundary` note names them, for example
-  `src/mcp_handlers/decorators.py`), and most capability surfaces sit outside it
-  too, so a change there passes `review` on one family. For a `capability` or an
-  auth or identity-enforcement change in such a file the owner gets the second
+  `src/mcp_handlers/decorators.py`), so a `fix` PR changing an unlisted auth or
+  identity-enforcement file passes `review` on one family. For an auth or
+  identity-enforcement change in such an unlisted file the owner gets the second
   family's review and names both families in the PR body. The owner marks the
   PR ready and applies `approved-to-merge` after both reviews and CI pass.
-  Use this explicit route for all such unlisted diffs, including auth and
-  identity-enforcement PRs classified as `fix`. The queue promotes a
+  Use this explicit route for all such unlisted auth and identity-enforcement
+  `fix` diffs. The queue promotes a
   `ready-when-validated` capability draft only when its diff touches a
   `second_family_paths` file. With no second family
   available, the PR waits for one or for the operator's word, as it would on a
@@ -823,12 +824,15 @@ the comment flags the omission. Check the review host's private `.review-cache`
 for the original answer and raw diagnostics.
 
 <a id="second-family-review"></a>
-**Second-family review for security-sensitive paths.** A diff that touches a
-path listed in `scripts/dev/review_policy.json` (OAuth, identity and auth, the
-MCP authorization gate, lease and effect authorization, the strong-model host
-adapter and Antigravity client, the dialectic reviewer's backends, the
-review gate itself with its provider switch, and every file in the governance-sensitivity manifest;
-`_boundary` in the file says what is deliberately left off) needs a passing full review from **two different model families** before
+**Second-family review for security-sensitive paths and capability PRs.** A diff
+that touches a path listed in `scripts/dev/review_policy.json` (OAuth, identity
+and auth, the MCP authorization gate, lease and effect authorization, the
+strong-model host adapter and Antigravity client, the dialectic reviewer's
+backends, the review gate itself with its provider switch, credential-bearing /
+release / publish / PR-relay / security workflows, and every file in the
+governance-sensitivity manifest; `_boundary` in the file says what is
+deliberately left off) — or any PR whose body declares `Classification: capability`
+— needs a passing full review from **two different model families** before
 the `review` check goes green. The gate excludes every contributing author
 family. Native Codex and the Codex CLI count as OpenAI, Claude as Anthropic
 and Gemini as Google. For Antigravity, the recorded model determines
