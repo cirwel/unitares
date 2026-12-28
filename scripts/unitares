@@ -1090,10 +1090,15 @@ _require_compose_install() {
         echo "error: no docker-compose.yml in $root" >&2
         return 1
     fi
-    if [ "${1:-}" = "existing" ] && ! _compose ps -a --services 2>/dev/null | grep -qx "governance-mcp"; then
-        echo "error: no UNITARES Docker Compose stack has been started from $root." >&2
-        echo "       Start one with: unitares start" >&2
-        return 1
+    if [ "${1:-}" = "existing" ] || [ "${1:-}" = "existing-or-volume" ]; then
+        if ! _compose ps -a --services 2>/dev/null | grep -qx "governance-mcp"; then
+            if [ "${1:-}" = "existing-or-volume" ] && _has_existing_postgres_volume; then
+                return 0
+            fi
+            echo "error: no UNITARES Docker Compose stack has been started from $root." >&2
+            echo "       Start one with: unitares start" >&2
+            return 1
+        fi
     fi
 }
 
@@ -1113,6 +1118,7 @@ cmd_start() {
         return $?
     fi
     _require_compose_install || return 1
+    _guard_absent_postgres_volume start || return 1
     _compose up -d --wait "$@"
 }
 
@@ -1130,7 +1136,7 @@ cmd_stop() {
         _homebrew_service stop "$@"
         return $?
     fi
-    _require_compose_install existing || return 1
+    _require_compose_install existing-or-volume || return 1
     _compose stop "$@"
 }
 
@@ -1139,7 +1145,7 @@ cmd_logs() {
         _homebrew_service logs "$@"
         return $?
     fi
-    _require_compose_install existing || return 1
+    _require_compose_install existing-or-volume || return 1
     if [ $# -eq 0 ]; then
         _compose logs -f --tail=100 governance-mcp
     else
@@ -1351,12 +1357,55 @@ _has_existing_postgres_volume() {
     return 1
 }
 
+_guard_absent_postgres_volume() {
+    # Fail closed before starting the new no-AGE PostgreSQL 18 image when no
+    # postgres-age container exists (e.g. after `docker compose down`) but the
+    # persistent postgres-age-data volume already exists, unless the operator
+    # explicitly confirms via UNITARES_AGE_VOLUME_VERIFIED=1 that Apache AGE
+    # has already been dropped from the volume.
+    local context="${1:-start}" target="${2:-}" vol_rc=0
+    if _compose ps -a --services 2>/dev/null | grep -qx postgres-age; then
+        return 0
+    fi
+    _has_existing_postgres_volume || vol_rc=$?
+    if [ "$vol_rc" -eq 1 ]; then
+        return 0
+    fi
+    if [ "$vol_rc" -eq 0 ] && [ "${UNITARES_AGE_VOLUME_VERIFIED:-0}" = "1" ]; then
+        return 0
+    fi
+    MIGRATION_AGE_SWAP_BLOCKED=1
+    MIGRATION_PG_CONTAINER_EXISTED=0
+    if [ "$vol_rc" -eq 0 ]; then
+        echo "error: no postgres-age container exists, but persistent volume 'postgres-age-data' already exists." >&2
+        echo "       Starting the new no-AGE PostgreSQL 18 image directly on an existing AGE volume would skip migration 089 AGE backfill and break future pg_dump." >&2
+        echo "       If Apache AGE has NOT yet been dropped from this volume:" >&2
+        echo "         1. Recreate/start postgres-age under your prior AGE-enabled image (e.g. ghcr.io/cirwel/unitares-postgres:v5.2.0) so age.so is present." >&2
+        echo "         2. Take a backup, apply migration 089, and run DROP EXTENSION IF EXISTS age CASCADE; inside that container." >&2
+        if [ "$context" = "update" ] && [ -n "$target" ]; then
+            echo "         3. Re-run 'unitares update --to ${target}'." >&2
+            echo "       If Apache AGE was ALREADY dropped before 'docker compose down':" >&2
+            echo "         UNITARES_AGE_VOLUME_VERIFIED=1 unitares update --to ${target}" >&2
+        else
+            echo "         3. Re-run 'unitares start'." >&2
+            echo "       If Apache AGE was ALREADY dropped before 'docker compose down':" >&2
+            echo "         UNITARES_AGE_VOLUME_VERIFIED=1 unitares start" >&2
+        fi
+    else
+        echo "error: could not inspect Docker volumes for 'postgres-age-data'; refusing to start a new database image over a potentially existing AGE volume." >&2
+    fi
+    return 1
+}
+
 _db_has_age_extension() {
     # Check whether Apache AGE is still installed in pg_extension on the running
     # postgres-age container. Prints 't' or 'f' (or empty on mock stubs) and
-    # returns non-zero if psql itself fails.
-    _compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc \
-        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'age')" 2>/dev/null | tr -d '[:space:]'
+    # returns non-zero if psql itself fails (capture before tr so pipefail is
+    # not required).
+    local out
+    out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc \
+        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'age')" 2>/dev/null) || return $?
+    printf '%s' "$out" | tr -d '[:space:]'
 }
 
 _migrate_quiesced() {
@@ -1375,6 +1424,7 @@ _migrate_quiesced() {
     # AGE-image swap guard fired); otherwise both writers stay stopped.
     local target="$1" plan apply_rc pg_preexisting=0 has_age="" existing_services=""
     MIGRATION_AGE_SWAP_BLOCKED=0
+    MIGRATION_PG_CONTAINER_EXISTED=0
     if MIGRATION_RUNNING_BEFORE=$(_compose ps --status running --services 2>/dev/null); then
         MIGRATION_RUNNING_BEFORE_OK=1
     else
@@ -1394,33 +1444,20 @@ _migrate_quiesced() {
     existing_services=$(_compose ps -a --services 2>/dev/null || true)
     if printf '%s\n' "$running" | grep -qx postgres-age; then
         pg_preexisting=1
+        MIGRATION_PG_CONTAINER_EXISTED=1
     elif printf '%s\n' "$existing_services" | grep -qx postgres-age; then
         pg_preexisting=1
+        MIGRATION_PG_CONTAINER_EXISTED=1
         echo "… Starting the existing database container without replacing its image"
         if ! _compose start postgres-age >/dev/null || ! _wait_for_postgres; then
             echo "error: the existing database container did not start; see: unitares logs postgres-age" >&2
             return 1
         fi
     else
-        local vol_rc=0
-        _has_existing_postgres_volume || vol_rc=$?
-        if [ "$vol_rc" -eq 0 ]; then
-            MIGRATION_AGE_SWAP_BLOCKED=1
-            echo "error: no postgres-age container exists, but persistent volume 'postgres-age-data' already exists." >&2
-            echo "       Starting the new no-AGE PostgreSQL 18 image directly on an existing AGE volume would skip migration 089 AGE backfill and break future pg_dump." >&2
-            echo "       If Apache AGE has NOT yet been dropped from this volume:" >&2
-            echo "         1. Recreate/start postgres-age under your prior AGE-enabled image (e.g. ghcr.io/cirwel/unitares-postgres:v5.2.0) so age.so is present." >&2
-            echo "         2. Take a backup, apply migration 089, and run DROP EXTENSION IF EXISTS age CASCADE; inside that container." >&2
-            echo "         3. Re-run 'unitares update --to ${target}'." >&2
-            echo "       If Apache AGE was ALREADY dropped before 'docker compose down':" >&2
-            echo "         docker compose up -d --build --wait postgres-age && unitares update --to ${target}" >&2
-            return 1
-        elif [ "$vol_rc" -ne 1 ]; then
-            echo "error: could not inspect Docker volumes for 'postgres-age-data'; refusing to start a new database image over a potentially existing AGE volume." >&2
-            return 1
-        fi
+        _guard_absent_postgres_volume update "$target" || return 1
         echo "… Starting the database"
         _compose up -d --build --wait postgres-age >/dev/null || { echo "error: the database did not start; see: unitares logs postgres-age" >&2; return 1; }
+        MIGRATION_PG_CONTAINER_EXISTED=1
     fi
     MIGRATION_SCHEMA_BEFORE=$(_db_schema_version)
     MIGRATION_SCHEMA_AFTER="$MIGRATION_SCHEMA_BEFORE"
@@ -1443,6 +1480,7 @@ _migrate_quiesced() {
             ;;
     esac
     if ! has_age=$(_db_has_age_extension); then
+        MIGRATION_AGE_SWAP_BLOCKED=1
         echo "error: could not verify whether Apache AGE is still installed in pg_extension; refusing to swap the database image." >&2
         return 1
     fi
@@ -1455,9 +1493,11 @@ _migrate_quiesced() {
                 return 1
             fi
         fi
-        local pg_user pg_db
+        local pg_user pg_db pg_user_ident pg_db_ident
         pg_user="$(_env_value POSTGRES_USER postgres)"
         pg_db="$(_env_value POSTGRES_DB governance)"
+        pg_user_ident="${pg_user//\"/\"\"}"
+        pg_db_ident="${pg_db//\"/\"\"}"
         echo "error: Apache AGE is still installed in pg_extension on the running postgres-age container." >&2
         if [[ "${MIGRATION_SCHEMA_AFTER:-}" =~ ^[0-9]+$ ]] && [ "$((10#${MIGRATION_SCHEMA_AFTER}))" -ge 89 ]; then
             echo "       Migration 089 (schema $((10#${MIGRATION_SCHEMA_AFTER}))) has preserved discovery edges (related, responds_to, supersedes) in knowledge.discovery_edges; relational lineage lives in core.identities." >&2
@@ -1467,7 +1507,7 @@ _migrate_quiesced() {
         echo "       Switching to the no-AGE PostgreSQL 18 image before dropping 'age' will break future pg_dump." >&2
         echo "       Drop the retired extension and remove 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
         echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" >&2
-        echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"ALTER DATABASE ${pg_db} RESET session_preload_libraries; ALTER ROLE ${pg_user} RESET session_preload_libraries;\"" >&2
+        echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"ALTER DATABASE \\\"${pg_db_ident}\\\" RESET session_preload_libraries; ALTER ROLE \\\"${pg_user_ident}\\\" RESET session_preload_libraries;\"" >&2
         return 1
     fi
     if [ "$pg_preexisting" = "1" ]; then
@@ -1508,7 +1548,11 @@ _recover_same_target_migration_failure() {
     # release's services over a partly migrated database (#2891).
     local target="$1"
     if [ "${MIGRATION_AGE_SWAP_BLOCKED:-0}" = "1" ]; then
-        echo "       Leaving postgres-age running on its current image with governance-mcp and lease-plane stopped." >&2
+        if [ "${MIGRATION_PG_CONTAINER_EXISTED:-0}" = "1" ]; then
+            echo "       Leaving postgres-age running on its current image with governance-mcp and lease-plane stopped." >&2
+        else
+            echo "       Leaving the existing postgres-age-data volume untouched (no database container started)." >&2
+        fi
         _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
         _backup_hint
         return 1
@@ -1544,8 +1588,12 @@ _rollback_code() {
     # BEAM assumes a uniqueness constraint that 078 removes.
     local root="$1" current="$2" current_sha="$3" target="$4"
     if [ "${MIGRATION_AGE_SWAP_BLOCKED:-0}" = "1" ]; then
-        echo "       Leaving ${target} checked out and postgres-age running on its current image with writers stopped." >&2
-        echo "       Drop Apache AGE as instructed above, then re-run 'unitares update --to ${target}'." >&2
+        if [ "${MIGRATION_PG_CONTAINER_EXISTED:-0}" = "1" ]; then
+            echo "       Leaving ${target} checked out and postgres-age running on its current image with writers stopped." >&2
+            echo "       Drop Apache AGE as instructed above, then re-run 'unitares update --to ${target}'." >&2
+        else
+            echo "       Leaving ${target} checked out and the existing postgres-age-data volume untouched (no database container started)." >&2
+        fi
         _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
         _backup_hint
         return 1
@@ -1594,7 +1642,7 @@ cmd_update() {
     if [ "$reexeced" = "1" ]; then
         reexec_target_sha="${UNITARES_UPDATE_TARGET_SHA:-}"
     fi
-    _require_compose_install existing || return 1
+    _require_compose_install existing-or-volume || return 1
 
     local root current current_sha target_sha
     root="$(_repo_root)"
@@ -1671,6 +1719,7 @@ cmd_update() {
     MIGRATION_SCHEMA_AFTER=""
     MIGRATION_APPLY_ATTEMPTED=0
     MIGRATION_AGE_SWAP_BLOCKED=0
+    MIGRATION_PG_CONTAINER_EXISTED=0
     MIGRATION_RUNNING_BEFORE=""
     MIGRATION_RUNNING_BEFORE_OK=0
     if [ "$current_sha" = "$target_sha" ]; then
@@ -1728,6 +1777,7 @@ cmd_update() {
             return 1
         fi
     else
+        _guard_absent_postgres_volume update "$target" || return 1
         if ! _compose up -d --wait postgres-age >/dev/null 2>&1; then
             echo "error: could not start postgres-age to check schema version before update." >&2
             return 1

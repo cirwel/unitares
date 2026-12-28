@@ -2156,14 +2156,15 @@ _migrate_quiesced v5.3.0
 
 def test_migrate_quiesced_custom_pg_env_and_pre_drop_backup_when_no_pending_migrations(tmp_path):
     """When No pending migrations AND age is still installed, _migrate_quiesced
-    must still take a pre-drop backup, interpolate custom POSTGRES_USER/POSTGRES_DB
-    into instructions, and warn honestly if schema < 89."""
-    (tmp_path / ".env").write_text("POSTGRES_USER=unitares_admin\nPOSTGRES_DB=unitares_prod\n")
+    must still take a pre-drop backup, interpolate custom hyphenated
+    POSTGRES_USER/POSTGRES_DB with properly quoted SQL identifiers into
+    instructions, and warn honestly if schema < 89."""
+    (tmp_path / ".env").write_text("POSTGRES_USER=unitares-app\nPOSTGRES_DB=unitares-prod\n")
     events = tmp_path / "events.log"
     script = f'''
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_guard_absent_postgres_volume()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
 _repo_root() {{ echo "{tmp_path}"; }}
-_migration_db_url() {{ echo "postgresql://unitares_admin:pw@localhost:5432/unitares_prod"; }}
+_migration_db_url() {{ echo "postgresql://unitares-app:pw@localhost:5432/unitares-prod"; }}
 _compose() {{
     printf 'compose %s\\n' "$*" >> "{events}"
     case "$*" in
@@ -2196,8 +2197,8 @@ _migrate_quiesced v5.3.0
     assert "backup v5.3.0" in events.read_text().splitlines()
     assert "WARNING: schema version is 88 (< 89)" in out.stderr
     assert "Migration 089 (schema" not in out.stderr
-    assert "psql -U unitares_admin -d unitares_prod -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" in out.stderr
-    assert "ALTER DATABASE unitares_prod RESET session_preload_libraries; ALTER ROLE unitares_admin RESET session_preload_libraries;" in out.stderr
+    assert 'psql -U unitares-app -d unitares-prod -c "DROP EXTENSION IF EXISTS age CASCADE;"' in out.stderr
+    assert 'ALTER DATABASE \\"unitares-prod\\" RESET session_preload_libraries; ALTER ROLE \\"unitares-app\\" RESET session_preload_libraries;' in out.stderr
     assert "psql -U postgres -d governance" not in out.stderr
 
 
@@ -2212,7 +2213,7 @@ def test_migrate_quiesced_blocks_existing_volume_when_container_absent_and_allow
     events = tmp_path / "events.log"
     vol_out = f"{tmp_path.name.lower()}_postgres-age-data" if volume_exists else ""
     script = f'''
-eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_guard_absent_postgres_volume()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p' "{CLI}")"
 _repo_root() {{ echo "{tmp_path}"; }}
 _migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
 docker() {{
@@ -2248,10 +2249,13 @@ _migrations() {{
     echo "No pending migrations"
     return 0
 }}
-unset COMPOSE_PROJECT_NAME
+unset COMPOSE_PROJECT_NAME UNITARES_AGE_VOLUME_VERIFIED
 _migrate_quiesced v5.3.0
 rc=$?
-printf 'rc=%d blocked=%s\\n' "$rc" "${{MIGRATION_AGE_SWAP_BLOCKED:-0}}" >> "{events}"
+printf 'rc=%d blocked=%s existed=%s\\n' "$rc" "${{MIGRATION_AGE_SWAP_BLOCKED:-0}}" "${{MIGRATION_PG_CONTAINER_EXISTED:-0}}" >> "{events}"
+if [ "$rc" -ne 0 ]; then
+    _recover_same_target_migration_failure v5.3.0
+fi
 exit "$rc"
 '''
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
@@ -2259,11 +2263,140 @@ exit "$rc"
     if volume_exists:
         assert out.returncode == 1
         assert "persistent volume 'postgres-age-data' already exists" in out.stderr
-        assert "If Apache AGE has NOT yet been dropped" in out.stderr
-        assert "If Apache AGE was ALREADY dropped" in out.stderr
+        assert "UNITARES_AGE_VOLUME_VERIFIED=1 unitares update --to v5.3.0" in out.stderr
+        assert "Leaving the existing postgres-age-data volume untouched" in out.stderr
+        assert "Leaving postgres-age running on its current image" not in out.stderr
         assert not any("up -d --build --wait postgres-age" in line for line in trace)
-        assert "rc=1 blocked=1" in trace
+        assert "rc=1 blocked=1 existed=0" in trace
     else:
         assert out.returncode == 0, out.stderr
         assert any("compose up -d --build --wait postgres-age" in line for line in trace)
-        assert "rc=0 blocked=0" in trace
+        assert "rc=0 blocked=0 existed=1" in trace
+
+
+def test_migrate_quiesced_blocks_recovery_restart_when_age_probe_fails(tmp_path):
+    """When _db_has_age_extension fails (non-zero psql exit), _migrate_quiesced
+    must set MIGRATION_AGE_SWAP_BLOCKED=1 so same-target recovery never runs
+    `compose up -d --no-build --wait postgres-age`."""
+    events = tmp_path / "events.log"
+    script = f'''
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_guard_absent_postgres_volume()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{tmp_path}"; }}
+_migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+_compose() {{
+    printf 'compose %s\\n' "$*" >> "{events}"
+    case "$*" in
+        "ps --status running --services")
+            printf 'postgres-age\\n'
+            return 0
+            ;;
+        "ps -a --services")
+            printf 'postgres-age\\n'
+            return 0
+            ;;
+        *"SELECT COALESCE(MAX(version), 0)"*)
+            echo 89
+            return 0
+            ;;
+        *"pg_extension WHERE extname = 'age'"*)
+            return 2
+            ;;
+    esac
+    return 0
+}}
+_migrations() {{ echo "No pending migrations"; return 0; }}
+_migrate_quiesced v5.3.0
+rc=$?
+printf 'rc=%d blocked=%s\\n' "$rc" "${{MIGRATION_AGE_SWAP_BLOCKED:-0}}" >> "{events}"
+_recover_same_target_migration_failure v5.3.0
+exit "$rc"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 1
+    assert "could not verify whether Apache AGE is still installed" in out.stderr
+    assert "Leaving postgres-age running on its current image" in out.stderr
+    trace = events.read_text().splitlines()
+    assert "rc=1 blocked=1" in trace
+    assert not any("up -d --no-build --wait" in line for line in trace)
+    assert not any("up -d --build --wait postgres-age" in line for line in trace)
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_cmd_start_and_cmd_update_guard_existing_volume_after_compose_down(tmp_path, verified):
+    """End-to-end check after `docker compose down` (no containers, existing
+    postgres-age-data volume): both `unitares start` and `unitares update`
+    (same-target AND cross-version preflight) must refuse before `compose up`
+    unless UNITARES_AGE_VOLUME_VERIFIED=1 is set, and `unitares update` must
+    reach the volume guard instead of telling the operator to run `unitares start`."""
+    env, log = _fake_bin(tmp_path, launchd=False, compose=True, services="")
+    repo, remote = _checkout_on_release(tmp_path)
+    env["UNITARES_UPDATE_REMOTE"] = str(remote)
+    # Create a v2.0.0 tag on remote so we can also exercise cross-version preflight.
+    work = tmp_path / "work_v2_vol"
+    subprocess.run(["git", "clone", "-q", str(remote), str(work)], check=True)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(work)]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "v2.0.0"], check=True)
+    subprocess.run([*git, "tag", "-a", "v2.0.0", "-m", "v2.0.0"], check=True)
+    subprocess.run(["git", "-C", str(work), "push", "-q", "origin", "HEAD:refs/heads/master", "--tags"], check=True)
+
+    # Teach fake docker stub to report an existing postgres-age-data volume and no containers.
+    vol_name = f"{repo.name.lower()}_postgres-age-data"
+    docker_bin = tmp_path / "bin" / "docker"
+    docker_bin.write_text(
+        docker_bin.read_text().replace(
+            "\nexit 0\n",
+            f'\ncase "$*" in "volume ls"*) printf \'%s\\n\' "{vol_name}"; exit 0 ;; '
+            '*"SELECT COALESCE(MAX(version), 0)"*) echo 89; exit 0 ;; '
+            '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; esac\nexit 0\n',
+        )
+    )
+    docker_bin.chmod(0o755)
+    (repo / "scripts" / "dev").mkdir(parents=True, exist_ok=True)
+    (repo / "scripts" / "dev" / "apply_migrations.py").write_text("print('No pending migrations')\n")
+    env["UNITARES_AGE_VOLUME_VERIFIED"] = "1" if verified else "0"
+
+    # 1) `unitares start`
+    log.unlink(missing_ok=True)
+    start_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    start_calls = log.read_text() if log.exists() else ""
+    if not verified:
+        assert start_res.returncode == 1
+        assert "persistent volume 'postgres-age-data' already exists" in start_res.stderr
+        assert "UNITARES_AGE_VOLUME_VERIFIED=1 unitares start" in start_res.stderr
+        assert " up " not in start_calls
+    else:
+        assert start_res.returncode == 0, start_res.stderr
+        assert "up -d --wait" in start_calls
+
+    # 2) `unitares update --to v1.0.0 --yes` (same-target)
+    log.unlink(missing_ok=True)
+    same_res = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "update", "--to", "v1.0.0", "--yes"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    same_calls = log.read_text() if log.exists() else ""
+    assert "Start one with: unitares start" not in same_res.stderr
+    if not verified:
+        assert same_res.returncode == 1
+        assert "persistent volume 'postgres-age-data' already exists" in same_res.stderr
+        assert "Leaving the existing postgres-age-data volume untouched" in same_res.stderr
+        assert " up " not in same_calls
+    else:
+        # Proceeds past the volume guard into `compose up -d --build --wait postgres-age`.
+        assert "up -d --build --wait postgres-age" in same_calls
+
+    # 3) `unitares update --to v2.0.0 --yes` (cross-version preflight)
+    if not verified:
+        log.unlink(missing_ok=True)
+        cross_res = subprocess.run(
+            [str(repo / "scripts" / "unitares"), "update", "--to", "v2.0.0", "--yes"],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        cross_calls = log.read_text() if log.exists() else ""
+        assert cross_res.returncode == 1
+        assert "Start one with: unitares start" not in cross_res.stderr
+        assert "persistent volume 'postgres-age-data' already exists" in cross_res.stderr
+        assert " up " not in cross_calls

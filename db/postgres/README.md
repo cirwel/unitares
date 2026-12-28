@@ -109,16 +109,18 @@ container is started in place with `docker compose start`, never rebuilt first):
    `postgres-age` to the no-AGE PostgreSQL 18 image and bring the stack back up:
 
 ```bash
-docker compose exec -T postgres-age psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "DROP EXTENSION IF EXISTS age CASCADE;"
-docker compose exec -T postgres-age psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "ALTER DATABASE \"${POSTGRES_DB:-governance}\" RESET session_preload_libraries; ALTER ROLE \"${POSTGRES_USER:-postgres}\" RESET session_preload_libraries;"
+docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "DROP EXTENSION IF EXISTS age CASCADE;"'
+docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "ALTER DATABASE \"${POSTGRES_DB:-governance}\" RESET session_preload_libraries; ALTER ROLE \"${POSTGRES_USER:-postgres}\" RESET session_preload_libraries;"'
 ./scripts/unitares update --to <target>
 ```
 
-If you ran `docker compose down` before updating (removing the container while
-preserving the `postgres-age-data` volume), `unitares update` refuses to mount
-the new no-AGE image directly onto the existing volume until you either recreate
-`postgres-age` on your prior AGE image to run migration `089` and drop `age`, or
-explicitly start `postgres-age` after confirming `age` was already dropped.
+If you ran `docker compose down` before updating (removing containers while
+preserving the `postgres-age-data` volume), both `unitares start` and
+`unitares update` refuse to mount the new no-AGE image directly onto the
+existing volume until you either recreate `postgres-age` under your prior
+AGE-enabled image to run migration `089` and drop `age`, or explicitly confirm
+`age` was already dropped with `UNITARES_AGE_VOLUME_VERIFIED=1 unitares update --to <target>`
+(or `UNITARES_AGE_VOLUME_VERIFIED=1 unitares start`).
 
 ### Upgrading an existing Homebrew Apache AGE installation
 
