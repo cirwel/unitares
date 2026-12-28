@@ -201,13 +201,23 @@ deploy_lib_verify_migration_sources() {
 # deploy-lease-plane.sh that temporarily override HOME still resolve the
 # operator's deploy-tree-lock binary on refusal/restore paths.
 _DEPLOY_LIB_OPERATOR_HOME="${HOME:-}"
+_DEPLOY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P || true)"
 
 _deploy_lib_with_tree_lock() {
-  local deploy="$1" lock_bin=""
+  local deploy="$1" lock_bin="" bundled="" _lrc=0
   shift
   if [[ -n "${UNITARES_DEPLOY_TREE_LOCK:-}" ]]; then
     if [[ "$UNITARES_DEPLOY_TREE_LOCK" == "none" || "$UNITARES_DEPLOY_TREE_LOCK" == "0" ]]; then
       "$@"
+      return $?
+    fi
+    if [[ "$UNITARES_DEPLOY_TREE_LOCK" == "auto" ]]; then
+      bundled="${_DEPLOY_LIB_DIR}/deploy-tree-lock"
+      if [[ ! -x "$bundled" ]]; then
+        echo "[deploy-lib] REFUSING: UNITARES_DEPLOY_TREE_LOCK=auto but bundled $bundled is not executable" >&2
+        return 126
+      fi
+      "$bundled" run "$deploy" -- "$@"
       return $?
     fi
     if [[ ! -x "$UNITARES_DEPLOY_TREE_LOCK" ]]; then
@@ -228,6 +238,20 @@ _deploy_lib_with_tree_lock() {
       return $?
     fi
   done
+  # Self-contained public fallback: if the operator locked `$deploy` using the
+  # bundled scripts/ops/deploy-tree-lock without installing a user-bin symlink,
+  # preserve that lock transparently without unexpectedly locking unlocked trees.
+  bundled="${_DEPLOY_LIB_DIR}/deploy-tree-lock"
+  if [[ -n "$_DEPLOY_LIB_DIR" && -x "$bundled" && -e "$deploy/.git" ]]; then
+    "$bundled" status --any-locked "$deploy" >/dev/null 2>&1 || _lrc=$?
+    if [[ "$_lrc" -eq 0 ]]; then
+      "$bundled" run "$deploy" -- "$@"
+      return $?
+    elif [[ "$_lrc" -ne 3 ]]; then
+      echo "[deploy-lib] REFUSING: could not verify lock state of $deploy via $bundled (rc=$_lrc)" >&2
+      return 126
+    fi
+  fi
   "$@"
 }
 

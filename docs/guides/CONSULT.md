@@ -144,7 +144,7 @@ projects:
 ```
 
 Then restart the agent orchestrator, which must run with
-[launch profiles](../proposals/active/inference-hosts-config-v0.md#25-secrets-and-the-spawn-path-named-launch-profiles).
+[launch profiles](../operations/inference-hosts-reference.md#launch-profiles).
 An agent opts in per call:
 
 ```
