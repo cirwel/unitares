@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -821,12 +822,18 @@ def test_required_reviewer_rule_without_people_fails_closed(tmp_path: Path):
         response = (
             '{"protection_rules": [{"type":"required_reviewers",'
             f'"reviewers":{reviewers}'
-            "]}]}"
+            "}]}"
         )
-        assert _run_gate(tmp_path, response).returncode != 0
+        json.loads(response)
+        result = _run_gate(tmp_path, response)
+        assert result.returncode != 0
+        assert "must exist with a required reviewer" in result.stderr
 
     missing_reviewers = '{"protection_rules":[{"type":"required_reviewers"}]}'
-    assert _run_gate(tmp_path, missing_reviewers).returncode != 0
+    json.loads(missing_reviewers)
+    result = _run_gate(tmp_path, missing_reviewers)
+    assert result.returncode != 0
+    assert "must exist with a required reviewer" in result.stderr
 
 
 def test_malformed_reviewer_entries_fail_closed(tmp_path: Path):
@@ -845,6 +852,7 @@ def test_malformed_reviewer_entries_fail_closed(tmp_path: Path):
             f"{reviewer}"
             "]}]}"
         )
+        json.loads(response)
         assert _run_gate(tmp_path, response).returncode != 0, reviewer
 
 
