@@ -286,8 +286,10 @@ veto by removing the label.
   `Classification: capability`. The queue promotes a `capability` draft only when the
   diff touches a `second_family_paths` file and `review` passed without a waiver;
   on an unlisted `capability` PR, `review` also enforces two independent model
-  families (including blocking unreviewed PRs), and the owner marks ready and
-  applies `approved-to-merge` once both families and CI pass. On an unlisted auth
+  families (and the merge queue requires `review=SUCCESS` before arming merge),
+  and the owner marks ready and applies `approved-to-merge` once both families
+  and CI pass. Markdown-only `docs/proposals/*.md` PRs remain under
+  `proposal_advisory`. On an unlisted auth
   or identity-enforcement `fix` diff, `review` passes on one family and the owner
   gets the second family before marking ready. Removing the label withdraws the declaration.
 
@@ -834,10 +836,12 @@ backends, the review gate itself with its provider switch, every GitHub workflow
 with write permissions, deployment environments, secrets, `pull_request_target`,
 or `workflow_run` triggers plus `repo-scope.yml` and `release-seams.yml`, and
 every file in the governance-sensitivity manifest; `_boundary` in the file says
-what is deliberately left off) — or any PR whose body declares
+what is deliberately left off) — or any non-proposal PR whose body declares
 `Classification: capability` — needs a passing full review from **two different
-model families** before the `review` check goes green (unreviewed capability PRs
-fail closed as `action_required` instead of `neutral`). The gate excludes every contributing author
+model families** before the `review` check goes green (and the merge queue
+requires `review=SUCCESS` on capability PRs before arming merge; Markdown-only
+`docs/proposals/*.md` PRs remain under `proposal_advisory` in both CI and local
+`review.sh`). The gate excludes every contributing author
 family. Native Codex and the Codex CLI count as OpenAI, Claude as Anthropic
 and Gemini as Google. For Antigravity, the recorded model determines
 the family. Hosted GPT-OSS through Antigravity counts as OpenAI. Gemma

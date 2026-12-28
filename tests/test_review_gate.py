@@ -8781,26 +8781,34 @@ def test_every_privileged_or_write_workflow_is_in_second_family_paths():
         ".github/workflows/repo-scope.yml",
         ".github/workflows/release-seams.yml",
     }
-    for wf_path in sorted((repo_root / ".github" / "workflows").glob("*.yml")):
+    wf_dir = repo_root / ".github" / "workflows"
+    wf_paths = sorted(set(wf_dir.glob("*.yml")) | set(wf_dir.glob("*.yaml")))
+
+    def _has_write_perm(perms) -> bool:
+        if isinstance(perms, str):
+            return perms.strip().lower() == "write-all"
+        return isinstance(perms, dict) and any(v == "write" for v in perms.values())
+
+    assert _has_write_perm("write-all") is True
+    assert _has_write_perm("read-all") is False
+
+    for wf_path in wf_paths:
         text = wf_path.read_text(encoding="utf-8")
         data = yaml.safe_load(text) or {}
         on_block = data.get(True, data.get("on", {})) or {}
         triggers = set(on_block.keys()) if isinstance(on_block, dict) else {str(on_block)}
-        has_write = False
+        has_write = _has_write_perm(data.get("permissions"))
         has_env = False
-
-        def _has_write_perm(perms) -> bool:
-            return isinstance(perms, dict) and any(v == "write" for v in perms.values())
-
-        if _has_write_perm(data.get("permissions")):
-            has_write = True
+        has_job_secrets = False
         for job in (data.get("jobs") or {}).values():
             if isinstance(job, dict):
                 if _has_write_perm(job.get("permissions")):
                     has_write = True
                 if "environment" in job:
                     has_env = True
-        has_secrets = bool(re.search(r"\bsecrets\.", text))
+                if "secrets" in job:
+                    has_job_secrets = True
+        has_secrets = has_job_secrets or bool(re.search(r"\bsecrets(?:\.|\[|\s*:\s*inherit\b)", text))
         if has_write or has_env or has_secrets or "pull_request_target" in triggers or "workflow_run" in triggers:
             required.add(str(wf_path.relative_to(repo_root)))
 
@@ -8825,13 +8833,19 @@ def test_is_capability_pr_matches_repo_wide_classification_rules(body, expected)
     assert rg.is_capability_pr(body) is expected
 
 
-def test_waiver_target_paths_covers_all_changed_files_for_capability_prs():
+def test_waiver_target_paths_covers_all_changed_files_for_capability_prs(monkeypatch):
     mixed = ["src/oauth_provider.py", "src/new_tool.py", "tests/test_new_tool.py"]
     assert rg.waiver_target_paths(mixed, ["src/oauth_provider.py"], capability=False) == ["src/oauth_provider.py"]
     assert rg.waiver_target_paths(mixed, ["src/oauth_provider.py"], capability=True) == mixed
     assert rg.waiver_target_paths(["src/new_tool.py"], [], capability=True) == ["src/new_tool.py"]
     assert rg.waiver_target_paths(None, ["(changed paths unreadable)"], capability=True) == ["(changed paths unreadable)"]
     assert rg.sensitive_changed_lines("origin/master", "HEAD", []) is None
+
+    # Pathspec magic characters (such as a file named `:(exclude)*`) must be quoted literally.
+    seen_cmd: list[list[str]] = []
+    monkeypatch.setattr(rg, "_launch", lambda cmd, **k: seen_cmd.append(list(cmd)) or SimpleNamespace(returncode=0, stdout="12\t0\t:(exclude)*\n"))
+    assert rg.sensitive_changed_lines("origin/master", "HEAD", [":(exclude)*", "src/a.py"]) == 12
+    assert seen_cmd == [["git", "diff", "--numstat", "--no-renames", "origin/master...HEAD", "--", ":(literal):(exclude)*", ":(literal)src/a.py"]]
 
 
 def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(monkeypatch, capsys):
@@ -8846,7 +8860,10 @@ def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(
             "state": "open", "head": {"sha": "h", "ref": "codex/new-feature"},
             "base": {"ref": "master"}, "body": body,
         })
-        monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+        monkeypatch.setattr(
+            rg, "git",
+            lambda *a, **k: '{"proposal_advisory": true}' if a and a[0] == "show" else "",
+        )
         monkeypatch.setattr(rg, "changed_paths", lambda *a: files)
         monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
         monkeypatch.setattr(rg, "base_waiver_policy", lambda base: rg.waiver_policy())
@@ -8872,12 +8889,18 @@ def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(
         _comment(full_record(key, "CLEAN", 0, False, "codex")),
     ]
 
-    # Unreviewed capability PR fails closed as action_required (not neutral) and cannot be waived.
+    # Unreviewed capability PR stays neutral (matching sensitive paths so unreviewed drafts are
+    # not misclassified as CI-RED; the merge queue requires review=SUCCESS) and cannot be waived.
     waiver = _waiver_with(key, authors="openai")
     unreviewed = run_ci(cap_body, [])
-    assert unreviewed[3] == "action_required" and "capability PR:" in unreviewed[4]
+    assert unreviewed[3] == "neutral"
     unreviewed_with_waiver = run_ci(cap_body, [waiver], lines=3)
-    assert unreviewed_with_waiver[3] == "action_required"
+    assert unreviewed_with_waiver[3] == "neutral"
+
+    # Markdown-only docs/proposals PR stays advisory in CI even if classified capability.
+    proposal = ["docs/proposals/active/demo-v0.md"]
+    prop_ci = run_ci(cap_body, one_claude, changed=proposal)
+    assert prop_ci[3] == "success" and "proposal-only advisory:" in prop_ci[4]
 
     # Ordinary fix PR outside second_family_paths passes with 1 independent family (and stays neutral if unreviewed).
     assert run_ci(fix_body, [])[3] == "neutral"
@@ -8929,4 +8952,16 @@ def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(
     out = capsys.readouterr().out
     assert "classified as capability" in out and "--reviewer antigravity" in out
     assert rg.second_family_pass(args, "o/r", 1, key, "h", 0, passed_family="google") == 0
+
+    # Local review.sh matches CI on Markdown-only docs/proposals capability PRs.
+    _second_family_env(
+        monkeypatch, changed=proposal, families={"anthropic"},
+        candidates=("claude", "codex", "antigravity"), authors=("openai",),
+    )
+    monkeypatch.setattr(
+        rg, "git",
+        lambda *a, **k: '{"proposal_advisory": true}' if a and a[0] == "show" else "",
+    )
+    prop_args = SimpleNamespace(base="origin/master", branch="codex/prop", budget=30, _pr_body=cap_body)
+    assert rg.second_family_pass(prop_args, "o/r", 1, key, "h", 0) == 0
 

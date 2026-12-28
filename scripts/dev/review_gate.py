@@ -2528,31 +2528,26 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
 
     Author families are excluded even when recorded on the PR, and unknown PR
     authorship fails closed on sensitive/capability diffs (matching waiver semantics).
-    On a capability PR, a neutral (missing/failed) check is also elevated to
-    action_required so an unreviewed capability PR outside second_family_paths
-    cannot merge under branch protection.
+    Missing/failed reviews remain neutral (like sensitive paths, avoiding false
+    CI-RED states on unreviewed drafts); the merge queue (`pr-babysitter.sh`
+    `unmet_required_checks`) requires `review=SUCCESS` on both sensitive paths
+    and capability PRs before arming merge.
     The message states the facts an operator needs (who passed, who wrote it,
     who could still review) and no command: when no family outside the
     authors remains, the way forward is an operator decision, not a rerun.
     It names that decision in words (a waiver with a line allowance, and the
     one thing that rules it out), because "needs an operator decision" alone
     was read on #3222 as "no route exists"."""
-    if not sensitive and not capability:
+    if conclusion != "success" or (not sensitive and not capability):
+        return conclusion, desc
+    independent = independent_families(families, authors)
+    if len(independent) >= 2:
         return conclusion, desc
     if sensitive:
         more = f" (+{len(sensitive) - 1} more)" if len(sensitive) > 1 else ""
         subject = f"security-sensitive path {sensitive[0]}{more}"
     else:
         subject = "capability PR"
-    if conclusion != "success":
-        if capability and conclusion == "neutral":
-            return ("action_required",
-                    f"{subject}: needs passing reviews from two independent model families "
-                    f"({desc})")
-        return conclusion, desc
-    independent = independent_families(families, authors)
-    if len(independent) >= 2:
-        return conclusion, desc
     if not authors:
         have = ", ".join(sorted(families)) or "none"
         return ("action_required",
@@ -2644,8 +2639,9 @@ def sensitive_changed_lines(base: str, head: str, sensitive: list[str]) -> int |
     (a binary change or an unreadable diff is never small)."""
     if not sensitive or sensitive == ["(changed paths unreadable)"]:
         return None
+    pathspecs = [f":(literal){p}" for p in sensitive]
     try:
-        proc = _launch(["git", "diff", "--numstat", "--no-renames", f"{base}...{head}", "--", *sensitive],
+        proc = _launch(["git", "diff", "--numstat", "--no-renames", f"{base}...{head}", "--", *pathspecs],
                        capture_output=True, text=True)
     except Exception:  # noqa: BLE001
         return None
@@ -5185,7 +5181,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     if refreshed_body is not None:
         args._pr_body = refreshed_body
     capability = is_capability_pr(getattr(args, "_pr_body", "") or "")
-    if not sensitive and not capability:
+    if (not sensitive and not capability) or proposal_advisory(changed, base):
         return result
     waiver_paths = waiver_target_paths(changed, sensitive, capability)
     try:
@@ -5805,7 +5801,8 @@ def cmd_waive(args) -> int:
         print(f"[review] cannot waive: this PR already carries {len(already)} waiver(s) "
               f"(limit {policy['max_per_pr']}); split the PR or get a second family")
         return 1
-    hunks = git("diff", "--no-renames", f"{args.base}...{head}", "--", *waiver_paths, check=False)
+    pathspecs = [f":(literal){p}" for p in waiver_paths]
+    hunks = git("diff", "--no-renames", f"{args.base}...{head}", "--", *pathspecs, check=False)
     if len(hunks) > 6000:
         hunks = hunks[:6000] + "\n… (truncated)"
     terms = f" allow_lines={allow}" if allow is not None else ""
