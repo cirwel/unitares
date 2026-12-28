@@ -2867,9 +2867,18 @@ _migrate_legacy_redis_state
     # `# comment` in `.env` (`REDIS_ENABLED=0 # disable optional Redis`) is
     # resolved by real `docker compose config --format json` to `0`, so
     # `_redis_is_opted_in` returns 1 (NOT opted in).
-    has_compose = (
-        subprocess.run(["docker", "compose", "version"], capture_output=True).returncode == 0
-    )
+    import shutil
+
+    try:
+        has_compose = (
+            shutil.which("docker") is not None
+            and subprocess.run(
+                ["docker", "compose", "version"], capture_output=True
+            ).returncode
+            == 0
+        )
+    except OSError:
+        has_compose = False
     if has_compose:
         live_dir = tmp_path / "live_inline_comment"
         live_dir.mkdir()
