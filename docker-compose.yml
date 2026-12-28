@@ -211,6 +211,11 @@ services:
       # anchors, OAuth state, and provider cooldowns live in PostgreSQL.
       REDIS_URL: ${REDIS_URL:-}
       REDIS_ENABLED: ${REDIS_ENABLED:-}
+      # PostgreSQL session-binding mirror/primary flags default ON when unset/empty.
+      # Set UNITARES_SESSION_MIRROR_APPLY=0 (with REDIS_URL + --profile redis) in
+      # .env for emergency rollback to legacy Redis-first resolution.
+      UNITARES_SESSION_MIRROR_APPLY: ${UNITARES_SESSION_MIRROR_APPLY:-}
+      UNITARES_SESSION_MIRROR_SHADOW: ${UNITARES_SESSION_MIRROR_SHADOW:-}
       # PostgreSQL rows stay the canonical KG store; the AGE backend also writes
       # the graph over them (AUTHORED, RELATED_TO, TAGGED, RESPONDS_TO,
       # SUPERSEDES), which supersession pointers and semantic search need. The

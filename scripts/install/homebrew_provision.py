@@ -29,6 +29,7 @@ try:
         Refusal,
         SERVICES,
         WRITERS,
+        local_url,
         read_config,
         run,
     )
@@ -38,6 +39,7 @@ except ImportError:  # installed script entrypoint
         Refusal,
         SERVICES,
         WRITERS,
+        local_url,
         read_config,
         run,
     )
@@ -221,19 +223,17 @@ SELECT json_build_object(
         )
 
     def _redis_endpoint(self) -> tuple[str, int, int, str | None]:
-        """Parse host, port, DB index, and optional password from REDIS_URL."""
-        from urllib.parse import unquote, urlsplit
+        """Validate REDIS_URL via homebrew_services.local_url and parse (host, port, db, password)."""
+        from urllib.parse import unquote
 
         source = (self.state or {}).get('config') or self.env
         raw_url = (source.get('REDIS_URL') or '').strip()
-        if not raw_url:
-            return ('127.0.0.1', 6379, 0, None)
-        parsed = urlsplit(raw_url)
+        effective_url = raw_url or 'redis://127.0.0.1:6379/0'
+        # Enforce the exact same local loopback + port 6379 contract that
+        # homebrew_services.configure() enforces, so invalid URLs/ports fail in
+        # preflight() before PostgreSQL role/DB mutation begins.
+        parsed, port = local_url(effective_url, ('redis',), 6379)
         host = parsed.hostname or '127.0.0.1'
-        try:
-            port = parsed.port or 6379
-        except ValueError as exc:
-            raise Refusal(f'Invalid REDIS_URL port: {raw_url}') from exc
         raw_db = (parsed.path or '').lstrip('/')
         if not raw_db:
             db = 0
@@ -241,13 +241,19 @@ SELECT json_build_object(
             try:
                 db = int(raw_db)
             except ValueError as exc:
-                raise Refusal(f'Invalid REDIS_URL database index: {raw_url}') from exc
+                raise Refusal(f'Invalid REDIS_URL database index: {effective_url}') from exc
             if db < 0:
-                raise Refusal(f'Invalid REDIS_URL database index: {raw_url}')
+                raise Refusal(f'Invalid REDIS_URL database index: {effective_url}')
         password = unquote(parsed.password) if parsed.password is not None else None
         return (host, port, db, password)
 
     def preflight(self):
+        use_redis = self._redis_opted_in()
+        self.brew.redis_configured = use_redis
+        if use_redis:
+            # Validate REDIS_URL scheme, loopback host, port 6379, and DB index
+            # before mutating any Homebrew or PostgreSQL state.
+            self._redis_endpoint()
         self.brew.check_installation()
         self.brew.check_update_barrier()
         records = self.brew.info()
@@ -258,8 +264,12 @@ SELECT json_build_object(
         if postgres_command != [str(self.brew.prefix / 'opt/postgresql@17/bin/postgres'),
                                 '-D', str(self.brew.prefix / 'var/postgresql@17')]:
             raise Refusal('PostgreSQL has a custom service command; use its own provisioning procedure.')
-        use_redis = self._redis_opted_in()
         redis_record = records.get('redis') if use_redis else None
+        if use_redis and redis_record is None:
+            raise Refusal(
+                'Redis is enabled in configuration, but the Homebrew redis formula is not installed. '
+                'Install redis (`brew install redis`) or unset REDIS_URL / REDIS_ENABLED.'
+            )
         if redis_record is not None:
             if shlex.split(redis_record.get('command', '')) != [
                     str(self.brew.prefix / 'opt/redis/bin/redis-server'), str(self.brew.prefix / 'etc/redis.conf')]:

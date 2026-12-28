@@ -183,12 +183,16 @@ async def _cache_session(
     # Mirror the bind fingerprint into the in-memory parallel dict consumed
     # by the sync PATH 1 check in shared.py:_check_path1_fingerprint_sync.
     # Only write on first bind so re-binds (legitimate or not) don't
-    # silently overwrite the original owner's fingerprint.
+    # silently overwrite the original owner's fingerprint. Track whether THIS
+    # call wrote it so mint_guard rollbacks below never leave an attacker/ghost
+    # fingerprint behind.
+    wrote_bind_fingerprint = False
     if bind_ip_ua:
         try:
             from .shared import _bind_fingerprints
             if session_key not in _bind_fingerprints:
                 _bind_fingerprints[session_key] = bind_ip_ua
+                wrote_bind_fingerprint = True
         except Exception as e:
             logger.debug(f"_bind_fingerprints update failed: {e}")
 
@@ -223,11 +227,13 @@ async def _cache_session(
             )
         if redis_preblocked:
             try:
-                from .shared import _session_identities
+                from .shared import _bind_fingerprints, _session_identities
                 if had_prior_in_memory:
                     _session_identities[session_key] = prior_in_memory_binding
                 else:
                     _session_identities.pop(session_key, None)
+                if wrote_bind_fingerprint:
+                    _bind_fingerprints.pop(session_key, None)
             except Exception:
                 pass
             return
@@ -283,13 +289,16 @@ async def _cache_session(
 
     if pg_outcome == "blocked":
         # S21-a: PostgreSQL already holds a live binding for a different UUID.
-        # Undo any fresh in-memory insertion and do NOT overwrite Redis.
+        # Undo any fresh in-memory insertion (including bind fingerprint) and
+        # do NOT overwrite Redis.
         try:
-            from .shared import _session_identities
+            from .shared import _bind_fingerprints, _session_identities
             if had_prior_in_memory:
                 _session_identities[session_key] = prior_in_memory_binding
             else:
                 _session_identities.pop(session_key, None)
+            if wrote_bind_fingerprint:
+                _bind_fingerprints.pop(session_key, None)
         except Exception:
             pass
         return

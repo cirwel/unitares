@@ -1074,6 +1074,96 @@ async def test_pg_write_timeout_preserves_in_memory_fallback_and_honors_unbind_a
 
 
 @pytest.mark.asyncio
+async def test_mint_guard_block_rolls_back_fresh_bind_fingerprint_but_preserves_existing(monkeypatch):
+    """Round-7 Opus guard: when mint_guard blocks _cache_session, a bind
+    fingerprint written during that blocked call is rolled back, while a
+    pre-existing owner's bind fingerprint is never removed."""
+    from src.mcp_handlers.context import SessionSignals, reset_session_signals, set_session_signals
+    from src.mcp_handlers.identity import persistence
+    from src.mcp_handlers.identity.shared import _bind_fingerprints, _session_identities
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    blocked_db = MagicMock()
+    blocked_db.upsert_session_binding = AsyncMock(return_value="blocked")
+
+    # Case 1: Empty _bind_fingerprints slot -> blocked call must clean it up!
+    sk_fresh = f"agent-fp-rb-{uuid.uuid4().hex[:8]}"
+    _session_identities.pop(sk_fresh, None)
+    _bind_fingerprints.pop(sk_fresh, None)
+    tok1 = set_session_signals(SessionSignals(ip_ua_fingerprint="10.0.0.9:attacker", user_agent="evil/1", transport="mcp"))
+    try:
+        with patch.object(persistence, "get_db", return_value=blocked_db):
+            await persistence._cache_session(sk_fresh, str(uuid.uuid4()), mint_guard=True)
+    finally:
+        reset_session_signals(tok1)
+    assert sk_fresh not in _session_identities
+    assert sk_fresh not in _bind_fingerprints
+
+    # Case 2: Pre-existing owner fingerprint -> blocked call must preserve it!
+    sk_owned = f"agent-fp-own-{uuid.uuid4().hex[:8]}"
+    _session_identities.pop(sk_owned, None)
+    _bind_fingerprints[sk_owned] = "127.0.0.1:legit_owner"
+    tok2 = set_session_signals(SessionSignals(ip_ua_fingerprint="10.0.0.9:attacker", user_agent="evil/1", transport="mcp"))
+    try:
+        with patch.object(persistence, "get_db", return_value=blocked_db):
+            await persistence._cache_session(sk_owned, str(uuid.uuid4()), mint_guard=True)
+    finally:
+        reset_session_signals(tok2)
+    assert _bind_fingerprints.get(sk_owned) == "127.0.0.1:legit_owner"
+    _bind_fingerprints.pop(sk_owned, None)
+
+
+@pytest.mark.asyncio
+async def test_health_check_surfaces_actionable_first_action_for_degraded_postgres(monkeypatch, tmp_path):
+    """Round-7 Opus #4: runtime_queries.get_health_check_data surfaces an
+    actionable first_action when identity_continuity_mode == 'degraded-postgres'."""
+    from src.services import runtime_queries
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "0")
+
+    mock_audit = MagicMock()
+    mock_audit.log_file = tmp_path / "audit_log.jsonl"
+    mock_audit.log_file.write_text("{}\n")
+
+    fake_db = AsyncMock()
+    fake_db.health_check = AsyncMock(return_value={"status": "healthy", "backend": "postgres"})
+    fake_db.init = AsyncMock()
+    fake_cal = MagicMock()
+    fake_cal.get_pending_updates.return_value = 0
+    fake_kg = AsyncMock()
+    fake_kg.health_check = AsyncMock(return_value={"status": "healthy"})
+
+    fake_server = MagicMock()
+    fake_server.SERVER_VERSION = "5.2.0"
+    fake_server.agent_metadata = {}
+    fake_server.monitors = {}
+
+    with patch("src.calibration.calibration_checker", fake_cal), \
+         patch("src.telemetry.telemetry_collector", MagicMock()), \
+         patch("src.audit_log.audit_logger", mock_audit), \
+         patch("src.db.get_db", return_value=fake_db), \
+         patch("src.embeddings.embeddings_available", return_value=True), \
+         patch("src.knowledge_graph.backend_supports_semantic_search", return_value=True), \
+         patch("src.calibration_db.calibration_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.audit_db.audit_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=fake_kg)), \
+         patch("src.cache.is_redis_available", return_value=False), \
+         patch("src.cache.is_redis_enabled", return_value=False), \
+         patch("src.services.runtime_queries._probe_lease_plane_boundary", AsyncMock(return_value={"status": "not_configured"})), \
+         patch("src.background_task_health.health_check", return_value={"status": "healthy"}):
+        data = await runtime_queries.get_health_check_data({"lite": True}, server=fake_server)
+
+    assert data["identity_continuity_mode"] == "degraded-postgres"
+    assert data["operator_summary"]["failing_checks"] == []
+    assert "identity_continuity" in data["operator_summary"]["degraded_checks"]
+    assert "UNITARES_SESSION_MIRROR_SHADOW=1" in data["operator_summary"]["first_action"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("redis_enabled", ["0", "1"])
 async def test_forget_unpersisted_identity_deletes_pg_binding(monkeypatch, redis_enabled):
     """Finding #5: _forget_unpersisted_identity must delete declined lazy

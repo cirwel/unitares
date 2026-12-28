@@ -588,6 +588,27 @@ def test_backup_compose_reads_redis_opt_in_from_compose_env_file(tmp_path: Path)
     assert "Redis is opted in" in res.stderr
 
 
+def test_backup_compose_explicit_redis_enabled_zero_overrides_apply_zero(tmp_path: Path):
+    """Opus #2: Explicit REDIS_ENABLED=0 takes precedence over
+    UNITARES_SESSION_MIRROR_APPLY=0 and REDIS_URL (consistent with
+    redis_client.py and scripts/unitares), so backups skip optional Redis."""
+    res = _run_backup(
+        tmp_path,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "REDIS_ENABLED": "0",
+            "REDIS_URL": "redis://redis:6379/0",
+            "UNITARES_SESSION_MIRROR_APPLY": "0",
+        },
+    )
+    assert res.returncode == 0, res.stderr
+    backup_dir = tmp_path / "backups"
+    status = json.loads((backup_dir / "last_backup_status.json").read_text())
+    assert status["status"] == "ok"
+    assert status["redis_file"] == ""
+    assert _run_health(backup_dir).returncode == 0
+
+
 def test_backup_compose_sync_cmd_exports_redis_backup_included_flag(tmp_path: Path):
     """Claude #6: BACKUP_SYNC_CMD receives REDIS_BACKUP_INCLUDED=0 with empty
     REDIS_BACKUP when Redis is skipped, and REDIS_BACKUP_INCLUDED=1 with a real

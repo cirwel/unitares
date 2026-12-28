@@ -265,10 +265,6 @@ redis_opted_in() {
     [ -n "$mirror_apply" ] || mirror_apply="$(_env_file_setting UNITARES_SESSION_MIRROR_APPLY)"
 
     local apply_lc en_lc
-    apply_lc=$(printf '%s' "$mirror_apply" | tr '[:upper:]' '[:lower:]')
-    case "$apply_lc" in
-        0|false|off|no) return 0 ;;
-    esac
     en_lc=$(printf '%s' "$r_en" | tr '[:upper:]' '[:lower:]')
     if [ -n "$en_lc" ]; then
         case "$en_lc" in
@@ -276,6 +272,10 @@ redis_opted_in() {
             *) return 0 ;;
         esac
     fi
+    apply_lc=$(printf '%s' "$mirror_apply" | tr '[:upper:]' '[:lower:]')
+    case "$apply_lc" in
+        0|false|off|no) return 0 ;;
+    esac
     [ -n "$r_url" ] || [ -n "$r_sent" ]
 }
 

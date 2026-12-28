@@ -148,6 +148,33 @@ class TestGet:
         result = await cache_no_redis.get("sess-1")
         assert result["agent_id"] == "agent-1"
 
+    @pytest.mark.asyncio
+    async def test_get_evicts_expired_fallback_entry(self, cache_no_redis):
+        from datetime import datetime, timedelta, timezone
+
+        _fallback_cache["sess-expired"] = {
+            "agent_id": "stale-agent",
+            "bound_at": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+            "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+        }
+        result = await cache_no_redis.get("sess-expired")
+        assert result is None
+        assert "sess-expired" not in _fallback_cache
+
+    @pytest.mark.asyncio
+    async def test_get_prefers_authoritative_pg_over_stale_fallback_when_redis_off(
+        self, cache_no_redis, monkeypatch
+    ):
+        monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+        cache_no_redis.bind_in_memory_fallback("sess-pg-wins", "stale-memory-uuid")
+        pg_row = {"agent_id": "authoritative-pg-uuid", "bound_at": "2026-12-28T00:00:00+00:00"}
+        with patch(
+            "src.cache.session_cache._pg_get_session_binding",
+            AsyncMock(return_value=pg_row),
+        ):
+            result = await cache_no_redis.get("sess-pg-wins")
+        assert result == pg_row
+
 
 # ============================================================================
 # get_agent_id

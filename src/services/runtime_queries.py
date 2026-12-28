@@ -1489,20 +1489,34 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
     )
 
     first_action = "No action needed."
+    continuity_mode = continuity_status.get("mode") if isinstance(continuity_status, dict) else None
     if "primary_db" in failing_checks:
         first_action = "Check PostgreSQL availability and database initialization first."
     elif "redis_cache" in failing_checks:
-        first_action = (
-            "Check optional Redis cache connectivity or unset REDIS_URL / set REDIS_ENABLED=0; "
-            "PostgreSQL remains authoritative for durable session and identity state."
-            if continuity_status and continuity_status.get("mode") == "postgres"
-            else "Restore Redis connectivity; degraded local-only mode is for demos, "
-            "not production identity continuity."
-        )
+        if continuity_mode == "postgres":
+            first_action = (
+                "Check optional Redis cache connectivity or unset REDIS_URL / set REDIS_ENABLED=0; "
+                "PostgreSQL remains authoritative for durable session and identity state."
+            )
+        elif continuity_mode == "degraded-postgres":
+            first_action = (
+                "Re-enable UNITARES_SESSION_MIRROR_SHADOW=1 (or unset it) for durable PostgreSQL "
+                "session writes, or restore optional Redis connectivity."
+            )
+        else:
+            first_action = (
+                "Restore Redis connectivity; degraded local-only mode is for demos, "
+                "not production identity continuity."
+            )
     elif "knowledge_graph" in failing_checks:
         first_action = "Check knowledge graph backend and embeddings availability."
     elif failing_checks:
         first_action = f"Inspect the first failing component: {failing_checks[0]}."
+    elif continuity_mode == "degraded-postgres":
+        first_action = (
+            "Re-enable UNITARES_SESSION_MIRROR_SHADOW=1 (or unset it) so PostgreSQL "
+            "session writes match UNITARES_SESSION_MIRROR_APPLY=1."
+        )
     elif degraded_checks:
         first_action = f"Review the first degraded component: {degraded_checks[0]}."
 

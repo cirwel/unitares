@@ -334,13 +334,15 @@ class SessionCache:
             except Exception as e:
                 logger.warning(f"Redis get failed: {e}")
 
-        # Fallback to in-memory (when Redis is disabled/unavailable)
-        cached = _fallback_cache.get(session_id)
-        if cached is not None:
-            return cached
+        # When PG session reads are enabled and Redis is off/unavailable,
+        # consult authoritative PostgreSQL first so stale in-memory fallback
+        # entries never shadow live PG state; fall back to TTL-checked memory
+        # only when PG misses or is unavailable.
         if _pg_session_read_enabled():
-            return await _pg_get_session_binding(session_id)
-        return None
+            pg_binding = await _pg_get_session_binding(session_id)
+            if pg_binding is not None:
+                return pg_binding
+        return get_in_memory_fallback(session_id)
 
     async def get_agent_id(self, session_id: str) -> Optional[str]:
         """

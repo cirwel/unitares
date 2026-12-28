@@ -147,6 +147,7 @@ for someone running a server.
 | `UNITARES_REST_STRICT` | varies: `None (no reader fallback)` (src/mcp_listen_config.py); `''` (agents/common/http_client.py) | True when the REST surface runs the strict posture (bearer or session) | src/mcp_listen_config.py, agents/common/http_client.py |
 | `UNITARES_ROUTE_PACKS` | `''` | Selected pack names in order, deduplicated; unset selects none. | src/http_routes/packs.py |
 | `UNITARES_ROUTE_PACKS_FILE` | `''` | Read and validate the complete manifest before importing any handler. | src/http_routes/packs.py |
+| `UNITARES_SESSION_MIRROR_APPLY` | `'1'` | Whether the resolver reads PostgreSQL (core.session_bindings, core.onboard_pins, core.identity_anchors) as the primary source of truth (UNIT | config/governance_config.py |
 | `UNITARES_TOOL_ADVERTISEMENT` | `'progressive'` | Resolve the process advertisement mode; invalid values fail open. | src/tool_modes.py |
 | `UNITARES_TRUSTED_NETWORKS` | varies: `None (no reader fallback)` (src/mcp_handlers/dialectic/orchestrator_dispatch.py:223); `''` (src/mcp_handlers/dialectic/orchestrator_dispatch.py:255, src/trusted_networks.py) | Networks the operator adds to the built-in trusted set (UNITARES_TRUSTED_NETWORKS) | src/mcp_handlers/dialectic/orchestrator_dispatch.py, src/trusted_networks.py |
 | `UNITARES_TRUSTED_SUBSTRATE_MARKERS` | `''` | Substrate markers the operator adds to the built-in set (UNITARES_TRUSTED_SUBSTRATE_MARKERS) | src/outcome_corroboration.py |
@@ -287,7 +288,6 @@ ordinary install does not need them.
 | `UNITARES_SERVER_LOCK_FILE` | `'.mcp_server.lock'` | Resolve the server PID/lock path or use the repo-local data path | src/process_management.py |
 | `UNITARES_SERVER_PID_FILE` | `'.mcp_server.pid'` | Resolve the server PID/lock path or use the repo-local data path | src/process_management.py |
 | `UNITARES_SESSION_FINGERPRINT_CHECK` | varies: `'log'` (config/governance_config.py:1723); `SESSION_FINGERPRINT_CHECK_MODE` (config/governance_config.py:1734) | Runtime accessor — respects env changes set after module load | config/governance_config.py |
-| `UNITARES_SESSION_MIRROR_APPLY` | `'1'` | Whether the resolver reads PostgreSQL (core.session_bindings, core.onboard_pins, core.identity_anchors) as the primary source of truth (UNIT | config/governance_config.py |
 | `UNITARES_STATED_CONFIDENCE_ESTIMATOR_INERT` | `'1'` | Return True when a caller-stated confidence is kept out of the estimator | src/confidence.py |
 | `UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN` | varies: `''` (src/local_install.py); `None (no reader fallback)` (src/mcp_server_std.py) | For joining a server that asks for a token, as the stdio bridge does. | src/local_install.py, src/mcp_server_std.py |
 | `UNITARES_STDIO_PROXY_HTTP_URL` | `None (no reader fallback)` | — | src/mcp_server_std.py |

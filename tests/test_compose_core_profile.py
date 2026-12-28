@@ -140,7 +140,12 @@ def test_core_profile_turns_on_no_dev_fleet_machinery():
     }
 
 
-def test_default_compose_makes_redis_opt_in():
+def test_default_compose_makes_redis_opt_in(monkeypatch):
+    from config.governance_config import (
+        session_mirror_apply_enabled,
+        session_mirror_shadow_enabled,
+    )
+
     default = _services("docker-compose.yml")
     assert default["redis"]["profiles"] == ["redis"]
     assert "redis" not in default["governance-mcp"]["depends_on"]
@@ -149,6 +154,20 @@ def test_default_compose_makes_redis_opt_in():
     # Empty default keeps Redis off when REDIS_URL is unset while letting
     # REDIS_URL-only opt-in (--profile redis) enable Redis automatically.
     assert env["REDIS_ENABLED"] == "${REDIS_ENABLED:-}"
+    # Session-mirror rollback flags are wired through with empty defaults so
+    # unset/.env-empty preserves default-ON while setting 0 reaches the container.
+    assert env["UNITARES_SESSION_MIRROR_APPLY"] == "${UNITARES_SESSION_MIRROR_APPLY:-}"
+    assert env["UNITARES_SESSION_MIRROR_SHADOW"] == "${UNITARES_SESSION_MIRROR_SHADOW:-}"
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "")
+    assert session_mirror_apply_enabled() is True
+    assert session_mirror_shadow_enabled() is True
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "0")
+    assert session_mirror_apply_enabled() is False
+    assert session_mirror_shadow_enabled() is False
 
 
 def test_no_lease_plane_overlay_does_not_depend_on_profiled_redis():
