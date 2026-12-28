@@ -1984,9 +1984,12 @@ _REDIS_HELPER_SED = (
     "/^_rollback_code()/,/^}/p;"
     "/^_redis_is_opted_in()/,/^}/p;"
     "/^_legacy_redis_pending_prune_file()/,/^}/p;"
+    "/^_legacy_redis_retired_stamp_file()/,/^}/p;"
     "/^_mark_legacy_redis_cutover_started()/,/^}/p;"
     "/^_refuse_legacy_redis_rollback()/,/^}/p;"
     "/^_cleanup_legacy_redis_cutover_state()/,/^}/p;"
+    "/^_redis_storage_fingerprint()/,/^}/p;"
+    "/^_write_legacy_redis_retired_stamp()/,/^}/p;"
     "/^_verify_no_lingering_redis_storage()/,/^}/p;"
     "/^_prune_pending_legacy_redis_file()/,/^}/p;"
     "/^_revert_legacy_redis_migration()/,/^}/p;"
@@ -2057,7 +2060,12 @@ echo "AFTER_PHASE2_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
         for line in calls
     )
     assert any("--delete-keys-file -" in line for line in calls)
-    assert calls[-1] == "--profile redis stop redis"
+    assert "--profile redis stop redis" in calls
+    prune_idx = next(i for i, line in enumerate(calls) if "--delete-keys-file -" in line)
+    stop_idx = calls.index("--profile redis stop redis")
+    assert prune_idx < stop_idx
+    if "--profile redis config --format json" in calls:
+        assert stop_idx < calls.index("--profile redis config --format json")
     captured = json.loads(stdin_capture.read_text())
     assert captured["processed_redis_keys"] == ["unitares:oauth:rt:1", "session:s1"]
     assert not (state_dir / "pending-redis-prune-unitares_test.json").exists()
@@ -2783,3 +2791,148 @@ _cleanup_legacy_redis_cutover_state
     assert dis.returncode == 0, dis.stderr
     assert "1/1 key(s) migrated" in dis.stdout
     assert "migrate_redis_to_postgres.py" in dis_log.read_text()
+
+
+def test_absent_redis_container_guards_unmigrated_storage_and_honors_retired_stamp(tmp_path):
+    """Round-12 Codex #2: when the redis container is absent (e.g. operator ran
+    'docker compose down' before 'unitares update'):
+    (a) un-stamped lingering redis-data volume fails closed with migration &
+        removal instructions;
+    (b) confirmed-absent redis-data volume succeeds cleanly (fresh install);
+    (c) clean migration+prune writes redis-retired-<project>.stamp bound to
+        vol|<name>|<CreatedAt> -> subsequent update after 'docker compose down'
+        on the SAME volume succeeds cleanly, while a recreated volume with a
+        different CreatedAt fails closed again;
+    (d) a pending-prune journal STILL fails closed even when an older
+        redis-retired stamp matches the volume."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_r12\n")
+
+    compose_cfg = json.dumps(
+        {
+            "name": "unitares_r12",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_r12_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+    stamp_file = state_dir / "redis-retired-unitares_r12.stamp"
+    pending_file = state_dir / "pending-redis-prune-unitares_r12.json"
+
+    # (a) Absent redis container + unstamped lingering volume -> fails closed!
+    s_unstamped = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_r12_redis-data" ]; then
+        printf '[{{"Name":"unitares_r12_redis-data","CreatedAt":"2026-12-27T01:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+_migrate_legacy_redis_state
+'''
+    r_a = subprocess.run(["bash", "-c", s_unstamped], capture_output=True, text=True, timeout=30)
+    assert r_a.returncode == 1
+    assert "unmigrated Redis storage still exists" in r_a.stderr
+    assert "unitares_r12_redis-data" in r_a.stderr
+    assert "docker compose --profile redis up -d redis" in r_a.stderr
+    assert "docker volume rm" in r_a.stderr
+
+    # (b) Absent redis container + confirmed absent volume -> succeeds cleanly!
+    s_fresh = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+        echo "Error: No such volume: $3" >&2
+        return 1
+    fi
+    return 1
+}}
+_migrate_legacy_redis_state
+'''
+    r_b = subprocess.run(["bash", "-c", s_fresh], capture_output=True, text=True, timeout=30)
+    assert r_b.returncode == 0, r_b.stderr
+
+    # (c) Clean Phase 1 + Phase 2 prune writes stamp bound to CreatedAt;
+    #     subsequent update after 'compose down' with SAME CreatedAt succeeds,
+    #     while a recreated volume (different CreatedAt) fails closed again!
+    s_cutover = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+        *--delete-keys-file*) echo "Legacy Redis prune (applied): 1/1 key(s) removed"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+        "--profile redis stop redis") return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_r12_redis-data" ]; then
+        printf '[{{"Name":"unitares_r12_redis-data","CreatedAt":"2026-12-27T01:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+_migrate_legacy_redis_state
+_finalize_legacy_redis_cutover
+'''
+    r_c1 = subprocess.run(["bash", "-c", s_cutover], capture_output=True, text=True, timeout=30)
+    assert r_c1.returncode == 0, r_c1.stderr
+    assert stamp_file.is_file()
+    assert stamp_file.read_text(encoding="utf-8").strip() == "vol|unitares_r12_redis-data|2026-12-27T01:00:00Z"
+    assert not pending_file.exists()
+
+    # Same volume after `docker compose down` -> matches stamp -> succeeds!
+    r_c2 = subprocess.run(["bash", "-c", s_unstamped], capture_output=True, text=True, timeout=30)
+    assert r_c2.returncode == 0, r_c2.stderr
+
+    # Recreated volume with NEW CreatedAt -> stamp mismatch -> fails closed!
+    s_recreated = s_unstamped.replace("2026-12-27T01:00:00Z", "2026-12-28T09:30:00Z")
+    r_c3 = subprocess.run(["bash", "-c", s_recreated], capture_output=True, text=True, timeout=30)
+    assert r_c3.returncode == 1
+    assert "unmigrated Redis storage still exists" in r_c3.stderr
+
+    # (d) Pending-prune journal MUST ignore the matching retired stamp and fail closed!
+    pending_file.write_text(
+        json.dumps({"processed_redis_keys": ["unitares:oauth:rt:still-pending"]}),
+        encoding="utf-8",
+    )
+    r_d = subprocess.run(["bash", "-c", s_unstamped], capture_output=True, text=True, timeout=30)
+    assert r_d.returncode == 1
+    assert "unpruned Redis storage still exists" in r_d.stderr
+    assert pending_file.is_file(), "pending-prune journal must be preserved even when retired stamp exists"

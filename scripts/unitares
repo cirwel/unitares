@@ -1473,6 +1473,17 @@ _legacy_redis_pending_prune_file() {
     printf '%s/pending-redis-prune-%s.json' "$state_dir" "$project_slug"
 }
 
+_legacy_redis_retired_stamp_file() {
+    local state_dir project_raw project_slug
+    state_dir="${UNITARES_STATE_DIR:-${HOME}/.unitares}"
+    project_raw="$(_env_value COMPOSE_PROJECT_NAME "$(basename "$(_repo_root)")")"
+    project_slug="$(printf '%s' "$project_raw" | tr -c 'A-Za-z0-9._-' '_')"
+    project_slug="${project_slug#_}"
+    project_slug="${project_slug%_}"
+    [ -n "$project_slug" ] || project_slug="unitares"
+    printf '%s/redis-retired-%s.stamp' "$state_dir" "$project_slug"
+}
+
 _mark_legacy_redis_cutover_started() {
     # Point-of-no-return fence: called immediately BEFORE 'docker compose up'
     # starts the upgraded stack. Once the new governance-mcp container can
@@ -1507,19 +1518,21 @@ _cleanup_legacy_redis_cutover_state() {
     LEGACY_REDIS_PENDING_CUTOVER=0
 }
 
-_verify_no_lingering_redis_storage() {
-    # Called only when the redis container is absent from `compose ps -a` while
-    # a pending-prune journal still exists with keys to prune. Inspects Compose
-    # config for all named volumes and bind mounts configured for the `redis`
-    # service and verifies every one is genuinely absent before permitting the
-    # journal to be deleted. Fails closed (preserving the journal) if Compose
-    # config or Docker volume inspection fails, or if any volume/mount lingers.
-    local pending_file="$1" root compose_json storage_lines kind target vol_err vol_rc=0
-    local -a lingering=()
+_redis_storage_fingerprint() {
+    # Inspects Compose config for all named volumes and bind mounts configured
+    # for the `redis` service and prints a deterministic sorted fingerprint of
+    # any storage that currently exists:
+    #   vol|<docker_volume_name>|<CreatedAt>
+    #   bind|<realpath>|<inode>:<mtime_ns>[:<contents_sha256_prefix>]
+    # Prints empty stdout and returns 0 ONLY when positively confirmed that
+    # zero configured Redis volumes or non-empty bind mounts exist.
+    # Fails closed (returns 1) on Compose config or inspection errors.
+    local root compose_json storage_lines kind target vol_out vol_rc created_at bind_fp
+    local -a entries=()
     root="$(_repo_root)"
 
     if ! compose_json=$(_compose --profile redis config --format json 2>/dev/null); then
-        echo "error: redis container is absent, and 'docker compose --profile redis config --format json' failed; preserving pending-prune journal ($pending_file) untouched." >&2
+        echo "error: 'docker compose --profile redis config --format json' failed while inspecting Redis storage." >&2
         return 1
     fi
 
@@ -1585,7 +1598,7 @@ for item in mounts:
         print(entry)
 ' "$root"
     ); then
-        echo "error: could not parse redis volume configuration from Compose config; preserving pending-prune journal ($pending_file) untouched." >&2
+        echo "error: could not parse redis volume configuration from Compose config." >&2
         return 1
     fi
 
@@ -1595,39 +1608,104 @@ for item in mounts:
         target="${entry#*:}"
         if [ "$kind" = "volume" ]; then
             vol_rc=0
-            vol_err=$(docker volume inspect "$target" 2>&1 >/dev/null) || vol_rc=$?
+            vol_out=$(docker volume inspect "$target" 2>&1) || vol_rc=$?
             if [ "$vol_rc" -eq 0 ]; then
-                lingering+=("volume:$target")
+                if ! created_at=$(printf '%s' "$vol_out" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+    sys.exit(1)
+raw = data[0].get("CreatedAt")
+print(str(raw).strip() if isinstance(raw, str) and raw.strip() else "unknown")
+' 2>/dev/null); then
+                    echo "error: could not inspect Docker volume '$target' (invalid JSON output)." >&2
+                    return 1
+                fi
+                entries+=("vol|${target}|${created_at}")
             else
-                case "$(printf '%s' "$vol_err" | tr '[:upper:]' '[:lower:]')" in
+                case "$(printf '%s' "$vol_out" | tr '[:upper:]' '[:lower:]')" in
                     *"no such volume"*) ;;
                     *)
-                        printf '%s\n' "$vol_err" >&2
-                        echo "error: could not inspect Docker volume '$target'; preserving pending-prune journal ($pending_file) untouched." >&2
+                        printf '%s\n' "$vol_out" >&2
+                        echo "error: could not inspect Docker volume '$target'." >&2
                         return 1
                         ;;
                 esac
             fi
         elif [ "$kind" = "bind" ]; then
-            if [ -e "$target" ]; then
-                if [ -d "$target" ]; then
-                    local entries
-                    if ! entries=$(ls -A "$target" 2>/dev/null); then
-                        echo "error: cannot inspect redis bind mount directory '$target'; preserving pending-prune journal ($pending_file) untouched." >&2
-                        return 1
-                    fi
-                    if [ -n "$entries" ]; then
-                        lingering+=("bind:$target")
-                    fi
-                else
-                    lingering+=("bind:$target")
-                fi
+            if ! bind_fp=$(python3 -c '
+import hashlib, os, sys
+target = sys.argv[1]
+if not os.path.exists(target):
+    sys.exit(0)
+real = os.path.realpath(target)
+st = os.stat(real)
+if os.path.isdir(real):
+    names = sorted(os.listdir(real))
+    if not names:
+        sys.exit(0)
+    h = hashlib.sha256()
+    for name in names:
+        cst = os.lstat(os.path.join(real, name))
+        h.update(f"{name}\0{cst.st_ino}\0{cst.st_mtime_ns}\0{cst.st_size}\n".encode("utf-8", "surrogateescape"))
+    print(f"bind|{real}|{st.st_ino}:{st.st_mtime_ns}:{h.hexdigest()[:16]}")
+else:
+    print(f"bind|{real}|{st.st_ino}:{st.st_mtime_ns}:{st.st_size}")
+' "$target"
+            ); then
+                echo "error: cannot inspect redis bind mount '$target'." >&2
+                return 1
+            fi
+            if [ -n "$bind_fp" ]; then
+                entries+=("$bind_fp")
             fi
         fi
     done <<< "$storage_lines"
 
-    if [ "${#lingering[@]}" -gt 0 ]; then
-        echo "error: redis container is absent, but unpruned Redis storage still exists: ${lingering[*]}." >&2
+    if [ "${#entries[@]}" -gt 0 ]; then
+        printf '%s\n' "${entries[@]}" | LC_ALL=C sort
+    fi
+    return 0
+}
+
+_write_legacy_redis_retired_stamp() {
+    # Persist a clean-cutover stamp bound to the current Redis storage
+    # fingerprint ONLY after Redis has been pruned (or confirmed 0-key) AND
+    # stopped, so later `unitares update` runs after `docker compose down` on
+    # the exact same retired volume succeed without false blocks, while any
+    # newly created/recreated volume still fails closed.
+    local stamp_file state_dir fp tmp_stamp
+    stamp_file="$(_legacy_redis_retired_stamp_file)"
+    if ! fp=$(_redis_storage_fingerprint 2>/dev/null); then
+        return 1
+    fi
+    if [ -z "$fp" ]; then
+        rm -f "$stamp_file"
+        return 0
+    fi
+    state_dir="$(dirname "$stamp_file")"
+    mkdir -p "$state_dir" 2>/dev/null || return 1
+    chmod 700 "$state_dir" 2>/dev/null || :
+    tmp_stamp=$(mktemp "${state_dir}/.redis-retired.XXXXXX" 2>/dev/null) || return 1
+    printf '%s\n' "$fp" > "$tmp_stamp" || { rm -f "$tmp_stamp"; return 1; }
+    chmod 600 "$tmp_stamp" 2>/dev/null || :
+    mv "$tmp_stamp" "$stamp_file" || { rm -f "$tmp_stamp"; return 1; }
+    return 0
+}
+
+_verify_no_lingering_redis_storage() {
+    # Called only when the redis container is absent from `compose ps -a` while
+    # a pending-prune journal still exists with keys to prune. ALWAYS ignores
+    # any `redis-retired` stamp: fails closed (preserving the journal) on any
+    # inspection error or if ANY Redis volume/non-empty bind mount still exists.
+    local pending_file="$1" storage_fp
+    if ! storage_fp=$(_redis_storage_fingerprint); then
+        echo "error: redis container is absent and Redis storage verification failed; preserving pending-prune journal ($pending_file) untouched." >&2
+        return 1
+    fi
+    if [ -n "$storage_fp" ]; then
+        echo "error: redis container is absent, but unpruned Redis storage still exists:" >&2
+        printf '%s\n' "$storage_fp" | sed 's/^/       - /' >&2
         echo "       Preserving pending-prune journal ($pending_file) so consumed/revoked OAuth tokens cannot resurface if Redis is re-enabled." >&2
         echo "       Either start Redis ('docker compose --profile redis up -d redis') and re-run 'unitares update' to prune pending keys," >&2
         echo "       or remove the obsolete storage (e.g. 'docker volume rm <volume>') if Redis is permanently retired, then re-run 'unitares update'." >&2
@@ -1713,6 +1791,7 @@ PY
 
     rm -f "$pending_file"
     _compose --profile redis stop redis >/dev/null 2>&1 || :
+    _write_legacy_redis_retired_stamp || :
     return 0
 }
 
@@ -1836,6 +1915,9 @@ _migrate_legacy_redis_state() {
     fi
 
     if _redis_is_opted_in; then
+        # Operator opted into keeping Redis active; invalidate any prior
+        # retired-storage stamp so a future cutover does not skip migration.
+        rm -f "$(_legacy_redis_retired_stamp_file)"
         return 0
     fi
     if ! ps_services=$(_compose --profile redis ps -a --services 2>/dev/null); then
@@ -1843,7 +1925,26 @@ _migrate_legacy_redis_state() {
         return 1
     fi
     if ! printf '%s\n' "$ps_services" | grep -qx "redis"; then
-        return 0
+        local storage_fp stamp_file stamped_fp
+        if ! storage_fp=$(_redis_storage_fingerprint); then
+            echo "error: redis container is absent, and Redis storage inspection failed; refusing to skip legacy Redis migration." >&2
+            return 1
+        fi
+        if [ -z "$storage_fp" ]; then
+            return 0
+        fi
+        stamp_file="$(_legacy_redis_retired_stamp_file)"
+        if [ -f "$stamp_file" ]; then
+            stamped_fp="$(cat "$stamp_file" 2>/dev/null || true)"
+            if [ -n "$stamped_fp" ] && [ "$stamped_fp" = "$storage_fp" ]; then
+                return 0
+            fi
+        fi
+        echo "error: redis container is absent, but unmigrated Redis storage still exists:" >&2
+        printf '%s\n' "$storage_fp" | sed 's/^/       - /' >&2
+        echo "       Start Redis ('docker compose --profile redis up -d redis') and re-run 'unitares update' so legacy OAuth/session/cooldown state is migrated into PostgreSQL," >&2
+        echo "       or remove the obsolete volume (e.g. 'docker volume rm <volume>') if you do not want to migrate it, then re-run 'unitares update'." >&2
+        return 1
     fi
 
     # Pre-create and verify the durable state directory + staging files BEFORE
@@ -1958,6 +2059,7 @@ PY
             return 1
         fi
         chmod 600 "$pending_file" 2>/dev/null || :
+        rm -f "$(_legacy_redis_retired_stamp_file)"
         LEGACY_REDIS_KEYS_FILE="$pending_file"
     else
         rm -f "$tmp_journal"
@@ -1990,6 +2092,7 @@ _finalize_legacy_redis_cutover() {
     fi
 
     _compose --profile redis stop redis >/dev/null 2>&1 || :
+    _write_legacy_redis_retired_stamp || :
     return 0
 }
 
