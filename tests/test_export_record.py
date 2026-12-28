@@ -1607,7 +1607,7 @@ def test_verify_compares_evaluation_scores_with_the_record(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_export_against_seeded_governance_test(live_postgres_backend, tmp_path):
+async def test_export_against_seeded_governance_test(live_postgres_backend, tmp_path, monkeypatch):
     """Seed one identity's rows in governance_test and export them through psql."""
     import shutil
 
@@ -1656,6 +1656,9 @@ async def test_export_against_seeded_governance_test(live_postgres_backend, tmp_
             agent,
         )
     out = tmp_path / "bundle"
+    # Keep the whole-bundle leak check deterministic. A wall time ending in
+    # :50.123469Z contains the seeded eisv_e value even in a clean manifest.
+    monkeypatch.setattr(er, "utc_now_text", lambda: "2026-12-09T00:00:00.000000Z")
     code = er.main(["--agent", agent, "--out", str(out), "--dsn", TEST_DB_URL, "--quiet"])
     assert code == 0
     assert er.verify_bundle(out).errors == []
