@@ -421,15 +421,15 @@ def load(environ: Mapping[str, str] | None = None) -> LoadResult:
 
     Cached on the file's path, size, mtime, permissions, and Hermes model/provider overrides.
     """
-    env = os.environ if environ is None else environ
-    raw_path = (env.get(HOSTS_FILE_ENV) or "").strip()
+    raw_path = ((os.environ if environ is None else environ).get(HOSTS_FILE_ENV) or "").strip()
     if not raw_path:
-        return LoadResult("defaults", default_config(env))
+        return LoadResult("defaults", default_config(environ))
     try:
         path = Path(raw_path).expanduser()
     except (RuntimeError, ValueError) as exc:
         return LoadResult("error", None, InferenceConfigError("file", f"path {raw_path!r} is not usable ({exc})"),
                           path=raw_path)
+    env = os.environ if environ is None else environ
     hermes_env_key = (
         (env.get("UNITARES_HERMES_MODEL") or "").strip(),
         (env.get("UNITARES_HERMES_PROVIDER") or "").strip(),

@@ -1,1 +1,1 @@
-- Interface contract 3.10.1: Add hermes:host-adapter (Hermes Agent, zhipu family / Nous Portal GLM-5.3) to consult and list_inference_hosts.
+- Interface contract 3.11.0: Add hermes:host-adapter (Hermes Agent, zhipu family / Nous Portal GLM-5.3) to consult, delegate_inference, and list_inference_hosts.

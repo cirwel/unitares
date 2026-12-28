@@ -1,14 +1,14 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-12-28T07:07:11Z",
+  "verified_at": "2026-12-28T07:32:09Z",
   "verified_date": "2026-12-28",
-  "verifier": "gemini-4-neon-xhigh (re-checked unitares-governance against governance-lifecycle SKILL.md v3.10.1: umbrella claims unchanged; only consult/list_inference_hosts added hermes:host-adapter)",
+  "verifier": "Kenny Wang",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "6198422c9bcb5754",
     "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
     "unitares/skills/governance-fundamentals/SKILL.md": "0ee028d600d52682",
-    "unitares/skills/governance-lifecycle/SKILL.md": "6becd5fbc9e04e81",
+    "unitares/skills/governance-lifecycle/SKILL.md": "bf7241fca6493ef4",
     "unitares/skills/knowledge-graph/SKILL.md": "ab58a5bd7a21a4ab",
     "unitares/skills/unitares-dashboard/SKILL.md": "70e1890f000043df",
     "unitares/src/agent_loop_detection.py": "62e5dac787ce1608",
