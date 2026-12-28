@@ -3244,18 +3244,19 @@ _db_has_age_preload >/dev/null
                 non_super_val = await conn.fetchval(preload_sql)
                 assert non_super_val in ("t", "f")
 
-            tr = conn.transaction()
-            await tr.start()
-            try:
-                await conn.execute("CREATE ROLE unitares_other_age_role")
-                await conn.execute(
-                    "ALTER ROLE unitares_other_age_role SET session_preload_libraries = 'age'"
-                )
-                assert await conn.fetchval(preload_sql) == "t"
-                await conn.execute("SET LOCAL ROLE pg_read_all_stats")
-                assert await conn.fetchval(preload_sql) == "t"
-            finally:
-                await tr.rollback()
+            for preload_val_case in ("age", "age.so", "$libdir/age.so"):
+                tr = conn.transaction()
+                await tr.start()
+                try:
+                    await conn.execute("CREATE ROLE unitares_other_age_role")
+                    await conn.execute(
+                        f"ALTER ROLE unitares_other_age_role SET session_preload_libraries = '{preload_val_case}'"
+                    )
+                    assert await conn.fetchval(preload_sql) == "t"
+                    await conn.execute("SET LOCAL ROLE pg_read_all_stats")
+                    assert await conn.fetchval(preload_sql) == "t"
+                finally:
+                    await tr.rollback()
     finally:
         await conn.close()
 
@@ -3506,8 +3507,10 @@ def test_guard_refuses_when_overlay_switches_container_to_different_existing_vol
     "override_fields",
     [
         {"command": ["postgres", "-c", "shared_preload_libraries=age"]},
+        {"command": ["postgres", "-c", "shared_preload_libraries=age.so"]},
         {"command": ["postgres", "-c", "shared_preload_libraries=pg_stat_statements,age"]},
         {"command": ["postgres", "-cshared_preload_libraries=$libdir/age"]},
+        {"command": ["postgres", "-cshared_preload_libraries=$libdir/age.so"]},
         {"command": ["postgres", "--session_preload_libraries=age"]},
         {"entrypoint": "sh -c \"exec docker-entrypoint.sh postgres -c shared_preload_libraries='pg_stat_statements, age'\""},
     ],

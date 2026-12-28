@@ -1413,7 +1413,8 @@ def list_has_age_token(raw: str) -> bool:
     strip_chars = " \t\r\n\"\x27"
     val = raw.strip(strip_chars)
     for part in val.split(","):
-        if part.strip(strip_chars).lower() in ("age", "$libdir/age"):
+        tok = part.strip(strip_chars).lower()
+        if tok in ("age", "age.so", "age.dylib") or tok.endswith(("/age", "/age.so", "/age.dylib")):
             return True
     return False
 
@@ -2233,13 +2234,13 @@ _db_has_age_preload() {
     # triggering Query 2 to catch un-restarted ALTER SYSTEM / postgresql.conf
     # entries without raising permission errors on non-superuser roles.
     local out sql file_sql
-    sql="SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) OR EXISTS (SELECT 1 FROM pg_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND source <> 'command line' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age')) THEN 't' WHEN has_table_privilege('pg_catalog.pg_file_settings', 'SELECT') THEN 'c' ELSE 'f' END"
+    sql="SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS cfg CROSS JOIN LATERAL unnest(string_to_array(btrim(substr(cfg, length('session_preload_libraries=') + 1), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE cfg LIKE 'session_preload_libraries=%' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) ~ '(^|/)age(\.(so|dylib))?$') OR EXISTS (SELECT 1 FROM pg_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND source <> 'command line' AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) ~ '(^|/)age(\.(so|dylib))?$') THEN 't' WHEN has_table_privilege('pg_catalog.pg_file_settings', 'SELECT') THEN 'c' ELSE 'f' END"
     out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc "$sql" 2>/dev/null) || return $?
     out=$(printf '%s' "$out" | tr -d '[:space:]')
     case "$out" in
         t|f) printf '%s' "$out"; return 0 ;;
         c)
-            file_sql="SELECT EXISTS (SELECT 1 FROM pg_file_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) IN ('age', '\$libdir/age'))"
+            file_sql="SELECT EXISTS (SELECT 1 FROM pg_file_settings CROSS JOIN LATERAL unnest(string_to_array(btrim(COALESCE(setting, ''), ' \"' || chr(9) || chr(10) || chr(13) || chr(39)), ',')) AS item WHERE name IN ('session_preload_libraries', 'shared_preload_libraries') AND lower(btrim(item, ' \"' || chr(9) || chr(10) || chr(13) || chr(39))) ~ '(^|/)age(\.(so|dylib))?$')"
             out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc "$file_sql" 2>/dev/null) || return $?
             out=$(printf '%s' "$out" | tr -d '[:space:]')
             case "$out" in

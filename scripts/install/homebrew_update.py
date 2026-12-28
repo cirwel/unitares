@@ -861,7 +861,10 @@ class NativeUpdater:
             item = raw_item.strip().strip("\"'").strip()
             if not item:
                 continue
-            if item.lower() in {"age", "$libdir/age"}:
+            low = item.lower()
+            if low in {"age", "age.so", "age.dylib"} or low.endswith(
+                ("/age", "/age.so", "/age.dylib")
+            ):
                 removed = True
             else:
                 remaining.append(item)
