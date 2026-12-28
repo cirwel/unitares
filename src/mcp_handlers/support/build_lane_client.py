@@ -118,8 +118,9 @@ STATE_DIR = ".build-lane"
 TOOLS = ("Read", "Edit", "Write", "Glob", "Grep", "Bash", "WebFetch", "WebSearch", "Agent")
 
 #: Every built-in tool is pre-approved (nothing may prompt), and so is the
-#: governance server the profile may load through BUILD_MCP_CONFIG.
-ALLOWED_TOOLS = (*TOOLS, "mcp__unitares-governance__*")
+#: governance server the profile may load through BUILD_MCP_CONFIG, under
+#: either name that file may register it by.
+ALLOWED_TOOLS = (*TOOLS, "mcp__unitares__*", "mcp__unitares-governance__*")
 
 #: Guardrails inside Bash and the file tools (see the module docstring for
 #: what they are not). Publishing and service control are the caller's.
