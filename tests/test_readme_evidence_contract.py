@@ -38,6 +38,7 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
         "agy mcp add unitares -- uvx unitares",
         "claude mcp add unitares -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
+        "hermes plugins install cirwel/unitares-host-adapter",
     ]
     pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
     assert pypi_blocks == blocks
