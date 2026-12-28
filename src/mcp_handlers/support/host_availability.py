@@ -465,13 +465,23 @@ async def _sync_pg(host_id: str, now: float) -> Any:
             "reason = EXCLUDED.reason, "
             "retry_after = EXCLUDED.retry_after, "
             "retry_after_source = EXCLUDED.retry_after_source, "
-            "failures = GREATEST(core.provider_cooldowns.failures, EXCLUDED.failures), "
+            "failures = CASE "
+            "    WHEN core.provider_cooldowns.expires_at <= now() THEN EXCLUDED.failures "
+            "    ELSE GREATEST(core.provider_cooldowns.failures, EXCLUDED.failures) "
+            "END, "
             "detail = EXCLUDED.detail, "
             "recorded_at = EXCLUDED.recorded_at, "
             "expires_at = EXCLUDED.expires_at, "
             "updated_at = now() "
             "WHERE core.provider_cooldowns.expires_at <= now() "
-            "OR core.provider_cooldowns.recorded_at <= EXCLUDED.recorded_at",
+            "OR (EXCLUDED.retry_after_source = 'provider' AND core.provider_cooldowns.retry_after_source = 'backoff') "
+            "OR ("
+            "    EXCLUDED.retry_after_source = core.provider_cooldowns.retry_after_source "
+            "    AND ("
+            "        (EXCLUDED.retry_after_source = 'provider' AND EXCLUDED.recorded_at >= core.provider_cooldowns.recorded_at) "
+            "        OR (EXCLUDED.retry_after_source = 'backoff' AND EXCLUDED.retry_after >= core.provider_cooldowns.retry_after)"
+            "    )"
+            ")",
             host_id,
             entry.get("reason"),
             float(entry["retry_after"]),
@@ -506,26 +516,35 @@ async def clear_async(host_id: str) -> None:
     is enabled) removed too, so a restart after a recovered provider does not
     bring back its old window.
 
-    If the delete fails, the stored row outlives the recovery: a restart before
-    it expires reloads the window, and the host is refused until it lapses (at
-    most the 12h cap; consult fails over meanwhile). That is logged once per
-    host until a delete lands."""
+    If either store delete fails, the stored copy outlives the recovery: a
+    restart before it expires reloads the window, and the host is refused
+    until it lapses (at most the 12h cap; consult fails over meanwhile). That
+    is logged once per host until both deletes land."""
+    redis_configured = _redis_configured()
+    redis_result: Any = None
     async with _write_lock(host_id):
         clear(host_id)
         result = await _sync_pg(host_id, time.time())
-        if _redis_configured():
+        if redis_configured:
             key = REDIS_KEY_PREFIX + host_id
-            await _bounded(lambda r: r.delete(key), f"legacy delete {host_id}")
-    skipped = result is _FAILED or (result is None and _db_configured())
+            redis_result = await _bounded(lambda r: r.delete(key), f"legacy delete {host_id}")
+    pg_skipped = result is _FAILED or (result is None and _db_configured())
+    redis_skipped = redis_configured and (redis_result is _FAILED or redis_result is None)
+    skipped = pg_skipped or redis_skipped
     if not skipped:
         _stale_copy_warned.discard(host_id)
     elif host_id not in _stale_copy_warned:
         _stale_copy_warned.add(host_id)
+        stores = []
+        if pg_skipped:
+            stores.append("core.provider_cooldowns")
+        if redis_skipped:
+            stores.append(f"legacy Redis ({REDIS_KEY_PREFIX}{host_id})")
         logger.warning(
-            "[HOST_COOLDOWN] %s recovered but its stored cooldown in "
-            "core.provider_cooldowns was not deleted; a restart before it "
-            "expires reloads the old window",
+            "[HOST_COOLDOWN] %s recovered but its stored cooldown in %s "
+            "was not deleted; a restart before it expires reloads the old window",
             host_id,
+            " and ".join(stores),
         )
 
 

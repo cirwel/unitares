@@ -2,7 +2,8 @@
 OAuth 2.1 Authorization Server Provider for unitares-governance.
 
 Implements the MCP SDK's OAuthAuthorizationServerProvider protocol.
-State lives in memory and, when a store is given (Redis in production), is
+State lives in memory and, when a store is given (PostgreSQL
+``core.oauth_state`` in production, with optional legacy Redis read-through), is
 written through so issued tokens and DCR registrations survive a restart: a
 connector signed in before a restart stays signed in after it. Authorization
 codes are short-lived, provider-signed envelopes, so abandoned authorization
@@ -82,12 +83,12 @@ logger = logging.getLogger(__name__)
 CLIENT_STATE_TTL = 30 * 86400
 PENDING_CLIENT_TTL = 10 * 60
 
-# Process-local OAuth state stays bounded even when Redis is unavailable.
-# Authorization codes are stateless signed envelopes, and live token caches
-# are bounded per client so one client's token churn cannot evict another's
-# live tokens. The dynamic-client cache has a separate global cap: Redis can
-# reload an issued client after eviction, while memory-only open enrollment
-# may require that client to register again. Evicting a dynamic client also
+# Process-local OAuth state stays bounded even when the durable store is
+# unavailable. Authorization codes are stateless signed envelopes, and live
+# token caches are bounded per client so one client's token churn cannot evict
+# another's live tokens. The dynamic-client cache has a separate global cap:
+# the durable store can reload an issued client after eviction, while
+# memory-only open enrollment may require that client to register again. Evicting a dynamic client also
 # drops its cached tokens. With a store, dynamic clients' cached tokens also
 # have a global cap (an evicted token reloads from the store on its next
 # use). Redeemed codes and used refresh-token digests from dynamic clients
@@ -187,16 +188,21 @@ class PostgresOAuthStore(OAuthStateStore):
     """Durable OAuth state in PostgreSQL ``core.oauth_state`` with per-row TTLs.
 
     Keys keep the provider's existing SHA-256 token digests (never raw tokens).
-    Acquisition and statement deadlines are forwarded to asyncpg on its
-    executor loop via ``timeout=...``; any DB error or timeout fails soft to
-    memory-only. No negative-lookup or extra L1 cache lives in this store.
+    Every database operation forwards ``timeout=self._timeout`` to asyncpg AND
+    wraps the full acquire+query coroutine (including pool initialization) in
+    ``asyncio.wait_for(..., timeout=self._timeout)``; any DB error or timeout
+    fails soft to memory-only. No negative-lookup or extra L1 cache lives in
+    this store.
 
     When ``fallback_redis`` is supplied for zero-disruption cutover:
-    - ``get()`` is pure read-through: it checks PostgreSQL first and, on a
-      miss, reads from ``fallback_redis`` without writing back to PostgreSQL
-      (so an in-flight read can never recreate a concurrently deleted key).
+    - ``get()`` is pure read-through on a clean PostgreSQL miss: it checks
+      PostgreSQL first and reads from ``fallback_redis`` only when PostgreSQL
+      was reachable and returned ``None`` (never on PostgreSQL errors or
+      timeouts, so an unreachable PostgreSQL revocation marker cannot be
+      bypassed), without writing back to PostgreSQL.
     - ``set()`` writes to PostgreSQL and best-effort clears any stale legacy
-      Redis copy once the PostgreSQL write lands.
+      Redis copy once the PostgreSQL write lands (logging a warning if the
+      legacy cleanup fails).
     - ``delete()`` deletes from both PostgreSQL and ``fallback_redis`` and
       returns ``True`` only when both deletes succeed, so a failed legacy Redis
       delete keeps the provider's consumed-refresh guard active.
@@ -215,15 +221,23 @@ class PostgresOAuthStore(OAuthStateStore):
 
         return get_db()
 
+    async def _run_pg(self, op):
+        """Acquire a connection and execute ``op(conn)`` within ``self._timeout``."""
+        async def _inner():
+            db = self._db()
+            if db is None:
+                return None, False
+            async with db.acquire(timeout=self._timeout) as conn:
+                return await op(conn), True
+
+        return await asyncio.wait_for(_inner(), timeout=self._timeout)
+
     async def _set_pg(self, key: str, value: str, ttl: int) -> bool:
         if ttl <= 0:
             return True
         try:
-            db = self._db()
-            if db is None:
-                return False
-            async with db.acquire(timeout=self._timeout) as conn:
-                await conn.execute(
+            _, ran = await self._run_pg(
+                lambda conn: conn.execute(
                     "INSERT INTO core.oauth_state (key, value, expires_at, updated_at) "
                     "VALUES ($1, $2, now() + ($3 * INTERVAL '1 second'), now()) "
                     "ON CONFLICT (key) DO UPDATE SET "
@@ -235,28 +249,30 @@ class PostgresOAuthStore(OAuthStateStore):
                     int(ttl),
                     timeout=self._timeout,
                 )
-            return True
+            )
+            return ran
         except Exception as exc:
             logger.warning("OAuth Postgres store write failed (%s); state is memory-only", type(exc).__name__)
             return False
 
     async def get(self, key: str) -> str | None:
+        pg_ok = False
         try:
-            db = self._db()
-            if db is not None:
-                async with db.acquire(timeout=self._timeout) as conn:
-                    val = await conn.fetchval(
-                        "SELECT value FROM core.oauth_state "
-                        "WHERE key = $1 AND expires_at > now()",
-                        key,
-                        timeout=self._timeout,
-                    )
-                if val is not None:
-                    return val
+            val, ran = await self._run_pg(
+                lambda conn: conn.fetchval(
+                    "SELECT value FROM core.oauth_state "
+                    "WHERE key = $1 AND expires_at > now()",
+                    key,
+                    timeout=self._timeout,
+                )
+            )
+            pg_ok = ran
+            if val is not None:
+                return val
         except Exception as exc:
             logger.warning("OAuth Postgres store read failed (%s); using memory only", type(exc).__name__)
 
-        if self._fallback_redis is None:
+        if not pg_ok or self._fallback_redis is None:
             return None
 
         try:
@@ -271,9 +287,10 @@ class PostgresOAuthStore(OAuthStateStore):
         ok = await self._set_pg(key, value, ttl)
         if ok and self._fallback_redis is not None:
             try:
-                await self._fallback_redis.delete(key)
-            except Exception:
-                pass
+                if not await self._fallback_redis.delete(key):
+                    logger.warning("OAuth fallback Redis cleanup after write returned False")
+            except Exception as exc:
+                logger.warning("OAuth fallback Redis cleanup after write failed (%s)", type(exc).__name__)
         return ok
 
     async def delete(self, *keys: str) -> bool:
@@ -281,15 +298,14 @@ class PostgresOAuthStore(OAuthStateStore):
             return True
         pg_ok = False
         try:
-            db = self._db()
-            if db is not None:
-                async with db.acquire(timeout=self._timeout) as conn:
-                    await conn.execute(
-                        "DELETE FROM core.oauth_state WHERE key = ANY($1::text[])",
-                        list(keys),
-                        timeout=self._timeout,
-                    )
-                pg_ok = True
+            _, ran = await self._run_pg(
+                lambda conn: conn.execute(
+                    "DELETE FROM core.oauth_state WHERE key = ANY($1::text[])",
+                    list(keys),
+                    timeout=self._timeout,
+                )
+            )
+            pg_ok = ran
         except Exception as exc:
             logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
 
@@ -1019,8 +1035,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 # This process refuses it (consumed set); another process, or
                 # this one after a restart, would not until it expires.
                 logger.error(
-                    "A used refresh token could NOT be deleted from the store; it "
-                    "stays redeemable after a restart until it expires"
+                    "A used refresh token could NOT be deleted from the durable store "
+                    "(PostgreSQL and/or legacy Redis); it stays redeemable after a "
+                    "restart until it expires"
                 )
 
         access_token_str = self._generate_token("at")
@@ -1112,9 +1129,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 )
                 if not (marked and deleted):
                     logger.error(
-                        "OAuth revocation for a client did NOT reach the store; its "
-                        "persisted tokens stay valid until they expire or the "
-                        "revocation is repeated"
+                        "OAuth revocation for a client did NOT reach the store "
+                        "(PostgreSQL and/or legacy Redis); its persisted tokens stay "
+                        "valid until they expire or the revocation is repeated"
                     )
         elif isinstance(token, RefreshTokenEntry):
             self._refresh_tokens.pop(token.token, None)
@@ -1122,8 +1139,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 f"rt:{_digest(token.token)}"
             ):
                 logger.error(
-                    "OAuth refresh-token revocation did NOT reach the store; the "
-                    "token stays valid until it expires or is revoked again"
+                    "OAuth refresh-token revocation did NOT reach the store "
+                    "(PostgreSQL and/or legacy Redis); the token stays valid until "
+                    "it expires or is revoked again"
                 )
 
 

@@ -1260,3 +1260,98 @@ async def test_postgres_store_delete_failure_in_fallback_keeps_refresh_guard(
     assert digest in provider._consumed_refresh
     assert provider._consumed_refresh[digest][2] is False  # store_deleted=False retained
     assert any("could NOT be deleted" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pg_db",
+    [None, _FakeOAuthPG(ConnectionError("pg down")), _FakeOAuthPG(TimeoutError("pg timeout"))],
+    ids=["none", "connection-error", "timeout"],
+)
+async def test_postgres_store_get_fails_closed_on_pg_error_without_touching_redis(
+    monkeypatch, pg_db
+):
+    """Codex #1 / Claude #2: on PG error or unavailability, get() must NOT fall
+    through to legacy Redis (so revoked legacy tokens cannot bypass an
+    unreachable PG revocation marker). On a clean PG miss, it DOES fall through."""
+    called = []
+
+    class _SpyFallback(OAuthStateStore):
+        async def get(self, key):
+            called.append(key)
+            return "legacy-value"
+
+        async def set(self, key, value, ttl):
+            return True
+
+        async def delete(self, *keys):
+            return True
+
+    monkeypatch.setattr("src.db.get_db", lambda: pg_db)
+    store = PostgresOAuthStore(fallback_redis=_SpyFallback())
+    assert await store.get("rt:secret") is None
+    assert called == []
+
+    # Clean PG miss DOES fall through to fallback_redis.
+    monkeypatch.setattr("src.db.get_db", lambda: _FakeOAuthPG())
+    assert await store.get("rt:secret") == "legacy-value"
+    assert called == ["rt:secret"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["returns_false", "raises"])
+async def test_postgres_store_set_warns_when_fallback_redis_cleanup_fails(
+    monkeypatch, caplog, mode
+):
+    import logging
+
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+
+    class _FailingCleanup(OAuthStateStore):
+        async def get(self, key):
+            return None
+
+        async def set(self, key, value, ttl):
+            return True
+
+        async def delete(self, *keys):
+            if mode == "raises":
+                raise ConnectionError("redis down")
+            return False
+
+    store = PostgresOAuthStore(fallback_redis=_FailingCleanup())
+    with caplog.at_level(logging.WARNING, logger="src.oauth_provider"):
+        assert await store.set("at:fresh", "val", 60) is True
+    assert "fallback Redis cleanup" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_postgres_store_bounds_slow_acquire_across_all_ops(monkeypatch):
+    """Codex #2 / Claude #1: slow/hanging db.acquire() is bounded by self._timeout
+    on get(), set(), and delete() via outer asyncio.wait_for."""
+    import asyncio
+
+    class _HangingAcquireDB:
+        def acquire(self, *, timeout=None):
+            class _Ctx:
+                async def __aenter__(self):
+                    await asyncio.sleep(5.0)
+                    return self
+
+                async def __aexit__(self, *exc):
+                    return False
+
+            return _Ctx()
+
+    monkeypatch.setattr("src.db.get_db", lambda: _HangingAcquireDB())
+    store = PostgresOAuthStore(timeout=0.05)
+
+    for coro, expected in (
+        (store.get("at:slow"), None),
+        (store.set("at:slow", "v", 60), False),
+        (store.delete("at:slow"), False),
+    ):
+        started = time.monotonic()
+        assert await coro is expected
+        assert time.monotonic() - started < 1.0

@@ -180,8 +180,9 @@ if _oauth_issuer_url:
             secret=_oauth_secret,
             auto_approve=_auto_approve,
             static_clients=_static_clients,
-            # Tokens and DCR clients survive restarts in PostgreSQL; read-through
-            # fallback to legacy Redis keeps existing sessions valid during cutover.
+            # Tokens and DCR clients survive restarts in PostgreSQL; migration 090
+            # (core.oauth_state) is a prerequisite before cutover so writes land in
+            # PostgreSQL while legacy Redis keys remain readable until consumed or expired.
             store=PostgresOAuthStore(fallback_redis=_oauth_fallback_redis),
             connector_registry=ConnectorRegistry(),
         )

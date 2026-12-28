@@ -107,9 +107,13 @@ tool runs:
      kept in PostgreSQL (table `core.oauth_state` via `PostgresOAuthStore`;
      token keys are SHA-256 digests, TTLs follow token lifetimes), with
      optional read-through fallback to legacy Redis keys (`unitares:oauth:*`)
-     when Redis is enabled, so a restart does not sign connectors out;
-     with PostgreSQL unavailable they fall back to per-client-bounded memory
-     and reset on restart. One client's token-cache churn cannot evict another
+     when Redis is enabled, so a restart does not sign connectors out.
+     **Prerequisite:** apply PostgreSQL migration
+     `db/postgres/migrations/090_durable_runtime_state.sql` (`core.oauth_state`)
+     before deploying or restarting so newly issued OAuth tokens and DCR
+     registrations persist to PostgreSQL instead of falling back to
+     memory-only; with PostgreSQL unavailable (or `core.oauth_state` missing)
+     they fall back to per-client-bounded memory and reset on restart. One client's token-cache churn cannot evict another
      client's live tokens until dynamically registered clients' cached
      tokens reach a global cap well above single-operator use; past it the
      oldest of those leave memory and reload from PostgreSQL on their next use.

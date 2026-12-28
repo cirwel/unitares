@@ -184,19 +184,17 @@ class _FakeCooldownDB:
         host_id, reason, retry_after, source, failures, detail, recorded_at, ttl = args
         existing = self.rows.get(host_id)
         now_m = time.monotonic()
-        if (
-            existing is not None
-            and existing["_expires_mono"] > now_m
-            and existing["recorded_at"] > recorded_at
-        ):
-            # Mirror WHERE core.provider_cooldowns.expires_at <= now()
-            #        OR core.provider_cooldowns.recorded_at <= EXCLUDED.recorded_at
-            return "INSERT 0 0"
-        merged_failures = (
-            max(existing["failures"], failures)
-            if existing is not None and existing["_expires_mono"] > now_m
-            else failures
-        )
+        live_existing = existing is not None and existing["_expires_mono"] > now_m
+        if live_existing:
+            cur_src = existing["retry_after_source"]
+            allowed = (
+                (source == "provider" and cur_src == "backoff")
+                or (source == "provider" and cur_src == "provider" and recorded_at >= existing["recorded_at"])
+                or (source == "backoff" and cur_src == "backoff" and retry_after >= existing["retry_after"])
+            )
+            if not allowed:
+                return "INSERT 0 0"
+        merged_failures = max(existing["failures"], failures) if live_existing else failures
         self.rows[host_id] = {
             "host_id": host_id,
             "reason": reason,
@@ -546,6 +544,7 @@ async def test_recovery_without_a_db_client_is_logged_unless_db_is_off(
     once per host until a delete lands."""
     monkeypatch.setattr(ha, "_get_db", lambda: None)
     monkeypatch.setattr(ha, "_db_configured", lambda: configured)
+    monkeypatch.setattr(ha, "_redis_configured", lambda: False)
     await ha.clear_async("codex:host-adapter")  # nothing in the cache
     assert ("was not deleted" in caplog.text) is warned
     caplog.clear()
@@ -556,6 +555,7 @@ async def test_recovery_without_a_db_client_is_logged_unless_db_is_off(
 @pytest.mark.asyncio
 async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, pg_db):
     monkeypatch.setattr(ha, "_db_configured", lambda: True)
+    monkeypatch.setattr(ha, "_redis_configured", lambda: False)
     monkeypatch.setattr(ha, "_get_db", lambda: None)
     await ha.clear_async("codex:host-adapter")
     monkeypatch.setattr(ha, "_get_db", lambda: pg_db)  # DB back: delete lands
@@ -564,6 +564,31 @@ async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, pg_db):
     monkeypatch.setattr(ha, "_get_db", lambda: None)  # a second outage
     await ha.clear_async("codex:host-adapter")
     assert "was not deleted" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["unreachable", "raising"])
+async def test_clear_async_warns_when_legacy_redis_delete_fails_even_if_pg_succeeds(
+    monkeypatch, caplog, pg_db, mode
+):
+    """Codex #3: if PG delete succeeds but Redis is configured and fails or is
+    unavailable, clear_async() must still emit the recovery warning."""
+    import logging
+
+    class _BrokenRedis:
+        async def delete(self, *keys):
+            raise ConnectionError("redis down")
+
+    async def _redis():
+        return None if mode == "unreachable" else _BrokenRedis()
+
+    monkeypatch.setattr(ha, "_redis_configured", lambda: True)
+    monkeypatch.setattr(ha, "_get_redis", _redis)
+
+    with caplog.at_level(logging.WARNING, logger="src.mcp_handlers.support.host_availability"):
+        await ha.clear_async("codex:host-adapter")
+    assert "was not deleted" in caplog.text
+    assert "legacy Redis" in caplog.text
 
 
 @pytest.mark.asyncio

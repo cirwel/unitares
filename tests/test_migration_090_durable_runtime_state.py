@@ -233,14 +233,14 @@ async def test_live_pg_host_availability_crud_and_stale_upsert_guard(monkeypatch
         assert restored["detail"] == "newer-limit"
         assert restored["retry_after_source"] == "provider"
 
-        # Stale concurrent writer with an OLDER recorded_at must NOT regress the live row.
+        # Stale backoff writer must NOT overwrite a live provider row.
         ha._state[host_id] = {
             "reason": "auth",
             "retry_after": now + 1800,
             "retry_after_source": "backoff",
             "failures": 1,
             "detail": "stale-writer",
-            "recorded_at": now + 5,
+            "recorded_at": now + 50,
         }
         await ha._sync_pg(host_id, now + 22)
         row = await conn.fetchrow(
@@ -252,6 +252,66 @@ async def test_live_pg_host_availability_crud_and_stale_upsert_guard(monkeypatch
         assert row["detail"] == "newer-limit"
         assert row["retry_after_source"] == "provider"
         assert row["recorded_at"] == pytest.approx(now + 20)
+
+        # (a) Claude #4: a live backoff row at t=now+100 IS overwritten by a
+        # provider-stated reset observed earlier at t=now+90.
+        await conn.execute(
+            "DELETE FROM core.provider_cooldowns WHERE host_id = $1",
+            host_id,
+        )
+        ha._state[host_id] = {
+            "reason": "auth",
+            "retry_after": now + 1900,
+            "retry_after_source": "backoff",
+            "failures": 2,
+            "detail": "backoff-t100",
+            "recorded_at": now + 100,
+        }
+        await ha._sync_pg(host_id, now + 100)
+        ha._state[host_id] = {
+            "reason": "quota",
+            "retry_after": now + 500,
+            "retry_after_source": "provider",
+            "failures": 1,
+            "detail": "provider-t90",
+            "recorded_at": now + 90,
+        }
+        await ha._sync_pg(host_id, now + 101)
+        row = await conn.fetchrow(
+            "SELECT retry_after_source, detail, recorded_at, failures "
+            "FROM core.provider_cooldowns WHERE host_id = $1",
+            host_id,
+        )
+        assert row["retry_after_source"] == "provider"
+        assert row["detail"] == "provider-t90"
+        assert row["recorded_at"] == pytest.approx(now + 90)
+        assert row["failures"] == 2  # GREATEST(2, 1) while live
+
+        # (b) Claude #4: an expired row with failures=5 overwritten by a fresh
+        # failure must store failures=1 (not 5).
+        await conn.execute(
+            "UPDATE core.provider_cooldowns "
+            "SET failures = 5, expires_at = now() - INTERVAL '5 seconds' "
+            "WHERE host_id = $1",
+            host_id,
+        )
+        ha._state[host_id] = {
+            "reason": "quota",
+            "retry_after": now + 2000,
+            "retry_after_source": "backoff",
+            "failures": 1,
+            "detail": "fresh-after-expiry",
+            "recorded_at": now + 200,
+        }
+        await ha._sync_pg(host_id, now + 200)
+        row = await conn.fetchrow(
+            "SELECT retry_after_source, detail, failures "
+            "FROM core.provider_cooldowns WHERE host_id = $1",
+            host_id,
+        )
+        assert row["retry_after_source"] == "backoff"
+        assert row["detail"] == "fresh-after-expiry"
+        assert row["failures"] == 1
 
         # clear_async deletes the row physically from Postgres.
         await ha.clear_async(host_id)
