@@ -46,7 +46,7 @@ JOB_MODES: Mapping[str, str] = {
     "dialectic_reviewer": "first_answer",
     "pr_review": "collect_families",
 }
-JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
+JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 4, "collect_families": 4}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
     "cannot_read_project",
@@ -62,6 +62,7 @@ BUILTIN_DEFAULT_FAMILY: Mapping[str, str] = {
     "claude:host-adapter": "anthropic",
     "codex:host-adapter": "openai",
     "antigravity:host-adapter": "google",
+    "hermes:host-adapter": "zhipu",
 }
 _BUILTIN_FIELDS = {"enabled", "family"}
 _COMMON_DECLARED = {"kind", "model", "family", "egress_class", "may_approve", "enabled", "timeout_s"}

@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.10.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.10.1`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1790,3 +1790,15 @@ consult can let a host read a project.
   `project_dir`.
 - **Compatibility:** additive, and off until the operator lists a project. A
   call without `project_dir` is unchanged apart from `reason`.
+
+## 3.10.1 (2026-12-28)
+
+Add `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous Portal `z-ai/glm-5.3`) to `consult`, `delegate_inference`, and `list_inference_hosts`.
+
+- **Affected:**
+  - `list_inference_hosts` adds `hermes:host-adapter` (`provider_kind: "hermes_host_adapter"`, `family: "zhipu"`, `extension: "agent_orchestrator"`), and `provider_kind`'s parameter description lists `hermes_host_adapter`.
+  - `consult` accepts `host_id="hermes:host-adapter"` (auto-inferring `effort="thorough"`) and includes it in valid `host_ids` alongside `claude:host-adapter`, `codex:host-adapter`, and `antigravity:host-adapter`; `host_ids`'s full description names `hermes:host-adapter`. Like Antigravity, Hermes answers from the brief and does not read a `project_dir`.
+  - `inference_config` raises `JOB_HOST_CAP["first_answer"]` from `3` to `4` so `consult.thorough` can list all four built-in thorough hosts.
+- **Compatibility:** additive. Existing callers using `claude:host-adapter`, `codex:host-adapter`, `antigravity:host-adapter`, `ollama:local`, or `hf:router` are unchanged, and `hermes:host-adapter` stays off unless `UNITARES_HOST_ADAPTER_ENABLED=1` and a `hermes` CLI resolves.
+- **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and the overall `surface_sha256` move because `provider_kind`'s description changed. `consult`'s progressive brief schema is unchanged (39,168 / 39,200 B).
+- **Client action:** none required. Callers wishing to consult GLM-5.3 via Hermes Agent can pass `host_id="hermes:host-adapter"` (or include it in `host_ids`) with `privacy="cloud_allowed"`.

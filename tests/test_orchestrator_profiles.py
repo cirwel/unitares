@@ -38,7 +38,8 @@ def placeholder_document():
     return gen.build_profiles(
         repo_root="/srv/unitares", python="/usr/bin/python3", user="operator",
         claude_cli="/usr/local/bin/claude", codex_cli="/usr/local/bin/codex",
-        antigravity_cli="/usr/local/bin/agy", council_roots=["/srv/repos"],
+        antigravity_cli="/usr/local/bin/agy", hermes_cli="/usr/local/bin/hermes",
+        council_roots=["/srv/repos"],
         reviewer={"fixed": fixed, "secrets": secrets, "clis": clis,
                   "max_runtime_ms": rc.reviewer_max_runtime_ms(settings)},
         build={"roots": ["/srv/builds"], "brief": "/srv/build-brief.md",
@@ -94,7 +95,8 @@ def test_no_cli_means_no_profile():
 
 def test_every_client_the_profiles_name_exists_in_this_checkout():
     document = gen.build_profiles(repo_root=str(REPO_ROOT), python=sys.executable, user="u",
-                                  claude_cli="/a", codex_cli="/b", antigravity_cli="/c")
+                                  claude_cli="/a", codex_cli="/b", antigravity_cli="/c",
+                                  hermes_cli="/d")
     for profile in document["profiles"].values():
         assert profile["args"][0] == "-I"
         assert Path(profile["args"][1]).is_file()
@@ -131,7 +133,7 @@ def test_app_server_switch_reads_like_the_host_adapter(value, expected):
 
 def test_no_host_profile_binds_a_secret_or_inherits_an_api_key():
     document = gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
-                                  codex_cli="/b", antigravity_cli="/c")
+                                  codex_cli="/b", antigravity_cli="/c", hermes_cli="/d")
     assert all(name.startswith(("host.", "council.")) for name in document["profiles"])
     for profile in document["profiles"].values():
         assert "secrets" not in profile["env"]

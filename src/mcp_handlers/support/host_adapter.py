@@ -145,6 +145,14 @@ _HOST_COMMANDS = {
         'exec "$HA_PYTHON" "$HA_ANTIGRAVITY_CLIENT" </dev/null',
         "google_antigravity",
     ),
+    "hermes:host-adapter": (
+        "hermes",
+        # The client owns the empty workspace, --query-file, allowlisted
+        # environment, and --safe-mode --toolsets "" confinement; see
+        # hermes_cli_client.py.
+        'exec "$HA_PYTHON" "$HA_HERMES_CLIENT" </dev/null',
+        "zhipu_hermes",
+    ),
 }
 
 #: host_id -> the launch profile scripts/ops/orchestrator-profiles.py writes.
@@ -152,6 +160,7 @@ _HOST_PROFILES = {
     "codex:host-adapter": "host.codex",
     "claude:host-adapter": "host.claude",
     "antigravity:host-adapter": "host.antigravity",
+    "hermes:host-adapter": "host.hermes",
 }
 
 #: Hosts that can read a project (``project_dir``). agy has no file access that
@@ -160,7 +169,7 @@ PROJECT_READING_HOSTS = frozenset({"claude:host-adapter", "codex:host-adapter"})
 
 #: Profiles whose client takes the caller's deadline (HA_TIMEOUT_S). The
 #: codex profile has none: its max_runtime_ms is the backstop.
-_PROFILES_WITH_TIMEOUT = frozenset({"host.claude", "host.antigravity"})
+_PROFILES_WITH_TIMEOUT = frozenset({"host.claude", "host.antigravity", "host.hermes"})
 
 #: The profiles' HA_TIMEOUT_S pattern allows three digits.
 _PROFILE_TIMEOUT_MAX_S = 999
@@ -170,9 +179,11 @@ _CLI_ENV_OVERRIDES = {
     "claude:host-adapter": "UNITARES_CLAUDE_CLI",
     # Shared with the dialectic reviewer's Antigravity backend.
     "antigravity:host-adapter": "UNITARES_ANTIGRAVITY_CLI",
+    "hermes:host-adapter": "UNITARES_HERMES_CLI",
 }
 
 _ANTIGRAVITY_RESULT_SCHEMA = "unitares.antigravity_cli_result.v1"
+_HERMES_RESULT_SCHEMA = "unitares.hermes_cli_result.v1"
 
 #: Unknown disabled-host names already warned about, so a typo logs once per
 #: process rather than on every availability probe.
@@ -186,6 +197,10 @@ _HOST_ALIASES = {
     "openai": "codex:host-adapter",
     "antigravity": "antigravity:host-adapter",
     "agy": "antigravity:host-adapter",
+    "hermes": "hermes:host-adapter",
+    "nous": "hermes:host-adapter",
+    "glm": "hermes:host-adapter",
+    "zhipu": "hermes:host-adapter",
     # Not "gemini": UNITARES_DIALECTIC_REVIEWER_HOST=gemini means the external
     # OpenAI-compatible reviewer, and the two must not share a name.
 }
@@ -244,7 +259,19 @@ def _configured_cli_override(host_id: str) -> str:
         return os.environ.get("UNITARES_CODEX_CLI", "").strip()
     if host_id == "antigravity:host-adapter":
         return os.environ.get("UNITARES_ANTIGRAVITY_CLI", "").strip()
+    if host_id == "hermes:host-adapter":
+        return os.environ.get("UNITARES_HERMES_CLI", "").strip()
     return ""
+
+
+def _configured_hermes_provider() -> str:
+    """Default provider for hermes:host-adapter (empty -> client default 'nous')."""
+    return os.environ.get("UNITARES_HERMES_PROVIDER", "").strip()
+
+
+def _configured_hermes_model() -> str:
+    """Default model for hermes:host-adapter (empty -> client default 'z-ai/glm-5.3')."""
+    return os.environ.get("UNITARES_HERMES_MODEL", "").strip()
 
 
 def resolve_host_cli(host_id: str) -> Optional[str]:
@@ -265,6 +292,18 @@ def resolve_host_cli(host_id: str) -> Optional[str]:
         return expanded if _is_executable(expanded) else None
 
     cli = spec[0]
+    if cli == "hermes":
+        # Prefer the Hermes venv binary over ~/.local/bin/hermes when present
+        # so the CLI runs on its matching Python without wrapper stderr noise.
+        hermes_home = Path(os.path.expanduser(os.environ.get("HERMES_HOME") or "~/.hermes"))
+        for venv_bin in (
+            hermes_home / "hermes-agent" / ".hermes" / "bin" / "hermes",
+            Path.home() / ".hermes" / "hermes-agent" / ".hermes" / "bin" / "hermes",
+        ):
+            venv_text = str(venv_bin)
+            if _is_executable(venv_text):
+                return os.path.abspath(venv_text)
+
     discovered = shutil.which(cli)
     if discovered:
         return os.path.abspath(discovered)
@@ -321,14 +360,14 @@ def orchestrator_profiles_enabled() -> bool:
     )
 
 
-#: The Codex, Claude and Antigravity adapters are an operator extension, not
-#: part of the default install: they run through the agent orchestrator
+#: The Codex, Claude, Antigravity and Hermes adapters are an operator extension,
+#: not part of the default install: they run through the agent orchestrator
 #: (elixir/agent_orchestrator, launchd only), which no Compose service starts.
 HOST_ADAPTER_EXTENSION = "agent_orchestrator"
 HOST_ADAPTER_EXTENSION_NOTE = (
-    "Operator extension, off on a default install: the Codex, Claude and "
-    "Antigravity adapters run through the agent orchestrator, which the "
-    "default install does not start. It serves delegate_inference and "
+    "Operator extension, off on a default install: the Codex, Claude, "
+    "Antigravity and Hermes adapters run through the agent orchestrator, which "
+    "the default install does not start. It serves delegate_inference and "
     "consult(effort='thorough'). An operator turns it on by running the "
     "orchestrator, setting UNITARES_HOST_ADAPTER_ENABLED=1 and "
     "AGENT_ORCHESTRATOR_BEARER_TOKEN, and putting an authenticated CLI on PATH."
@@ -336,9 +375,9 @@ HOST_ADAPTER_EXTENSION_NOTE = (
 
 
 _DIRECT_NOTE = (
-    "This server runs the Codex, Claude and Antigravity adapters itself, through "
-    "the command-line tools signed in on its machine. They serve "
-    "delegate_inference and consult(effort='thorough'). "
+    "This server runs the Codex, Claude, Antigravity and Hermes adapters "
+    "itself, through the command-line tools signed in on its machine. They "
+    "serve delegate_inference and consult(effort='thorough'). "
     "other_models in its settings.toml turns them on or off; "
     "UNITARES_HOST_ADAPTER_ENABLED (1 or 0) wins over the file."
 )
@@ -697,6 +736,53 @@ def _extract_antigravity_result(output_lines: List[str]) -> tuple[str, Dict[str,
     }
 
 
+def _extract_hermes_result(output_lines: List[str]) -> tuple[str, Dict[str, Any]]:
+    """Unwrap the one-shot hermes client's envelope; see hermes_cli_client.py."""
+    payload: Dict[str, Any] = {}
+    for candidate in reversed(_codex_jsonl_payloads(output_lines)):
+        if candidate.get("schema") == _HERMES_RESULT_SCHEMA:
+            payload = candidate
+            break
+    if not payload:
+        return "", {
+            "models_used": [],
+            "provider_errors": ["Hermes client printed no result envelope"],
+            "warnings": [],
+        }
+    response = payload.get("response")
+    tokens = payload.get("tokens")
+    if not isinstance(tokens, dict):
+        tokens = {}
+    total_tokens = tokens.get("total")
+    if not isinstance(total_tokens, int):
+        total_tokens = sum(
+            v for k, v in tokens.items()
+            if k in ("input", "output") and isinstance(v, int)
+        )
+    model = payload.get("model")
+    model_used = model.strip() if isinstance(model, str) and model.strip() else None
+    models_used = [model_used] if model_used else []
+    error = payload.get("error")
+    warnings: List[str] = []
+    if not model_used:
+        warnings.append("Hermes CLI did not report an exact model identifier")
+    return (response if isinstance(response, str) else ""), {
+        "model_used": model_used,
+        "models_used": models_used,
+        "model_provider": payload.get("provider"),
+        "model_reporting_status": (
+            "reported_by_hermes_json" if model_used else "unavailable_from_hermes_json"
+        ),
+        "provider_usage": tokens,
+        "tokens_used": total_tokens if isinstance(total_tokens, int) else 0,
+        "duration_api_ms": payload.get("duration_ms"),
+        "finish_reason": payload.get("status"),
+        "provider_thread_id": payload.get("session_id"),
+        "provider_errors": [error] if isinstance(error, str) and error else [],
+        "warnings": warnings,
+    }
+
+
 def extract_cli_result(
     output_lines: List[str],
     *,
@@ -708,6 +794,8 @@ def extract_cli_result(
         return _extract_codex_jsonl(output_lines)
     if family == "google_antigravity":
         return _extract_antigravity_result(output_lines)
+    if family == "zhipu_hermes":
+        return _extract_hermes_result(output_lines)
     if family != "anthropic_claude":
         return _extract_text(output_lines, family=family), {"warnings": []}
 
@@ -851,7 +939,10 @@ def _raw_spawn_spec(
             "HA_ANTIGRAVITY_CLIENT": str(
                 Path(__file__).with_name("antigravity_cli_client.py")
             ),
-            # Ahead of invoke_host_adapter's await window, so a hung or over-budget agy
+            "HA_HERMES_CLIENT": str(
+                Path(__file__).with_name("hermes_cli_client.py")
+            ),
+            # Ahead of invoke_host_adapter's await window, so a hung or over-budget agy/hermes
             # is reported by the client's own envelope rather than surfacing
             # as an await timeout on a child that is still running.
             "HA_TIMEOUT_S": str(_client_deadline_s(timeout_s)),
@@ -891,6 +982,13 @@ def _raw_spawn_spec(
         # same list itself from HA_CLI.
         for index, override in enumerate(codex_lane_config_overrides(cli_path), start=1):
             spec["env"][f"HA_CODEX_C{index}"] = override
+    elif host_id == "hermes:host-adapter":
+        provider = _configured_hermes_provider()
+        if provider:
+            spec["env"]["HA_DEFAULT_PROVIDER"] = provider
+        default_model = _configured_hermes_model()
+        if default_model:
+            spec["env"]["HA_DEFAULT_MODEL"] = default_model
     if cd:
         spec["cd"] = cd
     return spec
@@ -1071,13 +1169,15 @@ def _terminal_result(
             adapter_error = "Claude CLI reported an error result" + (
                 f": {detail}" if detail else ""
             )
-    elif family in ("openai_codex", "google_antigravity"):
+    elif family in ("openai_codex", "google_antigravity", "zhipu_hermes"):
         provider_errors = provider_metadata.get("provider_errors")
         if isinstance(provider_errors, list) and provider_errors:
             adapter_ok = False
-            source = (
-                "Codex app-server" if family == "openai_codex" else "Antigravity CLI"
-            )
+            source = {
+                "openai_codex": "Codex app-server",
+                "google_antigravity": "Antigravity CLI",
+                "zhipu_hermes": "Hermes CLI",
+            }[family]
             adapter_error = f"{source} reported: {provider_errors[-1]}"
     if adapter_ok and terminal_answer_error:
         adapter_ok = False

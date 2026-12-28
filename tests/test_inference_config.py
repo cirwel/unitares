@@ -88,7 +88,7 @@ def test_defaults_without_a_file_name():
     ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, codex:host-adapter] }\n", "jobs.consult.thorough.prefer", "twice"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [external:acme/nope] }\n", "jobs.consult.thorough.prefer", "declared nowhere"),
     ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
-     " hf:router] }\n", "jobs.dialectic_reviewer.prefer", "at most 3"),
+     " hermes:host-adapter, hf:router] }\n", "jobs.dialectic_reviewer.prefer", "at most 4"),
 ])
 def test_each_error_names_where_it_failed(text, where, needle):
     with pytest.raises(ic.InferenceConfigError) as exc:
