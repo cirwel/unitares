@@ -183,7 +183,7 @@ simulation rules, read `references/eisv-and-calibration.md`
 
 When numbers look surprising, do not guess first:
 
-- `identity(client_session_id=...)` — verify runtime identity; trust only when `identity_assurance.caller_proven` is true (never call with no arguments: it mints a fresh identity)
+- `identity(client_session_id=...)` — verify runtime identity; trust only when `identity_assurance.caller_proven` is true (never call with no arguments: it proves nothing, so it names no agent, and with strict identity off it mints one)
 - `health_check(client_session_id=...)` shows component health. Without proof you get a summary.
 - `check_working_state(client_session_id=..., verbosity="standard")` — read interpreted EISV state, coherence, and risk provenance (without proof it answers `unbound`; the default minimal tier returns operational verdict and risk only); canonical `get_governance_metrics()` also returns compatibility thresholds
 

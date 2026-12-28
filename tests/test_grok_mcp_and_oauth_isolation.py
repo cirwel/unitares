@@ -1836,9 +1836,9 @@ async def test_rejected_inferred_x_session_id_does_not_count_as_header_proof(mon
             assert refusal is not None
             assert json.loads(refusal[0].text)["status"] == "lineage_declaration_required"
 
-            # identity() must default force_new=True instead of resuming sibling pin.
-            # Let the real _try_resume_by_session_key run — it must skip resume
-            # because force_new=True and fall through to handle_identity_v2.
+            # identity() must not resume the sibling pin. Under strict it
+            # answers unbound without reaching handle_identity_v2 and without
+            # naming the sibling.
             captured_force_new: list[bool] = []
 
             async def _fake_identity_v2(arguments, base_session_key, **kwargs):
@@ -1875,8 +1875,11 @@ async def test_rejected_inferred_x_session_id_does_not_count_as_header_proof(mon
                         "_middleware_identity_session_key": "agent-sibling-pin",
                     }
                 )
-            assert captured_force_new == [True]
-            assert json.loads(res[0].text)["uuid"] == AGENT_UUID
+            assert captured_force_new == []
+            body = json.loads(res[0].text)
+            assert body["refused"] is True
+            assert body["surface_context"]["minted"] is False
+            assert OTHER_UUID not in res[0].text
         finally:
             set_session_proof_origin(None)
             reset_session_context(ctx_tok)
@@ -2578,7 +2581,8 @@ async def test_rest_direct_identity_and_onboard_ignore_inferred_client_session_i
         assert refusal is not None
         assert json.loads(refusal[0].text)["status"] == "lineage_declaration_required"
 
-        # identity() must default force_new=True instead of resuming a sibling pin.
+        # identity() must not resume a sibling pin: under strict it answers
+        # unbound without reaching handle_identity_v2.
         captured_force_new: list[bool] = []
 
         async def _fake_identity_v2(arguments, base_session_key, **kwargs):
@@ -2609,5 +2613,6 @@ async def test_rest_direct_identity_and_onboard_ignore_inferred_client_session_i
                 },
             ),
         ):
-            await handle_identity_adapter({"client_session_id": spoofed})
-        assert captured_force_new == [True]
+            res = await handle_identity_adapter({"client_session_id": spoofed})
+        assert captured_force_new == []
+        assert json.loads(res[0].text)["refused"] is True

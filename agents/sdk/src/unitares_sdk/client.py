@@ -656,6 +656,9 @@ class GovernanceClient:
         args.update(kwargs)
 
         raw = await self.call_tool("identity", args)
+        # A call that proves nothing is answered with guidance and no agent
+        # under strict identity; surface the server's words, not a schema error.
+        _raise_if_guidance("identity", raw)
         self._capture_identity(raw)
         # RFC §7.13: capture resident name from identity() too — substrate-
         # anchored residents (Vigil/Sentinel/Watcher/Chronicler) resume via

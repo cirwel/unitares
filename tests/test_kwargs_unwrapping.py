@@ -58,7 +58,7 @@ async def test_dispatch_tool_kwargs_string_unwrap():
     from src.mcp_handlers import dispatch_tool
 
     name = _make_unique_name("test_kwargs_str")
-    result = await dispatch_tool("identity", {"kwargs": json.dumps({"name": name})})
+    result = await dispatch_tool("identity", {"kwargs": json.dumps({"name": name, "force_new": True})})
     assert result, "Expected a response from identity"
 
     data = json.loads(result[0].text)
@@ -76,7 +76,7 @@ async def test_dispatch_tool_kwargs_dict_unwrap():
     from src.mcp_handlers import dispatch_tool
 
     name = _make_unique_name("test_kwargs_dict")
-    result = await dispatch_tool("identity", {"kwargs": {"name": name}})
+    result = await dispatch_tool("identity", {"kwargs": {"name": name, "force_new": True}})
     assert result, "Expected a response from identity"
 
     data = json.loads(result[0].text)
@@ -94,7 +94,7 @@ async def test_handle_identity_kwargs_dict_direct():
     from src.mcp_handlers.identity.handlers import handle_identity_adapter as handle_identity
 
     name = _make_unique_name("test_kwargs_direct")
-    result = await handle_identity({"kwargs": {"name": name}})
+    result = await handle_identity({"kwargs": {"name": name, "force_new": True}})
     assert result, "Expected a response from identity"
 
     data = json.loads(result[0].text)

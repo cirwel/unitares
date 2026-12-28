@@ -334,8 +334,9 @@ Each of these is a real failure mode, and the identity rules exist because of
 them:
 
 - Calling `start_session()` or `identity()` with no arguments to find out who
-  you are. A bare call can let weak session evidence resume an unrelated
-  identity. Use `force_new=true`.
+  you are. A bare call proves nothing, so the server names no agent (and with
+  strict identity off it mints one nobody holds). Read with
+  `identity(client_session_id=...)`; start with `force_new=true`.
 - Resuming from a bare `agent_uuid` or a display name. A UUID is a server
   record, not proof that the current process owns it.
 - Passing `continuity_token` on every call. It is an advanced same-process

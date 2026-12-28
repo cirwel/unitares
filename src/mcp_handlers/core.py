@@ -128,8 +128,9 @@ def unbound_metrics_payload(
 
     The example must point at an explicit, proof-bearing identity path.
     Leading with bare ``identity()`` here conflicted with the strict-identity
-    contract: an arg-less, no-proof ``identity()``/``onboard()`` can mint an
-    orphan in-memory identity instead of establishing accountable selfhood.
+    contract: an arg-less, no-proof ``identity()``/``onboard()`` establishes
+    no accountable selfhood. Under strict identity both are answered without
+    a mint; with strict off they mint an identity nobody holds.
     For an unbound caller the safe canonical path is ``onboard(force_new=true)``
     for a fresh process identity, or a continuity-declaring mint when this
     process is inheriting a finished predecessor's work.
@@ -348,7 +349,8 @@ def _unbound_next_action(caller_sent_session_id: bool) -> dict:
             + " get_governance_metrics is read-only; "
             "it creates no identity and no state for unbound callers. "
             "Avoid bare identity()/start_session() — without force_new or a "
-            "proof (client_session_id / continuity_token) they can mint "
+            "proof (client_session_id / continuity_token) they name no "
+            "agent, and on a server with strict identity off they mint "
             "an orphan identity."
         ),
     }
