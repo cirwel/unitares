@@ -880,9 +880,9 @@ _TURN_ON = {
 
 
 class _Listing(NamedTuple):
-    state: str | None  # "connected", "off" or "missing"; None: the tool could not say.
+    state: str | None  # "connected", "failing", "off" or "missing"; None: the tool could not say.
     plugin: bool
-    off: str = "unitares"  # The name of an entry that is turned off.
+    off: str = "unitares"  # The name of an entry that is turned off or failing.
 
 
 def _ours(name: str) -> bool:
@@ -893,8 +893,9 @@ def _ours(name: str) -> bool:
     return name in ("unitares", "unitares-governance") or name.startswith("plugin:unitares-governance:")
 
 
-def _servers(tool: _Tool, output: str) -> list[tuple[str, bool]] | None:
-    """(name, turned on) for each server in a tool's list, or None if unreadable."""
+def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
+    """(name, turned on, failed its tool's last check) for each server in a
+    tool's list, or None if unreadable. Only Claude Code says the last."""
     if tool.program == "codex":
         try:
             entries = json.loads(output)
@@ -902,14 +903,17 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool]] | None:
             return None
         if not isinstance(entries, list):
             return None
-        return [(str(entry.get("name", "")), entry.get("enabled") is not False)
+        return [(str(entry.get("name", "")), entry.get("enabled") is not False, False)
                 for entry in entries if isinstance(entry, dict)]
     if tool.program == "agy":
         # A table: NAME TYPE STATUS COMMAND/URL, after a header row.
         rows = [line.split() for line in output.splitlines() if line.strip()]
-        return [(row[0], len(row) < 3 or row[2].lower() != "disabled") for row in rows if row[0] != "NAME"]
+        return [(row[0], len(row) < 3 or row[2].lower() != "disabled", False) for row in rows if row[0] != "NAME"]
     # Claude Code: one "name: command - status" line per server.
-    return [(match.group(1), True) for line in output.splitlines() if (match := re.match(r"(\S+): ", line))]
+    return [
+        (match.group(1), True, "failed" in line.rsplit(" - ", 1)[-1].lower())
+        for line in output.splitlines() if (match := re.match(r"(\S+): ", line))
+    ]
 
 
 def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
@@ -926,13 +930,15 @@ def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
     servers = _servers(tool, done.stdout) if done.returncode == 0 else None
     if servers is None:
         return _Listing(None, False)
-    ours = [(name, on) for name, on in servers if _ours(name)]
+    ours = [(name, on, failed) for name, on, failed in servers if _ours(name)]
     plugin = any(
         name.lower() == "unitares-governance" or name.lower().startswith("plugin:unitares-governance:")
-        for name, _ in servers
+        for name, _, _ in servers
     )
-    if any(on for _, on in ours):
+    if any(on and not failed for _, on, failed in ours):
         return _Listing("connected", plugin)
+    if any(on for _, on, _ in ours):
+        return _Listing("failing", plugin, next(name for name, on, _ in ours if on))
     return _Listing("off", plugin, ours[0][0]) if ours else _Listing("missing", plugin)
 
 
@@ -1089,6 +1095,7 @@ def _welcome(home: Path, port: int) -> None:
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
     print()
     plugin = waiting_for_uv = False
+    already: list[str] = []  # Tools whose entry was there before; the check does not run it.
     if not found:
         print("No Claude Code, Codex or Antigravity on this computer. In another MCP client,")
         print(f"add this as a local (stdio) server command: {' '.join(entry or ['uvx', 'unitares'])}")
@@ -1104,9 +1111,14 @@ def _welcome(home: Path, port: int) -> None:
         for (tool, path), listing in zip(found, listings):
             state = {
                 "connected": "set up", "off": "set up, but turned off in its settings",
+                "failing": "set up, but it did not connect when last checked",
                 "missing": "not set up", None: "could not check",
             }[listing.state]
             print(f"  {tool.name:<{width}}  {state}")
+            if listing.state == "failing":
+                print(f"  {'':<{width}}  to see why: {tool.program} mcp get {listing.off}")
+            if listing.state in ("connected", "failing", "off"):
+                already.append(tool.name)
             if listing.state == "off":
                 # Turned off on purpose, perhaps, so it is not changed here.
                 hint = _TURN_ON.get(tool.program, "turn it on in its settings").format(name=listing.off)
@@ -1152,7 +1164,10 @@ def _welcome(home: Path, port: int) -> None:
             if any(os.environ.get(name, "").strip() for name in _TOKENS):
                 print("The entries do not carry this terminal's token; add it to each with its tool's env option.")
         elif first:
-            print(f"Checked: `{command}`, the command these entries run, reaches this server.")
+            print(f"Checked: `{command}` reaches this server, as an agent starts it.")
+            if already:
+                print(f"Entries already in {_listed(already)} were not checked here;"
+                      " their tool's `mcp list` shows how each is set.")
     if not first:
         return
     if not waiting_for_uv:  # Otherwise the next start, after uv is installed, offers it again.

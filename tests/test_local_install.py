@@ -1038,7 +1038,8 @@ def test_a_first_terminal_start_sets_up_the_agents_it_finds_and_says_what_to_try
         "  claude mcp remove unitares -s user; agy mcp remove unitares\n"
     ) in out
     assert "Claude Code: set up." in out and "Antigravity: set up." in out
-    assert "Checked: `uvx unitares`, the command these entries run, reaches this server." in out
+    assert "Checked: `uvx unitares` reaches this server, as an agent starts it.\n" in out
+    assert "were not checked here" not in out  # Both were set up just now.
     assert '"What notes are in unitares?"' in out
     assert "under Discoveries: http://127.0.0.1:7/dashboard" in out
     assert local_install._PLUGIN_URL in out
@@ -1344,3 +1345,20 @@ def test_without_uv_the_welcome_is_still_done_once_if_nothing_waits_on_it(tmp_pa
     local_install._welcome(_home(tmp_path), 7)
 
     assert (_home(tmp_path) / "welcomed").exists()
+
+
+def test_an_entry_that_was_there_before_is_not_called_checked(tmp_path, monkeypatch, capsys):
+    _fake_tools(tmp_path, monkeypatch, {
+        # Claude Code tried it and could not connect, say to a port that is gone.
+        "claude": "unitares: /usr/bin/uvx unitares - ✗ Failed to connect\n",
+        "codex": json.dumps([{"name": "unitares"}]),
+    })
+    _never_asked(monkeypatch)
+
+    local_install._welcome(_home(tmp_path), 7)
+
+    out = capsys.readouterr().out
+    assert "Claude Code  set up, but it did not connect when last checked" in out
+    assert "to see why: claude mcp get unitares" in out
+    assert "Checked: `uvx unitares` reaches this server, as an agent starts it." in out
+    assert "Entries already in Claude Code and Codex were not checked here;" in out
