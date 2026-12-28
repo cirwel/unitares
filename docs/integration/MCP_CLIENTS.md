@@ -122,12 +122,16 @@ a different name on each route:
 | Route | Tool name | Allow rule |
 |---|---|---|
 | Your own entry named `unitares` (one-command install or direct MCP) | `mcp__unitares__sync_state` | `mcp__unitares__*` |
-| Governance plugin | `mcp__plugin_unitares-governance_unitares-governance__sync_state` | `mcp__plugin_unitares-governance_unitares-governance__*` |
+| Governance plugin | `mcp__plugin_unitares-governance_unitares__sync_state` | `mcp__plugin_unitares-governance_unitares__*` |
 
 A permission rule matches one name only. If you move from your own entry to the
 plugin, rules written for the old name stop matching and Claude Code asks for
 approval on every call. Add the plugin rule to `permissions.allow` in
 `~/.claude/settings.json` and delete the old one.
+
+Plugin versions through 0.4.96 named their server `unitares-governance`, so their
+tools begin with `mcp__plugin_unitares-governance_unitares-governance__`. After
+updating, change that prefix in your existing rules and keep each rule's scope.
 
 A `*` rule approves every tool on the server in every project, including the
 ones that write. For narrower access, name tools one at a time or put the rule

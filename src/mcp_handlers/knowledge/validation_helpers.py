@@ -635,9 +635,9 @@ def _oversized_metadata(discovery: DiscoveryNode) -> Optional[tuple[str, str]]:
     can be carried to the other. Call it after the handler has set every
     field it stores (related_to included).
     """
-    from src.storage.knowledge_graph_age import KnowledgeGraphAGE
+    from src.knowledge_graph import build_discovery_metadata
 
-    metadata = KnowledgeGraphAGE._build_discovery_metadata(discovery)
+    metadata = build_discovery_metadata(discovery)
     if not metadata:
         return None
     try:
@@ -800,18 +800,22 @@ async def _discovery_not_found(discovery_id: str, graph) -> TextContent:
     suggestions = []
     try:
         db = await graph._get_db()
-        cypher = f"""
-            MATCH (d:Discovery)
-            WHERE d.id STARTS WITH ${{prefix}}
-            RETURN d.id
-            LIMIT 5
-        """
-        rows = await db.graph_query(cypher, {"prefix": discovery_id})
-        for row in rows:
-            if isinstance(row, dict) and "d.id" in row:
-                suggestions.append(row["d.id"])
-            elif isinstance(row, str):
-                suggestions.append(row)
+        if hasattr(db, "kg_prefix_suggestions"):
+            raw = await db.kg_prefix_suggestions(discovery_id, limit=5)
+            if isinstance(raw, list):
+                suggestions = [str(item) for item in raw if item]
+        elif hasattr(db, "acquire"):
+            async with db.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT id FROM knowledge.discoveries
+                    WHERE starts_with(id, $1)
+                    ORDER BY id ASC
+                    LIMIT 5
+                    """,
+                    discovery_id,
+                )
+            suggestions = [str(r["id"]) for r in rows if r.get("id")]
     except Exception:
         pass  # Best-effort suggestions
 

@@ -34,15 +34,21 @@ def selected(monkeypatch):
     monkeypatch.setattr(local_embedding_model, "_model", None)
 
 
-@pytest.mark.parametrize(("embedded", "runtime", "expected"), [
-    ("1", "numpy", True), ("1", "none", False), ("", "numpy", False), ("", "", False),
+@pytest.mark.parametrize(("embedded", "runtime", "expected_local", "expected_semantic"), [
+    ("1", "numpy", True, True),
+    ("1", "none", False, False),
+    ("", "numpy", True, True),
+    ("", "none", False, False),
+    ("", "", False, True),
 ])
-def test_only_the_default_install_with_the_switch_on_gets_it(monkeypatch, embedded, runtime, expected):
+def test_runtime_switch_selects_local_or_unified_semantic_search(
+    monkeypatch, embedded, runtime, expected_local, expected_semantic
+):
     monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", embedded)
     monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, runtime)
     monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
-    assert local_embedding_model.local_runtime_selected() is expected
-    assert kg.backend_supports_semantic_search() is expected
+    assert local_embedding_model.local_runtime_selected() is expected_local
+    assert kg.backend_supports_semantic_search() is expected_semantic
 
 
 @pytest.mark.asyncio
@@ -289,3 +295,4 @@ async def test_findings_are_found_by_meaning_filtered_updated_and_backfilled(sel
 async def _add_without_budget(self, discovery, *, must_be_new=False):
     """The store without the hourly budget, which needs tables from the full backend."""
     await (await self._get_db()).kg_add_discovery(discovery, must_be_new=must_be_new)
+    self._schedule_embedding_refresh(discovery.id, initial_discovery=discovery, op="store")

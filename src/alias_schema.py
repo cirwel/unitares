@@ -54,6 +54,8 @@ ALIAS_SCHEMA_DROP = {
         "memory_context",
         "min_members",
         "top_n",
+        "exclude_types",
+        "exclude_tags",
         "topic",
         "use_llm",
         "use_model",
