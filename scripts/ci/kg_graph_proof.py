@@ -60,8 +60,11 @@ def main() -> int:
     marker = f"kgproof{uuid.uuid4().hex[:10]}"
     session = call(args.url, "start_session", {"force_new": True, "name": "kg-graph-proof"})
     csid = session.get("client_session_id")
-    if not csid:
-        raise SystemExit(f"start_session returned no client_session_id: {json.dumps(session)[:600]}")
+    agent_uuid = session.get("uuid") or session.get("agent_uuid") or session.get("agent_id")
+    if not csid or not agent_uuid:
+        raise SystemExit(
+            f"start_session returned no client_session_id/uuid: {json.dumps(session)[:600]}"
+        )
 
     first = call(args.url, "store_finding", {
         "client_session_id": csid,
@@ -96,7 +99,7 @@ def main() -> int:
     authored = sql_count(
         args.postgres_container,
         f"SELECT count(*) FROM knowledge.discoveries "
-        f"WHERE id = '{sql_lit(first_id)}' AND agent_id IS NOT NULL AND agent_id <> '';",
+        f"WHERE id = '{sql_lit(first_id)}' AND agent_id = '{sql_lit(agent_uuid)}';",
     )
     tagged = sql_count(
         args.postgres_container,
@@ -110,12 +113,14 @@ def main() -> int:
         f"AND edge_type = 'related';",
     )
     print(json.dumps({
-        "first": first_id, "second": second_id,
+        "first": first_id, "second": second_id, "agent_id": agent_uuid,
         "authored": authored, "tagged": tagged, "related_to": related,
     }))
     failures = []
     if authored < 1:
-        failures.append("no attributed discovery row in knowledge.discoveries")
+        failures.append(
+            f"no discovery row in knowledge.discoveries attributed to agent_id={agent_uuid}"
+        )
     if tagged < 2:
         failures.append(f"{tagged} tag rows in knowledge.discovery_tags, expected 2")
     if related < 1:

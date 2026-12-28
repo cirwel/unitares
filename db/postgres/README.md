@@ -78,7 +78,7 @@ Semantic search runtime is selected via `UNITARES_EMBEDDING_RUNTIME`:
 
 - `numpy` — pure-NumPy `all-MiniLM-L6-v2` (384d; requires no PyTorch and no `pgvector`).
 - `none` — disables semantic search (PostgreSQL FTS only).
-- unset — uses `sentence-transformers` + optional `pgvector` when installed (e.g. `UNITARES_EMBEDDING_MODEL=bge-m3`).
+- unset — uses `sentence-transformers` when installed: `all-MiniLM-L6-v2` works on both plain PostgreSQL (`real[]`, Python cosine similarity) and `pgvector` (`vector(384)` HNSW), while `UNITARES_EMBEDDING_MODEL=bge-m3` requires optional `pgvector` (`vector(1024)` HNSW).
 
 ### Upgrading an existing Apache AGE volume (two-step Compose cutover)
 
@@ -117,8 +117,14 @@ docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" 
 ./scripts/unitares update --to <target>
 ```
 
+> **Important — direct `docker compose up` bypasses this guard:** Running
+> `docker compose up -d --wait --build` directly skips `scripts/unitares`'s
+> pre-swap AGE check and volume stamp. Existing v5.2.0 AGE Compose deployments
+> **must** upgrade via `./scripts/unitares update` (or manually complete Step 1
+> and Step 2 inside the running AGE container before running `docker compose up --build`).
+
 If you ran `docker compose down` before updating (removing containers while
-preserving the `postgres-age-data` volume), both `unitares start` and
+preserving the persistent `postgres-age` volume), both `unitares start` and
 `unitares update` refuse to mount the new no-AGE image directly onto an
 unverified existing volume until you either recreate `postgres-age` from your
 prior AGE-enabled release checkout (e.g.
@@ -126,11 +132,16 @@ prior AGE-enabled release checkout (e.g.
 or pull the prior immutable image digest) to run migration `089` and drop `age`,
 or explicitly confirm `age` was already dropped with
 `UNITARES_AGE_VOLUME_VERIFIED=1 unitares update --to <target>` (or
-`UNITARES_AGE_VOLUME_VERIFIED=1 unitares start`). Once an install is created
-fresh without AGE or verified AGE-free, `scripts/unitares` writes a local stamp
-under `${UNITARES_STATE_DIR:-~/.unitares}/no-age-verified/` so future
+`UNITARES_AGE_VOLUME_VERIFIED=1 unitares start`). Once an install is verified
+AGE-free via `unitares start` or `unitares update`, `scripts/unitares` writes a
+local stamp under `${UNITARES_STATE_DIR:-~/.unitares}/no-age-verified/` bound
+to the inspected Docker volume identity (`Name|CreatedAt`) so future
 `docker compose down && unitares start` cycles work without setting
-`UNITARES_AGE_VOLUME_VERIFIED=1` again.
+`UNITARES_AGE_VOLUME_VERIFIED=1` again (while deleting and restoring a volume
+from an AGE-era backup produces a new `CreatedAt` and fails closed). Note that
+fresh installs started via direct `docker compose up` instead of `unitares start`
+will not have a host stamp yet, so after a subsequent `docker compose down` pass
+`UNITARES_AGE_VOLUME_VERIFIED=1` once (or start via `unitares start`).
 
 ### Upgrading an existing Homebrew Apache AGE installation
 

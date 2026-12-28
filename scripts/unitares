@@ -1092,8 +1092,15 @@ _require_compose_install() {
     fi
     if [ "${1:-}" = "existing" ] || [ "${1:-}" = "existing-or-volume" ]; then
         if ! _compose ps -a --services 2>/dev/null | grep -qx "governance-mcp"; then
-            if [ "${1:-}" = "existing-or-volume" ] && _has_existing_postgres_volume; then
-                return 0
+            if [ "${1:-}" = "existing-or-volume" ]; then
+                local vol_rc=0
+                _has_existing_postgres_volume || vol_rc=$?
+                if [ "$vol_rc" -eq 0 ]; then
+                    return 0
+                elif [ "$vol_rc" -ne 1 ]; then
+                    echo "error: could not inspect Docker Compose configuration or volumes for 'postgres-age'; refusing to assume no stack exists." >&2
+                    return 1
+                fi
             fi
             echo "error: no UNITARES Docker Compose stack has been started from $root." >&2
             echo "       Start one with: unitares start" >&2
@@ -1338,77 +1345,177 @@ _wait_for_postgres() {
     return 1
 }
 
+_compose_postgres_meta() {
+    # Resolve the effective Compose project name and every named Docker volume
+    # mounted by services.postgres-age from `_compose config --format json`.
+    # Fails closed (exit 2) if Compose config cannot be resolved or parsed.
+    local cfg_json
+    cfg_json=$(_compose config --format json 2>/dev/null) || return 2
+    [ -n "$cfg_json" ] || return 2
+    printf '%s' "$cfg_json" | python3 -c '
+import json, sys
+try:
+    cfg = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(cfg, dict):
+    sys.exit(2)
+project = str(cfg.get("name") or "").strip()
+if not project:
+    sys.exit(2)
+services = cfg.get("services") or {}
+if not isinstance(services, dict):
+    sys.exit(2)
+pg = services.get("postgres-age") or {}
+if not isinstance(pg, dict):
+    sys.exit(2)
+top_vols = cfg.get("volumes") or {}
+if not isinstance(top_vols, dict):
+    top_vols = {}
+resolved = set()
+for mount in pg.get("volumes") or []:
+    if isinstance(mount, dict):
+        if mount.get("type") != "volume":
+            continue
+        source = str(mount.get("source") or "").strip()
+    elif isinstance(mount, str) and ":" in mount:
+        source = mount.split(":", 1)[0].strip()
+        if not source or source.startswith(("/", ".", "~")):
+            continue
+    else:
+        continue
+    if not source:
+        continue
+    vcfg = top_vols.get(source)
+    if isinstance(vcfg, dict) and vcfg.get("name"):
+        effective = str(vcfg["name"]).strip()
+    elif isinstance(vcfg, dict) and vcfg.get("external"):
+        ext = vcfg["external"]
+        effective = str(ext["name"]).strip() if isinstance(ext, dict) and ext.get("name") else source
+    else:
+        effective = f"{project}_{source}"
+    if effective:
+        resolved.add(effective)
+print(f"project={project}")
+for v in sorted(resolved):
+    print(f"volume={v}")
+' || return 2
+}
+
 _compose_project_name() {
-    local project_name
-    project_name="$(_env_value COMPOSE_PROJECT_NAME "")"
-    if [ -z "$project_name" ]; then
-        project_name=$(basename "$(_repo_root)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g; s/^[^a-z0-9]*//')
+    local meta project
+    meta=$(_compose_postgres_meta) || return 2
+    project=$(printf '%s\n' "$meta" | sed -n 's/^project=//p' | head -n 1)
+    [ -n "$project" ] || return 2
+    printf '%s' "$project"
+}
+
+_compose_postgres_volumes() {
+    local meta
+    meta=$(_compose_postgres_meta) || return 2
+    printf '%s\n' "$meta" | sed -n 's/^volume=//p'
+}
+
+_postgres_volume_fingerprint() {
+    # Inspect every effective named volume mounted by services.postgres-age and
+    # print sorted `Name|CreatedAt` lines. Returns:
+    #   0 — at least one effective volume exists in Docker
+    #   1 — none of the effective volumes exist (fresh install)
+    #   2 — Compose config or Docker volume inspection failed (fail closed)
+    local vols vol info err_msg errfile
+    vols=$(_compose_postgres_volumes) || return 2
+    [ -n "$vols" ] || return 1
+    local -a found=()
+    errfile=$(mktemp) || return 2
+    while IFS= read -r vol; do
+        [ -n "$vol" ] || continue
+        if info=$(docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$vol" 2>"$errfile"); then
+            info=$(printf '%s' "$info" | tr -d '\r\n')
+            if [ -z "$info" ] || [ "${info#*|}" = "$info" ] || [ -z "${info#*|}" ]; then
+                rm -f "$errfile"
+                return 2
+            fi
+            found+=("$info")
+        else
+            err_msg=$(cat "$errfile" 2>/dev/null || true)
+            if printf '%s' "$err_msg" | grep -qi "no such volume"; then
+                :
+            else
+                rm -f "$errfile"
+                return 2
+            fi
+        fi
+    done <<< "$vols"
+    rm -f "$errfile"
+    if [ "${#found[@]}" -eq 0 ]; then
+        return 1
     fi
-    printf '%s' "$project_name"
+    printf '%s\n' "${found[@]}" | LC_ALL=C sort
+    return 0
 }
 
 _age_free_marker_path() {
     local state_dir project_name safe_name
     state_dir="${UNITARES_STATE_DIR:-$HOME/.unitares}/no-age-verified"
-    project_name="$(_compose_project_name)"
-    [ -n "$project_name" ] || project_name="default"
+    project_name=$(_compose_project_name) || return 2
     safe_name=$(printf '%s' "$project_name" | tr -c 'A-Za-z0-9._-' '_')
     printf '%s/%s.stamp' "$state_dir" "$safe_name"
 }
 
 _is_age_free_marked() {
-    [ -f "$(_age_free_marker_path)" ]
+    # True (exit 0) ONLY when a stamp exists for this Compose project AND its
+    # stored `Name|CreatedAt` volume fingerprint matches the current Docker
+    # volume(s) mounted by services.postgres-age. Deleting and restoring a
+    # volume under the same name changes CreatedAt and invalidates the stamp.
+    local marker fp stored
+    marker=$(_age_free_marker_path) || return 1
+    [ -f "$marker" ] || return 1
+    fp=$(_postgres_volume_fingerprint) || return 1
+    [ -n "$fp" ] || return 1
+    stored=$(cat "$marker" 2>/dev/null) || return 1
+    [ "$stored" = "$fp" ]
 }
 
 _mark_age_free() {
-    # Persist outside the git checkout that this Compose project's
-    # postgres-age-data volume is verified free of the retired Apache AGE
-    # extension so subsequent `docker compose down && unitares start` cycles
-    # work without requiring UNITARES_AGE_VOLUME_VERIFIED=1 again.
-    local marker dir
-    marker="$(_age_free_marker_path)"
+    # Persist outside the git checkout the exact `Name|CreatedAt` fingerprint
+    # of this Compose project's verified AGE-free postgres-age volume(s) so
+    # subsequent `docker compose down && unitares start` cycles work without
+    # requiring UNITARES_AGE_VOLUME_VERIFIED=1 again, while replacing the volume
+    # invalidates the stamp automatically.
+    local marker dir fp
+    marker=$(_age_free_marker_path) || return 0
+    fp=$(_postgres_volume_fingerprint) || return 0
+    [ -n "$fp" ] || return 0
     dir="$(dirname "$marker")"
-    ( umask 077; mkdir -p "$dir" && printf 'verified\n' > "$marker" && chmod 600 "$marker" ) 2>/dev/null || true
+    ( umask 077; mkdir -p "$dir" && printf '%s\n' "$fp" > "$marker" && chmod 600 "$marker" ) 2>/dev/null || true
 }
 
 _clear_age_free_marker() {
-    rm -f "$(_age_free_marker_path)" 2>/dev/null || true
+    local marker
+    marker=$(_age_free_marker_path) || return 0
+    rm -f "$marker" 2>/dev/null || true
 }
 
 _has_existing_postgres_volume() {
-    # True (exit 0) when this Compose project's persistent postgres-age-data
-    # volume already exists in Docker (e.g. after `docker compose down` removed
-    # the container while preserving volumes). Returns 1 when absent (fresh
-    # install) and 2 if Docker volume inspection itself fails.
-    local project_name vol_name listed
-    project_name="$(_compose_project_name)"
-    if [ -n "$project_name" ]; then
-        listed=$(docker volume ls -q \
-            --filter "label=com.docker.compose.project=${project_name}" \
-            --filter "label=com.docker.compose.volume=postgres-age-data" 2>/dev/null) || return 2
-        if [ -n "$listed" ]; then
-            return 0
-        fi
-        vol_name="${project_name}_postgres-age-data"
-        listed=$(docker volume ls -q --filter "name=^${vol_name}$" 2>/dev/null) || return 2
-        if printf '%s\n' "$listed" | grep -qx "$vol_name"; then
-            return 0
-        fi
-    fi
-    return 1
+    # True (exit 0) when any effective named volume mounted by
+    # services.postgres-age already exists in Docker (e.g. after
+    # `docker compose down` removed the container while preserving volumes).
+    # Returns 1 when absent (fresh install) and 2 if Compose config or Docker
+    # volume inspection fails (fail closed).
+    _postgres_volume_fingerprint >/dev/null
 }
 
 _guard_absent_postgres_volume() {
     # Fail closed before starting the new no-AGE PostgreSQL 18 image when no
-    # postgres-age container exists (e.g. after `docker compose down`) but the
-    # persistent postgres-age-data volume already exists, unless this project
-    # already recorded a no-AGE verification stamp or the operator explicitly
-    # confirms via UNITARES_AGE_VOLUME_VERIFIED=1 that Apache AGE was dropped.
-    local context="${1:-start}" target="${2:-}" vol_rc=0
+    # postgres-age container exists (e.g. after `docker compose down`) but an
+    # effective persistent postgres-age volume already exists, unless its exact
+    # `Name|CreatedAt` fingerprint matches this project's no-AGE verification
+    # stamp or the operator explicitly confirms via UNITARES_AGE_VOLUME_VERIFIED=1.
+    local context="${1:-start}" target="${2:-}" vol_rc=0 fp="" vol_list=""
     if _compose ps -a --services 2>/dev/null | grep -qx postgres-age; then
         return 0
     fi
-    _has_existing_postgres_volume || vol_rc=$?
+    fp=$(_postgres_volume_fingerprint) || vol_rc=$?
     if [ "$vol_rc" -eq 1 ]; then
         return 0
     fi
@@ -1418,7 +1525,8 @@ _guard_absent_postgres_volume() {
     MIGRATION_AGE_SWAP_BLOCKED=1
     MIGRATION_PG_CONTAINER_EXISTED=0
     if [ "$vol_rc" -eq 0 ]; then
-        echo "error: no postgres-age container exists, but persistent volume 'postgres-age-data' already exists." >&2
+        vol_list=$(printf '%s\n' "$fp" | cut -d'|' -f1 | paste -sd ', ' -)
+        echo "error: no postgres-age container exists, but persistent postgres-age volume already exists (${vol_list})." >&2
         echo "       Starting the new no-AGE PostgreSQL 18 image directly on an existing AGE volume would skip migration 089 AGE backfill and break future pg_dump." >&2
         echo "       If Apache AGE has NOT yet been dropped from this volume:" >&2
         echo "         1. Recreate/start postgres-age from your prior AGE-enabled release checkout (e.g. 'git checkout <prior-tag> && docker compose up -d --build --wait postgres-age', or pull the prior immutable image digest) so age.so is present." >&2
@@ -1433,7 +1541,7 @@ _guard_absent_postgres_volume() {
             echo "         UNITARES_AGE_VOLUME_VERIFIED=1 unitares start" >&2
         fi
     else
-        echo "error: could not inspect Docker volumes for 'postgres-age-data'; refusing to start a new database image over a potentially existing AGE volume." >&2
+        echo "error: could not inspect Docker Compose configuration or Docker volumes for 'postgres-age'; refusing to start a new database image over a potentially existing AGE volume." >&2
     fi
     return 1
 }

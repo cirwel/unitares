@@ -569,3 +569,114 @@ async def test_get_stats_embedding_coverage_uses_local_runtime_active(
             f"SELECT discovery_id FROM {expected_table}" in sql
             for sql, _ in seen_queries
         )
+
+
+@pytest.mark.asyncio
+async def test_knowledge_graph_postgres_store_and_search_on_real_array_without_pgvector(
+    monkeypatch,
+):
+    """When pgvector is absent and core.discovery_embeddings.embedding is real[]
+    (_float4), KnowledgeGraphPostgres must store via $2::real[] and compute
+    cosine similarity in NumPy without issuing ::vector casts or <=>."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from src import embeddings as emb_mod
+
+    monkeypatch.setattr(emb_mod, "EMBEDDINGS_TABLE", "core.discovery_embeddings")
+    executed: list[tuple[str, tuple]] = []
+    fetched: list[tuple[str, tuple]] = []
+
+    class _FakeConn:
+        async def fetchval(self, sql, *args):
+            if "pg_attribute" in sql:
+                return "_float4"
+            return None
+
+        async def execute(self, sql, *args):
+            executed.append((sql, args))
+
+        async def fetch(self, sql, *args):
+            fetched.append((sql, args))
+            return [
+                {"discovery_id": "d-high", "embedding": [1.0, 0.0, 0.0]},
+                {"discovery_id": "d-mid", "embedding": [0.6, 0.8, 0.0]},
+                {"discovery_id": "d-low", "embedding": [0.0, 1.0, 0.0]},
+                {"discovery_id": "d-zero", "embedding": [0.0, 0.0, 0.0]},
+            ]
+
+    class _FakeDB:
+        _pool = object()
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield _FakeConn()
+
+    kg = KnowledgeGraphPostgres()
+    kg._db = _FakeDB()
+    kg._loaded = True
+    monkeypatch.setattr(kg, "_get_db", AsyncMock(return_value=kg._db))
+    monkeypatch.setattr(
+        emb_mod,
+        "get_embeddings_service",
+        AsyncMock(return_value=SimpleNamespace(model_name="all-MiniLM-L6-v2")),
+    )
+
+    assert await kg._pgvector_available() is True
+
+    await kg._store_embedding("d-high", [1.0, 0.0, 0.0])
+    assert len(executed) == 1
+    store_sql, store_args = executed[0]
+    assert "$2::real[]" in store_sql
+    assert "::vector" not in store_sql
+    assert store_args == ("d-high", [1.0, 0.0, 0.0], "all-MiniLM-L6-v2")
+
+    results = await kg._pgvector_search(
+        query_embedding=[1.0, 0.0, 0.0],
+        limit=5,
+        min_similarity=0.5,
+        tags=["alpha"],
+        agent_id="agent-1",
+    )
+    assert len(fetched) == 1
+    search_sql, search_args = fetched[0]
+    assert "::vector" not in search_sql
+    assert "<=>" not in search_sql
+    assert "d.tags && $1" in search_sql
+    assert "d.agent_id = $2" in search_sql
+    assert search_args == (["alpha"], "agent-1")
+    # No HNSW SET LOCAL execute happened.
+    assert len(executed) == 1
+    assert [did for did, _ in results] == ["d-high", "d-mid"]
+    assert results[0][1] == pytest.approx(1.0, abs=1e-5)
+    assert results[1][1] == pytest.approx(0.6, abs=1e-5)
+
+
+@pytest.mark.asyncio
+async def test_knowledge_graph_postgres_pgvector_available_false_when_table_missing(
+    monkeypatch,
+):
+    """When the active embeddings table (e.g. bge-m3 on plain PG without
+    pgvector) does not exist, _pgvector_available() returns False cleanly."""
+    from contextlib import asynccontextmanager
+
+    from src import embeddings as emb_mod
+
+    monkeypatch.setattr(emb_mod, "EMBEDDINGS_TABLE", "core.discovery_embeddings_bge_m3")
+
+    class _FakeConn:
+        async def fetchval(self, sql, *args):
+            return None
+
+    class _FakeDB:
+        _pool = object()
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield _FakeConn()
+
+    kg = KnowledgeGraphPostgres()
+    kg._db = _FakeDB()
+    monkeypatch.setattr(kg, "_get_db", AsyncMock(return_value=kg._db))
+
+    assert await kg._pgvector_available() is False
