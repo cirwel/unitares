@@ -228,28 +228,229 @@ def check_postgres_running(db_url: str) -> CheckResult:
                        f"`brew services start postgresql@17` on a Homebrew install")
 
 
+def _parse_sentinel_hosts(raw: str) -> list[tuple[str, int]]:
+    """Parse comma-separated REDIS_SENTINEL_HOSTS into (host, port) pairs."""
+    hosts: list[tuple[str, int]] = []
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        if entry.startswith("["):
+            bracket_end = entry.find("]")
+            if bracket_end == -1:
+                raise ValueError(f"invalid IPv6 sentinel host: {entry!r}")
+            host = entry[1:bracket_end].strip()
+            rest = entry[bracket_end + 1:].strip()
+            if not host:
+                raise ValueError(f"empty sentinel host: {entry!r}")
+            if not rest:
+                port = 26379
+            elif rest.startswith(":"):
+                port = int(rest[1:])
+            else:
+                raise ValueError(f"invalid IPv6 sentinel port: {entry!r}")
+        elif ":" in entry:
+            host, port_str = entry.rsplit(":", 1)
+            host = host.strip()
+            if not host:
+                raise ValueError(f"empty sentinel host: {entry!r}")
+            port = int(port_str.strip())
+        else:
+            host, port = entry, 26379
+        if port <= 0 or port > 65535:
+            raise ValueError(f"invalid sentinel port {port} for host {host!r}")
+        hosts.append((host, port))
+    if not hosts:
+        raise ValueError("no valid sentinel hosts configured")
+    return hosts
+
+
+def _probe_redis_sentinel(
+    name: str,
+    mode: str,
+    raw_sentinel_hosts: str,
+    effective_url: str = "",
+) -> CheckResult:
+    """Probe Redis Sentinel master reachability without exposing credentials."""
+    try:
+        parsed_hosts = _parse_sentinel_hosts(raw_sentinel_hosts)
+    except ValueError as exc:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "optional Redis Sentinel configured with invalid REDIS_SENTINEL_HOSTS; PostgreSQL remains authoritative",
+            detail=str(exc),
+        )
+
+    master_name = os.environ.get("REDIS_SENTINEL_MASTER", "").strip() or "mymaster"
+    parsed_url = urllib.parse.urlsplit(effective_url) if effective_url else None
+    password = os.environ.get("REDIS_PASSWORD") or (
+        urllib.parse.unquote(parsed_url.password)
+        if parsed_url is not None and parsed_url.password
+        else None
+    )
+    raw_db = os.environ.get("REDIS_DB", "").strip()
+    if not raw_db and parsed_url is not None and parsed_url.path:
+        raw_db = parsed_url.path.lstrip("/").strip()
+    db_index: int | None = None
+    if raw_db:
+        try:
+            db_index = int(raw_db)
+        except ValueError:
+            db_index = None
+
+    try:
+        from redis.sentinel import Sentinel
+    except ImportError:
+        Sentinel = None
+
+    if Sentinel is not None:
+        master_client = None
+        try:
+            sentinel = Sentinel(
+                parsed_hosts,
+                socket_timeout=3.0,
+                socket_connect_timeout=3.0,
+            )
+            master_kwargs: dict[str, object] = {
+                "socket_timeout": 3.0,
+                "socket_connect_timeout": 3.0,
+            }
+            if password:
+                master_kwargs["password"] = password
+            if db_index is not None:
+                master_kwargs["db"] = db_index
+            master_client = sentinel.master_for(master_name, **master_kwargs)
+            if master_client.ping():
+                return CheckResult(
+                    name,
+                    mode,
+                    Status.PASS,
+                    f"optional Redis Sentinel cache reachable (master={master_name}, sentinels={len(parsed_hosts)})",
+                )
+            return CheckResult(
+                name,
+                mode,
+                Status.WARN,
+                "optional Redis Sentinel cache configured but ping returned falsy; PostgreSQL remains authoritative",
+            )
+        except Exception as exc:
+            return CheckResult(
+                name,
+                mode,
+                Status.WARN,
+                "optional Redis Sentinel cache configured but unavailable; PostgreSQL remains authoritative",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            if master_client is not None:
+                try:
+                    master_client.close()
+                except Exception:
+                    pass
+
+    # Fallback when the python `redis` package is unavailable: probe via redis-cli.
+    if shutil.which("redis-cli") is None:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "neither python redis package nor redis-cli available; optional Redis Sentinel cache cannot be probed",
+            detail="PostgreSQL remains authoritative for durable session and identity state.",
+        )
+
+    last_err = ""
+    master_addr: tuple[str, str] | None = None
+    for host, port in parsed_hosts:
+        try:
+            proc = subprocess.run(
+                [
+                    "redis-cli", "-h", host, "-p", str(port),
+                    "SENTINEL", "get-master-addr-by-name", master_name,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = f"sentinel {host}:{port} timed out"
+            continue
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if proc.returncode == 0 and len(lines) >= 2:
+            master_addr = (lines[0], lines[1])
+            break
+        last_err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+
+    if master_addr is None:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "optional Redis Sentinel cache configured but unavailable; PostgreSQL remains authoritative",
+            detail=last_err or f"could not resolve sentinel master {master_name!r}",
+        )
+
+    mhost, mport = master_addr
+    cmd = ["redis-cli", "-h", mhost, "-p", mport, "--no-auth-warning"]
+    if db_index is not None:
+        cmd.extend(["-n", str(db_index)])
+    cmd.append("ping")
+    env = os.environ.copy()
+    if password:
+        env["REDISCLI_AUTH"] = password
+    try:
+        ping_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env)
+    except subprocess.TimeoutExpired:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "optional Redis Sentinel cache configured but master ping timed out; PostgreSQL remains authoritative",
+        )
+    if ping_proc.returncode == 0 and ping_proc.stdout.strip().upper() == "PONG":
+        return CheckResult(
+            name,
+            mode,
+            Status.PASS,
+            f"optional Redis Sentinel cache reachable (master={master_name}, sentinels={len(parsed_hosts)})",
+        )
+    return CheckResult(
+        name,
+        mode,
+        Status.WARN,
+        "optional Redis Sentinel cache configured but unavailable; PostgreSQL remains authoritative",
+        detail=(ping_proc.stderr or ping_proc.stdout).strip(),
+    )
+
+
 def check_redis_continuity(redis_url: str = "") -> CheckResult:
     """Report optional Redis cache status when configured.
 
     PostgreSQL is the primary durable store for identities, session bindings,
     onboard pins, identity anchors, OAuth state, and provider cooldowns. When
-    Redis is not configured (REDIS_URL unset and REDIS_ENABLED not on, or
-    REDIS_ENABLED explicitly disabled), report PASS (optional/ok) rather than a
-    warning or fault. When Redis IS explicitly configured, probe reachability.
+    Redis is not configured (REDIS_URL, REDIS_SENTINEL_HOSTS, and REDIS_ENABLED
+    all unset, or REDIS_ENABLED explicitly disabled), report PASS (optional/ok)
+    rather than a warning or fault. When Redis IS explicitly configured (via
+    REDIS_URL, REDIS_SENTINEL_HOSTS, or REDIS_ENABLED), probe reachability.
     """
     name, mode = "redis_continuity", "local"
     raw_enabled = os.environ.get("REDIS_ENABLED", "").strip().lower()
     explicitly_disabled = raw_enabled in ("0", "false", "no", "off")
     explicitly_enabled = bool(raw_enabled) and not explicitly_disabled
     effective_url = (redis_url or "").strip()
+    sentinel_hosts = os.environ.get("REDIS_SENTINEL_HOSTS", "").strip()
 
-    if explicitly_disabled or (not effective_url and not explicitly_enabled):
+    if explicitly_disabled or (not effective_url and not sentinel_hosts and not explicitly_enabled):
         return CheckResult(
             name,
             mode,
             Status.PASS,
             "Redis not configured (optional; PostgreSQL holds durable sessions, pins, anchors, OAuth, and cooldowns)",
         )
+
+    if sentinel_hosts:
+        return _probe_redis_sentinel(name, mode, sentinel_hosts, effective_url)
 
     probe_url = effective_url or DEFAULT_REDIS_URL
     if shutil.which("redis-cli") is None:
@@ -276,13 +477,21 @@ def check_redis_continuity(redis_url: str = "") -> CheckResult:
     if parsed.password:
         env["REDISCLI_AUTH"] = urllib.parse.unquote(parsed.password)
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=5,
-        env=env,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return CheckResult(
+            name,
+            mode,
+            Status.WARN,
+            "optional Redis cache configured but ping timed out; PostgreSQL remains authoritative",
+        )
     if proc.returncode == 0 and proc.stdout.strip().upper() == "PONG":
         return CheckResult(name, mode, Status.PASS, f"optional Redis cache reachable at {safe_url}")
     return CheckResult(

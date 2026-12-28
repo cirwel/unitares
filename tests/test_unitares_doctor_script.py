@@ -112,6 +112,7 @@ def test_redact_strips_password(doctor):
 def test_redis_continuity_passes_when_unconfigured(doctor, monkeypatch):
     monkeypatch.delenv("REDIS_ENABLED", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
     result = doctor.check_redis_continuity("")
     assert result.status == doctor.Status.PASS
     assert "optional" in result.message.lower()
@@ -174,6 +175,99 @@ def test_redis_continuity_warns_when_ping_fails(doctor, monkeypatch):
     assert result.status == doctor.Status.WARN
     assert "PostgreSQL remains authoritative" in result.message
     assert "connection refused" in result.detail
+
+
+def test_redis_continuity_sentinel_only_probes_master(doctor, monkeypatch):
+    """Round-13 Codex #1: REDIS_SENTINEL_HOSTS alone enables Redis and must
+    probe Sentinel (PASS on ping success, WARN on error — never reporting
+    'Redis not configured'); explicit REDIS_ENABLED=0 still disables it."""
+    import types
+
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "sentinel1:26379,sentinel2")
+    monkeypatch.setenv("REDIS_SENTINEL_MASTER", "unitares-ha")
+
+    seen: dict[str, object] = {}
+
+    class _FakeMaster:
+        def __init__(self, should_fail: bool):
+            self.should_fail = should_fail
+            self.closed = False
+
+        def ping(self):
+            if self.should_fail:
+                raise ConnectionError("sentinel unreachable")
+            return True
+
+        def close(self):
+            self.closed = True
+
+    def _install_fake_sentinel(*, should_fail: bool):
+        class _FakeSentinel:
+            def __init__(self, sentinels, **kwargs):
+                seen["sentinels"] = sentinels
+                seen["sentinel_kwargs"] = kwargs
+
+            def master_for(self, service_name, **kwargs):
+                seen["service_name"] = service_name
+                seen["master_kwargs"] = kwargs
+                master = _FakeMaster(should_fail)
+                seen["master"] = master
+                return master
+
+        fake_mod = types.ModuleType("redis.sentinel")
+        fake_mod.Sentinel = _FakeSentinel
+        fake_pkg = types.ModuleType("redis")
+        fake_pkg.sentinel = fake_mod
+        monkeypatch.setitem(sys.modules, "redis", fake_pkg)
+        monkeypatch.setitem(sys.modules, "redis.sentinel", fake_mod)
+
+    # 1. Reachable Sentinel master -> PASS with Sentinel summary (NOT "not configured").
+    _install_fake_sentinel(should_fail=False)
+    ok = doctor.check_redis_continuity("")
+    assert ok.status == doctor.Status.PASS
+    assert "Sentinel" in ok.message
+    assert "master=unitares-ha" in ok.message
+    assert "not configured" not in ok.message.lower()
+    assert seen["sentinels"] == [("sentinel1", 26379), ("sentinel2", 26379)]
+    assert seen["service_name"] == "unitares-ha"
+    assert seen["master"].closed is True
+
+    # 2. Unreachable Sentinel master -> WARN (never silently PASS).
+    _install_fake_sentinel(should_fail=True)
+    warn = doctor.check_redis_continuity("")
+    assert warn.status == doctor.Status.WARN
+    assert "Sentinel" in warn.message
+    assert "PostgreSQL remains authoritative" in warn.message
+    assert "sentinel unreachable" in warn.detail
+
+    # 3. Explicit REDIS_ENABLED=0 overrides REDIS_SENTINEL_HOSTS (matches redis_client.py).
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    disabled = doctor.check_redis_continuity("")
+    assert disabled.status == doctor.Status.PASS
+    assert "not configured" in disabled.message.lower()
+
+
+def test_redis_continuity_sentinel_invalid_hosts_and_cli_fallback(doctor, monkeypatch):
+    """Malformed REDIS_SENTINEL_HOSTS warns; ImportError falls back to redis-cli."""
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_MASTER", raising=False)
+
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "sentinel1:notaport")
+    bad = doctor.check_redis_continuity("")
+    assert bad.status == doctor.Status.WARN
+    assert "invalid REDIS_SENTINEL_HOSTS" in bad.message
+
+    # Simulate missing python `redis` package -> falls back to redis-cli.
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "sentinel1:26379")
+    monkeypatch.setitem(sys.modules, "redis", None)
+    monkeypatch.setitem(sys.modules, "redis.sentinel", None)
+    monkeypatch.setattr(doctor.shutil, "which", lambda _: None)
+    no_cli = doctor.check_redis_continuity("")
+    assert no_cli.status == doctor.Status.WARN
+    assert "cannot be probed" in no_cli.message
 
 
 def test_check_pid_file_warns_on_stale_pid_when_service_active(doctor, monkeypatch, tmp_path):
