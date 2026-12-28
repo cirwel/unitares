@@ -1445,7 +1445,8 @@ def test_branch_author_family_reads_only_the_author_prefix(branch, family):
     assert rg.branch_author_family(branch) == family
 
 
-def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="", commit_log=""):
+def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="", commit_log="",
+                  author=None):
     if agy_model is None:
         monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)  # agy's default model is Gemini
     else:
@@ -1453,6 +1454,8 @@ def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="
     pr = _pr(3)
     pr["headRefName"] = branch
     pr["body"] = body
+    if author:
+        pr["author"] = {"login": author}
     monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
     monkeypatch.setattr(rg, "open_prs", lambda *a: [pr])
     monkeypatch.setattr(rg, "git", lambda *a, **k: commit_log if a[0] == "-c" else "h")
@@ -8838,7 +8841,7 @@ def test_dependabots_own_signed_pushed_commit_names_it_the_author(dependabot_pr)
     assert rg.reviewer_family(rg.DEPENDABOT_AUTHOR) is None  # never a model family
 
 
-def test_dependabot_authorship_survives_the_three_pushes_an_agent_may_make(dependabot_pr):
+def test_dependabot_authorship_survives_a_base_merge_and_an_empty_commit(dependabot_pr):
     r = dependabot_pr.r
     # GitHub's "update branch": a clean merge of the base.
     _git(r, "checkout", "-q", "master")
@@ -8852,13 +8855,19 @@ def test_dependabot_authorship_survives_the_three_pushes_an_agent_may_make(depen
     _git(r, "commit", "-q", "--allow-empty", "-m", "rerun checks")
     dependabot_pr.by_agent(committer="cirwel", verified=False)
     assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
-    # A skill attestation re-stamp.
-    _add_skill(r)
-    dependabot_pr.by_agent()
-    assert dependabot_pr.authors() == set()  # the skill itself is content
-    _git(r, "reset", "-q", "--hard", "HEAD~1")
-    del dependabot_pr.facts[dependabot_pr.pushed.pop(0)[1]]
-    assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
+
+
+def test_a_skill_restamp_is_an_agents_writing_and_ends_the_dependabot_reading(carry_repo, monkeypatch):
+    """A review carries across a re-stamp, but the stamp is a file an agent wrote."""
+    _add_skill(carry_repo)
+    _git(carry_repo, "checkout", "-q", "master")
+    _git(carry_repo, "merge", "-q", "--ff-only", "feature")
+    pr = _DependabotPr(carry_repo, monkeypatch)
+    assert pr.authors() == {rg.DEPENDABOT_AUTHOR}
+    _restamp(carry_repo)
+    assert rg.attestation_only_commit("HEAD~1", "HEAD")  # the carry rule does accept it
+    pr.by_agent()
+    assert pr.authors() == set()
 
 
 def test_an_agents_content_commit_on_the_branch_leaves_authorship_unknown(dependabot_pr):
@@ -8950,8 +8959,17 @@ def test_anything_github_will_not_answer_is_no_proof(dependabot_pr, fail):
     assert dependabot_pr.authors() == set()
 
 
-def test_a_head_other_than_the_pull_requests_is_not_judged(dependabot_pr):
-    assert rg.dependabot_authors("o/r", 7, "master", "master") == set()
+def test_a_head_other_than_the_pull_requests_is_not_judged(dependabot_pr, monkeypatch):
+    """The answers are about the pull request's head; another commit with a
+    non-empty range must not borrow them."""
+    bump = dependabot_pr.bump
+    real = dependabot_pr._pull
+    _git(dependabot_pr.r, "commit", "-q", "--allow-empty", "-m", "pushed since")
+    moved = dependabot_pr.head()
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {**real(), "head": {**real()["head"], "sha": moved}})
+    assert rg.dependabot_authors("o/r", 7, "master", bump) == set()
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {**real(), "head": {**real()["head"], "sha": bump}})
+    assert rg.dependabot_authors("o/r", 7, "master", bump) == {rg.DEPENDABOT_AUTHOR}
 
 
 def test_two_families_pass_a_dependabot_change_and_one_does_not():
@@ -8969,7 +8987,7 @@ def test_a_dependabot_change_takes_no_waiver():
     assert refusal and "Dependabot" in refusal
 
 
-def test_local_and_ci_author_lookups_use_the_dependabot_proof(dependabot_pr, monkeypatch):
+def test_the_local_author_lookup_uses_the_dependabot_proof(dependabot_pr, monkeypatch):
     monkeypatch.setattr(rg, "git", _fetchless(rg.git))
     assert rg.pr_authors_or_unknown("o/r", 7) == {rg.DEPENDABOT_AUTHOR}
     assert rg.pr_authors_or_unknown("o/r", 7, require_complete=False) == set()
@@ -8986,3 +9004,55 @@ def _fetchless(real):
             return ""
         return real(*args, **kwargs)
     return git
+
+
+@pytest.mark.parametrize("proof, conclusion, says", [
+    ({"dependabot"}, "success", "clean"),
+    (set(), "action_required", "author families are unknown"),
+])
+def test_ci_decides_a_dependabot_pull_request_by_the_proof(monkeypatch, proof, conclusion, says):
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"state": "open", "head": {"sha": "h", "ref": "dependabot/x"},
+                                                    "base": {"ref": "master"}, "body": "Bumps x."})
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: [".github/workflows/ci.yml"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: [".github/workflows/*"])
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [
+        _comment(full_record("k", "CLEAN", 0, False, "antigravity", model="gemini-3.1-pro-high")),
+        _comment(full_record("k", "CLEAN", 0, False, "claude"))])
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "commit_author_families", lambda *a, **k: set())
+    asked = []
+    monkeypatch.setattr(rg, "dependabot_authors", lambda *a: asked.append(a) or set(proof))
+    posted = []
+    monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    assert asked == [("o/r", 1, "origin/master", "h", set())]
+    assert posted[0][3] == conclusion and says in posted[0][4]
+
+
+def test_ci_does_not_ask_for_the_dependabot_proof_when_a_model_signed(monkeypatch):
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"state": "open", "head": {"sha": "h", "ref": "b"},
+                                                    "base": {"ref": "master"}, "body": _SIGNED_BODY})
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: ["src/oauth_provider.py"])
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "dependabot_authors", lambda *a: pytest.fail("asked for a signed pull request"))
+    monkeypatch.setattr(rg, "post_check", lambda *a: None)
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+
+
+@pytest.mark.parametrize("author, asked", [("dependabot[bot]", True), ("owner", False), (None, False)])
+def test_sweep_asks_for_the_proof_only_on_dependabots_unsigned_pull_requests(monkeypatch, tmp_path,
+                                                                               author, asked):
+    seen = []
+    monkeypatch.setattr(rg, "dependabot_authors", lambda *a: seen.append(a) or {"dependabot"})
+    calls = _author_sweep(monkeypatch, tmp_path, "dependabot/pip/x", ["claude", "codex"], author=author)
+    assert bool(seen) is asked
+    if asked:
+        assert seen == [("owner/repo", 3, "origin/master", "h", set())]
+    # Dependabot is no model family, so no reviewer is passed over for it.
+    assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "claude"

@@ -862,12 +862,12 @@ one. A Dependabot pull request is the one exception, because its authorship
 can be shown: Dependabot opened it from a branch of this repository, no model
 is named in it, and every commit is either Dependabot's own (one parent,
 signed by GitHub, and pushed by Dependabot according to the branch's activity
-log) or one of the three pushes that change no reviewed content: GitHub's
-"update branch" merge, an empty commit, or a skill attestation re-stamp. No
-model wrote such a pull request, so any two families can review it. It takes
-no waiver. If any part cannot be shown, including when an agent has pushed a
-fix to the branch, authorship is unknown again (operator go-ahead, 2026-12-28;
-`dependabot_authors` in `review_gate.py`).
+log) or a push that adds nothing of its own to the diff: GitHub's "update
+branch" merge or an empty commit. No model wrote such a pull request, so any
+two families can review it. It takes no waiver. If any part cannot be shown,
+authorship is unknown again. That includes an agent's fix pushed to the
+branch, and a skill attestation re-stamp, which an agent writes (operator
+go-ahead, 2026-12-28; `dependabot_authors` in `review_gate.py`).
 
 If a second independent family is unavailable, wait for coverage or an
 applicable per-PR operator waiver. A passing review is

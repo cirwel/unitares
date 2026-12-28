@@ -6033,18 +6033,20 @@ def _is_dependabot(actor: dict | None) -> bool:
     return (actor or {}).get("login") == _DEPENDABOT_LOGIN and (actor or {}).get("id") == _DEPENDABOT_ID
 
 
-def _unchanged_content_commit(sha: str, parents: list[str], base: str) -> bool:
-    """A commit an agent may add to a Dependabot branch: it changes nothing a
-    reviewer reads. One parent and the same tree (an empty commit), one parent
-    and only skill attestations added, or GitHub's own clean merge of the base
-    branch. A two-parent commit with one parent's tree is not an empty commit:
-    it can discard everything the base gained."""
+def _unchanged_content_commit(sha: str, parents: list[str]) -> bool:
+    """A commit an agent may add to a Dependabot branch without becoming an
+    author: it puts nothing of its own into the diff. Either an empty commit
+    (one parent, the same tree) or exactly what git's own conflict-free merge
+    of its two parents produces, as GitHub's "update branch" makes. The other
+    parent of such a merge is judged like every other commit on the branch,
+    unless it is already on the base. A two-parent commit that keeps one
+    parent's tree is not an empty commit: it can discard everything the base
+    gained. A skill attestation re-stamp is not accepted here, although a
+    review carries across one: an agent writes that file."""
     if len(parents) == 1:
-        same_tree = (git("rev-parse", f"{sha}^{{tree}}").strip()
-                     == git("rev-parse", f"{parents[0]}^{{tree}}").strip())
-        return same_tree or attestation_only_commit(parents[0], sha)
-    return (len(parents) == 2 and _is_ancestor(parents[1], base)
-            and _clean_auto_merge(sha, parents[0], parents[1]))
+        return (git("rev-parse", f"{sha}^{{tree}}").strip()
+                == git("rev-parse", f"{parents[0]}^{{tree}}").strip())
+    return len(parents) == 2 and _clean_auto_merge(sha, parents[0], parents[1])
 
 
 def dependabot_authors(repo: str, pr: int, base: str, head: str,
@@ -6061,8 +6063,8 @@ def dependabot_authors(repo: str, pr: int, base: str, head: str,
       and neither the description nor any commit names a model.
     - The commits GitHub lists are exactly the ones between ``base`` and
       ``head``.
-    - Every commit is either Dependabot's own or changes no reviewed content
-      (`_unchanged_content_commit`), and at least one is Dependabot's own.
+    - Every commit is either Dependabot's own or adds nothing of its own to
+      the diff (`_unchanged_content_commit`), and at least one is Dependabot's.
 
     Dependabot's own commit has one parent, Dependabot as author, a signature
     GitHub verified for its `web-flow` committer, and an entry in the branch's
@@ -6097,7 +6099,7 @@ def dependabot_authors(repo: str, pr: int, base: str, head: str,
             if (len(parents) == 1 and sha in pushed and signed and _is_dependabot(commit.get("author"))
                     and (commit.get("committer") or {}).get("login") == "web-flow"):
                 own += 1
-            elif not _unchanged_content_commit(sha, parents, base):
+            elif not _unchanged_content_commit(sha, parents):
                 return set()
         return {DEPENDABOT_AUTHOR} if own else set()
     except (SystemExit, Exception):  # noqa: BLE001 - an unreadable proof is no proof
