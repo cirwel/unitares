@@ -31,7 +31,6 @@ def _unavailable_exceptions() -> tuple[type[BaseException], ...]:
             "ConnectionFailureError",
             "TooManyConnectionsError",
             "PostgresConnectionError",
-            "InterfaceError",
         ):
             candidate = getattr(asyncpg, name, None)
             if isinstance(candidate, type) and issubclass(candidate, BaseException):
