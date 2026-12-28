@@ -100,7 +100,9 @@ container is started in place with `docker compose start`, never rebuilt first):
    metadata columns to `knowledge.discoveries`; relational lineage lives in
    `core.identities`, and `089` creates empty `knowledge.concepts` tables
    without backfilling AGE `Concept`/`ABOUT`/`RELATES_TO` vertices. Before
-   rebuilding `postgres-age`, `unitares update` checks `pg_extension`,
+   rebuilding `postgres-age`, `unitares update` checks `pg_extension` across
+   every non-`template0` database in the cluster (failing closed if any
+   non-`template0` database has `datallowconn = false` or cannot be queried),
    `session_preload_libraries` (cluster-wide and across all databases, roles,
    and role-in-database overrides in `pg_db_role_setting`), and
    `shared_preload_libraries` (including `pg_file_settings` when readable) and

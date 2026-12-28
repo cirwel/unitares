@@ -2146,17 +2146,79 @@ _guard_postgres_age_before_up() {
 }
 
 _db_has_age_extension() {
-    # Check whether Apache AGE is still installed in pg_extension on the running
-    # postgres-age container. Prints 't' or 'f' and fails closed (non-zero) if
-    # psql fails or returns anything other than 't'/'f'.
-    local out
-    out=$(_compose exec -T postgres-age psql "$(_migration_db_url)" -Atqc \
-        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'age')" 2>/dev/null) || return $?
-    out=$(printf '%s' "$out" | tr -d '[:space:]')
-    case "$out" in
-        t|f) printf '%s' "$out"; return 0 ;;
-        *) return 1 ;;
-    esac
+    # Check whether Apache AGE is still installed in pg_extension in ANY
+    # non-template0 database in the running postgres-age cluster.
+    # Default mode prints 't' or 'f'; `--databases` prints one database name
+    # per line for each database where 'age' is installed (empty if none).
+    # Fails closed (non-zero) if pg_database cannot be listed, if any
+    # non-template0 database has datallowconn = false, or if querying
+    # pg_extension on any database fails or returns an unexpected value.
+    local mode="${1:-}" base_url list_sql db_rows pairs enc_db db_url out dbname
+    local -a found_dbs=()
+    base_url=$(_migration_db_url) || return 1
+    [ -n "$base_url" ] || return 1
+    list_sql="SELECT json_build_object('name', datname, 'allow', datallowconn)::text FROM pg_database WHERE datname <> 'template0' ORDER BY datname"
+    db_rows=$(_compose exec -T postgres-age psql "$base_url" -Atqc "$list_sql" 2>/dev/null) || return $?
+    [ -n "$db_rows" ] || return 1
+    pairs=$(printf '%s\n' "$db_rows" | UNITARES_BASE_URL="$base_url" python3 -c '
+import json, os, sys
+from urllib.parse import quote, urlsplit, urlunsplit
+base_url = os.environ.get("UNITARES_BASE_URL") or ""
+parts = urlsplit(base_url)
+if not parts.scheme or not parts.netloc:
+    sys.exit(1)
+seen = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    try:
+        obj = json.loads(line)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(obj, dict):
+        sys.exit(1)
+    name = obj.get("name")
+    allow = obj.get("allow")
+    if not isinstance(name, str) or not name or not isinstance(allow, bool):
+        sys.exit(1)
+    if not allow:
+        sys.exit(1)
+    enc = quote(name, safe="")
+    rewritten = urlunsplit((parts.scheme, parts.netloc, "/" + enc, parts.query, parts.fragment))
+    print(f"{enc} {rewritten}")
+    seen += 1
+if seen == 0:
+    sys.exit(1)
+' 2>/dev/null) || return 1
+    [ -n "$pairs" ] || return 1
+    while read -r enc_db db_url; do
+        [ -n "$enc_db" ] && [ -n "$db_url" ] || return 1
+        out=$(_compose exec -T postgres-age psql "$db_url" -Atqc \
+            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'age')" 2>/dev/null) || return $?
+        out=$(printf '%s' "$out" | tr -d '[:space:]')
+        case "$out" in
+            t)
+                if [ "$mode" = "--databases" ]; then
+                    dbname=$(python3 -c 'import sys; from urllib.parse import unquote; print(unquote(sys.argv[1]))' "$enc_db" 2>/dev/null) || return 1
+                    found_dbs+=("$dbname")
+                else
+                    printf 't'
+                    return 0
+                fi
+                ;;
+            f) ;;
+            *) return 1 ;;
+        esac
+    done <<< "$pairs"
+    if [ "$mode" = "--databases" ]; then
+        if [ "${#found_dbs[@]}" -gt 0 ]; then
+            printf '%s\n' "${found_dbs[@]}"
+        fi
+    else
+        printf 'f'
+    fi
+    return 0
 }
 
 _db_has_age_preload() {
@@ -2295,10 +2357,16 @@ _migrate_quiesced() {
             fi
             ;;
     esac
-    if ! has_age=$(_db_has_age_extension); then
+    local age_dbs=""
+    if ! age_dbs=$(_db_has_age_extension --databases); then
         MIGRATION_AGE_SWAP_BLOCKED=1
-        echo "error: could not verify whether Apache AGE is still installed in pg_extension; refusing to swap the database image." >&2
+        echo "error: could not verify whether Apache AGE is still installed in pg_extension across all databases in postgres-age; refusing to swap the database image." >&2
         return 1
+    fi
+    if [ -n "$age_dbs" ]; then
+        has_age="t"
+    else
+        has_age="f"
     fi
     if ! has_age_preload=$(_db_has_age_preload); then
         MIGRATION_AGE_SWAP_BLOCKED=1
@@ -2331,7 +2399,16 @@ _migrate_quiesced() {
             fi
             echo "       Switching to the no-AGE PostgreSQL 18 image before dropping 'age' will break future pg_dump." >&2
             echo "       Drop the retired extension and remove 'age' from session_preload_libraries inside the still-running container (if other libraries are configured, use SET session_preload_libraries = '<lib1>', '<lib2>' instead of RESET), then re-run 'unitares update --to ${target}':" >&2
-            echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${pg_db} -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" >&2
+            local age_db age_db_arg
+            while IFS= read -r age_db; do
+                [ -n "$age_db" ] || continue
+                if [[ "$age_db" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                    age_db_arg="$age_db"
+                else
+                    age_db_arg=$(printf '%q' "$age_db")
+                fi
+                echo "         docker compose exec -T postgres-age psql -U ${pg_user} -d ${age_db_arg} -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" >&2
+            done <<< "$age_dbs"
         else
             echo "error: session_preload_libraries still references Apache AGE on the running postgres-age container." >&2
             echo "       Switching to the no-AGE PostgreSQL 18 image before removing 'age' from session_preload_libraries will break new database connections." >&2

@@ -1251,6 +1251,7 @@ def _fake_bin(tmp_path, *, launchd: bool, compose: bool, services: str = "govern
         '  exit 0\n'
         ';; esac\n'
         f"case \"$*\" in *\"ps -a --services\"*) printf '%s\\n' '{services}' ;; esac\n"
+        'case "$*" in *"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; esac\n'
         f"case \"$*\" in *\" stop \"*) exit {1 if stop_fails else 0} ;; esac\n"
         f"case \"$*\" in *\"ps --status running\"*) exit {1 if ps_fails else 0} ;; esac\n"
         "exit 0\n"
@@ -2035,6 +2036,10 @@ _compose() {{
             if [ -f "{tmp_path}/applied" ]; then echo 89; else echo 88; fi
             return 0
             ;;
+        *"FROM pg_database WHERE datname"*)
+            printf '{{"name":"governance","allow":true}}\\n'
+            return 0
+            ;;
         *"pg_extension WHERE extname = 'age'"*)
             echo t
             return 0
@@ -2139,6 +2144,10 @@ _compose() {{
             echo 89
             return 0
             ;;
+        *"FROM pg_database WHERE datname"*)
+            printf '{{"name":"governance","allow":true}}\\n'
+            return 0
+            ;;
         *"pg_extension WHERE extname = 'age'"*)
             echo f
             return 0
@@ -2227,6 +2236,10 @@ _compose() {{
             echo 89
             return 0
             ;;
+        *"FROM pg_database WHERE datname"*)
+            printf '{{"name":"governance","allow":true}}\\n'
+            return 0
+            ;;
         *"pg_extension WHERE extname = 'age'"*)
             echo {age_present}
             return 0
@@ -2287,6 +2300,10 @@ _compose() {{
             ;;
         *"SELECT COALESCE(MAX(version), 0)"*)
             echo 88
+            return 0
+            ;;
+        *"FROM pg_database WHERE datname"*)
+            printf '{{"name":"unitares-prod","allow":true}}\\n'
             return 0
             ;;
         *"pg_extension WHERE extname = 'age'"*)
@@ -2374,6 +2391,10 @@ _compose() {{
             echo 89
             return 0
             ;;
+        *"FROM pg_database WHERE datname"*)
+            printf '{{"name":"governance","allow":true}}\\n'
+            return 0
+            ;;
         *"pg_extension WHERE extname = 'age'"*)
             echo f
             return 0
@@ -2441,6 +2462,10 @@ _compose() {{
             echo 89
             return 0
             ;;
+        *"FROM pg_database WHERE datname"*)
+            printf '{{"name":"governance","allow":true}}\\n'
+            return 0
+            ;;
         *"pg_extension WHERE extname = 'age'"*)
             return 2
             ;;
@@ -2498,6 +2523,7 @@ def test_cmd_start_and_cmd_update_guard_existing_volume_after_compose_down(tmp_p
         ).replace(
             "\nexit 0\n",
             '\ncase "$*" in *"SELECT COALESCE(MAX(version), 0)"*) echo 89; exit 0 ;; '
+            '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
             '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
             '*"pg_db_role_setting"*) echo f; exit 0 ;; esac\nexit 0\n',
         )
@@ -2580,6 +2606,7 @@ def test_cmd_start_refuses_existing_age_container_before_compose_up(tmp_path, ru
             f'\ncase "$*" in *"ps --status running --services"*) '
             f'if [ -n "{running_out}" ]; then printf \'%s\\n\' "{running_out}"; fi; exit 0 ;; '
             '*"pg_isready"*) exit 0 ;; '
+            '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
             '*"pg_extension WHERE extname = \'age\'"*) echo t; exit 0 ;; '
             '*"pg_db_role_setting"*) echo f; exit 0 ;; esac\nexit 0\n',
         )
@@ -2643,6 +2670,7 @@ def test_cmd_start_writes_no_age_marker_and_allows_subsequent_compose_down_resta
         f'*"ps -a -q postgres-age"*) if [ -f "{container_state}" ]; then printf \'cid-pg\\n\'; fi; exit 0 ;; '
         f'"inspect --format"*Mounts*) printf \'%s\\n\' \'{mounts_json}\'; exit 0 ;; '
         f'"volume inspect"*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
+        '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -2903,6 +2931,10 @@ _compose() {{
             echo 89
             return 0
             ;;
+        *"FROM pg_database WHERE datname"*)
+            printf '{{"name":"governance","allow":true}}\\n'
+            return 0
+            ;;
         *"pg_extension WHERE extname = 'age'"*)
             echo f
             return 0
@@ -2944,7 +2976,8 @@ def test_cmd_start_does_not_mark_age_free_when_started_container_has_age(tmp_pat
     docker_bin.write_text(
         docker_bin.read_text().replace(
             "\nexit 0\n",
-            '\ncase "$*" in *"pg_extension WHERE extname = \'age\'"*) echo t; exit 0 ;; '
+            '\ncase "$*" in *"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
+            '*"pg_extension WHERE extname = \'age\'"*) echo t; exit 0 ;; '
             '*"pg_db_role_setting"*) echo f; exit 0 ;; esac\nexit 0\n',
         )
     )
@@ -2967,6 +3000,7 @@ def test_cmd_start_does_not_mark_age_free_when_started_container_has_age(tmp_pat
         docker_bin2.read_text().replace(
             "\nexit 0\n",
             '\ncase "$*" in *"ps --status running --services"*) printf \'postgres-age\\n\'; exit 0 ;; '
+            '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
             '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
             '*"pg_db_role_setting"*) echo t; exit 0 ;; esac\nexit 0\n',
         )
@@ -3090,6 +3124,7 @@ def test_replaced_volume_with_new_created_at_invalidates_no_age_stamp(tmp_path):
         f'*"ps -a -q postgres-age"*) if [ -f "{container_state}" ]; then printf \'cid-pg\\n\'; fi; exit 0 ;; '
         f'"inspect --format"*Mounts*) printf \'%s\\n\' \'{mounts_json}\'; exit 0 ;; '
         f'"volume inspect"*) printf \'%s|%s\\n\' "{vol_name}" "$(cat "{created_at_file}")"; exit 0 ;; '
+        '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -3153,6 +3188,7 @@ items.append(args[idx + 1])
 p.write_text(json.dumps(items))
 ' "{captured}" "$@"
     case "$*" in
+        *"FROM pg_database WHERE datname"*) printf '{{"name":"governance","allow":true}}\n' ;;
         *"pg_db_role_setting"*) echo c ;;
         *) echo f ;;
     esac
@@ -3163,8 +3199,9 @@ _db_has_age_preload >/dev/null
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     queries = json.loads(captured.read_text())
-    assert len(queries) == 3
-    ext_sql, preload_sql, file_sql = queries
+    assert len(queries) == 4
+    db_list_sql, ext_sql, preload_sql, file_sql = queries
+    assert "pg_database" in db_list_sql and "template0" in db_list_sql
     assert "shared_preload_libraries" in preload_sql
     assert "source <> 'command line'" in preload_sql
     assert "current_user" not in preload_sql and "current_database()" not in preload_sql
@@ -3172,6 +3209,13 @@ _db_has_age_preload >/dev/null
 
     conn = await asyncpg.connect(TEST_DB_URL)
     try:
+        db_list_rows = await conn.fetch(db_list_sql)
+        assert len(db_list_rows) >= 1
+        parsed_dbs = [json.loads(r[0]) for r in db_list_rows]
+        assert all(
+            isinstance(d.get("name"), str) and d["name"] != "template0" and isinstance(d.get("allow"), bool)
+            for d in parsed_dbs
+        ), parsed_dbs
         ext_val = await conn.fetchval(ext_sql)
         assert isinstance(ext_val, bool), f"expected bool from {ext_sql!r}, got {ext_val!r}"
         preload_val = await conn.fetchval(preload_sql)
@@ -3310,6 +3354,7 @@ def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_
         f'*"ps --status running --services"*) if [ -f "{container_state}" ]; then printf \'postgres-age\\n\'; fi; exit 0 ;; '
         f'*"ps -a -q postgres-age"*) if [ -f "{container_state}" ]; then printf \'cid-pg\\n\'; fi; exit 0 ;; '
         f'"inspect --format"*Mounts*) printf \'%s\\n\' \'{mounts_json}\'; exit 0 ;; '
+        '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -3415,6 +3460,7 @@ def test_guard_refuses_when_overlay_switches_container_to_different_existing_vol
         '  case "$*" in *vol-new-age*) printf \'vol-new-age|2026-12-28T00:00:00Z\\n\'; exit 0 ;; '
         '  *) echo "Error: no such volume" >&2; exit 1 ;; esac ;; '
         '*"SELECT COALESCE(MAX(version), 0)"*) echo 89; exit 0 ;; '
+        '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -3500,6 +3546,7 @@ def test_compose_preload_guard_blocks_override_command_or_entrypoint_with_age(
         f'"inspect --format"*Mounts*) cat "{mounts_file}"; exit 0 ;; '
         f'"volume inspect"*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
         '*"SELECT COALESCE(MAX(version), 0)"*) echo 89; exit 0 ;; '
+        '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -3567,6 +3614,7 @@ def test_compose_preload_guard_allows_stock_image_cmd_and_non_age_extensions(tmp
             '*"ps -a -q postgres-age"*) printf \'cid-pg\\n\'; exit 0 ;; '
             f'"inspect --format"*Mounts*) printf \'%s\\n\' \'{mounts_json}\'; exit 0 ;; '
             f'"volume inspect"*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
+            '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
             '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
             '*"pg_db_role_setting"*) echo f; exit 0 ;; '
             "esac\nexit 0\n"
@@ -3632,6 +3680,7 @@ def test_non_data_named_volumes_ignored_by_postgres_mount_guard(tmp_path):
         f'"inspect --format"*Mounts*) cat "{mounts_file}"; exit 0 ;; '
         f'"volume inspect"*{data_vol}*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{data_vol}"; exit 0 ;; '
         '"volume inspect"*) echo "Error: No such volume" >&2; exit 1 ;; '
+        '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -3861,6 +3910,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
         f'"inspect --format"*Mounts*) cat "{mounts_file}"; exit 0 ;; '
         f'"volume inspect"*{vol_name}*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
         '"volume inspect"*) echo "Error: No such volume" >&2; exit 1 ;; '
+        '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -3903,6 +3953,7 @@ def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stam
         f'"inspect --format"*Mounts*) cat "{inspect_file}"; exit 0 ;; '
         f'"volume inspect"*{vol_name}*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
         '"volume inspect"*) echo "Error: No such volume" >&2; exit 1 ;; '
+        '*"FROM pg_database WHERE datname"*) printf \'{"name":"governance","allow":true}\\n\'; exit 0 ;; '
         '*"pg_extension WHERE extname = \'age\'"*) echo f; exit 0 ;; '
         '*"pg_db_role_setting"*) echo f; exit 0 ;; '
         "esac\nexit 0\n"
@@ -4008,3 +4059,180 @@ def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stam
     assert res_invalid.returncode == 1
     assert f"persistent postgres-age volume already exists ({vol_name})" in res_invalid.stderr
     assert " up " not in log.read_text()
+
+
+def test_cluster_wide_age_extension_probe_checks_every_database_and_fails_closed(tmp_path):
+    """_db_has_age_extension() must inspect every non-template0 database in the
+    Compose PostgreSQL cluster:
+    1. governance='f' while another DB ('analytics')='t' -> returns 't' and
+       blocks both `unitares start` and `_migrate_quiesced` (naming `analytics`
+       in the DROP EXTENSION command).
+    2. Any non-template0 DB with datallowconn=false -> fails closed (rc != 0)
+       and blocks container swap.
+    3. Query failure on a second DB -> fails closed (rc != 0) and blocks swap.
+    4. Special characters in DB name safely rewrite only the URI path without
+       corrupting credentials or host."""
+    env, log = _fake_bin(tmp_path, launchd=False, compose=True, services="postgres-age\ngovernance-mcp")
+    repo, _ = _checkout_on_release(tmp_path)
+    proj = repo.name.lower()
+    vol_name = f"{proj}_postgres-age-data"
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text(json.dumps({
+        "name": proj,
+        "services": {
+            "postgres-age": {
+                "volumes": [
+                    {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
+                ],
+            }
+        },
+        "volumes": {"postgres-age-data": {"name": vol_name}},
+    }))
+    inspect_file = tmp_path / "inspect.json"
+    inspect_file.write_text(json.dumps({
+        "Mounts": [{"Type": "volume", "Name": vol_name, "Destination": "/var/lib/postgresql"}],
+        "Config": {"Env": ["PGDATA=/var/lib/postgresql/18/docker"]},
+    }))
+    db_list_file = tmp_path / "db_list.jsonl"
+    mode_file = tmp_path / "probe_mode.txt"
+
+    docker_bin = tmp_path / "bin" / "docker"
+    docker_bin.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {log}\n"
+        "[ \"$1 $2\" = \"compose version\" ] && exit 0\n"
+        'case "$*" in '
+        f'*"config --format json"*) cat "{cfg_file}"; exit 0 ;; '
+        '*"ps -a --services"*) printf \'postgres-age\\ngovernance-mcp\\n\'; exit 0 ;; '
+        '*"ps --status running --services"*) printf \'postgres-age\\n\'; exit 0 ;; '
+        '*"ps -a -q postgres-age"*) printf \'cid-pg\\n\'; exit 0 ;; '
+        f'"inspect --format"*Mounts*) cat "{inspect_file}"; exit 0 ;; '
+        f'"volume inspect"*{vol_name}*) printf \'%s|2026-12-28T00:00:00Z\\n\' "{vol_name}"; exit 0 ;; '
+        f'*"FROM pg_database WHERE datname"*) cat "{db_list_file}"; exit 0 ;; '
+        '*"pg_extension WHERE extname = \'age\'"*) '
+        f'  mode=$(cat "{mode_file}")\n'
+        '  case "$mode:$*" in '
+        '    second_has_age:*/analytics*) echo t; exit 0 ;; '
+        '    second_has_age:*) echo f; exit 0 ;; '
+        '    second_fails:*/analytics*) exit 2 ;; '
+        '    second_fails:*) echo f; exit 0 ;; '
+        '    all_clean:*) echo f; exit 0 ;; '
+        '  esac; exit 1 ;; '
+        '*"pg_db_role_setting"*) echo f; exit 0 ;; '
+        "esac\nexit 0\n"
+    )
+    docker_bin.chmod(0o755)
+
+    # Case 1: governance='f', analytics='t' -> blocks `unitares start` AND `_migrate_quiesced` names `analytics`.
+    db_list_file.write_text(
+        '{"name":"analytics","allow":true}\n'
+        '{"name":"governance","allow":true}\n'
+        '{"name":"postgres","allow":true}\n'
+    )
+    mode_file.write_text("second_has_age")
+    log.unlink(missing_ok=True)
+    res_start = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_start.returncode == 1
+    assert "Apache AGE is still installed in pg_extension" in res_start.stderr
+    assert " up " not in log.read_text()
+
+    log.unlink(missing_ok=True)
+    res_upd = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"""
+            set -u
+            SCRIPT_DIR="{repo / 'scripts'}"
+            BACKUP_FILE=""
+            MIGRATION_SCHEMA_BEFORE=""
+            MIGRATION_SCHEMA_AFTER=""
+            MIGRATION_APPLY_ATTEMPTED=0
+            MIGRATION_AGE_SWAP_BLOCKED=0
+            MIGRATION_AGE_EXTENSION_FOUND=0
+            MIGRATION_PG_CONTAINER_EXISTED=0
+            MIGRATION_RUNNING_BEFORE=""
+            MIGRATION_RUNNING_BEFORE_OK=0
+            _repo_root() {{ printf '%s' "{repo}"; }}
+            _compose() {{ docker compose "$@"; }}
+            _migration_db_url() {{ echo "postgresql://postgres:p%40ss%2Fw@localhost:5432/governance"; }}
+            _env_value() {{ echo "$2"; }}
+            _wait_for_postgres() {{ return 0; }}
+            _db_schema_version() {{ echo "89"; }}
+            _migrations() {{ echo "No pending migrations."; }}
+            _backup_db() {{ BACKUP_FILE="/tmp/fake.sql"; return 0; }}
+            eval "$(sed -n '
+                /^_compose_postgres_meta()/,/^}}/p;
+                /^_compose_has_age_preload()/,/^}}/p;
+                /^_compose_project_name()/,/^}}/p;
+                /^_postgres_volume_fingerprint()/,/^}}/p;
+                /^_age_free_marker_path()/,/^}}/p;
+                /^_is_age_free_marked()/,/^}}/p;
+                /^_mark_age_free()/,/^}}/p;
+                /^_clear_age_free_marker()/,/^}}/p;
+                /^_has_existing_postgres_volume()/,/^}}/p;
+                /^_guard_absent_postgres_volume()/,/^}}/p;
+                /^_container_postgres_mounts_match_config()/,/^}}/p;
+                /^_verify_existing_container_mounts_for_swap()/,/^}}/p;
+                /^_db_has_age_extension()/,/^}}/p;
+                /^_db_has_age_preload()/,/^}}/p;
+                /^_migrate_quiesced()/,/^}}/p;
+            ' "{repo / 'scripts' / 'unitares'}")"
+            _migrate_quiesced v5.3.0
+            """,
+        ],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_upd.returncode == 1
+    assert 'psql -U postgres -d analytics -c "DROP EXTENSION IF EXISTS age CASCADE;"' in res_upd.stderr
+    assert " up " not in log.read_text()
+    # Password percent-encoding was preserved when rewriting URI path for analytics.
+    assert "postgresql://postgres:p%40ss%2Fw@localhost:5432/analytics" in log.read_text()
+
+    # Case 2: Non-template0 DB with datallowconn=false -> fails closed before swap.
+    db_list_file.write_text(
+        '{"name":"governance","allow":true}\n'
+        '{"name":"locked_db","allow":false}\n'
+    )
+    mode_file.write_text("all_clean")
+    log.unlink(missing_ok=True)
+    res_locked = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_locked.returncode == 1
+    assert "could not verify whether Apache AGE is still installed" in res_locked.stderr
+    assert " up " not in log.read_text()
+
+    # Case 3: Query failure on a second DB -> fails closed before swap.
+    db_list_file.write_text(
+        '{"name":"analytics","allow":true}\n'
+        '{"name":"governance","allow":true}\n'
+    )
+    mode_file.write_text("second_fails")
+    log.unlink(missing_ok=True)
+    res_fail = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_fail.returncode == 1
+    assert "could not verify whether Apache AGE is still installed" in res_fail.stderr
+    assert " up " not in log.read_text()
+
+    # Case 4: Special chars in DB name (space + slash) safely rewritten & verified clean -> succeeds.
+    db_list_file.write_text(
+        '{"name":"governance","allow":true}\n'
+        '{"name":"my db/1","allow":true}\n'
+    )
+    mode_file.write_text("all_clean")
+    log.unlink(missing_ok=True)
+    res_special = subprocess.run(
+        [str(repo / "scripts" / "unitares"), "start"],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res_special.returncode == 0, res_special.stderr
+    assert "/my%20db%2F1" in log.read_text()
+    assert "up -d --wait" in log.read_text()
