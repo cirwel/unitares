@@ -43,8 +43,6 @@ DOC_ONLY_FILES = {
     "docs/guides/CODEX_START.md",
     "README.md",
 }
-WATCHER_TOTAL_RE = re.compile(r"Total unresolved:\s+(\d+)")
-WATCHER_OTHER_RE = re.compile(r"Plus\s+(\d+)\s+finding\(s\) in other worktrees")
 
 
 @dataclass
@@ -69,7 +67,6 @@ class PolicyResult:
 @dataclass
 class AutopilotResult:
     workspace: str
-    watcher: CommandProbe
     tests: CommandProbe
     ship_plan: CommandProbe
     ship: CommandProbe
@@ -170,58 +167,6 @@ def skipped_probe(name: str, detail: str) -> CommandProbe:
     return CommandProbe(name=name, status="skipped", detail=detail, command=[])
 
 
-def run_watcher(root: Path, mode: str) -> CommandProbe:
-    if mode == "skip":
-        return skipped_probe("watcher", "disabled by --watcher-mode skip")
-
-    # Core ships no Watcher. A deployment that runs one names its agent script
-    # in UNITARES_WATCHER_AGENT; an in-repo copy is still honoured if present.
-    configured = os.environ.get("UNITARES_WATCHER_AGENT", "").strip()
-    script = (
-        Path(configured).expanduser()
-        if configured
-        else root / "agents" / "watcher" / "agent.py"
-    )
-    if not script.exists():
-        return skipped_probe(
-            "watcher", "no Watcher agent (set UNITARES_WATCHER_AGENT to its agent.py)"
-        )
-
-    flag = "--surface-pending" if mode == "surface" else "--print-unresolved"
-    probe = run_cmd([sys.executable, str(script), flag], root, timeout=60)
-    probe.name = "watcher"
-    total_unresolved, other_worktree = parse_watcher_counts(probe.stdout)
-    if probe.returncode == 0:
-        if total_unresolved is None:
-            unresolved_lines = [
-                line for line in probe.stdout.splitlines() if line.strip()
-            ]
-            total_unresolved = len(unresolved_lines)
-        if total_unresolved:
-            probe.status = "attention"
-            verb = "surfaced" if mode == "surface" else "reported"
-            probe.detail = f"{verb} {total_unresolved} unresolved finding(s)"
-        else:
-            probe.status = "ok"
-            probe.detail = "no current-worktree unresolved findings"
-        if other_worktree:
-            probe.detail += f"; {other_worktree} other-worktree finding(s) listed"
-    return probe
-
-
-def parse_watcher_counts(stdout: str) -> tuple[int | None, int]:
-    total: int | None = None
-    other_worktree = 0
-    for line in stdout.splitlines():
-        total_match = WATCHER_TOTAL_RE.search(line)
-        if total_match:
-            total = int(total_match.group(1))
-        other_match = WATCHER_OTHER_RE.search(line)
-        if other_match:
-            other_worktree = int(other_match.group(1))
-    return total, other_worktree
-
-
 def run_tests(root: Path, policy: str, state: closeout_lib.GitState) -> CommandProbe:
     command = test_command_for_policy(policy, state)
     if command is None:
@@ -272,15 +217,10 @@ def blocked_ship_probe(message: str, blockers: list[str]) -> CommandProbe:
 
 def ship_preflight_blockers(
     *,
-    watcher: CommandProbe,
     tests: CommandProbe,
     closeout: closeout_lib.CloseoutResult,
 ) -> list[str]:
     blockers: list[str] = []
-    if watcher.status == "failed":
-        blockers.append(f"Watcher failed ({watcher.detail})")
-    elif watcher.status == "attention":
-        blockers.append(f"Watcher has current-worktree findings ({watcher.detail})")
     if tests.status == "failed":
         blockers.append(f"tests failed ({tests.detail})")
     blockers.extend(closeout.errors)
@@ -290,7 +230,6 @@ def ship_preflight_blockers(
 def policy_from_result(
     *,
     closeout: closeout_lib.CloseoutResult,
-    watcher: CommandProbe,
     tests: CommandProbe,
     ship_plan: CommandProbe,
     ship: CommandProbe,
@@ -299,14 +238,11 @@ def policy_from_result(
     blockers: list[str] = []
     human_required: list[str] = []
 
-    for probe in (watcher, tests, ship_plan, ship):
+    for probe in (tests, ship_plan, ship):
         if probe.status == "failed":
             blockers.append(f"{probe.name} failed: {probe.detail}")
 
     blockers.extend(closeout.errors)
-
-    if watcher.status == "attention":
-        human_required.append(watcher.detail)
 
     delivery = closeout.git.delivery_status
     if delivery == "local_changes" and not ship_requested:
@@ -398,7 +334,7 @@ def render_text(result: AutopilotResult) -> str:
             lines.append(f"  {item}")
 
     lines.append("actions:")
-    for probe in (result.watcher, result.tests, result.ship_plan, result.ship):
+    for probe in (result.tests, result.ship_plan, result.ship):
         lines.extend(f"  {line}" for line in render_probe(probe))
 
     lines.append("")
@@ -409,7 +345,6 @@ def render_text(result: AutopilotResult) -> str:
 def to_jsonable(result: AutopilotResult) -> dict[str, Any]:
     return {
         "workspace": result.workspace,
-        "watcher": asdict(result.watcher),
         "tests": asdict(result.tests),
         "ship_plan": asdict(result.ship_plan),
         "ship": asdict(result.ship),
@@ -421,12 +356,6 @@ def to_jsonable(result: AutopilotResult) -> dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cwd", default=".", help="workspace directory")
-    parser.add_argument(
-        "--watcher-mode",
-        choices=("print", "surface", "skip"),
-        default="print",
-        help="Watcher action to run before closeout",
-    )
     parser.add_argument(
         "--test-policy",
         choices=("auto", "skip", "always", "staged", "fresh"),
@@ -460,7 +389,6 @@ def build_parser() -> argparse.ArgumentParser:
 def run_autopilot(args: argparse.Namespace) -> AutopilotResult:
     root = closeout_lib.repo_root(Path(args.cwd).resolve())
 
-    watcher = run_watcher(root, args.watcher_mode)
     initial_closeout = closeout_lib.closeout(
         root,
         use_baseline=True,
@@ -469,7 +397,6 @@ def run_autopilot(args: argparse.Namespace) -> AutopilotResult:
     tests = run_tests(root, args.test_policy, initial_closeout.git)
     ship_plan = run_ship_plan(root, args.ship_plan, stage_all=args.stage_all)
     preflight_blockers = ship_preflight_blockers(
-        watcher=watcher,
         tests=tests,
         closeout=initial_closeout,
     )
@@ -488,7 +415,6 @@ def run_autopilot(args: argparse.Namespace) -> AutopilotResult:
 
     policy = policy_from_result(
         closeout=final_closeout,
-        watcher=watcher,
         tests=tests,
         ship_plan=ship_plan,
         ship=ship,
@@ -496,7 +422,6 @@ def run_autopilot(args: argparse.Namespace) -> AutopilotResult:
     )
     return AutopilotResult(
         workspace=str(root),
-        watcher=watcher,
         tests=tests,
         ship_plan=ship_plan,
         ship=ship,

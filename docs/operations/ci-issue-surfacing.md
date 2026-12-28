@@ -31,10 +31,6 @@ producer that reads those issues into the governance record.
   checks. Meaningful only on a host that *has* the governance stack; on a bare
   runner it would surface "no Postgres" noise, so it is **not** a default.
   Enable it (`--collectors ruff doctor`) on a job that provisions Postgres.
-- **`watcher`** (opt-in, LLM) — defers to a deployment's own Watcher, loaded
-  from the agent script named in `UNITARES_WATCHER_AGENT`; this repository
-  ships none. Skips cleanly when that is unset or `WATCHER_OLLAMA_URL` does not
-  answer (the normal CI case). Off unless `--enable-watcher` is passed.
 
 ## Dedup contract
 

@@ -90,7 +90,6 @@ class Inventory:
     stashes: list[StashInfo]
     old_stashes: list[StashInfo]
     github_prs: ProbeResult
-    watcher: ProbeResult
 
 
 @dataclass
@@ -102,7 +101,6 @@ class AttentionSummary:
     merged_branch_candidates: int = 0
     old_stashes: int = 0
     open_github_prs: int = 0
-    watcher_unresolved_lines: int = 0
     probe_errors: int = 0
 
     @property
@@ -115,7 +113,6 @@ class AttentionSummary:
             + self.merged_branch_candidates
             + self.old_stashes
             + self.open_github_prs
-            + self.watcher_unresolved_lines
             + self.probe_errors
         )
 
@@ -128,7 +125,6 @@ ATTENTION_KEYS = (
     "merged_branch_candidates",
     "old_stashes",
     "open_github_prs",
-    "watcher_unresolved_lines",
     "probe_errors",
 )
 
@@ -142,7 +138,6 @@ ATTENTION_GROUPS = {
     "branches": ("gone_upstream_branches", "merged_branch_candidates"),
     "stashes": ("old_stashes",),
     "github": ("open_github_prs",),
-    "watcher": ("watcher_unresolved_lines",),
     "probes": ("probe_errors",),
 }
 
@@ -432,44 +427,6 @@ def collect_github_prs(
     return ProbeResult(status="ok", items=items)
 
 
-def collect_watcher(
-    repo_root: Path,
-    *,
-    skip: bool = False,
-    timeout: int = DEFAULT_TIMEOUT_SEC,
-) -> ProbeResult:
-    if skip:
-        return ProbeResult(status="skipped", message="disabled by flag")
-    # Core ships no Watcher. A deployment that runs one names its agent script
-    # in UNITARES_WATCHER_AGENT; an in-repo copy is still honoured if present.
-    configured = os.environ.get("UNITARES_WATCHER_AGENT", "").strip()
-    watcher = (
-        Path(configured).expanduser()
-        if configured
-        else repo_root / "agents" / "watcher" / "agent.py"
-    )
-    if not watcher.exists():
-        return ProbeResult(
-            status="skipped",
-            message="no Watcher agent (set UNITARES_WATCHER_AGENT to its agent.py)",
-        )
-
-    result = run_cmd(
-        [sys.executable, str(watcher), "--print-unresolved"],
-        repo_root,
-        timeout=timeout,
-    )
-    if result.returncode != 0:
-        status = "timeout" if result.timed_out else "error"
-        return ProbeResult(
-            status=status,
-            message=result.stderr.strip() or f"watcher exited {result.returncode}",
-            stdout=result.stdout,
-            stderr=result.stderr,
-        )
-    return ProbeResult(status="ok", stdout=result.stdout)
-
-
 def build_inventory(args: argparse.Namespace) -> Inventory:
     repo_root = git_root(Path(args.cwd).resolve())
     now = datetime.now(timezone.utc)
@@ -493,11 +450,6 @@ def build_inventory(args: argparse.Namespace) -> Inventory:
         skip=args.no_github,
         timeout=args.github_timeout,
     )
-    watcher = collect_watcher(
-        repo_root,
-        skip=args.no_watcher,
-        timeout=args.watcher_timeout,
-    )
 
     return Inventory(
         repo_root=str(repo_root),
@@ -509,7 +461,6 @@ def build_inventory(args: argparse.Namespace) -> Inventory:
         stashes=stashes,
         old_stashes=old_stashes,
         github_prs=github_prs,
-        watcher=watcher,
     )
 
 
@@ -594,18 +545,6 @@ def print_text_report(inventory: Inventory, *, limit: int) -> None:
             print(f"  ... {len(prs.items) - limit} more")
     else:
         print(f"github open PRs: {prs.status} - {prs.message}")
-    print()
-
-    watcher = inventory.watcher
-    if watcher.status == "ok":
-        lines = [line for line in watcher.stdout.splitlines() if line.strip()]
-        print(f"watcher unresolved output: {len(lines)} non-empty line(s)")
-        for line in lines[:limit]:
-            print(f"  {line}")
-        if len(lines) > limit:
-            print(f"  ... {len(lines) - limit} more")
-    else:
-        print(f"watcher unresolved output: {watcher.status} - {watcher.message}")
 
 
 def to_jsonable(inventory: Inventory) -> dict[str, Any]:
@@ -619,14 +558,7 @@ def attention_summary(inventory: Inventory) -> AttentionSummary:
     dirty = [wt for wt in inventory.worktrees if wt.dirty_paths]
     detached = [wt for wt in inventory.worktrees if wt.detached]
     status_errors = [wt for wt in inventory.worktrees if wt.status_error]
-    watcher_lines = [
-        line for line in inventory.watcher.stdout.splitlines() if line.strip()
-    ] if inventory.watcher.status == "ok" else []
-    probe_errors = sum(
-        1
-        for probe in (inventory.github_prs, inventory.watcher)
-        if probe.status in {"error", "timeout"}
-    )
+    probe_errors = 1 if inventory.github_prs.status in {"error", "timeout"} else 0
     open_prs = len(inventory.github_prs.items) if inventory.github_prs.status == "ok" else 0
     return AttentionSummary(
         dirty_worktrees=len(dirty),
@@ -636,7 +568,6 @@ def attention_summary(inventory: Inventory) -> AttentionSummary:
         merged_branch_candidates=len(inventory.merged_branch_candidates),
         old_stashes=len(inventory.old_stashes),
         open_github_prs=open_prs,
-        watcher_unresolved_lines=len(watcher_lines),
         probe_errors=probe_errors,
     )
 
@@ -695,7 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "exit 1 when selected attention items are present; optional KEYS is "
             "comma-separated and may include all, worktrees, branches, stashes, "
-            "github, watcher, probes, or exact attention keys"
+            "github, probes, or exact attention keys"
         ),
     )
     parser.add_argument("--limit", type=int, default=20, help="max rows per text section")
@@ -706,13 +637,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_TIMEOUT_SEC,
         help="seconds before gh PR probe times out",
-    )
-    parser.add_argument("--no-watcher", action="store_true", help="skip watcher probe")
-    parser.add_argument(
-        "--watcher-timeout",
-        type=int,
-        default=DEFAULT_TIMEOUT_SEC,
-        help="seconds before watcher probe times out",
     )
     return parser
 
