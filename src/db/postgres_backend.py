@@ -70,7 +70,7 @@ COMMAND_TIMEOUT_SECONDS = 30
 # Postgres extensions the server needs. This tuple is the source of truth for
 # "required": init() logs any that are missing, health_check() reports them as
 # degraded, and tests/test_required_stack_docs.py holds the docs to it.
-#   age      - lineage and graph traversal run Cypher through graph_query
+#   age      - knowledge-graph and graph traversal run Cypher through graph_query (lineage uses core.identities)
 #   vector   - schema.sql creates core.discovery_embeddings (pgvector)
 #   pgcrypto - core.hash_api_key()/verify_api_key() call crypt()
 #   pg_trgm  - created by schema.sql

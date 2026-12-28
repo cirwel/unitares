@@ -255,7 +255,7 @@ Pass your own `client_session_id` for `status_breakdown` and component checks. T
 
 1. PostgreSQL is the canonical runtime store for agents, identities, sessions, dialectic, audit events, outcome events, and resident/coordination telemetry.
 2. Knowledge findings live in relational tables under every backend. The Docker quickstart runs `UNITARES_KNOWLEDGE_BACKEND=age`, which also writes the graph over those rows; with the variable unset, a native install resolves to `postgres` and has no graph.
-3. The AGE extension is required under either backend: lineage and other graph reads use it through `graph_query`.
+3. The AGE extension is still required until AGE retirement completes: remaining knowledge-graph, concept, and flow reads use it through `graph_query` (agent lineage uses relational `core.identities` and no longer reads AGE).
 4. SQLite/JSON files under `data/` are legacy or local runtime artifacts, not the source of truth for current production state.
 
 ## Troubleshooting
