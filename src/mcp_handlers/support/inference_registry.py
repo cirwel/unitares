@@ -119,8 +119,8 @@ class InferenceHost:
     # for hosts the default install can reach (see inference_extensions()).
     extension: str | None = None
     # The model family this host serves, from the shared vocabulary in
-    # src/inference_config.py (an operator file may set it). Descriptive only:
-    # nothing routes on it yet (inference-hosts-config-v0 step 2).
+    # src/inference_config.py (an operator file may set it). Descriptive here:
+    # consult reads the family from the loaded config, not from this field.
     family: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
