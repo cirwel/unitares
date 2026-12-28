@@ -4872,21 +4872,17 @@ class TestIdentityAgentUuidDirectLookup:
         assert "not active" in data.get("error", "").lower()
 
     @pytest.mark.asyncio
-    async def test_agent_uuid_ignored_when_resume_false(self, patch_uuid_deps, mock_db, mock_redis):
-        """agent_uuid should be ignored when resume=false (follows normal flow)."""
+    async def test_agent_uuid_requires_proof_even_when_resume_false(self, patch_uuid_deps, monkeypatch):
+        """Only force_new opts an explicit UUID out of the ownership check."""
         from src.mcp_handlers.identity.handlers import handle_identity_adapter
 
-        test_uuid = str(uuid.uuid4())
-        mock_redis.get.return_value = None
-        mock_db.get_session.return_value = None
-
+        monkeypatch.setenv("UNITARES_IDENTITY_STRICT", "strict")
         result = await handle_identity_adapter({
             "client_session_id": "uuid-no-resume",
-            "agent_uuid": test_uuid,
+            "agent_uuid": str(uuid.uuid4()),
             "resume": False,
         })
         data = parse_result(result)
 
-        # Should create a new identity, not resume the provided UUID
-        assert data["success"] is True
-        assert data["uuid"] != test_uuid
+        assert data["success"] is False
+        assert data["recovery"]["reason"] == "bare_uuid_resume_denied"

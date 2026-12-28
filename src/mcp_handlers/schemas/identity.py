@@ -10,7 +10,11 @@ class IdentityParams(AgentIdentityMixin):
     """
     agent_uuid: Optional[str] = Field(
         default=None,
-        description="Resume a known identity by UUID directly. Skips session/name resolution. Returns error if not found."
+        description=(
+            "Rebind with a matching continuity_token. Strict mode refuses a "
+            "bare UUID. Failed lookups never mint a duplicate."
+        ),
+        json_schema_extra={"brief": "Rebind with a matching continuity_token."},
     )
     name: Optional[str] = Field(
         default=None,
@@ -33,7 +37,8 @@ class IdentityParams(AgentIdentityMixin):
     )
     resume: Union[bool, str, None] = Field(
         default=False,
-        description="Explicitly resume existing identity"
+        description="Resume a session. agent_uuid overrides resume=false. force_new=true overrides both.",
+        json_schema_extra={"brief": "agent_uuid takes precedence unless force_new=true."},
     )
     force_new: Union[bool, str, None] = Field(
         default=False,
@@ -45,7 +50,9 @@ class IdentityParams(AgentIdentityMixin):
         if isinstance(self.resume, str):
             self.resume = self.resume.lower() in ('true', '1', 'yes')
         if isinstance(self.force_new, str):
-            self.force_new = self.force_new.lower() in ('true', '1', 'yes')
+            # Match the middleware decision made before schema validation.
+            from ..support.coerce import coerce_bool
+            self.force_new = coerce_bool(self.force_new)
         return self
 
 

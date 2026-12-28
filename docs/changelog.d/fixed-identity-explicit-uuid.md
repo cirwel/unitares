@@ -1,0 +1,1 @@
+- `identity(agent_uuid=...)` now checks ownership even when `resume` is omitted or false. Strict mode refuses a bare UUID. Supply a matching `continuity_token` to rebind the same live process, or use `force_new=true` to create a new identity.
