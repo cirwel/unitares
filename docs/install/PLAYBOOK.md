@@ -157,6 +157,16 @@ psql "$DB_POSTGRES_URL" -c "SELECT extname, extversion FROM pg_extension WHERE e
 
 **On Homebrew Postgres**, the `postgres` superuser doesn't exist by default — your macOS username is the superuser, and the connection above (no user, no password) uses local trust auth. If you see `role "postgres" does not exist`, that's the reason; the URL above already omits the user/password.
 
+> **Upgrading a pre-retirement Homebrew install:** Fresh packaged Homebrew
+> installs write `UNITARES_EMBEDDING_RUNTIME=numpy` into `native.env` out of
+> the box, whereas `unitares update` intentionally preserves existing
+> `native.env` files untouched — add `UNITARES_EMBEDDING_RUNTIME=numpy` to
+> `$(brew --prefix)/etc/unitares/native.env` if you want pure-NumPy MiniLM
+> enabled after upgrading. If your database still has Apache AGE in
+> `pg_extension`, keep `apache-age` installed until you verify migration `089`
+> and a backup, then run `psql -X -d unitares -c "DROP EXTENSION IF EXISTS age CASCADE;"`
+> before `brew uninstall apache-age` (otherwise future `pg_dump` backups fail).
+
 ---
 
 ## Step 4 — Python virtualenv and dependencies

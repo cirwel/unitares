@@ -1359,11 +1359,12 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
             )
         elif kg_status == NOT_CONFIGURED:
             checks["knowledge_graph"]["note"] = (
-                "No embedder installed, so knowledge search uses Postgres "
-                "full-text search, the Docker quickstart's default. To add "
-                "semantic search, start the stack with docker-compose.full.yml "
-                "(docs/manual/02-install.md section 2.4) or, on a native "
-                "install, install the semantic extra (sentence-transformers)."
+                "No embedder active, so knowledge search uses PostgreSQL "
+                "full-text search (UNITARES_EMBEDDING_RUNTIME=none or unset "
+                "without sentence-transformers). Pure-NumPy local MiniLM "
+                "(UNITARES_EMBEDDING_RUNTIME=numpy) is the default across all "
+                "install surfaces (uvx, Homebrew, Compose, Glama); "
+                "docker-compose.full.yml adds optional pgvector + bge-m3."
             )
         elif not backend_known:
             checks["knowledge_graph"]["warning"] = (

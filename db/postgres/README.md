@@ -114,6 +114,36 @@ docker compose exec -T postgres-age psql -U "${POSTGRES_USER:-postgres}" -d "${P
 ./scripts/unitares update --to <target>
 ```
 
+If you ran `docker compose down` before updating (removing the container while
+preserving the `postgres-age-data` volume), `unitares update` refuses to mount
+the new no-AGE image directly onto the existing volume until you either recreate
+`postgres-age` on your prior AGE image to run migration `089` and drop `age`, or
+explicitly start `postgres-age` after confirming `age` was already dropped.
+
+### Upgrading an existing Homebrew Apache AGE installation
+
+On Homebrew installs upgraded from v5.2.0 or earlier:
+
+1. **Drop `age` before uninstalling `apache-age`:** `unitares update` strips
+   `age` from `session_preload_libraries` (preserving any other configured
+   libraries), applies migration `089`, and warns if `age` is still present in
+   `pg_extension`. Keep the `apache-age` Homebrew formula installed until you
+   have verified migration `089` and a backup, then drop the extension before
+   running `brew uninstall apache-age` (otherwise future `pg_dump` backups will
+   fail when dumping `governance_graph` label tables):
+
+```bash
+psql -X -d unitares -c "DROP EXTENSION IF EXISTS age CASCADE;"
+brew uninstall apache-age
+```
+
+2. **Optional pure-NumPy semantic search on preserved `native.env`:** Fresh
+   Homebrew installs write `UNITARES_EMBEDDING_RUNTIME=numpy` into `native.env`
+   out of the box. Because `unitares update` intentionally preserves existing
+   `native.env` files untouched, upgraded Homebrew installs can add
+   `UNITARES_EMBEDDING_RUNTIME=numpy` to `$(brew --prefix)/etc/unitares/native.env`
+   to enable zero-PyTorch MiniLM semantic search.
+
 ### Migrations / Backfills
 
 Current maintenance utilities are targeted scripts under `scripts/migration/`.

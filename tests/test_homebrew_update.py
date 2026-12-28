@@ -1359,52 +1359,89 @@ def test_abort_succeeds_without_optional_unitares_pgvector_on_fresh_updater(
 def test_clear_legacy_age_session_preload_preserves_other_libraries_and_resets_when_sole(
     updater, monkeypatch
 ):
-    """When pg_db_role_setting carries other libraries alongside 'age' (e.g.
-    auto_explain,age), strip only 'age' via SET; emit RESET only when 'age' was
-    the sole library, and ignore settings that do not mention 'age'."""
-    monkeypatch.setattr(
-        updater,
-        "_database_value",
-        lambda sql: (
-            "unitares\tunitares\tsession_preload_libraries=auto_explain, age, pg_stat_statements\n"
-            "\tunitares\tsession_preload_libraries=age\n"
-            "unitares\t\tsession_preload_libraries=auto_explain\n"
-        ),
-    )
-    executed: list[list[str]] = []
+    """Exercise the REAL _database_value() (including .strip()) over JSON-per-row
+    output so role-wide settings (empty datname), database-wide settings (empty
+    rolname), and mixed library lists all produce exact SQL without column shift."""
+    query_stdout = "\n".join(
+        [
+            # Role-wide setting first — previously broke when leading \t was stripped!
+            json.dumps({"datname": "", "rolname": "unitares", "cfg": "session_preload_libraries=age"}),
+            json.dumps({
+                "datname": "unitares",
+                "rolname": "unitares",
+                "cfg": "session_preload_libraries=auto_explain, age, pg_stat_statements",
+            }),
+            json.dumps({
+                "datname": "unitares",
+                "rolname": "",
+                "cfg": "session_preload_libraries=auto_explain, age",
+            }),
+            json.dumps({
+                "datname": "unitares",
+                "rolname": "",
+                "cfg": "session_preload_libraries=auto_explain",
+            }),
+        ]
+    ) + "\n"
+    calls: list[list[str]] = []
 
     def fake_run_fallback(args, **kwargs):
-        executed.append(args)
-        # First call (non-superuser app URL) fails; second call (local admin) succeeds.
-        return SimpleNamespace(returncode=1 if len(executed) == 1 else 0, stdout="", stderr="")
+        calls.append(args)
+        sql_arg = args[args.index("-c") + 1]
+        if "FROM pg_db_role_setting" in sql_arg:
+            return SimpleNamespace(returncode=0, stdout=query_stdout, stderr="")
+        # First ALTER call (non-superuser app URL) fails; second call (local admin) succeeds.
+        alter_calls = [c for c in calls if "FROM pg_db_role_setting" not in c[c.index("-c") + 1]]
+        return SimpleNamespace(returncode=1 if len(alter_calls) == 1 else 0, stdout="", stderr="")
 
     monkeypatch.setattr(update, "run", fake_run_fallback)
     stmts = updater.clear_legacy_age_session_preload()
     assert stmts == [
-        'ALTER ROLE "unitares" IN DATABASE "unitares" SET session_preload_libraries = \'auto_explain\', \'pg_stat_statements\';',
         'ALTER ROLE "unitares" RESET session_preload_libraries;',
+        'ALTER ROLE "unitares" IN DATABASE "unitares" SET session_preload_libraries = \'auto_explain\', \'pg_stat_statements\';',
+        'ALTER DATABASE "unitares" SET session_preload_libraries = \'auto_explain\';',
     ]
-    assert len(executed) == 2
-    assert "-U" in executed[1]
+    alter_calls = [c for c in calls if "FROM pg_db_role_setting" not in c[c.index("-c") + 1]]
+    assert len(alter_calls) == 2
+    assert "-U" in alter_calls[1]
 
-    # Sole 'age' entry when both connections fail -> fail closed with exact SQL instructions.
-    monkeypatch.setattr(
-        updater,
-        "_database_value",
-        lambda sql: "unitares\tunitares\tsession_preload_libraries=age\n",
-    )
-    monkeypatch.setattr(
-        update,
-        "run",
-        lambda args, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="permission denied"),
-    )
+    # Sole 'age' entry when both ALTER connections fail -> fail closed with exact SQL instructions.
+    sole_stdout = json.dumps({"datname": "unitares", "rolname": "unitares", "cfg": "session_preload_libraries=age"}) + "\n"
+
+    def fake_run_fail_alter(args, **kwargs):
+        sql_arg = args[args.index("-c") + 1]
+        if "FROM pg_db_role_setting" in sql_arg:
+            return SimpleNamespace(returncode=0, stdout=sole_stdout, stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
+
+    monkeypatch.setattr(update, "run", fake_run_fail_alter)
     with pytest.raises(update.Refusal, match='ALTER ROLE "unitares" IN DATABASE "unitares" RESET session_preload_libraries'):
         updater.clear_legacy_age_session_preload()
 
     # Unrelated session_preload_libraries without 'age' -> no-op.
+    unrelated_stdout = json.dumps({"datname": "unitares", "rolname": "", "cfg": "session_preload_libraries=auto_explain"}) + "\n"
     monkeypatch.setattr(
-        updater,
-        "_database_value",
-        lambda sql: "unitares\tunitares\tsession_preload_libraries=auto_explain\n",
+        update,
+        "run",
+        lambda args, **kwargs: SimpleNamespace(returncode=0, stdout=unrelated_stdout, stderr=""),
     )
     assert updater.clear_legacy_age_session_preload() == []
+
+
+@pytest.mark.parametrize(("pg_out", "expected"), [("t\n", True), ("f\n", False)])
+def test_warn_if_legacy_age_extension_installed(updater, monkeypatch, capsys, pg_out, expected):
+    """Warn clearly when 'age' remains in pg_extension so Homebrew operators
+    drop it before running `brew uninstall apache-age`; stay quiet when absent."""
+    monkeypatch.setattr(
+        update,
+        "run",
+        lambda args, **kwargs: SimpleNamespace(returncode=0, stdout=pg_out, stderr=""),
+    )
+    assert updater.warn_if_legacy_age_extension_installed() is expected
+    err = capsys.readouterr().err
+    if expected:
+        assert "DROP EXTENSION IF EXISTS age CASCADE;" in err
+        assert "apache-age" in err
+        assert "pg_dump" in err
+    else:
+        assert err == ""

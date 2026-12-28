@@ -1087,6 +1087,9 @@ class TestIssue165HealthCapabilitySplit:
         assert kg["semantic_search_reachable"] is False
         assert "warning" not in kg
         assert "full-text search" in kg["note"]
+        assert "UNITARES_EMBEDDING_RUNTIME=numpy" in kg["note"]
+        assert "docker-compose.full.yml" in kg["note"]
+        assert "the Docker quickstart's default" not in kg["note"]
 
         telemetry = data["checks"]["telemetry"]
         assert telemetry["status"] == "no_data_yet"

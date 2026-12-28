@@ -2199,3 +2199,71 @@ _migrate_quiesced v5.3.0
     assert "psql -U unitares_admin -d unitares_prod -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" in out.stderr
     assert "ALTER DATABASE unitares_prod RESET session_preload_libraries; ALTER ROLE unitares_admin RESET session_preload_libraries;" in out.stderr
     assert "psql -U postgres -d governance" not in out.stderr
+
+
+@pytest.mark.parametrize("volume_exists", [True, False])
+def test_migrate_quiesced_blocks_existing_volume_when_container_absent_and_allows_fresh_install(
+    tmp_path, volume_exists
+):
+    """After `docker compose down` removes containers while keeping the
+    postgres-age-data volume, _migrate_quiesced must fail closed WITHOUT
+    calling `compose up -d --build --wait postgres-age`; a fresh install
+    (no container and no existing volume) still proceeds normally."""
+    events = tmp_path / "events.log"
+    vol_out = f"{tmp_path.name.lower()}_postgres-age-data" if volume_exists else ""
+    script = f'''
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_has_existing_postgres_volume()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{tmp_path}"; }}
+_migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+docker() {{
+    printf 'docker %s\\n' "$*" >> "{events}"
+    case "$*" in
+        "volume ls"*)
+            if [ -n "{vol_out}" ]; then printf '%s\\n' "{vol_out}"; fi
+            return 0
+            ;;
+    esac
+    return 0
+}}
+_compose() {{
+    printf 'compose %s\\n' "$*" >> "{events}"
+    case "$*" in
+        "ps --status running --services"|"ps -a --services")
+            return 0
+            ;;
+        *"SELECT COALESCE(MAX(version), 0)"*)
+            echo 89
+            return 0
+            ;;
+        *"pg_extension WHERE extname = 'age'"*)
+            echo f
+            return 0
+            ;;
+    esac
+    return 0
+}}
+_backup_db() {{ printf 'backup %s\\n' "$1" >> "{events}"; return 0; }}
+_migrations() {{
+    printf 'migrations %s\\n' "$*" >> "{events}"
+    echo "No pending migrations"
+    return 0
+}}
+unset COMPOSE_PROJECT_NAME
+_migrate_quiesced v5.3.0
+rc=$?
+printf 'rc=%d blocked=%s\\n' "$rc" "${{MIGRATION_AGE_SWAP_BLOCKED:-0}}" >> "{events}"
+exit "$rc"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    trace = events.read_text().splitlines()
+    if volume_exists:
+        assert out.returncode == 1
+        assert "persistent volume 'postgres-age-data' already exists" in out.stderr
+        assert "If Apache AGE has NOT yet been dropped" in out.stderr
+        assert "If Apache AGE was ALREADY dropped" in out.stderr
+        assert not any("up -d --build --wait postgres-age" in line for line in trace)
+        assert "rc=1 blocked=1" in trace
+    else:
+        assert out.returncode == 0, out.stderr
+        assert any("compose up -d --build --wait postgres-age" in line for line in trace)
+        assert "rc=0 blocked=0" in trace

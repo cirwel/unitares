@@ -57,11 +57,14 @@ PostgreSQL (`UNITARES_KNOWLEDGE_BACKEND=postgres`) is the sole canonical
 knowledge backend across Compose, Glama, Homebrew, and local installs, storing
 findings, tags, typed edges (`related`, `responds_to`, `supersedes`), and
 replacement links in relational tables (Apache AGE is retired; legacy `age`
-settings alias to `postgres`). Pure-NumPy `UNITARES_EMBEDDING_RUNTIME=numpy`
-provides zero-PyTorch semantic search by default (falling back to PostgreSQL
-full-text search when offline or disabled), while `docker-compose.full.yml`
-adds `bge-m3` with `pgvector` HNSW. That backend choice is distinct from
-discovery tiers.
+settings alias to `postgres`). Fresh installs across all four install surfaces
+configure pure-NumPy `UNITARES_EMBEDDING_RUNTIME=numpy` for zero-PyTorch
+semantic search out of the box (falling back to PostgreSQL full-text search
+when offline or disabled); existing Homebrew installs intentionally preserve
+their existing `native.env` across `unitares update`, so operators upgrading
+from a pre-retirement release can add `UNITARES_EMBEDDING_RUNTIME=numpy` to
+`native.env` to enable it. `docker-compose.full.yml` adds optional `bge-m3`
+with `pgvector` HNSW. That backend choice is distinct from discovery tiers.
 Redis carries live session bindings; without it the server runs in a degraded
 local-only mode.
 

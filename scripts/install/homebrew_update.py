@@ -874,9 +874,18 @@ class NativeUpdater:
         the application role/database. Leaving ``age`` in ``pg_db_role_setting``
         locks out connections once ``apache-age`` / ``unitares-age`` is removed.
         Any other operator-configured libraries are preserved in original order.
+
+        Note: this clears only ``session_preload_libraries``; it does **not**
+        drop the ``age`` extension from ``pg_extension``. Operators must keep
+        ``apache-age`` installed until they explicitly run
+        ``DROP EXTENSION IF EXISTS age CASCADE;`` so ``pg_dump`` keeps working.
         """
         rows = self._database_value(
-            "SELECT COALESCE(d.datname, '') || E'\\t' || COALESCE(rl.rolname, '') || E'\\t' || cfg "
+            "SELECT json_build_object("
+            "'datname', COALESCE(d.datname, ''), "
+            "'rolname', COALESCE(rl.rolname, ''), "
+            "'cfg', cfg"
+            ")::text "
             "FROM pg_db_role_setting s "
             "LEFT JOIN pg_database d ON d.oid = s.setdatabase "
             "LEFT JOIN pg_roles rl ON rl.oid = s.setrole "
@@ -890,11 +899,20 @@ class NativeUpdater:
             return []
         statements: list[str] = []
         for line in rows.splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) < 2:
+            line = line.strip()
+            if not line:
                 continue
-            datname, rolname = parts[0], parts[1]
-            cfg = parts[2] if len(parts) == 3 else "session_preload_libraries=age"
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise Refusal(
+                    "PostgreSQL returned an unreadable session_preload_libraries setting row."
+                ) from exc
+            if not isinstance(entry, dict):
+                continue
+            datname = str(entry.get("datname") or "")
+            rolname = str(entry.get("rolname") or "")
+            cfg = str(entry.get("cfg") or "")
             prefix = "session_preload_libraries="
             if not cfg.startswith(prefix):
                 continue
@@ -967,6 +985,30 @@ class NativeUpdater:
         print("✓ Cleared legacy Apache AGE session_preload_libraries setting(s).")
         return statements
 
+    def warn_if_legacy_age_extension_installed(self) -> bool:
+        """Warn if retired Apache AGE is still installed in pg_extension.
+
+        Clearing ``session_preload_libraries`` prevents login failures when
+        ``apache-age`` is removed, but leaving ``age`` in ``pg_extension`` while
+        uninstalling ``apache-age`` breaks future ``pg_dump`` backups when
+        dumping ``governance_graph`` label tables.
+        """
+        has_age = self._database_value(
+            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'age')"
+        )
+        if has_age != "t":
+            return False
+        print(
+            "warning: Apache AGE is retired but still installed in pg_extension.\n"
+            "         Keep the `apache-age` Homebrew formula installed until you have verified\n"
+            "         migration 089 and a backup, then explicitly drop the extension before\n"
+            "         running `brew uninstall apache-age`:\n"
+            "           psql -X -d unitares -c \"DROP EXTENSION IF EXISTS age CASCADE;\"\n"
+            "         Uninstalling `apache-age` before dropping `age` will break future `pg_dump` backups.",
+            file=sys.stderr,
+        )
+        return True
+
     def apply_migrations(self) -> None:
         self.verify_quiesced()
         public_url, env = self.brew.database_environment()
@@ -994,6 +1036,7 @@ class NativeUpdater:
                 "remain stopped; repair forward, then run `unitares update --resume`."
             )
         self.clear_legacy_age_session_preload()
+        self.warn_if_legacy_age_extension_installed()
 
     def managed_pins(self, action: str) -> None:
         for name in self._active_formula_names():

@@ -1325,6 +1325,32 @@ _wait_for_postgres() {
     return 1
 }
 
+_has_existing_postgres_volume() {
+    # True (exit 0) when this Compose project's persistent postgres-age-data
+    # volume already exists in Docker (e.g. after `docker compose down` removed
+    # the container while preserving volumes). Returns 1 when absent (fresh
+    # install) and 2 if Docker volume inspection itself fails.
+    local project_name vol_name listed
+    project_name="$(_env_value COMPOSE_PROJECT_NAME "")"
+    if [ -z "$project_name" ]; then
+        project_name=$(basename "$(_repo_root)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g; s/^[^a-z0-9]*//')
+    fi
+    if [ -n "$project_name" ]; then
+        listed=$(docker volume ls -q \
+            --filter "label=com.docker.compose.project=${project_name}" \
+            --filter "label=com.docker.compose.volume=postgres-age-data" 2>/dev/null) || return 2
+        if [ -n "$listed" ]; then
+            return 0
+        fi
+        vol_name="${project_name}_postgres-age-data"
+        listed=$(docker volume ls -q --filter "name=^${vol_name}$" 2>/dev/null) || return 2
+        if printf '%s\n' "$listed" | grep -qx "$vol_name"; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 _db_has_age_extension() {
     # Check whether Apache AGE is still installed in pg_extension on the running
     # postgres-age container. Prints 't' or 'f' (or empty on mock stubs) and
@@ -1376,6 +1402,23 @@ _migrate_quiesced() {
             return 1
         fi
     else
+        local vol_rc=0
+        _has_existing_postgres_volume || vol_rc=$?
+        if [ "$vol_rc" -eq 0 ]; then
+            MIGRATION_AGE_SWAP_BLOCKED=1
+            echo "error: no postgres-age container exists, but persistent volume 'postgres-age-data' already exists." >&2
+            echo "       Starting the new no-AGE PostgreSQL 18 image directly on an existing AGE volume would skip migration 089 AGE backfill and break future pg_dump." >&2
+            echo "       If Apache AGE has NOT yet been dropped from this volume:" >&2
+            echo "         1. Recreate/start postgres-age under your prior AGE-enabled image (e.g. ghcr.io/cirwel/unitares-postgres:v5.2.0) so age.so is present." >&2
+            echo "         2. Take a backup, apply migration 089, and run DROP EXTENSION IF EXISTS age CASCADE; inside that container." >&2
+            echo "         3. Re-run 'unitares update --to ${target}'." >&2
+            echo "       If Apache AGE was ALREADY dropped before 'docker compose down':" >&2
+            echo "         docker compose up -d --build --wait postgres-age && unitares update --to ${target}" >&2
+            return 1
+        elif [ "$vol_rc" -ne 1 ]; then
+            echo "error: could not inspect Docker volumes for 'postgres-age-data'; refusing to start a new database image over a potentially existing AGE volume." >&2
+            return 1
+        fi
         echo "… Starting the database"
         _compose up -d --build --wait postgres-age >/dev/null || { echo "error: the database did not start; see: unitares logs postgres-age" >&2; return 1; }
     fi
