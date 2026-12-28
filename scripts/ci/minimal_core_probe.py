@@ -29,8 +29,6 @@ LOG_SIGNATURES = [
     "degraded-local",
     "Redis connection failed",
     "missing required extension(s)",
-    "LOAD 'age' failed",
-    "Cypher query failed",
 ]
 
 

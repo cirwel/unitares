@@ -1,20 +1,19 @@
-# PostgreSQL with Apache AGE + pgvector
-# Combines graph queries (AGE) with vector similarity search (pgvector).
+# PostgreSQL 18 + optional pgvector (Apache AGE retired)
+#
+# Uses the official upstream PostgreSQL 18 base image with pgvector built from a
+# verified commit pin so existing PG18 volumes and optional bge-m3/HNSW installs
+# keep working without Apache AGE.
 #
 # Build:
-#   docker build -t postgres-age-vector db/postgres/
+#   docker build -f db/postgres/Dockerfile.age-vector -t unitares-postgres db/postgres/
 #
 # Or via docker-compose at the repo root:
 #   docker compose up
 
-# Pinned to a versioned tag: `apache/age:latest` floated to PG18 upstream while
-# this Dockerfile still installed postgresql-server-dev-17, breaking the pgvector
-# build (postgres.h not found). AGE 1.7.0 is required by the app (see
-# src/mcp_handlers/lifecycle/lineage_reachability.py), so pin the PG18_1.7.0 tag
-# rather than the PG17 image (whose newest AGE is only 1.6.0). The tag also
-# carries its multi-arch index digest, so a moved tag cannot change what a
-# release builds on; Dependabot's docker ecosystem proposes digest bumps.
-FROM apache/age:release_PG18_1.7.0@sha256:e7de1717e487dac7c1be93a1cd5360a2cf07ff4170342c2af2ac4713c21baf00
+# Pinned to an explicit PG18 tag and multi-arch index digest so a moved tag
+# cannot change what a release builds on; Dependabot's docker ecosystem
+# proposes digest bumps.
+FROM postgres:18@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
 
 # Install build dependencies for pgvector. Use $PG_MAJOR (set by the upstream
 # postgres base image) so the dev headers always match the base PG version.

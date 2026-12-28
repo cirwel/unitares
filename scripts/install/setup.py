@@ -96,9 +96,10 @@ _REMEDIATION_NOTES = {
         "creation and ownership-marking commands in docs/install/PLAYBOOK.md "
         "before applying bootstrap. Use migrations for an existing installation.",
     "pg_extensions":
-        "AGE + pgvector require a database superuser. Homebrew PostgreSQL makes "
-        "the current macOS user the local superuser; it does not create a "
-        "postgres role by default.",
+        "Creating PostgreSQL extensions (pgcrypto, pg_trgm; optional pgvector) "
+        "requires a database superuser. Homebrew PostgreSQL makes the current "
+        "macOS user the local superuser; it does not create a postgres role by "
+        "default.",
     "redis_continuity":
         "The server can boot without Redis only in degraded local-only mode. "
         "That is suitable for a demo, not production session continuity.",
@@ -140,8 +141,8 @@ def _build_migrations_command() -> str:
     """Return the canonical fresh-database bootstrap command.
 
     The bootstrap script owns the non-trivial ordering between base schemas,
-    migrations, partition functions, and the AGE graph. Reconstructing that
-    order here previously created a second, incomplete install path.
+    migrations, and partition functions. Reconstructing that order here
+    previously created a second, incomplete install path.
     """
     return "./scripts/install/bootstrap_postgres.sh --dry-run"
 

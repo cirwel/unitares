@@ -1,25 +1,24 @@
 #!/usr/bin/env python3
-"""Prove the quickstart's knowledge graph is a graph: stored findings get edges.
+"""Prove the quickstart's knowledge graph records canonical SQL nodes, tags, and edges.
 
-The Compose quickstart runs the AGE knowledge backend. This script checks that
-end to end against a running stack:
+The Compose quickstart runs the unified PostgreSQL knowledge backend (Apache AGE
+is retired). This script checks that end to end against a running stack:
 
-1. Store two findings that share a tag, through REST ``store_finding``.
+1. Store two findings that share tags, through REST ``store_finding``.
 2. Find the first one again through ``search_shared_memory``.
-3. Count, in AGE, the first finding's ``AUTHORED`` edge, its ``TAGGED`` edges,
-   and the ``RELATED_TO`` edge that tag overlap draws from the second finding
-   to the first.
-
-Step 3 runs Cypher through ``psql`` in the Postgres container. Each query
-returns one column, the shape ``graph_query`` requires (a two-column RETURN is
-the defect class tests/test_age_query_single_column.py guards).
+3. Count, in canonical SQL tables, the first finding's attributed row in
+   ``knowledge.discoveries``, its normalized tag rows in
+   ``knowledge.discovery_tags``, and the ``edge_type = 'related'`` edge in
+   ``knowledge.discovery_edges`` that tag overlap draws from the second
+   finding to the first.
 
 Usage (stack already up):
 
     python3 scripts/ci/kg_graph_proof.py
 
 What this does not claim: semantic search, ranking quality, or supersession;
-it proves the edges are written on a default install, nothing more.
+it proves the canonical relational graph rows and edges are written on a
+default install, nothing more.
 """
 
 from __future__ import annotations
@@ -31,8 +30,6 @@ import sys
 import time
 import urllib.request
 import uuid
-
-GRAPH = "governance_graph"
 
 
 def call(url: str, tool: str, args: dict) -> dict:
@@ -46,16 +43,11 @@ def call(url: str, tool: str, args: dict) -> dict:
     return result
 
 
-def cypher_count(container: str, query: str) -> int:
-    sql = (
-        "LOAD 'age'; SET search_path = ag_catalog, \"$user\", public; "
-        f"SELECT * FROM cypher('{GRAPH}', $$ {query} $$) AS (n agtype);"
-    )
+def sql_count(container: str, sql: str) -> int:
     out = subprocess.run(
         ["docker", "exec", container, "psql", "-U", "postgres", "-d", "governance", "-tAc", sql],
         check=True, capture_output=True, text=True,
     ).stdout
-    # LOAD and SET echo their command tags; the count is the last line.
     return int(out.strip().splitlines()[-1])
 
 
@@ -98,21 +90,24 @@ def main() -> int:
     if first_id not in found:
         raise SystemExit(f"search for {marker} did not return {first_id}: {found}")
 
-    def ident(value: str) -> str:
-        return value.replace("'", "")
+    def sql_lit(value: str) -> str:
+        return value.replace("'", "''")
 
-    authored = cypher_count(
+    authored = sql_count(
         args.postgres_container,
-        f"MATCH (:Agent)-[r:AUTHORED]->(:Discovery {{id: '{ident(first_id)}'}}) RETURN count(r)",
+        f"SELECT count(*) FROM knowledge.discoveries "
+        f"WHERE id = '{sql_lit(first_id)}' AND agent_id IS NOT NULL AND agent_id <> '';",
     )
-    tagged = cypher_count(
+    tagged = sql_count(
         args.postgres_container,
-        f"MATCH (:Discovery {{id: '{ident(first_id)}'}})-[r:TAGGED]->(:Tag) RETURN count(r)",
+        f"SELECT count(*) FROM knowledge.discovery_tags "
+        f"WHERE discovery_id = '{sql_lit(first_id)}';",
     )
-    related = cypher_count(
+    related = sql_count(
         args.postgres_container,
-        f"MATCH (:Discovery {{id: '{ident(second_id)}'}})-[r:RELATED_TO]->"
-        f"(:Discovery {{id: '{ident(first_id)}'}}) RETURN count(r)",
+        f"SELECT count(*) FROM knowledge.discovery_edges "
+        f"WHERE src_id = '{sql_lit(second_id)}' AND dst_id = '{sql_lit(first_id)}' "
+        f"AND edge_type = 'related';",
     )
     print(json.dumps({
         "first": first_id, "second": second_id,
@@ -120,11 +115,11 @@ def main() -> int:
     }))
     failures = []
     if authored < 1:
-        failures.append("no AUTHORED edge")
+        failures.append("no attributed discovery row in knowledge.discoveries")
     if tagged < 2:
-        failures.append(f"{tagged} TAGGED edges, expected 2")
+        failures.append(f"{tagged} tag rows in knowledge.discovery_tags, expected 2")
     if related < 1:
-        failures.append("no RELATED_TO edge from the second finding to the first")
+        failures.append("no edge_type='related' row from the second finding to the first")
     if failures:
         print("graph proof failed: " + "; ".join(failures), file=sys.stderr)
         return 1

@@ -215,10 +215,6 @@ PUBLIC_POSITIONING_CHECKS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
                 "bounded excerpt of its report text",
             ),
         ),
-        (
-            "AGE replacement-link boundary",
-            ("AGE enables graph-specific behavior, including replacement-link",),
-        ),
         ("provider-hosted Glama boundary", ("private provider-hosted Glama bundle",)),
     ],
     "src/tool_modes.py": [
@@ -239,10 +235,6 @@ PUBLIC_POSITIONING_CHECKS: dict[str, list[tuple[str, tuple[str, ...]]]] = {
         (
             "check-in text retention limit",
             ("bounded excerpt of its report text",),
-        ),
-        (
-            "AGE replacement-link boundary",
-            ("replacement-link traversal requires the AGE backend",),
         ),
         (
             "discovery-readiness boundary",

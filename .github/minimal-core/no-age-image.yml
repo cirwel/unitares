@@ -1,5 +1,5 @@
-# Plain pgvector Postgres (no AGE). Used alone, the stock init script runs
-# unchanged, which records how init fails without AGE.
+# Upstream pgvector Postgres 18 (no custom image build, no AGE).
+# Stock docker-initdb.sh runs unchanged now that Apache AGE is retired.
 #
 # The service drops every capability (cap_drop: ALL). The shipped image
 # switches to USER postgres, but the stock pgvector entrypoint starts as root

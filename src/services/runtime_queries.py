@@ -1031,7 +1031,8 @@ NO_DATA_YET = "no_data_yet"
 NEUTRAL_STATUSES = frozenset({NOT_CONFIGURED, NO_DATA_YET})
 
 # Knowledge backends get_knowledge_graph() can build (src/knowledge_graph.py).
-_KNOWN_KG_BACKENDS = frozenset({"age", "postgres"})
+# 'postgres' is canonical; 'age' is accepted during the 1-release deprecation alias.
+_KNOWN_KG_BACKENDS = frozenset({"postgres", "age"})
 
 
 def _audit_log_check(audit_logger) -> Dict[str, Any]:
@@ -1243,9 +1244,9 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
     )
     checks["identity_continuity"] = continuity_status
 
-    # KG check: get_knowledge_graph() initializes the AGE backend which acquires a
-    # PostgreSQL connection — this deadlocks in the anyio context. Skip DB interaction
-    # and report capability flags via class introspection.
+    # KG check: get_knowledge_graph() acquires a PostgreSQL connection — this
+    # can deadlock in the anyio context. Skip DB interaction and report
+    # capability flags via class introspection.
     #
     # Two separate signals — the embedder service can be up while the active
     # backend lacks semantic_search, in which case `knowledge action=search`
@@ -1367,7 +1368,7 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         elif not backend_known:
             checks["knowledge_graph"]["warning"] = (
                 f"Unknown knowledge backend '{backend_name}': knowledge search "
-                "will fail. Set UNITARES_KNOWLEDGE_BACKEND to 'age' or 'postgres'."
+                "will fail. Set UNITARES_KNOWLEDGE_BACKEND to 'postgres' (or 'auto')."
             )
         elif not embedder_ok:
             checks["knowledge_graph"]["warning"] = (

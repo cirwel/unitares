@@ -73,11 +73,7 @@ class TestInitAndHealth:
 
     @pytest.mark.asyncio
     async def test_health_check_returns_healthy(self, backend):
-        """Healthy exactly when every required extension is installed.
-
-        CI's pgvector image has no AGE, so there the honest answer is
-        degraded with ``age`` named, not healthy.
-        """
+        """Healthy exactly when every required extension is installed."""
         from src.db.postgres_backend import REQUIRED_EXTENSIONS
 
         async with backend.acquire() as conn:
@@ -99,20 +95,11 @@ class TestInitAndHealth:
         assert result["active_session_count"] == 0
 
     @pytest.mark.asyncio
-    async def test_health_check_age_available(self, backend):
-        """AGE is an optional extension, so absence is a skip, not a failure.
-
-        The test bootstrap already treats `LOAD 'age'` as best-effort. This
-        assertion did not, so a Postgres without the extension — which is what a
-        stock CI service container is — turned an environment gap into a red
-        build. What is worth pinning is that WHEN age is available the backend
-        reports it against the right graph.
-        """
+    async def test_health_check_reports_age_retired(self, backend):
+        """Apache AGE is retired; health_check keeps the field without probing AGE."""
         result = await backend.health_check()
-        if not result.get("age_available"):
-            pytest.skip("AGE extension not installed on this Postgres")
-        assert result["age_available"] is True
-        assert result["age_graph"] == "governance_graph"
+        assert result["age_available"] is False
+        assert result["age_graph"] is None
 
     @pytest.mark.asyncio
     async def test_acquire_returns_connection(self, backend):

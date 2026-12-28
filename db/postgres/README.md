@@ -1,51 +1,40 @@
-# PostgreSQL + Apache AGE Setup
+# PostgreSQL Setup
 
-This directory contains the schema, migrations, and setup files for the PostgreSQL backend with Apache AGE available for graph-specific traversal work.
+This directory contains the schema, migrations, and setup files for the unified PostgreSQL backend. Apache AGE is retired as a required extension; standard PostgreSQL (`pgcrypto`, `pg_trgm`) is the sole canonical store, with `pgvector` optional for `bge-m3` / HNSW semantic search (pure-NumPy `UNITARES_EMBEDDING_RUNTIME=numpy` requires no extensions).
 
 ## Files
 
-- `schema.sql` - PostgreSQL relational schema (agents, sessions, dialectic, etc.)
-- `knowledge_schema.sql` - Knowledge graph relational tables (PostgreSQL FTS fallback)
-- `graph_schema.cypher` - AGE graph schema documentation and setup
-- `embeddings_schema.sql` - pgvector embeddings for semantic search
-- `partitions.sql` - (Optional) Partition management for audit tables
+- `init-extensions.sql` - Enables required contrib extensions (`pgcrypto`, `pg_trgm`, `uuid-ossp`) and optional `vector` when available
+- `schema.sql` - PostgreSQL relational schema (agents, identities, sessions, dialectic, embeddings)
+- `knowledge_schema.sql` - Canonical knowledge graph tables (`knowledge.discoveries`, `knowledge.discovery_tags`, `knowledge.discovery_edges`)
+- `embeddings_schema.sql` - 384d embeddings table (`vector(384)` + HNSW when `pgvector` is installed, else `real[]`)
+- `embeddings_bge_m3_schema.sql` - Optional 1024d `bge-m3` embeddings table (created only when `pgvector` is installed)
+- `partitions.sql` - Partition management for audit tables
 - `migrations/` - Schema versioning migrations
+- `graph_schema.sql` / `graph_schema.cypher` - Legacy Apache AGE graph DDL (retired; not applied by fresh installs)
 
 ## Setup Instructions
 
 ### PostgreSQL 17 on macOS
 
-#### 1. Install PostgreSQL 17 and pgvector
+#### 1. Install PostgreSQL 17 (optional: pgvector)
 
 ```bash
-brew install postgresql@17 pgvector
+brew install postgresql@17
+# Optional, only if running bge-m3 / HNSW semantic search instead of pure-NumPy MiniLM:
+# brew install pgvector
 brew services start postgresql@17
 ```
 
 If your Homebrew instance is not listening on `5432`, either reconfigure it or set `DB_POSTGRES_URL` to the actual host/port.
 
-#### 2. Build/install Apache AGE against the same PostgreSQL 17
-
-Point `PG_CONFIG` at the `pg_config` of the PostgreSQL 17 you installed — e.g.
-on Homebrew/macOS `$(brew --prefix postgresql@17)/bin/pg_config`; elsewhere,
-`command -v pg_config` (or your distribution's PostgreSQL 17 `bin/` directory).
-
-```bash
-export PG_CONFIG=/opt/homebrew/opt/postgresql@17/bin/pg_config   # e.g. on Homebrew/macOS
-git clone https://github.com/apache/age.git
-cd age
-make PG_CONFIG="$PG_CONFIG"
-make install PG_CONFIG="$PG_CONFIG"
-```
-
-#### 3. Create database, extensions, relational schema, and graph
+#### 2. Create database, extensions, and relational schema
 
 ```bash
 set -e
 createdb -h localhost -p 5432 -U postgres governance
 
 export DB_POSTGRES_URL=postgresql://postgres:postgres@localhost:5432/governance
-export DB_AGE_GRAPH=governance_graph
 
 # Dry-run by default; --apply executes the DDL
 # Mark only the database just created successfully above, never an existing DB.
@@ -57,9 +46,9 @@ SQL
 scripts/install/bootstrap_postgres.sh --apply --install-id "$UNITARES_INSTALL_ID" --db-url "$DB_POSTGRES_URL"
 ```
 
-The bootstrap applies, in order: `init-extensions.sql`, `schema.sql`, `knowledge_schema.sql`, both embeddings schemas, the pre-partition numbered migrations, `partitions.sql`, `graph_schema.sql`, the remaining numbered migrations, and finally `scripts/dev/apply_migrations.py --check`. Applying only a subset of these files leaves the server able to boot but missing tables and columns it depends on.
+The bootstrap applies, in order: `init-extensions.sql`, `schema.sql`, `knowledge_schema.sql`, both embeddings schemas, the pre-partition numbered migrations, `partitions.sql`, the remaining numbered migrations, and finally `scripts/dev/apply_migrations.py --check`. Applying only a subset of these files leaves the server able to boot but missing tables and columns it depends on.
 
-Required extensions: `age`, `vector`, `pgcrypto`, `pg_trgm`. The list is
+Required extensions: `pgcrypto`, `pg_trgm`. The list is
 `REQUIRED_EXTENSIONS` in `src/db/postgres_backend.py`; the server logs any that
 are missing at startup. Run
 `health_check(client_session_id=<your client_session_id>, lite=false)`
@@ -71,48 +60,34 @@ and inspect `checks.primary_db.info` for `status: degraded` and
 
 ```bash
 export DB_POSTGRES_URL=postgresql://postgres:postgres@localhost:5432/governance
-export DB_AGE_GRAPH=governance_graph
-```
-
-### 4.1 Graph name convention (important)
-
-This repo standardizes on the AGE graph name **`governance_graph`**.
-
-- **Why**: the Postgres backend uses `DB_AGE_GRAPH` (defaulting to `governance_graph`) when calling `cypher(...)`.
-- **Rule**: if you create a different graph name locally, set `DB_AGE_GRAPH` accordingly or graph queries will fail.
-
-### 4.2 Knowledge Graph Backend Selection
-
-PostgreSQL is the sole runtime backend (the SQLite and dual backends were removed). The **knowledge graph** store can be selected via `UNITARES_KNOWLEDGE_BACKEND`:
-
-| Backend | Value | Description |
-|---------|-------|-------------|
-| **AGE** | `age` | The relational rows plus the graph over them in Apache AGE (`AUTHORED`, `RELATED_TO`, `TAGGED`, `RESPONDS_TO`, `SUPERSEDES`). The Docker quickstart and `.env.example` set it. Semantic search and replacement links need it |
-| **PostgreSQL FTS** | `postgres` | The relational rows and tsvector full-text search, without the graph |
-| **Auto** | `auto` | The value when the variable is unset, as on a native install: resolves to PostgreSQL FTS |
-
-```bash
-# Quickstart default: rows plus the graph
-export UNITARES_KNOWLEDGE_BACKEND=age
-
-# Rows and full-text search only
 export UNITARES_KNOWLEDGE_BACKEND=postgres
+export UNITARES_EMBEDDING_RUNTIME=numpy
 ```
 
-**Note:** This setting selects the *knowledge-graph* store only. The AGE
-extension itself is **required** regardless: lineage reachability and other
-graph reads run Cypher through `graph_query` (`src/db/mixins/graph.py`).
+### Knowledge Graph Backend Selection
+
+PostgreSQL is the sole runtime backend (the SQLite, dual, and Apache AGE backends are retired). `UNITARES_KNOWLEDGE_BACKEND` resolves to the unified PostgreSQL backend:
+
+| Value | Description |
+|-------|-------------|
+| `postgres` | Canonical unified PostgreSQL backend: relational rows, tags, edges (`related`, `responds_to`, `supersedes`), concepts, FTS, and semantic/hybrid search |
+| `auto` | Default when unset: resolves to `postgres` |
+| `age` | Deprecated 1-release alias routed to `postgres` with a startup warning (Apache AGE is no longer required) |
+
+Semantic search runtime is selected via `UNITARES_EMBEDDING_RUNTIME`:
+
+- `numpy` — pure-NumPy `all-MiniLM-L6-v2` (384d; requires no PyTorch and no `pgvector`).
+- `none` — disables semantic search (PostgreSQL FTS only).
+- unset — uses `sentence-transformers` + optional `pgvector` when installed (e.g. `UNITARES_EMBEDDING_MODEL=bge-m3`).
 
 ### Migrations / Backfills
 
-The repo no longer has a single monolithic `migrate_to_postgres_age.py` entrypoint.
-Current maintenance utilities are targeted scripts under `scripts/migration/` and
-`scripts/age/`.
+Current maintenance utilities are targeted scripts under `scripts/migration/`.
 
 Example:
 
 ```bash
-# Embed discoveries that have no vector in the active pgvector table
+# Embed discoveries that have no vector in the active embeddings table
 python scripts/migration/reembed_corpus.py --dry-run
 # Rewrite every vector (model migration)
 python scripts/migration/reembed_corpus.py --rebuild --dry-run
@@ -127,33 +102,17 @@ python scripts/migration/reembed_corpus.py --rebuild --dry-run
 - `core.dialectic_sessions` - Dialectic recovery sessions
 - `core.dialectic_messages` - Dialectic session messages (thesis/antithesis/synthesis)
 - `core.identities` - Identity registry (api_key_hash, lineage via parent_agent_id/spawn_reason, status, metadata), one row per `core.agents` row
+- `core.discovery_embeddings` - 384d MiniLM embeddings (`vector(384)` when `pgvector` is installed, else `real[]`)
 - `core.schema_migrations` - Schema version tracking
 
 ### Knowledge Schema (knowledge schema)
 
-Written under either knowledge backend; the `age` backend also writes the AGE graph over these rows:
+Canonical store for all discoveries, tags, links, and concepts:
 
 - `knowledge.discoveries` - Knowledge discoveries with native tsvector FTS
 - `knowledge.discovery_tags` - Normalized tag storage
-- `knowledge.discovery_edges` - Graph-like edges (related_to, response_to)
-
-### Graph (AGE)
-
-- **Nodes:**
-  - `:Discovery` - Knowledge discoveries (insights, questions, self_observations)
-  - `:Agent` - Agent nodes (mirror of relational table)
-  - `:Tag` - Tag nodes for efficient traversal
-
-- **Edges:**
-  - `:AUTHORED` - (Agent)-[:AUTHORED]->(Discovery)
-  - `:RESPONDS_TO` - (Discovery)-[:RESPONDS_TO]->(Discovery)
-  - `:RELATED_TO` - (Discovery)-[:RELATED_TO]->(Discovery)
-  - `:TAGGED` - (Discovery)-[:TAGGED]->(Tag)
-  - `:TEMPORALLY_NEAR` - (Discovery)-[:TEMPORALLY_NEAR]->(Discovery)
-
-## Example Queries
-
-See `db/postgres/graph_schema.cypher` for example Cypher queries.
+- `knowledge.discovery_edges` - Typed edges (`related`, `responds_to`, `supersedes`)
+- `knowledge.concepts`, `knowledge.discovery_concepts`, `knowledge.concept_relations` - SQL concept tables
 
 ## Sanity checks (quick validation)
 
@@ -163,14 +122,11 @@ After running the schema, these checks catch 90% of setup mistakes:
 # 1) Confirm Postgres connectivity
 psql "$DB_POSTGRES_URL" -c "SELECT 1"
 
-# 2) Confirm AGE extension exists
-psql "$DB_POSTGRES_URL" -c "SELECT name, installed_version FROM pg_available_extensions WHERE name='age'"
+# 2) Confirm required extensions (and optional pgvector if installed)
+psql "$DB_POSTGRES_URL" -c "SELECT extname, extversion FROM pg_extension WHERE extname IN ('pgcrypto', 'pg_trgm', 'vector') ORDER BY extname"
 
-# 2b) Confirm pgvector exists
-psql "$DB_POSTGRES_URL" -c "SELECT extname, extversion FROM pg_extension WHERE extname IN ('age', 'vector') ORDER BY extname"
-
-# 3) Confirm the graph exists
-psql "$DB_POSTGRES_URL" -c "SELECT graphid, name FROM ag_catalog.ag_graph WHERE name='governance_graph'"
+# 3) Confirm canonical knowledge tables exist
+psql "$DB_POSTGRES_URL" -c "SELECT count(*) FROM knowledge.discoveries"
 ```
 
 ## Schema Versioning
@@ -229,13 +185,14 @@ The table below is a milestone summary, not the full migration ledger; it stops 
 | Version | Migration | Description |
 |---------|-----------|-------------|
 | 1 | `initial_schema` | Core tables (agents, sessions, dialectic) |
-| 2 | `knowledge_schema` | Knowledge graph tables for PostgreSQL FTS |
+| 2 | `knowledge_schema` | Knowledge graph tables for PostgreSQL |
 | 3 | `dialectic_messages` | Dialectic messages table (migrated from SQLite) |
 | 15 | `agent_process_bindings` | Concurrent identity binding invariant (#123): `core.agent_process_bindings` + `allow_rebind_after_exit` / `allow_concurrent_contexts` flags on `core.agents` |
 | 24 | `lease_plane` | Surface lease-plane contract anchor |
 | 31 | `r1_provisional_lineage` | R1 provisional-lineage columns and audit table |
 | 35 | `coordination_events` | Wave 0 coordination-event instrumentation |
 | 36 | `r2_lineage_lifecycle` | R2 lineage lifecycle columns |
+| 89 | `knowledge_postgres_parity` | Knowledge parity columns (`confidence`, `archived_at`, `archive_reason`), SQL concept tables, and AGE edge backfill |
 
 The full database check returns `checks.primary_db.info.schema_version` from this table.
 
@@ -253,37 +210,11 @@ Pass your own `client_session_id` for `status_breakdown` and component checks. T
 
 ## Current Storage Posture
 
-1. PostgreSQL is the canonical runtime store for agents, identities, sessions, dialectic, audit events, outcome events, and resident/coordination telemetry.
-2. Knowledge findings live in relational tables under every backend. The Docker quickstart runs `UNITARES_KNOWLEDGE_BACKEND=age`, which also writes the graph over those rows; with the variable unset, a native install resolves to `postgres` and has no graph.
-3. The AGE extension is required under either backend: lineage and other graph reads use it through `graph_query`.
-4. SQLite/JSON files under `data/` are legacy or local runtime artifacts, not the source of truth for current production state.
+1. PostgreSQL is the sole canonical runtime store for agents, identities, sessions, dialectic, knowledge findings/edges/concepts, audit events, outcome events, and resident/coordination telemetry.
+2. Only standard PostgreSQL contrib extensions (`pgcrypto`, `pg_trgm`) are required; `pgvector` is optional (for `bge-m3`/HNSW) and Apache AGE is retired.
+3. SQLite/JSON files under `data/` are legacy or local runtime artifacts, not the source of truth for current production state.
 
 ## Troubleshooting
-
-### AGE query errors / “cypher function not found”
-
-- Ensure the extension is installed and loaded:
-  - `CREATE EXTENSION IF NOT EXISTS age;`
-- In some setups you may need to load AGE per-session:
-  - `LOAD 'age';`
-  - `SET search_path = ag_catalog, "$user", public;`
-
-### AGE Extension Not Found
-
-```sql
--- Check if AGE is installed
-SELECT * FROM pg_available_extensions WHERE name = 'age';
-
--- If not installed, follow AGE installation guide
-```
-
-### Graph Already Exists
-
-```sql
--- Drop and recreate (WARNING: deletes all graph data)
-SELECT * FROM ag_catalog.drop_graph('governance_graph', true);
-SELECT * FROM ag_catalog.create_graph('governance_graph');
-```
 
 ### Connection Issues
 
@@ -298,7 +229,6 @@ export DB_POSTGRES_MAX_CONN=10
 
 ### Common pitfalls
 
-- **Graph name mismatch**: your graph is not `governance_graph` but `DB_AGE_GRAPH` wasn’t updated.
-- **Extension not enabled in the DB**: you installed AGE on the host but didn’t run `CREATE EXTENSION age;` inside the target database.
-- **pgvector missing**: the relational schema creates `core.discovery_embeddings`, so `CREATE EXTENSION vector;` must succeed too.
-- **Running graph/data migration before schema**: apply `db/postgres/schema.sql` before running any AGE backfill or migration tooling.
+- **Required extensions not enabled in the DB**: run `db/postgres/init-extensions.sql` inside the target database so `pgcrypto` and `pg_trgm` are installed.
+- **pgvector missing when using `bge-m3`**: either install `pgvector` and apply `db/postgres/embeddings_bge_m3_schema.sql`, or use the zero-extension pure-NumPy runtime (`UNITARES_EMBEDDING_RUNTIME=numpy`).
+- **Legacy `UNITARES_KNOWLEDGE_BACKEND=age` setting**: automatically aliased to `postgres` with a startup deprecation warning; update your config to `UNITARES_KNOWLEDGE_BACKEND=postgres`.

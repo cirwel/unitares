@@ -35,7 +35,6 @@ TAP = "cirwel/unitares"
 FORMULAE = (
     "unitares",
     "unitares-lease-plane",
-    "apache-age",
     "unitares-pgvector",
 )
 QUALIFIED_FORMULAE = tuple(f"{TAP}/{name}" for name in FORMULAE)

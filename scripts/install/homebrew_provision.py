@@ -184,13 +184,13 @@ SELECT json_build_object(
  'database', (SELECT json_build_object('marker', shobj_description(oid,'pg_database'),
     'owner', pg_get_userbyid(datdba)) FROM pg_database WHERE datname='unitares'),
  'extensions', (SELECT json_object_agg(name,default_version) FROM pg_available_extensions
-                WHERE name IN ('age','vector')));
+                WHERE name IN ('pgcrypto','pg_trgm')));
 """))
             if (not result['superuser'] or not 170000 <= result['version'] < 180000
                     or Path(result['directory']).resolve() != (self.brew.prefix / 'var/postgresql@17').resolve()):
                 raise ValueError()
-            if set(result['extensions'] or {}) != {'age', 'vector'}:
-                raise Refusal('Install the tap’s AGE and pgvector packages for PostgreSQL 17 before provisioning.')
+            if set(result['extensions'] or {}) != {'pgcrypto', 'pg_trgm'}:
+                raise Refusal('Install PostgreSQL 17 with standard contrib extensions (pgcrypto, pg_trgm) before provisioning.')
             return result
         except (ValueError, TypeError, KeyError) as exc:
             raise Refusal('The connected database is not this Homebrew PostgreSQL 17 cluster with a local administrator.') from exc
@@ -374,14 +374,9 @@ return 0
         if marker == self.marker + ':bootstrapping':
             raise Refusal('Bootstrap was interrupted after DDL began. Preserve the database and journal for manual inspection; fresh bootstrap will not replay.')
         if self.state['stage'] == 'database_created':
-            # Only the new database and this role/database setting are changed.
-            # The application and every object it creates remain nonsuperuser.
-            # Schema USAGE alone does not permit runtime catalog reads or the
-            # extension configuration-table reads performed by pg_dump.
-            self.sql((self.brew.app / 'db/postgres/init-extensions.sql').read_text()
-                     + "\nGRANT USAGE ON SCHEMA ag_catalog TO unitares;\n"
-                     + "GRANT SELECT ON ag_catalog.ag_graph, ag_catalog.ag_label TO unitares;\n"
-                     + "ALTER ROLE unitares IN DATABASE unitares SET session_preload_libraries='age';",
+            # Only the new database is modified; the application and every
+            # object it creates remain nonsuperuser.
+            self.sql((self.brew.app / 'db/postgres/init-extensions.sql').read_text(),
                      database='unitares')
             self.save('bootstrap_pending')
         if self.state['stage'] == 'bootstrap_pending':
@@ -402,14 +397,16 @@ return 0
         if not final_snapshot['database'] or final_snapshot['database']['marker'] != self.marker + ':bootstrapped':
             raise Refusal('Bootstrap completion marker is missing; refusing to publish configuration.')
         self.brew.check_schema()
-        # A real Cypher read under application credentials verifies the role-
-        # scoped preload, extension grants, graph ownership and runtime access.
-        probe = self.sql("SET search_path=ag_catalog,public; "
-                         "SELECT count(*) FROM ag_catalog.ag_graph WHERE name='governance_graph'; "
-                         "SELECT * FROM cypher('governance_graph', $$ RETURN 1 $$) AS (value agtype);",
-                         database='unitares', application=True)
-        if probe != '1\n1':
-            raise Refusal('Application-role AGE probe failed; configuration was not published.')
+        # A real relational read under application credentials verifies
+        # required extensions, table ownership, and runtime access.
+        probe = self.sql(
+            "SELECT count(*) FROM pg_extension WHERE extname IN ('pgcrypto', 'pg_trgm'); "
+            "SELECT 1 FROM knowledge.discoveries LIMIT 0; "
+            "SELECT 1;",
+            database='unitares', application=True,
+        )
+        if probe != '2\n1':
+            raise Refusal('Application-role database probe failed; configuration was not published.')
         self.bind_redis()
         if not os.path.lexists(self.brew.config):
             self.brew.write_configuration(self.state['config'])
