@@ -1222,6 +1222,12 @@ def test_entries_carry_only_settings_that_differ_from_the_defaults(tmp_path, mon
     monkeypatch.setenv("UNITARES_LOCAL_PORT", str(local_install.DEFAULT_PORT))
     assert local_install._entry_environment(default) == {}
 
+    # The usual folder named while XDG_DATA_HOME points elsewhere: an agent that
+    # inherits XDG_DATA_HOME would find another folder.
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "srv"))
+    assert local_install._entry_environment(default) == {"UNITARES_LOCAL_HOME": str(default)}
+
+    monkeypatch.delenv("XDG_DATA_HOME")
     monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
     assert local_install._entry_environment(tmp_path / "elsewhere") == {
         "UNITARES_LOCAL_PORT": "18767", "UNITARES_LOCAL_HOME": str(tmp_path / "elsewhere"),
@@ -1252,22 +1258,29 @@ def test_the_check_starts_the_agents_command_and_asks_it_to_begin_a_session(tmp_
 
 
 def test_the_check_uses_what_the_entries_carry_and_leaves_nothing_running(tmp_path, monkeypatch):
-    # A token only this terminal has is not in the entries, so the check runs without it.
+    # Settings only this terminal has are not in the entries, so the check runs without them.
     monkeypatch.setenv("UNITARES_MCP_BEARER_TOKEN", "only-in-this-terminal")
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
     child = tmp_path / "child.pid"
+    # The child ignores a request to stop, and says so only once it does.
+    stubborn = (
+        "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+    )
     agent = _agent_command(tmp_path, (
-        "import os, subprocess\n"
-        "if os.environ.get('UNITARES_MCP_BEARER_TOKEN'):\n"
-        "    sys.exit('the token came from the terminal')\n"
-        # A launcher such as uvx runs the bridge as its child.
-        f"helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-        f"open({str(child)!r}, 'w').write(str(helper.pid))\n"
+        "import os, subprocess, time\n"
+        "if os.environ.get('UNITARES_MCP_BEARER_TOKEN') or os.environ.get('UNITARES_LOCAL_PORT'):\n"
+        "    sys.exit('a setting came from the terminal')\n"
+        # A launcher such as uvx runs the bridge as its child; this launcher stops when asked.
+        f"subprocess.Popen([sys.executable, '-c', {stubborn!r}, {str(child)!r}])\n"
+        f"while not os.path.exists({str(child)!r}) or not open({str(child)!r}).read(): time.sleep(0.05)\n"
         "request = json.loads(sys.stdin.readline())\n"
         "print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {'serverInfo': {'name': 'unitares'}}}), flush=True)\n"
-        "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"  # Even one that ignores a stop.
-        "sys.stdin.read(); time.sleep(60)\n"
-    ).replace("import os, subprocess", "import os, subprocess, time"))
+        "sys.stdin.read()\n"
+    ))
 
+    assert local_install._entry_answers(agent, {"UNITARES_LOCAL_PORT": "1"}) == "a setting came from the terminal"
+    child.unlink(missing_ok=True)
     assert local_install._entry_answers(agent, {}) is None
 
     helper = int(child.read_text())
@@ -1297,3 +1310,37 @@ def test_only_a_terminal_start_that_found_a_server_goes_on_to_set_up_agents(monk
     monkeypatch.setattr(local_install, "_show_status", lambda home: 0)
     assert local_install.cli_main([]) == 0
     assert welcomed == [(tmp_path, 7)]
+
+
+def test_a_name_that_only_starts_like_the_plugin_is_not_the_plugin(tmp_path, monkeypatch, capsys):
+    _fake_tools(tmp_path, monkeypatch, {"codex": json.dumps([{"name": "unitares-governance-dev"}])})
+    _answers(monkeypatch, False)
+
+    local_install._welcome(_home(tmp_path), 7)
+
+    out = capsys.readouterr().out
+    assert "  Codex  not set up" in out and local_install._PLUGIN_URL in out
+
+
+def test_a_failed_setup_says_why_from_whichever_stream_has_it(tmp_path, monkeypatch, capsys):
+    calls = _fake_tools(tmp_path, monkeypatch, {"codex": "[]"})
+    (tmp_path / "bin" / "codex").write_text(
+        f'#!/bin/sh\necho "codex $*" >> "{calls}"\n'
+        'if [ "$2" = list ]; then echo "[]"; exit 0; fi\n'
+        'echo "config.toml is read-only"; echo >&2; exit 1\n'
+    )
+    _answers(monkeypatch, True)
+
+    local_install._welcome(_home(tmp_path), 7)
+
+    assert "Codex: not set up (config.toml is read-only). By hand: codex mcp add" in capsys.readouterr().out
+
+
+def test_without_uv_the_welcome_is_still_done_once_if_nothing_waits_on_it(tmp_path, monkeypatch, capsys):
+    _fake_tools(tmp_path, monkeypatch, {"codex": json.dumps([{"name": "unitares"}])})
+    (tmp_path / "bin" / "uvx").unlink()
+    _never_asked(monkeypatch)
+
+    local_install._welcome(_home(tmp_path), 7)
+
+    assert (_home(tmp_path) / "welcomed").exists()

@@ -927,7 +927,10 @@ def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
     if servers is None:
         return _Listing(None, False)
     ours = [(name, on) for name, on in servers if _ours(name)]
-    plugin = any(name.lower().startswith(("plugin:unitares-governance:", "unitares-governance")) for name, _ in servers)
+    plugin = any(
+        name.lower() == "unitares-governance" or name.lower().startswith("plugin:unitares-governance:")
+        for name, _ in servers
+    )
     if any(on for _, on in ours):
         return _Listing("connected", plugin)
     return _Listing("off", plugin, ours[0][0]) if ours else _Listing("missing", plugin)
@@ -949,7 +952,11 @@ def _entry_environment(home: Path) -> dict[str, str]:
     port = _wanted_port()
     if port is not None and port != DEFAULT_PORT:
         env["UNITARES_LOCAL_PORT"] = str(port)
-    if home.resolve() != (Path.home() / ".local" / "share").resolve() / "unitares" / "server":
+    # Agents may inherit this terminal's XDG_DATA_HOME, or not, so the folder is
+    # left out only where it is the default either way.
+    usual = (Path.home() / ".local" / "share").resolve()
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    if home.resolve() != usual / "unitares" / "server" or (xdg and Path(xdg).expanduser().resolve() != usual):
         env["UNITARES_LOCAL_HOME"] = str(home)
     return env
 
@@ -985,8 +992,11 @@ def _entry_answers(entry: list[str], env: dict[str, str]) -> str | None:
         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                    "clientInfo": {"name": "unitares-setup-check", "version": "1"}},
     }
-    # With the settings the entries carry, not a token only this terminal has.
-    started_with = {name: value for name, value in os.environ.items() if name not in _TOKENS}
+    # With the settings the entries carry, not the ones only this terminal has.
+    started_with = {
+        name: value for name, value in os.environ.items()
+        if name not in (*_TOKENS, "UNITARES_LOCAL_HOME", "UNITARES_LOCAL_PORT", _HOME_WAS_SET)
+    }
     with tempfile.TemporaryFile() as errors:
         try:
             agent = subprocess.Popen(
@@ -1016,12 +1026,13 @@ def _entry_answers(entry: list[str], env: dict[str, str]) -> str | None:
                 agent.stdin.close()
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(agent.pid, signal.SIGTERM)
-            try:
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 agent.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(agent.pid, signal.SIGKILL)
-                agent.wait()
+            # Whatever is left of the group, the launcher gone or not: a child
+            # may ignore the request to stop.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(agent.pid, signal.SIGKILL)
+            agent.wait()
             agent.stdout.close()
         try:
             answer = json.loads(reply.split(b"\n", 1)[0])
@@ -1077,7 +1088,7 @@ def _welcome(home: Path, port: int) -> None:
     env = _entry_environment(home)
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
     print()
-    plugin = False
+    plugin = waiting_for_uv = False
     if not found:
         print("No Claude Code, Codex or Antigravity on this computer. In another MCP client,")
         print(f"add this as a local (stdio) server command: {' '.join(entry or ['uvx', 'unitares'])}")
@@ -1103,6 +1114,7 @@ def _welcome(home: Path, port: int) -> None:
             if listing.state in ("missing", None):
                 missing.append((tool, path, listing.state is None))
         if missing and entry is None:
+            waiting_for_uv = True
             print("To set them up, install uv (https://docs.astral.sh/uv/) and run this again.")
         elif missing:
             offered = [(tool, path) for tool, path, unknown in missing if not unknown] if first else []
@@ -1117,7 +1129,7 @@ def _welcome(home: Path, port: int) -> None:
                             command, cwd=home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
                         )
                         failure = None if done.returncode == 0 else (
-                            (done.stderr or done.stdout).strip().splitlines() or [f"exit {done.returncode}"]
+                            (done.stderr.strip() or done.stdout.strip()).splitlines() or [f"exit {done.returncode}"]
                         )[-1]
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         failure = str(exc)
@@ -1143,7 +1155,7 @@ def _welcome(home: Path, port: int) -> None:
             print(f"Checked: `{command}`, the command these entries run, reaches this server.")
     if not first:
         return
-    if entry is not None:  # Without uv nothing was set up; offer it again next time.
+    if not waiting_for_uv:  # Otherwise the next start, after uv is installed, offers it again.
         (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
     print()
     print("Try it: in a new agent session, ask")
