@@ -62,8 +62,25 @@ def on_private_database() -> bool:
 
 
 def local_runtime_selected() -> bool:
-    """True on the `unitares` command's own database with this model switched on."""
-    return on_private_database() and os.getenv(RUNTIME_ENV, "").strip().lower() == "numpy"
+    """True when the pure-NumPy local MiniLM runtime is enabled.
+
+    Supported on every PostgreSQL install (embedded ``unitares`` command,
+    Homebrew, Docker, or managed Postgres) via ``UNITARES_EMBEDDING_RUNTIME=numpy``.
+    """
+    return os.getenv(RUNTIME_ENV, "").strip().lower() == "numpy"
+
+
+def local_runtime_active() -> bool:
+    """True when the pure-NumPy local MiniLM runtime is enabled and active for the selected backend.
+
+    ``UNITARES_KNOWLEDGE_BACKEND=age`` uses sentence-transformers/pgvector,
+    so ``UNITARES_EMBEDDING_RUNTIME=numpy`` does not apply under AGE.
+    """
+    if not local_runtime_selected():
+        return False
+    if on_private_database():
+        return True
+    return os.getenv("UNITARES_KNOWLEDGE_BACKEND", "auto").strip().lower() != "age"
 
 
 def _read_safetensors(path: Path) -> dict[str, np.ndarray]:

@@ -93,9 +93,15 @@ Codex:
 codex mcp add unitares -- uvx unitares
 ```
 
+Hermes Agent (lifecycle plugin):
+
+```bash
+hermes plugins install cirwel/unitares-host-adapter
+```
+
 The first agent starts the server and later ones share it, so what one agent saves, the next can find. Everything stays in one folder on your machine. The first start also downloads a small search model, about 91 MB, in the background ([how to turn it off](docs/manual/02-install.md)). Typed in a terminal, `uvx unitares` prints the address of the dashboard, `uvx unitares status` shows, while it runs, where your data and settings are, and `uvx unitares stop` stops the server and keeps your data. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md) shows what agents send and get back.
 
-Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
+Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on its own, so skip `claude mcp add` and `codex mcp add`: adding both shows every tool twice. Antigravity pairs `agy mcp add` above with the plugin's hook installer; Hermes Agent uses `hermes plugins install cirwel/unitares-host-adapter` (plus optional direct MCP config in `~/.hermes/config.yaml`). Start the server by typing `uvx unitares` in a terminal instead, and again after the computer restarts.
 
 The [install guide](docs/manual/02-install.md) covers settings, updates, and running it on a server that other machines connect to.
 
@@ -104,7 +110,7 @@ The [install guide](docs/manual/02-install.md) covers settings, updates, and run
 | You use | Start here |
 |---|---|
 | Claude Code, Codex, Antigravity, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds advisory per-file edit leases for Claude Code, Codex, and Antigravity |
-| Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) |
+| Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) (`hermes plugins install cirwel/unitares-host-adapter`) |
 | Any other MCP client | [MCP setup](docs/integration/MCP_CLIENTS.md) |
 | Your own Python agent | [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) |
 

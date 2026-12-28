@@ -47,6 +47,7 @@ JOB_MODES: Mapping[str, str] = {
     "pr_review": "collect_families",
 }
 JOB_HOST_CAP: Mapping[str, int] = {"first_answer": 3, "collect_families": 4}
+JOB_NAME_HOST_CAP: Mapping[str, int] = {"consult.thorough": 4}
 SKIP_REASONS: tuple[str, ...] = (
     "disabled", "unconfigured", "cooldown", "excluded_family", "egress", "insufficient_budget",
     "cannot_read_project",
@@ -62,6 +63,7 @@ BUILTIN_DEFAULT_FAMILY: Mapping[str, str] = {
     "claude:host-adapter": "anthropic",
     "codex:host-adapter": "openai",
     "antigravity:host-adapter": "google",
+    "hermes:host-adapter": "zhipu",
 }
 _BUILTIN_FIELDS = {"enabled", "family"}
 _COMMON_DECLARED = {"kind", "model", "family", "egress_class", "may_approve", "enabled", "timeout_s"}
@@ -137,8 +139,50 @@ class LoadResult:
     path: str | None = None
 
 
-def default_config() -> InferenceConfig:
-    hosts = {hid: HostEntry(hid, "builtin", fam) for hid, fam in BUILTIN_DEFAULT_FAMILY.items()}
+def _infer_family_from_model(value: str) -> str:
+    """Infer a known model family from a configured model or provider name."""
+    lowered = value.strip().lower()
+    if not lowered:
+        return "unknown"
+    if any(tok in lowered for tok in ("anthropic", "claude")):
+        return "anthropic"
+    if any(tok in lowered for tok in ("openai", "gpt", "codex")) or re.search(
+        r"(?:^|[/:\-_])o[134](?:$|[/:\-_.\d])", lowered
+    ):
+        return "openai"
+    if any(tok in lowered for tok in ("google", "gemini", "gemma")):
+        return "google"
+    if any(tok in lowered for tok in ("meta", "llama")):
+        return "meta"
+    if any(tok in lowered for tok in ("zhipu", "glm", "z-ai", "zai", "chatglm")):
+        return "zhipu"
+    return "unknown"
+
+
+def _builtin_default_family(host_id: str, environ: Mapping[str, str] | None = None) -> str:
+    """Default family for a built-in host.
+
+    Hermes is a multi-provider harness whose shipped default model is
+    ``z-ai/glm-5.3`` (``zhipu``), even when ``UNITARES_HERMES_PROVIDER`` is
+    switched to another provider. When an operator overrides
+    ``UNITARES_HERMES_MODEL`` without declaring an explicit ``family`` in the
+    hosts file, derive the family from that configured model rather than
+    silently retaining ``zhipu`` and defeating caller-family exclusion.
+    """
+    if host_id != "hermes:host-adapter":
+        return BUILTIN_DEFAULT_FAMILY[host_id]
+    env = os.environ if environ is None else environ
+    model = (env.get("UNITARES_HERMES_MODEL") or "").strip()
+    if model:
+        return _infer_family_from_model(model)
+    return BUILTIN_DEFAULT_FAMILY[host_id]
+
+
+def default_config(environ: Mapping[str, str] | None = None) -> InferenceConfig:
+    hosts = {
+        hid: HostEntry(hid, "builtin", _builtin_default_family(hid, environ))
+        for hid in BUILTIN_DEFAULT_FAMILY
+    }
     return InferenceConfig(hosts=hosts, jobs={}, source="defaults", digest=None)
 
 
@@ -226,12 +270,12 @@ def _check_url(url: Any, where: str) -> None:
         raise InferenceConfigError(where, "must not carry credentials; use api_key_env")
 
 
-def _parse_host(host_id: str, raw: Any) -> HostEntry:
+def _parse_host(host_id: str, raw: Any, environ: Mapping[str, str] | None = None) -> HostEntry:
     where = f"hosts.{host_id}"
     body = _require_mapping(raw, where)
     if host_id in BUILTIN_DEFAULT_FAMILY:
         _unknown_fields(body, _BUILTIN_FIELDS, where)
-        family = body.get("family", BUILTIN_DEFAULT_FAMILY[host_id])
+        family = body.get("family", _builtin_default_family(host_id, environ))
         if not is_family(family):
             raise InferenceConfigError(f"{where}.family", f"unknown family {family!r}")
         enabled = body.get("enabled", True)
@@ -303,9 +347,9 @@ def _parse_job(name: str, raw: Any, hosts: Mapping[str, HostEntry]) -> JobEntry:
         raise InferenceConfigError(f"{where}.prefer", "required: a non-empty list of host ids")
     if len(set(prefer)) != len(prefer):
         raise InferenceConfigError(f"{where}.prefer", "lists a host twice")
-    cap = JOB_HOST_CAP[mode]
+    cap = JOB_NAME_HOST_CAP.get(name, JOB_HOST_CAP[mode])
     if len(prefer) > cap:
-        raise InferenceConfigError(f"{where}.prefer", f"lists {len(prefer)} hosts; a {mode} job takes at most {cap}")
+        raise InferenceConfigError(f"{where}.prefer", f"lists {len(prefer)} hosts; {name} takes at most {cap}")
     for host_id in prefer:
         if host_id not in hosts:
             raise InferenceConfigError(f"{where}.prefer", f"names {host_id!r}, which is declared nowhere")
@@ -333,17 +377,19 @@ def _parse_projects(raw: Any) -> tuple[str, ...]:
     return tuple(found)
 
 
-def parse_text(text: str, *, source: str = "<text>") -> InferenceConfig:
+def parse_text(
+    text: str, *, source: str = "<text>", environ: Mapping[str, str] | None = None
+) -> InferenceConfig:
     data = _yaml_load(text)
     top = _require_mapping(data, "file")
     _unknown_fields(top, _TOP_LEVEL, "file")
     if top.get("version") != SUPPORTED_VERSION:
         raise InferenceConfigError("version", f"must be {SUPPORTED_VERSION}")
-    hosts = dict(default_config().hosts)
+    hosts = dict(default_config(environ).hosts)
     for host_id, raw in _require_mapping(top.get("hosts", {}), "hosts").items():
         if not isinstance(host_id, str):
             raise InferenceConfigError("hosts", f"host id {host_id!r} must be a string")
-        hosts[host_id] = _parse_host(host_id, raw)
+        hosts[host_id] = _parse_host(host_id, raw, environ)
     jobs = {name: _parse_job(name, raw, hosts)
             for name, raw in _require_mapping(top.get("jobs", {}), "jobs").items()}
     digest = "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -370,29 +416,34 @@ _cache: dict[str, Any] = {"key": None, "result": None}
 def load(environ: Mapping[str, str] | None = None) -> LoadResult:
     """Load the operator's inference hosts file, or the shipped defaults when none is named.
 
-    Cached on the file's path, size and mtime.
+    Cached on the file's path, size, mtime, permissions, and Hermes model/provider overrides.
     """
     raw_path = ((os.environ if environ is None else environ).get(HOSTS_FILE_ENV) or "").strip()
     if not raw_path:
-        return LoadResult("defaults", default_config())
+        return LoadResult("defaults", default_config(environ))
     try:
         path = Path(raw_path).expanduser()
     except (RuntimeError, ValueError) as exc:
         return LoadResult("error", None, InferenceConfigError("file", f"path {raw_path!r} is not usable ({exc})"),
                           path=raw_path)
+    env = os.environ if environ is None else environ
+    hermes_model_key = (env.get("UNITARES_HERMES_MODEL") or "").strip()
     try:
         info = path.stat()
         # Permissions and owner are part of the key, so a chmod that fixes (or
         # breaks) the file takes effect without a restart.
-        key = (str(path), info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid)
+        key = (str(path), info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid, hermes_model_key)
     except (OSError, ValueError):
         key = None
     if key is not None and _cache["key"] == key:
         return _cache["result"]
     try:
         _check_private(path)
-        result = LoadResult("loaded", parse_text(path.read_text(encoding="utf-8"), source=str(path)),
-                            path=str(path))
+        result = LoadResult(
+            "loaded",
+            parse_text(path.read_text(encoding="utf-8"), source=str(path), environ=env),
+            path=str(path),
+        )
     except InferenceConfigError as exc:
         result = LoadResult("error", None, exc, path=str(path))
     except (OSError, UnicodeDecodeError) as exc:
@@ -436,7 +487,7 @@ def host_family(host_id: str, environ: Mapping[str, str] | None = None) -> str |
     loaded config itself and refuses when the file did not load.
     """
     result = load(environ)
-    config = result.config or default_config()
+    config = result.config or default_config(environ)
     entry = config.hosts.get(host_id)
     return entry.family if entry is not None else None
 
