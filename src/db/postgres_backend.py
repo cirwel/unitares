@@ -1,7 +1,7 @@
 """
-PostgreSQL + AGE Backend
+PostgreSQL Backend
 
-Async PostgreSQL backend using asyncpg with Apache AGE for graph queries.
+Async PostgreSQL backend using asyncpg.
 Methods are organized into mixin modules under src/db/mixins/.
 """
 
@@ -70,18 +70,18 @@ COMMAND_TIMEOUT_SECONDS = 30
 # Postgres extensions the server needs. This tuple is the source of truth for
 # "required": init() logs any that are missing, health_check() reports them as
 # degraded, and tests/test_required_stack_docs.py holds the docs to it.
-#   age      - lineage and graph traversal run Cypher through graph_query
-#   vector   - schema.sql creates core.discovery_embeddings (pgvector)
+# Both ship in stock PostgreSQL contrib; pgvector is optional (for bge-m3/HNSW)
+# and Apache AGE is retired.
 #   pgcrypto - core.hash_api_key()/verify_api_key() call crypt()
-#   pg_trgm  - created by schema.sql
-REQUIRED_EXTENSIONS = ("age", "vector", "pgcrypto", "pg_trgm")
+#   pg_trgm  - created by schema.sql (trigram similarity for FTS)
+REQUIRED_EXTENSIONS = ("pgcrypto", "pg_trgm")
 
 
 def embedded_database() -> bool:
     """True when src/local_install.py started this server on its own database.
 
     That PostgreSQL uses no extensions. The launcher selects the postgres
-    knowledge backend, which needs no AGE graph and has no semantic search.
+    knowledge backend with pure-NumPy local embeddings.
     """
     return os.environ.get("UNITARES_EMBEDDED_DATABASE", "") == "1"
 
@@ -252,7 +252,7 @@ class PostgresBackend(
     DatabaseBackend,
 ):
     """
-    PostgreSQL + AGE backend.
+    PostgreSQL backend.
 
     Requires:
         pip install asyncpg
@@ -261,7 +261,6 @@ class PostgresBackend(
         DB_POSTGRES_URL=postgresql://user:pass@host:port/dbname
         DB_POSTGRES_MIN_CONN=2
         DB_POSTGRES_MAX_CONN=10
-        DB_AGE_GRAPH=governance
     """
 
     def __init__(self):
@@ -722,13 +721,6 @@ class PostgresBackend(
                     "See db/postgres/README.md."
                 )
 
-            if embedded_database():
-                return
-            try:
-                await self._prepare_age_connection(conn)
-            except Exception as e:
-                logger.error(f"LOAD 'age' failed; lineage and graph queries will error: {e}")
-
     async def _missing_required_extensions(self, conn) -> Optional[list]:
         """Return REQUIRED_EXTENSIONS absent from pg_extension, or None if the
         check itself failed (unknown is not the same as all-present)."""
@@ -784,11 +776,9 @@ class PostgresBackend(
             identity_count = row["identity_count"]
             session_count = row["active_session_count"]
 
-            # AGE status: require the configured graph to be usable, not just the extension to load.
-            try:
-                age_available = await self.graph_available()
-            except Exception:
-                age_available = False
+            # Apache AGE is retired as a required extension; keep fields False/None
+            # for backward compatibility without issuing failing Cypher probes.
+            age_available = False
 
             missing_extensions = await self._missing_required_extensions(conn)
 

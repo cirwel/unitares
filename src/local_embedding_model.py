@@ -71,16 +71,21 @@ def local_runtime_selected() -> bool:
 
 
 def local_runtime_active() -> bool:
-    """True when the pure-NumPy local MiniLM runtime is enabled and active for the selected backend.
+    """True when the pure-NumPy local MiniLM runtime is enabled and active.
 
-    ``UNITARES_KNOWLEDGE_BACKEND=age`` uses sentence-transformers/pgvector,
-    so ``UNITARES_EMBEDDING_RUNTIME=numpy`` does not apply under AGE.
+    Applies to all PostgreSQL installs (including the deprecated
+    ``UNITARES_KNOWLEDGE_BACKEND=age`` alias), unless an explicit non-MiniLM
+    embedding model (such as ``bge-m3``) is requested on a non-embedded install.
     """
     if not local_runtime_selected():
         return False
     if on_private_database():
         return True
-    return os.getenv("UNITARES_KNOWLEDGE_BACKEND", "auto").strip().lower() != "age"
+    backend = os.getenv("UNITARES_KNOWLEDGE_BACKEND", "auto").strip().lower()
+    if backend not in ("", "auto", "postgres", "age"):
+        return False
+    model = os.getenv("UNITARES_EMBEDDING_MODEL", "").strip().lower()
+    return model in ("", "minilm")
 
 
 def _read_safetensors(path: Path) -> dict[str, np.ndarray]:

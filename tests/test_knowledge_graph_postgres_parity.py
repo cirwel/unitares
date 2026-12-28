@@ -236,12 +236,38 @@ def test_embedding_runtime_none_disables_nonembedded_embeddings(monkeypatch):
     assert embeddings.embeddings_available() is False
 
 
-def test_age_backend_does_not_route_into_uninitialized_numpy_model(monkeypatch):
+def test_age_backend_aliases_to_postgres_and_warns_once(monkeypatch, caplog):
+    import logging
+
+    import src.knowledge_graph as kg
     from src import embeddings, local_embedding_model
 
     monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
     monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "age")
     monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "numpy")
+    monkeypatch.delenv("UNITARES_EMBEDDING_MODEL", raising=False)
+    monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", False)
+    monkeypatch.setattr(local_embedding_model, "_model", None)
+
+    with caplog.at_level(logging.WARNING, logger="src.knowledge_graph"):
+        assert kg.selected_backend_name() == "postgres"
+        assert kg.selected_backend_name() == "postgres"
+
+    deprecation_logs = [
+        r.message for r in caplog.records if "UNITARES_KNOWLEDGE_BACKEND=age is deprecated" in r.message
+    ]
+    assert len(deprecation_logs) == 1
+    assert local_embedding_model.local_runtime_active() is True
+    assert embeddings._use_local_embedding_model() is True
+
+
+def test_bge_m3_model_disables_numpy_minilm_runtime(monkeypatch):
+    from src import embeddings, local_embedding_model
+
+    monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+    monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+    monkeypatch.setenv(local_embedding_model.RUNTIME_ENV, "numpy")
+    monkeypatch.setenv("UNITARES_EMBEDDING_MODEL", "bge-m3")
     monkeypatch.setattr(embeddings, "SENTENCE_TRANSFORMERS_AVAILABLE", True)
     monkeypatch.setattr(local_embedding_model, "_model", None)
     assert local_embedding_model.local_runtime_active() is False

@@ -72,11 +72,10 @@ def test_formula_inventory_includes_revisions_and_managed_extension_set(
     assert set(inventory) == {
         "unitares",
         "unitares-lease-plane",
-        "apache-age",
         "unitares-pgvector",
     }
     assert inventory["unitares"]["target"] == "3.5.0_6"
-    assert inventory["apache-age"]["pinned"] is False
+    assert inventory["unitares-pgvector"]["pinned"] is False
 
 
 def test_recovery_repairs_managed_formula_left_unlinked(updater, monkeypatch):

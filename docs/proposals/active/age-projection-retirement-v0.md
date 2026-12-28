@@ -1,7 +1,7 @@
 # Apache AGE Projection Retirement & Unified PostgreSQL Backend — Scoping Proposal
 
-**Status:** Parked — operator decision 2026-12-04: hold after #3490 + #3491 (no implementation authorized)
-**Date:** 2026-12-02 (updated 2026-12-04; parked per 2026-12-04 operator choice, recorded in KG `2026-12-06T05:58:51.184291+00:00`)
+**Status:** Implementation in flight (2026-12-27 operator go-ahead `"proceed all"`, KG `2026-12-28T07:39:22.587940+00:00`) — PR 1 (`#3749` SQL parity), PR 2B (`#3750` `SPAWNED` retirement), and PR 2A (retire AGE as required extension, flip defaults/CI/docs to unified PostgreSQL + pure-NumPy embeddings) complete; destructive extension/table drops deferred to a future release
+**Date:** 2026-12-02 (updated 2026-12-04; reopened 2026-12-27 after live MiniLM vs `bge-m3` benchmark and install-fragmentation review)
 **Reopens:** 2026-10-20 Compose `age` default (`#2961`, `agent-advisory` ratified via `"proceed"`, KG `2026-10-20T07:55:57.326135+00:00`) and 2026-06-17 dual-store verdict (KG `2026-06-17T14:23:13.683631+00:00`)
 **Evidence anchor:** KG `2026-12-02T12:18:39.215570+00:00` (`store_finding` 3-family consult + live database audit)
 
@@ -99,3 +99,9 @@ During the 2026-12-02 audit, `psql` / `redis-cli` observed `466` `session:*` key
 1. **AGE direction:** Hold after `#3490` + `#3491` for now; keep Apache AGE as-is until needed (Gate 1–4 cutover and `SPAWNED` retirement remain unauthorized unless reopened).
 2. **`ConceptExtractor` (`#3406`):** Leave as-is while AGE remains; revisit only if/when cutting over off AGE.
 3. **Legacy `superseded` rows & session-TTL durability:** Keep current session-TTL contract and leave the `20` legacy unlinked `status='superseded'` rows as documented historical state.
+
+**2026-12-27 Reopening & Execution Plan:**
+Following a live 3,141-row corpus audit and offline benchmark (`docs/evaluations/kg-minilm-vs-bge-m3-2026-12-27.md`), the operator directed convergence onto one canonical plain-PostgreSQL stack across all install paths (`uvx`, Homebrew, Docker, LaunchAgent) with `"proceed all"` (noting the split between optional/off user installs and the reference deployment). Execution is staged as:
+1. **PR 1 (`#3749`):** Additive PostgreSQL KG parity (migration `089`, SQL `ConceptExtractor`, SQL `/v1/knowledge/flow`, pure-NumPy embeddings on all Postgres installs, AGE dual-write).
+2. **PR 2B (`#3750`, `second_family_paths`):** Retire AGE `SPAWNED` writer (`_create_spawned_edge_bg`) and advisory `_age_ancestors` check; relational `core.identities` CTE is sole lineage authority.
+3. **PR 2A:** Retire Apache AGE as a required extension (`REQUIRED_EXTENSIONS = ("pgcrypto", "pg_trgm")`) and converge defaults/Docker/Glama/Homebrew/CI/docs onto unified plain PostgreSQL + pure-NumPy embeddings (`UNITARES_KNOWLEDGE_BACKEND=age` kept as a 1-release deprecation alias to `postgres`; legacy AGE modules kept importable for 1 release; destructive `DROP EXTENSION age CASCADE` and `bge_m3` cleanup deferred to a future release).

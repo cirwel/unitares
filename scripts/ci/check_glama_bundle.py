@@ -115,10 +115,10 @@ def run(image):
         read = client.call('knowledge',action='get',discovery_id=discovery_id,client_session_id=session)
         assert marker in json.dumps(read)
         print('PASS finding readback',flush=True)
-        version_probe = "import os,json,subprocess; v=json.load(open('/data/secrets.json')); os.environ['PGPASSWORD']=v['database']; subprocess.run(['/usr/lib/postgresql/18/bin/psql','-h','127.0.0.1','-U','postgres','-d','governance','-Atc',\"SELECT extname || '=' || extversion FROM pg_extension WHERE extname IN ('age','vector') ORDER BY extname\"],check=True)"
+        version_probe = "import os,json,subprocess; v=json.load(open('/data/secrets.json')); os.environ['PGPASSWORD']=v['database']; subprocess.run(['/usr/lib/postgresql/18/bin/psql','-h','127.0.0.1','-U','postgres','-d','governance','-Atc',\"SELECT extname || '=' || extversion FROM pg_extension WHERE extname IN ('pgcrypto','pg_trgm','vector') ORDER BY extname\"],check=True)"
         versions = inside(name, version_probe)
-        assert 'age=1.7.0' in versions and 'vector=0.8.3' in versions, versions
-        print('PASS AGE 1.7.0 + pgvector 0.8.3',flush=True)
+        assert 'pgcrypto=' in versions and 'pg_trgm=' in versions and 'vector=0.8.3' in versions, versions
+        print('PASS pgcrypto + pg_trgm + pgvector 0.8.3 (no AGE)',flush=True)
         # Exercise the repository's two-agent signed lease/handoff proof internally.
         demo = Path('scripts/demo/coordination_demo.py').read_text()
         prelude = "import os,json\nsecrets=json.load(open('/data/secrets.json'))\nos.environ['LEASE_PLANE_BEARER_TOKEN']=secrets['lease']\nos.environ['UNITARES_HTTP_API_TOKEN']=secrets['http']\n"
@@ -140,7 +140,7 @@ def run(image):
         client.call('store_finding',client_session_id=graph_session,summary='graph-'+marker,discovery_type='observation')
         found = client.call('search_shared_memory',client_session_id=graph_session,query='graph-'+marker,response_mode='full')
         assert marker in json.dumps(found)
-        print('PASS AGE backend graph write/search',flush=True)
+        print("PASS deprecated backend='age' alias write/search on PostgreSQL",flush=True)
         review = client.call('request_review',client_session_id=graph_session,issue_description='Isolated bundle review persistence validation')
         print('PASS request_review storage path (review completion requires a reviewer)',flush=True)
         # A child death must tear down MCP, not leave discovery falsely healthy.
@@ -151,7 +151,7 @@ def run(image):
         client = Client(image,volume,name,backend='age')
         found = client.call('search_shared_memory',query='graph-'+marker,response_mode='full')
         assert marker in json.dumps(found)
-        print('PASS AGE finding durable after dependency failure/restart',flush=True)
+        print("PASS deprecated backend='age' finding durable after dependency failure/restart",flush=True)
         subprocess.run(['docker','exec',name,'redis-cli','shutdown'],check=True,stdout=subprocess.DEVNULL)
         assert client.process.wait(timeout=35) != 0
         client.close(); client = None

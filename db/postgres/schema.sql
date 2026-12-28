@@ -4,9 +4,8 @@
 -- Architecture:
 --   core.*   - Operational tables (identities, sessions, calibration, agent_state)
 --   audit.*  - Time-series event data (partitioned by month)
---   AGE      - Graph data via Apache AGE extension (separate schema)
 --
--- Run order: 1) This file  2) partitions.sql  3) AGE graph_schema.cypher
+-- Run order: 1) init-extensions.sql  2) This file  3) knowledge_schema.sql  4) partitions.sql
 
 -- =============================================================================
 -- EXTENSIONS
@@ -14,8 +13,9 @@
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;      -- gen_random_uuid(), crypt()
 CREATE EXTENSION IF NOT EXISTS pg_trgm;       -- Trigram similarity for FTS
-CREATE EXTENSION IF NOT EXISTS vector;        -- pgvector: Vector similarity search
--- CREATE EXTENSION IF NOT EXISTS pg_cron;    -- Optional: scheduled partition management
+-- Optional extensions (enabled conditionally by init-extensions.sql / embeddings_schema.sql):
+--   vector  - pgvector for HNSW / bge-m3 similarity search
+--   pg_cron - scheduled partition management
 
 -- =============================================================================
 -- CORE SCHEMA - Operational Data
@@ -336,20 +336,33 @@ CREATE INDEX IF NOT EXISTS idx_dialectic_messages_type ON core.dialectic_message
 CREATE INDEX IF NOT EXISTS idx_dialectic_messages_timestamp ON core.dialectic_messages(timestamp DESC);
 
 -- -----------------------------------------------------------------------------
--- Discovery Embeddings (for semantic search via pgvector)
+-- Discovery Embeddings (vector(384) when pgvector is installed, else real[])
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS core.discovery_embeddings (
-    discovery_id        TEXT PRIMARY KEY,
-    embedding           vector(384) NOT NULL,       -- all-MiniLM-L6-v2 outputs 384 dims
-    model_name          TEXT DEFAULT 'all-MiniLM-L6-v2',
-    created_at          TIMESTAMPTZ DEFAULT NOW(),
-    updated_at          TIMESTAMPTZ DEFAULT NOW()
-);
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN
+        CREATE TABLE IF NOT EXISTS core.discovery_embeddings (
+            discovery_id        TEXT PRIMARY KEY,
+            embedding           vector(384) NOT NULL,       -- all-MiniLM-L6-v2 outputs 384 dims
+            model_name          TEXT DEFAULT 'all-MiniLM-L6-v2',
+            created_at          TIMESTAMPTZ DEFAULT NOW(),
+            updated_at          TIMESTAMPTZ DEFAULT NOW()
+        );
 
--- HNSW index for fast cosine similarity search
-CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_cosine
-    ON core.discovery_embeddings
-    USING hnsw (embedding vector_cosine_ops);
+        -- HNSW index for fast cosine similarity search
+        CREATE INDEX IF NOT EXISTS idx_discovery_embeddings_cosine
+            ON core.discovery_embeddings
+            USING hnsw (embedding vector_cosine_ops);
+    ELSE
+        CREATE TABLE IF NOT EXISTS core.discovery_embeddings (
+            discovery_id        TEXT PRIMARY KEY,
+            embedding           real[] NOT NULL,            -- all-MiniLM-L6-v2 outputs 384 dims (pure-NumPy runtime)
+            model_name          TEXT DEFAULT 'all-MiniLM-L6-v2',
+            created_at          TIMESTAMPTZ DEFAULT NOW(),
+            updated_at          TIMESTAMPTZ DEFAULT NOW()
+        );
+    END IF;
+END $$;
 
 COMMENT ON TABLE core.discovery_embeddings IS 'Vector embeddings for semantic search over knowledge graph discoveries';
 
