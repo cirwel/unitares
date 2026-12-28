@@ -149,6 +149,29 @@ def test_decision_case_study_is_linked_and_renders_the_comparison(tmp_path):
     assert f"<strong>{totals['T3 + optional UNITARES']} complete answers out of 12</strong>" in prose
     assert f"compared with <strong>{totals['T3 alone']} out of 12</strong>" in prose
 
+    assert 'href="#using-the-latest-reply"' in study
+    assert 'id="using-the-latest-reply"' in study
+    followup = figure("retrieval retrieval-followup")
+    replies, tasks = followup.findall("div/section")
+    assert "fallback" in replies.findtext("h3")
+    assert "one incident" in replies.findtext("p")
+    assert "settled task" in tasks.findtext("h3")
+    assert "recognized settled work in 8 of 8" in tasks.findtext("p")
+    assert "kept open work in 4 of 4" in tasks.findtext("p")
+    labels = ["Search alone", "With reminder", "With excerpts"]
+    for panel, size, counts in ((replies, 4, [3, 4, 4]), (tasks, 8, [8, 7, 7])):
+        for row, label, count in zip(panel.findall("div[strong]"), labels, counts, strict=True):
+            assert row.text.strip() == label
+            assert "".join(row.find("strong").itertext()) == f"{count}/{size}"
+            blocks = row.findall("span[@aria-hidden='true']/i")
+            assert len(blocks) == size
+            assert sum(block.get("class") == "hit" for block in blocks) == count
+    # Readers should see the stricter evidence check without expanding the method.
+    visible = prose.split('id="using-the-latest-reply"', 1)[1].split("<details", 1)[0]
+    assert "evidence visible in the logs or supplied excerpts" in visible
+    assert "<strong>all three groups scored 7 out of 8</strong>" in visible
+    assert "saved log cut off before the passage" in visible
+
     assert 'id="study-limits"' in study
     assert "t3-thread://" not in study
     assert "/Users/" not in study
