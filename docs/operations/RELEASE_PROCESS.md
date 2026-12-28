@@ -29,7 +29,9 @@ the version choice, changelog, review, merge, tag, release page, Promote
 Release dispatch, the pin pull request and the `sdk-v*` tag (operator decision,
 2026-10-17, KG `2026-10-18T05:54:48.538440+00:00`). The operator's one act per
 release is approving the `release-promotion` environment, which GitHub enforces
-with a required reviewer who must be a user or team. The agents' GitHub App
+with a required reviewer who must be a user or team (temporarily removed on
+2026-12-22 in #3600 per `agent-advisory` KG `2026-12-22T08:41:36.525445+00:00`
+and restored on 2026-12-28 per KG `2026-12-28T08:23:19.297726+00:00`). The agents' GitHub App
 holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
 `2026-10-18T10:37:46.085398+00:00`).
 

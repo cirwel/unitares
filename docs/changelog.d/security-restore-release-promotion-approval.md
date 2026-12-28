@@ -1,1 +1,1 @@
-- **release-promotion:** restored the human `release-promotion` environment approval gate and fail-closed reviewer checks in `.github/workflows/promote-release.yml` (reverts #3600).
+- **release-promotion:** restored the human `release-promotion` environment approval gate and fail-closed reviewer checks in `.github/workflows/promote-release.yml` (reverts #3600; KG `2026-12-28T08:23:19.297726+00:00` superseding `agent-advisory` `2026-12-22T08:41:36.525445+00:00`).

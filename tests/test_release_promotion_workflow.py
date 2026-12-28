@@ -301,7 +301,19 @@ def test_manual_publication_keeps_the_workflow_ref_bound_to_the_tag():
 
 
 def test_mutation_jobs_revalidate_before_writing():
-    assert JOBS["promote"]["permissions"]["actions"] == "read"
+    assert JOBS["verify"]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "attestations": "read",
+        "packages": "read",
+    }
+    assert JOBS["promote"]["permissions"] == {
+        "actions": "read",
+        "contents": "read",
+        "attestations": "read",
+        "packages": "write",
+    }
+    assert JOBS["promote"]["environment"] == WORKFLOW["env"]["PROMOTION_ENVIRONMENT"] == "release-promotion"
     promote_names = [step.get("name") for step in JOBS["promote"]["steps"]]
     assert promote_names.index("Revalidate release evidence after approval") < (
         promote_names.index("Log in to GHCR")
@@ -787,7 +799,7 @@ printf '%s\n' "$FAKE_GH_RESPONSE" | jq -r "$jq_filter"
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "GITHUB_REPOSITORY": "cirwel/unitares",
-        "PROMOTION_ENVIRONMENT": "release-promotion",
+        "PROMOTION_ENVIRONMENT": WORKFLOW["env"]["PROMOTION_ENVIRONMENT"],
         "FAKE_GH_RESPONSE": environment_response,
         "FAKE_GH_EXIT_CODE": str(gh_exit_code),
     }
@@ -801,6 +813,75 @@ printf '%s\n' "$FAKE_GH_RESPONSE" | jq -r "$jq_filter"
     )
 
 
+def _run_promote_gate(
+    tmp_path: Path,
+    environment_response: str,
+    *,
+    gh_exit_code: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Execute promote's post-approval reviewer check directly from the workflow."""
+    bin_dir = tmp_path / "promote_bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [ "$FAKE_GH_EXIT_CODE" != "0" ]; then
+  printf '%s\n' "$FAKE_GH_RESPONSE"
+  exit "$FAKE_GH_EXIT_CODE"
+fi
+jq_filter=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --jq) jq_filter="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -z "$jq_filter" ]; then
+  echo "fake gh expected --jq" >&2
+  exit 2
+fi
+printf '%s\n' "$FAKE_GH_RESPONSE" | jq -r "$jq_filter"
+"""
+    )
+    gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+
+    work_dir = tmp_path / "promote_work"
+    ci_dir = work_dir / "scripts" / "ci"
+    ci_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = work_dir / "freshness_reached"
+    if sentinel.exists():
+        sentinel.unlink()
+    freshness = ci_dir / "release_promotion_freshness.sh"
+    freshness.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+printf 'reached\\n' > "{sentinel}"
+exit 42
+"""
+    )
+    freshness.chmod(freshness.stat().st_mode | stat.S_IEXEC)
+
+    script = _step("promote", "Revalidate release evidence after approval")["run"]
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GITHUB_REPOSITORY": "cirwel/unitares",
+        "PROMOTION_ENVIRONMENT": WORKFLOW["env"]["PROMOTION_ENVIRONMENT"],
+        "FAKE_GH_RESPONSE": environment_response,
+        "FAKE_GH_EXIT_CODE": str(gh_exit_code),
+    }
+    proc = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    return proc, sentinel
+
+
 def test_missing_environment_fails_closed(tmp_path: Path):
     """gh prints the 404 body on stdout; that must not read as a reviewer count."""
     result = _run_gate(
@@ -811,10 +892,23 @@ def test_missing_environment_fails_closed(tmp_path: Path):
     assert result.returncode != 0
     assert "must exist with a required reviewer" in result.stderr
 
+    promote_result, sentinel = _run_promote_gate(
+        tmp_path,
+        '{"message":"Not Found","status":"404"}',
+        gh_exit_code=1,
+    )
+    assert promote_result.returncode == 1
+    assert "no longer has a required reviewer" in promote_result.stderr
+    assert not sentinel.exists()
+
 
 def test_environment_without_reviewers_fails_closed(tmp_path: Path):
     response = '{"protection_rules": []}'
     assert _run_gate(tmp_path, response).returncode != 0
+    promote_result, sentinel = _run_promote_gate(tmp_path, response)
+    assert promote_result.returncode == 1
+    assert "no longer has a required reviewer" in promote_result.stderr
+    assert not sentinel.exists()
 
 
 def test_required_reviewer_rule_without_people_fails_closed(tmp_path: Path):
@@ -828,12 +922,20 @@ def test_required_reviewer_rule_without_people_fails_closed(tmp_path: Path):
         result = _run_gate(tmp_path, response)
         assert result.returncode != 0
         assert "must exist with a required reviewer" in result.stderr
+        promote_result, sentinel = _run_promote_gate(tmp_path, response)
+        assert promote_result.returncode == 1
+        assert "no longer has a required reviewer" in promote_result.stderr
+        assert not sentinel.exists()
 
     missing_reviewers = '{"protection_rules":[{"type":"required_reviewers"}]}'
     json.loads(missing_reviewers)
     result = _run_gate(tmp_path, missing_reviewers)
     assert result.returncode != 0
     assert "must exist with a required reviewer" in result.stderr
+    promote_result, sentinel = _run_promote_gate(tmp_path, missing_reviewers)
+    assert promote_result.returncode == 1
+    assert "no longer has a required reviewer" in promote_result.stderr
+    assert not sentinel.exists()
 
 
 def test_malformed_reviewer_entries_fail_closed(tmp_path: Path):
@@ -854,6 +956,9 @@ def test_malformed_reviewer_entries_fail_closed(tmp_path: Path):
         )
         json.loads(response)
         assert _run_gate(tmp_path, response).returncode != 0, reviewer
+        promote_result, sentinel = _run_promote_gate(tmp_path, response)
+        assert promote_result.returncode == 1, reviewer
+        assert not sentinel.exists(), reviewer
 
 
 def test_environment_with_a_reviewer_passes(tmp_path: Path):
@@ -862,6 +967,9 @@ def test_environment_with_a_reviewer_passes(tmp_path: Path):
         '"reviewers":[{"type":"User","reviewer":{"id":7,"login":"operator"}}]}]}'
     )
     assert _run_gate(tmp_path, response).returncode == 0
+    promote_result, sentinel = _run_promote_gate(tmp_path, response)
+    assert promote_result.returncode == 42
+    assert sentinel.exists()
 
 
 def test_pin_regenerates_the_published_row_after_the_version_update():
