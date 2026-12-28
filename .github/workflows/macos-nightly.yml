@@ -1,0 +1,65 @@
+name: macOS Nightly
+
+# Backstop for `macos-scope`'s positive allowlist in tests.yml: catches silent
+# GitHub macOS image updates or indirect drift without queuing a hosted macOS
+# runner on every unrelated PR or master push. Runs off-peak and on demand.
+#
+# GITHUB_TOKEN-only, no secrets, no metered APIs (execution-cost policy).
+
+on:
+  schedule:
+    - cron: '23 11 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-nightly
+  cancel-in-progress: true
+
+jobs:
+  macos-platform:
+    name: macos platform tests (nightly)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    - name: Set up Python 3.15
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: '3.15'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install uv
+        uv pip install --system -r requirements/full.txt -c constraints.txt
+
+    - name: Run the macOS-only tests and refuse skips
+      shell: bash
+      env:
+        PYTHON_DOTENV_DISABLED: "1"
+        REDIS_URL: "redis://127.0.0.1:1/0"
+      run: |
+        unset REDIS_SENTINEL_HOSTS
+        python -m pytest \
+          tests/test_substrate_peer_attestation.py \
+          tests/test_uds_listener.py::test_read_peer_pid_returns_none_for_inet_socket \
+          tests/test_uds_listener.py::test_read_peer_pid_returns_self_pid_via_socketpair \
+          tests/test_uds_listener.py::test_connection_made_stashes_peer_pid_on_self \
+          tests/test_uds_listener.py::test_uds_listener_end_to_end_injects_peer_pid_into_scope \
+          tests/test_uds_listener.py::test_uds_socket_created_mode_0600 \
+          tests/test_uds_listener.py::test_lifetime_lock_prevents_a_misleading_stale_probe \
+          tests/test_uds_listener.py::test_a_socket_path_near_the_length_limit_still_binds \
+          tests/test_unitares_cli_script.py::test_install_commands_refuse_a_launchd_install \
+          tests/test_lease_plane_canonicalize.py::test_canonicalize_resolves_var_to_private_var_on_macos \
+          tests/test_lease_plane_canonicalize.py::test_file_canonicalization_case_insensitive_apfs \
+          --noconftest -q -rs -p no:cacheprovider | tee macos-tests.log
+        if grep -q '^SKIPPED' macos-tests.log; then
+          echo "::error::a macOS-only test skipped on macOS; see the summary above"
+          exit 1
+        fi
