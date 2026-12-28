@@ -23,7 +23,12 @@ from src.mcp_handlers.support.host_adapter import (
     host_adapter_lane_configured,
 )
 
-_ADAPTERS = {"codex:host-adapter", "claude:host-adapter", "antigravity:host-adapter"}
+_ADAPTERS = {
+    "codex:host-adapter",
+    "claude:host-adapter",
+    "antigravity:host-adapter",
+    "hermes:host-adapter",
+}
 
 
 def _payload(result):

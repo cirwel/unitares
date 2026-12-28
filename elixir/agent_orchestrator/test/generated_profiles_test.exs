@@ -23,7 +23,8 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
   @clients %{
     "host.claude" => "claude_cli_client.py",
     "host.codex" => "codex_app_server_client.py",
-    "host.antigravity" => "antigravity_cli_client.py"
+    "host.antigravity" => "antigravity_cli_client.py",
+    "host.hermes" => "hermes_cli_client.py"
   }
   @council ["council.claude", "council.codex", "council.agy"]
   @build "build.claude"
@@ -64,6 +65,21 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
               "env": sorted(os.environ), "home": os.environ.get("HOME")}
     print(json.dumps({"status": "SUCCESS", "response": json.dumps(report),
                       "conversation_id": "c-1"}))
+    """,
+    # hermes's stream-json result; the prompt arrives via --query-file.
+    "host.hermes" => """
+    import json, os, sys
+    args = sys.argv[1:]
+    qpath = args[args.index("--query-file") + 1]
+    with open(qpath, encoding="utf-8") as fh:
+        prompt_text = fh.read()
+    model = args[args.index("-m") + 1]
+    report = {"prompt": prompt_text, "argv": args,
+              "env": sorted(os.environ), "cwd": os.getcwd()}
+    print(json.dumps({"type": "system", "subtype": "init", "model": model, "session_id": ""}))
+    print(json.dumps({"type": "result", "session_id": "local-hermes-1", "exit_code": 0,
+                      "text": json.dumps(report),
+                      "tokens": {"input": 10, "output": 5, "total": 15}, "duration_ms": 42}))
     """,
     # One stand-in for the three council CLIs: codex's sandbox probe must
     # confine, and every lane reports its arguments, standard input,
@@ -651,6 +667,29 @@ defmodule AgentOrchestrator.GeneratedProfilesTest do
       refute "ANTHROPIC_API_KEY" in report["env"]
       refute "AGENT_ORCHESTRATOR_BEARER_TOKEN" in report["env"]
       refute report["home"] == System.get_env("HOME")
+    end
+
+    test "host.hermes passes prompt via --query-file in safe-mode with tools disabled" do
+      result =
+        run_profile("host.hermes", %{"HA_PROMPT" => "--help inspect", "HA_TIMEOUT_S" => "20"})
+
+      assert result["exit_status"] == 0
+      envelope = result["output"] |> Enum.join() |> Jason.decode!()
+      assert envelope["schema"] == "unitares.hermes_cli_result.v1"
+      assert envelope["status"] == "SUCCESS"
+      assert envelope["model"] == "z-ai/glm-5.3"
+      assert envelope["provider"] == "nous"
+      assert envelope["tokens"]["total"] == 15
+      report = Jason.decode!(envelope["response"])
+      assert String.starts_with?(report["prompt"], "--help inspect")
+      assert "--safe-mode" in report["argv"]
+      assert "--toolsets" in report["argv"]
+      assert "--provider" in report["argv"]
+      assert "nous" in report["argv"]
+      refute "--help inspect" in report["argv"]
+      refute "ANTHROPIC_API_KEY" in report["env"]
+      refute "AGENT_ORCHESTRATOR_BEARER_TOKEN" in report["env"]
+      refute File.exists?(report["cwd"])
     end
   end
 

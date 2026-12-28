@@ -30,6 +30,12 @@ Codex:
 codex mcp add unitares -- uvx unitares
 ```
 
+Hermes Agent (lifecycle plugin via [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter)):
+
+```bash
+hermes plugins install cirwel/unitares-host-adapter
+```
+
 The first agent starts the server and later ones share it, so what one agent saves, the next can find. Typed in a terminal, `uvx unitares` also prints the address of the dashboard. `uvx unitares status` shows where your data and settings are, and `uvx unitares stop` stops the server and keeps your data.
 
 - [Documentation and source](https://github.com/cirwel/unitares)
