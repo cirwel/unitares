@@ -87,24 +87,30 @@ and `age` installed in `pg_extension`, swapping to the no-AGE PostgreSQL 18 imag
 before migration `089` runs (or while `age` remains in `pg_extension`) would prevent
 `089` from reading `governance_graph` and break subsequent `pg_dump` runs.
 
-`scripts/unitares update` enforces a fail-closed two-step cutover when `postgres-age`
-is already running:
+`scripts/unitares update` enforces a fail-closed two-step cutover whenever a
+pre-existing `postgres-age` container is present (running or stopped — a stopped
+container is started in place with `docker compose start`, never rebuilt first):
 
-1. **Step 1 — Backup & migrate on the running container:** `unitares update` stops
+1. **Step 1 — Backup & migrate on the existing container:** `unitares update` stops
    `governance-mcp` and `lease-plane`, backs up the database, and applies migration
-   `089` while the running container still has `age.so` (preserving all AGE graph
-   edges in `knowledge.discovery_edges` and `knowledge.discoveries`). Before
-   rebuilding `postgres-age`, it checks `pg_extension` and fails closed if `age` is
-   still installed, leaving `postgres-age` running on its current image with writers
-   stopped.
+   `089` while the existing container still has `age.so` (preserving discovery edges
+   — `related`, `responds_to`, `supersedes` — in `knowledge.discovery_edges` and
+   metadata columns in `knowledge.discoveries`; relational lineage lives in
+   `core.identities`). Before rebuilding `postgres-age`, it checks `pg_extension`
+   and fails closed if `age` is still installed (taking a safety backup first if
+   no pending migrations triggered one), leaving `postgres-age` running on its
+   current image with writers stopped.
 2. **Step 2 — Drop the retired extension and finish the cutover:** Drop `age` and
-   reset any `session_preload_libraries` referencing `age` inside the still-running
-   container, then re-run `unitares update --to <target>` to switch `postgres-age`
-   to the no-AGE PostgreSQL 18 image and bring the stack back up:
+   remove `age` from `session_preload_libraries` inside the still-running container
+   (using your configured `POSTGRES_USER` / `POSTGRES_DB`, defaulting to
+   `postgres` / `governance`; if other libraries are configured in
+   `session_preload_libraries`, use `SET session_preload_libraries = '<lib1>', '<lib2>'`
+   instead of `RESET`), then re-run `unitares update --to <target>` to switch
+   `postgres-age` to the no-AGE PostgreSQL 18 image and bring the stack back up:
 
 ```bash
-docker compose exec -T postgres-age psql -U postgres -d governance -c "DROP EXTENSION IF EXISTS age CASCADE;"
-docker compose exec -T postgres-age psql -U postgres -d governance -c "ALTER DATABASE governance RESET session_preload_libraries; ALTER ROLE postgres RESET session_preload_libraries;"
+docker compose exec -T postgres-age psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "DROP EXTENSION IF EXISTS age CASCADE;"
+docker compose exec -T postgres-age psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-governance}" -c "ALTER DATABASE \"${POSTGRES_DB:-governance}\" RESET session_preload_libraries; ALTER ROLE \"${POSTGRES_USER:-postgres}\" RESET session_preload_libraries;"
 ./scripts/unitares update --to <target>
 ```
 

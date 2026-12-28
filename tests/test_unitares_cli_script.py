@@ -1986,7 +1986,8 @@ def test_migrate_quiesced_runs_migrations_before_image_swap_and_blocks_while_age
     pg_dump is not broken by a premature swap."""
     events = tmp_path / "events.log"
     script = f'''
-eval "$(sed -n '/^_db_schema_version()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p;/^_rollback_code()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_backup_hint()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p;/^_dialectic_frontier_advanced()/,/^}}/p;/^_recover_same_target_migration_failure()/,/^}}/p;/^_rollback_code()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{tmp_path}"; }}
 _migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
 _compose() {{
     printf 'compose %s\\n' "$*" >> "{events}"
@@ -1995,8 +1996,12 @@ _compose() {{
             printf 'postgres-age\\n'
             return 0
             ;;
+        "ps -a --services")
+            printf 'postgres-age\\n'
+            return 0
+            ;;
         *"SELECT COALESCE(MAX(version), 0)"*)
-            echo 88
+            if [ -f "{tmp_path}/applied" ]; then echo 89; else echo 88; fi
             return 0
             ;;
         *"pg_extension WHERE extname = 'age'"*)
@@ -2011,6 +2016,8 @@ _migrations() {{
     printf 'migrations %s\\n' "$*" >> "{events}"
     if [ "$#" -eq 0 ]; then
         echo "1 pending migration (089)"
+    else
+        touch "{tmp_path}/applied"
     fi
     return 0
 }}
@@ -2023,8 +2030,10 @@ exit "$rc"
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
     assert out.returncode == 1
     assert "Apache AGE is still installed in pg_extension" in out.stderr
+    assert "discovery edges (related, responds_to, supersedes) in knowledge.discovery_edges" in out.stderr
     assert "DROP EXTENSION IF EXISTS age CASCADE;" in out.stderr
     assert "RESET session_preload_libraries" in out.stderr
+    assert "SET session_preload_libraries" in out.stderr
     assert "Leaving postgres-age running on its current image" in out.stderr
     trace = events.read_text().splitlines()
     # Backup and --apply ran on the existing container; no image swap happened.
@@ -2041,12 +2050,17 @@ def test_migrate_quiesced_swaps_running_postgres_after_age_is_dropped(tmp_path):
     updates postgres-age to the new image."""
     events = tmp_path / "events.log"
     script = f'''
-eval "$(sed -n '/^_db_schema_version()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{tmp_path}"; }}
 _migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
 _compose() {{
     printf 'compose %s\\n' "$*" >> "{events}"
     case "$*" in
         "ps --status running --services")
+            printf 'postgres-age\\n'
+            return 0
+            ;;
+        "ps -a --services")
             printf 'postgres-age\\n'
             return 0
             ;;
@@ -2076,3 +2090,112 @@ _migrate_quiesced v5.3.0
     idx_age = next(i for i, line in enumerate(trace) if "pg_extension WHERE extname = 'age'" in line)
     idx_up = next(i for i, line in enumerate(trace) if "compose up -d --build --wait postgres-age" in line)
     assert idx_mig < idx_age < idx_up
+
+
+@pytest.mark.parametrize("age_present", ["t", "f"])
+def test_migrate_quiesced_starts_stopped_preexisting_postgres_in_place(tmp_path, age_present):
+    """A stopped pre-existing postgres-age container must be started with
+    `compose start` (NOT `compose up --build`), migrated and AGE-checked first,
+    blocked if 'age' is still in pg_extension, and swapped only after 'age' is absent."""
+    events = tmp_path / "events.log"
+    script = f'''
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{tmp_path}"; }}
+_migration_db_url() {{ echo "postgresql://postgres:postgres@localhost:5432/governance"; }}
+_compose() {{
+    printf 'compose %s\\n' "$*" >> "{events}"
+    case "$*" in
+        "ps --status running --services")
+            return 0
+            ;;
+        "ps -a --services")
+            printf 'postgres-age\\ngovernance-mcp\\n'
+            return 0
+            ;;
+        *"pg_isready"*)
+            return 0
+            ;;
+        *"SELECT COALESCE(MAX(version), 0)"*)
+            echo 89
+            return 0
+            ;;
+        *"pg_extension WHERE extname = 'age'"*)
+            echo {age_present}
+            return 0
+            ;;
+    esac
+    return 0
+}}
+_backup_db() {{ printf 'backup %s\\n' "$1" >> "{events}"; BACKUP_FILE=/tmp/fake.sql.gz; return 0; }}
+_migrations() {{
+    printf 'migrations %s\\n' "$*" >> "{events}"
+    if [ "$#" -eq 0 ]; then
+        echo "1 pending migration (089)"
+    fi
+    return 0
+}}
+_migrate_quiesced v5.3.0
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    trace = events.read_text().splitlines()
+    idx_start = next(i for i, line in enumerate(trace) if line == "compose start postgres-age")
+    idx_ready = next(i for i, line in enumerate(trace) if "pg_isready" in line)
+    idx_backup = next(i for i, line in enumerate(trace) if line == "backup v5.3.0")
+    idx_apply = next(i for i, line in enumerate(trace) if line == "migrations --apply --dialectic-writers-quiesced")
+    idx_age = next(i for i, line in enumerate(trace) if "pg_extension WHERE extname = 'age'" in line)
+    assert idx_start < idx_ready < idx_backup < idx_apply < idx_age
+    if age_present == "t":
+        assert out.returncode == 1
+        assert "Apache AGE is still installed in pg_extension" in out.stderr
+        assert not any("up -d --build --wait postgres-age" in line for line in trace)
+    else:
+        assert out.returncode == 0, out.stderr
+        idx_up = next(i for i, line in enumerate(trace) if "compose up -d --build --wait postgres-age" in line)
+        assert idx_age < idx_up
+
+
+def test_migrate_quiesced_custom_pg_env_and_pre_drop_backup_when_no_pending_migrations(tmp_path):
+    """When No pending migrations AND age is still installed, _migrate_quiesced
+    must still take a pre-drop backup, interpolate custom POSTGRES_USER/POSTGRES_DB
+    into instructions, and warn honestly if schema < 89."""
+    (tmp_path / ".env").write_text("POSTGRES_USER=unitares_admin\nPOSTGRES_DB=unitares_prod\n")
+    events = tmp_path / "events.log"
+    script = f'''
+eval "$(sed -n '/^_env_value()/,/^}}/p;/^_db_schema_version()/,/^}}/p;/^_wait_for_postgres()/,/^}}/p;/^_db_has_age_extension()/,/^}}/p;/^_migrate_quiesced()/,/^}}/p' "{CLI}")"
+_repo_root() {{ echo "{tmp_path}"; }}
+_migration_db_url() {{ echo "postgresql://unitares_admin:pw@localhost:5432/unitares_prod"; }}
+_compose() {{
+    printf 'compose %s\\n' "$*" >> "{events}"
+    case "$*" in
+        "ps --status running --services")
+            printf 'postgres-age\\n'
+            return 0
+            ;;
+        *"SELECT COALESCE(MAX(version), 0)"*)
+            echo 88
+            return 0
+            ;;
+        *"pg_extension WHERE extname = 'age'"*)
+            echo t
+            return 0
+            ;;
+    esac
+    return 0
+}}
+_backup_db() {{ printf 'backup %s\\n' "$1" >> "{events}"; BACKUP_FILE=/tmp/pre-drop.sql.gz; return 0; }}
+_migrations() {{
+    printf 'migrations %s\\n' "$*" >> "{events}"
+    echo "No pending migrations"
+    return 0
+}}
+unset POSTGRES_USER POSTGRES_DB
+_migrate_quiesced v5.3.0
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 1
+    assert "backup v5.3.0" in events.read_text().splitlines()
+    assert "WARNING: schema version is 88 (< 89)" in out.stderr
+    assert "Migration 089 (schema" not in out.stderr
+    assert "psql -U unitares_admin -d unitares_prod -c \"DROP EXTENSION IF EXISTS age CASCADE;\"" in out.stderr
+    assert "ALTER DATABASE unitares_prod RESET session_preload_libraries; ALTER ROLE unitares_admin RESET session_preload_libraries;" in out.stderr
+    assert "psql -U postgres -d governance" not in out.stderr

@@ -164,6 +164,7 @@ class NativeUpdater:
             )
         if len(FORMULAE) != len(QUALIFIED_FORMULAE):
             raise Refusal("The managed Homebrew formula configuration is inconsistent.")
+        active: list[str] = []
         for name, qualified in zip(FORMULAE, QUALIFIED_FORMULAE):
             formula = by_name.get(name)
             if formula is None:
@@ -182,9 +183,11 @@ class NativeUpdater:
                     f"The interrupted update left no installed {name} keg. Reinstall that managed formula, "
                     "then run `unitares update --resume`."
                 )
+            active.append(name)
             if not formula.get("linked_keg"):
                 print(f"… Repairing interrupted Homebrew link for {name}")
                 self._brew_process("link", qualified, timeout=300)
+        self._active_formulae = tuple(active)
 
     @staticmethod
     def changes(inventory: dict[str, dict[str, object]]) -> dict[str, tuple[str, str]]:
@@ -839,50 +842,85 @@ class NativeUpdater:
     def _quote_ident(name: str) -> str:
         return '"' + name.replace('"', '""') + '"'
 
+    @staticmethod
+    def _quote_literal(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    @staticmethod
+    def _strip_age_from_preload_libraries(raw_value: str) -> tuple[bool, list[str]]:
+        """Remove only ``age`` / ``$libdir/age`` from a session_preload_libraries value.
+
+        Returns ``(removed, remaining)`` preserving all other libraries in order.
+        """
+        value = raw_value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        removed = False
+        remaining: list[str] = []
+        for raw_item in value.split(","):
+            item = raw_item.strip().strip("\"'").strip()
+            if not item:
+                continue
+            if item.lower() in {"age", "$libdir/age"}:
+                removed = True
+            else:
+                remaining.append(item)
+        return removed, remaining
+
     def clear_legacy_age_session_preload(self) -> list[str]:
-        """Reset legacy session_preload_libraries='age' settings before AGE removal.
+        """Remove legacy ``age`` entries from session_preload_libraries before AGE removal.
 
         Older v5.2.0 Homebrew installs set ``session_preload_libraries='age'`` on
-        the application role/database. Leaving that GUC in ``pg_db_role_setting``
+        the application role/database. Leaving ``age`` in ``pg_db_role_setting``
         locks out connections once ``apache-age`` / ``unitares-age`` is removed.
+        Any other operator-configured libraries are preserved in original order.
         """
         rows = self._database_value(
-            "SELECT COALESCE(d.datname, '') || E'\\t' || COALESCE(rl.rolname, '') "
+            "SELECT COALESCE(d.datname, '') || E'\\t' || COALESCE(rl.rolname, '') || E'\\t' || cfg "
             "FROM pg_db_role_setting s "
             "LEFT JOIN pg_database d ON d.oid = s.setdatabase "
             "LEFT JOIN pg_roles rl ON rl.oid = s.setrole "
+            "CROSS JOIN LATERAL unnest(s.setconfig) AS cfg "
             "WHERE ((s.setdatabase = 0 OR d.datname = current_database()) "
             "AND (s.setrole = 0 OR rl.rolname = current_user) "
             "AND (s.setdatabase <> 0 OR s.setrole <> 0)) "
-            "AND EXISTS ("
-            "SELECT 1 FROM unnest(s.setconfig) AS cfg "
-            "WHERE cfg LIKE 'session_preload_libraries=%' "
-            "AND cfg ~ '(^|=|[,[:space:]])age([,[:space:]]|$)'"
-            ")"
+            "AND cfg LIKE 'session_preload_libraries=%'"
         )
         if not rows:
             return []
         statements: list[str] = []
         for line in rows.splitlines():
-            if "\t" not in line:
+            parts = line.split("\t", 2)
+            if len(parts) < 2:
                 continue
-            datname, rolname = line.split("\t", 1)
+            datname, rolname = parts[0], parts[1]
+            cfg = parts[2] if len(parts) == 3 else "session_preload_libraries=age"
+            prefix = "session_preload_libraries="
+            if not cfg.startswith(prefix):
+                continue
+            removed, remaining = self._strip_age_from_preload_libraries(
+                cfg[len(prefix):]
+            )
+            if not removed:
+                continue
             if rolname and datname:
-                statements.append(
+                target = (
                     f"ALTER ROLE {self._quote_ident(rolname)} "
-                    f"IN DATABASE {self._quote_ident(datname)} "
-                    "RESET session_preload_libraries;"
+                    f"IN DATABASE {self._quote_ident(datname)}"
                 )
             elif rolname:
-                statements.append(
-                    f"ALTER ROLE {self._quote_ident(rolname)} "
-                    "RESET session_preload_libraries;"
-                )
+                target = f"ALTER ROLE {self._quote_ident(rolname)}"
             elif datname:
+                target = f"ALTER DATABASE {self._quote_ident(datname)}"
+            else:
+                continue
+            if remaining:
+                preserved = ", ".join(self._quote_literal(lib) for lib in remaining)
                 statements.append(
-                    f"ALTER DATABASE {self._quote_ident(datname)} "
-                    "RESET session_preload_libraries;"
+                    f"{target} SET session_preload_libraries = {preserved};"
                 )
+            else:
+                statements.append(f"{target} RESET session_preload_libraries;")
         if not statements:
             return []
         reset_sql = "\n".join(statements)
@@ -922,7 +960,7 @@ class NativeUpdater:
             )
         if result.returncode != 0:
             raise Refusal(
-                "Legacy session_preload_libraries='age' is still set in PostgreSQL and could not be reset automatically. "
+                "Legacy session_preload_libraries='age' is still set in PostgreSQL and could not be updated automatically. "
                 "Run as a PostgreSQL superuser before removing Apache AGE:\n  "
                 + "\n  ".join(statements)
             )
@@ -1171,8 +1209,9 @@ class NativeUpdater:
                 "Restore the configuration recorded for this update before abandoning it."
             )
         self.repair_managed_links()
-        self.managed_pins("pin")
         live = self.inventory()
+        self._active_formulae = self._active_formula_names(live)
+        self.managed_pins("pin")
         active_names = tuple(
             name for name in FORMULAE if name in live or name in state["target"]
         )
@@ -1342,6 +1381,7 @@ class NativeUpdater:
                     state.setdefault("superseded_backups", []).append(previous)
                 state["backup"] = str(backup)
                 self.write_journal(state)
+            self._active_formulae = self._active_formula_names(package_inventory)
             if self.changes(package_inventory):
                 if "formula_state_before" not in state:
                     state["formula_state_before"] = self.formula_state()

@@ -1284,27 +1284,115 @@ def test_update_works_without_optional_unitares_pgvector_installed(
     assert not any("unitares-pgvector" in " ".join(cmd) for cmd in commands)
 
 
-def test_clear_legacy_age_session_preload_falls_back_to_local_admin_and_fails_closed(
+def test_abort_succeeds_without_optional_unitares_pgvector_on_fresh_updater(
     updater, monkeypatch
 ):
-    """When pg_db_role_setting still carries session_preload_libraries='age',
-    the updater resets it (falling back to local PG17 superuser when the app
-    role lacks permission) and refuses if neither connection can clear it."""
-    monkeypatch.setattr(updater, "_database_value", lambda sql: "unitares\tunitares\n")
-    attempts = []
+    """`unitares update --abort` starts in a fresh process (_active_formulae is
+    None) and must never attempt `brew pin unitares-pgvector` when optional
+    unitares-pgvector is not installed."""
+    assert updater._active_formulae is None
+    payload = {
+        "formulae": [
+            {
+                "name": "unitares",
+                "tap": update.TAP,
+                "linked_keg": "5.2.0",
+                "installed": [{"version": "5.2.0"}],
+                "versions": {"stable": "5.3.0"},
+                "revision": 0,
+                "pinned": True,
+            },
+            {
+                "name": "unitares-lease-plane",
+                "tap": update.TAP,
+                "linked_keg": "5.2.0",
+                "installed": [{"version": "5.2.0"}],
+                "versions": {"stable": "5.3.0"},
+                "revision": 0,
+                "pinned": True,
+            },
+            {
+                "name": "unitares-pgvector",
+                "tap": update.TAP,
+                "linked_keg": "",
+                "installed": [],
+                "versions": {"stable": "0.8.3"},
+                "revision": 0,
+                "pinned": False,
+            },
+        ]
+    }
+    state = {
+        "journal_version": update.JOURNAL_VERSION,
+        "stage": "backed_up",
+        "writers_were_running": False,
+        "schema_before": 88,
+        "backup": "/private/backup.dump",
+        "target": {
+            "unitares": {"installed": "5.2.0", "target": "5.3.0", "pinned": True},
+            "unitares-lease-plane": {"installed": "5.2.0", "target": "5.3.0", "pinned": True},
+        },
+        "config_sha256": _config_hash(updater),
+    }
+    updater.write_journal(state)
+    monkeypatch.setattr(
+        updater,
+        "_brew_process",
+        lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(payload)),
+    )
+    monkeypatch.setattr(updater, "schema_version", lambda: 88)
+    pin_calls = []
+
+    def fake_run(args, **kwargs):
+        pin_calls.append(args)
+        if "unitares-pgvector" in args:
+            return SimpleNamespace(returncode=1, stdout="", stderr="No such keg: unitares-pgvector")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(update, "run", fake_run)
+    assert updater.abort() == 0
+    assert updater.read_journal(required=True)["stage"] == "aborted"
+    pinned_names = [cmd[-1] for cmd in pin_calls if cmd[1] == "pin"]
+    assert pinned_names == ["unitares", "unitares-lease-plane"]
+
+
+def test_clear_legacy_age_session_preload_preserves_other_libraries_and_resets_when_sole(
+    updater, monkeypatch
+):
+    """When pg_db_role_setting carries other libraries alongside 'age' (e.g.
+    auto_explain,age), strip only 'age' via SET; emit RESET only when 'age' was
+    the sole library, and ignore settings that do not mention 'age'."""
+    monkeypatch.setattr(
+        updater,
+        "_database_value",
+        lambda sql: (
+            "unitares\tunitares\tsession_preload_libraries=auto_explain, age, pg_stat_statements\n"
+            "\tunitares\tsession_preload_libraries=age\n"
+            "unitares\t\tsession_preload_libraries=auto_explain\n"
+        ),
+    )
+    executed: list[list[str]] = []
 
     def fake_run_fallback(args, **kwargs):
-        attempts.append(args)
+        executed.append(args)
         # First call (non-superuser app URL) fails; second call (local admin) succeeds.
-        return SimpleNamespace(returncode=1 if len(attempts) == 1 else 0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1 if len(executed) == 1 else 0, stdout="", stderr="")
 
     monkeypatch.setattr(update, "run", fake_run_fallback)
     stmts = updater.clear_legacy_age_session_preload()
-    assert stmts == ['ALTER ROLE "unitares" IN DATABASE "unitares" RESET session_preload_libraries;']
-    assert len(attempts) == 2
-    assert "-U" in attempts[1]
+    assert stmts == [
+        'ALTER ROLE "unitares" IN DATABASE "unitares" SET session_preload_libraries = \'auto_explain\', \'pg_stat_statements\';',
+        'ALTER ROLE "unitares" RESET session_preload_libraries;',
+    ]
+    assert len(executed) == 2
+    assert "-U" in executed[1]
 
-    # When both connections fail, fail closed with exact SQL instructions.
+    # Sole 'age' entry when both connections fail -> fail closed with exact SQL instructions.
+    monkeypatch.setattr(
+        updater,
+        "_database_value",
+        lambda sql: "unitares\tunitares\tsession_preload_libraries=age\n",
+    )
     monkeypatch.setattr(
         update,
         "run",
@@ -1312,3 +1400,11 @@ def test_clear_legacy_age_session_preload_falls_back_to_local_admin_and_fails_cl
     )
     with pytest.raises(update.Refusal, match='ALTER ROLE "unitares" IN DATABASE "unitares" RESET session_preload_libraries'):
         updater.clear_legacy_age_session_preload()
+
+    # Unrelated session_preload_libraries without 'age' -> no-op.
+    monkeypatch.setattr(
+        updater,
+        "_database_value",
+        lambda sql: "unitares\tunitares\tsession_preload_libraries=auto_explain\n",
+    )
+    assert updater.clear_legacy_age_session_preload() == []

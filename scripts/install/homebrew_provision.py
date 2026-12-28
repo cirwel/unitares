@@ -375,32 +375,59 @@ return 0
             raise Refusal('Bootstrap was interrupted after DDL began. Preserve the database and journal for manual inspection; fresh bootstrap will not replay.')
         if self.state['stage'] == 'database_created':
             # Only the new database is modified; the application and every
-            # object it creates remain nonsuperuser. Also clear any inherited
-            # session_preload_libraries='age' entry on the unitares role/db so
-            # removing retired Apache AGE can never lock out connections.
-            reset_age_preload = """
+            # object it creates remain nonsuperuser. Also strip any inherited
+            # 'age' token from session_preload_libraries on the unitares role/db
+            # (preserving any other libraries in order) so removing retired
+            # Apache AGE can never lock out connections.
+            reset_age_preload = r"""
 DO $$
 DECLARE
     r RECORD;
+    raw_val TEXT;
+    cleaned TEXT;
+    target_sql TEXT;
+    trim_chars TEXT := ' "' || chr(9) || chr(10) || chr(13) || '''';
 BEGIN
     FOR r IN
-        SELECT d.datname, rl.rolname
+        SELECT d.datname, rl.rolname, cfg
         FROM pg_db_role_setting s
         LEFT JOIN pg_database d ON d.oid = s.setdatabase
         LEFT JOIN pg_roles rl ON rl.oid = s.setrole
+        CROSS JOIN LATERAL unnest(s.setconfig) AS cfg
         WHERE (d.datname = 'unitares' OR rl.rolname = 'unitares')
-          AND EXISTS (
-              SELECT 1 FROM unnest(s.setconfig) AS cfg
-              WHERE cfg LIKE 'session_preload_libraries=%'
-                AND cfg ~ '(^|=|[,[:space:]])age([,[:space:]]|$)'
-          )
+          AND cfg LIKE 'session_preload_libraries=%'
     LOOP
+        raw_val := btrim(substr(r.cfg, length('session_preload_libraries=') + 1), trim_chars);
+        IF NOT EXISTS (
+            SELECT 1
+            FROM unnest(string_to_array(raw_val, ',')) AS item
+            WHERE lower(btrim(item, trim_chars)) IN ('age', '$libdir/age')
+        ) THEN
+            CONTINUE;
+        END IF;
+        SELECT string_agg(
+            format('%L', btrim(item, trim_chars)),
+            ', ' ORDER BY ord
+        )
+        INTO cleaned
+        FROM unnest(string_to_array(raw_val, ',')) WITH ORDINALITY AS t(item, ord)
+        WHERE btrim(item, trim_chars) <> ''
+          AND lower(btrim(item, trim_chars)) NOT IN ('age', '$libdir/age');
+
         IF r.rolname IS NOT NULL AND r.datname IS NOT NULL THEN
-            EXECUTE format('ALTER ROLE %I IN DATABASE %I RESET session_preload_libraries', r.rolname, r.datname);
+            target_sql := format('ALTER ROLE %I IN DATABASE %I', r.rolname, r.datname);
         ELSIF r.rolname IS NOT NULL THEN
-            EXECUTE format('ALTER ROLE %I RESET session_preload_libraries', r.rolname);
+            target_sql := format('ALTER ROLE %I', r.rolname);
         ELSIF r.datname IS NOT NULL THEN
-            EXECUTE format('ALTER DATABASE %I RESET session_preload_libraries', r.datname);
+            target_sql := format('ALTER DATABASE %I', r.datname);
+        ELSE
+            CONTINUE;
+        END IF;
+
+        IF cleaned IS NULL OR cleaned = '' THEN
+            EXECUTE target_sql || ' RESET session_preload_libraries';
+        ELSE
+            EXECUTE target_sql || ' SET session_preload_libraries = ' || cleaned;
         END IF;
     END LOOP;
 END $$;
