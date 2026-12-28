@@ -74,14 +74,61 @@ async def test_probe_identity_continuity_status_stays_postgres_when_optional_red
 
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
     with patch("src.cache.is_redis_enabled", return_value=True), \
-         patch("src.cache.is_redis_available", return_value=True), \
-         patch("src.cache.get_redis", return_value=None):
+         patch("src.cache.is_redis_available", return_value=False), \
+         patch("src.cache.get_redis", return_value=None) as mock_get:
         status = await probe_identity_continuity_status()
 
+    mock_get.assert_awaited_once()
     assert status["mode"] == "postgres"
+    assert status["status"] == "warning"
     assert status["redis_present"] is False
     assert status["configured_but_unavailable"] is True
     assert "degraded-local" not in status["note"]
+    assert "not configured" not in status["note"].lower()
+    assert "not configured" not in status["capabilities"]["metadata_cache"].lower()
+
+
+@pytest.mark.asyncio
+async def test_probe_identity_continuity_detects_recovery_even_when_cached_available_false(monkeypatch):
+    """Round-14 Codex #3: when is_redis_enabled() is True and cached
+    is_redis_available() is False from a prior outage, probe_identity_continuity_status
+    must still call get_redis() + ping() and detect recovery."""
+    from unittest.mock import AsyncMock
+    from src.services.identity_continuity import probe_identity_continuity_status
+
+    class _RecoveredRedis:
+        def __init__(self):
+            self.ping = AsyncMock(return_value=True)
+
+    recovered = _RecoveredRedis()
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    with patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.is_redis_available", return_value=False), \
+         patch("src.cache.get_redis", return_value=recovered) as mock_get:
+        status = await probe_identity_continuity_status()
+
+    mock_get.assert_awaited_once()
+    recovered.ping.assert_awaited_once()
+    assert status["mode"] == "postgres"
+    assert status["status"] == "healthy"
+    assert status["redis_present"] is True
+    assert "configured_but_unavailable" not in status
+
+
+@pytest.mark.asyncio
+async def test_probe_identity_continuity_skips_probe_when_redis_disabled(monkeypatch):
+    from src.services.identity_continuity import probe_identity_continuity_status
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    with patch("src.cache.is_redis_enabled", return_value=False), \
+         patch("src.cache.get_redis", return_value=None) as mock_get:
+        status = await probe_identity_continuity_status()
+
+    mock_get.assert_not_awaited()
+    assert status["mode"] == "postgres"
+    assert status["status"] == "healthy"
+    assert status["redis_present"] is False
+    assert "not configured" in status["note"].lower()
 
 
 @pytest.mark.asyncio
@@ -90,10 +137,11 @@ async def test_probe_identity_continuity_status_degrades_on_rollback_when_redis_
 
     monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
     with patch("src.cache.is_redis_enabled", return_value=True), \
-         patch("src.cache.is_redis_available", return_value=True), \
-         patch("src.cache.get_redis", return_value=None):
+         patch("src.cache.is_redis_available", return_value=False), \
+         patch("src.cache.get_redis", return_value=None) as mock_get:
         status = await probe_identity_continuity_status()
 
+    mock_get.assert_awaited_once()
     assert status["mode"] == "degraded-local"
     assert status["redis_present"] is False
     assert status["configured_but_unavailable"] is True

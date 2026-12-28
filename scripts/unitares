@@ -1446,20 +1446,74 @@ _rollback_code() {
 }
 
 _redis_is_opted_in() {
-    # Matches src/cache/redis_client.py (_resolve_redis_enabled): explicit
-    # non-empty REDIS_ENABLED takes precedence over REDIS_URL / REDIS_SENTINEL_HOSTS
-    # (so REDIS_ENABLED=0 disables Redis even when REDIS_URL or Sentinels are set).
-    local redis_enabled redis_url sentinel_hosts
-    redis_enabled="$(printf '%s' "$(_env_value REDIS_ENABLED "")" | tr '[:upper:]' '[:lower:]')"
-    if [ -n "$redis_enabled" ]; then
-        case "$redis_enabled" in
-            0|false|no|off) return 1 ;;
-            *) return 0 ;;
-        esac
+    # Query Docker Compose's own resolved `governance-mcp` environment so shell
+    # exports, set-but-empty vars, `.env` inline comments, quoting, env_file,
+    # and compose overrides match what the container actually receives (zero
+    # `.env` regex drift).
+    #
+    # Exit codes:
+    #   0 = Redis opted in (or legacy Redis-first rollback requested)
+    #   1 = Redis NOT opted in (migration/retirement should run)
+    #   2 = Compose config inspection failed (callers MUST fail closed!)
+    local compose_json py_rc=0
+    if ! compose_json=$(_compose config --format json 2>/dev/null); then
+        return 2
     fi
-    redis_url="$(_env_value REDIS_URL "")"
-    sentinel_hosts="$(_env_value REDIS_SENTINEL_HOSTS "")"
-    [ -n "$redis_url" ] || [ -n "$sentinel_hosts" ]
+    printf '%s' "$compose_json" | python3 -c '
+import json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+services = data.get("services")
+if not isinstance(services, dict):
+    sys.exit(2)
+svc = services.get("governance-mcp")
+if not isinstance(svc, dict):
+    sys.exit(2)
+
+raw_env = svc.get("environment")
+env: dict[str, str] = {}
+if raw_env is None:
+    pass
+elif isinstance(raw_env, dict):
+    for k, v in raw_env.items():
+        if isinstance(k, str):
+            env[k] = "" if v is None else str(v)
+elif isinstance(raw_env, list):
+    for item in raw_env:
+        if not isinstance(item, str):
+            continue
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+        else:
+            env[item] = ""
+else:
+    sys.exit(2)
+
+# Precedence matches src/cache/redis_client.py (_resolve_redis_enabled) +
+# rollback safety (UNITARES_SESSION_MIRROR_APPLY=0):
+# 1. Explicit non-empty REDIS_ENABLED overrides everything else.
+raw_enabled = env.get("REDIS_ENABLED", "").strip().lower()
+if raw_enabled:
+    sys.exit(1 if raw_enabled in ("0", "false", "no", "off") else 0)
+
+# 2. Otherwise enabled when REDIS_URL or REDIS_SENTINEL_HOSTS is non-empty.
+if env.get("REDIS_URL", "").strip() or env.get("REDIS_SENTINEL_HOSTS", "").strip():
+    sys.exit(0)
+
+# 3. Rollback mode (UNITARES_SESSION_MIRROR_APPLY=0) keeps Redis attached.
+mirror_apply = env.get("UNITARES_SESSION_MIRROR_APPLY", "").strip().lower()
+if mirror_apply in ("0", "false", "no", "off"):
+    sys.exit(0)
+
+sys.exit(1)
+' || py_rc=$?
+    return "$py_rc"
 }
 
 _legacy_redis_pending_prune_file() {
@@ -1914,11 +1968,16 @@ _migrate_legacy_redis_state() {
         fi
     fi
 
-    if _redis_is_opted_in; then
+    local opt_rc=0
+    _redis_is_opted_in || opt_rc=$?
+    if [ "$opt_rc" -eq 0 ]; then
         # Operator opted into keeping Redis active; invalidate any prior
         # retired-storage stamp so a future cutover does not skip migration.
         rm -f "$(_legacy_redis_retired_stamp_file)"
         return 0
+    elif [ "$opt_rc" -ne 1 ]; then
+        echo "error: could not determine effective governance-mcp Redis configuration from 'docker compose config --format json'; refusing to skip legacy Redis migration." >&2
+        return 1
     fi
     if ! ps_services=$(_compose --profile redis ps -a --services 2>/dev/null); then
         echo "error: could not query Docker Compose services before legacy Redis migration." >&2

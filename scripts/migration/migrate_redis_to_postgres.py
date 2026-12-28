@@ -14,6 +14,19 @@ are never overwritten, while expired PostgreSQL shadow rows
 - ``identity_anchor:*``        -> ``core.identity_anchors`` (TTL-less orphans skipped)
 - ``unitares:host_cooldown:*`` -> ``core.provider_cooldowns`` (TTL-less orphans skipped)
 
+IMPORTANT — QUIESCE WRITERS BEFORE RUNNING:
+Stop ALL UNITARES server writers (``governance-mcp``, LaunchAgent, or
+``brew services stop unitares-mcp``) BEFORE running this script and keep
+writers stopped until cutover completes (while keeping PostgreSQL and Redis
+running). Running against a live Redis-primary server risks OAuth refresh
+rotations racing the scan — leaving the consumed token in PostgreSQL while its
+replacement lives only in Redis.
+  1. Stop all UNITARES server writers (keep PostgreSQL & Redis running).
+  2. Apply DB migrations and run this script (e.g. with ``--delete-migrated``
+     or two-phase ``--write-migrated-keys-file`` + ``--delete-keys-file``).
+  3. Start the upgraded PostgreSQL-primary server.
+  4. Prune/retire optional Redis (if using two-phase cutover).
+
 Supports both single-shot manual runs (``--delete-migrated``) and two-phase
 copy-then-prune cutover (Phase 1: ``--write-migrated-keys-file PATH`` or
 ``--json`` leaves Redis untouched for rollback safety; rollback if cutover
@@ -1098,7 +1111,19 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Idempotently migrate legacy UNITARES Redis runtime state into PostgreSQL.",
+        description=(
+            "Idempotently migrate legacy UNITARES Redis runtime state into PostgreSQL. "
+            "IMPORTANT: stop all UNITARES server writers (governance-mcp / LaunchAgent / "
+            "brew services stop unitares-mcp) BEFORE running this tool so live OAuth "
+            "refresh rotations or session writes cannot race the scan."
+        ),
+        epilog=(
+            "Manual cutover sequence (writers MUST stay stopped during steps 1-2): "
+            "(1) Stop all UNITARES server writers while keeping PostgreSQL and Redis up; "
+            "(2) Run this script to copy legacy keys into PostgreSQL; "
+            "(3) Start the upgraded PostgreSQL-primary server; "
+            "(4) Prune/retire optional Redis."
+        ),
     )
     parser.add_argument(
         "--redis-url",

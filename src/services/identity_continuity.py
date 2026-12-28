@@ -30,11 +30,20 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
     redis_configured = False
     redis_operational = False
     try:
-        from src.cache import get_redis, is_redis_available, is_redis_enabled
+        from src.cache import get_redis, is_redis_enabled
 
-        redis_configured = bool(is_redis_enabled() and is_redis_available())
+        redis_configured = bool(is_redis_enabled())
         if redis_configured:
-            redis_operational = bool(await get_redis())
+            client = await get_redis()
+            if client is not None:
+                ping = getattr(client, "ping", None)
+                if callable(ping):
+                    res = ping()
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    redis_operational = bool(res)
+                else:
+                    redis_operational = True
     except Exception:
         redis_operational = False
 
@@ -44,6 +53,12 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
     )
     if redis_configured and not redis_operational:
         status["configured_but_unavailable"] = True
+        status["status"] = "warning"
+        caps = status.get("capabilities")
+        if isinstance(caps, dict) and "metadata_cache" in caps:
+            caps["metadata_cache"] = (
+                "in-process (optional redis cache configured but unavailable)"
+            )
         if _pg_primary_sessions_enabled() and _pg_session_shadow_enabled():
             status["note"] = (
                 "PostgreSQL is authoritative for identities, session bindings, onboard pins, "

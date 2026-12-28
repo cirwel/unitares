@@ -237,24 +237,29 @@ tool runs:
 
      **Upgrading an existing Compose deployment:** releases before optional
      Redis stored OAuth tokens, DCR clients, and session bindings in the
-     Compose `redis` service. `./scripts/unitares update` automatically runs
-     a two-phase migration (`scripts/migration/migrate_redis_to_postgres.py`)
-     against any pre-existing `redis` container — copying live keys into
-     PostgreSQL before cutover so rollback leaves Redis intact, then pruning
-     migrated keys and stopping Redis once the upgraded stack is healthy.
-     Operators upgrading manually (`git pull && docker compose up -d`) should
-     either run `scripts/migration/migrate_redis_to_postgres.py --delete-migrated`
-     before stopping Redis, or keep Redis attached during the rolling cutover
-     by setting `REDIS_URL=redis://redis:6379/0` in `.env` and starting with
-     `docker compose --profile redis up -d` (or `COMPOSE_PROFILES=redis`) until
-     legacy OAuth clients and sessions age out.
+     Compose `redis` service. `./scripts/unitares update` automatically
+     quiesces writers and runs a two-phase migration
+     (`scripts/migration/migrate_redis_to_postgres.py`) against any pre-existing
+     `redis` container — copying live keys into PostgreSQL before cutover so
+     rollback leaves Redis intact, then pruning migrated keys and stopping
+     Redis once the upgraded stack is healthy. Operators upgrading manually
+     (`git pull && docker compose up -d`) must **stop `governance-mcp` first**
+     (while keeping PostgreSQL and Redis up, so OAuth refresh rotations cannot
+     race the scan), apply migrations, run
+     `scripts/migration/migrate_redis_to_postgres.py --delete-migrated`, then
+     start the upgraded server and stop Redis — or keep Redis attached during
+     a rolling cutover by setting `REDIS_URL=redis://redis:6379/0` in `.env`
+     and starting with `docker compose --profile redis up -d` (or
+     `COMPOSE_PROFILES=redis`) until legacy OAuth clients and sessions age out.
 
-     **Upgrading an existing native / Homebrew install with Redis:** apply
-     database migrations first, then run:
-     `python3 scripts/migration/migrate_redis_to_postgres.py --redis-url redis://127.0.0.1:6379/0 --database-url "$DB_POSTGRES_URL" --delete-migrated`
-     before stopping Redis (or keep `REDIS_URL=redis://127.0.0.1:6379/0` in
-     `native.env`/`.env` during the rolling cutover until legacy OAuth clients
-     and sessions age out).
+     **Upgrading an existing native / Homebrew install with Redis:** **stop all
+     UNITARES server writers first** (e.g. `brew services stop unitares-mcp` or
+     `launchctl bootout`) while keeping PostgreSQL and Redis up, apply database
+     migrations, run:
+     `python3 scripts/migration/migrate_redis_to_postgres.py --redis-url redis://127.0.0.1:6379/0 --database-url "$DB_POSTGRES_URL" --delete-migrated`,
+     then start the upgraded PostgreSQL-primary server and stop/retire Redis
+     (or keep `REDIS_URL=redis://127.0.0.1:6379/0` in `native.env`/`.env`
+     during a rolling cutover until legacy OAuth clients and sessions age out).
 
    OAuth gates `/mcp` on **every** request by default, which locks out
    local clients that do not speak OAuth. To keep them working, give the

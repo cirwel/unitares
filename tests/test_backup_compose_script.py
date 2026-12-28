@@ -605,6 +605,28 @@ def test_backup_compose_reads_redis_opt_in_from_compose_env_file(tmp_path: Path)
     assert status["status"] == "ok"
     assert status["redis_file"] == ""
 
+    # Round-14 Codex #1: inline `# comment` on REDIS_ENABLED=0 in `.env` must be
+    # stripped cleanly (not treated as truthy non-"0"!), skipping optional Redis.
+    comment_dir = tmp_path / "inline_comment"
+    comment_dir.mkdir()
+    comment_env = comment_dir / ".env"
+    comment_env.write_text(
+        "REDIS_URL=redis://redis:6379/0 # legacy\n"
+        "REDIS_ENABLED=0 # disable optional Redis\n",
+        encoding="utf-8",
+    )
+    ok_comment = _run_backup(
+        comment_dir,
+        {
+            "FAKE_REDIS_RUNNING": "missing",
+            "COMPOSE_ENV_FILE": str(comment_env),
+        },
+    )
+    assert ok_comment.returncode == 0, ok_comment.stderr
+    status_comment = json.loads((comment_dir / "backups" / "last_backup_status.json").read_text())
+    assert status_comment["status"] == "ok"
+    assert status_comment["redis_file"] == ""
+
 
 def test_backup_compose_explicit_redis_enabled_zero_overrides_apply_zero(tmp_path: Path):
     """Opus #2: Explicit REDIS_ENABLED=0 takes precedence over

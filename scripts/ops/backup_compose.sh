@@ -246,14 +246,40 @@ _env_file_setting() {
         fi
     fi
     if [ -n "$env_file" ] && [ -r "$env_file" ]; then
-        local line val
-        line=$(grep -E "^[[:space:]]*${key}=" "$env_file" | tail -n 1 || true)
-        if [ -n "$line" ]; then
-            val="${line#*=}"
-            val="${val%\"}"; val="${val#\"}"
-            val="${val%\'}"; val="${val#\'}"
-            printf '%s' "$val"
-        fi
+        python3 - "$key" "$env_file" <<'PY'
+import re, sys
+
+key, path = sys.argv[1], sys.argv[2]
+pat = re.compile(r"^\s*(?:export\s+)?" + re.escape(key) + r"\s*=(.*)$")
+result = ""
+with open(path, encoding="utf-8", errors="replace") as fh:
+    for raw_line in fh:
+        m = pat.match(raw_line.rstrip("\r\n"))
+        if not m:
+            continue
+        raw = m.group(1).lstrip()
+        if not raw or raw.startswith("#"):
+            result = ""
+            continue
+        if raw[0] in ("'", '"'):
+            quote = raw[0]
+            buf = []
+            i = 1
+            while i < len(raw):
+                ch = raw[i]
+                if quote == '"' and ch == "\\" and i + 1 < len(raw):
+                    buf.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == quote:
+                    break
+                buf.append(ch)
+                i += 1
+            result = "".join(buf)
+        else:
+            result = re.sub(r"\s+#.*$", "", raw).strip()
+sys.stdout.write(result)
+PY
     fi
 }
 

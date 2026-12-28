@@ -1998,6 +1998,23 @@ _REDIS_HELPER_SED = (
 )
 
 
+_DEFAULT_MCP_ENV_CFG = json.dumps(
+    {
+        "services": {
+            "governance-mcp": {
+                "environment": {
+                    "REDIS_ENABLED": "",
+                    "REDIS_URL": "",
+                    "REDIS_SENTINEL_HOSTS": "",
+                    "UNITARES_SESSION_MIRROR_APPLY": "",
+                }
+            }
+        }
+    },
+    separators=(",", ":"),
+)
+
+
 def test_migrate_legacy_redis_state_two_phase_cutover_and_rollback_safety(tmp_path):
     """Two-phase ACID cutover:
     - Phase 1 copies keys WITHOUT --delete-migrated and WITHOUT stopping redis.
@@ -2021,6 +2038,7 @@ _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'postgres-age\\n'; return 0 ;;
         "--profile redis start redis") return 0 ;;
@@ -2083,6 +2101,7 @@ _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{rb_log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         *--revert-pg-keys-file*) cat > "{rb_stdin}"; echo "Legacy PostgreSQL revert (applied): 2/2 row(s) removed"; return 0 ;;
@@ -2153,6 +2172,7 @@ eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         run*migrate_redis_to_postgres.py*) cat "{big_report}"; return 0 ;;
@@ -2219,6 +2239,7 @@ git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{s1_log}"; return 0; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{s1_log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         *--revert-pg-keys-file*) echo "pg unreachable" >&2; return 1 ;;
@@ -2255,6 +2276,7 @@ _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{s2_log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
     esac
@@ -2284,6 +2306,7 @@ git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{s3_log}"; return 0; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{s3_log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         run*migrate_redis_to_postgres.py*) printf 'not-json-output\\n'; return 0 ;;
@@ -2331,6 +2354,7 @@ git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{log}"; return 0; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         run*migrate_redis_to_postgres.py*)
@@ -2394,6 +2418,7 @@ _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         run*migrate_redis_to_postgres.py*)
@@ -2638,6 +2663,7 @@ eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         *--delete-keys-file*) echo "redis transiently unreachable" >&2; return 1 ;;
@@ -2692,6 +2718,7 @@ _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{ok_log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         *--delete-keys-file*) cat > "{ok_pruned}"; echo "Legacy Redis prune (applied): 1/1 key(s) removed from Redis"; return 0 ;;
@@ -2734,6 +2761,7 @@ _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         run*migrate_redis_to_postgres.py*) echo "boom" >&2; return 1 ;;
@@ -2748,25 +2776,49 @@ _migrate_legacy_redis_state
     assert "refusing to orphan existing Redis state" in fail.stderr
     assert "--profile redis stop redis" not in log.read_text()
 
-    # Explicit REDIS_URL or REDIS_SENTINEL_HOSTS (with REDIS_ENABLED unset) -> opted in, skip migration.
-    for env_text in ("REDIS_URL=redis://redis:6379/0\n", "REDIS_SENTINEL_HOSTS=s1:26379,s2:26379\n"):
-        (repo / ".env").write_text(env_text)
-        opt_log = tmp_path / f"compose_optin_{abs(hash(env_text))}.log"
+    # Resolved governance-mcp environment (dict OR list form): REDIS_URL,
+    # REDIS_SENTINEL_HOSTS, or UNITARES_SESSION_MIRROR_APPLY=0 opt in (skip migration).
+    optin_cfgs = [
+        {"services": {"governance-mcp": {"environment": {"REDIS_URL": "redis://redis:6379/0", "REDIS_ENABLED": ""}}}},
+        {"services": {"governance-mcp": {"environment": ["REDIS_SENTINEL_HOSTS=s1:26379,s2:26379", "REDIS_ENABLED="]}}},
+        {"services": {"governance-mcp": {"environment": {"UNITARES_SESSION_MIRROR_APPLY": "0"}}}},
+    ]
+    for idx, cfg in enumerate(optin_cfgs):
+        cfg_json = json.dumps(cfg, separators=(",", ":"))
+        opt_log = tmp_path / f"compose_optin_{idx}.log"
         opt_script = f'''
 export UNITARES_STATE_DIR="{state_dir}"
 eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
-_compose() {{ printf '%s\\n' "$*" >> "{opt_log}"; return 0; }}
-unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_compose() {{
+    printf '%s\\n' "$*" >> "{opt_log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{cfg_json}'; return 0 ;;
+    esac
+    return 0
+}}
 _migrate_legacy_redis_state
 '''
         opt = subprocess.run(["bash", "-c", opt_script], capture_output=True, text=True, timeout=30)
-        assert opt.returncode == 0
-        assert not opt_log.exists()
+        assert opt.returncode == 0, opt.stderr
+        assert opt_log.read_text().splitlines() == ["config --format json"]
 
     # REDIS_URL set PLUS explicit REDIS_ENABLED=0 -> disabled (matches redis_client.py),
     # so migration MUST still run!
-    (repo / ".env").write_text("REDIS_URL=redis://redis:6379/0\nREDIS_ENABLED=0\n")
+    dis_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "0",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
     dis_log = tmp_path / "compose_disabled_override.log"
     dis_script = f'''
 export UNITARES_STATE_DIR="{state_dir}"
@@ -2775,6 +2827,7 @@ _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     printf '%s\\n' "$*" >> "{dis_log}"
     case "$*" in
+        "config --format json") printf '%s\\n' '{dis_cfg}'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         run*migrate_redis_to_postgres.py*)
@@ -2783,7 +2836,6 @@ _compose() {{
     esac
     return 0
 }}
-unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
 _migrate_legacy_redis_state
 _cleanup_legacy_redis_cutover_state
 '''
@@ -2791,6 +2843,61 @@ _cleanup_legacy_redis_cutover_state
     assert dis.returncode == 0, dis.stderr
     assert "1/1 key(s) migrated" in dis.stdout
     assert "migrate_redis_to_postgres.py" in dis_log.read_text()
+
+    # Round-14 Codex #1: `_compose config --format json` failure MUST fail closed
+    # (never silently skipping migration!).
+    err_state_dir = tmp_path / "state_cfg_err"
+    err_script = f'''
+export UNITARES_STATE_DIR="{err_state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "config --format json") echo "compose parse error" >&2; return 1 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+'''
+    err_out = subprocess.run(["bash", "-c", err_script], capture_output=True, text=True, timeout=30)
+    assert err_out.returncode == 1
+    assert "could not determine effective governance-mcp Redis configuration" in err_out.stderr
+
+    # Round-14 Codex #1 live check (when docker compose is available): inline
+    # `# comment` in `.env` (`REDIS_ENABLED=0 # disable optional Redis`) is
+    # resolved by real `docker compose config --format json` to `0`, so
+    # `_redis_is_opted_in` returns 1 (NOT opted in).
+    has_compose = (
+        subprocess.run(["docker", "compose", "version"], capture_output=True).returncode == 0
+    )
+    if has_compose:
+        live_dir = tmp_path / "live_inline_comment"
+        live_dir.mkdir()
+        (live_dir / "docker-compose.yml").write_text(
+            "services:\n"
+            "  governance-mcp:\n"
+            "    image: alpine:latest\n"
+            "    environment:\n"
+            "      REDIS_URL: ${REDIS_URL:-}\n"
+            "      REDIS_ENABLED: ${REDIS_ENABLED:-}\n"
+            "      REDIS_SENTINEL_HOSTS: ${REDIS_SENTINEL_HOSTS:-}\n"
+            "      UNITARES_SESSION_MIRROR_APPLY: ${UNITARES_SESSION_MIRROR_APPLY:-}\n",
+            encoding="utf-8",
+        )
+        (live_dir / ".env").write_text(
+            "REDIS_URL=redis://redis:6379/0\n"
+            "REDIS_ENABLED=0 # disable optional Redis\n",
+            encoding="utf-8",
+        )
+        live_script = f'''
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_SESSION_MIRROR_APPLY
+eval "$(sed -n '/^_compose()/,/^}}/p;{ _REDIS_HELPER_SED }' "{CLI}")"
+_repo_root() {{ echo "{live_dir}"; }}
+_redis_is_opted_in
+echo "OPT_RC=$?"
+'''
+        live_out = subprocess.run(["bash", "-c", live_script], capture_output=True, text=True, timeout=30)
+        assert "OPT_RC=1" in live_out.stdout, live_out.stderr
 
 
 def test_absent_redis_container_guards_unmigrated_storage_and_honors_retired_stamp(tmp_path):
@@ -2834,6 +2941,7 @@ eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
         "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
     esac
@@ -2863,6 +2971,7 @@ eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'postgres-age\\ngovernance-mcp\\n'; return 0 ;;
         "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
     esac
@@ -2890,6 +2999,7 @@ eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{
     case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
         "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
