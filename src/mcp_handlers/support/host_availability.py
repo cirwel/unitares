@@ -99,6 +99,17 @@ _state: dict[str, dict[str, Any]] = {}
 # an in-flight startup load_from_store() cannot resurrect a cooldown that a
 # concurrent clear_async() or newer record_unavailable() already superseded.
 _host_generation: dict[str, int] = {}
+# Monotonic per-host failure epoch bumped when record_unavailable() or
+# record_unavailable_async() begins (before acquiring _write_lock), so
+# single-flight clear coalescers never join a clear started before a queued
+# failure.
+_record_seq: dict[str, int] = {}
+
+
+def record_epoch(host_id: str) -> int:
+    """Return the monotonic failure-observation epoch for ``host_id``."""
+    with _lock:
+        return _record_seq.get(host_id, 0)
 
 
 def _stated_reset(text: str, now: float) -> Optional[float]:
@@ -149,7 +160,7 @@ def classify(text: str, *, now: Optional[float] = None) -> Optional[dict[str, An
 
 def record_unavailable(
     host_id: str, classified: dict[str, Any], *, detail: str = "",
-    now: Optional[float] = None,
+    now: Optional[float] = None, _bump_epoch: bool = True,
 ) -> dict[str, Any]:
     """Start or extend a cooldown for ``host_id``; returns the public view."""
     now = time.time() if now is None else now
@@ -196,6 +207,8 @@ def record_unavailable(
             "recorded_at": recorded_at,
         }
         _host_generation[host_id] = _host_generation.get(host_id, 0) + 1
+        if _bump_epoch:
+            _record_seq[host_id] = _record_seq.get(host_id, 0) + 1
         return _public(host_id, _state[host_id])
 
 
@@ -497,9 +510,13 @@ async def record_unavailable_async(
     ``core.provider_cooldowns`` first (another process or a previous run may
     hold a live window), apply the window rules, then write the result through."""
     now = time.time() if now is None else now
+    with _lock:
+        _record_seq[host_id] = _record_seq.get(host_id, 0) + 1
     async with _write_lock(host_id):
         await _pull_pg(host_id, now)
-        view = record_unavailable(host_id, classified, detail=detail, now=now)
+        view = record_unavailable(
+            host_id, classified, detail=detail, now=now, _bump_epoch=False,
+        )
         await _sync_pg(host_id, now)
     return view
 
@@ -641,5 +658,6 @@ def _reset_for_tests() -> None:
     with _lock:
         _state.clear()
         _host_generation.clear()
+        _record_seq.clear()
     _write_locks.clear()
     _stale_copy_warned.clear()

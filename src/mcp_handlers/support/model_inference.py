@@ -55,7 +55,7 @@ logger = get_logger(__name__)
 
 _HF_COOLDOWN_CLEAR_BUDGET_S = host_availability.REDIS_TIMEOUT_S
 _deferred_cooldown_tasks: set[asyncio.Task] = set()
-_inflight_hf_clears: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Task]" = (
+_inflight_hf_clears: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[asyncio.Task, int]]" = (
     weakref.WeakKeyDictionary()
 )
 
@@ -64,7 +64,8 @@ def _on_hf_clear_done(task: asyncio.Task) -> None:
     _deferred_cooldown_tasks.discard(task)
     try:
         loop = task.get_loop()
-        if _inflight_hf_clears.get(loop) is task:
+        entry = _inflight_hf_clears.get(loop)
+        if entry is not None and entry[0] is task:
             _inflight_hf_clears.pop(loop, None)
     except Exception:
         pass
@@ -80,21 +81,25 @@ async def _clear_hf_cooldown_bounded(
 ) -> bool:
     """Await ``host_availability.clear_async('hf:router')`` up to ``budget_s``.
 
-    Single-flight coalesced per event loop so a PostgreSQL hang cannot build a
-    backlog of redundant clears ahead of a later ``record_unavailable_async``.
-    Matches the pre-PostgreSQL inline budget (1s) without cancelling the
-    underlying clear on slow/hung DB or lock contention: past ``budget_s``,
-    ``clear_async`` continues as a tracked background task so both the
-    in-process ``clear()`` and the once-per-host stale-copy warning still run.
+    Single-flight coalesced per event loop and failure epoch
+    (``host_availability.record_epoch('hf:router')``): redundant clears within
+    the same epoch join the existing clear task so a PostgreSQL hang cannot
+    build an unbounded backlog, while a success observed after a queued
+    ``record_unavailable_async`` sees a newer epoch and queues its own clear
+    behind that failure. Matches the pre-PostgreSQL inline budget (1s) without
+    cancelling the underlying clear on slow/hung DB or lock contention.
     Returns True if the clear finished within ``budget_s``, False if deferred.
     """
     budget = _HF_COOLDOWN_CLEAR_BUDGET_S if budget_s is None else budget_s
     loop = asyncio.get_running_loop()
-    task = _inflight_hf_clears.get(loop)
-    if task is None or task.done():
+    epoch = host_availability.record_epoch("hf:router")
+    entry = _inflight_hf_clears.get(loop)
+    if entry is None or entry[0].done() or entry[1] != epoch:
         task = asyncio.ensure_future(host_availability.clear_async("hf:router"))
-        _inflight_hf_clears[loop] = task
+        _inflight_hf_clears[loop] = (task, epoch)
         task.add_done_callback(_on_hf_clear_done)
+    else:
+        task = entry[0]
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, budget))
         return True

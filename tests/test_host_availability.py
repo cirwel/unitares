@@ -668,6 +668,72 @@ async def test_hf_clear_bounded_defers_and_coalesces_slow_clear(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_hf_clear_after_intervening_failure_does_not_coalesce_with_stale_clear(
+    monkeypatch, pg_db
+):
+    """A success arriving after a queued 429 must queue a fresh clear behind
+    that failure rather than joining a clear that started before the 429."""
+    from src.mcp_handlers.support import model_inference
+
+    first_delete_entered = asyncio.Event()
+    release_first_delete = asyncio.Event()
+    delete_calls = 0
+
+    class _SlowFirstDeleteDB:
+        @asynccontextmanager
+        async def acquire(self, *, timeout=None):
+            yield self
+
+        async def execute(self, sql, *args, timeout=None):
+            nonlocal delete_calls
+            if "DELETE FROM core.provider_cooldowns" in sql:
+                delete_calls += 1
+                if delete_calls == 1:
+                    first_delete_entered.set()
+                    await release_first_delete.wait()
+            return await pg_db.execute(sql, *args, timeout=timeout)
+
+        async def fetchrow(self, sql, *args, timeout=None):
+            return await pg_db.fetchrow(sql, *args, timeout=timeout)
+
+        async def fetch(self, sql, *args, timeout=None):
+            return await pg_db.fetch(sql, *args, timeout=timeout)
+
+    monkeypatch.setattr(ha, "_get_db", lambda: _SlowFirstDeleteDB())
+    monkeypatch.setattr(ha, "_redis_configured", lambda: False)
+
+    # 1. Clear T1 enters _write_lock and blocks inside slow PG delete.
+    t1_done = await model_inference._clear_hf_cooldown_bounded(budget_s=0.02)
+    assert t1_done is False
+    await asyncio.wait_for(first_delete_entered.wait(), timeout=1.0)
+
+    # 2. A 429 arrives and queues record_unavailable_async behind T1.
+    record_task = asyncio.create_task(
+        ha.record_unavailable_async(
+            "hf:router", {"reason": "quota", "stated_reset": None}, detail="429"
+        )
+    )
+    await asyncio.sleep(0)  # Let record_unavailable_async bump epoch & queue on lock
+
+    # 3. A subsequent HF success arrives -> sees newer failure epoch and queues T2 behind 429.
+    t2_done = await model_inference._clear_hf_cooldown_bounded(budget_s=0.02)
+    assert t2_done is False
+
+    # 4. Release T1's DB delete -> T1 -> 429 record -> T2 clear execute in FIFO order.
+    release_first_delete.set()
+    await asyncio.wait_for(record_task, timeout=1.0)
+    # Wait for T2 to finish draining.
+    pending = list(model_inference._deferred_cooldown_tasks)
+    if pending:
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=1.0)
+    await asyncio.sleep(0)
+
+    assert delete_calls == 2
+    assert ha.cooldown("hf:router") is None
+    assert not pg_db.rows
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["unreachable", "raising"])
 async def test_clear_async_warns_when_legacy_redis_delete_fails_even_if_pg_succeeds(
     monkeypatch, caplog, pg_db, mode
