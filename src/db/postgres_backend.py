@@ -776,8 +776,9 @@ class PostgresBackend(
             identity_count = row["identity_count"]
             session_count = row["active_session_count"]
 
-            # Apache AGE is retired as a required extension; keep fields False/None
-            # for backward compatibility without issuing failing Cypher probes.
+            # Apache AGE is retired as a runtime backend; age_available=False
+            # reports retired runtime capability (not whether a legacy `age`
+            # extension still lingers in pg_extension) and avoids failing Cypher probes.
             age_available = False
 
             missing_extensions = await self._missing_required_extensions(conn)

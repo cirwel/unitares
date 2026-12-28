@@ -116,11 +116,18 @@ docker compose exec -T postgres-age sh -c 'psql -U "${POSTGRES_USER:-postgres}" 
 
 If you ran `docker compose down` before updating (removing containers while
 preserving the `postgres-age-data` volume), both `unitares start` and
-`unitares update` refuse to mount the new no-AGE image directly onto the
-existing volume until you either recreate `postgres-age` under your prior
-AGE-enabled image to run migration `089` and drop `age`, or explicitly confirm
-`age` was already dropped with `UNITARES_AGE_VOLUME_VERIFIED=1 unitares update --to <target>`
-(or `UNITARES_AGE_VOLUME_VERIFIED=1 unitares start`).
+`unitares update` refuse to mount the new no-AGE image directly onto an
+unverified existing volume until you either recreate `postgres-age` from your
+prior AGE-enabled release checkout (e.g.
+`git checkout <prior-tag> && docker compose up -d --build --wait postgres-age`,
+or pull the prior immutable image digest) to run migration `089` and drop `age`,
+or explicitly confirm `age` was already dropped with
+`UNITARES_AGE_VOLUME_VERIFIED=1 unitares update --to <target>` (or
+`UNITARES_AGE_VOLUME_VERIFIED=1 unitares start`). Once an install is created
+fresh without AGE or verified AGE-free, `scripts/unitares` writes a local stamp
+under `${UNITARES_STATE_DIR:-~/.unitares}/no-age-verified/` so future
+`docker compose down && unitares start` cycles work without setting
+`UNITARES_AGE_VOLUME_VERIFIED=1` again.
 
 ### Upgrading an existing Homebrew Apache AGE installation
 
