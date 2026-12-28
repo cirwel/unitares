@@ -2632,6 +2632,9 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
         return "no family has passed this diff yet; a waiver replaces the second review, never the first"
     if not authors:
         return f"the PR's author families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE})"
+    if DEPENDABOT_AUTHOR in authors:
+        return ("a Dependabot pull request takes no waiver: no model wrote it, so any two "
+                "families can review it")
     if not set(families) - set(authors):
         return (f"no family outside the authors ({', '.join(sorted(authors))}) has passed this diff; "
                 "a waiver keeps one independent review, never a self-review")
@@ -6020,6 +6023,87 @@ def commit_author_families(base: str, head: str, *, repo: str, body: str) -> set
     return families
 
 
+#: Author token for a pull request Dependabot provably wrote. It is not a model
+#: family, so every reviewing family is independent of it.
+DEPENDABOT_AUTHOR = "dependabot"
+_DEPENDABOT_LOGIN, _DEPENDABOT_ID = "dependabot[bot]", 49699333
+
+
+def _is_dependabot(actor: dict | None) -> bool:
+    return (actor or {}).get("login") == _DEPENDABOT_LOGIN and (actor or {}).get("id") == _DEPENDABOT_ID
+
+
+def _unchanged_content_commit(sha: str, parents: list[str], base: str) -> bool:
+    """A commit an agent may add to a Dependabot branch: it changes nothing a
+    reviewer reads. One parent and the same tree (an empty commit), one parent
+    and only skill attestations added, or GitHub's own clean merge of the base
+    branch. A two-parent commit with one parent's tree is not an empty commit:
+    it can discard everything the base gained."""
+    if len(parents) == 1:
+        same_tree = (git("rev-parse", f"{sha}^{{tree}}").strip()
+                     == git("rev-parse", f"{parents[0]}^{{tree}}").strip())
+        return same_tree or attestation_only_commit(parents[0], sha)
+    return (len(parents) == 2 and _is_ancestor(parents[1], base)
+            and _clean_auto_merge(sha, parents[0], parents[1]))
+
+
+def dependabot_authors(repo: str, pr: int, base: str, head: str,
+                       commit_families: set[str] = frozenset()) -> set[str]:
+    """``{DEPENDABOT_AUTHOR}`` when GitHub's own records show Dependabot wrote
+    this pull request and no model did; otherwise the empty set, which the
+    callers read as unknown authorship.
+
+    Without this a Dependabot bump to a second-family path could never pass:
+    it names no model, and unknown authorship fails closed. Its authorship is
+    not unknown, though. All of these must hold:
+
+    - Dependabot opened the pull request, from a branch of this repository,
+      and neither the description nor any commit names a model.
+    - The commits GitHub lists are exactly the ones between ``base`` and
+      ``head``.
+    - Every commit is either Dependabot's own or changes no reviewed content
+      (`_unchanged_content_commit`), and at least one is Dependabot's own.
+
+    Dependabot's own commit has one parent, Dependabot as author, a signature
+    GitHub verified for its `web-flow` committer, and an entry in the branch's
+    activity log saying Dependabot pushed it. The signature alone is not
+    enough: squash-merging a Dependabot pull request that an agent has pushed
+    to yields a commit with the same author, committer and signature. The
+    activity log names who put a commit on the branch, and an agent cannot
+    push as Dependabot. Anything unreadable counts as "no"."""
+    if commit_families:
+        return set()
+    try:
+        info = gh_json("api", f"repos/{repo}/pulls/{pr}")
+        branch = info.get("head") or {}
+        if (not _is_dependabot(info.get("user")) or (info.get("user") or {}).get("type") != "Bot"
+                or ((branch.get("repo") or {}).get("full_name") or "").lower() != repo.lower()
+                or branch.get("sha") != git("rev-parse", "--verify", f"{head}^{{commit}}").strip()
+                or pr_author_families(info)):
+            return set()
+        local = {row.split()[0]: row.split()[1:]
+                 for row in git("rev-list", "--parents", f"{base}..{head}").splitlines()}
+        listed = {c["sha"]: c for c in api_pages(f"repos/{repo}/pulls/{pr}/commits?per_page=100")}
+        if not local or set(local) != set(listed):
+            return set()
+        ref = urllib.parse.quote(f"refs/heads/{branch['ref']}", safe="/")
+        pushed = {entry.get("after")
+                  for entry in api_pages(f"repos/{repo}/activity?ref={ref}&per_page=100")
+                  if _is_dependabot(entry.get("actor"))}
+        own = 0
+        for sha, parents in local.items():
+            commit = listed[sha]
+            signed = ((commit.get("commit") or {}).get("verification") or {}).get("verified") is True
+            if (len(parents) == 1 and sha in pushed and signed and _is_dependabot(commit.get("author"))
+                    and (commit.get("committer") or {}).get("login") == "web-flow"):
+                own += 1
+            elif not _unchanged_content_commit(sha, parents, base):
+                return set()
+        return {DEPENDABOT_AUTHOR} if own else set()
+    except (SystemExit, Exception):  # noqa: BLE001 - an unreadable proof is no proof
+        return set()
+
+
 def pr_authors_or_unknown(repo: str, pr: int, require_complete: bool = True) -> set[str]:
     """Return verified authors for sensitive checks, or known exclusions for ordinary review."""
     opening = set()
@@ -6037,7 +6121,7 @@ def pr_authors_or_unknown(repo: str, pr: int, require_complete: bool = True) -> 
               file=sys.stderr)
         return set() if require_complete else opening
     if require_complete and not opening:
-        return set()
+        return dependabot_authors(repo, pr, f"origin/{base}", head, commits)
     return opening | commits
 
 
@@ -6096,6 +6180,11 @@ def cmd_sweep(args) -> int:
                 continue
             print(f"[sweep] PR #{n}: commit provenance unavailable; using PR authorship for ordinary review")
             authored_by = opening
+        else:
+            # The listing's author only saves a request per unsigned PR; the
+            # proof reads the pull request itself.
+            if not opening and (p.get("author") or {}).get("login") == _DEPENDABOT_LOGIN:
+                authored_by = authored_by | dependabot_authors(repo, n, f"origin/{base}", head, authored_by)
         key = diff_key(f"origin/{base}", head)
         # The same records CI decides with, so the sweep does not re-review a
         # PR whose review carried across a base merge.
@@ -6119,7 +6208,7 @@ def cmd_sweep(args) -> int:
             if sensitive:
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
-                if not opening:
+                if not opening and DEPENDABOT_AUTHOR not in authored_by:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
                 elif len(independent := independent_families(families, authored_by)) < 2:
@@ -6332,11 +6421,15 @@ def cmd_ci(args) -> int:
                  else ["(changed paths unreadable)"])
     families = passing_families(comments, key, snapshot.records)
     authors = set()
-    if sensitive and (opening := pr_author_families(info)):
+    if sensitive:
+        opening = pr_author_families(info)
         try:
-            authors = opening | commit_author_families(f"origin/{base_ref}", head, repo=repo, body=info.get("body") or "")
+            commits = commit_author_families(f"origin/{base_ref}", head, repo=repo, body=info.get("body") or "")
+            authors = (opening | commits if opening else
+                       dependabot_authors(repo, pr, f"origin/{base_ref}", head, commits))
         except SystemExit:
-            print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
+            if opening:
+                print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
     held = second_family_check(conclusion, desc, sensitive, families, authors)
     if held[0] != conclusion:
         held = apply_waiver(

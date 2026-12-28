@@ -8770,3 +8770,219 @@ def test_a_long_review_keeps_its_verdict_line_with_other_line_endings(real_floor
     assert "(truncated; full text in the local .review-cache)" in body
     assert body.rstrip().endswith("VERDICT: FINDINGS(1)") and len(body) < 65536
     assert rg.record_reviewed(rec, body)
+
+
+# --- a pull request Dependabot provably wrote -----------------------------------
+
+_BOT = {"login": "dependabot[bot]", "id": 49699333, "type": "Bot"}
+_AGENT = {"login": "unitares-agents[bot]", "id": 342195540, "type": "Bot"}
+
+
+class _DependabotPr:
+    """A branch off master whose first commit stands for Dependabot's bump,
+    with GitHub's answers about it. Tests then change one fact at a time."""
+
+    def __init__(self, r: Path, monkeypatch):
+        self.r = r
+        _git(r, "checkout", "-q", "-b", "dependabot/pip/dev-1")
+        (r / "other.txt").write_text("bumped\n")
+        _git(r, "commit", "-q", "-am", "Bump the dev group")
+        self.bump = _git(r, "rev-parse", "HEAD")
+        self.user = dict(_BOT)
+        self.body = "Bumps the dev group.\n"
+        self.head_repo = "o/r"
+        self.facts = {self.bump: {"author": dict(_BOT), "committer": "web-flow", "verified": True}}
+        self.pushed = [(dict(_BOT), self.bump)]
+        self.fail = None
+        monkeypatch.setattr(rg, "gh_json", self._pull)
+        monkeypatch.setattr(rg, "api_pages", self._pages)
+
+    def head(self) -> str:
+        return _git(self.r, "rev-parse", "HEAD")
+
+    def by_agent(self, sha: str | None = None, *, committer="web-flow", verified=True) -> str:
+        sha = sha or self.head()
+        self.facts[sha] = {"author": dict(_AGENT), "committer": committer, "verified": verified}
+        self.pushed.insert(0, (dict(_AGENT), sha))
+        return sha
+
+    def _pull(self, *args):
+        if self.fail == "pull":
+            raise SystemExit("gh failed")
+        return {"user": self.user, "body": self.body, "base": {"ref": "master"},
+                "head": {"ref": "dependabot/pip/dev-1", "sha": self.head(),
+                         "repo": {"full_name": self.head_repo}}}
+
+    def _pages(self, endpoint: str):
+        if self.fail and self.fail in endpoint:
+            raise SystemExit("gh failed")
+        if "/activity?" in endpoint:
+            assert "ref=refs/heads/dependabot/pip/dev-1" in endpoint
+            return [{"actor": actor, "after": after} for actor, after in self.pushed]
+        return [{"sha": sha, "author": f["author"], "committer": {"login": f["committer"]},
+                 "commit": {"verification": {"verified": f["verified"]}}}
+                for sha, f in self.facts.items()]
+
+    def authors(self, commit_families=frozenset()) -> set[str]:
+        return rg.dependabot_authors("o/r", 7, "master", "HEAD", set(commit_families))
+
+
+@pytest.fixture
+def dependabot_pr(carry_repo, monkeypatch):
+    _git(carry_repo, "checkout", "-q", "master")
+    return _DependabotPr(carry_repo, monkeypatch)
+
+
+def test_dependabots_own_signed_pushed_commit_names_it_the_author(dependabot_pr):
+    assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
+    assert rg.reviewer_family(rg.DEPENDABOT_AUTHOR) is None  # never a model family
+
+
+def test_dependabot_authorship_survives_the_three_pushes_an_agent_may_make(dependabot_pr):
+    r = dependabot_pr.r
+    # GitHub's "update branch": a clean merge of the base.
+    _git(r, "checkout", "-q", "master")
+    (r / "f.txt").write_text("ONE on master\ntwo\nthree\nfour\nfive\n")
+    _git(r, "commit", "-q", "-am", "master moves")
+    _git(r, "checkout", "-q", "dependabot/pip/dev-1")
+    _git(r, "merge", "-q", "--no-edit", "master")
+    dependabot_pr.by_agent()
+    assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
+    # An empty commit to start required checks.
+    _git(r, "commit", "-q", "--allow-empty", "-m", "rerun checks")
+    dependabot_pr.by_agent(committer="cirwel", verified=False)
+    assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
+    # A skill attestation re-stamp.
+    _add_skill(r)
+    dependabot_pr.by_agent()
+    assert dependabot_pr.authors() == set()  # the skill itself is content
+    _git(r, "reset", "-q", "--hard", "HEAD~1")
+    del dependabot_pr.facts[dependabot_pr.pushed.pop(0)[1]]
+    assert dependabot_pr.authors() == {rg.DEPENDABOT_AUTHOR}
+
+
+def test_an_agents_content_commit_on_the_branch_leaves_authorship_unknown(dependabot_pr):
+    (dependabot_pr.r / "f.txt").write_text("an agent's fix\n")
+    _git(dependabot_pr.r, "commit", "-q", "-am", "fix the bump")
+    dependabot_pr.by_agent()
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_commit_signed_like_dependabots_but_pushed_by_someone_else_is_not_proof(dependabot_pr):
+    """What squash-merging an edited Dependabot pull request produces: Dependabot
+    as author, web-flow as committer, a verified signature, and an agent's code."""
+    dependabot_pr.pushed = [(dict(_AGENT), dependabot_pr.bump)]
+    assert dependabot_pr.authors() == set()
+    dependabot_pr.pushed = []  # the activity log no longer reaches back that far
+    assert dependabot_pr.authors() == set()
+
+
+@pytest.mark.parametrize("change", [
+    {"author": dict(_AGENT)}, {"author": {"login": "dependabot[bot]", "id": 1}}, {"author": None},
+    {"committer": "cirwel"}, {"verified": False}, {"verified": "true"},
+])
+def test_each_part_of_dependabots_signature_is_required(dependabot_pr, change):
+    dependabot_pr.facts[dependabot_pr.bump].update(change)
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_merge_that_keeps_only_the_branch_side_is_not_an_empty_commit(dependabot_pr):
+    r = dependabot_pr.r
+    _git(r, "checkout", "-q", "master")
+    (r / "f.txt").write_text("a security fix on master\n")
+    _git(r, "commit", "-q", "-am", "master fixes something")
+    _git(r, "checkout", "-q", "dependabot/pip/dev-1")
+    _git(r, "merge", "-q", "-s", "ours", "--no-edit", "master")  # same tree as the bump
+    dependabot_pr.by_agent()
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_merge_of_a_branch_that_is_not_the_base_is_not_a_base_merge(dependabot_pr):
+    r = dependabot_pr.r
+    _git(r, "checkout", "-q", "-b", "side", "master")
+    (r / "f.txt").write_text("side work\n")
+    _git(r, "commit", "-q", "-am", "side work")
+    side = _git(r, "rev-parse", "HEAD")
+    _git(r, "checkout", "-q", "dependabot/pip/dev-1")
+    _git(r, "merge", "-q", "--no-edit", "side")
+    dependabot_pr.by_agent()
+    dependabot_pr.by_agent(side)
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_two_parent_commit_cannot_be_dependabots_own(dependabot_pr):
+    r = dependabot_pr.r
+    _crafted_merge(r, {"other.txt": "chosen freely\n"})
+    crafted = dependabot_pr.head()
+    dependabot_pr.facts[crafted] = dict(dependabot_pr.facts[dependabot_pr.bump])
+    dependabot_pr.pushed.insert(0, (dict(_BOT), crafted))
+    assert dependabot_pr.authors() == set()
+
+
+@pytest.mark.parametrize("field, value", [
+    ("user", {"login": "dependabot[bot]", "id": 49699333, "type": "User"}),
+    ("user", {"login": "dependabot[bot]", "id": 7, "type": "Bot"}),
+    ("user", dict(_AGENT)), ("user", None),
+    ("head_repo", "fork/r"), ("head_repo", None),
+])
+def test_only_dependabot_opening_from_this_repository_counts(dependabot_pr, field, value):
+    setattr(dependabot_pr, field, value)
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_model_named_anywhere_ends_the_dependabot_reading(dependabot_pr):
+    assert dependabot_pr.authors({"anthropic"}) == set()
+    dependabot_pr.body = _signed("gemini-4-carbon-high")
+    assert dependabot_pr.authors() == set()
+
+
+def test_commits_github_does_not_list_or_lists_extra_end_it(dependabot_pr):
+    _git(dependabot_pr.r, "commit", "-q", "--allow-empty", "-m", "not listed")
+    assert dependabot_pr.authors() == set()
+    _git(dependabot_pr.r, "reset", "-q", "--hard", "HEAD~1")
+    dependabot_pr.facts["f" * 40] = dict(dependabot_pr.facts[dependabot_pr.bump])
+    assert dependabot_pr.authors() == set()
+
+
+@pytest.mark.parametrize("fail", ["pull", "/commits", "/activity"])
+def test_anything_github_will_not_answer_is_no_proof(dependabot_pr, fail):
+    dependabot_pr.fail = fail
+    assert dependabot_pr.authors() == set()
+
+
+def test_a_head_other_than_the_pull_requests_is_not_judged(dependabot_pr):
+    assert rg.dependabot_authors("o/r", 7, "master", "master") == set()
+
+
+def test_two_families_pass_a_dependabot_change_and_one_does_not():
+    sensitive, authors = [".github/workflows/ci.yml"], {rg.DEPENDABOT_AUTHOR}
+    assert rg.second_family_check("success", "clean", sensitive, {"openai", "anthropic"}, authors)[0] == "success"
+    held = rg.second_family_check("success", "clean", sensitive, {"anthropic"}, authors)
+    assert held[0] == "action_required" and "authors: dependabot" in held[1]
+    assert "unknown" not in held[1]
+    assert rg.second_family_check("success", "clean", sensitive, {"openai", "anthropic"}, set())[0] == "action_required"
+
+
+def test_a_dependabot_change_takes_no_waiver():
+    refusal = rg.waiver_refusal([".github/workflows/ci.yml"], [".github/workflows/ci.yml"], {"openai"},
+                                3, rg.waiver_policy("{}"), {rg.DEPENDABOT_AUTHOR})
+    assert refusal and "Dependabot" in refusal
+
+
+def test_local_and_ci_author_lookups_use_the_dependabot_proof(dependabot_pr, monkeypatch):
+    monkeypatch.setattr(rg, "git", _fetchless(rg.git))
+    assert rg.pr_authors_or_unknown("o/r", 7) == {rg.DEPENDABOT_AUTHOR}
+    assert rg.pr_authors_or_unknown("o/r", 7, require_complete=False) == set()
+    dependabot_pr.pushed = []
+    assert rg.pr_authors_or_unknown("o/r", 7) == set()
+
+
+def _fetchless(real):
+    """`git fetch origin ...` has no remote in these repositories; the refs it
+    would write are made here instead."""
+    def git(*args, **kwargs):
+        if args and args[0] == "fetch":
+            real("update-ref", "refs/remotes/origin/master", "refs/heads/master")
+            return ""
+        return real(*args, **kwargs)
+    return git
