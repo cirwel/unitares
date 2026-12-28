@@ -104,24 +104,28 @@ Reads a JSON summary. What the fields mean:
 
 Why birth-cohort and not a full snapshot: comparing all keys conflates real dropped writes with expiry-race noise (independent Redis/PG TTL clocks) and never converges to 1.0. The cohort window excludes the mid-flight and freshly-reaped tails. Run it a few times across the soak; look for a stable high ratio, not one reading.
 
-## Phase 1B keep/drop resolution (settled 2026-12-27)
+## Phase 1B keep/drop resolution (2026-12-27 convergence)
 
-**What was measured vs. what was superseded:** The shadow soak in Steps 2–4 and
-a standalone Phase 1B pins-only design review were **not** run to completion;
-the 2026-10-12 hold was superseded directly by the operator's 2026-12-27
-architectural convergence directive (KG `2026-12-28T07:39:22.587940+00:00`) to
-converge all installs onto plain PostgreSQL while keeping Redis as an optional
-opt-in multi-process acceleration/fanout layer:
+**What was measured vs. what changed:** The shadow soak in Steps 2–4 and a
+standalone Phase 1B pins-only design review were **not** run to completion.
+Instead, following the operator's 2026-12-27 request to converge the reference
+deployment onto plain PostgreSQL with Redis optional opt-in (KG
+`2026-12-28T07:39:22.587940+00:00`: *"whats the solution, either i give or they
+give and sounds like i should give because how can i propogate something i dont
+use or not know how sgnostic users come across unitares?"* → *"so redis is
+necessary? and age is redundant and wont be needed? as AX and google, you
+should know how it ought to work best"* → *"proceed all"*), this change retains
+`core.session_bindings` as the durable PostgreSQL session-binding store
+alongside `core.onboard_pins`, `core.identity_anchors`, `core.oauth_state`, and
+`core.provider_cooldowns`, so Redis can be optional without losing non-keyed
+session continuity or binding-time fingerprint checks (`#802`).
 
-- *"whats the solution, either i give or they give and sounds like i should give because how can i propogate something i dont use or not know how sgnostic users come across unitares?"*
-- *"so redis is necessary? and age is redundant and wont be needed? as AX and google, you should know how it ought to work best"*
-- *"proceed all"*
-
-Under that directive, **`core.session_bindings` is retained as the durable
-PostgreSQL session-binding store** alongside `core.onboard_pins`,
-`core.identity_anchors`, `core.oauth_state`, and `core.provider_cooldowns`, so
-Redis can be optional without losing non-keyed session continuity or
-binding-time fingerprint checks (`#802`).
+**Authority and revisit trigger:** Per repository governance (`AGENTS.md`),
+terse delegated go-aheads (*"proceed all"*) carry `agent-advisory` authority
+with explicit revisit triggers, and superseding the 2026-06-28 permanent-Redis
+topology posture remains subject to operator sign-off on the convergence PR.
+**Revisit trigger:** re-evaluate default-on Redis if multi-process shared-cache
+or cross-worker rate-limit/lock scaling becomes the default deployment shape.
 
 ## Step 5 — the read flip (completed)
 

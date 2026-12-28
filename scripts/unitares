@@ -1459,39 +1459,49 @@ _legacy_redis_pending_prune_file() {
 }
 
 _cleanup_legacy_redis_cutover_state() {
-    if [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
-        rm -f "$LEGACY_REDIS_KEYS_FILE"
-    fi
+    # Reset in-memory cutover tracking only; NEVER delete the durable
+    # pending-prune file here (only _revert_legacy_redis_migration after a
+    # confirmed PG revert or _prune_pending_legacy_redis_file after a confirmed
+    # Redis prune may remove it).
     LEGACY_REDIS_KEYS_FILE=""
     LEGACY_REDIS_PENDING_CUTOVER=0
 }
 
 _prune_pending_legacy_redis_file() {
     # Prune keys recorded in a durable pending-prune file from the retired redis
-    # container. Removes the durable file ONLY after pruning succeeds (or if the
-    # redis container no longer exists); fails closed (preserving the file) if
-    # pruning fails.
-    local pending_file="$1" root script key_count=0 prune_out prune_rc=0
+    # container. Removes the durable file ONLY after pruning succeeds (or after
+    # Docker Compose explicitly confirms no redis service exists); fails closed
+    # (preserving the file) on Docker inventory errors or pruning failures.
+    local pending_file="$1" root script ps_services running_services key_count=0 prune_out prune_rc=0
     [ -f "$pending_file" ] || return 0
     root="$(_repo_root)"
     script="$root/scripts/migration/migrate_redis_to_postgres.py"
     [ -f "$script" ] || return 1
 
-    if ! _compose --profile redis ps -a --services 2>/dev/null | grep -qx "redis"; then
+    if ! ps_services=$(_compose --profile redis ps -a --services 2>/dev/null); then
+        echo "error: could not query Docker Compose services while checking pending Redis prune ($pending_file)." >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$ps_services" | grep -qx "redis"; then
         rm -f "$pending_file"
         return 0
     fi
 
-    key_count=$(KEYS_FILE="$pending_file" python3 -c '
-import json, os
-with open(os.environ["KEYS_FILE"], encoding="utf-8") as fh:
+    key_count=$(python3 - "$pending_file" <<'PY' 2>/dev/null || echo 0
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
     data = json.load(fh)
 keys = data.get("processed_redis_keys", []) if isinstance(data, dict) else data
 print(len(keys) if isinstance(keys, list) else 0)
-' 2>/dev/null || echo 0)
+PY
+    )
 
     if [ "$key_count" -gt 0 ]; then
-        if ! _compose --profile redis ps --status running --services 2>/dev/null | grep -qx "redis"; then
+        if ! running_services=$(_compose --profile redis ps --status running --services 2>/dev/null); then
+            echo "error: could not query running Docker Compose services for pending Redis prune ($pending_file)." >&2
+            return 1
+        fi
+        if ! printf '%s\n' "$running_services" | grep -qx "redis"; then
             if ! _compose --profile redis start redis >/dev/null 2>&1; then
                 echo "error: could not start the retired redis container to finish pending key prune ($pending_file)." >&2
                 return 1
@@ -1521,23 +1531,26 @@ _revert_legacy_redis_migration() {
     # keys into PostgreSQL, remove ONLY the rows written during Phase 1
     # (written_pg_keys) before restarting the prior Redis-backed release so a
     # subsequent update retry imports fresh Redis state and never resurrects
-    # tokens revoked during the rollback window.
+    # tokens revoked during the rollback window. Removes the durable cutover
+    # journal ONLY after PG revert succeeds.
     if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" != "1" ]; then
         _cleanup_legacy_redis_cutover_state
         return 0
     fi
 
-    local root script written_count=0 revert_out revert_rc=0
+    local root script journal_file written_count=0 revert_out revert_rc=0
     root="$(_repo_root)"
     script="$root/scripts/migration/migrate_redis_to_postgres.py"
-    if [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ] && [ -s "$LEGACY_REDIS_KEYS_FILE" ]; then
-        written_count=$(KEYS_FILE="$LEGACY_REDIS_KEYS_FILE" python3 -c '
-import json, os
-with open(os.environ["KEYS_FILE"], encoding="utf-8") as fh:
+    journal_file="${LEGACY_REDIS_KEYS_FILE:-}"
+    if [ -n "$journal_file" ] && [ -s "$journal_file" ]; then
+        written_count=$(python3 - "$journal_file" <<'PY' 2>/dev/null || echo 0
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
     data = json.load(fh)
 written = data.get("written_pg_keys", {}) if isinstance(data, dict) else {}
 print(sum(len(v) for v in written.values() if isinstance(v, list)))
-' 2>/dev/null || echo 0)
+PY
+        )
     fi
 
     if [ "$written_count" -gt 0 ] && [ -f "$script" ]; then
@@ -1545,11 +1558,11 @@ print(sum(len(v) for v in written.values() if isinstance(v, list)))
             -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
             governance-mcp python /tmp/migrate_redis_to_postgres.py \
             --revert-pg-keys-file - \
-            < "$LEGACY_REDIS_KEYS_FILE" 2>&1) || revert_rc=$?
+            < "$journal_file" 2>&1) || revert_rc=$?
         if [ "$revert_rc" -ne 0 ]; then
             printf '%s\n' "$revert_out" >&2
-            echo "warning: could not revert Phase-1 PostgreSQL copies before rollback; inspect staged keys at $LEGACY_REDIS_KEYS_FILE." >&2
-            LEGACY_REDIS_PENDING_CUTOVER=0
+            echo "warning: could not revert Phase-1 PostgreSQL copies before rollback; durable cutover journal retained at $journal_file." >&2
+            _cleanup_legacy_redis_cutover_state
             return 1
         fi
         if [ -n "$revert_out" ]; then
@@ -1557,28 +1570,34 @@ print(sum(len(v) for v in written.values() if isinstance(v, list)))
         fi
     fi
 
+    if [ -n "$journal_file" ]; then
+        rm -f "$journal_file"
+    fi
     _cleanup_legacy_redis_cutover_state
     return 0
 }
 
 _migrate_legacy_redis_state() {
-    # Two-phase ACID cutover (Phase 1 — copy-only) for Compose deployments
-    # upgrading from releases where docker-compose.yml hardcoded
+    # Two-phase ACID cutover (Phase 1 — copy-only + durable journal) for Compose
+    # deployments upgrading from releases where docker-compose.yml hardcoded
     # REDIS_URL=redis://redis:6379/0:
     #   0. If a durable pending-redis-prune file exists from a prior cutover
-    #      whose Phase-2 Redis prune failed, prune those pending keys FIRST
-    #      (failing closed without copying into PG if prune still fails).
+    #      (either a failed Phase-2 prune or a crash mid-cutover), prune those
+    #      pending keys FIRST (failing closed without copying into PG if prune
+    #      still fails).
     #   1. If a pre-existing redis container exists and the operator has not
-    #      opted into keeping Redis attached, copy live keys into PostgreSQL
-    #      (preserving live/permanent PG rows and reclaiming expired shadow
-    #      rows via conditional DO UPDATE) WITHOUT deleting from Redis yet.
-    #   2. If 'compose up' fails, _revert_legacy_redis_migration deletes ONLY
-    #      the exact rows written in Phase 1 from PG while leaving Redis intact.
-    #   3. After 'compose up' succeeds, _finalize_legacy_redis_cutover commits
-    #      the staged key list to the durable pending-prune file, prunes ONLY
-    #      those keys from Redis, removes the durable file on success (keeping
-    #      it on failure for the next run), and stops redis.
-    local root script pending_file err_file output summary keys_file rc=0 parse_rc=0
+    #      opted into keeping Redis attached, stream live keys into PostgreSQL
+    #      via a temp file (no env-var size cap), preserving live/permanent PG
+    #      rows and reclaiming expired shadow rows via conditional DO UPDATE,
+    #      WITHOUT deleting from Redis yet.
+    #   2. Persist the durable cutover journal (mode 0600) IMMEDIATELY before
+    #      returning so even a crash mid-'compose up' cannot lose the prune list.
+    #   3. If 'compose up' fails, _revert_legacy_redis_migration deletes ONLY
+    #      written_pg_keys from PG and removes the journal while leaving Redis
+    #      100% intact. After 'compose up' succeeds, _finalize_legacy_redis_cutover
+    #      prunes ONLY processed_redis_keys from Redis, removes the journal on
+    #      success (keeping it on failure), and stops redis.
+    local root script pending_file state_dir ps_services running_services raw_out err_file tmp_journal parse_out summary key_count written_count rc=0 parse_rc=0
     _cleanup_legacy_redis_cutover_state
     root="$(_repo_root)"
     script="$root/scripts/migration/migrate_redis_to_postgres.py"
@@ -1596,12 +1615,20 @@ _migrate_legacy_redis_state() {
     if _redis_is_opted_in; then
         return 0
     fi
-    if ! _compose --profile redis ps -a --services 2>/dev/null | grep -qx "redis"; then
+    if ! ps_services=$(_compose --profile redis ps -a --services 2>/dev/null); then
+        echo "error: could not query Docker Compose services before legacy Redis migration." >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$ps_services" | grep -qx "redis"; then
         return 0
     fi
 
     echo "… Migrating legacy Redis state into PostgreSQL"
-    if ! _compose --profile redis ps --status running --services 2>/dev/null | grep -qx "redis"; then
+    if ! running_services=$(_compose --profile redis ps --status running --services 2>/dev/null); then
+        echo "error: could not query running Docker Compose services before legacy Redis migration." >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$running_services" | grep -qx "redis"; then
         if ! _compose --profile redis start redis >/dev/null 2>&1; then
             echo "error: could not start the legacy redis container to migrate its state into PostgreSQL." >&2
             echo "       Keep Redis attached with REDIS_URL=redis://redis:6379/0 and 'docker compose --profile redis up -d', or inspect 'unitares logs redis'." >&2
@@ -1609,19 +1636,20 @@ _migrate_legacy_redis_state() {
         fi
     fi
 
-    err_file=$(mktemp -t unitares_redis_mig_err_XXXXXX) || return 1
-    output=$(_compose run --rm --no-deps -T \
+    raw_out=$(mktemp -t unitares_redis_mig_out_XXXXXX) || return 1
+    err_file=$(mktemp -t unitares_redis_mig_err_XXXXXX) || { rm -f "$raw_out"; return 1; }
+    _compose run --rm --no-deps -T \
         -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
         governance-mcp python /tmp/migrate_redis_to_postgres.py \
-        --redis-url redis://redis:6379/0 --json 2>"$err_file") || rc=$?
+        --redis-url redis://redis:6379/0 --json >"$raw_out" 2>"$err_file" || rc=$?
     if [ "$rc" -ne 0 ]; then
         if [ -s "$err_file" ]; then
             cat "$err_file" >&2
         fi
-        if [ -n "$output" ]; then
-            printf '%s\n' "$output" >&2
+        if [ -s "$raw_out" ]; then
+            cat "$raw_out" >&2
         fi
-        rm -f "$err_file"
+        rm -f "$raw_out" "$err_file"
         echo "error: legacy Redis-to-PostgreSQL migration failed; refusing to orphan existing Redis state." >&2
         return 1
     fi
@@ -1630,11 +1658,15 @@ _migrate_legacy_redis_state() {
     fi
     rm -f "$err_file"
 
-    keys_file=$(mktemp -t unitares_redis_keys_XXXXXX) || return 1
-    chmod 600 "$keys_file" 2>/dev/null || :
-    summary=$(MIG_OUT="$output" KEYS_OUT="$keys_file" python3 -c '
-import json, os, sys
-raw = os.environ.get("MIG_OUT", "")
+    state_dir="$(dirname "$pending_file")"
+    mkdir -p "$state_dir"
+    chmod 700 "$state_dir" 2>/dev/null || :
+    tmp_journal=$(mktemp "${state_dir}/.pending-redis-prune.XXXXXX") || { rm -f "$raw_out"; return 1; }
+    chmod 600 "$tmp_journal" 2>/dev/null || :
+    parse_out=$(python3 - "$raw_out" "$tmp_journal" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    raw = fh.read()
 start = raw.find("{")
 end = raw.rfind("}")
 if start == -1 or end == -1 or end < start:
@@ -1651,24 +1683,36 @@ if written is None:
 if not isinstance(written, dict):
     sys.stderr.write("error: migration JSON report has invalid written_pg_keys\n")
     sys.exit(1)
-with open(os.environ["KEYS_OUT"], "w", encoding="utf-8") as fh:
-    json.dump({"processed_redis_keys": keys, "written_pg_keys": written}, fh)
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump({"processed_redis_keys": keys, "written_pg_keys": written}, fh, separators=(",", ":"))
 total_mig = int(data.get("total_migrated", 0))
 total_scan = int(data.get("total_scanned", 0))
-print(
-    f"Legacy Redis -> PostgreSQL (staged copy): {total_mig}/{total_scan} key(s) migrated, "
-    f"{len(keys)} key(s) staged for post-cutover prune"
-)
-') || parse_rc=$?
+written_count = sum(len(v) for v in written.values() if isinstance(v, list))
+print(f"{len(keys)}|{written_count}|Legacy Redis -> PostgreSQL (staged copy): {total_mig}/{total_scan} key(s) migrated, {len(keys)} key(s) staged for post-cutover prune")
+PY
+    ) || parse_rc=$?
+    rm -f "$raw_out"
     if [ "$parse_rc" -ne 0 ]; then
-        rm -f "$keys_file"
+        rm -f "$tmp_journal"
         echo "error: legacy Redis-to-PostgreSQL migration returned an unreadable report; refusing to orphan existing Redis state." >&2
         return 1
     fi
+
+    key_count="${parse_out%%|*}"
+    parse_out="${parse_out#*|}"
+    written_count="${parse_out%%|*}"
+    summary="${parse_out#*|}"
     if [ -n "$summary" ]; then
         printf '  %s\n' "$summary"
     fi
-    LEGACY_REDIS_KEYS_FILE="$keys_file"
+    if [ "${key_count:-0}" -gt 0 ] || [ "${written_count:-0}" -gt 0 ]; then
+        mv "$tmp_journal" "$pending_file"
+        chmod 600 "$pending_file" 2>/dev/null || :
+        LEGACY_REDIS_KEYS_FILE="$pending_file"
+    else
+        rm -f "$tmp_journal"
+        LEGACY_REDIS_KEYS_FILE=""
+    fi
     LEGACY_REDIS_PENDING_CUTOVER=1
     return 0
 }
@@ -1676,35 +1720,18 @@ print(
 _finalize_legacy_redis_cutover() {
     # Two-phase cutover (Phase 2 — durable prune + stop): called ONLY after
     # 'docker compose up -d --build --wait' succeeds (past every rollback
-    # point). Persists the staged key list to the durable pending-prune file
-    # before pruning so that if Redis pruning fails, the next 'unitares update'
-    # finishes pruning those keys BEFORE any copy into PostgreSQL.
+    # point). The durable pending-prune file is already persisted on disk from
+    # Phase 1; prune ONLY those keys from Redis, removing the file only on
+    # success (retaining it on failure for the next update), then stop redis.
     if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" != "1" ]; then
         _cleanup_legacy_redis_cutover_state
         return 0
     fi
 
-    local pending_file state_dir key_count=0
-    pending_file="$(_legacy_redis_pending_prune_file)"
-    state_dir="$(dirname "$pending_file")"
+    local pending_file="${LEGACY_REDIS_KEYS_FILE:-}"
+    _cleanup_legacy_redis_cutover_state
 
-    if [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ] && [ -s "$LEGACY_REDIS_KEYS_FILE" ]; then
-        key_count=$(KEYS_FILE="$LEGACY_REDIS_KEYS_FILE" python3 -c '
-import json, os
-with open(os.environ["KEYS_FILE"], encoding="utf-8") as fh:
-    data = json.load(fh)
-keys = data.get("processed_redis_keys", []) if isinstance(data, dict) else data
-print(len(keys) if isinstance(keys, list) else 0)
-' 2>/dev/null || echo 0)
-    fi
-
-    if [ "$key_count" -gt 0 ]; then
-        mkdir -p "$state_dir"
-        chmod 700 "$state_dir" 2>/dev/null || :
-        mv "$LEGACY_REDIS_KEYS_FILE" "$pending_file"
-        chmod 600 "$pending_file" 2>/dev/null || :
-        LEGACY_REDIS_KEYS_FILE=""
-        LEGACY_REDIS_PENDING_CUTOVER=0
+    if [ -n "$pending_file" ] && [ -f "$pending_file" ]; then
         if ! _prune_pending_legacy_redis_file "$pending_file"; then
             echo "warning: could not prune migrated keys from retired redis container; durable pending-prune list retained at $pending_file and will be retried before any future migration." >&2
             return 0
@@ -1713,7 +1740,6 @@ print(len(keys) if isinstance(keys, list) else 0)
     fi
 
     _compose --profile redis stop redis >/dev/null 2>&1 || :
-    _cleanup_legacy_redis_cutover_state
     return 0
 }
 

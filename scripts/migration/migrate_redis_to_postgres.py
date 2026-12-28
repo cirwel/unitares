@@ -294,7 +294,7 @@ def _write_keys_file(
         }
     else:
         payload = list(keys)
-    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
 def _load_keys_file(path: str) -> list[str]:
@@ -822,7 +822,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 "tables": {name: {"requested": 0, "reverted": 0} for name in _PG_REVERT_TABLES},
             }
             if args.json:
-                print(json.dumps(result, indent=2))
+                print(json.dumps(result, separators=(",", ":")))
             else:
                 print("Legacy PostgreSQL revert: 0/0 row(s) removed")
             return 0
@@ -842,7 +842,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         finally:
             await pg_conn.close()
         if args.json:
-            print(json.dumps(result, indent=2))
+            print(json.dumps(result, separators=(",", ":")))
         else:
             mode = "dry-run" if args.dry_run else "applied"
             print(
@@ -860,7 +860,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         if not keys:
             prune_result = {"requested": 0, "deleted_from_redis": 0}
             if args.json:
-                print(json.dumps(prune_result, indent=2))
+                print(json.dumps(prune_result, separators=(",", ":")))
             else:
                 print("Legacy Redis prune: 0/0 key(s) removed from Redis")
             return 0
@@ -871,7 +871,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         finally:
             await redis_client.aclose()
         if args.json:
-            print(json.dumps(prune_result, indent=2))
+            print(json.dumps(prune_result, separators=(",", ":")))
         else:
             mode = "dry-run" if args.dry_run else "applied"
             print(
@@ -936,7 +936,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         )
 
     if args.json:
-        print(json.dumps(report.to_dict(), indent=2))
+        print(json.dumps(report.to_dict(), separators=(",", ":")))
     else:
         verb = "would migrate" if report.dry_run else "migrated"
         parts = [

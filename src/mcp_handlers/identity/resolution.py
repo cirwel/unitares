@@ -1975,6 +1975,99 @@ async def resolve_session_identity(
                         except Exception as e:
                             logger.info(f"Redis session lookup failed: {e}")
 
+                elif not session_key.startswith("oauth:"):
+                    # Clean PG miss with Redis disabled: consult pure in-memory
+                    # fallback (populated only when a prior primary PG write
+                    # timed out/errored in this process), enforcing all #802
+                    # fingerprint and token-mismatch guards verbatim.
+                    try:
+                        from src.cache.session_cache import get_in_memory_fallback
+                        mem_cached = get_in_memory_fallback(session_key)
+                    except Exception:
+                        mem_cached = None
+                    if mem_cached and mem_cached.get("agent_id"):
+                        agent_uuid, agent_id = await _decode_stored_identity(
+                            mem_cached["agent_id"], mem_cached.get("display_agent_id")
+                        )
+                        _sub_reject = await _substrate_http_reject(
+                            agent_uuid, source="path1_prefix_session"
+                        )
+                        if _sub_reject is not None:
+                            return _sub_reject
+
+                        if token_agent_uuid and token_agent_uuid != agent_uuid:
+                            logger.warning(
+                                "[PATH1_TOKEN_MISMATCH] fallback_uuid=%s... "
+                                "token_uuid=%s... — "
+                                "cache hijacked, deferring to token rebind",
+                                agent_uuid[:8],
+                                token_agent_uuid[:8],
+                            )
+                            try:
+                                from .handlers import _broadcaster
+                                _b = _broadcaster()
+                                if _b is not None:
+                                    await _b.broadcast_event(
+                                        event_type="identity_hijack_suspected",
+                                        agent_id=agent_uuid,
+                                        payload={
+                                            "path": "path1_token_mismatch",
+                                            "source": "path1_token_mismatch",
+                                            "cached_uuid_prefix": agent_uuid[:8],
+                                            "token_uuid_prefix": token_agent_uuid[:8],
+                                        },
+                                    )
+                            except Exception as _be:
+                                logger.warning(
+                                    f"[PATH1_TOKEN_MISMATCH] broadcast failed: {_be}"
+                                )
+                            resume = False
+                            resume_rejected_reason = "token_mismatch"
+
+                        if resume and await _fingerprint_hijack_check(
+                            session_key, mem_cached.get("bind_ip_ua"), agent_uuid,
+                        ):
+                            resume = False
+                            resume_rejected_reason = "fingerprint_mismatch"
+
+                        if resume:
+                            persisted = await _agent_exists_in_postgres(agent_uuid)
+                            label = await _get_agent_label(agent_uuid) if persisted else None
+                            if not label:
+                                label = mem_cached.get("label")
+                            agent_status = await _get_agent_status(agent_uuid) if persisted else None
+                            is_archived = agent_status == "archived"
+                            traj_result = await _soft_verify_trajectory(
+                                agent_uuid, trajectory_signature, "memory_fallback"
+                            )
+                            # Best-effort self-heal into PG core.session_bindings.
+                            try:
+                                await asyncio.wait_for(
+                                    _shadow_mirror_session_binding(
+                                        session_key,
+                                        agent_uuid,
+                                        display_agent_id=mem_cached.get("display_agent_id"),
+                                        spawn_reason=mem_cached.get("spawn_reason"),
+                                        bind_ip_ua=mem_cached.get("bind_ip_ua"),
+                                        trajectory_required=bool(mem_cached.get("trajectory_required", False)),
+                                        mint_guard=True,
+                                    ),
+                                    timeout=_PG_READ_TIMEOUT,
+                                )
+                            except Exception:
+                                pass
+                            return _resumed_identity_result(
+                                agent_id=agent_id,
+                                agent_uuid=agent_uuid,
+                                label=label,
+                                persisted=persisted,
+                                is_archived=is_archived,
+                                agent_status=agent_status,
+                                source="memory_fallback",
+                                traj_result=traj_result,
+                                session_key=session_key,
+                            )
+
                 # S21-a fail-closed when both PG and transitional Redis miss
                 # (unless a hijack guard rejected the resume above, which the
                 # #1319 gate handles below, or a continuity_token defers to 2.8).

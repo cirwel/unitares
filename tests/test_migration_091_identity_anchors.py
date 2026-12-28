@@ -961,6 +961,119 @@ async def test_pg_primary_write_failure_logs_warning_and_honors_nx_fail_closed(m
 
 
 @pytest.mark.asyncio
+async def test_pg_write_timeout_preserves_in_memory_fallback_and_honors_unbind_and_802(monkeypatch, caplog):
+    """Claude #3: With REDIS_ENABLED=0, a non-blocked primary PG write timeout
+    logs WARNING AND populates SessionCache's in-memory fallback so the caller's
+    next call resolves cleanly (zero Redis calls), while enforcing #802
+    fingerprint checks and clearing cleanly on unbind()."""
+    import asyncio
+    import logging
+    from src.cache.session_cache import _fallback_cache, get_session_cache
+    from src.mcp_handlers.context import SessionSignals, reset_session_signals, set_session_signals
+    from src.mcp_handlers.identity import persistence, resolution
+    from src.mcp_handlers.identity.shared import _session_identities
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "strict")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.delenv("UNITARES_NX_FAIL_CLOSED", raising=False)
+
+    sk = f"agent-{uuid.uuid4().hex[:12]}"
+    agent_uuid = str(uuid.uuid4())
+    _session_identities.pop(sk, None)
+    _fallback_cache.pop(sk, None)
+
+    async def _slow_upsert(*_a, **_kw):
+        await asyncio.sleep(5)
+        return "inserted"
+
+    slow_db = MagicMock()
+    slow_db.upsert_session_binding = AsyncMock(side_effect=_slow_upsert)
+    orig_timeout = persistence._PG_WRITE_TIMEOUT
+    tok_bind = set_session_signals(SessionSignals(ip_ua_fingerprint="127.0.0.1:fp_good", user_agent="test/1", transport="mcp"))
+    try:
+        persistence._PG_WRITE_TIMEOUT = 0.05
+        with caplog.at_level(logging.WARNING, logger="src.mcp_handlers.identity.persistence"), \
+             patch.object(persistence, "get_db", return_value=slow_db):
+            await persistence._cache_session(
+                sk,
+                agent_uuid,
+                display_agent_id="FallbackAgent",
+                mint_guard=False,
+            )
+    finally:
+        reset_session_signals(tok_bind)
+        persistence._PG_WRITE_TIMEOUT = orig_timeout
+
+    assert any("PG session-binding write timed out" in rec.message for rec in caplog.records)
+    assert get_session_cache().get_in_memory_fallback(sk) is not None
+
+    # Next call: PG is reachable again and returns clean miss -> resolves from in-memory fallback!
+    miss_db = MagicMock()
+    miss_db.init = AsyncMock(return_value=None)
+    miss_db.get_session_binding = AsyncMock(return_value=None)
+    miss_db.get_session = AsyncMock(return_value=None)
+    miss_db.get_substrate_claim = AsyncMock(return_value=None)
+    miss_db.get_identity = AsyncMock(return_value=SimpleNamespace(identity_id=1, status="active", metadata={"agent_id": "FallbackAgent"}))
+    miss_db.get_agent_label = AsyncMock(return_value="FallbackLabel")
+    miss_db.upsert_session_binding = AsyncMock(return_value="inserted")
+    miss_db.delete_session_binding = AsyncMock(return_value=False)
+
+    redis_forbid = AsyncMock(side_effect=AssertionError("Redis must not be called when REDIS_ENABLED=0"))
+
+    tok_ok = set_session_signals(SessionSignals(ip_ua_fingerprint="127.0.0.1:fp_good", user_agent="test/1", transport="mcp"))
+    try:
+        with patch.object(resolution, "get_db", return_value=miss_db), \
+             patch.object(persistence, "get_db", return_value=miss_db), \
+             patch("src.db.get_db", return_value=miss_db), \
+             patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)), \
+             patch("src.cache.redis_client.get_redis", redis_forbid):
+            res = await resolution.resolve_session_identity(sk, resume=True)
+    finally:
+        reset_session_signals(tok_ok)
+
+    assert res["agent_uuid"] == agent_uuid
+    assert res["source"] == "memory_fallback"
+    assert res["created"] is False
+
+    # #802 strict fingerprint mismatch MUST reject fallback resume!
+    tok_bad = set_session_signals(SessionSignals(ip_ua_fingerprint="10.0.0.9:fp_attacker", user_agent="evil/1", transport="mcp"))
+    try:
+        with patch.object(resolution, "get_db", return_value=miss_db), \
+             patch.object(persistence, "get_db", return_value=miss_db), \
+             patch("src.db.get_db", return_value=miss_db), \
+             patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)):
+            rejected = await resolution.resolve_session_identity(sk, resume=True)
+    finally:
+        reset_session_signals(tok_bad)
+
+    assert rejected.get("resume_failed") is True
+    assert rejected.get("error") == "resume_rejected_hijack_guard"
+    assert rejected.get("reason") == "fingerprint_mismatch"
+
+    # unbind() clears in-memory fallback -> next call returns session_resolve_miss.
+    with patch("src.db.get_db", return_value=miss_db):
+        assert await get_session_cache().unbind(sk) is True
+    assert get_session_cache().get_in_memory_fallback(sk) is None
+
+    tok_after = set_session_signals(SessionSignals(ip_ua_fingerprint="127.0.0.1:fp_good", user_agent="test/1", transport="mcp"))
+    try:
+        with patch.object(resolution, "get_db", return_value=miss_db), \
+             patch.object(persistence, "get_db", return_value=miss_db), \
+             patch("src.db.get_db", return_value=miss_db), \
+             patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)):
+            after = await resolution.resolve_session_identity(sk, resume=True)
+    finally:
+        reset_session_signals(tok_after)
+
+    assert after.get("resume_failed") is True
+    assert after.get("error") == "session_resolve_miss"
+    _session_identities.pop(sk, None)
+    _fallback_cache.pop(sk, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("redis_enabled", ["0", "1"])
 async def test_forget_unpersisted_identity_deletes_pg_binding(monkeypatch, redis_enabled):
     """Finding #5: _forget_unpersisted_identity must delete declined lazy

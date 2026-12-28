@@ -2028,7 +2028,8 @@ _compose() {{
 unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
 _migrate_legacy_redis_state
 echo "AFTER_PHASE1_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
-echo "AFTER_PHASE1_FILE_EXISTS=$([ -f "$LEGACY_REDIS_KEYS_FILE" ] && echo yes || echo no)"
+echo "AFTER_PHASE1_FILE=$LEGACY_REDIS_KEYS_FILE"
+echo "AFTER_PHASE1_DURABLE_EXISTS=$([ -f "{state_dir}/pending-redis-prune-unitares_test.json" ] && echo yes || echo no)"
 if grep -q "stop redis\\|--delete-migrated\\|--delete-keys-file" "{log}"; then
     echo "PHASE1_PREMATURE_MUTATION" >&2
     exit 99
@@ -2040,7 +2041,7 @@ echo "AFTER_PHASE2_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
     assert out.returncode == 0, out.stderr
     assert "2/2 key(s) migrated, 2 key(s) staged for post-cutover prune" in out.stdout
     assert "AFTER_PHASE1_PENDING=1" in out.stdout
-    assert "AFTER_PHASE1_FILE_EXISTS=yes" in out.stdout
+    assert "AFTER_PHASE1_DURABLE_EXISTS=yes" in out.stdout
     assert "AFTER_PHASE2_PENDING=0" in out.stdout
     calls = log.read_text().splitlines()
     assert "--profile redis start redis" in calls
@@ -2057,9 +2058,10 @@ echo "AFTER_PHASE2_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
     assert captured["processed_redis_keys"] == ["unitares:oauth:rt:1", "session:s1"]
     assert not (state_dir / "pending-redis-prune-unitares_test.json").exists()
 
-    # Case 2: Rollback path (Phase 1 succeeds, then 'compose up' fails ->
-    # _revert_legacy_redis_migration reverts ONLY written_pg_keys in PG,
-    # Redis keys are untouched, redis is NOT stopped, and no durable pending-prune file is written).
+    # Case 2: Rollback path (Phase 1 writes durable journal BEFORE compose up;
+    # if 'compose up' fails -> _revert_legacy_redis_migration reverts ONLY
+    # written_pg_keys in PG and removes the durable journal, while Redis keys
+    # stay untouched and redis is NOT stopped).
     rb_log = tmp_path / "compose_rb.log"
     rb_stdin = tmp_path / "reverted_pg.json"
     rb_script = f'''
@@ -2081,11 +2083,13 @@ _compose() {{
 unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
 _migrate_legacy_redis_state
 staged="$LEGACY_REDIS_KEYS_FILE"
+echo "DURABLE_BEFORE_UP=$([ -f "{state_dir}/pending-redis-prune-unitares_test.json" ] && echo yes || echo no)"
 _revert_legacy_redis_migration
 echo "STAGED_CLEANED=$([ -e "$staged" ] && echo no || echo yes)"
 '''
     rb = subprocess.run(["bash", "-c", rb_script], capture_output=True, text=True, timeout=30)
     assert rb.returncode == 0, rb.stderr
+    assert "DURABLE_BEFORE_UP=yes" in rb.stdout
     assert "STAGED_CLEANED=yes" in rb.stdout
     rb_text = rb_log.read_text()
     assert "--revert-pg-keys-file -" in rb_text
@@ -2094,6 +2098,82 @@ echo "STAGED_CLEANED=$([ -e "$staged" ] && echo no || echo yes)"
     assert "--profile redis stop redis" not in rb_text
     assert json.loads(rb_stdin.read_text())["written_pg_keys"]["oauth_state"] == ["rt:keep"]
     assert not (state_dir / "pending-redis-prune-unitares_test.json").exists()
+
+
+def test_migrate_legacy_redis_streams_large_report_and_checks_compose_ps_rc(tmp_path):
+    """Claude #1 + Codex #2:
+    - A >200 KiB JSON report (2,500 keys) must stream cleanly through a file
+      without hitting Linux's 128 KiB MAX_ARG_STRLEN env-var limit.
+    - A failing 'docker compose ps -a --services' during pending prune MUST fail
+      closed and retain the durable pending-prune file instead of deleting it."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_big\n")
+
+    big_keys = [f"session:agent-{i:06d}-{'x' * 48}" for i in range(2500)]
+    big_pg = [k[len("session:"):] for k in big_keys]
+    big_report = tmp_path / "big_report.json"
+    big_payload = json.dumps(
+        {
+            "total_scanned": len(big_keys),
+            "total_migrated": len(big_keys),
+            "processed_redis_keys": big_keys,
+            "written_pg_keys": {
+                "oauth_state": [],
+                "session_bindings": big_pg,
+                "onboard_pins": [],
+                "identity_anchors": [],
+            },
+        },
+        separators=(",", ":"),
+    )
+    assert len(big_payload) > 200_000
+    big_report.write_text(big_payload + "\n", encoding="utf-8")
+
+    pending_file = state_dir / "pending-redis-prune-unitares_big.json"
+    big_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        run*migrate_redis_to_postgres.py*) cat "{big_report}"; return 0 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_migrate_legacy_redis_state
+'''
+    out = subprocess.run(["bash", "-c", big_script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "2500/2500 key(s) migrated, 2500 key(s) staged" in out.stdout
+    assert pending_file.is_file()
+    persisted = json.loads(pending_file.read_text())
+    assert len(persisted["processed_redis_keys"]) == 2500
+    assert len(persisted["written_pg_keys"]["session_bindings"]) == 2500
+
+    # Codex #2: failing `compose ps -a --services` MUST NOT delete pending_file!
+    ps_fail_script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    case "$*" in
+        "--profile redis ps -a --services") echo "Cannot connect to Docker daemon" >&2; return 1 ;;
+    esac
+    return 0
+}}
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+_prune_pending_legacy_redis_file "{pending_file}"
+'''
+    ps_fail = subprocess.run(["bash", "-c", ps_fail_script], capture_output=True, text=True, timeout=30)
+    assert ps_fail.returncode == 1
+    assert "could not query Docker Compose services" in ps_fail.stderr
+    assert pending_file.is_file(), "transient compose ps error MUST NOT delete durable pending-prune file"
 
 
 def test_failed_phase2_prune_persists_durable_file_and_next_update_prunes_first(tmp_path):

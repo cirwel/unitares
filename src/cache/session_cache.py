@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 
 from .redis_client import get_redis
@@ -115,6 +115,15 @@ def _prune_fallback_cache() -> None:
     now = datetime.now(timezone.utc)
     stale = []
     for sid, data in _fallback_cache.items():
+        expires_at = data.get("expires_at")
+        if expires_at:
+            try:
+                if datetime.fromisoformat(expires_at) <= now:
+                    stale.append(sid)
+                continue
+            except (ValueError, TypeError):
+                stale.append(sid)
+                continue
         bound_at = data.get("bound_at")
         if bound_at:
             try:
@@ -129,6 +138,75 @@ def _prune_fallback_cache() -> None:
         del _fallback_cache[sid]
     if stale:
         logger.debug(f"Pruned {len(stale)} stale sessions from fallback cache")
+
+
+def bind_in_memory_fallback(
+    session_id: str,
+    agent_id: str,
+    *,
+    display_agent_id: Optional[str] = None,
+    label: Optional[str] = None,
+    spawn_reason: Optional[str] = None,
+    bind_ip_ua: Optional[str] = None,
+    trajectory_required: bool = False,
+    ttl: Optional[int] = None,
+) -> None:
+    """Pure in-memory fallback bind (zero Redis/PG I/O) for transient PG write failures."""
+    _prune_fallback_cache()
+    now = datetime.now(timezone.utc)
+    if ttl is None:
+        try:
+            from config.governance_config import GovernanceConfig
+            ttl = int(GovernanceConfig.SESSION_TTL_SECONDS)
+        except Exception:
+            ttl = _FALLBACK_MAX_AGE_SECONDS
+    existing = _fallback_cache.get(session_id)
+    bind_count = (existing.get("bind_count", 0) + 1) if isinstance(existing, dict) else 1
+    data: Dict[str, Any] = {
+        "agent_id": agent_id,
+        "bound_at": now.isoformat(),
+        "expires_at": (now + timedelta(seconds=max(1, int(ttl)))).isoformat(),
+        "api_key_hash": "",
+        "bind_count": bind_count,
+    }
+    if display_agent_id:
+        data["display_agent_id"] = display_agent_id
+    if label:
+        data["label"] = label
+    if spawn_reason:
+        data["spawn_reason"] = spawn_reason
+    if bind_ip_ua:
+        data["bind_ip_ua"] = bind_ip_ua
+    if trajectory_required:
+        data["trajectory_required"] = True
+    _fallback_cache[session_id] = data
+
+
+def get_in_memory_fallback(session_id: str) -> Optional[Dict[str, Any]]:
+    """Pure in-memory fallback lookup (zero Redis/PG I/O), enforcing TTL."""
+    cached = _fallback_cache.get(session_id)
+    if not isinstance(cached, dict) or not cached.get("agent_id"):
+        return None
+    now = datetime.now(timezone.utc)
+    expires_at = cached.get("expires_at")
+    if expires_at:
+        try:
+            if datetime.fromisoformat(expires_at) <= now:
+                _fallback_cache.pop(session_id, None)
+                return None
+        except (ValueError, TypeError):
+            _fallback_cache.pop(session_id, None)
+            return None
+    elif cached.get("bound_at"):
+        try:
+            age = (now - datetime.fromisoformat(cached["bound_at"])).total_seconds()
+            if age > _FALLBACK_MAX_AGE_SECONDS:
+                _fallback_cache.pop(session_id, None)
+                return None
+        except (ValueError, TypeError):
+            _fallback_cache.pop(session_id, None)
+            return None
+    return dict(cached)
 
 
 class SessionCache:
@@ -194,6 +272,34 @@ class SessionCache:
         _fallback_cache[session_id] = data
         logger.debug("Session bound in memory")
         return True
+
+    def bind_in_memory_fallback(
+        self,
+        session_id: str,
+        agent_id: str,
+        *,
+        display_agent_id: Optional[str] = None,
+        label: Optional[str] = None,
+        spawn_reason: Optional[str] = None,
+        bind_ip_ua: Optional[str] = None,
+        trajectory_required: bool = False,
+        ttl: Optional[int] = None,
+    ) -> None:
+        """Pure in-memory fallback bind (zero Redis/PG I/O) for transient PG write failures."""
+        bind_in_memory_fallback(
+            session_id,
+            agent_id,
+            display_agent_id=display_agent_id,
+            label=label,
+            spawn_reason=spawn_reason,
+            bind_ip_ua=bind_ip_ua,
+            trajectory_required=trajectory_required,
+            ttl=ttl,
+        )
+
+    def get_in_memory_fallback(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Pure in-memory fallback lookup (zero Redis/PG I/O), enforcing TTL."""
+        return get_in_memory_fallback(session_id)
 
     async def get(self, session_id: str) -> Optional[Dict[str, Any]]:
         """

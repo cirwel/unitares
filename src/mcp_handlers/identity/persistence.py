@@ -294,6 +294,24 @@ async def _cache_session(
             pass
         return
 
+    # When Redis is disabled and a primary PG binding write fails or times out
+    # (non-blocked), preserve the binding in SessionCache's in-memory fallback
+    # so the caller's next call survives the transient PG blip (never OAuth).
+    if pg_outcome == "error" and not _redis_enabled() and not session_key.startswith("oauth:"):
+        try:
+            from src.cache.session_cache import bind_in_memory_fallback
+            bind_in_memory_fallback(
+                session_key,
+                agent_uuid,
+                display_agent_id=display_agent_id,
+                label=label,
+                spawn_reason=spawn_reason,
+                bind_ip_ua=bind_ip_ua,
+                trajectory_required=trajectory_required,
+            )
+        except Exception as _fb_err:
+            logger.debug(f"In-memory session fallback bind skipped: {_fb_err}")
+
     # Optional Redis acceleration cache write — skipped completely (zero Redis
     # calls) when Redis is not configured/enabled.
     if _redis_enabled():
