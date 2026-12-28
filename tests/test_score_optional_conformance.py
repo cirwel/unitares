@@ -292,8 +292,8 @@ async def test_core_workflows_stay_operational_without_assessor(
 
 
 @pytest.mark.parametrize("raw_action", ["pause", "reject"])
-def test_worst_case_scores_never_actuate_or_block_under_default_observe(monkeypatch, raw_action: str):
-    """Under default observe posture, worst-case EISV verdicts never pause or gate core tools."""
+def test_worst_case_scores_never_actuate_under_default_observe(monkeypatch, raw_action: str):
+    """Under default observe posture, worst-case EISV pause/reject recommendations stay observational."""
     monkeypatch.delenv("UNITARES_POLICY_ACTUATION", raising=False)
     monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
 
@@ -334,6 +334,34 @@ def test_worst_case_scores_never_actuate_or_block_under_default_observe(monkeypa
     assert result["enforcement"]["posture"] == "observe"
     assert result["enforcement"]["applied"] is False
     assert result["enforcement"]["effective_action"] == "proceed"
-    # Core tools remain unblocked regardless of worst-case scores.
-    for tool in ("sync_state", "file_claim", "consult", "record_result", "request_review", "store_finding"):
-        assert _assessor_disabled_refusal(tool, {}) is None
+
+
+@pytest.mark.asyncio
+async def test_real_high_risk_checkin_under_default_observe_keeps_lifecycle_and_gates_open(
+    monkeypatch,
+):
+    """End-to-end: a real estimator pause under default observe never pauses or blocks writes."""
+    from src.mcp_handlers.support.pause_ttl import describe_write_gate
+    from tests.test_eisv_pause_end_to_end import (
+        PAUSE_CONFIDENCE,
+        PAUSE_INPUT,
+        _check_in_through_real_estimator,
+        _gates_refuse,
+    )
+
+    monkeypatch.delenv("UNITARES_POLICY_ACTUATION", raising=False)
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+
+    run = await _check_in_through_real_estimator(
+        monkeypatch, "observe", PAUSE_INPUT, PAUSE_CONFIDENCE
+    )
+
+    assert run.result["policy_evaluation"]["action"] == "pause"
+    assert run.result["decision"]["action"] == "proceed"
+    assert run.result["enforcement"]["posture"] == "observe"
+    assert run.result["enforcement"]["applied"] is False
+    run.durable_pause.assert_not_awaited()
+    assert run.meta.status == "active"
+    assert describe_write_gate(run.meta)["writes_held"] is False
+    # Both real write gates (shared-memory check_agent_can_operate and check-in guard) allow access.
+    assert await _gates_refuse(monkeypatch, run.cache) == (False, False)
