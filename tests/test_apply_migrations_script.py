@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -371,8 +372,10 @@ def test_apply_file_sets_the_graph_search_path_in_the_migration_session(mod, mon
 
 
 def _psql(database: str, *args: str) -> subprocess.CompletedProcess:
+    if shutil.which("psql") is None:
+        pytest.skip("psql is not installed")
     return subprocess.run(
-        ["psql", "-d", database, "-X", "-v", "ON_ERROR_STOP=1", "-Atq", *args],
+        ["psql", database, "-X", "-v", "ON_ERROR_STOP=1", "-Atq", *args],
         capture_output=True, text=True, timeout=20,
     )
 
@@ -385,7 +388,7 @@ def _psql(database: str, *args: str) -> subprocess.CompletedProcess:
 def test_graph_search_path_statement_is_a_no_op_without_the_graph(mod, before, after):
     from tests.test_db_utils import TEST_DB_URL
 
-    database = TEST_DB_URL.rsplit("/", 1)[-1]
+    database = TEST_DB_URL
     probe = _psql(database, "-c", "SELECT to_regnamespace('ag_catalog') IS NULL")
     if probe.returncode != 0:
         pytest.skip("no test database")

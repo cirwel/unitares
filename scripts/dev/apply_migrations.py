@@ -160,7 +160,7 @@ BEGIN
        AND NOT ('ag_catalog' = ANY (current_schemas(true))) THEN
         PERFORM set_config(
             'search_path',
-            concat_ws(', ', NULLIF(current_setting('search_path'), ''), 'ag_catalog'),
+            concat_ws(', ', NULLIF(btrim(current_setting('search_path')), ''), 'ag_catalog'),
             false
         );
     END IF;
