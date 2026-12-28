@@ -449,3 +449,19 @@ def test_unitares_tui_renders_with_no_residents():
     app.data = data
     assert app.residents() == []
     assert app.handle(ord("j")) is True  # navigation on an empty roster must not crash
+
+
+def test_governance_mcp_plist_contains_no_personal_fleet_roster():
+    """The shipped LaunchAgent template must use synthetic resident names, not a personal fleet roster."""
+    import re
+    from pathlib import Path
+
+    plist = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "ops"
+        / "com.unitares.governance-mcp.plist"
+    ).read_text(encoding="utf-8")
+    pattern = re.compile(r"\b(?:Lumen|Vigil|Watcher|Steward|Chronicler)\b", re.IGNORECASE)
+    matches = sorted(set(pattern.findall(plist)))
+    assert not matches, f"Personal fleet resident name(s) found in com.unitares.governance-mcp.plist: {matches}"
