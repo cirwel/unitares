@@ -122,7 +122,11 @@ class _DirectAsyncpgBackend:
         yield self._conn
 
 
-async def _connect_live_test_db():
+@asynccontextmanager
+async def _live_test_db_conn():
+    """Hold ``test_db_lock()`` for the full live-DB test lifecycle (schema
+    ensure, queries, DDL, and cleanup) so concurrent pytest workers never
+    collide on DDL or database-wide cleanup calls."""
     try:
         import asyncpg
     except ImportError:
@@ -132,21 +136,25 @@ async def _connect_live_test_db():
         TEST_DB_URL,
         can_connect_to_test_db,
         ensure_test_database_schema,
+        test_db_lock,
     )
 
     if not can_connect_to_test_db():
         pytest.skip("governance_test database not available")
 
-    await ensure_test_database_schema()
-    conn = await asyncpg.connect(TEST_DB_URL)
-    return conn
+    with test_db_lock():
+        await ensure_test_database_schema()
+        conn = await asyncpg.connect(TEST_DB_URL)
+        try:
+            yield conn
+        finally:
+            await conn.close()
 
 
 @pytest.mark.asyncio
 async def test_live_pg_migration_090_idempotent_and_tables_exist():
     """Apply migration 090 idempotently and confirm tables + registry row exist."""
-    conn = await _connect_live_test_db()
-    try:
+    async with _live_test_db_conn() as conn:
         await conn.execute(MIGRATION.read_text(encoding="utf-8"))
         assert await conn.fetchval("SELECT to_regclass('core.oauth_state')") is not None
         assert await conn.fetchval("SELECT to_regclass('core.provider_cooldowns')") is not None
@@ -154,179 +162,175 @@ async def test_live_pg_migration_090_idempotent_and_tables_exist():
             "SELECT name FROM core.schema_migrations WHERE version = 90"
         )
         assert name == "durable_runtime_state"
-    finally:
-        await conn.close()
 
 
 @pytest.mark.asyncio
 async def test_live_pg_postgres_oauth_store_roundtrip_and_expiry(monkeypatch):
-    """Exercise PostgresOAuthStore set/get/upsert/expiry/delete against real Postgres."""
+    """Exercise PostgresOAuthStore set/get/upsert/expiry/delete (RETURNING key) against real Postgres."""
     from src.oauth_provider import PostgresOAuthStore
 
-    conn = await _connect_live_test_db()
     prefix = f"m090_test_{uuid.uuid4().hex[:8]}:"
     k1 = f"{prefix}at:one"
     k2 = f"{prefix}at:two"
-    try:
-        backend = _DirectAsyncpgBackend(conn)
-        monkeypatch.setattr("src.db.get_db", lambda: backend)
-        store = PostgresOAuthStore()
+    async with _live_test_db_conn() as conn:
+        try:
+            backend = _DirectAsyncpgBackend(conn)
+            monkeypatch.setattr("src.db.get_db", lambda: backend)
+            store = PostgresOAuthStore()
 
-        assert await store.set(k1, "value-1", 120) is True
-        assert await store.get(k1) == "value-1"
+            assert await store.set(k1, "value-1", 120) is True
+            assert await store.get(k1) == "value-1"
 
-        # Upsert updates value cleanly.
-        assert await store.set(k1, "value-2", 120) is True
-        assert await store.get(k1) == "value-2"
+            # Upsert updates value cleanly.
+            assert await store.set(k1, "value-2", 120) is True
+            assert await store.get(k1) == "value-2"
 
-        # Expired row is invisible to get().
-        await conn.execute(
-            "UPDATE core.oauth_state SET expires_at = now() - INTERVAL '5 seconds' WHERE key = $1",
-            k1,
-        )
-        assert await store.get(k1) is None
+            # Expired row is invisible to get().
+            await conn.execute(
+                "UPDATE core.oauth_state SET expires_at = now() - INTERVAL '5 seconds' WHERE key = $1",
+                k1,
+            )
+            assert await store.get(k1) is None
 
-        # Multi-key delete removes rows physically.
-        assert await store.set(k2, "value-k2", 120) is True
-        assert await store.delete(k1, k2) is True
-        remaining = await conn.fetchval(
-            "SELECT count(*) FROM core.oauth_state WHERE key = ANY($1::text[])",
-            [k1, k2],
-        )
-        assert remaining == 0
-    finally:
-        await conn.execute(
-            "DELETE FROM core.oauth_state WHERE key = ANY($1::text[])",
-            [k1, k2],
-        )
-        await conn.close()
+            # Multi-key delete (RETURNING key) removes rows physically.
+            assert await store.set(k2, "value-k2", 120) is True
+            assert await store.delete(k1, k2) is True
+            remaining = await conn.fetchval(
+                "SELECT count(*) FROM core.oauth_state WHERE key = ANY($1::text[])",
+                [k1, k2],
+            )
+            assert remaining == 0
+        finally:
+            await conn.execute(
+                "DELETE FROM core.oauth_state WHERE key = ANY($1::text[])",
+                [k1, k2],
+            )
 
 
 @pytest.mark.asyncio
 async def test_live_pg_host_availability_crud_and_stale_upsert_guard(monkeypatch):
     """Exercise host_availability against real Postgres including the SQL
-    ON CONFLICT ... WHERE recorded_at <= EXCLUDED.recorded_at stale-writer guard."""
+    ON CONFLICT ... WHERE window rules and expired-row failure reset."""
     from src.mcp_handlers.support import host_availability as ha
 
-    conn = await _connect_live_test_db()
     host_id = f"m090-test-host-{uuid.uuid4().hex[:8]}"
-    try:
-        backend = _DirectAsyncpgBackend(conn)
-        monkeypatch.setattr(ha, "_get_db", lambda: backend)
-        monkeypatch.setattr(ha, "_redis_configured", lambda: False)
-        ha._reset_for_tests()
+    async with _live_test_db_conn() as conn:
+        try:
+            backend = _DirectAsyncpgBackend(conn)
+            monkeypatch.setattr(ha, "_get_db", lambda: backend)
+            monkeypatch.setattr(ha, "_redis_configured", lambda: False)
+            ha._reset_for_tests()
 
-        now = time.time()
-        await ha.record_unavailable_async(
-            host_id,
-            {"reason": "quota", "stated_reset": now + 600},
-            detail="newer-limit",
-            now=now + 20,
-        )
+            now = time.time()
+            await ha.record_unavailable_async(
+                host_id,
+                {"reason": "quota", "stated_reset": now + 600},
+                detail="newer-limit",
+                now=now + 20,
+            )
 
-        # Simulate a second process restarting and loading from Postgres.
-        ha._reset_for_tests()
-        adopted = await ha.load_from_store(now=now + 21)
-        assert adopted >= 1
-        restored = ha.cooldown(host_id, now=now + 21)
-        assert restored is not None
-        assert restored["detail"] == "newer-limit"
-        assert restored["retry_after_source"] == "provider"
+            # Simulate a second process restarting and loading from Postgres.
+            ha._reset_for_tests()
+            adopted = await ha.load_from_store(now=now + 21)
+            assert adopted >= 1
+            restored = ha.cooldown(host_id, now=now + 21)
+            assert restored is not None
+            assert restored["detail"] == "newer-limit"
+            assert restored["retry_after_source"] == "provider"
 
-        # Stale backoff writer must NOT overwrite a live provider row.
-        ha._state[host_id] = {
-            "reason": "auth",
-            "retry_after": now + 1800,
-            "retry_after_source": "backoff",
-            "failures": 1,
-            "detail": "stale-writer",
-            "recorded_at": now + 50,
-        }
-        await ha._sync_pg(host_id, now + 22)
-        row = await conn.fetchrow(
-            "SELECT reason, retry_after_source, detail, recorded_at, failures "
-            "FROM core.provider_cooldowns WHERE host_id = $1",
-            host_id,
-        )
-        assert row is not None
-        assert row["detail"] == "newer-limit"
-        assert row["retry_after_source"] == "provider"
-        assert row["recorded_at"] == pytest.approx(now + 20)
+            # Stale backoff writer must NOT overwrite a live provider row.
+            ha._state[host_id] = {
+                "reason": "auth",
+                "retry_after": now + 1800,
+                "retry_after_source": "backoff",
+                "failures": 1,
+                "detail": "stale-writer",
+                "recorded_at": now + 50,
+            }
+            await ha._sync_pg(host_id, now + 22)
+            row = await conn.fetchrow(
+                "SELECT reason, retry_after_source, detail, recorded_at, failures "
+                "FROM core.provider_cooldowns WHERE host_id = $1",
+                host_id,
+            )
+            assert row is not None
+            assert row["detail"] == "newer-limit"
+            assert row["retry_after_source"] == "provider"
+            assert row["recorded_at"] == pytest.approx(now + 20)
 
-        # (a) Claude #4: a live backoff row at t=now+100 IS overwritten by a
-        # provider-stated reset observed earlier at t=now+90.
-        await conn.execute(
-            "DELETE FROM core.provider_cooldowns WHERE host_id = $1",
-            host_id,
-        )
-        ha._state[host_id] = {
-            "reason": "auth",
-            "retry_after": now + 1900,
-            "retry_after_source": "backoff",
-            "failures": 2,
-            "detail": "backoff-t100",
-            "recorded_at": now + 100,
-        }
-        await ha._sync_pg(host_id, now + 100)
-        ha._state[host_id] = {
-            "reason": "quota",
-            "retry_after": now + 500,
-            "retry_after_source": "provider",
-            "failures": 1,
-            "detail": "provider-t90",
-            "recorded_at": now + 90,
-        }
-        await ha._sync_pg(host_id, now + 101)
-        row = await conn.fetchrow(
-            "SELECT retry_after_source, detail, recorded_at, failures "
-            "FROM core.provider_cooldowns WHERE host_id = $1",
-            host_id,
-        )
-        assert row["retry_after_source"] == "provider"
-        assert row["detail"] == "provider-t90"
-        assert row["recorded_at"] == pytest.approx(now + 90)
-        assert row["failures"] == 2  # GREATEST(2, 1) while live
+            # (a) Claude #4: a live backoff row at t=now+100 IS overwritten by a
+            # provider-stated reset observed earlier at t=now+90.
+            await conn.execute(
+                "DELETE FROM core.provider_cooldowns WHERE host_id = $1",
+                host_id,
+            )
+            ha._state[host_id] = {
+                "reason": "auth",
+                "retry_after": now + 1900,
+                "retry_after_source": "backoff",
+                "failures": 2,
+                "detail": "backoff-t100",
+                "recorded_at": now + 100,
+            }
+            await ha._sync_pg(host_id, now + 100)
+            ha._state[host_id] = {
+                "reason": "quota",
+                "retry_after": now + 500,
+                "retry_after_source": "provider",
+                "failures": 1,
+                "detail": "provider-t90",
+                "recorded_at": now + 90,
+            }
+            await ha._sync_pg(host_id, now + 101)
+            row = await conn.fetchrow(
+                "SELECT retry_after_source, detail, recorded_at, failures "
+                "FROM core.provider_cooldowns WHERE host_id = $1",
+                host_id,
+            )
+            assert row["retry_after_source"] == "provider"
+            assert row["detail"] == "provider-t90"
+            assert row["recorded_at"] == pytest.approx(now + 90)
+            assert row["failures"] == 2  # GREATEST(2, 1) while live
 
-        # (b) Claude #4: an expired row with failures=5 overwritten by a fresh
-        # failure must store failures=1 (not 5).
-        await conn.execute(
-            "UPDATE core.provider_cooldowns "
-            "SET failures = 5, expires_at = now() - INTERVAL '5 seconds' "
-            "WHERE host_id = $1",
-            host_id,
-        )
-        ha._state[host_id] = {
-            "reason": "quota",
-            "retry_after": now + 2000,
-            "retry_after_source": "backoff",
-            "failures": 1,
-            "detail": "fresh-after-expiry",
-            "recorded_at": now + 200,
-        }
-        await ha._sync_pg(host_id, now + 200)
-        row = await conn.fetchrow(
-            "SELECT retry_after_source, detail, failures "
-            "FROM core.provider_cooldowns WHERE host_id = $1",
-            host_id,
-        )
-        assert row["retry_after_source"] == "backoff"
-        assert row["detail"] == "fresh-after-expiry"
-        assert row["failures"] == 1
+            # (b) Claude #4: an expired row with failures=5 overwritten by a fresh
+            # failure must store failures=1 (not 5).
+            await conn.execute(
+                "UPDATE core.provider_cooldowns "
+                "SET failures = 5, expires_at = now() - INTERVAL '5 seconds' "
+                "WHERE host_id = $1",
+                host_id,
+            )
+            ha._state[host_id] = {
+                "reason": "quota",
+                "retry_after": now + 2000,
+                "retry_after_source": "backoff",
+                "failures": 1,
+                "detail": "fresh-after-expiry",
+                "recorded_at": now + 200,
+            }
+            await ha._sync_pg(host_id, now + 200)
+            row = await conn.fetchrow(
+                "SELECT retry_after_source, detail, failures "
+                "FROM core.provider_cooldowns WHERE host_id = $1",
+                host_id,
+            )
+            assert row["retry_after_source"] == "backoff"
+            assert row["detail"] == "fresh-after-expiry"
+            assert row["failures"] == 1
 
-        # clear_async deletes the row physically from Postgres.
-        await ha.clear_async(host_id)
-        gone = await conn.fetchrow(
-            "SELECT 1 FROM core.provider_cooldowns WHERE host_id = $1",
-            host_id,
-        )
-        assert gone is None
-    finally:
-        ha._reset_for_tests()
-        await conn.execute(
-            "DELETE FROM core.provider_cooldowns WHERE host_id = $1",
-            host_id,
-        )
-        await conn.close()
+            # clear_async deletes the row physically from Postgres.
+            await ha.clear_async(host_id)
+            gone = await conn.fetchrow(
+                "SELECT 1 FROM core.provider_cooldowns WHERE host_id = $1",
+                host_id,
+            )
+            assert gone is None
+        finally:
+            ha._reset_for_tests()
+            await conn.execute(
+                "DELETE FROM core.provider_cooldowns WHERE host_id = $1",
+                host_id,
+            )
 
 
 @pytest.mark.asyncio
@@ -334,9 +338,6 @@ async def test_live_pg_cleanup_expired_sessions_reaps_and_handles_missing_tables
     """Verify real core.cleanup_expired_sessions() reaps expired rows across all
     tables while preserving live/permanent rows, AND succeeds when optional
     tables do not yet exist (fresh-DB bootstrap ordering)."""
-    from tests.test_db_utils import test_db_lock
-
-    conn = await _connect_live_test_db()
     tag = uuid.uuid4().hex[:8]
     uid = str(uuid.uuid4())
     oauth_exp = f"m090_exp_{tag}"
@@ -349,57 +350,57 @@ async def test_live_pg_cleanup_expired_sessions_reaps_and_handles_missing_tables
     bind_live = f"m090_bind_live_{tag}"
     bind_perm = f"m090_bind_perm_{tag}"
 
-    try:
-        # Re-apply migration 090 so governance_test has the latest function definition.
-        await conn.execute(MIGRATION.read_text(encoding="utf-8"))
+    async with _live_test_db_conn() as conn:
+        try:
+            # Re-apply migration 090 so governance_test has the latest function definition.
+            await conn.execute(MIGRATION.read_text(encoding="utf-8"))
 
-        # Seed expired + live rows across all 4 tables + permanent session_binding.
-        await conn.execute(
-            "INSERT INTO core.oauth_state (key, value, expires_at) VALUES "
-            "($1, 'e', now() - INTERVAL '1 minute'), ($2, 'l', now() + INTERVAL '1 hour')",
-            oauth_exp, oauth_live,
-        )
-        await conn.execute(
-            "INSERT INTO core.provider_cooldowns "
-            "(host_id, reason, retry_after, retry_after_source, failures, detail, recorded_at, expires_at) "
-            "VALUES "
-            "($1, 'quota', 1.0, 'backoff', 1, '', 0.0, now() - INTERVAL '1 minute'), "
-            "($2, 'quota', 9999999999.0, 'provider', 1, '', 0.0, now() + INTERVAL '1 hour')",
-            cool_exp, cool_live,
-        )
-        await conn.execute(
-            "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) VALUES "
-            "($1, $3, 's1', now() - INTERVAL '1 minute'), ($2, $3, 's2', now() + INTERVAL '1 hour')",
-            pin_exp, pin_live, uid,
-        )
-        await conn.execute(
-            "INSERT INTO core.session_bindings (session_key, agent_uuid, expires_at) VALUES "
-            "($1, $4, now() - INTERVAL '1 minute'), "
-            "($2, $4, now() + INTERVAL '1 hour'), "
-            "($3, $4, NULL)",
-            bind_exp, bind_live, bind_perm, uid,
-        )
+            # Seed expired + live rows across all 4 tables + permanent session_binding.
+            await conn.execute(
+                "INSERT INTO core.oauth_state (key, value, expires_at) VALUES "
+                "($1, 'e', now() - INTERVAL '1 minute'), ($2, 'l', now() + INTERVAL '1 hour')",
+                oauth_exp, oauth_live,
+            )
+            await conn.execute(
+                "INSERT INTO core.provider_cooldowns "
+                "(host_id, reason, retry_after, retry_after_source, failures, detail, recorded_at, expires_at) "
+                "VALUES "
+                "($1, 'quota', 1.0, 'backoff', 1, '', 0.0, now() - INTERVAL '1 minute'), "
+                "($2, 'quota', 9999999999.0, 'provider', 1, '', 0.0, now() + INTERVAL '1 hour')",
+                cool_exp, cool_live,
+            )
+            await conn.execute(
+                "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) VALUES "
+                "($1, $3, 's1', now() - INTERVAL '1 minute'), ($2, $3, 's2', now() + INTERVAL '1 hour')",
+                pin_exp, pin_live, uid,
+            )
+            await conn.execute(
+                "INSERT INTO core.session_bindings (session_key, agent_uuid, expires_at) VALUES "
+                "($1, $4, now() - INTERVAL '1 minute'), "
+                "($2, $4, now() + INTERVAL '1 hour'), "
+                "($3, $4, NULL)",
+                bind_exp, bind_live, bind_perm, uid,
+            )
 
-        deleted = await conn.fetchval("SELECT core.cleanup_expired_sessions()")
-        assert deleted >= 4
+            deleted = await conn.fetchval("SELECT core.cleanup_expired_sessions()")
+            assert deleted >= 4
 
-        # Expired rows are physically gone.
-        assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_exp) == 0
-        assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cool_exp) == 0
-        assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", pin_exp) == 0
-        assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_exp) == 0
+            # Expired rows are physically gone.
+            assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_exp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cool_exp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", pin_exp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_exp) == 0
 
-        # Live rows and permanent session_bindings (expires_at IS NULL) survive.
-        assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_live) == 1
-        assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cool_live) == 1
-        assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", pin_live) == 1
-        assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_live) == 1
-        assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_perm) == 1
+            # Live rows and permanent session_bindings (expires_at IS NULL) survive.
+            assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_live) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cool_live) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", pin_live) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_live) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_perm) == 1
 
-        # Fresh-DB bootstrap ordering check: cleanup_expired_sessions() succeeds
-        # even when core.session_bindings and core.onboard_pins do not exist yet
-        # (reproduces docker-initdb.sh migration 045 running before migration 051).
-        with test_db_lock():
+            # Fresh-DB bootstrap ordering check: cleanup_expired_sessions() succeeds
+            # even when core.session_bindings and core.onboard_pins do not exist yet
+            # (reproduces docker-initdb.sh migration 045 running before migration 051).
             tr = conn.transaction()
             await tr.start()
             try:
@@ -409,12 +410,11 @@ async def test_live_pg_cleanup_expired_sessions_reaps_and_handles_missing_tables
                 assert isinstance(reaped_partial, int) and reaped_partial >= 0
             finally:
                 await tr.rollback()
-    finally:
-        await conn.execute("DELETE FROM core.oauth_state WHERE key = ANY($1::text[])", [oauth_exp, oauth_live])
-        await conn.execute("DELETE FROM core.provider_cooldowns WHERE host_id = ANY($1::text[])", [cool_exp, cool_live])
-        await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = ANY($1::text[])", [pin_exp, pin_live])
-        await conn.execute(
-            "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
-            [bind_exp, bind_live, bind_perm],
-        )
-        await conn.close()
+        finally:
+            await conn.execute("DELETE FROM core.oauth_state WHERE key = ANY($1::text[])", [oauth_exp, oauth_live])
+            await conn.execute("DELETE FROM core.provider_cooldowns WHERE host_id = ANY($1::text[])", [cool_exp, cool_live])
+            await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = ANY($1::text[])", [pin_exp, pin_live])
+            await conn.execute(
+                "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
+                [bind_exp, bind_live, bind_perm],
+            )

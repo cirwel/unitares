@@ -984,13 +984,20 @@ class _FakeOAuthPG:
             return None
         return val
 
+    async def fetch(self, sql: str, *args, timeout=None):
+        assert "core.oauth_state" in sql
+        assert "RETURNING key" in sql
+        self.query_timeouts.append(timeout)
+        deleted = []
+        for k in args[0]:
+            if k in self.rows:
+                self.rows.pop(k, None)
+                deleted.append({"key": k})
+        return deleted
+
     async def execute(self, sql: str, *args, timeout=None):
         assert "core.oauth_state" in sql
         self.query_timeouts.append(timeout)
-        if sql.lstrip().upper().startswith("DELETE"):
-            for k in args[0]:
-                self.rows.pop(k, None)
-            return "DELETE"
         key, value, ttl = args
         self.rows[key] = (value, time.monotonic() + ttl)
         self.ttls[key] = ttl
@@ -1203,9 +1210,9 @@ async def test_postgres_store_delete_removes_both_pg_and_legacy_redis(monkeypatc
 async def test_postgres_store_degrades_cleanly_when_fallback_redis_unavailable(
     monkeypatch, redis_client
 ):
-    """When fallback_redis is configured but unreachable/failing, PG reads and
-    writes still succeed, while delete() returns False so callers do not drop
-    consumed-token guards when a legacy Redis key may still exist."""
+    """Post-cutover keys owned by PostgreSQL delete cleanly (True) even during a
+    Redis outage; keys missing from PostgreSQL (possible pre-cutover Redis-only
+    keys) return False when fallback_redis fails so replay guards stay armed."""
     fake_pg = _FakeOAuthPG()
     monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
     _patch_redis(monkeypatch, redis_client)
@@ -1214,20 +1221,22 @@ async def test_postgres_store_degrades_cleanly_when_fallback_redis_unavailable(
     assert await store.set("at:pgonly", "v1", 60) is True
     assert await store.get("at:pgonly") == "v1"
     assert await store.get("at:miss") is None
-    # PG row is still deleted, but delete() reports False because fallback_redis failed.
-    assert await store.delete("at:pgonly") is False
+    # PG-owned key deleted via RETURNING key -> returns True despite Redis outage.
+    assert await store.delete("at:pgonly") is True
     assert "at:pgonly" not in fake_pg.rows
     assert await store.get("at:pgonly") is None
+    # Key NOT in PG (may live in legacy Redis) -> returns False when Redis fails.
+    assert await store.delete("rt:legacy-only") is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["returns_false", "raises"])
-async def test_postgres_store_delete_failure_in_fallback_keeps_refresh_guard(
+async def test_postgres_store_post_cutover_refresh_rotation_succeeds_during_redis_outage(
     monkeypatch, caplog, mode
 ):
-    """Codex #1 / Claude #1: if fallback_redis.delete() returns False or raises,
-    PostgresOAuthStore.delete() returns False so exchange_refresh_token keeps
-    store_deleted=False and logs the error."""
+    """Post-cutover tokens exist in PG (RETURNING key matches), so repeated
+    refresh rotations succeed without false errors or stalling on caps during a
+    Redis outage."""
     import logging
 
     fake_pg = _FakeOAuthPG()
@@ -1246,17 +1255,68 @@ async def test_postgres_store_delete_failure_in_fallback_keeps_refresh_guard(
             return False
 
     store = PostgresOAuthStore(fallback_redis=_FailingFallback())
-    provider = GovernanceOAuthProvider(store=store)
-    client = _dcr_client("pg-guard-1")
+    provider = GovernanceOAuthProvider(store=store, max_consumed_refresh_per_client=2)
+    client = _dcr_client("pg-post-cutover")
     await provider.register_client(client)
     tokens = await _sign_in(provider, client)
 
-    entry = await provider.load_refresh_token(client, tokens.refresh_token)
+    with caplog.at_level(logging.ERROR, logger="src.oauth_provider"):
+        latest = await _rotate(provider, client, tokens.refresh_token, 5)
+
+    assert latest.startswith("rt_")
+    assert not any("could NOT be deleted" in r.getMessage() for r in caplog.records)
+    assert all(deleted for _, _, deleted in provider._consumed_refresh.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["returns_false", "raises"])
+async def test_postgres_store_legacy_redis_delete_failure_keeps_refresh_guard(
+    monkeypatch, caplog, mode
+):
+    """Pre-cutover legacy Redis-only tokens are NOT in PG (RETURNING key is
+    empty): if fallback_redis.delete() returns False or raises, delete() returns
+    False so exchange_refresh_token keeps store_deleted=False and logs ERROR."""
+    import logging
+
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+
+    class _LegacyRedisFailsDelete(OAuthStateStore):
+        def __init__(self):
+            self.data: dict[str, str] = {}
+
+        async def get(self, key):
+            return self.data.get(key)
+
+        async def set(self, key, value, ttl):
+            self.data[key] = value
+            return True
+
+        async def delete(self, *keys):
+            if mode == "raises":
+                raise ConnectionError("redis unreachable")
+            return False
+
+    legacy = _LegacyRedisFailsDelete()
+    client = _dcr_client("pg-legacy-guard")
+    raw_rt = "rt_legacy_pre_cutover_token"
+    digest = _digest(raw_rt)
+    legacy.data[f"rt:{digest}"] = json.dumps({
+        "client_id": client.client_id,
+        "scopes": ["mcp:tools"],
+        "created_at": time.time(),
+    })
+
+    store = PostgresOAuthStore(fallback_redis=legacy)
+    provider = GovernanceOAuthProvider(store=store)
+    await provider.register_client(client)
+
+    entry = await provider.load_refresh_token(client, raw_rt)
     assert entry is not None
+    assert f"rt:{digest}" not in fake_pg.rows  # pre-cutover: absent from PG
     with caplog.at_level(logging.ERROR, logger="src.oauth_provider"):
         await provider.exchange_refresh_token(client, entry, [])
 
-    digest = _digest(tokens.refresh_token)
     assert digest in provider._consumed_refresh
     assert provider._consumed_refresh[digest][2] is False  # store_deleted=False retained
     assert any("could NOT be deleted" in r.getMessage() for r in caplog.records)

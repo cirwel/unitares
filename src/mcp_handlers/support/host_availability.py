@@ -23,13 +23,13 @@ Reads stay in process: ``host_adapter_available`` is sync and on the hot
 path, so ``cooldown`` never touches the database. Each cooldown is also
 written through to PostgreSQL (``core.provider_cooldowns``, with ``expires_at``
 = end of the window) by the ``*_async`` variants the async call sites use, and
-``load_from_store`` (with ``load_from_redis`` kept as a compatibility wrapper)
+``load_from_store`` (with ``load_from_redis`` kept as a compatibility alias)
 refills the cache at startup, so a gov restart no longer forgets that a
 provider is at its limit and spends a failed call finding out again.
-PostgreSQL is a durable copy, never a hard dependency on the hot path:
-acquisition and statement timeouts are bounded, and a down or slow database
-falls back to in-process behaviour, never an exception. Nothing polls a
-provider.
+PostgreSQL persistence uses bounded failure isolation: every async PostgreSQL
+operation (including pool bootstrap) is bounded by ``DB_TIMEOUT_S`` (2.0s),
+and a down or slow database falls back to in-process behaviour rather than
+raising an exception. Nothing polls a provider.
 
 The HTTP HF router uses the same cooldown store after observed 401/402/429
 responses. A token alone does not prove an account has usable credits.
@@ -226,14 +226,6 @@ def _get_db() -> Any:
     from src.db import get_db
 
     return get_db()
-
-
-def _db_configured() -> bool:
-    """Whether a PostgreSQL backend is expected to be configured."""
-    try:
-        return _get_db() is not None
-    except Exception:
-        return True
 
 
 async def _get_redis() -> Any:
@@ -516,19 +508,27 @@ async def clear_async(host_id: str) -> None:
     is enabled) removed too, so a restart after a recovered provider does not
     bring back its old window.
 
-    If either store delete fails, the stored copy outlives the recovery: a
-    restart before it expires reloads the window, and the host is refused
-    until it lapses (at most the 12h cap; consult fails over meanwhile). That
-    is logged once per host until both deletes land."""
+    When Redis is enabled, the PostgreSQL and legacy Redis deletes execute
+    concurrently so worst-case latency is bounded by
+    ``max(DB_TIMEOUT_S, REDIS_TIMEOUT_S)``. If either store delete fails, the
+    stored copy outlives the recovery: a restart before it expires reloads the
+    window, and the host is refused until it lapses (at most the 12h cap;
+    consult fails over meanwhile). That is logged once per host until both
+    deletes land."""
     redis_configured = _redis_configured()
     redis_result: Any = None
     async with _write_lock(host_id):
         clear(host_id)
-        result = await _sync_pg(host_id, time.time())
+        now = time.time()
         if redis_configured:
             key = REDIS_KEY_PREFIX + host_id
-            redis_result = await _bounded(lambda r: r.delete(key), f"legacy delete {host_id}")
-    pg_skipped = result is _FAILED or (result is None and _db_configured())
+            result, redis_result = await asyncio.gather(
+                _sync_pg(host_id, now),
+                _bounded(lambda r: r.delete(key), f"legacy delete {host_id}"),
+            )
+        else:
+            result = await _sync_pg(host_id, now)
+    pg_skipped = result is _FAILED or result is None
     redis_skipped = redis_configured and (redis_result is _FAILED or redis_result is None)
     skipped = pg_skipped or redis_skipped
     if not skipped:

@@ -536,17 +536,17 @@ async def test_stale_sync_pg_writer_cannot_regress_newer_cooldown(pg_db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configured, warned", [(True, True), (False, False)],
-                         ids=["unreachable", "disabled"])
-async def test_recovery_without_a_db_client_is_logged_unless_db_is_off(
-        monkeypatch, caplog, configured, warned):
-    """An unavailable DB skips the delete as surely as a failed DELETE; logged
-    once per host until a delete lands."""
-    monkeypatch.setattr(ha, "_get_db", lambda: None)
-    monkeypatch.setattr(ha, "_db_configured", lambda: configured)
+@pytest.mark.parametrize("db", [None, _BrokenDB(), _TimeoutDB()],
+                         ids=["none", "raising", "timeout"])
+async def test_recovery_db_failure_or_absence_is_logged_once_per_host(
+        monkeypatch, caplog, db):
+    """PostgreSQL is always configured in production; any missing/failed delete
+    logs once per host until a delete lands."""
+    monkeypatch.setattr(ha, "_get_db", lambda: db)
     monkeypatch.setattr(ha, "_redis_configured", lambda: False)
-    await ha.clear_async("codex:host-adapter")  # nothing in the cache
-    assert ("was not deleted" in caplog.text) is warned
+    await ha.clear_async("codex:host-adapter")
+    assert "was not deleted" in caplog.text
+    assert "core.provider_cooldowns" in caplog.text
     caplog.clear()
     await ha.clear_async("codex:host-adapter")  # same outage: logged once
     assert "was not deleted" not in caplog.text
@@ -554,7 +554,6 @@ async def test_recovery_without_a_db_client_is_logged_unless_db_is_off(
 
 @pytest.mark.asyncio
 async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, pg_db):
-    monkeypatch.setattr(ha, "_db_configured", lambda: True)
     monkeypatch.setattr(ha, "_redis_configured", lambda: False)
     monkeypatch.setattr(ha, "_get_db", lambda: None)
     await ha.clear_async("codex:host-adapter")
@@ -564,6 +563,37 @@ async def test_a_landed_delete_rearms_the_warning(monkeypatch, caplog, pg_db):
     monkeypatch.setattr(ha, "_get_db", lambda: None)  # a second outage
     await ha.clear_async("codex:host-adapter")
     assert "was not deleted" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_clear_async_runs_pg_and_legacy_redis_deletes_concurrently(monkeypatch):
+    """PG and legacy Redis deletes run via asyncio.gather so latencies do not stack."""
+    class _SlowDeleteDB:
+        @asynccontextmanager
+        async def acquire(self, *, timeout=None):
+            yield self
+
+        async def execute(self, sql, *args, timeout=None):
+            await asyncio.sleep(0.08)
+            return "DELETE 1"
+
+    class _SlowDeleteRedis:
+        async def delete(self, *keys):
+            await asyncio.sleep(0.08)
+            return 1
+
+    async def _redis():
+        return _SlowDeleteRedis()
+
+    monkeypatch.setattr(ha, "_get_db", lambda: _SlowDeleteDB())
+    monkeypatch.setattr(ha, "_redis_configured", lambda: True)
+    monkeypatch.setattr(ha, "_get_redis", _redis)
+
+    started = time.monotonic()
+    await ha.clear_async("codex:host-adapter")
+    elapsed = time.monotonic() - started
+    # Sequential would be >= 0.16s; concurrent finishes near 0.08s.
+    assert elapsed < 0.14
 
 
 @pytest.mark.asyncio

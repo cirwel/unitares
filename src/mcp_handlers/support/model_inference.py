@@ -768,7 +768,17 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         tokens_used = response.usage.total_tokens if hasattr(response, 'usage') else 0
         model_used = getattr(response, 'model', model)
         if provider == "hf":
-            await host_availability.clear_async("hf:router")
+            try:
+                await asyncio.wait_for(
+                    host_availability.clear_async("hf:router"),
+                    timeout=host_availability.DB_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[HOST_COOLDOWN] hf:router cooldown clear timed out after %ss; "
+                    "proceeding with model answer",
+                    host_availability.DB_TIMEOUT_S,
+                )
         
         # Estimate Energy cost (simple: +0.01 per call; refine later based on tokens)
         # Free/local models (llama, qwen, gemma): minimal cost.
