@@ -159,6 +159,7 @@ def _isolate_db_backend(monkeypatch):
     mock_backend.refresh_session_binding_fingerprint.return_value = False
     mock_backend.delete_session_binding.return_value = False
     mock_backend.set_onboard_pin_pg.return_value = None
+    mock_backend.set_onboard_pins_pg.return_value = (False, set())
     mock_backend.lookup_onboard_pin_pg.return_value = None
     mock_backend.lookup_onboard_pin_record_pg.return_value = None
     mock_backend.set_identity_anchor_pg.return_value = None

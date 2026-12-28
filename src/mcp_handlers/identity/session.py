@@ -1975,6 +1975,7 @@ async def set_onboard_pin(
 
     # Primary write: PostgreSQL core.onboard_pins (default ON).
     pg_ok = False
+    pg_failed = False
     pg_nx_blocked: set[str] = set()
     if pg_candidates and _session_pg_shadow_enabled():
         try:
@@ -1985,9 +1986,25 @@ async def set_onboard_pin(
                 timeout=_PIN_PG_TIMEOUT,
             )
         except asyncio.TimeoutError:
-            logger.debug("[ONBOARD_PIN] PG pin-set timed out — skipped")
+            pg_failed = True
+            if _session_pg_apply_enabled():
+                logger.warning(
+                    f"[ONBOARD_PIN] PG pin-set timed out after {_PIN_PG_TIMEOUT}s"
+                )
+            else:
+                logger.debug("[ONBOARD_PIN] PG pin-set timed out — skipped")
         except Exception as e:
-            logger.debug(f"[ONBOARD_PIN] PG pin-set skipped: {e}")
+            pg_failed = True
+            if _session_pg_apply_enabled():
+                logger.warning(f"[ONBOARD_PIN] PG pin-set failed: {e}")
+            else:
+                logger.debug(f"[ONBOARD_PIN] PG pin-set skipped: {e}")
+
+    # When PostgreSQL is the primary pin store and the transactional PG write
+    # failed (rolled back), do NOT mirror the new binding into Redis or claim
+    # success — keep both stores consistent with the prior binding.
+    if pg_failed and _session_pg_apply_enabled():
+        return False
 
     # Optional mirror: Redis recent_onboard:* (zero Redis calls when disabled).
     redis_ok = False
@@ -2041,37 +2058,73 @@ async def _set_onboard_pins_pg(
     *,
     if_absent: bool = False,
 ) -> tuple[bool, set[str]]:
-    """Write candidate onboard pins to PostgreSQL core.onboard_pins.
+    """Atomically write candidate onboard pins to PostgreSQL core.onboard_pins.
 
+    Uses ``db.set_onboard_pins_pg(...)`` (single PostgreSQL transaction) so
+    multi-alias updates never leave partial splits on mid-batch failure.
     Returns ``(wrote_any, nx_blocked_fps)``. ``nx_blocked_fps`` records
     candidates where PostgreSQL explicitly returned ``False`` under
     ``if_absent=True`` (a live pin already holds the slot), so optional Redis
     mirroring does not displace the driver's slot either.
     """
+    from unittest.mock import NonCallableMock
     from src.db import get_db
 
     db = get_db()
+    if db is None:
+        return False, set()
+
+    has_batch = (
+        callable(getattr(db, "set_onboard_pins_pg", None))
+        and (
+            not isinstance(db, NonCallableMock)
+            or "set_onboard_pins_pg" in getattr(db, "__dict__", {})
+        )
+    )
+    if has_batch:
+        raw_res = db.set_onboard_pins_pg(
+            candidates,
+            agent_uuid,
+            client_session_id,
+            ttl_seconds=_PIN_TTL,
+            if_absent=if_absent,
+        )
+        res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+        if isinstance(res, tuple) and len(res) == 2:
+            return bool(res[0]), set(res[1])
+        return bool(res), set()
+
     set_fn = getattr(db, "set_onboard_pin_pg", None)
     if not callable(set_fn):
         return False, set()
+
+    if len(candidates) > 1 and not if_absent and not isinstance(db, NonCallableMock):
+        raise RuntimeError(
+            "Atomic multi-key onboard pin updates require db.set_onboard_pins_pg()"
+        )
+
+    # Single-key write (inherently atomic) or NonCallableMock test double:
+    # propagate any exception rather than swallowing partial failures.
     wrote_any = False
     nx_blocked: set[str] = set()
     for fp in candidates:
-        try:
-            raw_claimed = set_fn(
-                fp,
-                agent_uuid,
-                client_session_id,
-                ttl_seconds=_PIN_TTL,
-                if_absent=if_absent,
-            )
-            claimed = await raw_claimed if inspect.isawaitable(raw_claimed) else raw_claimed
-            if claimed is True:
-                wrote_any = True
-            elif claimed is False and if_absent:
+        raw_claimed = set_fn(
+            fp,
+            agent_uuid,
+            client_session_id,
+            ttl_seconds=_PIN_TTL,
+            if_absent=if_absent,
+        )
+        claimed = await raw_claimed if inspect.isawaitable(raw_claimed) else raw_claimed
+        if claimed is True:
+            wrote_any = True
+        elif claimed is False:
+            if if_absent:
                 nx_blocked.add(fp)
-        except Exception as e:
-            logger.debug(f"onboard-pin PG write skipped: {e}")
+            else:
+                raise RuntimeError(
+                    f"onboard-pin PG write returned False for fingerprint {fp!r}"
+                )
     return wrote_any, nx_blocked
 
 

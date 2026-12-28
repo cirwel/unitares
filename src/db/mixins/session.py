@@ -402,6 +402,68 @@ class SessionMixin:
             )
             return True
 
+    async def set_onboard_pins_pg(
+        self,
+        fingerprints: list[str],
+        agent_uuid: str,
+        client_session_id: str,
+        *,
+        ttl_seconds: int = 1800,
+        if_absent: bool = False,
+    ) -> tuple[bool, set[str]]:
+        """Atomically write multiple onboard pin aliases in one PG transaction.
+
+        All candidate upserts execute inside a single ``conn.transaction()``
+        over sorted fingerprints (deadlock-free) so any failure rolls back
+        every alias together — preventing partial split-brain across connector
+        aliases (mirrors Redis transactional pipeline semantics).
+
+        Returns ``(wrote_any, nx_blocked_fps)``.
+        """
+        unique_fps = sorted({fp for fp in fingerprints if isinstance(fp, str) and fp})
+        if not unique_fps:
+            return False, set()
+
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                if if_absent:
+                    rows = await conn.fetch(
+                        """
+                        INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at)
+                        SELECT fp, $2, $3, now() + ($4 * interval '1 second')
+                        FROM unnest($1::text[]) AS fp
+                        ON CONFLICT (fingerprint) DO UPDATE SET
+                            agent_uuid        = EXCLUDED.agent_uuid,
+                            client_session_id = EXCLUDED.client_session_id,
+                            expires_at        = EXCLUDED.expires_at
+                        WHERE core.onboard_pins.expires_at <= now()
+                        RETURNING fingerprint
+                        """,
+                        unique_fps,
+                        agent_uuid,
+                        client_session_id,
+                        int(ttl_seconds),
+                    )
+                    claimed = {str(r["fingerprint"]) for r in (rows or [])}
+                    return bool(claimed), set(unique_fps) - claimed
+
+                await conn.execute(
+                    """
+                    INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at)
+                    SELECT fp, $2, $3, now() + ($4 * interval '1 second')
+                    FROM unnest($1::text[]) AS fp
+                    ON CONFLICT (fingerprint) DO UPDATE SET
+                        agent_uuid        = EXCLUDED.agent_uuid,
+                        client_session_id = EXCLUDED.client_session_id,
+                        expires_at        = EXCLUDED.expires_at
+                    """,
+                    unique_fps,
+                    agent_uuid,
+                    client_session_id,
+                    int(ttl_seconds),
+                )
+                return True, set()
+
     async def lookup_onboard_pin_record_pg(
         self,
         fingerprint: str,

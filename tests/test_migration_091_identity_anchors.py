@@ -1253,3 +1253,131 @@ async def test_shadow_pin_observe_preserves_contextvars_across_asyncio_wait_for(
     assert obs["pin_fingerprint_match"] is True
     assert isinstance(obs["pin_entry_age_seconds"], int)
     assert obs["pin_entry_age_seconds"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_set_onboard_pin_multi_alias_pg_failure_returns_false_and_skips_redis_mirror(
+    monkeypatch, caplog
+):
+    """Round-16 Codex #1: when transactional PG multi-alias pin write fails,
+    set_onboard_pin() must return False, log WARNING, and NOT mirror the new
+    session into Redis (preventing split-brain between PG and Redis)."""
+    from src.mcp_handlers.identity import session as session_mod
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    base_fp = "ua:atomic-unit-123"
+    extra_fp = f"{base_fp}|alias-2"
+    au_b = str(uuid.uuid4())
+    csid_b = f"agent-{au_b[:12]}"
+
+    fake_db = MagicMock()
+    fake_db.set_onboard_pins_pg = AsyncMock(side_effect=RuntimeError("simulated mid-batch PG failure"))
+    fake_redis = MagicMock()
+    fake_redis.setex = AsyncMock()
+    fake_redis.pipeline = MagicMock()
+
+    with patch("src.db.get_db", return_value=fake_db), \
+         patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)), \
+         caplog.at_level("WARNING"):
+        ok = await session_mod.set_onboard_pin(
+            base_fp,
+            au_b,
+            csid_b,
+            extra_candidates=[extra_fp],
+        )
+
+    assert ok is False
+    fake_db.set_onboard_pins_pg.assert_awaited_once()
+    fake_redis.setex.assert_not_awaited()
+    fake_redis.pipeline.assert_not_called()
+    assert any("PG pin-set failed" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_live_pg_set_onboard_pins_atomic_rebind_and_rollback(monkeypatch):
+    """Round-16 Codex #1 (live PostgreSQL): updating multiple connector pin
+    aliases from session A to session B executes inside one PG transaction —
+    if the 2nd alias fails mid-batch, BOTH aliases roll back to session A and
+    set_onboard_pin() returns False; once clear, both aliases update to B
+    atomically, and if_absent=True preserves live pins while claiming empty ones."""
+    from src.mcp_handlers.identity import session as session_mod
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    tag = uuid.uuid4().hex[:10]
+    base_fp = f"ua:atomic-{tag}"
+    alias2 = f"{base_fp}|alias2"
+    alias3 = f"{base_fp}|alias3"
+    au_a = str(uuid.uuid4())
+    csid_a = f"agent-{au_a[:12]}"
+    au_b = str(uuid.uuid4())
+    csid_b = f"agent-{au_b[:12]}"
+    au_c = str(uuid.uuid4())
+    csid_c = f"agent-{au_c[:12]}"
+    trig_fn = f"core._test_fail_pin_{tag}"
+    trig_name = f"trg_test_fail_pin_{tag}"
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        try:
+            with patch("src.db.get_db", return_value=backend):
+                # 1. Seed [base_fp, alias2] pointing to session A.
+                assert await session_mod.set_onboard_pin(
+                    base_fp, au_a, csid_a, extra_candidates=[alias2],
+                ) is True
+                assert await backend.lookup_onboard_pin_pg(base_fp) == csid_a
+                assert await backend.lookup_onboard_pin_pg(alias2) == csid_a
+
+                # 2. Inject a BEFORE UPDATE failure on alias2 -> session B;
+                #    PostgreSQL MUST roll back base_fp too so BOTH remain on A!
+                await conn.execute(
+                    f"""
+                    CREATE OR REPLACE FUNCTION {trig_fn}() RETURNS trigger AS $$
+                    BEGIN
+                        IF NEW.fingerprint = '{alias2}' AND NEW.client_session_id = '{csid_b}' THEN
+                            RAISE EXCEPTION 'simulated mid-batch alias2 failure';
+                        END IF;
+                        RETURN NEW;
+                    END;
+                    $$ LANGUAGE plpgsql;
+                    CREATE TRIGGER {trig_name}
+                        BEFORE UPDATE ON core.onboard_pins
+                        FOR EACH ROW EXECUTE FUNCTION {trig_fn}();
+                    """
+                )
+                assert await session_mod.set_onboard_pin(
+                    base_fp, au_b, csid_b, extra_candidates=[alias2],
+                ) is False
+                assert await backend.lookup_onboard_pin_pg(base_fp) == csid_a
+                assert await backend.lookup_onboard_pin_pg(alias2) == csid_a
+
+                # 3. Drop failure trigger -> normal multi-alias rebind updates BOTH to B.
+                await conn.execute(f"DROP TRIGGER IF EXISTS {trig_name} ON core.onboard_pins")
+                await conn.execute(f"DROP FUNCTION IF EXISTS {trig_fn}()")
+                assert await session_mod.set_onboard_pin(
+                    base_fp, au_b, csid_b, extra_candidates=[alias2],
+                ) is True
+                assert await backend.lookup_onboard_pin_pg(base_fp) == csid_b
+                assert await backend.lookup_onboard_pin_pg(alias2) == csid_b
+
+                # 4. Atomic if_absent=True across [base_fp (live B), alias3 (empty)]:
+                #    preserves live base_fp on B while claiming empty alias3 for C!
+                wrote_any, nx_blocked = await backend.set_onboard_pins_pg(
+                    [base_fp, alias3], au_c, csid_c, ttl_seconds=60, if_absent=True,
+                )
+                assert wrote_any is True
+                assert nx_blocked == {base_fp}
+                assert await backend.lookup_onboard_pin_pg(base_fp) == csid_b
+                assert await backend.lookup_onboard_pin_pg(alias3) == csid_c
+        finally:
+            await conn.execute(f"DROP TRIGGER IF EXISTS {trig_name} ON core.onboard_pins")
+            await conn.execute(f"DROP FUNCTION IF EXISTS {trig_fn}()")
+            await conn.execute(
+                "DELETE FROM core.onboard_pins WHERE fingerprint = ANY($1::text[])",
+                [base_fp, alias2, alias3],
+            )
