@@ -661,6 +661,17 @@ def _safe_background_task_spawns(monkeypatch):
     monkeypatch.setattr(background_tasks, "create_tracked_task", _safe_create_task)
 
 
+@pytest.fixture
+def no_live_embeddings(monkeypatch):
+    """Keep text-only KG tests independent of installed embedding models.
+
+    Writes can schedule a background vector refresh and searches can encode a
+    query even for rows without vectors. Loading a model can contact the model
+    hub and leave OpenMP variables in the test process.
+    """
+    monkeypatch.setenv("UNITARES_EMBEDDING_RUNTIME", "none")
+
+
 @pytest.fixture(autouse=True)
 def _isolate_knowledge_graph_singleton():
     """
