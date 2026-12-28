@@ -1494,7 +1494,7 @@ class TestErrorHandling:
         completed = asyncio.Event()
         cancelled = False
 
-        async def _hung_clear(host_id: str) -> None:
+        async def _hung_clear(host_id: str, **kwargs) -> None:
             nonlocal cancelled
             try:
                 await release.wait()

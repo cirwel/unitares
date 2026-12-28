@@ -624,7 +624,7 @@ async def test_hf_clear_bounded_defers_and_coalesces_slow_clear(monkeypatch):
     calls = 0
     cancelled = False
 
-    async def _slow_clear(host_id: str) -> None:
+    async def _slow_clear(host_id: str, **kwargs) -> None:
         nonlocal calls, cancelled
         calls += 1
         started.set()
@@ -785,6 +785,40 @@ async def test_load_from_store_starting_mid_clear_delete_cannot_resurrect_cooldo
     assert adopted == 0
     assert ha.cooldown("hf:router", now=now + 1) is None
     assert not pg_db.rows
+
+
+@pytest.mark.asyncio
+async def test_delayed_hf_clear_cannot_erase_newer_failure_recorded_before_task_starts(
+    monkeypatch, pg_db
+):
+    """If an earlier success schedules clear_async via _clear_hf_cooldown_bounded
+    (ensure_future) and an already-ready failure runs before that clear task
+    starts and acquires _write_lock, clear_async sees the newer failure epoch
+    and skips clearing so the newer cooldown survives."""
+    from src.mcp_handlers.support import model_inference
+
+    now = 1_790_000_000.0
+    monkeypatch.setattr(ha, "_get_db", lambda: pg_db)
+    monkeypatch.setattr(ha, "_redis_configured", lambda: False)
+
+    # Queue t_clear ahead of t_fail on the ready queue:
+    # 1. t_clear runs first, captures epoch=0, calls ensure_future(clear_async)
+    #    which appends clear_task BEHIND t_fail on the ready queue, then yields.
+    # 2. t_fail runs next (before clear_task starts!), bumps epoch 0 -> 1, and
+    #    acquires _write_lock first to record the quota cooldown.
+    # 3. clear_task runs last, acquires _write_lock, sees epoch 1 != 0, and skips.
+    t_clear = asyncio.create_task(
+        model_inference._clear_hf_cooldown_bounded(budget_s=1.0)
+    )
+    t_fail = asyncio.create_task(
+        ha.record_unavailable_async(
+            "hf:router", {"reason": "quota", "stated_reset": None}, detail="429", now=now,
+        )
+    )
+    await asyncio.gather(t_clear, t_fail)
+
+    assert ha.cooldown("hf:router", now=now + 1) is not None
+    assert "hf:router" in pg_db.rows
 
 
 @pytest.mark.asyncio

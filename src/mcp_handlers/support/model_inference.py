@@ -95,7 +95,9 @@ async def _clear_hf_cooldown_bounded(
     epoch = host_availability.record_epoch("hf:router")
     entry = _inflight_hf_clears.get(loop)
     if entry is None or entry[0].done() or entry[1] != epoch:
-        task = asyncio.ensure_future(host_availability.clear_async("hf:router"))
+        task = asyncio.ensure_future(
+            host_availability.clear_async("hf:router", expected_epoch=epoch)
+        )
         _inflight_hf_clears[loop] = (task, epoch)
         task.add_done_callback(_on_hf_clear_done)
     else:

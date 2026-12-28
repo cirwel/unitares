@@ -526,10 +526,19 @@ async def record_unavailable_async(
     return view
 
 
-async def clear_async(host_id: str) -> None:
+async def clear_async(
+    host_id: str,
+    *,
+    expected_epoch: Optional[int] = None,
+) -> None:
     """``clear`` with the PostgreSQL row (and any legacy Redis key when Redis
     is enabled) removed too, so a restart after a recovered provider does not
     bring back its old window.
+
+    When ``expected_epoch`` is supplied, the clear is skipped if a newer
+    failure has already bumped ``record_epoch(host_id)`` before this task
+    acquired the per-host write lock, preventing a delayed clear from erasing
+    a later failure's cooldown.
 
     When Redis is enabled, the PostgreSQL and legacy Redis deletes execute
     concurrently so the store-delete phase (once the per-host write lock is
@@ -541,6 +550,8 @@ async def clear_async(host_id: str) -> None:
     redis_configured = _redis_configured()
     redis_result: Any = None
     async with _write_lock(host_id):
+        if expected_epoch is not None and record_epoch(host_id) != expected_epoch:
+            return
         try:
             clear(host_id)
             now = time.time()
