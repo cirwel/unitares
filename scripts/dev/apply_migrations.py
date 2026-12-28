@@ -3,8 +3,9 @@
 
 Runs the numbered SQL files in ``db/postgres/migrations/`` whose version is on
 disk but not yet recorded in ``core.schema_migrations``, in version order,
-through ``psql`` — exactly as a human would by hand (``psql -f``), into the same
-table. It is a governed *executor* for the existing migration convention, **not
+through ``psql`` — as a human would by hand (``psql -f``), into the same
+table, after one statement that puts Apache AGE's schema on the search path
+where a database has it (``GRAPH_SEARCH_PATH_SQL``). It is a governed *executor* for the existing migration convention, **not
 a new migration layer**: it owns no version table of its own and changes no
 apply semantics. Drift *detection* stays owned by ``unitares_doctor.py``; this
 tool imports the doctor's source/registry parsers so the two never diverge.
@@ -40,8 +41,6 @@ apply/verify failure.
 from __future__ import annotations
 
 import argparse
-import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -148,28 +147,26 @@ def file_for_version(version: int) -> Path | None:
     return matches[0] if matches else None
 
 
-def graph_search_path(db_url: str) -> str | None:
-    """The session search path with ``ag_catalog`` added, where that schema exists.
-
-    Apache AGE keeps the operators for its graph ids there. A migration that
-    joins graph tables fails without it (089 did: ``operator does not exist:
-    ag_catalog.graphid = ag_catalog.graphid``), and passes on a test database
-    that has no graph. None when the database has no ``ag_catalog``, when the
-    path already names it, or when the path cannot be read.
-    """
-    proc = subprocess.run(
-        ["psql", db_url, "-X", "-Atqc",
-         "SELECT current_setting('search_path') WHERE to_regnamespace('ag_catalog') IS NOT NULL"],
-        capture_output=True, text=True, timeout=10,
-    )
-    current = proc.stdout.strip()
-    if proc.returncode != 0 or not current:
-        return None
-    names = [name.strip() for name in current.split(",")]
-    # A name that would need quoting inside PGOPTIONS is not worth guessing at.
-    if "ag_catalog" in names or not all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*|"\$user"', n) for n in names):
-        return None
-    return ",".join([*names, "ag_catalog"])
+# Run in the migration's own session, before its file. Apache AGE keeps the
+# operators for its graph ids in ag_catalog; a migration that joins graph tables
+# fails without it on the search path (089 did: "operator does not exist:
+# ag_catalog.graphid = ag_catalog.graphid") and passes on a test database that
+# has no graph. Last on the path, so it shadows nothing the file already
+# resolved. Does nothing where the schema is absent or already on the path.
+GRAPH_SEARCH_PATH_SQL = """
+DO $do$
+BEGIN
+    IF to_regnamespace('ag_catalog') IS NOT NULL
+       AND NOT ('ag_catalog' = ANY (current_schemas(true))) THEN
+        PERFORM set_config(
+            'search_path',
+            concat_ws(', ', NULLIF(current_setting('search_path'), ''), 'ag_catalog'),
+            false
+        );
+    END IF;
+END
+$do$;
+""".strip()
 
 
 def apply_file(db_url: str, path: Path) -> bool:
@@ -180,16 +177,14 @@ def apply_file(db_url: str, path: Path) -> bool:
     cannot run inside a single transaction. Resolve psql's repo-relative
     includes from this checkout, independent of the caller's working directory,
     and disable startup files so they cannot redirect or inject migration SQL.
+
+    One statement runs first in the same session: it adds ``ag_catalog`` to the
+    end of the search path where that schema exists (``GRAPH_SEARCH_PATH_SQL``).
     """
-    env = None
-    search_path = graph_search_path(db_url)
-    if search_path:
-        # Last on the path, so nothing in it shadows a name the file meant.
-        options = f"{os.environ.get('PGOPTIONS', '')} -c search_path={search_path}".strip()
-        env = {**os.environ, "PGOPTIONS": options}
     proc = subprocess.run(
-        ["psql", db_url, "-X", "-v", "ON_ERROR_STOP=1", "-q", "-f", str(path.resolve())],
-        capture_output=True, text=True, cwd=REPO_ROOT, env=env,
+        ["psql", db_url, "-X", "-v", "ON_ERROR_STOP=1", "-q",
+         "-c", GRAPH_SEARCH_PATH_SQL, "-f", str(path.resolve())],
+        capture_output=True, text=True, cwd=REPO_ROOT,
     )
     if proc.stdout.strip():
         print(proc.stdout.strip())
