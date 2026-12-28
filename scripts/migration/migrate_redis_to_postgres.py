@@ -486,6 +486,8 @@ async def _migrate_session_bindings(
 
         public_agent_id = data.get("public_agent_id")
         display_agent_id = data.get("display_agent_id")
+        raw_label = data.get("label") or data.get("agent_label")
+        agent_label = raw_label if isinstance(raw_label, str) and raw_label else None
         api_key_hash = data.get("api_key_hash") or None
         spawn_reason = data.get("spawn_reason")
         bind_ip_ua = data.get("bind_ip_ua")
@@ -497,9 +499,9 @@ async def _migrate_session_bindings(
             "INSERT INTO core.session_bindings "
             "(session_key, agent_uuid, public_agent_id, display_agent_id, "
             "api_key_hash, spawn_reason, bind_ip_ua, trajectory_required, "
-            "bind_count, bound_at, expires_at) "
+            "bind_count, bound_at, expires_at, agent_label) "
             "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, clock_timestamp()), "
-            "clock_timestamp() + ($11 * INTERVAL '1 millisecond')) "
+            "clock_timestamp() + ($11 * INTERVAL '1 millisecond'), $12) "
             "ON CONFLICT (session_key) DO UPDATE SET "
             "agent_uuid = EXCLUDED.agent_uuid, "
             "public_agent_id = EXCLUDED.public_agent_id, "
@@ -510,7 +512,8 @@ async def _migrate_session_bindings(
             "trajectory_required = EXCLUDED.trajectory_required, "
             "bind_count = EXCLUDED.bind_count, "
             "bound_at = EXCLUDED.bound_at, "
-            "expires_at = EXCLUDED.expires_at "
+            "expires_at = EXCLUDED.expires_at, "
+            "agent_label = EXCLUDED.agent_label "
             "WHERE core.session_bindings.expires_at IS NOT NULL "
             "AND core.session_bindings.expires_at <= clock_timestamp()",
             session_key,
@@ -524,6 +527,7 @@ async def _migrate_session_bindings(
             bind_count,
             bound_at,
             pttl,
+            agent_label,
         )
         if tag == "INSERT 0 1":
             stats.migrated += 1

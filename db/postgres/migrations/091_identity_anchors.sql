@@ -26,6 +26,16 @@ CREATE INDEX IF NOT EXISTS idx_identity_anchors_expires
 COMMENT ON TABLE core.identity_anchors IS
     'Durable fingerprint -> last resumed identity anchors for pre-mint recovery without requiring Redis.';
 
+-- Preserve labels for lazy (persist=False) session bindings across restarts
+-- without requiring Redis. Guarded for fresh/minimal databases.
+DO $$
+BEGIN
+    IF to_regclass('core.session_bindings') IS NOT NULL THEN
+        EXECUTE 'ALTER TABLE core.session_bindings ADD COLUMN IF NOT EXISTS agent_label TEXT NULL';
+    END IF;
+END
+$$;
+
 -- Extend migration 090's reaper so expired rows across sessions, mirrors,
 -- durable runtime-state tables, and identity_anchors are physically deleted.
 -- Guard optional/later-migration tables with to_regclass() + dynamic EXECUTE so

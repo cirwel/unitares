@@ -38,6 +38,7 @@ def test_migration_091_is_transactional_and_registered():
     assert sql.index("INSERT INTO core.schema_migrations") < sql.index("COMMIT;")
     assert "VALUES (91, 'identity_anchors'" in sql
     assert "ON CONFLICT (version) DO NOTHING" in sql
+    assert "ADD COLUMN IF NOT EXISTS agent_label TEXT NULL" in sql
 
 
 def test_migration_091_uses_zero_postgres_extensions_and_no_fks():
@@ -1380,4 +1381,88 @@ async def test_live_pg_set_onboard_pins_atomic_rebind_and_rollback(monkeypatch):
             await conn.execute(
                 "DELETE FROM core.onboard_pins WHERE fingerprint = ANY($1::text[])",
                 [base_fp, alias2, alias3],
+            )
+
+
+@pytest.mark.asyncio
+async def test_live_pg_lazy_identity_preserves_label_across_restart_without_redis(monkeypatch):
+    """Round-19 Codex #1: a lazy (persist=False) session minted with a label
+    must persist agent_label in core.session_bindings, survive clearing
+    _session_identities (restart) with Redis disabled, and resolve with its
+    label intact — while rebinding the same session_key to a different UUID
+    with label=None must NOT leak the prior agent's label."""
+    from src.cache.session_cache import SessionCache, _fallback_cache
+    from src.mcp_handlers.context import SessionSignals
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "strict")
+
+    au1 = str(uuid.uuid4())
+    au2 = str(uuid.uuid4())
+    sk = f"agent-{au1[:12]}"
+    fp = "127.0.0.1:lazybot1"
+    sig = SessionSignals(ip_ua_fingerprint=fp, user_agent="test-lazy/1")
+
+    async with _live_test_db_conn() as conn:
+        await conn.execute(MIGRATION.read_text(encoding="utf-8"))
+        backend = _DirectSessionBackend(conn)
+        try:
+            in_memory: dict = {}
+            bind_fps: dict = {}
+            _fallback_cache.clear()
+            with patch.object(persistence, "get_db", return_value=backend), \
+                 patch.object(resolution, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch.object(shared, "_session_identities", in_memory), \
+                 patch.object(shared, "_bind_fingerprints", bind_fps), \
+                 patch("src.mcp_handlers.context.get_session_signals", return_value=sig), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+                # 1. Cache lazy session with label="LazyBot" (persist=False).
+                await persistence._cache_session(
+                    sk, au1, display_agent_id="LazyDisplay", label="LazyBot", mint_guard=True,
+                )
+
+                # 2. Simulate full server restart: wipe in-memory caches completely.
+                in_memory.clear()
+                bind_fps.clear()
+                _fallback_cache.clear()
+
+                # 3. Resolve via PG-primary path -> label="LazyBot" survives restart!
+                res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+                assert res.get("agent_uuid") == au1
+                assert res.get("persisted") is False
+                assert res.get("source") == "postgres"
+                assert res.get("label") == "LazyBot"
+
+                # SessionCache.get() also exposes the label from core.session_bindings.
+                sc_row = await SessionCache().get(sk)
+                assert sc_row is not None
+                assert sc_row["label"] == "LazyBot"
+                assert sc_row["agent_label"] == "LazyBot"
+
+                # 4. Same-agent refresh with agent_label=None preserves "LazyBot".
+                await backend.upsert_session_binding(
+                    sk, au1, display_agent_id="LazyDisplay", expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+                )
+                row_same = await backend.get_session_binding(sk)
+                assert row_same["agent_label"] == "LazyBot"
+
+                # 5. Rebind to DIFFERENT agent_uuid with agent_label=None must NOT leak "LazyBot".
+                await backend.upsert_session_binding(
+                    sk, au2, display_agent_id="OtherDisplay", expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+                )
+                row_other = await backend.get_session_binding(sk)
+                assert row_other["agent_uuid"] == au2
+                assert row_other["agent_label"] is None
+        finally:
+            _fallback_cache.clear()
+            await conn.execute(
+                "DELETE FROM core.session_bindings WHERE session_key = $1", sk
             )

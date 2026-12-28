@@ -77,6 +77,9 @@ async def _pg_get_session_binding(session_id: str) -> Optional[Dict[str, Any]]:
             payload["bind_ip_ua"] = row["bind_ip_ua"]
         if row.get("spawn_reason"):
             payload["spawn_reason"] = row["spawn_reason"]
+        if row.get("agent_label"):
+            payload["label"] = row["agent_label"]
+            payload["agent_label"] = row["agent_label"]
         return payload
     except Exception as e:
         logger.debug(f"PostgreSQL session binding read skipped: {e}")

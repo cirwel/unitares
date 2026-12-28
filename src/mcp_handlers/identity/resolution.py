@@ -1723,7 +1723,10 @@ async def resolve_session_identity(
 
                 if resume:
                     persisted = await _agent_exists_in_postgres(agent_uuid)
-                    label = await _get_agent_label(agent_uuid) if persisted else None
+                    label = (
+                        (await _get_agent_label(agent_uuid) if persisted else None)
+                        or pg_binding.get("agent_label")
+                    )
                     if not label:
                         try:
                             from .shared import _session_identities
@@ -1955,6 +1958,7 @@ async def resolve_session_identity(
                                                 bind_ip_ua=cached.get("bind_ip_ua"),
                                                 trajectory_required=bool(cached.get("trajectory_required", False)),
                                                 mint_guard=True,
+                                                agent_label=label or cached.get("label") or cached.get("agent_label"),
                                             ),
                                             timeout=_PG_READ_TIMEOUT,
                                         )
@@ -2051,6 +2055,7 @@ async def resolve_session_identity(
                                         bind_ip_ua=mem_cached.get("bind_ip_ua"),
                                         trajectory_required=bool(mem_cached.get("trajectory_required", False)),
                                         mint_guard=True,
+                                        agent_label=label or mem_cached.get("label") or mem_cached.get("agent_label"),
                                     ),
                                     timeout=_PG_READ_TIMEOUT,
                                 )

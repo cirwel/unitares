@@ -261,6 +261,7 @@ async def _cache_session(
                 bind_ip_ua=bind_ip_ua,
                 trajectory_required=trajectory_required,
                 mint_guard=mint_guard,
+                agent_label=label,
             ),
             timeout=_PG_WRITE_TIMEOUT,
         )
@@ -364,6 +365,7 @@ async def _shadow_mirror_session_binding(
     bind_ip_ua: Optional[str] = None,
     trajectory_required: bool = False,
     mint_guard: bool = False,
+    agent_label: Optional[str] = None,
 ) -> Optional[str]:
     """Write a durable session binding to PostgreSQL core.session_bindings.
 
@@ -403,6 +405,7 @@ async def _shadow_mirror_session_binding(
             trajectory_required=trajectory_required,
             expires_at=expires_at,
             mint_guard=mint_guard,
+            agent_label=agent_label,
         )
         outcome = await outcome_res if inspect.isawaitable(outcome_res) else outcome_res
         if outcome == "blocked":

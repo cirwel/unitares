@@ -107,6 +107,7 @@ class _FakePGConn:
                 "bind_count": args[8],
                 "bound_at": args[9],
                 "ttl_ms": args[10],
+                "agent_label": args[11],
                 "expired": False,
                 "permanent": False,
             }
@@ -175,6 +176,7 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
             "agent_id": u1,
             "public_agent_id": "Claude_20261228",
             "display_agent_id": "Claude_20261228",
+            "label": "LazyMigrated",
             "bind_ip_ua": "127.0.0.1:abc",
             "spawn_reason": "explicit",
             "trajectory_required": True,
@@ -312,6 +314,7 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     assert pg.oauth["client:dcr-expired"]["value"] == '{"live":"redis"}'  # expired PG reclaimed
     assert pg.oauth["client:dcr-nottl"]["ttl_ms"] == mig.DEFAULT_OAUTH_TTL_MS
     assert pg.sessions["agent-expired-shadow"]["agent_uuid"] == u1  # expired PG reclaimed
+    assert pg.sessions["agent-111111111111"]["agent_label"] == "LazyMigrated"
     assert pg.sessions["agent-perm-pg"]["agent_uuid"] == u2  # permanent PG preserved
     assert "orphan-no-ttl" not in pg.sessions  # TTL-less orphan NOT migrated
     assert pg.pins["ua:expired-pin"]["client_session_id"] == "fresh-from-redis"
@@ -621,7 +624,11 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     await r.set(f"unitares:oauth:{oauth_key}", '{"dcr":true}', ex=600)
     await r.set(f"unitares:oauth:{oauth_exp_key}", '{"reclaimed":true}', ex=600)
-    await r.set(f"session:{sk}", json.dumps({"agent_id": u1, "bind_ip_ua": "1.2.3.4:fp"}), ex=600)
+    await r.set(
+        f"session:{sk}",
+        json.dumps({"agent_id": u1, "bind_ip_ua": "1.2.3.4:fp", "label": "LazyLiveMigrated"}),
+        ex=600,
+    )
     await r.set(f"session:{sk_exp}", json.dumps({"agent_id": u1, "display_agent_id": "Fresh"}), ex=600)
     await r.set(f"session:{orphan_sk}", json.dumps({"agent_id": u2}))  # PTTL=-1 orphan
     await r.set(f"recent_onboard:{fp}", json.dumps({"agent_uuid": u1, "client_session_id": sk}), ex=600)
@@ -693,6 +700,13 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
             assert reclaimed_sb["agent_uuid"] == u1
             assert reclaimed_sb["display_agent_id"] == "Fresh"
             assert reclaimed_sb["expires_at"] > datetime.now(timezone.utc)
+
+            migrated_sb = await conn.fetchrow(
+                "SELECT agent_uuid, agent_label FROM core.session_bindings WHERE session_key = $1",
+                sk,
+            )
+            assert migrated_sb["agent_uuid"] == u1
+            assert migrated_sb["agent_label"] == "LazyLiveMigrated"
 
             # Orphan TTL-less session was NOT inserted into PG and WAS deleted from Redis.
             assert await conn.fetchval(

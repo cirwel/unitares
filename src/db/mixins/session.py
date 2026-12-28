@@ -210,6 +210,7 @@ class SessionMixin:
         trajectory_required: bool = False,
         expires_at=None,
         mint_guard: bool = False,
+        agent_label: Optional[str] = None,
     ) -> str:
         """Upsert a session_key -> agent_uuid binding into core.session_bindings.
 
@@ -239,8 +240,8 @@ class SessionMixin:
             INSERT INTO core.session_bindings (
                 session_key, agent_uuid, public_agent_id, display_agent_id,
                 api_key_hash, spawn_reason, bind_ip_ua, trajectory_required,
-                bound_at, expires_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9)
+                bound_at, expires_at, agent_label
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10)
             ON CONFLICT (session_key) DO UPDATE SET
                 agent_uuid          = EXCLUDED.agent_uuid,
                 public_agent_id     = EXCLUDED.public_agent_id,
@@ -251,7 +252,13 @@ class SessionMixin:
                 bound_at            = CASE WHEN EXCLUDED.bind_ip_ua IS NOT NULL THEN now() ELSE core.session_bindings.bound_at END,
                 trajectory_required = EXCLUDED.trajectory_required,
                 bind_count          = core.session_bindings.bind_count + 1,
-                expires_at          = EXCLUDED.expires_at
+                expires_at          = EXCLUDED.expires_at,
+                agent_label         = CASE
+                    WHEN core.session_bindings.agent_uuid = EXCLUDED.agent_uuid
+                         AND (core.session_bindings.expires_at IS NULL OR core.session_bindings.expires_at > now())
+                    THEN COALESCE(EXCLUDED.agent_label, core.session_bindings.agent_label)
+                    ELSE EXCLUDED.agent_label
+                END
             {guard_clause}
             RETURNING (xmax = 0) AS inserted
         """
@@ -260,7 +267,7 @@ class SessionMixin:
                 sql,
                 session_key, agent_uuid, public_agent_id, display_agent_id,
                 api_key_hash, spawn_reason, bind_ip_ua, trajectory_required,
-                expires_at,
+                expires_at, agent_label,
             )
         if row is None:
             return "blocked"
@@ -279,7 +286,7 @@ class SessionMixin:
                 """
                 SELECT session_key, agent_uuid, public_agent_id, display_agent_id,
                        api_key_hash, spawn_reason, bind_ip_ua, trajectory_required,
-                       bind_count, bound_at, expires_at
+                       bind_count, bound_at, expires_at, agent_label
                 FROM core.session_bindings
                 WHERE session_key = $1
                   AND (expires_at IS NULL OR expires_at > now())
