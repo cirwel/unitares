@@ -25,8 +25,27 @@ entry; otherwise they start a second server with its own data.
 | In a terminal | |
 |---|---|
 | `uvx unitares` | start it, print the dashboard address, offer to connect Claude Code, Codex and Antigravity, and check that an agent's command reaches it |
+| `uvx unitares connect --dry-run` | show what would be added for the running server |
+| `uvx unitares connect --yes` | add missing entries without prompting, even after the first welcome |
 | `uvx unitares status` | show the dashboard, your data and your settings file |
 | `uvx unitares stop` | stop it and keep your data |
+
+Run `uvx unitares connect` in a terminal to confirm the changes yourself.
+It leaves existing entries alone, including disabled ones and plugin entries.
+Start your server before using `connect`. A nonzero exit status means no
+supported client was found, setup could not finish, or a client reported
+a failing connection. Check the output for any entries already added.
+
+For Docker, Homebrew or a server you run from source, use `connect` while
+that server is running. Set `UNITARES_LOCAL_PORT` if it uses a different port.
+Both the welcome and `connect` register its HTTP address directly. If it stops,
+restart it to reconnect. A manually added `uvx unitares` launcher can start
+a separate local store during an outage. Setup warns about recognized active
+launchers and leaves them in place. To switch an existing launcher to
+HTTP, remove that entry in your client first, then run `connect` again.
+Automatic setup checks the endpoint without credentials. If the server
+requires authentication, configure the HTTP address and authentication
+in each client manually.
 
 The settings file, `settings.toml`, turns four parts on or off: `file_claims`,
 `other_models`, `check_in_scores` (EISV) and `search_by_meaning`. All four start on. A change

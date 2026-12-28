@@ -7,7 +7,7 @@ One command does everything a person needs:
   machine, however it was installed, the agent joins that one instead.
 - Typed in a terminal, it starts the server and prints the dashboard address.
 
-``unitares status`` and ``unitares stop`` are the only other commands.
+``unitares connect`` registers a running server. See also ``status`` and ``stop``.
 
 Everything lives in one directory (``$XDG_DATA_HOME/unitares/server``): the
 database, the settings, the server's own data and its log. The database is a private
@@ -37,8 +37,6 @@ import sys
 import time
 import tomllib
 from typing import Any, Iterator, NamedTuple
-import urllib.error
-import urllib.request
 
 try:
     import fcntl
@@ -106,12 +104,14 @@ def server_home() -> Path:
 def _health(port: int, timeout: float = 1.0) -> dict[str, Any] | None:
     """The /health answer of a UNITARES server on this port, or None."""
     try:
-        try:
-            reply = urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout)
-        except urllib.error.HTTPError as exc:
-            reply = exc  # A starting server answers 503 with the same kind of body.
-        with reply:
-            body = reply.read(65536)
+        # Discovery stays on loopback even with a proxy configured. A warming
+        # server may return 503 with a useful body, but never follow redirects.
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as client:
+            client.request("GET", "/health")
+            with client.getresponse() as reply:
+                if 300 <= reply.status < 400:
+                    return None
+                body = reply.read(65536)
     except (OSError, ValueError, http.client.HTTPException):
         return None
     try:
@@ -756,6 +756,10 @@ def _authorization() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+def _mcp_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}/mcp/"
+
+
 async def _join(port: int) -> None:
     """Pass MCP messages between this agent's stdio and the shared server."""
     import anyio
@@ -767,7 +771,7 @@ async def _join(port: int) -> None:
     async with (
         stdio_server() as (from_agent, to_agent),
         create_mcp_http_client(headers=_authorization()) as http,
-        streamable_http_client(f"http://127.0.0.1:{port}/mcp/", http_client=http) as streams,
+        streamable_http_client(_mcp_url(port), http_client=http) as streams,
         anyio.create_task_group() as tasks,
     ):
         from_server, to_server = streams[0], streams[1]
@@ -879,10 +883,18 @@ _TURN_ON = {
 }
 
 
+class _Server(NamedTuple):
+    name: str
+    enabled: bool
+    failed: bool
+    launcher: bool
+
+
 class _Listing(NamedTuple):
     state: str | None  # "connected", "failing", "off" or "missing"; None: the tool could not say.
     plugin: bool
     off: str = "unitares"  # The name of an entry that is turned off or failing.
+    launcher: str | None = None
 
 
 def _ours(name: str) -> bool:
@@ -893,53 +905,91 @@ def _ours(name: str) -> bool:
     return name in ("unitares", "unitares-governance") or name.startswith("plugin:unitares-governance:")
 
 
-def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
-    """(name, turned on, failed its tool's last check) for each server in a
-    tool's list, or None if unreadable. Only Claude Code says the last."""
+def _launcher(command: str) -> bool:
+    # Claude Code and Antigravity print the executable path without quoting
+    # spaces. Match the whole invocation, never a URL or a longer argument list.
+    if "://" in command or re.search(r"\s+(?:/|-\S)", command):
+        return False
+    return re.fullmatch(r"(?:/.*/)?(?:uvx\s+unitares|unitares)", command.strip()) is not None
+
+
+def _codex_launcher(entry: dict) -> bool:
+    transport = entry.get("transport")
+    if not isinstance(transport, dict) or transport.get("type") != "stdio":
+        return False
+    command = transport.get("command")
+    if not isinstance(command, str):
+        return False
+    args = transport.get("args") or []
+    return (Path(command).name, args) in (("uvx", ["unitares"]), ("unitares", []))
+
+
+def _servers(tool: _Tool, output: str) -> list[_Server] | None:
+    """Keep launcher detection tied to each entry, without retaining its arguments."""
     if tool.program == "codex":
         try:
             entries = json.loads(output)
         except ValueError:
             return None
-        if not isinstance(entries, list):
+        if not isinstance(entries, list) or any(
+            not isinstance(e, dict) or not isinstance(e.get("name"), str) or not e["name"] for e in entries
+        ):
             return None
-        return [(str(entry.get("name", "")), entry.get("enabled") is not False, False)
-                for entry in entries if isinstance(entry, dict)]
+        return [_Server(e["name"], e.get("enabled") is not False, False, _codex_launcher(e)) for e in entries]
+    # These tools can overwrite entries. Only a recognized listing establishes
+    # absence, especially when an unattended caller accepts all proposed adds.
+    if output.strip() in (
+        "No MCP servers configured.",
+        "No MCP servers configured. Use `claude mcp add` to add a server.",
+    ):
+        return []
     if tool.program == "agy":
-        # A table: NAME TYPE STATUS COMMAND/URL, after a header row.
-        rows = [line.split() for line in output.splitlines() if line.strip()]
-        return [(row[0], len(row) < 3 or row[2].lower() != "disabled", False) for row in rows if row[0] != "NAME"]
+        rows = [line.split(maxsplit=3) for line in output.splitlines() if line.strip()]
+        if not rows or rows[0][:3] != ["NAME", "TYPE", "STATUS"] or any(len(row) < 3 for row in rows[1:]):
+            return None
+        return [
+            _Server(row[0], row[2].lower() != "disabled", False,
+                    len(row) == 4 and row[1].lower() == "stdio" and _launcher(row[3]))
+            for row in rows[1:]
+        ]
     # Claude Code: one "name: command - status" line per server.
-    return [
-        (match.group(1), True, "failed" in line.rsplit(" - ", 1)[-1].lower())
-        for line in output.splitlines() if (match := re.match(r"(\S+): ", line))
-    ]
+    servers = []
+    for line in output.splitlines():
+        if not line.strip() or line.strip() in ("Checking MCP server health…", "Checking MCP server health..."):
+            continue
+        match = re.match(r"(\S+): (.*) - (.*)", line)
+        if not match:
+            return None
+        name, command, status = match.groups()
+        if status.startswith("Not checked"):
+            command = command.removesuffix(" -")  # Claude prints " - - Not checked".
+        servers.append(_Server(name, True, "failed" in status.lower(), _launcher(command)))
+    return servers or None
 
 
 def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
     """What a tool's own server list says about UNITARES."""
     try:
-        # From this install's folder, which no tool trusts as a project, so
-        # Claude Code lists its servers without starting each one to check it.
         done = subprocess.run(
             [path, *tool.list_args], cwd=home, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=30,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return _Listing(None, False)
     servers = _servers(tool, done.stdout) if done.returncode == 0 else None
     if servers is None:
         return _Listing(None, False)
-    ours = [(name, on, failed) for name, on, failed in servers if _ours(name)]
-    plugin = any(
-        name.lower() == "unitares-governance" or name.lower().startswith("plugin:unitares-governance:")
-        for name, _, _ in servers
-    )
-    if any(on and not failed for _, on, failed in ours):
-        return _Listing("connected", plugin)
-    if any(on for _, on, _ in ours):
-        return _Listing("failing", plugin, next(name for name, on, _ in ours if on))
-    return _Listing("off", plugin, ours[0][0]) if ours else _Listing("missing", plugin)
+    ours = [s for s in servers if _ours(s.name)]
+    plugin = any(s.name.lower() != "unitares" for s in ours)
+    enabled = [s for s in ours if s.enabled]
+    launcher = next((s.name for s in enabled if s.launcher), None)
+    if any(not s.failed for s in enabled):
+        return _Listing("connected", plugin, launcher=launcher)
+    if enabled:
+        return _Listing("failing", plugin, enabled[0].name, launcher)
+    if ours:
+        return _Listing("off", plugin, ours[0].name, ours[0].name if ours[0].launcher else None)
+    return _Listing("missing", plugin)
 
 
 def _agent_entry() -> list[str] | None:
@@ -967,7 +1017,19 @@ def _entry_environment(home: Path) -> dict[str, str]:
     return env
 
 
-def _add_command(tool: _Tool, path: str, entry: list[str], env: dict[str, str]) -> list[str]:
+# A URL pins an independently managed server. Only a local install gets a
+# launcher, which can create a new store when no server answers.
+_Entry = str | list[str]
+
+
+def _add_command(tool: _Tool, path: str, entry: _Entry, env: dict[str, str]) -> list[str]:
+    if isinstance(entry, str):
+        if tool.program == "claude":
+            return [path, "mcp", "add", "--scope", "user", "--transport", "http", "unitares", entry]
+        if tool.program == "codex":
+            return [path, "mcp", "add", "unitares", "--url", entry]
+        return [path, "mcp", "add", "--type", "http", "unitares", entry]
+
     settings = [f"{name}={value}" for name, value in env.items()]
     if tool.program == "claude":
         # The name comes first: `-e` takes every value up to the next option.
@@ -1044,8 +1106,11 @@ def _entry_answers(entry: list[str], env: dict[str, str]) -> str | None:
             answer = json.loads(reply.split(b"\n", 1)[0])
         except ValueError:
             answer = None
-        if isinstance(answer, dict) and isinstance(answer.get("result"), dict) and answer["result"].get("serverInfo"):
-            return None
+        if isinstance(answer, dict) and answer.get("id") == request["id"] and isinstance(answer.get("result"), dict):
+            info = answer["result"].get("serverInfo")
+            if isinstance(info, dict) and info.get("name") == "unitares":
+                return None
+            return "the reply was not from UNITARES"
         errors.seek(0)
         said = [line for line in errors.read().decode(errors="replace").splitlines() if line.strip()]
     return said[-1].strip() if said else "it did not answer"
@@ -1078,36 +1143,92 @@ def _ask(question: str, wait: float = 120.0) -> bool:
     return typed.split(b"\n", 1)[0].decode(errors="replace").strip().lower() in ("", "y", "yes")
 
 
-def _welcome(home: Path, port: int) -> None:
-    """Set up this computer's agents, check the connection, say what to try.
+def _http_answers(url: str) -> str | None:
+    """Initialize MCP at the precise address the clients will save, without
+    redirects, proxy settings or credentials from this terminal."""
+    import anyio
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+    from src.mcp_compat import mcp_httpx
 
-    The first time in full. After that, plugin users among others type
-    `unitares` after each restart, so only what still needs doing is shown.
-    """
+    async def check() -> str:
+        with anyio.fail_after(15):
+            async with mcp_httpx().AsyncClient(trust_env=False, follow_redirects=False) as http:
+                async with streamable_http_client(url, http_client=http) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        # The SDK attribute changed in 2.x, the wire name did not.
+                        reply = (await session.initialize()).model_dump(by_alias=True)
+                        return reply["serverInfo"]["name"]
+
+    try:
+        name = anyio.run(check)
+    except Exception:
+        return "MCP initialization failed. Check the server address and any required authentication"
+    return None if name == "unitares" else "the reply was not from UNITARES"
+
+
+def _register(tool: _Tool, path: str, entry: _Entry, env: dict[str, str], cwd: Path) -> bool:
+    # The user might have added an entry while the prompt was open.
+    if _listing(path, tool, cwd).state != "missing":
+        print(f"  {tool.name}: could not confirm the entry is still missing. Skipped.")
+        return False
+    command = _add_command(tool, path, entry, env)
+    try:
+        done = subprocess.run(
+            command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60,
+        )
+        if done.returncode == 0:
+            print(f"  {tool.name}: set up. Its next new session can use UNITARES.")
+            return True
+        failure = ((done.stderr.strip() or done.stdout.strip()).splitlines() or [f"exit {done.returncode}"])[-1]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failure = str(exc)
+    print(f"  {tool.name}: not set up ({failure}). By hand: {_shown(command, tool)}")
+    return False
+
+
+def _welcome(
+    home: Path, port: int, *, connect: bool = False, yes: bool = False, dry_run: bool = False,
+    discovered_pid: int | None = None,
+) -> int:
+    """Explicit connect can be repeated independently of the first terminal start."""
+    import tempfile
     from concurrent.futures import ThreadPoolExecutor
 
-    # A server installed another way leaves this install's folder unmade, and
-    # the tools are run from it.
-    home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    first = not (home / "welcomed").exists()
-    entry = _agent_entry()
-    env = _entry_environment(home)
+    first = not connect and not (home / "welcomed").exists()
+    local = _own_port(home) == port
+    original_pid = _server_pid(home)
+    if connect and (original_pid != discovered_pid or (original_pid is not None and not local)):
+        raise LocalInstallError("The local server changed during discovery. Retry connect.")
+    entry = _agent_entry() if local else _mcp_url(port)
+    env = _entry_environment(home) if local else {}
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
-    print()
-    plugin = waiting_for_uv = False
-    already: list[str] = []  # Tools whose entry was there before; the check does not run it.
+    if dry_run:
+        print("Dry run. Listing client settings without adding entries.")
+    if not local:
+        print(f"Using {entry}. Start this server separately whenever it is offline.")
     if not found:
         print("No Claude Code, Codex or Antigravity on this computer. In another MCP client,")
-        print(f"add this as a local (stdio) server command: {' '.join(entry or ['uvx', 'unitares'])}")
-        if env:
-            print(f"with these environment settings: {' '.join(f'{name}={value}' for name, value in env.items())}")
-    else:
+        if isinstance(entry, str):
+            print(f"add this HTTP server: {entry}")
+        else:
+            print(f"add this as a local (stdio) server command: {' '.join(entry or ['uvx', 'unitares'])}")
+            if env:
+                print(f"with these environment settings: {' '.join(f'{name}={value}' for name, value in env.items())}")
+        if connect:
+            return 1
+
+    missing = []
+    already: list[str] = []
+    plugin = failed = False
+    if found:
         print("Checking which agents are set up...", flush=True)
-        with ThreadPoolExecutor(len(found)) as pool:
-            listings = list(pool.map(lambda found_tool: _listing(found_tool[1], found_tool[0], home), found))
+        # Never list from the caller's project (it may be trusted and start
+        # stdio servers). A preview doesn't even need a UNITARES home.
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(len(found)) as pool:
+            listings = list(pool.map(lambda t: _listing(t[1], t[0], Path(folder)), found))
         plugin = any(listing.plugin for listing in listings)
         width = max(len(tool.name) for tool, _ in found)
-        missing = []
         for (tool, path), listing in zip(found, listings):
             state = {
                 "connected": "set up", "off": "set up, but turned off in its settings",
@@ -1115,63 +1236,75 @@ def _welcome(home: Path, port: int) -> None:
                 "missing": "not set up", None: "could not check",
             }[listing.state]
             print(f"  {tool.name:<{width}}  {state}")
+            if not local and listing.launcher and listing.state != "off":
+                print(f"  Warning: {tool.name} uses a local launcher (`{listing.launcher}`)."
+                      " It can start a separate store if this server stops or listens on a different port.")
+                print(f"  To switch, point that entry at {entry} over HTTP.")
             if listing.state == "failing":
                 print(f"  {'':<{width}}  to see why: {tool.program} mcp get {listing.off}")
-            if listing.state in ("connected", "failing", "off"):
-                already.append(tool.name)
             if listing.state == "off":
-                # Turned off on purpose, perhaps, so it is not changed here.
-                hint = _TURN_ON.get(tool.program, "turn it on in its settings").format(name=listing.off)
+                if not local and listing.launcher:
+                    hint = f"before enabling `{listing.off}`, switch its local launcher to {entry} over HTTP"
+                else:
+                    hint = _TURN_ON.get(tool.program, "turn it on in its settings").format(name=listing.off)
                 print(f"  {'':<{width}}  {hint}")
-            if listing.state in ("missing", None):
-                missing.append((tool, path, listing.state is None))
-        if missing and entry is None:
-            waiting_for_uv = True
-            print("To set them up, install uv (https://docs.astral.sh/uv/) and run this again.")
-        elif missing:
-            offered = [(tool, path) for tool, path, unknown in missing if not unknown] if first else []
-            if offered:
-                print("This adds a server named unitares to each, for every folder. To take it out again:")
-                print("  " + "; ".join(_REMOVE[tool.program] for tool, _ in offered))
-            if offered and _ask(f"Set up {_listed([tool.name for tool, _ in offered])} now?"):
-                for tool, path in offered:
-                    command = _add_command(tool, path, entry, env)
-                    try:
-                        done = subprocess.run(
-                            command, cwd=home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
-                        )
-                        failure = None if done.returncode == 0 else (
-                            (done.stderr.strip() or done.stdout.strip()).splitlines() or [f"exit {done.returncode}"]
-                        )[-1]
-                    except (OSError, subprocess.TimeoutExpired) as exc:
-                        failure = str(exc)
-                    if failure is None:
-                        print(f"  {tool.name}: set up. Its next new session can use UNITARES.")
-                    else:
-                        print(f"  {tool.name}: not set up ({failure}). By hand: {_shown(command, tool)}")
-                offered = []
-            later = [(tool, path) for tool, path, unknown in missing if unknown or not first] + offered
-            if later:
-                print("To set up by hand:")
-                for tool, path in later:
-                    print(f"  {_shown(_add_command(tool, path, entry, env), tool)}")
+            if listing.state == "missing":
+                missing.append((tool, path))
+            elif listing.state is not None:
+                already.append(tool.name)
+            if listing.state in (None, "failing"):
+                failed = True
+    if already and (first or connect):
+        print(f"Connections for existing entries in {_listed(already)} were not tested here."
+              " Use each client's `mcp list` to see its settings.")
+    if connect and not missing:
+        return int(failed)
+    if missing and entry is None:
+        print("To set them up, install uv (https://docs.astral.sh/uv/) and run this again.")
+        return 1
+    if dry_run:
+        for tool, path in missing:
+            print(f"  Would run: {_shown(_add_command(tool, path, entry, env), tool)}")
+        return int(failed)
+
     if entry is not None:
-        problem = _entry_answers(entry, env)
-        command = " ".join([Path(entry[0]).name, *entry[1:]])
-        if problem is not None:
-            log = home / "server.log"
-            print(f"Check failed: `{command}` got no answer ({problem})." + (f" See {log}." if log.exists() else ""))
-            if any(os.environ.get(name, "").strip() for name in _TOKENS):
-                print("The entries do not carry this terminal's token; add it to each with its tool's env option.")
-        elif first:
-            print(f"Checked: `{command}` reaches this server, as an agent starts it.")
-            if already:
-                print(f"Entries already in {_listed(already)} were not checked here;"
-                      " their tool's `mcp list` shows how each is set.")
+        # connect must never launch anything that could start a replacement
+        # store. Only an interactive local start also exercises the launcher.
+        if connect or isinstance(entry, str):
+            command = _mcp_url(port)
+            problem = _http_answers(command)
+        else:
+            problem = _entry_answers(entry, env)
+            command = " ".join([Path(entry[0]).name, *entry[1:]])
+        if local and (_own_port(home) != port or _server_pid(home) != original_pid):
+            problem = "the local server changed during setup"
+        if problem:
+            print(f"Check failed: `{command}` ({problem}). No entries were added.")
+            if isinstance(entry, str):
+                print(f"If authentication is required, add {entry} manually with credentials in each client.")
+            elif any(os.environ.get(name, "").strip() for name in _TOKENS):
+                print("The entries do not carry this terminal's token. Configure authentication in each client.")
+            return 1
+        if first or connect:
+            print(f"Checked: UNITARES answered through `{command}`.")
+
+        if missing and (first or connect) and not yes:
+            print("This adds a server named unitares to each, for every folder. To take it out again:")
+            print("  " + "; ".join(_REMOVE[tool.program] for tool, _ in missing))
+            yes = _ask(f"Set up {_listed([tool.name for tool, _ in missing])} now?")
+        if yes:
+            with tempfile.TemporaryDirectory() as folder:
+                for tool, path in missing:
+                    if not _register(tool, path, entry, env, Path(folder)):
+                        failed = True
+        elif missing:
+            print("To set up by hand:")
+            for tool, path in missing:
+                print(f"  {_shown(_add_command(tool, path, entry, env), tool)}")
     if not first:
-        return
-    if not waiting_for_uv:  # Otherwise the next start, after uv is installed, offers it again.
-        (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
+        return int(failed)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
     print()
     print("Try it: in a new agent session, ask")
     print('  "Save a note in unitares: hello from my first session."')
@@ -1184,8 +1317,12 @@ def _welcome(home: Path, port: int) -> None:
         print(f"add the plugin: {_PLUGIN_URL}")
         print("In Claude Code and Codex it brings its own connection, so once it is in, remove the")
         print("entry set up here (`claude mcp remove unitares -s user`, `codex mcp remove unitares`),")
-        print("or every tool shows twice. The plugin does not start the server: after that, type")
-        print("`uvx unitares` after each restart. Antigravity keeps its entry.")
+        print("or every tool shows twice. Antigravity keeps its entry.")
+        if local:
+            print("The plugin does not start the server. Type `uvx unitares` after each restart.")
+        else:
+            print(f"Make sure the plugin points to {entry} before removing any entry.")
+    return int(failed)
 
 
 def _installed_version() -> str:
@@ -1204,13 +1341,18 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("status", "stop", "serve"),
-        metavar="{status,stop}",
+        choices=("status", "stop", "connect", "serve"),
+        metavar="{status,stop,connect}",
         help="status: show whether it is running and where your data and settings are. "
-        "stop: stop the server and keep your data.",
+        "stop: stop the server and keep your data. connect: add a running server to installed agents.",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--yes", action="store_true", help="connect: add missing entries without asking")
+    mode.add_argument("--dry-run", action="store_true", help="connect: show planned entries without adding them")
     parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
     args = parser.parse_args(argv)
+    if args.command != "connect" and (args.yes or args.dry_run):
+        parser.error("--yes and --dry-run require connect")
     try:
         if fcntl is None:
             raise LocalInstallError("Windows is not supported yet; run it inside WSL, or use the Docker install")
@@ -1220,6 +1362,17 @@ def cli_main(argv: list[str] | None = None) -> int:
             return _show_status(server_home())
         if args.command == "stop":
             return _stop(server_home())
+        if args.command == "connect":
+            if not (args.yes or args.dry_run or sys.stdin.isatty()):
+                parser.error("use connect --dry-run or connect --yes without a terminal")
+            home = server_home()
+            discovered_pid = _server_pid(home)
+            port = running_port(home)
+            if port is None or not _ready(port):
+                raise LocalInstallError("No running UNITARES server ready. Start your server and retry connect.")
+            return _welcome(
+                home, port, connect=True, yes=args.yes, dry_run=args.dry_run, discovered_pid=discovered_pid,
+            )
         interactive = sys.stdin.isatty()
         port = ensure_running(announce=True) if interactive else ensure_running()
         if interactive:
