@@ -140,6 +140,15 @@ def test_core_profile_turns_on_no_dev_fleet_machinery():
     }
 
 
+def test_default_compose_makes_redis_opt_in():
+    default = _services("docker-compose.yml")
+    assert default["redis"]["profiles"] == ["redis"]
+    assert "redis" not in default["governance-mcp"]["depends_on"]
+    env = default["governance-mcp"]["environment"]
+    assert env["REDIS_URL"] == "${REDIS_URL:-}"
+    assert env["REDIS_ENABLED"] == "${REDIS_ENABLED:-0}"
+
+
 def test_the_matrix_probe_measures_the_core_record():
     probe = (ROOT / "scripts/ci/minimal_core_probe.py").read_text()
     assert '"core_record"' in probe

@@ -8,8 +8,8 @@ Usage:
     python3 scripts/dev/unitares_doctor.py --json
 
 Modes:
-    local      Checks needed for local adoption (postgres + schema + Redis
-               continuity + anchor dir). Sufficient for a fresh-machine
+    local      Checks needed for local adoption (postgres + schema + optional
+               Redis status + anchor dir). Sufficient for a fresh-machine
                bring-up where the agent client spawns governance directly.
     operator   Adds HTTP/launchd checks: governance port listening, PID file,
                LaunchAgent loaded, resident-agent plists, cloudflared sidecar.
@@ -228,24 +228,40 @@ def check_postgres_running(db_url: str) -> CheckResult:
                        f"`brew services start postgresql@17` on a Homebrew install")
 
 
-def check_redis_continuity(redis_url: str) -> CheckResult:
-    """Report whether production-grade session continuity is available.
+def check_redis_continuity(redis_url: str = "") -> CheckResult:
+    """Report optional Redis cache status when configured.
 
-    Redis absence is a warning rather than a hard failure because the server has
-    an explicit degraded local-only mode for demos. The wording must still make
-    clear that this is not the production continuity posture.
+    PostgreSQL is the primary durable store for identities, session bindings,
+    onboard pins, identity anchors, OAuth state, and provider cooldowns. When
+    Redis is not configured (REDIS_URL unset and REDIS_ENABLED not on, or
+    REDIS_ENABLED explicitly disabled), report PASS (optional/ok) rather than a
+    warning or fault. When Redis IS explicitly configured, probe reachability.
     """
     name, mode = "redis_continuity", "local"
+    raw_enabled = os.environ.get("REDIS_ENABLED", "").strip().lower()
+    explicitly_disabled = raw_enabled in ("0", "false", "no", "off")
+    explicitly_enabled = bool(raw_enabled) and not explicitly_disabled
+    effective_url = (redis_url or "").strip()
+
+    if explicitly_disabled or (not effective_url and not explicitly_enabled):
+        return CheckResult(
+            name,
+            mode,
+            Status.PASS,
+            "Redis not configured (optional; PostgreSQL holds durable sessions, pins, anchors, OAuth, and cooldowns)",
+        )
+
+    probe_url = effective_url or DEFAULT_REDIS_URL
     if shutil.which("redis-cli") is None:
         return CheckResult(
             name,
             mode,
             Status.WARN,
-            "redis-cli not on PATH; install Redis for production session continuity",
-            detail="The server can boot only in degraded local-only mode without Redis.",
+            "redis-cli not on PATH; optional Redis cache is configured but cannot be probed",
+            detail="PostgreSQL remains authoritative for durable session and identity state.",
         )
 
-    parsed = urllib.parse.urlsplit(redis_url)
+    parsed = urllib.parse.urlsplit(probe_url)
     host = parsed.hostname or "localhost"
     host_for_url = f"[{host}]" if ":" in host else host
     port = parsed.port or 6379
@@ -268,12 +284,12 @@ def check_redis_continuity(redis_url: str) -> CheckResult:
         env=env,
     )
     if proc.returncode == 0 and proc.stdout.strip().upper() == "PONG":
-        return CheckResult(name, mode, Status.PASS, f"reachable at {safe_url}")
+        return CheckResult(name, mode, Status.PASS, f"optional Redis cache reachable at {safe_url}")
     return CheckResult(
         name,
         mode,
         Status.WARN,
-        "Redis unavailable; identity continuity is degraded local-only",
+        "optional Redis cache configured but unavailable; PostgreSQL remains authoritative",
         detail=(proc.stderr or proc.stdout).strip(),
     )
 
@@ -1736,7 +1752,7 @@ def check_resident_agents(
 HOST_BINARIES: tuple[str, ...] = (
     "cloudflared",      # the tunnel that fronts /mcp for remote connectors
     "postgresql@17",    # primary store (CLAUDE.md Setup step 1)
-    "redis",            # de-facto session/identity store, not optional
+    "redis",            # optional acceleration cache
     "ollama",           # the free/self-hosted inference default
 )
 
@@ -4279,7 +4295,7 @@ def _model_alias_checks(repo_root: Path) -> list[Check]:
 def build_checks(
     repo_root: Path,
     db_url: str,
-    redis_url: str = DEFAULT_REDIS_URL,
+    redis_url: str = "",
 ) -> list[Check]:
     loaded_cache: dict[str, set[str]] = {}
 
@@ -4428,7 +4444,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="emit JSON instead of text")
     parser.add_argument("--no-color", action="store_true")
     parser.add_argument("--db-url", default=os.environ.get("DB_POSTGRES_URL", DEFAULT_DB_URL))
-    parser.add_argument("--redis-url", default=os.environ.get("REDIS_URL", DEFAULT_REDIS_URL))
+    parser.add_argument("--redis-url", default=os.environ.get("REDIS_URL", ""))
     parser.add_argument(
         "--attest", action="store_true",
         help="emit this database's schema attestation (digest + coverage) as "

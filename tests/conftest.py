@@ -154,6 +154,15 @@ def _isolate_db_backend(monkeypatch):
     mock_backend.create_session.return_value = True
     mock_backend.get_session.return_value = None
     mock_backend.get_session_binding.return_value = None
+    mock_backend.upsert_session_binding.return_value = "inserted"
+    mock_backend.refresh_session_binding_ttl.return_value = False
+    mock_backend.refresh_session_binding_fingerprint.return_value = False
+    mock_backend.delete_session_binding.return_value = False
+    mock_backend.set_onboard_pin_pg.return_value = None
+    mock_backend.lookup_onboard_pin_pg.return_value = None
+    mock_backend.lookup_onboard_pin_record_pg.return_value = None
+    mock_backend.set_identity_anchor_pg.return_value = None
+    mock_backend.lookup_identity_anchor_pg.return_value = None
     mock_backend.update_session_activity.return_value = True
     mock_backend.end_session.return_value = True
     mock_backend.get_active_sessions_for_identity.return_value = []

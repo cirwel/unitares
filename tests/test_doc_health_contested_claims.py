@@ -80,29 +80,39 @@ def test_allows_precise_three_stage_warmup(tmp_path, monkeypatch, doc_health):
     assert warnings == []
 
 
-def test_flags_optional_redis_cache_wording(tmp_path, monkeypatch, doc_health):
+def test_flags_stale_redis_primary_wording(tmp_path, monkeypatch, doc_health):
     warnings = _warnings(
         tmp_path,
         monkeypatch,
         doc_health,
-        "Redis is an optional session cache.",
+        "Redis is the de-facto primary session store.",
     )
-    assert any("de-facto primary session store" in warning for warning in warnings)
+    assert any("PostgreSQL is the primary durable store" in warning for warning in warnings)
 
 
 @pytest.mark.parametrize(
     "claim",
     [
-        "Redis is a session cache only and has a graceful fallback.",
-        "Redis (optional) provides sticky session bindings.",
-        "# Redis optional cache",
+        "Redis — de-facto primary session/identity store, not optional.",
+        "The server can boot only in degraded local-only mode without Redis.",
+        "Redis is not optional in production.",
     ],
 )
 def test_flags_other_stale_redis_postures(
     tmp_path, monkeypatch, doc_health, claim
 ):
     warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
-    assert any("de-facto primary session store" in warning for warning in warnings)
+    assert any("PostgreSQL is the primary durable store" in warning for warning in warnings)
+
+
+def test_allows_optional_redis_wording(tmp_path, monkeypatch, doc_health):
+    warnings = _warnings(
+        tmp_path,
+        monkeypatch,
+        doc_health,
+        "Redis is an optional opt-in cache; PostgreSQL holds durable sessions.",
+    )
+    assert warnings == []
 
 
 def test_flags_schema_auto_create_recovery(tmp_path, monkeypatch, doc_health):
@@ -418,10 +428,10 @@ def test_allows_coupled_eisv_authority_and_relative_assessment(tmp_path, monkeyp
         "# Optional: AGE graph backend for graph-specific traversal work",
         "AGE is optional for most deployments.",
         "Postgres + AGE (optional) + pgvector",
-        "REDIS_ENABLED: Set to 0 to disable Redis entirely",
+        "Redis is not optional for production continuity.",
     ],
 )
-def test_flags_optional_age_and_redis_off_claims(
+def test_flags_optional_age_and_stale_redis_claims(
     tmp_path, monkeypatch, doc_health, claim
 ):
     warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)

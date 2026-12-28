@@ -122,27 +122,23 @@ cannot settle either question. Retain the current behavior while an explicit
 identity design review resolves the migration; do not extend soak time as if it
 were progress toward a missing measurement.
 
-## Step 5 — the read flip (future PR, gated on the above)
+## Step 5 — the read flip (completed)
 
-Any general read flip needs a separate identity design and implementation review,
-including parity, continuity coverage, fingerprint evidence and expiry behavior.
-`UNITARES_SESSION_MIRROR_APPLY` is not wired to a general resolver read path in the
-inspected source. Preserve the existing keyed-session fingerprint fallback when
-evaluating alternatives. Redis remains part of the intended multi-process system;
-this is a durable-binding migration, not eventual removal of Redis.
+`UNITARES_SESSION_MIRROR_SHADOW` and `UNITARES_SESSION_MIRROR_APPLY` now default
+to ON (`"1"` when unset). Session resolution, onboard pins, identity anchors,
+OAuth state, and provider cooldowns are PostgreSQL-primary; Redis is an optional
+opt-in cache (`REDIS_URL` / `REDIS_ENABLED=1`) with transitional read-through on
+clean PostgreSQL miss during rolling upgrades.
 
 ## Rollback
 
-Setting `UNITARES_SESSION_MIRROR_SHADOW=0` stops the flag-controlled binding and
-pin dual-writes after the configuration is applied; it does **not** turn off the
-fingerprint reader or attested fingerprint refresh, nor remove existing rows. As rows expire, the reader may lose fallback
-evidence. This is therefore not a proven behavior-neutral rollback. Plan any flag
-change as an identity change with its existing review requirements; do not execute
-the historical disable procedure merely to reduce shadow count.
+Setting `UNITARES_SESSION_MIRROR_APPLY=0` (with `REDIS_URL` / `REDIS_ENABLED=1`)
+restores legacy Redis-first resolution as an emergency rollback. Setting
+`UNITARES_SESSION_MIRROR_SHADOW=0` disables PG binding/pin/anchor writes. Plan
+any flag change as an identity change with its existing review requirements.
 
 ## Invariant
 
-Redis and the existing persistent identity/session paths retain their current
-roles. The binding mirror already contributes fallback fingerprint evidence;
-the generic APPLY migration is separate. This review changes documentation only,
-not identity resolution, either mirror flag, or data retention.
+PostgreSQL is the durable primary store for identities, session bindings,
+onboard pins, identity anchors, OAuth state, and provider cooldowns. Redis is
+optional and never required for session continuity.

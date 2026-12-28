@@ -13,12 +13,10 @@
 # an assessment. What that costs, measured by the Minimal Core Matrix workflow
 # (it runs this file on every change to it):
 #
-# - Without Redis, sessions bound by a keyed client_session_id resolve from
-#   PostgreSQL and survive a restart. Non-keyed session keys (X-Session-ID,
-#   Mcp-Session-Id, fingerprint pins), OAuth state and provider cooldowns fall
-#   back to process memory and are lost on restart. Onboard pins have no
-#   fallback and do not work at all, so clients must pass client_session_id.
-#   Use the default stack for a long-running deployment.
+# - Without Redis, session bindings, onboard pins, identity anchors, OAuth
+#   state, and provider cooldowns all live durably in PostgreSQL and survive
+#   restarts. Redis is already opt-in in docker-compose.yml (`--profile redis`);
+#   this profile keeps it explicitly disabled even if enabled in `.env`.
 # - Without the lease plane there are no surface leases or agent messages:
 #   coordination calls that need it fail. Dialectic requests use the
 #   PostgreSQL writer, because the lease plane that verifies the BEAM writer's

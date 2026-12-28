@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 
@@ -44,6 +45,16 @@ _redis_cache = None
 # leg has the same headroom as before; under Redis pressure the guard
 # read times out cleanly rather than silently no-opping the write.
 _REDIS_WRITE_TIMEOUT = 1.0
+_PG_WRITE_TIMEOUT = 2.0
+
+
+def _redis_enabled() -> bool:
+    """Whether optional Redis caching is configured and enabled."""
+    try:
+        from src.cache.redis_client import is_redis_enabled
+        return bool(is_redis_enabled())
+    except Exception:
+        return False
 
 
 def _nx_fail_closed_enabled() -> bool:
@@ -107,10 +118,14 @@ async def _cache_session(
             overwrite a stale Redis ghost.
     """
     in_memory_blocked = False
+    had_prior_in_memory = False
+    prior_in_memory_binding = None
     try:
         from .shared import _session_identities
 
-        binding = _session_identities.get(session_key) or {}
+        had_prior_in_memory = session_key in _session_identities
+        prior_in_memory_binding = _session_identities.get(session_key)
+        binding = prior_in_memory_binding or {}
 
         # S21-a in-memory guard: refuse to ratify a different UUID over an
         # existing live binding when the caller is a PATH 3 mint site. This
@@ -145,7 +160,7 @@ async def _cache_session(
     except Exception as e:
         logger.debug(f"In-memory session cache update failed: {e}")
 
-    # If the in-memory guard fired, skip the Redis write too — the slot for
+    # If the in-memory guard fired, skip PG and Redis writes too — the slot for
     # this session_key already maps to a different live UUID.
     if in_memory_blocked:
         return
@@ -177,50 +192,14 @@ async def _cache_session(
         except Exception as e:
             logger.debug(f"_bind_fingerprints update failed: {e}")
 
-    session_cache = _get_redis()
-    if session_cache:
-        try:
-            await asyncio.wait_for(
-                _cache_session_redis_write(
-                    session_cache,
-                    session_key,
-                    agent_uuid,
-                    display_agent_id,
-                    trajectory_required,
-                    label,
-                    spawn_reason,
-                    bind_ip_ua,
-                    mint_guard=mint_guard,
-                ),
-                timeout=_REDIS_WRITE_TIMEOUT,
-            )
-        except asyncio.TimeoutError:
-            # Likely the anyio-asyncio deadlock described in CLAUDE.md.
-            # Bail out — the in-memory _session_identities write above is
-            # still honored for this session; later reads miss Redis and
-            # fall through to PostgreSQL resolution.
-            logger.warning(
-                f"[IDENTITY] Redis cache write timed out after "
-                f"{_REDIS_WRITE_TIMEOUT}s "
-                f"— in-memory only (anyio-asyncio guard)"
-            )
-        except Exception as e:
-            # WARNING level (v2.5.7): Cache failures can cause identity loss
-            logger.warning(f"Redis cache write failed for session binding: {e}")
-
-    # Redis-retirement Phase 1A: dual-write the binding into the PostgreSQL
-    # mirror (core.session_bindings) when the shadow flag is on. Best-effort and
-    # behavior-neutral — Redis stays authoritative for reads, nothing reads the
-    # mirror yet, and a mirror failure never affects the live path. Runs even
-    # when Redis is unavailable so the mirror is populated regardless.
-    #
-    # Latency-bounded with the same _REDIS_WRITE_TIMEOUT budget as the Redis
-    # write above: get_db() is ExecutorPool-wrapped (no anyio deadlock), but the
-    # pool's own acquire() can block up to 10s when saturated. A best-effort
-    # shadow write must never hold the onboard path that long — on timeout we
-    # skip the mirror, exactly as we skip the Redis write on its timeout.
+    # PostgreSQL primary binding write (core.session_bindings) when
+    # session_mirror_shadow_enabled() is True (default ON). Runs BEFORE optional
+    # Redis caching so S21-a mint_guard collisions detected in PostgreSQL refuse
+    # overwriting Redis as well. Latency-bounded with asyncio.wait_for so pool
+    # bootstrap or saturation can never hang MCP handlers.
+    pg_outcome: Optional[str] = None
     try:
-        await asyncio.wait_for(
+        pg_outcome = await asyncio.wait_for(
             _shadow_mirror_session_binding(
                 session_key,
                 agent_uuid,
@@ -230,13 +209,59 @@ async def _cache_session(
                 trajectory_required=trajectory_required,
                 mint_guard=mint_guard,
             ),
-            timeout=_REDIS_WRITE_TIMEOUT,
+            timeout=_PG_WRITE_TIMEOUT,
         )
     except asyncio.TimeoutError:
         logger.debug(
-            "[IDENTITY] session-binding shadow mirror timed out after %ss — skipped",
-            _REDIS_WRITE_TIMEOUT,
+            "[IDENTITY] PG session-binding write timed out after %ss — skipped",
+            _PG_WRITE_TIMEOUT,
         )
+
+    if pg_outcome == "blocked":
+        # S21-a: PostgreSQL already holds a live binding for a different UUID.
+        # Undo any fresh in-memory insertion and do NOT overwrite Redis.
+        try:
+            from .shared import _session_identities
+            if had_prior_in_memory:
+                _session_identities[session_key] = prior_in_memory_binding
+            else:
+                _session_identities.pop(session_key, None)
+        except Exception:
+            pass
+        return
+
+    # Optional Redis acceleration cache write — skipped completely (zero Redis
+    # calls) when Redis is not configured/enabled.
+    if _redis_enabled():
+        session_cache = _get_redis()
+        if session_cache:
+            try:
+                await asyncio.wait_for(
+                    _cache_session_redis_write(
+                        session_cache,
+                        session_key,
+                        agent_uuid,
+                        display_agent_id,
+                        trajectory_required,
+                        label,
+                        spawn_reason,
+                        bind_ip_ua,
+                        mint_guard=mint_guard,
+                    ),
+                    timeout=_REDIS_WRITE_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                # Likely the anyio-asyncio deadlock described in CLAUDE.md.
+                # Bail out — PostgreSQL and in-memory _session_identities above
+                # remain intact.
+                logger.warning(
+                    f"[IDENTITY] Redis cache write timed out after "
+                    f"{_REDIS_WRITE_TIMEOUT}s "
+                    f"— PostgreSQL/in-memory only (anyio-asyncio guard)"
+                )
+            except Exception as e:
+                # WARNING level (v2.5.7): Cache failures should remain visible
+                logger.warning(f"Redis cache write failed for session binding: {e}")
 
 
 async def _shadow_mirror_session_binding(
@@ -248,36 +273,30 @@ async def _shadow_mirror_session_binding(
     bind_ip_ua: Optional[str] = None,
     trajectory_required: bool = False,
     mint_guard: bool = False,
-) -> None:
-    """Best-effort dual-write of a session binding to core.session_bindings.
+) -> Optional[str]:
+    """Write a durable session binding to PostgreSQL core.session_bindings.
 
-    Gated on session_mirror_shadow_enabled(); no-op when off. Failures are
-    swallowed (logged at debug) so the durable mirror can never break the live
-    identity path. Uses get_db() (ExecutorPool-wrapped — safe to await directly
-    on the handler path, no anyio guard needed; the caller bounds latency with
-    asyncio.wait_for). Redis-retirement Phase 1A.
-
-    api_key_hash note (Codex review #2): not written here, so the mirror has
-    api_key_hash=NULL. Verified this is NOT a read-flip blocker: every identity
-    write on the resolution path passes api_key_hash="" (it is not populated for
-    new sessions and not consumed for auth — auth is the bearer/agent_id stack),
-    and the parity checker compares only agent_uuid. The ≈40% of *legacy* Redis
-    payloads that carry a non-empty api_key_hash predate current writes; nothing
-    reads it back. If a future change makes api_key_hash auth-bearing, plumb it
-    here and add it to the parity comparison first.
+    Gated on session_mirror_shadow_enabled() (default ON); no-op when explicitly
+    disabled. Returns the upsert outcome ("inserted", "updated", "blocked") or
+    None when skipped/failed. Failures are swallowed (logged at debug) so
+    transient DB issues never break the caller. Uses get_db() (ExecutorPool-
+    wrapped; the caller bounds latency with asyncio.wait_for).
     """
     try:
         from config.governance_config import session_mirror_shadow_enabled
         if not session_mirror_shadow_enabled():
-            return
+            return None
     except Exception:
-        return
+        return None
     try:
         db = get_db()
         expires_at = datetime.now(timezone.utc) + timedelta(
             seconds=GovernanceConfig.SESSION_TTL_SECONDS
         )
-        outcome = await db.upsert_session_binding(
+        upsert_fn = getattr(db, "upsert_session_binding", None)
+        if not callable(upsert_fn):
+            return None
+        outcome_res = upsert_fn(
             session_key,
             agent_uuid,
             public_agent_id=display_agent_id,
@@ -288,13 +307,17 @@ async def _shadow_mirror_session_binding(
             expires_at=expires_at,
             mint_guard=mint_guard,
         )
+        outcome = await outcome_res if inspect.isawaitable(outcome_res) else outcome_res
         if outcome == "blocked":
             logger.warning(
                 "[S21A_PG_BINDING_BLOCKED] session mirror refused overwrite of a "
                 "different agent_uuid",
             )
+            return "blocked"
+        return outcome if isinstance(outcome, str) else None
     except Exception as e:
-        logger.debug(f"session-binding shadow mirror skipped: {e}")
+        logger.debug(f"session-binding PG write skipped: {e}")
+        return None
 
 
 def schedule_attested_bind_fingerprint_refresh(session_key: str, agent_uuid: str) -> None:
@@ -343,26 +366,33 @@ def schedule_attested_bind_fingerprint_refresh(session_key: str, agent_uuid: str
 
 
 async def _refresh_bind_fingerprint_stores(session_key: str, agent_uuid: str, fp: str) -> None:
-    """Redis slot and PG mirror half of schedule_attested_bind_fingerprint_refresh."""
+    """PG primary and optional Redis slot half of schedule_attested_bind_fingerprint_refresh."""
     try:
         await asyncio.wait_for(
-            _refresh_redis_bind_fingerprint(session_key, agent_uuid, fp),
-            timeout=_REDIS_WRITE_TIMEOUT,
+            get_db().refresh_session_binding_fingerprint(session_key, agent_uuid, fp),
+            timeout=_PG_WRITE_TIMEOUT,
         )
     except Exception as e:
-        logger.debug(f"[IDENTITY] redis bind-fingerprint refresh skipped: {e}")
-    try:
-        await get_db().refresh_session_binding_fingerprint(session_key, agent_uuid, fp)
-    except Exception as e:
         logger.debug(f"[IDENTITY] PG bind-fingerprint refresh skipped: {e}")
+    if _redis_enabled():
+        try:
+            await asyncio.wait_for(
+                _refresh_redis_bind_fingerprint(session_key, agent_uuid, fp),
+                timeout=_REDIS_WRITE_TIMEOUT,
+            )
+        except Exception as e:
+            logger.debug(f"[IDENTITY] redis bind-fingerprint refresh skipped: {e}")
     if isinstance(session_key, str) and session_key.startswith("oauth:"):
         try:
             from .session import maybe_refresh_oauth_bind_ip_ua
             db = get_db()
-            ident = await db.get_identity(agent_uuid)
+            ident = await asyncio.wait_for(db.get_identity(agent_uuid), timeout=_PG_WRITE_TIMEOUT)
             if ident:
-                await maybe_refresh_oauth_bind_ip_ua(
-                    db, session_key, ident.identity_id, {"bind_ip_ua": fp}
+                await asyncio.wait_for(
+                    maybe_refresh_oauth_bind_ip_ua(
+                        db, session_key, ident.identity_id, {"bind_ip_ua": fp}
+                    ),
+                    timeout=_PG_WRITE_TIMEOUT,
                 )
         except Exception as e:
             logger.debug(f"[IDENTITY] PG session client_info bind-fingerprint refresh skipped: {e}")

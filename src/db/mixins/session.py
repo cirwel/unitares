@@ -319,6 +319,35 @@ class SessionMixin:
             )
             return "DELETE 1" in result
 
+    async def refresh_session_binding_ttl(
+        self,
+        session_key: str,
+        *,
+        ttl_seconds: Optional[int] = None,
+    ) -> bool:
+        """Slide expires_at forward on a live, non-permanent session binding.
+
+        Permanent rows (expires_at IS NULL) and expired rows (expires_at <= now())
+        are intentionally untouched. Returns True iff a row was updated.
+        """
+        if ttl_seconds is None:
+            from config.governance_config import GovernanceConfig
+
+            ttl_seconds = int(GovernanceConfig.SESSION_TTL_SECONDS)
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE core.session_bindings
+                SET expires_at = now() + ($2 * interval '1 second')
+                WHERE session_key = $1
+                  AND expires_at IS NOT NULL
+                  AND expires_at > now()
+                """,
+                session_key,
+                int(ttl_seconds),
+            )
+            return result == "UPDATE 1"
+
     # ------------------------------------------------------------------
     # Onboard pins (Redis-retirement Phase 1A) — durable recent_onboard:* mirror
     # ------------------------------------------------------------------
@@ -373,6 +402,50 @@ class SessionMixin:
             )
             return True
 
+    async def lookup_onboard_pin_record_pg(
+        self,
+        fingerprint: str,
+        *,
+        refresh_ttl: bool = False,
+        ttl_seconds: int = 1800,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the full live onboard pin record for a fingerprint, or None.
+
+        Returns ``{"agent_uuid", "client_session_id", "expires_at"}``. Expired
+        pins are treated as absent. ``refresh_ttl`` extends the pin's TTL on a
+        hit (mirrors the Redis expire-on-read behavior).
+        """
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT agent_uuid, client_session_id, expires_at
+                FROM core.onboard_pins
+                WHERE fingerprint = $1 AND expires_at > now()
+                """,
+                fingerprint,
+            )
+            if not row:
+                return None
+            expires_at = row["expires_at"]
+            if refresh_ttl:
+                refreshed = await conn.fetchrow(
+                    """
+                    UPDATE core.onboard_pins
+                    SET expires_at = now() + ($2 * interval '1 second')
+                    WHERE fingerprint = $1 AND expires_at > now()
+                    RETURNING expires_at
+                    """,
+                    fingerprint,
+                    int(ttl_seconds),
+                )
+                if refreshed:
+                    expires_at = refreshed["expires_at"]
+            return {
+                "agent_uuid": row["agent_uuid"],
+                "client_session_id": row["client_session_id"],
+                "expires_at": expires_at,
+            }
+
     async def lookup_onboard_pin_pg(
         self,
         fingerprint: str,
@@ -385,24 +458,64 @@ class SessionMixin:
         Expired pins are treated as absent. refresh_ttl extends the pin's TTL on
         a hit (mirrors the Redis expire-on-read behavior).
         """
+        record = await self.lookup_onboard_pin_record_pg(
+            fingerprint, refresh_ttl=refresh_ttl, ttl_seconds=ttl_seconds
+        )
+        return record["client_session_id"] if record else None
+
+    # ------------------------------------------------------------------
+    # Identity anchors (migration 091) — durable pre-mint recovery store
+    # ------------------------------------------------------------------
+
+    async def set_identity_anchor_pg(
+        self,
+        fingerprint: str,
+        agent_uuid: str,
+        session_key: str,
+        *,
+        client_session_id: Optional[str] = None,
+        ttl_seconds: int = 14400,
+    ) -> bool:
+        """Upsert a durable fingerprint -> last resumed identity anchor."""
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO core.identity_anchors (
+                    fingerprint, agent_uuid, session_key, client_session_id, expires_at, updated_at
+                ) VALUES ($1, $2, $3, $4, now() + ($5 * interval '1 second'), now())
+                ON CONFLICT (fingerprint) DO UPDATE SET
+                    agent_uuid        = EXCLUDED.agent_uuid,
+                    session_key       = EXCLUDED.session_key,
+                    client_session_id = EXCLUDED.client_session_id,
+                    expires_at        = EXCLUDED.expires_at,
+                    updated_at        = now()
+                """,
+                fingerprint,
+                agent_uuid,
+                session_key,
+                client_session_id,
+                int(ttl_seconds),
+            )
+            return True
+
+    async def lookup_identity_anchor_pg(
+        self,
+        fingerprint: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the live identity anchor record for a fingerprint, or None."""
         async with self.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT client_session_id
-                FROM core.onboard_pins
+                SELECT agent_uuid, session_key, client_session_id
+                FROM core.identity_anchors
                 WHERE fingerprint = $1 AND expires_at > now()
                 """,
                 fingerprint,
             )
             if not row:
                 return None
-            if refresh_ttl:
-                await conn.execute(
-                    """
-                    UPDATE core.onboard_pins
-                    SET expires_at = now() + ($2 * interval '1 second')
-                    WHERE fingerprint = $1
-                    """,
-                    fingerprint, ttl_seconds,
-                )
-            return row["client_session_id"]
+            return {
+                "agent_uuid": row["agent_uuid"],
+                "session_key": row["session_key"],
+                "client_session_id": row["client_session_id"],
+            }

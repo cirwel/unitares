@@ -109,15 +109,32 @@ def test_redact_strips_password(doctor):
     assert "@localhost:5432/governance" in redacted
 
 
+def test_redis_continuity_passes_when_unconfigured(doctor, monkeypatch):
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    result = doctor.check_redis_continuity("")
+    assert result.status == doctor.Status.PASS
+    assert "optional" in result.message.lower()
+
+
+def test_redis_continuity_passes_when_explicitly_disabled(doctor, monkeypatch):
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    result = doctor.check_redis_continuity("redis://localhost:6379/0")
+    assert result.status == doctor.Status.PASS
+    assert "optional" in result.message.lower()
+
+
 def test_redis_continuity_warns_when_cli_is_missing(doctor, monkeypatch):
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
     monkeypatch.setattr(doctor.shutil, "which", lambda _: None)
     result = doctor.check_redis_continuity("redis://localhost:6379/0")
     assert result.status == doctor.Status.WARN
-    assert "production session continuity" in result.message
-    assert "degraded local-only" in result.detail
+    assert "optional Redis cache" in result.message
+    assert "PostgreSQL remains authoritative" in result.detail
 
 
 def test_redis_continuity_passes_without_exposing_credentials(doctor, monkeypatch):
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
     captured = {}
 
     class Proc:
@@ -144,6 +161,8 @@ def test_redis_continuity_passes_without_exposing_credentials(doctor, monkeypatc
 
 
 def test_redis_continuity_warns_when_ping_fails(doctor, monkeypatch):
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+
     class Proc:
         returncode = 1
         stdout = ""
@@ -153,7 +172,7 @@ def test_redis_continuity_warns_when_ping_fails(doctor, monkeypatch):
     monkeypatch.setattr(doctor.subprocess, "run", lambda *args, **kwargs: Proc())
     result = doctor.check_redis_continuity("redis://localhost:6379/0")
     assert result.status == doctor.Status.WARN
-    assert "degraded local-only" in result.message
+    assert "PostgreSQL remains authoritative" in result.message
     assert "connection refused" in result.detail
 
 

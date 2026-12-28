@@ -169,6 +169,21 @@ CREATE INDEX IF NOT EXISTS idx_provider_cooldowns_expires
     ON core.provider_cooldowns (expires_at);
 
 -- -----------------------------------------------------------------------------
+-- Identity anchors (migration 091): fingerprint -> last resumed identity
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS core.identity_anchors (
+    fingerprint       TEXT PRIMARY KEY,
+    agent_uuid        TEXT NOT NULL,
+    session_key       TEXT NOT NULL,
+    client_session_id TEXT,
+    expires_at        TIMESTAMPTZ NOT NULL,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_identity_anchors_expires
+    ON core.identity_anchors (expires_at);
+
+-- -----------------------------------------------------------------------------
 -- Agent State (EISV metrics, regime, coherence)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS core.agent_state (
@@ -531,6 +546,12 @@ BEGIN
 
     IF to_regclass('core.provider_cooldowns') IS NOT NULL THEN
         EXECUTE 'DELETE FROM core.provider_cooldowns WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.identity_anchors') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.identity_anchors WHERE expires_at < now()';
         GET DIAGNOSTICS v_sub = ROW_COUNT;
         v_count := v_count + v_sub;
     END IF;

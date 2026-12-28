@@ -36,11 +36,11 @@ class TestRedisConfig:
     """Tests for RedisConfig dataclass."""
 
     def test_default_config(self):
-        """Default config uses sensible defaults."""
+        """Default config keeps Redis opt-in (disabled when REDIS_URL/REDIS_ENABLED unset)."""
         with patch.dict("os.environ", {}, clear=True):
             config = RedisConfig()
         assert config.url == "redis://localhost:6379/0"
-        assert config.enabled is True
+        assert config.enabled is False
         assert config.pool_size == 10
         assert config.retry_attempts == 3
         assert config.circuit_breaker_threshold == 5
@@ -52,6 +52,20 @@ class TestRedisConfig:
         assert config.retry_base_delay == 0.1
         assert config.retry_max_delay == 2.0
         assert config.health_check_interval == 30.0
+
+    def test_config_enabled_when_redis_url_set(self):
+        """Setting REDIS_URL without REDIS_ENABLED opts into Redis."""
+        with patch.dict("os.environ", {"REDIS_URL": "redis://localhost:6379/0"}, clear=True):
+            config = RedisConfig()
+        assert config.enabled is True
+        assert config.url == "redis://localhost:6379/0"
+
+    def test_config_disabled_when_redis_url_empty(self):
+        """Empty REDIS_URL (e.g. Compose ${REDIS_URL:-}) keeps Redis disabled."""
+        with patch.dict("os.environ", {"REDIS_URL": ""}, clear=True):
+            config = RedisConfig()
+        assert config.enabled is False
+        assert config.url == "redis://localhost:6379/0"
 
     def test_config_from_env(self):
         """Config reads from environment variables."""

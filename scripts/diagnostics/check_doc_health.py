@@ -1294,12 +1294,16 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
     ),
     (
         re.compile(
-            r"Redis is (?:an? )?optional|Redis is (?:a )?session cache only|"
-            r"Redis \(optional\)|Redis optional cache|disable Redis entirely",
+            r"Redis[^.\n]{0,40}de-facto primary"
+            r"|de-facto primary (?:runtime )?session(?:/identity)? store"
+            r"|Redis[^.\n]{0,30}not optional"
+            r"|only in degraded local-only mode without Redis",
             re.IGNORECASE,
         ),
-        "corrected: Redis is the de-facto primary session store (boots degraded "
-        "local-only without it) — see UNIFIED_ARCHITECTURE.md and the registry",
+        "corrected: PostgreSQL is the primary durable store for identities, "
+        "session bindings, onboard pins, identity anchors, OAuth state, and "
+        "provider cooldowns; Redis is an optional opt-in cache — see "
+        "UNIFIED_ARCHITECTURE.md and the registry",
     ),
     (
         # Case-sensitive on purpose: lowercase "age" is an ordinary word.

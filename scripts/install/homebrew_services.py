@@ -22,6 +22,7 @@ import time
 import urllib.request
 
 SERVICES = ('postgresql@17', 'redis', 'unitares-lease-plane', 'unitares')
+REQUIRED_SERVICES = ('postgresql@17', 'unitares-lease-plane', 'unitares')
 WRITERS = ('unitares', 'unitares-lease-plane')
 # Literal shell words only: the formula wrappers source this same file.
 WORD = r'''(?:[A-Za-z0-9_./:@%?=+,\-]+|'[^']*'|"[^"$`\\]*")*'''
@@ -98,34 +99,55 @@ class Homebrew:
             raise Refusal(f'Homebrew {" ".join(args)} failed; inspect it with brew services info.')
         return result.stdout
 
+    def _inventory_services(self):
+        active = getattr(self, 'active_services', None)
+        if active is not None:
+            return active
+        if os.access(self.prefix / 'opt/redis/bin/redis-server', os.X_OK):
+            return SERVICES
+        return REQUIRED_SERVICES
+
     def info(self):
+        services = self._inventory_services()
         try:
-            records = json.loads(self.call('services', 'info', *SERVICES, '--json'))
+            records = json.loads(self.call('services', 'info', *services, '--json'))
             result = {record['name']: record for record in records}
-            if set(result) != set(SERVICES):
+            if set(result) != set(services):
                 raise ValueError()
             return result
         except (ValueError, TypeError, KeyError) as exc:
             raise Refusal('Homebrew did not return a complete service inventory.') from exc
 
     def check_installation(self):
+        require_redis = bool(getattr(self, 'redis_configured', False))
         override = os.environ.get('UNITARES_NATIVE_ENV')
         if override and Path(override).absolute() != self.config:
             raise Refusal('brew services uses its configured environment, not this shell’s UNITARES_NATIVE_ENV override. Use the canonical native.env.')
         config_home = Path(os.environ.get('HOMEBREW_USER_CONFIG_HOME', str(Path.home() / '.homebrew')))
-        for name in SERVICES:
+        for name in (SERVICES if require_redis else REQUIRED_SERVICES):
             if (config_home / 'services' / f'{name}.env').exists():
                 raise Refusal(f'Custom Homebrew environment for {name}: use that service’s own procedure.')
-        for name, binary in (('unitares', 'unitares-server'), ('unitares-lease-plane', 'unitares-lease-plane'), ('postgresql@17', 'psql'), ('redis', 'redis-server')):
+        binaries = [
+            ('unitares', 'unitares-server'),
+            ('unitares-lease-plane', 'unitares-lease-plane'),
+            ('postgresql@17', 'psql'),
+        ]
+        if require_redis:
+            binaries.append(('redis', 'redis-server'))
+        for name, binary in binaries:
             if not os.access(self.prefix / 'opt' / name / 'bin' / binary, os.X_OK):
                 raise Refusal(f'Install the {name} formula before starting.')
+
     def configure(self, config=None):
-        self.check_installation()
         if config is None:
             config = read_config(self.config)
-        required = ('DB_POSTGRES_URL', 'UNITARES_LEASE_PLANE_DATABASE_URL', 'LEASE_PLANE_BEARER_TOKEN', 'REDIS_URL')
+        redis_url = (config.get('REDIS_URL') or '').strip()
+        redis_enabled_raw = (config.get('REDIS_ENABLED') or '').strip().lower()
+        self.redis_configured = bool(redis_url) and redis_enabled_raw not in ('0', 'false', 'no', 'off')
+        self.check_installation()
+        required = ('DB_POSTGRES_URL', 'UNITARES_LEASE_PLANE_DATABASE_URL', 'LEASE_PLANE_BEARER_TOKEN')
         if any(not config.get(key) for key in required):
-            raise Refusal('native.env is incomplete; configure both database URLs, Redis and the lease bearer.')
+            raise Refusal('native.env is incomplete; configure both database URLs and the lease bearer.')
         if config['DB_POSTGRES_URL'] != config['UNITARES_LEASE_PLANE_DATABASE_URL']:
             raise Refusal('The server and lease plane must use the same database URL.')
         db, _ = local_url(config['DB_POSTGRES_URL'], ('postgresql', 'postgres'), 5432)
@@ -133,7 +155,8 @@ class Homebrew:
             raise Refusal('Use an explicit local database URL with a URL-encoded user, password and database, without query options.')
         if any(marker in config['LEASE_PLANE_BEARER_TOKEN'].lower() for marker in ('replace-before', 'change-me', 'changeme')):
             raise Refusal('Replace the template lease bearer before starting.')
-        local_url(config['REDIS_URL'], ('redis',), 6379)
+        if self.redis_configured:
+            local_url(redis_url, ('redis',), 6379)
         local_url(config.get('UNITARES_GOVERNANCE_URL', 'http://127.0.0.1:8767'), ('http',), 8767)
         try:
             lease_port = int(config.get('UNITARES_LEASE_PLANE_HTTP_PORT', '8788'))
@@ -150,7 +173,12 @@ class Homebrew:
         self.health_token = tokens[0] if tokens else config.get('UNITARES_HTTP_API_TOKEN', '')
         self.runtime_env = dict(self.env, **config)
         self.runtime_env['PATH'] = f'{self.prefix}/opt/postgresql@17/bin:{self.env.get("PATH", "")}'
-        self.ports = dict(zip(SERVICES, (5432, 6379, lease_port, 8767)))
+        if self.redis_configured:
+            self.active_services = SERVICES
+            self.ports = dict(zip(SERVICES, (5432, 6379, lease_port, 8767)))
+        else:
+            self.active_services = REQUIRED_SERVICES
+            self.ports = dict(zip(REQUIRED_SERVICES, (5432, lease_port, 8767)))
 
     def check_commands(self, records):
         for name in WRITERS:
@@ -173,7 +201,7 @@ class Homebrew:
             print('Existing configuration preserved. Shell database settings are ignored.')
             self.setup_next_step(records)
             return
-        self.ports = dict(zip(SERVICES, (5432, 6379, 8788, 8767)))
+        self.ports = dict(zip(REQUIRED_SERVICES, (5432, 8788, 8767)))
         self.check_ports(records)
         if any(records[name].get('running') or records[name].get('loaded') for name in WRITERS):
             raise Refusal('A native writer is active without canonical configuration; stop and inspect that installation first.')
@@ -198,7 +226,8 @@ class Homebrew:
             'DB_POSTGRES_URL': db_url,
             'DB_BACKEND': 'postgres',
             'DB_AGE_GRAPH': 'governance_graph',
-            'REDIS_URL': 'redis://127.0.0.1:6379/0',
+            'REDIS_URL': '',
+            'REDIS_ENABLED': '0',
             'UNITARES_KNOWLEDGE_BACKEND': 'postgres',
             'UNITARES_DIALECTIC_BACKEND': 'postgres',
             'UNITARES_LEASE_PLANE_DATABASE_URL': db_url,
@@ -368,11 +397,12 @@ class Homebrew:
         self.check_ports(records)
         print(f'Installation: Homebrew\nConfiguration: {self.config}\nEndpoint: http://127.0.0.1:8767')
         if check:
-            print('Plan: start missing services in order: PostgreSQL, Redis, lease plane, server. Check the schema before starting writers; no migrations run.')
+            order = 'PostgreSQL, Redis, lease plane, server' if self.redis_configured else 'PostgreSQL, lease plane, server'
+            print(f'Plan: start missing services in order: {order}. Check the schema before starting writers; no migrations run.')
             return
         started = []
         try:
-            for name in SERVICES:
+            for name in self.active_services:
                 if name == 'unitares-lease-plane':
                     self.check_schema()
                 if not records[name].get('running'):

@@ -1593,8 +1593,8 @@ MCP reads the cached snapshot, refreshed about every 30 seconds and flagged stal
 
 USE CASES:
 - Monitor system health and component status
-- Verify whether Redis is present
-- See whether identity continuity is running in redis or degraded-local mode
+- Verify whether optional Redis cache is present
+- Check identity continuity mode (postgres by default; redis/degraded-local only on rollback)
 - Debug system issues
 
 ~~~text
@@ -1604,14 +1604,14 @@ RETURNS (with diagnostic access):
   "status": "healthy" | "moderate" | "critical",
   "version": "string",
   "redis_present": boolean,
-  "identity_continuity_mode": "redis" | "degraded-local",
+  "identity_continuity_mode": "postgres" | "redis" | "degraded-local",
   "checks": {
-    "redis_cache": {"status": "healthy" | "unavailable" | "error", "present": boolean},
+    "redis_cache": {"status": "healthy" | "not_configured" | "unavailable" | "error", "present": boolean},
     "identity_continuity": {
       "status": "healthy" | "warning",
-      "mode": "redis" | "degraded-local",
+      "mode": "postgres" | "redis" | "degraded-local",
       "redis_present": boolean,
-      "source_of_truth": "postgres"
+      "source_of_truth": "postgres (identities, session bindings, onboard pins, identity anchors, OAuth, cooldowns)"
     }
   },
   "operator_summary": {
@@ -1658,10 +1658,10 @@ EXAMPLE RESPONSE:
   "status": "healthy",
   "version": "2.10.0",
   "redis_present": false,
-  "identity_continuity_mode": "degraded-local",
+  "identity_continuity_mode": "postgres",
   "checks": {
-    "redis_cache": {"status": "unavailable", "present": false},
-    "identity_continuity": {"status": "healthy", "mode": "degraded-local", "redis_present": false, "source_of_truth": "postgres"}
+    "redis_cache": {"status": "not_configured", "present": false},
+    "identity_continuity": {"status": "healthy", "mode": "postgres", "redis_present": false, "source_of_truth": "postgres (identities, session bindings, onboard pins, identity anchors, OAuth, cooldowns)"}
   }
 }
 ~~~

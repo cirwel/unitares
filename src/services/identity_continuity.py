@@ -5,15 +5,26 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 
+def _pg_primary_sessions_enabled() -> bool:
+    """Whether PostgreSQL is the primary session-binding store (default ON)."""
+    try:
+        from config.governance_config import session_mirror_apply_enabled
+
+        return bool(session_mirror_apply_enabled())
+    except Exception:
+        return True
+
+
 async def probe_identity_continuity_status() -> Dict[str, Any]:
     """Probe actual Redis operability before announcing continuity mode."""
     redis_configured = False
     redis_operational = False
     try:
-        from src.cache import get_redis, is_redis_available
+        from src.cache import get_redis, is_redis_available, is_redis_enabled
 
-        redis_configured = bool(is_redis_available())
-        redis_operational = bool(await get_redis())
+        redis_configured = bool(is_redis_enabled() and is_redis_available())
+        if redis_configured:
+            redis_operational = bool(await get_redis())
     except Exception:
         redis_operational = False
 
@@ -23,13 +34,24 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
     )
     if redis_configured and not redis_operational:
         status["configured_but_unavailable"] = True
-        status["note"] = (
-            "Redis is configured but unavailable; identity continuity is running in degraded-local "
-            "mode with process-local session bindings and PostgreSQL persistence."
-        )
-        status["warning"] = (
-            "Redis connectivity failed during startup; degraded-local continuity is active."
-        )
+        if _pg_primary_sessions_enabled():
+            status["note"] = (
+                "PostgreSQL is authoritative for identities, session bindings, onboard pins, "
+                "identity anchors, OAuth state, and provider cooldowns. Optional Redis cache "
+                "is configured but unavailable."
+            )
+            status["warning"] = (
+                "Optional Redis cache is configured but unreachable; PostgreSQL remains "
+                "authoritative for all durable session and identity state."
+            )
+        else:
+            status["note"] = (
+                "Redis is configured but unavailable; identity continuity is running in degraded-local "
+                "mode with process-local session bindings and PostgreSQL persistence."
+            )
+            status["warning"] = (
+                "Redis connectivity failed during startup; degraded-local continuity is active."
+            )
     return status
 
 
@@ -38,7 +60,7 @@ def get_identity_continuity_status(
     redis_present: Optional[bool] = None,
     redis_operational: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Describe whether identity continuity is Redis-backed or degraded-local."""
+    """Describe the active identity continuity backing store and posture."""
     if redis_present is None:
         try:
             from src.cache import is_redis_available
@@ -47,27 +69,82 @@ def get_identity_continuity_status(
         except Exception:
             redis_present = False
 
-    mode = "redis" if redis_present else "degraded-local"
     if redis_operational is None:
         redis_operational = bool(redis_present)
+
+    if _pg_primary_sessions_enabled():
+        status = "warning" if (redis_present and not redis_operational) else "healthy"
+        backend = (
+            "postgres (core.session_bindings) + optional redis cache"
+            if redis_present
+            else "postgres (core.session_bindings)"
+        )
+        note = (
+            "PostgreSQL is the durable source of truth for identities, session bindings, "
+            "onboard pins, identity anchors, OAuth state, and provider cooldowns. "
+            + (
+                "Optional Redis acceleration cache is present."
+                if redis_present
+                else "Optional Redis cache is not configured."
+            )
+        )
+        capabilities = {
+            "identity_persistence": "postgres (survives restart)",
+            "session_binding": (
+                "postgres (core.session_bindings, survives restart; optional redis cache present)"
+                if redis_present
+                else "postgres (core.session_bindings, survives restart)"
+            ),
+            "onboard_pins": "postgres (core.onboard_pins, 30min TTL, survives restart)",
+            "identity_anchors": "postgres (core.identity_anchors, 4h TTL, survives restart)",
+            "oauth_state": "postgres (core.oauth_state, survives restart)",
+            "provider_cooldowns": "postgres (core.provider_cooldowns, survives restart)",
+            "metadata_cache": (
+                "redis (optional acceleration cache)"
+                if redis_present
+                else "in-process (optional redis cache not configured)"
+            ),
+        }
+        payload: Dict[str, Any] = {
+            "status": status,
+            "mode": "postgres",
+            "redis_present": bool(redis_present),
+            "source_of_truth": (
+                "postgres (identities, session bindings, onboard pins, "
+                "identity anchors, OAuth, cooldowns)"
+            ),
+            "identity_source_of_truth": "postgres",
+            "session_binding_source_of_truth": "postgres",
+            "session_binding_backend": backend,
+            "capabilities": capabilities,
+            "degraded_capabilities": [],
+            "note": note,
+        }
+        if redis_present and not redis_operational:
+            payload["warning"] = (
+                "Optional Redis cache is present but not operating cleanly; "
+                "PostgreSQL remains authoritative."
+            )
+        return payload
+
+    # Legacy rollback mode (UNITARES_SESSION_MIRROR_APPLY=0)
+    mode = "redis" if redis_present else "degraded-local"
 
     if mode == "redis":
         status = "healthy" if redis_operational else "warning"
         note = (
-            "Redis is present and is the AUTHORITATIVE store for live session "
-            "bindings — most active sessions exist only in Redis, because the "
-            "default resolve path is persist=False. PostgreSQL is durable for "
-            "identities; it holds sessions only for the onboarded subset, plus "
-            "a best-effort mirror when UNITARES_SESSION_MIRROR_SHADOW is set "
-            "that nothing reads yet. Losing Redis loses live session bindings."
+            "Legacy rollback mode (UNITARES_SESSION_MIRROR_APPLY=0): Redis is "
+            "the AUTHORITATIVE store for live session bindings — most active "
+            "sessions exist only in Redis, because the default resolve path is "
+            "persist=False. PostgreSQL is durable for identities; losing Redis "
+            "loses live session bindings in this rollback posture."
         )
     else:
-        # Degraded-local is an expected fallback in local/dev mode, so surface it
-        # explicitly without marking the whole system unhealthy by default.
         status = "healthy"
         note = (
-            "Redis is absent; identity continuity is running in degraded-local mode "
-            "with process-local session bindings and PostgreSQL persistence."
+            "Legacy rollback mode (UNITARES_SESSION_MIRROR_APPLY=0) and Redis is absent; "
+            "identity continuity is running in degraded-local mode with process-local "
+            "session bindings and PostgreSQL persistence."
         )
 
     if mode == "redis":
@@ -75,7 +152,6 @@ def get_identity_continuity_status(
             "identity_persistence": "postgres (survives restart)",
             "session_binding": "redis-backed (cross-process, fast TTL expiry)",
             "onboard_pins": "redis (30min TTL, browser fingerprint resumption)",
-            "distributed_locking": "redis (prevents concurrent updates)",
             "metadata_cache": "redis (sub-ms reads)",
         }
         degraded_capabilities: list = []
@@ -83,25 +159,19 @@ def get_identity_continuity_status(
         capabilities = {
             "identity_persistence": "postgres (survives restart)",
             "session_binding": "in-memory (this process only, lost on restart)",
-            "onboard_pins": "unavailable (redis-only)",
-            "distributed_locking": "unavailable (single-process assumed)",
+            "onboard_pins": "unavailable (redis-only in rollback mode)",
             "metadata_cache": "in-memory (per-process, no shared cache)",
         }
         degraded_capabilities = [
             "session_binding: in-memory only, lost on restart, not shared across processes",
             "onboard_pins: unavailable, clients must pass explicit client_session_id",
-            "distributed_locking: unavailable, concurrent access not guarded",
             "metadata_cache: per-process only, no cross-instance sharing",
         ]
 
-    payload: Dict[str, Any] = {
+    payload = {
         "status": status,
         "mode": mode,
         "redis_present": bool(redis_present),
-        # Split deliberately: the old flat "postgres" was false for the half that
-        # matters operationally. Identities are durable in PG; live session
-        # bindings are Redis-authoritative and are NOT mirrored durably yet
-        # (Redis-retirement Phase 1 — docs/proposals/archive/redis-retirement-v0.md).
         "source_of_truth": (
             "postgres (identities); redis (live session bindings)"
             if mode == "redis"

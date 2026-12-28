@@ -5,4 +5,3 @@
 P001	src/calibration.py	1
 P001	src/mcp_handlers/identity/lineage_verification.py	1
 P001	src/mcp_handlers/identity/process_binding.py	1
-P004	src/mcp_handlers/identity/resolution.py	1

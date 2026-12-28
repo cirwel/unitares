@@ -48,10 +48,10 @@ not target authorization.
 
 | Profile | Supplied services | What the operator supplies or verifies |
 |---|---|---|
-| Local single-operator Compose | PostgreSQL with AGE/pgvector, Redis, lease plane, HTTP/MCP server | Client integration, inference providers, and participating reviewers. Use the verified release in the [quickstart](../README.md#install). |
+| Local single-operator Compose | PostgreSQL with AGE/pgvector, lease plane, HTTP/MCP server (optional Redis via `--profile redis`) | Client integration, inference providers, and participating reviewers. Use the verified release in the [quickstart](../README.md#install). |
 | Private provider-hosted Glama bundle | Private PostgreSQL with AGE/pgvector, Redis, lease plane and HTTP runtime behind stdio; persistent `/data` | Glama runs the compute and stores the volume; the operator controls account configuration and credentials. Persistence, resource limits, and deployment validation must be verified. No model, automated reviewer fleet, or resident fleet is bundled. See [Glama installation](deployment/glama.md). |
 | Client connected to an existing server | MCP/HTTP access to the operator's deployment | Server provisioning, available integrations, access policy, and lifecycle hooks are the operator's responsibility. |
-| Bare process / incomplete dependencies | May initialize MCP and advertise tools | Unsupported for durable use: storage-backed calls need PostgreSQL and Redis. |
+| Bare process / incomplete dependencies | May initialize MCP and advertise tools | Unsupported for durable use: storage-backed calls need PostgreSQL. |
 
 Full-text knowledge search is the default in Compose and the Glama bundle
 (semantic search requires `docker-compose.full.yml`). Compose sets
@@ -60,8 +60,8 @@ including replacement-link and response-chain traversal. The Glama bundle and
 unset source installs (`auto`) use the `postgres` backend, which marks an older
 finding superseded but cannot retain the successor edge. That backend choice is
 distinct from discovery tiers.
-Redis carries live session bindings; without it the server runs in a degraded
-local-only mode.
+PostgreSQL holds durable identities, session bindings, onboard pins, identity
+anchors, OAuth state, and provider cooldowns; Redis is an optional opt-in cache.
 
 ## Diagnose discovery separately from execution
 

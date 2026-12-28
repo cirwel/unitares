@@ -66,7 +66,7 @@ deployed Core component.
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ COORDINATION    BEAM lease plane · governed effects · agent messaging        │  single-writer
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ STORAGE         one Postgres (relational + Apache AGE + pgvector) · Redis    │  durable truth
+│ STORAGE         one Postgres (relational + Apache AGE + pgvector) · opt-in Redis │  durable truth
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -120,7 +120,7 @@ LAN/tunnel exposure is opt-in via env vars (see [`integration/MCP_CLIENTS.md`](i
 | Agent orchestrator | `8789` | — | BEAM orchestrator used for dialectic reviewer dispatch (`src/mcp_handlers/dialectic/orchestrator_dispatch.py`) |
 | Dialectic-live | `8790` | — | Phoenix/LiveView view of dialectic sessions |
 | PostgreSQL + AGE | `5432` | `postgresql://…/governance` | Single source of truth (PG17 on the Homebrew deployment; the Docker image is PG18) |
-| Redis | `6379` | `redis://…/0` | De-facto primary session/identity store — not optional; most live sessions exist only here. Durable identity/session state is moving to Postgres behind default-off mirror flags; Redis stays permanently for ephemeral and cross-process coordination (cache, locks, rate limits, pin TTLs) — operator topology decision 2026-06-28 in [`proposals/archive/redis-retirement-v0.md`](proposals/archive/redis-retirement-v0.md) |
+| Redis | `6379` | `redis://…/0` | Optional opt-in acceleration cache (`--profile redis` in Compose, or set `REDIS_URL`/`REDIS_ENABLED=1`). PostgreSQL is the primary durable store for identities, session bindings (`core.session_bindings`), onboard pins (`core.onboard_pins`), identity anchors (`core.identity_anchors`), OAuth state (`core.oauth_state`), and provider cooldowns (`core.provider_cooldowns`). |
 
 The authoritative port registry is [`operations/DEFINITIVE_PORTS.md`](operations/DEFINITIVE_PORTS.md). Setting `UNITARES_UDS_SOCKET` adds an optional kernel-attested Unix-socket listener for residents (`src/uds_listener.py`). The [interface contract](INTERFACE_CONTRACT.md) defines the transport-neutral capability names.
 
@@ -292,8 +292,12 @@ bearer-gated, fail-closed.
 |  core.*                      |     All agent state, audit,
 |    identities, agents,       |     and knowledge lives here.
 |    agent_state, sessions,    |     There is no SQLite.
-|    session_bindings,         |
-|    onboard_pins, calibration,|
+|    session_bindings,         |     durable session bindings
+|    onboard_pins,             |     durable onboard pins
+|    identity_anchors,         |     durable recovery anchors
+|    oauth_state,              |     durable OAuth state
+|    provider_cooldowns,       |     durable provider cooldowns
+|    calibration,              |
 |    dialectic_sessions,       |
 |    dialectic_messages,       |
 |    discovery_embeddings*     |     pgvector (per-model tables)
@@ -307,12 +311,12 @@ bearer-gated, fail-closed.
 |  coordination.*,             |
 |  orchestration.*             |
 |                              |
-|  Redis (port 6379)           |     De-facto primary session store —
-|  audit_log.jsonl (raw)       |     not optional; degraded local-only without it.
+|  Redis (port 6379, opt-in)   |     Optional acceleration cache
+|  audit_log.jsonl (raw)       |     (disabled unless configured).
 +------------------------------+
 ```
 
-**Ownership is simple:** PostgreSQL+AGE is the single source of truth for all governance data. The substrate is **mature**: one Postgres (relational + Apache AGE 1.7 + pgvector), with Redis as the de-facto primary session store (not optional), being migrated to a PG mirror.
+**Ownership is simple:** PostgreSQL+AGE is the single durable source of truth for all governance, identity, session-binding, onboard-pin, identity-anchor, OAuth, and cooldown state. Redis is an optional opt-in acceleration cache (enabled when `REDIS_URL` or `REDIS_ENABLED=1` is explicitly set, or via `docker compose --profile redis`).
 
 ### asyncpg, Redis and the anyio scheduler
 

@@ -133,6 +133,16 @@ class TestPath1FingerprintMismatchEmits:
 
         fake_redis = MagicMock()
         fake_redis.get = AsyncMock(return_value=cached_payload)
+        fake_db = MagicMock()
+        fake_db.init = AsyncMock(return_value=None)
+        fake_db.get_session_binding = AsyncMock(return_value={
+            "agent_uuid": agent_uuid,
+            "display_agent_id": "Claude_Code_strict",
+            "bind_ip_ua": "ip-original:ua-original",
+        })
+        fake_db.get_session = AsyncMock(
+            side_effect=RuntimeError("PATH 2 shouldn't be reached successfully")
+        )
 
         with patch.object(res, "_get_redis", return_value=fake_redis), patch(
             "src.mcp_handlers.context.get_session_signals",
@@ -142,7 +152,7 @@ class TestPath1FingerprintMismatchEmits:
             return_value=broadcaster_stub,
         ), patch.object(res, "_agent_exists_in_postgres", new=AsyncMock(return_value=False)), patch(
             "src.mcp_handlers.identity.resolution.get_db",
-            side_effect=RuntimeError("PATH 2 shouldn't be reached successfully"),
+            return_value=fake_db,
         ), patch(
             "src.mcp_handlers.identity.resolution._generate_agent_id",
             return_value="Claude_fresh",
@@ -370,6 +380,19 @@ class TestPath1TokenOwnershipCrossCheck:
 
         fake_redis = MagicMock()
         fake_redis.get = AsyncMock(return_value=cached_payload)
+        fake_db = MagicMock()
+        fake_db.init = AsyncMock(return_value=None)
+        fake_db.get_session_binding = AsyncMock(return_value={
+            "agent_uuid": cached_uuid,
+            "display_agent_id": "hijacker_mcp_20260423",
+            "bind_ip_ua": "ip-anything:ua-anything",
+        })
+        fake_db.get_session = AsyncMock(
+            side_effect=RuntimeError("DB session rebind is non-fatal")
+        )
+        fake_db.create_session = AsyncMock(
+            side_effect=RuntimeError("DB session rebind is non-fatal")
+        )
 
         # PATH 2.8 sees the token, finds the real agent, and rebinds.
         with patch.object(res, "_get_redis", return_value=fake_redis), patch(
@@ -389,7 +412,7 @@ class TestPath1TokenOwnershipCrossCheck:
             new=AsyncMock(return_value=None),
         ), patch(
             "src.mcp_handlers.identity.resolution.get_db",
-            side_effect=RuntimeError("DB session rebind is non-fatal"),
+            return_value=fake_db,
         ), patch(
             "src.mcp_handlers.identity.handlers._broadcaster",
             return_value=broadcaster_stub,

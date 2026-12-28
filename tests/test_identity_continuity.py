@@ -2,9 +2,37 @@ from unittest.mock import patch
 import pytest
 
 
-def test_identity_continuity_status_reports_redis_mode():
+def test_identity_continuity_status_defaults_to_postgres_without_redis(monkeypatch):
     from src.services.identity_continuity import get_identity_continuity_status
 
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    with patch("src.cache.is_redis_available", return_value=False):
+        status = get_identity_continuity_status()
+
+    assert status["mode"] == "postgres"
+    assert status["redis_present"] is False
+    assert status["status"] == "healthy"
+    assert status["session_binding_source_of_truth"] == "postgres"
+    assert status["degraded_capabilities"] == []
+
+
+def test_identity_continuity_status_defaults_to_postgres_with_optional_redis(monkeypatch):
+    from src.services.identity_continuity import get_identity_continuity_status
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    with patch("src.cache.is_redis_available", return_value=True):
+        status = get_identity_continuity_status()
+
+    assert status["mode"] == "postgres"
+    assert status["redis_present"] is True
+    assert status["status"] == "healthy"
+    assert "optional redis cache" in status["session_binding_backend"]
+
+
+def test_identity_continuity_status_reports_redis_mode_on_rollback(monkeypatch):
+    from src.services.identity_continuity import get_identity_continuity_status
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
     with patch("src.cache.is_redis_available", return_value=True):
         status = get_identity_continuity_status()
 
@@ -13,9 +41,10 @@ def test_identity_continuity_status_reports_redis_mode():
     assert status["status"] == "healthy"
 
 
-def test_identity_continuity_status_reports_degraded_local_mode():
+def test_identity_continuity_status_reports_degraded_local_mode_on_rollback(monkeypatch):
     from src.services.identity_continuity import get_identity_continuity_status
 
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
     with patch("src.cache.is_redis_available", return_value=False):
         status = get_identity_continuity_status()
 
@@ -29,20 +58,39 @@ def test_identity_continuity_startup_message_mentions_mode_and_redis_presence():
 
     message = format_identity_continuity_startup_message(
         {
-            "mode": "degraded-local",
+            "mode": "postgres",
             "redis_present": False,
+            "session_binding_source_of_truth": "postgres",
         }
     )
 
-    assert "degraded-local" in message
+    assert "postgres" in message
     assert "Redis absent" in message
 
 
 @pytest.mark.asyncio
-async def test_probe_identity_continuity_status_degrades_when_redis_probe_fails():
+async def test_probe_identity_continuity_status_stays_postgres_when_optional_redis_unreachable(monkeypatch):
     from src.services.identity_continuity import probe_identity_continuity_status
 
-    with patch("src.cache.is_redis_available", return_value=True), \
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    with patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.is_redis_available", return_value=True), \
+         patch("src.cache.get_redis", return_value=None):
+        status = await probe_identity_continuity_status()
+
+    assert status["mode"] == "postgres"
+    assert status["redis_present"] is False
+    assert status["configured_but_unavailable"] is True
+    assert "degraded-local" not in status["note"]
+
+
+@pytest.mark.asyncio
+async def test_probe_identity_continuity_status_degrades_on_rollback_when_redis_probe_fails(monkeypatch):
+    from src.services.identity_continuity import probe_identity_continuity_status
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    with patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.is_redis_available", return_value=True), \
          patch("src.cache.get_redis", return_value=None):
         status = await probe_identity_continuity_status()
 

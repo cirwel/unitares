@@ -1,10 +1,12 @@
-# Redis off: the service never starts and the server is told not to use it.
-# Only 0/false/no disable it (src/cache/redis_client.py).
+# Redis off: Redis is already opt-in (`--profile redis`) in docker-compose.yml;
+# this overlay guarantees it stays disabled even if enabled via `.env`.
+# Only 0/false/no/off explicitly disable Redis when REDIS_URL is set (src/cache/redis_client.py).
 services:
   redis:
     profiles: ["off"]
   governance-mcp:
     environment:
+      REDIS_URL: ""
       REDIS_ENABLED: "0"
     depends_on: !override
       postgres-age: {condition: service_healthy}

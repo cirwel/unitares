@@ -1159,19 +1159,20 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         checks["audit_db"] = {"status": "error", "error": str(e)}
 
     try:
-        from src.cache import get_distributed_lock, get_redis, get_session_cache, is_redis_available
+        from config.governance_config import session_mirror_apply_enabled
+        from src.cache import get_redis, get_session_cache, is_redis_available, is_redis_enabled
+
         redis_available = is_redis_available()
+        redis_enabled = is_redis_enabled()
+        pg_primary = session_mirror_apply_enabled()
         if redis_available:
             session_cache = get_session_cache()
-            dist_lock = get_distributed_lock()
             cache_health = await session_cache.health_check()
-            lock_health = await dist_lock.health_check()
             checks["redis_cache"] = {
                 "status": cache_health.get("status", "unknown"),
                 "present": True,
                 "session_cache": cache_health,
-                "distributed_lock": lock_health,
-                "features": ["session_cache", "distributed_locking", "rate_limiting", "metadata_cache"],
+                "features": ["session_cache", "metadata_cache"],
             }
             try:
                 redis = await get_redis()
@@ -1189,14 +1190,11 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                         "note": "Keyspace hit/miss counts cover the whole Redis instance, not just session_cache lookups.",
                     }
                     try:
-                        # Count keys per prefix in parallel with a per-prefix ceiling.
-                        # Sequential materializing scans (`len([k async for k in scan_iter(...)])`)
-                        # blew the 15s probe budget once `session:*` and `agent_meta:*` grew past
-                        # ~10K keys combined. `_bounded_scan_count` streams the cursor without
-                        # materializing the key list and short-circuits at `cap`, returning
-                        # `f"{cap}+"` so operators still see an "above ceiling" signal.
-                        labels = ("sessions", "rate_limits", "metadata", "locks")
-                        patterns = ("session:*", "rate_limit:*", "agent_meta:*", "lock:*")
+                        # Count active key prefixes in parallel with a per-prefix ceiling.
+                        # `_bounded_scan_count` streams the cursor without materializing the
+                        # key list and short-circuits at `cap`, returning `f"{cap}+"`.
+                        labels = ("sessions", "metadata")
+                        patterns = ("session:*", "agent_meta:*")
                         # Read cap/page from module namespace so test patches and operator
                         # overrides take effect without per-call argument plumbing.
                         results = await asyncio.gather(
@@ -1214,17 +1212,31 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                         checks["redis_cache"]["keys_error"] = str(e)
             except Exception as e:
                 checks["redis_cache"]["stats_error"] = str(e)
+        elif not redis_enabled:
+            checks["redis_cache"] = {
+                "status": NOT_CONFIGURED,
+                "present": False,
+                "note": (
+                    "Redis is optional and not configured; durable session bindings, "
+                    "onboard pins, identity anchors, OAuth state, and cooldowns live in PostgreSQL."
+                ),
+            }
         else:
             checks["redis_cache"] = {
                 "status": "unavailable",
                 "present": False,
-                "note": "Redis not available - using fallback modes",
+                "note": (
+                    "Redis is configured but unavailable; PostgreSQL remains authoritative "
+                    "for durable session and identity state."
+                    if pg_primary
+                    else "Redis not available - using fallback modes"
+                ),
             }
     except ImportError:
         checks["redis_cache"] = {
-            "status": "unavailable",
+            "status": NOT_CONFIGURED,
             "present": False,
-            "note": "Redis cache module not installed",
+            "note": "Redis cache module not installed; durable session and runtime state live in PostgreSQL.",
         }
     except Exception as e:
         checks["redis_cache"] = {"status": "error", "present": False, "error": str(e)}
@@ -1239,7 +1251,7 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
 
     continuity_status = get_identity_continuity_status(
         redis_present=checks.get("redis_cache", {}).get("present"),
-        redis_operational=checks.get("redis_cache", {}).get("status") not in {"error", "unavailable"},
+        redis_operational=checks.get("redis_cache", {}).get("status") not in {"error", "unavailable", NOT_CONFIGURED},
     )
     checks["identity_continuity"] = continuity_status
 
@@ -1464,7 +1476,10 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         first_action = "Check PostgreSQL availability and database initialization first."
     elif "redis_cache" in failing_checks:
         first_action = (
-            "Restore Redis connectivity; degraded local-only mode is for demos, "
+            "Check optional Redis cache connectivity or unset REDIS_URL / set REDIS_ENABLED=0; "
+            "PostgreSQL remains authoritative for durable session and identity state."
+            if continuity_status and continuity_status.get("mode") == "postgres"
+            else "Restore Redis connectivity; degraded local-only mode is for demos, "
             "not production identity continuity."
         )
     elif "knowledge_graph" in failing_checks:

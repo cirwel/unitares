@@ -152,25 +152,24 @@ tail -f data/logs/mcp_server_error.log
 
 ---
 
-### Issue 5: Redis Connection Errors
+### Issue 5: Optional Redis Connection Errors
 
 **Symptoms:**
-- Warning: "Redis unavailable"
-- Session binding not persisting across restarts
+- Warning: "Redis unavailable" when `REDIS_URL` or `REDIS_ENABLED=1` is configured
 
 **Solutions:**
 
-1. **Check Redis:**
+1. **Check Redis (if you opted in):**
    ```bash
    redis-cli ping  # Should return PONG
    ```
 
-2. **Restart Redis:**
+2. **Restart Redis (if using Homebrew):**
    ```bash
    brew services restart redis
    ```
 
-3. **Note:** the server boots without Redis in a degraded local-only mode (in-memory session cache; sessions won't persist across restarts) — but in production Redis is the de-facto primary session store, so treat an unavailable Redis as an incident to fix, not a config option.
+3. **Or disable optional Redis:** PostgreSQL is the primary durable store for identities, session bindings, onboard pins, identity anchors, OAuth state, and provider cooldowns. Unset `REDIS_URL` (or set `REDIS_ENABLED=0`) if you do not need the optional Redis cache.
 
 ---
 

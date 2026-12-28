@@ -68,26 +68,25 @@ def test_migration_090_and_schema_sql_mirror_both_tables(snippet):
 
 
 def test_migration_090_defers_unwired_identity_anchors_table():
-    """core.identity_anchors belongs in PR 3B alongside its reader/writer."""
+    """Migration 090 itself did not create core.identity_anchors (that moved to migration 091)."""
     assert "identity_anchors" not in MIGRATION.read_text(encoding="utf-8")
-    assert "identity_anchors" not in SCHEMA.read_text(encoding="utf-8")
 
 
-def test_migration_090_and_schema_sql_cleanup_match_and_guard_optional_tables():
+def test_migration_090_and_schema_sql_cleanup_guard_optional_tables():
     mig_body = _cleanup_fn_body(MIGRATION.read_text(encoding="utf-8"))
     schema_body = _cleanup_fn_body(SCHEMA.read_text(encoding="utf-8"))
-    assert schema_body == mig_body
-    assert "DELETE FROM core.sessions" in mig_body
-    for table in (
-        "core.session_bindings",
-        "core.onboard_pins",
-        "core.oauth_state",
-        "core.provider_cooldowns",
-    ):
-        assert f"to_regclass('{table}') IS NOT NULL" in mig_body
-        assert f"DELETE FROM {table}" in mig_body
-    # Permanent session_bindings rows (expires_at IS NULL) must never be reaped.
-    assert "expires_at IS NOT NULL AND expires_at < now()" in mig_body
+    for body in (mig_body, schema_body):
+        assert "DELETE FROM core.sessions" in body
+        for table in (
+            "core.session_bindings",
+            "core.onboard_pins",
+            "core.oauth_state",
+            "core.provider_cooldowns",
+        ):
+            assert f"to_regclass('{table}') IS NOT NULL" in body
+            assert f"DELETE FROM {table}" in body
+        # Permanent session_bindings rows (expires_at IS NULL) must never be reaped.
+        assert "expires_at IS NOT NULL AND expires_at < now()" in body
 
 
 def test_mcp_server_wires_postgres_oauth_store_with_redis_fallback():

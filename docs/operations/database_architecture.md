@@ -8,11 +8,11 @@ The canonical Unitares database is whatever instance `DB_POSTGRES_URL` points to
 
 ## Current Storage Model
 
-- PostgreSQL is the sole durable database backend
+- PostgreSQL is the sole durable database backend (including session bindings,
+  onboard pins, identity anchors, OAuth state, and provider cooldowns)
 - Apache AGE lives inside PostgreSQL for graph data
-- Redis is the de-facto primary runtime session and identity store in the
-  maintainer deployment. The server can boot without it only in degraded
-  local-only mode; PostgreSQL remains the durable system of record.
+- Redis is an optional opt-in acceleration cache (off by default unless
+  `REDIS_URL` or `REDIS_ENABLED=1` is configured).
 - `data/audit_log.jsonl` is the append-only local audit record. Each entry is
   also written to PostgreSQL `audit.events` for indexed queries, but that write
   is best-effort (fire-and-forget, a failure is logged and not retried), so an
@@ -26,26 +26,22 @@ The canonical Unitares database is whatever instance `DB_POSTGRES_URL` points to
 
 Stores the durable system of record:
 
-- agent metadata and identity state
+- agent metadata, identity state, session bindings, onboard pins, identity anchors
+- OAuth token/client state and provider cooldowns
 - governance state and history
 - dialectic sessions
 - knowledge graph data
 - calibration data
 - audit/event records
 
-### Redis
+### Redis (optional opt-in)
 
-Stores runtime state, not just cache, in the production posture:
+Off unless `REDIS_URL` or `REDIS_ENABLED=1` is configured (`--profile redis` in Compose):
 
-- session/identity bindings (the primary store for these; most live sessions
-  exist only in Redis, so back it up as state)
-- metadata cache
-- distributed-lock helpers
-- other short-lived cache/coordination entries
+- optional session/metadata acceleration cache (`session:*`, `agent_meta:*`)
+- transitional read-through for pre-cutover Redis keys during rolling upgrades
 
-If Redis is unavailable, the system starts in degraded local-only mode with
-weaker continuity guarantees. Treat that mode as a demo fallback, not a healthy
-production posture.
+Without Redis, all durable session and runtime state stays in PostgreSQL.
 
 ## Required Configuration
 
@@ -64,7 +60,7 @@ psql "$DB_POSTGRES_URL" -c "SELECT 1;"
 # Local health endpoint
 curl http://127.0.0.1:8767/health
 
-# Redis continuity check (required for the production posture)
+# Optional Redis cache check (only if REDIS_URL / REDIS_ENABLED=1 is configured)
 redis-cli PING
 ```
 
@@ -74,4 +70,4 @@ redis-cli PING
 - [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md): startup, health, triage
 - [../dev/CANONICAL_SOURCES.md](../dev/CANONICAL_SOURCES.md): authority ordering
 
-**Last Updated:** 2026-12-16 (re-verified against master `f4bb86ed5`: `DB_POSTGRES_URL`/`DB_AGE_GRAPH` and their defaults resolve in `src/db/postgres_backend.py`, the audit JSONL is the local record with a best-effort PostgreSQL copy and a 7-day rotation into an archive (corrected here: the PostgreSQL write is not guaranteed), and Redis's degraded local-only mode is unchanged; thin infrastructure reference since 2026-04-04)
+**Last Updated:** 2026-12-28 (re-verified: PostgreSQL owns durable session bindings, onboard pins, identity anchors, OAuth state, and provider cooldowns; Redis is optional opt-in)

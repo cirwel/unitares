@@ -7,16 +7,17 @@ This chapter is the operator's orientation. The deep, living runbook is [`../ope
 ## 6.1 Database ownership
 
 **PostgreSQL + AGE is the durable system of record for governance data** —
-identity records, agent state, audit events, discoveries, dialectic, calibration,
-and tool usage. There is no SQLite. Redis is currently the de-facto primary
-runtime store for session and identity bindings. The server can start without
-it only in degraded local-only mode, which is suitable for a demo but does not
-provide production continuity.
+identity records, session bindings, onboard pins, identity anchors, OAuth state,
+provider cooldowns, agent state, audit events, discoveries, dialectic,
+calibration, and tool usage. There is no SQLite. Redis is an optional opt-in
+acceleration cache (disabled unless `REDIS_URL` or `REDIS_ENABLED=1` is set).
 
 ```
-PostgreSQL+AGE (5432)            Redis (6379)
-  durable identity rows            live session bindings
-  core.agent_state                 identity continuity
+PostgreSQL+AGE (5432)            Redis (6379, optional opt-in)
+  durable identity rows            optional acceleration cache
+  core.session_bindings / core.onboard_pins / core.identity_anchors
+  core.oauth_state / core.provider_cooldowns
+  core.agent_state
   audit.events / audit.outcome_events
   knowledge.discoveries / governance_graph (AGE)
   core.dialectic_sessions / core.dialectic_messages

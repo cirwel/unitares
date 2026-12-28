@@ -438,6 +438,8 @@ def test_setup_creates_private_roundtrippable_shared_config(manager, monkeypatch
     brew.setup(apply=True, non_interactive=True)
     config = native.read_config(brew.config)
     assert config['DB_POSTGRES_URL'] == config['UNITARES_LEASE_PLANE_DATABASE_URL'] == url
+    assert config['REDIS_URL'] == ''
+    assert config['REDIS_ENABLED'] == '0'
     assert len(config['LEASE_PLANE_BEARER_TOKEN']) >= 40
     assert config['UNITARES_MODEL_BASE_URL'] == config['UNITARES_MODEL_ID'] == config['UNITARES_RESIDENTS'] == ''
     assert brew.config.stat().st_mode & 0o777 == 0o600
@@ -564,3 +566,24 @@ def test_setup_refuses_custom_service_environment_before_writing(manager, monkey
     with pytest.raises(native.Refusal, match='Custom Homebrew environment'):
         brew.setup(apply=True)
     assert not brew.config.exists()
+
+
+def test_start_succeeds_without_redis_configured_or_installed(manager, capsys):
+    brew, records, calls = manager
+    # Remove redis-server binary and omit REDIS_URL from native.env.
+    redis_bin = brew.prefix / 'opt/redis/bin/redis-server'
+    redis_bin.unlink()
+    no_redis_config = '\n'.join(
+        line for line in CONFIG.splitlines() if not line.startswith('REDIS_URL=')
+    ) + '\n'
+    brew.config.write_text(no_redis_config)
+    records.pop('redis', None)
+
+    brew.start()
+    assert calls == [
+        ('services', 'start', 'postgresql@17'), ('ready', 'postgresql@17'),
+        ('schema',),
+        ('services', 'start', 'unitares-lease-plane'), ('ready', 'unitares-lease-plane'),
+        ('services', 'start', 'unitares'), ('ready', 'unitares'),
+    ]
+    assert 'Deep health: healthy' in capsys.readouterr().out

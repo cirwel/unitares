@@ -1629,27 +1629,33 @@ def grounding_apply_enabled() -> bool:
 
 
 def session_mirror_shadow_enabled() -> bool:
-    """Whether to dual-write session/identity bindings into the PostgreSQL mirror
-    tables (core.session_bindings, core.onboard_pins) alongside the Redis writes
-    (UNITARES_SESSION_MIRROR_SHADOW). Default off.
+    """Whether to write session bindings, onboard pins, and identity anchors
+    into the durable PostgreSQL tables (core.session_bindings,
+    core.onboard_pins, core.identity_anchors) (UNITARES_SESSION_MIRROR_SHADOW).
+    Default ON ("1" when unset; disabled only when explicitly set to
+    "0"/"false"/"off"/"no").
 
-    Behavior-neutral: Redis stays the authoritative read source; the PG writes
-    are best-effort (failures swallowed) and nothing reads the mirror yet. Lets
-    the durable mirror be populated and its write-path parity measured before the
-    read flip. Redis-retirement Phase 1A — see
-    docs/proposals/archive/redis-retirement-phase-1-plan.md.
+    PostgreSQL is the durable primary store for session bindings, onboard pins,
+    and identity anchors; optional Redis mirrors only run when Redis is
+    configured and enabled. Set to "0"/"false"/"off"/"no" only for emergency
+    rollback.
     """
-    return os.getenv("UNITARES_SESSION_MIRROR_SHADOW", "").strip().lower() in {"1", "true", "on", "yes"}
+    return os.getenv("UNITARES_SESSION_MIRROR_SHADOW", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
 def session_mirror_apply_enabled() -> bool:
-    """Whether the resolver READS the PostgreSQL session mirror as a source of
-    truth (UNITARES_SESSION_MIRROR_APPLY). Default off. LIVE-AFFECTING when on:
-    PATH 2 resolves from core.session_bindings and pin lookup reads
-    core.onboard_pins. Only flip after session_mirror_shadow parity is proven.
-    Not wired in this PR — the read flip is a separate change.
+    """Whether the resolver reads PostgreSQL (core.session_bindings,
+    core.onboard_pins, core.identity_anchors) as the primary source of truth
+    (UNITARES_SESSION_MIRROR_APPLY). Default ON ("1" when unset; disabled only
+    when explicitly set to "0"/"false"/"off"/"no").
+
+    When ON, session resolution, onboard pin lookups, and identity anchor
+    recovery read PostgreSQL first (with transitional read-through to Redis on
+    clean PostgreSQL miss only when Redis is explicitly configured and enabled).
+    Set to "0"/"false"/"off"/"no" for emergency rollback to legacy Redis-first
+    resolution.
     """
-    return os.getenv("UNITARES_SESSION_MIRROR_APPLY", "").strip().lower() in {"1", "true", "on", "yes"}
+    return os.getenv("UNITARES_SESSION_MIRROR_APPLY", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
 def get_s_setpoint(agent_class: str = "default") -> float:

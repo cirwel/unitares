@@ -23,17 +23,24 @@ _AU = "11111111-1111-4111-8111-111111111111"
 
 
 # ---------------------------------------------------------------------------
-# config flags default off
+# config flags default ON (PG-primary sessions); opt-out via 0/false/off/no
 # ---------------------------------------------------------------------------
 
-def test_flags_default_off(monkeypatch):
+def test_flags_default_on_with_explicit_opt_out(monkeypatch):
     from config import governance_config as gc
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
-    assert gc.session_mirror_shadow_enabled() is False
-    assert gc.session_mirror_apply_enabled() is False
-    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
     assert gc.session_mirror_shadow_enabled() is True
+    assert gc.session_mirror_apply_enabled() is True
+    for falsy in ("0", "false", "off", "no", "FALSE"):
+        monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", falsy)
+        monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", falsy)
+        assert gc.session_mirror_shadow_enabled() is False
+        assert gc.session_mirror_apply_enabled() is False
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    assert gc.session_mirror_shadow_enabled() is True
+    assert gc.session_mirror_apply_enabled() is True
 
 
 # ---------------------------------------------------------------------------

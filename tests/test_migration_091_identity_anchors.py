@@ -1,0 +1,623 @@
+"""Static, unit, and live PostgreSQL tests for migration 091 and PR 3B
+(PostgreSQL-primary sessions, onboard pins, identity anchors, and optional Redis)."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import re
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from src import local_install
+from src.db.mixins.session import SessionMixin
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATION = ROOT / "db/postgres/migrations/091_identity_anchors.sql"
+SCHEMA = ROOT / "db/postgres/schema.sql"
+
+
+def _cleanup_fn_body(sql: str) -> str:
+    start = sql.index("CREATE OR REPLACE FUNCTION core.cleanup_expired_sessions()")
+    end = sql.index("$$ LANGUAGE plpgsql;", start)
+    return sql[start:end]
+
+
+# ---------------------------------------------------------------------------
+# Static SQL & wiring contract checks (always run without DB)
+# ---------------------------------------------------------------------------
+
+
+def test_migration_091_is_transactional_and_registered():
+    sql = MIGRATION.read_text(encoding="utf-8")
+    assert sql.index("BEGIN;") < sql.index("CREATE TABLE IF NOT EXISTS core.identity_anchors")
+    assert sql.index("INSERT INTO core.schema_migrations") < sql.index("COMMIT;")
+    assert "VALUES (91, 'identity_anchors'" in sql
+    assert "ON CONFLICT (version) DO NOTHING" in sql
+
+
+def test_migration_091_uses_zero_postgres_extensions_and_no_fks():
+    """Plain SQL only so embedded local_install databases run 091 without extensions."""
+    bundled = local_install._bundled_sql(MIGRATION)
+    code_only = "\n".join(line.split("--")[0] for line in bundled.splitlines())
+    needs = re.findall(
+        r"CREATE EXTENSION[^;]*|\bvector\(|\bhnsw\b|\bivfflat\b|vector_\w+_ops|::vector\b|<=>|\bREFERENCES\b",
+        code_only,
+        re.IGNORECASE,
+    )
+    assert not needs, f"091 unexpectedly references extensions or FKs: {needs}"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "CREATE TABLE IF NOT EXISTS core.identity_anchors",
+        "fingerprint       TEXT PRIMARY KEY",
+        "agent_uuid        TEXT NOT NULL",
+        "session_key       TEXT NOT NULL",
+        "client_session_id TEXT",
+        "expires_at        TIMESTAMPTZ NOT NULL",
+        "updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()",
+        "idx_identity_anchors_expires",
+    ],
+)
+def test_migration_091_and_schema_sql_mirror_identity_anchors_table(snippet):
+    mig_sql = MIGRATION.read_text(encoding="utf-8")
+    schema_sql = SCHEMA.read_text(encoding="utf-8")
+    assert snippet in mig_sql
+    assert snippet in schema_sql
+
+
+def test_migration_091_and_schema_sql_cleanup_match_and_guard_all_6_tables():
+    mig_body = _cleanup_fn_body(MIGRATION.read_text(encoding="utf-8"))
+    schema_body = _cleanup_fn_body(SCHEMA.read_text(encoding="utf-8"))
+    assert schema_body == mig_body
+    assert "DELETE FROM core.sessions" in mig_body
+    for table in (
+        "core.session_bindings",
+        "core.onboard_pins",
+        "core.oauth_state",
+        "core.provider_cooldowns",
+        "core.identity_anchors",
+    ):
+        assert f"to_regclass('{table}') IS NOT NULL" in mig_body
+        assert f"DELETE FROM {table}" in mig_body
+    # Permanent session_bindings rows (expires_at IS NULL) must never be reaped.
+    assert "expires_at IS NOT NULL AND expires_at < now()" in mig_body
+
+
+def test_reaper_and_truncate_tables_include_identity_anchors():
+    from src import background_maintenance_tasks as bmt
+    from tests.test_db_utils import TRUNCATE_TABLES
+
+    assert (
+        "core.identity_anchors",
+        "DELETE FROM core.identity_anchors WHERE expires_at < now()",
+    ) in bmt._DURABLE_STATE_REAP_STATEMENTS
+    assert "core.identity_anchors" in TRUNCATE_TABLES
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: PG-primary semantics, fail-closed on PG error, rollback mode
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_pg_error_fails_closed_without_consulting_redis(monkeypatch):
+    """When PG raises/times out, resolution MUST fail closed and NEVER read Redis."""
+    from src.mcp_handlers.identity.resolution import resolve_session_identity
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    db = AsyncMock()
+    db.init = AsyncMock()
+    db.get_session_binding = AsyncMock(side_effect=RuntimeError("pg down"))
+    db.get_session = AsyncMock(return_value=None)
+
+    redis_cache = AsyncMock()
+    redis_cache.get = AsyncMock(
+        return_value={"agent_id": str(uuid.uuid4()), "display_agent_id": "ShouldNeverRead"}
+    )
+
+    with patch("src.mcp_handlers.identity.resolution.get_db", return_value=db), \
+         patch("src.mcp_handlers.identity.resolution._redis_enabled", return_value=True), \
+         patch("src.mcp_handlers.identity.resolution._get_redis", return_value=redis_cache):
+        res = await resolve_session_identity("pg-error-no-redis", resume=True)
+
+    assert res.get("resume_failed") is True
+    assert res.get("error") == "session_resolve_miss"
+    assert res.get("reason") == "pg_lookup_exception"
+    redis_cache.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_clean_pg_miss_performs_transitional_redis_read_through(monkeypatch):
+    """On a clean PG miss with Redis enabled, transitional Redis read-through succeeds."""
+    from src.mcp_handlers.identity.resolution import resolve_session_identity
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    agent_uuid = str(uuid.uuid4())
+    db = AsyncMock()
+    db.init = AsyncMock()
+    db.get_session_binding = AsyncMock(return_value=None)
+    db.get_session = AsyncMock(return_value=None)
+    db.get_identity = AsyncMock(return_value=SimpleNamespace(identity_id=1, status="active", metadata={"agent_id": "Legacy_Agent"}))
+    db.get_agent_label = AsyncMock(return_value="legacy")
+    db.upsert_session_binding = AsyncMock(return_value="inserted")
+    db.refresh_session_binding_ttl = AsyncMock(return_value=True)
+
+    redis_cache = AsyncMock()
+    redis_cache.get = AsyncMock(
+        return_value={"agent_id": agent_uuid, "display_agent_id": "Legacy_Agent"}
+    )
+
+    with patch("src.mcp_handlers.identity.resolution.get_db", return_value=db), \
+         patch("src.mcp_handlers.identity.persistence.get_db", return_value=db), \
+         patch("src.mcp_handlers.identity.resolution._redis_enabled", return_value=True), \
+         patch("src.mcp_handlers.identity.resolution._get_redis", return_value=redis_cache), \
+         patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)), \
+         patch("src.mcp_handlers.identity.resolution._soft_verify_trajectory", AsyncMock(return_value={"verified": True, "checked": False, "warning": None})):
+        res = await resolve_session_identity("transitional-redis-key", resume=True)
+
+    assert res["source"] == "redis"
+    assert res["agent_uuid"] == agent_uuid
+    db.upsert_session_binding.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_pg_mint_guard_blocked_prevents_redis_overwrite(monkeypatch):
+    """If PG upsert_session_binding returns 'blocked', _cache_session must NOT overwrite Redis."""
+    from src.mcp_handlers.identity.persistence import _cache_session
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    db = AsyncMock()
+    db.upsert_session_binding = AsyncMock(return_value="blocked")
+
+    redis_cache = AsyncMock()
+    redis_cache.bind = AsyncMock()
+    raw_redis = AsyncMock()
+    raw_redis.setex = AsyncMock()
+    in_memory: dict = {}
+
+    with patch("src.mcp_handlers.identity.persistence.get_db", return_value=db), \
+         patch("src.mcp_handlers.identity.persistence._redis_enabled", return_value=True), \
+         patch("src.mcp_handlers.identity.persistence._redis_cache", redis_cache), \
+         patch("src.cache.redis_client.get_redis", AsyncMock(return_value=raw_redis)), \
+         patch("src.mcp_handlers.identity.shared._session_identities", in_memory):
+        await _cache_session(
+            "collision-slot",
+            str(uuid.uuid4()),
+            display_agent_id="Ghost_Agent",
+            mint_guard=True,
+        )
+
+    raw_redis.setex.assert_not_awaited()
+    redis_cache.bind.assert_not_awaited()
+    assert "collision-slot" not in in_memory
+
+
+@pytest.mark.asyncio
+async def test_rollback_flag_restores_legacy_redis_first_resolution(monkeypatch):
+    """Setting UNITARES_SESSION_MIRROR_APPLY=0 restores legacy Redis-first behavior."""
+    from src.mcp_handlers.identity.resolution import resolve_session_identity
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    agent_uuid = str(uuid.uuid4())
+    db = AsyncMock()
+    db.init = AsyncMock()
+    db.get_session_binding = AsyncMock(return_value={"agent_uuid": str(uuid.uuid4())})
+    db.get_session = AsyncMock(return_value=None)
+    db.get_identity = AsyncMock(return_value=SimpleNamespace(identity_id=1, status="active", metadata={"agent_id": "Redis_Agent"}))
+    db.get_agent_label = AsyncMock(return_value="redis-first")
+
+    redis_cache = AsyncMock()
+    redis_cache.get = AsyncMock(
+        return_value={"agent_id": agent_uuid, "display_agent_id": "Redis_Agent"}
+    )
+
+    with patch("src.mcp_handlers.identity.resolution.get_db", return_value=db), \
+         patch("src.mcp_handlers.identity.persistence.get_db", return_value=db), \
+         patch("src.mcp_handlers.identity.resolution._redis_enabled", return_value=True), \
+         patch("src.mcp_handlers.identity.resolution._get_redis", return_value=redis_cache), \
+         patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)), \
+         patch("src.mcp_handlers.identity.resolution._soft_verify_trajectory", AsyncMock(return_value={"verified": True, "checked": False, "warning": None})):
+        res = await resolve_session_identity("rollback-redis-key", resume=True)
+
+    assert res["source"] == "redis"
+    assert res["agent_uuid"] == agent_uuid
+    db.get_session_binding.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Live PostgreSQL integration tests (against governance_test)
+# ---------------------------------------------------------------------------
+
+
+class _DirectSessionBackend(SessionMixin):
+    """SessionMixin bound directly to a live asyncpg connection."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def init(self):
+        return None
+
+    async def get_identity(self, agent_id: str):
+        return None
+
+    async def get_agent_label(self, agent_id: str):
+        return None
+
+    @asynccontextmanager
+    async def acquire(self, *, timeout=None):
+        yield self._conn
+
+
+@asynccontextmanager
+async def _live_test_db_conn():
+    """Hold ``test_db_lock()`` for the full live-DB test lifecycle."""
+    try:
+        import asyncpg
+    except ImportError:
+        pytest.skip("asyncpg not installed")
+
+    from tests.test_db_utils import (
+        TEST_DB_URL,
+        can_connect_to_test_db,
+        ensure_test_database_schema,
+        test_db_lock,
+    )
+
+    if not can_connect_to_test_db():
+        pytest.skip("governance_test database not available")
+
+    with test_db_lock():
+        await ensure_test_database_schema()
+        conn = await asyncpg.connect(TEST_DB_URL)
+        try:
+            yield conn
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_live_pg_migration_091_idempotent_and_table_exists():
+    """Apply migration 091 idempotently and confirm table, index, and registry row exist."""
+    async with _live_test_db_conn() as conn:
+        await conn.execute(MIGRATION.read_text(encoding="utf-8"))
+        await conn.execute(MIGRATION.read_text(encoding="utf-8"))
+        assert await conn.fetchval("SELECT to_regclass('core.identity_anchors')") is not None
+        assert await conn.fetchval("SELECT to_regclass('core.idx_identity_anchors_expires')") is not None
+        name = await conn.fetchval(
+            "SELECT name FROM core.schema_migrations WHERE version = 91"
+        )
+        assert name == "identity_anchors"
+
+
+@pytest.mark.asyncio
+async def test_live_pg_identity_anchor_roundtrip_and_expiry():
+    """Exercise real set_identity_anchor_pg and lookup_identity_anchor_pg including expiry."""
+    fp = f"ua:m091_{uuid.uuid4().hex[:8]}"
+    u1 = str(uuid.uuid4())
+    u2 = str(uuid.uuid4())
+    async with _live_test_db_conn() as conn:
+        try:
+            backend = _DirectSessionBackend(conn)
+            assert await backend.set_identity_anchor_pg(
+                fp, u1, "sess-1", client_session_id="csid-1", ttl_seconds=600
+            ) is True
+            rec = await backend.lookup_identity_anchor_pg(fp)
+            assert rec == {
+                "agent_uuid": u1,
+                "session_key": "sess-1",
+                "client_session_id": "csid-1",
+            }
+
+            # Upsert replaces values cleanly.
+            assert await backend.set_identity_anchor_pg(
+                fp, u2, "sess-2", client_session_id="csid-2", ttl_seconds=600
+            ) is True
+            rec2 = await backend.lookup_identity_anchor_pg(fp)
+            assert rec2 == {
+                "agent_uuid": u2,
+                "session_key": "sess-2",
+                "client_session_id": "csid-2",
+            }
+
+            # Expired row is invisible.
+            await conn.execute(
+                "UPDATE core.identity_anchors SET expires_at = now() - INTERVAL '5 seconds' WHERE fingerprint = $1",
+                fp,
+            )
+            assert await backend.lookup_identity_anchor_pg(fp) is None
+        finally:
+            await conn.execute(
+                "DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp
+            )
+
+
+@pytest.mark.asyncio
+async def test_live_pg_lookup_onboard_pin_record_and_refresh_ttl():
+    """Exercise lookup_onboard_pin_record_pg (agent_uuid + client_session_id + refresh_ttl)."""
+    fp = f"ua:pin_{uuid.uuid4().hex[:8]}"
+    au = str(uuid.uuid4())
+    csid = f"agent-{au[:12]}"
+    async with _live_test_db_conn() as conn:
+        try:
+            backend = _DirectSessionBackend(conn)
+            assert await backend.set_onboard_pin_pg(fp, au, csid, ttl_seconds=60) is True
+            rec1 = await backend.lookup_onboard_pin_record_pg(fp, refresh_ttl=False)
+            assert rec1 is not None
+            assert rec1["agent_uuid"] == au
+            assert rec1["client_session_id"] == csid
+            assert isinstance(rec1["expires_at"], datetime)
+
+            rec2 = await backend.lookup_onboard_pin_record_pg(
+                fp, refresh_ttl=True, ttl_seconds=1800
+            )
+            assert rec2 is not None
+            assert rec2["expires_at"] > rec1["expires_at"]
+            assert await backend.lookup_onboard_pin_pg(fp) == csid
+
+            await conn.execute(
+                "UPDATE core.onboard_pins SET expires_at = now() - INTERVAL '5 seconds' WHERE fingerprint = $1",
+                fp,
+            )
+            assert await backend.lookup_onboard_pin_record_pg(fp) is None
+            assert await backend.lookup_onboard_pin_pg(fp) is None
+        finally:
+            await conn.execute(
+                "DELETE FROM core.onboard_pins WHERE fingerprint = $1", fp
+            )
+
+
+@pytest.mark.asyncio
+async def test_live_pg_refresh_session_binding_ttl():
+    """refresh_session_binding_ttl slides live non-permanent rows and preserves permanent/expired rows."""
+    tag = uuid.uuid4().hex[:8]
+    au = str(uuid.uuid4())
+    live_sk = f"m091-live-{tag}"
+    perm_sk = f"m091-perm-{tag}"
+    exp_sk = f"m091-exp-{tag}"
+    async with _live_test_db_conn() as conn:
+        try:
+            backend = _DirectSessionBackend(conn)
+            now = datetime.now(timezone.utc)
+            await backend.upsert_session_binding(
+                live_sk, au, expires_at=now + timedelta(seconds=60)
+            )
+            await backend.upsert_session_binding(perm_sk, au, expires_at=None)
+            await backend.upsert_session_binding(
+                exp_sk, au, expires_at=now - timedelta(seconds=60)
+            )
+
+            before_live = await backend.get_session_binding(live_sk)
+            assert before_live is not None
+            assert await backend.refresh_session_binding_ttl(live_sk, ttl_seconds=3600) is True
+            after_live = await backend.get_session_binding(live_sk)
+            assert after_live is not None
+            assert after_live["expires_at"] > before_live["expires_at"]
+
+            # Permanent (expires_at IS NULL) row is untouched.
+            assert await backend.refresh_session_binding_ttl(perm_sk, ttl_seconds=3600) is False
+            perm_row = await backend.get_session_binding(perm_sk)
+            assert perm_row is not None and perm_row["expires_at"] is None
+
+            # Expired row is NOT resurrected.
+            assert await backend.refresh_session_binding_ttl(exp_sk, ttl_seconds=3600) is False
+            assert await backend.get_session_binding(exp_sk) is None
+        finally:
+            await conn.execute(
+                "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
+                [live_sk, perm_sk, exp_sk],
+            )
+
+
+@pytest.mark.asyncio
+async def test_live_pg_cleanup_expired_sessions_all_6_tables_and_missing_table_guard():
+    """Verify real core.cleanup_expired_sessions() reaps expired rows across all 6
+    tables (including core.identity_anchors) while preserving live/permanent rows,
+    AND succeeds when optional tables are absent."""
+    tag = uuid.uuid4().hex[:8]
+    uid = str(uuid.uuid4())
+    oauth_exp, oauth_live = f"m091_oauth_e_{tag}", f"m091_oauth_l_{tag}"
+    cool_exp, cool_live = f"m091_cool_e_{tag}", f"m091_cool_l_{tag}"
+    pin_exp, pin_live = f"m091_pin_e_{tag}", f"m091_pin_l_{tag}"
+    bind_exp, bind_live, bind_perm = (
+        f"m091_bind_e_{tag}",
+        f"m091_bind_l_{tag}",
+        f"m091_bind_p_{tag}",
+    )
+    anchor_exp, anchor_live = f"m091_anc_e_{tag}", f"m091_anc_l_{tag}"
+
+    async with _live_test_db_conn() as conn:
+        try:
+            await conn.execute(MIGRATION.read_text(encoding="utf-8"))
+
+            await conn.execute(
+                "INSERT INTO core.oauth_state (key, value, expires_at) VALUES "
+                "($1, 'e', now() - INTERVAL '1 minute'), ($2, 'l', now() + INTERVAL '1 hour')",
+                oauth_exp, oauth_live,
+            )
+            await conn.execute(
+                "INSERT INTO core.provider_cooldowns "
+                "(host_id, reason, retry_after, retry_after_source, failures, detail, recorded_at, expires_at) "
+                "VALUES "
+                "($1, 'quota', 1.0, 'backoff', 1, '', 0.0, now() - INTERVAL '1 minute'), "
+                "($2, 'quota', 9999999999.0, 'provider', 1, '', 0.0, now() + INTERVAL '1 hour')",
+                cool_exp, cool_live,
+            )
+            await conn.execute(
+                "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) VALUES "
+                "($1, $3, 's1', now() - INTERVAL '1 minute'), ($2, $3, 's2', now() + INTERVAL '1 hour')",
+                pin_exp, pin_live, uid,
+            )
+            await conn.execute(
+                "INSERT INTO core.session_bindings (session_key, agent_uuid, expires_at) VALUES "
+                "($1, $4, now() - INTERVAL '1 minute'), "
+                "($2, $4, now() + INTERVAL '1 hour'), "
+                "($3, $4, NULL)",
+                bind_exp, bind_live, bind_perm, uid,
+            )
+            await conn.execute(
+                "INSERT INTO core.identity_anchors (fingerprint, agent_uuid, session_key, client_session_id, expires_at) VALUES "
+                "($1, $3, 'sk1', 'cs1', now() - INTERVAL '1 minute'), "
+                "($2, $3, 'sk2', 'cs2', now() + INTERVAL '1 hour')",
+                anchor_exp, anchor_live, uid,
+            )
+
+            deleted = await conn.fetchval("SELECT core.cleanup_expired_sessions()")
+            assert deleted >= 5
+
+            assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_exp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cool_exp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", pin_exp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_exp) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.identity_anchors WHERE fingerprint = $1", anchor_exp) == 0
+
+            assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_live) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cool_live) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", pin_live) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_live) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", bind_perm) == 1
+            assert await conn.fetchval("SELECT count(*) FROM core.identity_anchors WHERE fingerprint = $1", anchor_live) == 1
+
+            # Verify to_regclass() guard when core.identity_anchors does not exist yet.
+            tr = conn.transaction()
+            await tr.start()
+            try:
+                await conn.execute(f"ALTER TABLE core.identity_anchors RENAME TO _m091_absent_ia_{tag}")
+                reaped_partial = await conn.fetchval("SELECT core.cleanup_expired_sessions()")
+                assert isinstance(reaped_partial, int) and reaped_partial >= 0
+            finally:
+                await tr.rollback()
+        finally:
+            await conn.execute("DELETE FROM core.oauth_state WHERE key = ANY($1::text[])", [oauth_exp, oauth_live])
+            await conn.execute("DELETE FROM core.provider_cooldowns WHERE host_id = ANY($1::text[])", [cool_exp, cool_live])
+            await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = ANY($1::text[])", [pin_exp, pin_live])
+            await conn.execute(
+                "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
+                [bind_exp, bind_live, bind_perm],
+            )
+            await conn.execute(
+                "DELETE FROM core.identity_anchors WHERE fingerprint = ANY($1::text[])",
+                [anchor_exp, anchor_live],
+            )
+
+
+@pytest.mark.asyncio
+async def test_live_pg_e2e_session_pin_anchor_recovery_zero_redis_calls(monkeypatch):
+    """End-to-end PG-primary session binding, onboard pin, and identity anchor
+    recovery with REDIS_ENABLED=0 — proving ZERO Redis calls."""
+    from src.mcp_handlers.context import (
+        SessionSignals,
+        get_shadow_pin_observation,
+        set_shadow_pin_observation,
+    )
+    from src.mcp_handlers.identity import persistence, resolution, session as session_mod
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+
+    tag = uuid.uuid4().hex[:8]
+    driver_uuid = str(uuid.uuid4())
+    subagent_uuid = str(uuid.uuid4())
+    sk = f"m091-e2e-{tag}"
+    csid = f"m091-csid-{tag}"
+    base_fp = f"ua:e2e{tag[:6]}"
+    full_fp = f"10.0.0.9:e2e{tag[:6]}"
+
+    redis_calls: list[str] = []
+
+    async def _forbid_get_redis():
+        redis_calls.append("get_redis")
+        raise AssertionError("get_redis() must not be called when REDIS_ENABLED=0")
+
+    def _forbid_get_session_cache():
+        redis_calls.append("get_session_cache")
+        raise AssertionError("get_session_cache() must not be called when REDIS_ENABLED=0")
+
+    async with _live_test_db_conn() as conn:
+        try:
+            backend = _DirectSessionBackend(conn)
+            in_memory: dict = {}
+
+            with patch("src.db.get_db", return_value=backend), \
+                 patch("src.mcp_handlers.identity.persistence.get_db", return_value=backend), \
+                 patch("src.mcp_handlers.identity.resolution.get_db", return_value=backend), \
+                 patch("src.cache.redis_client.get_redis", new=_forbid_get_redis), \
+                 patch("src.cache.get_session_cache", side_effect=_forbid_get_session_cache), \
+                 patch("src.mcp_handlers.identity.persistence._redis_cache", None), \
+                 patch("src.mcp_handlers.identity.shared._session_identities", in_memory), \
+                 patch("src.substrate.verification.fetch_substrate_claim", AsyncMock(return_value=None)), \
+                 patch("src.mcp_handlers.identity.resolution._soft_verify_trajectory", AsyncMock(return_value={"verified": True, "checked": False, "warning": None})):
+
+                # 1. Session binding write + S21-a mint_guard collision protection + PG resume
+                await persistence._cache_session(
+                    sk, driver_uuid, display_agent_id="Driver_20261228", mint_guard=True
+                )
+                in_memory.clear()  # Simulate fresh server process after restart!
+                await persistence._cache_session(
+                    sk, subagent_uuid, display_agent_id="Ghost_20261228", mint_guard=True
+                )
+                resumed = await resolution.resolve_session_identity(sk, resume=True)
+                assert resumed["source"] == "postgres"
+                assert resumed["agent_uuid"] == driver_uuid
+                assert resumed["agent_id"] == "Driver_20261228"
+
+                # 2. Onboard pin write + NX subagent guard + lookup + shadow observation
+                assert await session_mod.set_onboard_pin(base_fp, driver_uuid, csid) is True
+                assert await session_mod.set_onboard_pin(
+                    base_fp, subagent_uuid, "subagent-csid", if_absent=True
+                ) is False
+                assert await session_mod.lookup_onboard_pin(base_fp) == csid
+                rec = await session_mod.lookup_onboard_pin_record(base_fp)
+                assert rec is not None and rec["agent_uuid"] == driver_uuid
+
+                set_shadow_pin_observation(present=None, match=None, age_seconds=None)
+                signals = SessionSignals(ip_ua_fingerprint=full_fp, user_agent="test-ua/1")
+                await session_mod._shadow_pin_observe(signals, {}, csid)
+                obs = get_shadow_pin_observation()
+                assert obs["pin_entry_present"] is True
+                assert obs["pin_fingerprint_match"] is True
+                assert obs["pin_entry_age_seconds"] is not None
+
+                # 3. Identity anchor write + pre-mint recovery after pin expires
+                assert await session_mod.set_identity_anchor(
+                    base_fp, driver_uuid, sk, client_session_id=csid
+                ) is True
+                await conn.execute(
+                    "UPDATE core.onboard_pins SET expires_at = now() - INTERVAL '5 seconds' WHERE fingerprint = $1",
+                    base_fp,
+                )
+                assert await session_mod.lookup_onboard_pin(base_fp) is None
+                anchor = await session_mod.lookup_identity_anchor(base_fp)
+                assert anchor is not None and anchor["agent_uuid"] == driver_uuid
+
+                with patch("src.mcp_handlers.identity.resolution._agent_exists_in_postgres", AsyncMock(return_value=True)), \
+                     patch("src.mcp_handlers.identity.resolution._get_agent_status", AsyncMock(return_value="active")), \
+                     patch("src.mcp_handlers.identity.resolution._get_agent_id_from_metadata", AsyncMock(return_value="Driver_20261228")), \
+                     patch("src.mcp_handlers.identity.resolution._get_agent_label", AsyncMock(return_value="driver")):
+                    recovered = await resolution.recover_identity_before_mint(
+                        f"rotated-{tag}", signals=signals
+                    )
+                assert recovered is not None
+                assert recovered["agent_uuid"] == driver_uuid
+                assert recovered["recovered_via"] == "identity_anchor"
+
+            assert redis_calls == [], f"Unexpected Redis calls with REDIS_ENABLED=0: {redis_calls}"
+        finally:
+            await conn.execute(
+                "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
+                [sk, f"rotated-{tag}"],
+            )
+            await conn.execute(
+                "DELETE FROM core.onboard_pins WHERE fingerprint = $1", base_fp
+            )
+            await conn.execute(
+                "DELETE FROM core.identity_anchors WHERE fingerprint = $1", base_fp
+            )

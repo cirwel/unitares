@@ -23,8 +23,8 @@ A full UNITARES deployment is several bound services. All bind loopback by defau
 | Governance MCP | `8767` | `/mcp/` (Streamable HTTP), `/v1/tools/call` (REST), `/dashboard`, `/health` | Primary agent surface — check-ins, queries, verdicts |
 | Gateway MCP | `8768` | `/mcp/` | Reduced surface for weak external clients (optional; not started by Compose) |
 | Lease plane | `8788` | `/v1/lease/*`, `/v1/effects`, `/v1/dialectic/*`, `/v1/msg/*` (bearer-auth, fail-closed); open `GET /health` | Elixir/OTP coordination for single-writer surfaces and governed effects |
-| PostgreSQL + AGE | `5432` | `postgresql://…/governance` | Canonical durable store — source of truth for governance data (live sessions/identity bindings are the exception: de-facto Redis-primary today, see `docs/proposals/archive/redis-retirement-v0.md`) |
-| Redis | `6379` | `redis://…/0` | Session/identity store — degrades to local-only without it, but de-facto primary for most live sessions (not optional) |
+| PostgreSQL + AGE | `5432` | `postgresql://…/governance` | Canonical durable store — source of truth for identities, session bindings, onboard pins, identity anchors, OAuth state, cooldowns, findings, dialectic, and check-ins |
+| Redis | `6379` | `redis://…/0` | Optional opt-in acceleration cache (`--profile redis` in Compose, or set `REDIS_URL` / `REDIS_ENABLED=1`); off by default |
 
 Full port map: [`../operations/DEFINITIVE_PORTS.md`](../operations/DEFINITIVE_PORTS.md).
 
@@ -119,7 +119,7 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 | `UNITARES_OAUTH_DYNAMIC_REGISTRATION` | Open dynamic client registration deliberately (`false` by default) |
 | `UNITARES_OAUTH_AUTO_APPROVE` | Approve newly registered dynamic clients during a bounded enrollment window (`false` by default) |
 | `UNITARES_TRUSTED_NETWORKS` | Extra CIDRs whose callers skip REST auth, added to the built-in loopback and private RFC1918 ranges |
-| `REDIS_URL` | Redis URL (default `redis://localhost:6379/0`) |
+| `REDIS_URL` | Optional Redis URL (setting it opts into the Redis acceleration cache unless `REDIS_ENABLED=0`) |
 | `UNITARES_TOOL_ADVERTISEMENT` | `progressive` (default, small initial `tools/list`) or `full` |
 | `UNITARES_HTTP_API_TOKEN` / `UNITARES_OPERATOR_TOKENS` | Dashboard read / operator-write tokens |
 | `UNITARES_HTTP_AGENT_TOKENS` | Per-agent scoped tokens for a remote client on `/v1/tools/call` and `/api/findings`: `<agent_uuid>:sha256:<hex digest>[:<scope1+scope2>]` entries, comma-separated. Omitted scopes default to `checkin` (`process_agent_update`); optional scopes add `outcome` (`outcome_event`), `knowledge_store` (append-only non-permanent single `knowledge(action='store')` with low/medium severity), and `findings` (`POST /api/findings`, stamping server-verified `provenance_verified=true` and `verified_actor_agent_uuid`), with strict argument allowlists on `outcome` and `knowledge_store`. Tool calls require flat top-level arguments with explicit body `client_session_id` (wrapper keys and `X-Session-ID`-only injection are refused), and `findings`-only tokens cannot invoke `/v1/tools/call`. The server stores digests, never tokens; a malformed entry disables all of them ([`src/http_agent_tokens.py`](../../src/http_agent_tokens.py)) |
