@@ -190,7 +190,7 @@ class TestPostgresBackendChargesBudget:
     """The gap this change closes: the FTS backend previously had no budget."""
 
     @pytest.mark.asyncio
-    async def test_add_discovery_charges_the_budget(self):
+    async def test_add_discovery_charges_the_budget(self, no_live_embeddings):
         kg = KnowledgeGraphPostgres()
         mock_db = MagicMock()
         mock_db.kg_add_discovery = AsyncMock()
