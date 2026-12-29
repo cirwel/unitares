@@ -1866,3 +1866,43 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert cli_payload["probe"]["status"] == "skipped"
     assert local_install.cli_main(["status", "--json"]) == 1
     assert "only supported with `unitares doctor`" in capsys.readouterr().err
+
+
+def test_health_at_url_refuses_redirects_and_never_leaks_bearer_token(monkeypatch):
+    seen_target_auth: list[str | None] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen_target_auth.append(self.headers.get("Authorization"))
+            body = json.dumps({"status": "ok", "server_version": "5.2.0"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    target = HTTPServer(("127.0.0.1", 0), TargetHandler)
+    threading.Thread(target=target.serve_forever, daemon=True).start()
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/health")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    redirect = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+    threading.Thread(target=redirect.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("UNITARES_MCP_BEARER_TOKEN", "synthetic-secret-token")
+        assert local_install._health_at_url(f"http://127.0.0.1:{redirect.server_port}") is None
+        assert seen_target_auth == []
+    finally:
+        redirect.shutdown()
+        redirect.server_close()
+        target.shutdown()
+        target.server_close()

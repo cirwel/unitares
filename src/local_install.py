@@ -1639,6 +1639,11 @@ def _is_loopback_host(host: str) -> bool:
     return host.lower() in ("localhost", "127.0.0.1", "::1")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
 def _inspect_lease_plane() -> dict[str, Any]:
     raw = os.environ.get("LEASE_PLANE_BASE_URL", "").strip()
     if not raw:
@@ -1648,7 +1653,8 @@ def _inspect_lease_plane() -> dict[str, Any]:
         return {"configured": True, "url": raw, "status": "invalid"}
     url = raw.rstrip("/")
     try:
-        with urllib.request.urlopen(f"{url}/health", timeout=1.0) as reply:
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(f"{url}/health", timeout=1.0) as reply:
             ok = 200 <= getattr(reply, "status", 200) < 300
     except (OSError, ValueError, http.client.HTTPException):
         ok = False
@@ -1885,13 +1891,20 @@ def _inspect_client_report(
 
 
 def _health_at_url(base_url: str, timeout: float = 2.0) -> dict[str, Any] | None:
-    """The /health answer of a UNITARES server at an explicit base URL, or None."""
+    """The /health answer of a UNITARES server at an explicit base URL, or None.
+
+    Refuses HTTP redirects so an Authorization header is never forwarded to another origin.
+    """
     url = f"{base_url.rstrip('/')}/health"
     req = urllib.request.Request(url, headers=_authorization())
+    opener = urllib.request.build_opener(_NoRedirect())
     try:
         try:
-            reply = urllib.request.urlopen(req, timeout=timeout)
+            reply = opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                exc.close()
+                return None
             reply = exc
         with reply:
             body = reply.read(65536)
