@@ -27,8 +27,8 @@ unitares setup --homebrew --provision-db --apply
 
 The first command prints the plan without changing files, services or databases.
 The second verifies the installed PostgreSQL 17, AGE and pgvector packages and
-the selected cluster, starts PostgreSQL and Redis if needed, and creates a
-dedicated `unitares` login and database. The application login is **not a
+the selected cluster, starts PostgreSQL (plus Redis when opted in) if needed,
+and creates a dedicated `unitares` login and database. The application login is **not a
 superuser**. The local administrator installs extensions and configures AGE
 preload only for that role in that database. Setup bootstraps as the application
 role, checks migrations and performs an AGE query before publishing `native.env`
@@ -43,11 +43,12 @@ unitares start --homebrew
 Provisioning refuses existing configuration, a shell `DB_POSTGRES_URL`, an
 existing role or database, active writers, foreign port owners, and an active
 Docker `postgres-age`. If Docker is installed, its inventory must be readable.
-Redis database 0 must be empty; setup atomically records an installation marker
-there so a fresh PostgreSQL database cannot be paired with existing identity
-state. Resume accepts only that marker until provisioning is complete. Setup
-never adopts or deletes existing data, edits cluster-wide PostgreSQL
-configuration, rotates existing credentials, or clears Redis. Dependencies
+When Redis is opted in, the configured Redis database must be empty; setup
+atomically records an installation marker there so a fresh PostgreSQL database
+cannot be paired with existing identity state. Resume accepts only that marker
+until provisioning is complete. Setup never adopts or deletes existing data,
+edits cluster-wide PostgreSQL configuration, rotates existing credentials, or
+clears Redis. Dependencies
 started by setup remain running if a later step fails.
 
 The private `$(brew --prefix)/var/unitares/native-setup.json` journal retains

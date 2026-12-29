@@ -24,7 +24,7 @@ UNITARES is self-hosted. Its single-operator federation kernel connects independ
 
 The record holds claims and evidence, review, outcomes, and reconstruction for later sessions, each bound to the process that recorded it.
 
-When an agent checks in at a milestone, an instrument called EISV summarizes its recent behavior and returns feedback and a policy recommendation, advisory by default with opt-in hold enforcement ([computation contract](EISV_COMPUTATION.md#role-runtime-and-evidence)). The project calls this **Digital proprioception**: it gives an agent runtime [proprioception](ontology/eisv-proprioception-contract.md), a reading of its own state. Storage is PostgreSQL and Redis.
+When an agent checks in at a milestone, an instrument called EISV summarizes its recent behavior and returns feedback and a policy recommendation, advisory by default with opt-in hold enforcement ([computation contract](EISV_COMPUTATION.md#role-runtime-and-evidence)). The project calls this **Digital proprioception**: it gives an agent runtime [proprioception](ontology/eisv-proprioception-contract.md), a reading of its own state. Storage is PostgreSQL (with optional Redis for multi-process acceleration).
 
 ## Core workflows
 

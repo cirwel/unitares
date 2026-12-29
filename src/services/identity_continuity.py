@@ -139,6 +139,45 @@ async def apply_migration_091_probe(status: Dict[str, Any]) -> Dict[str, Any]:
     return status
 
 
+def _apply_configured_redis_unavailable(status: Dict[str, Any]) -> None:
+    """Annotate continuity status consistently when Redis is configured but unreachable."""
+    status["configured_but_unavailable"] = True
+    status["status"] = "warning"
+    caps = status.get("capabilities")
+    if isinstance(caps, dict) and "metadata_cache" in caps:
+        caps["metadata_cache"] = (
+            "in-process (optional redis cache configured but unavailable)"
+        )
+    if _pg_primary_sessions_enabled() and _pg_session_shadow_enabled():
+        status["note"] = (
+            "PostgreSQL is authoritative for identities, session bindings, onboard pins, "
+            "identity anchors, OAuth state, and provider cooldowns. Optional Redis cache "
+            "is configured but unavailable."
+        )
+        status["warning"] = (
+            "Optional Redis cache is configured but unreachable; PostgreSQL remains "
+            "authoritative for all durable session and identity state."
+        )
+    elif _pg_primary_sessions_enabled():
+        status["note"] = (
+            "Misconfigured session continuity: UNITARES_SESSION_MIRROR_APPLY=1 is enabled "
+            "while UNITARES_SESSION_MIRROR_SHADOW=0 disables PostgreSQL session writes, "
+            "and optional Redis is configured but unavailable."
+        )
+        status["warning"] = (
+            "UNITARES_SESSION_MIRROR_APPLY is enabled while UNITARES_SESSION_MIRROR_SHADOW "
+            "is disabled and Redis is unavailable; new session bindings are not durable."
+        )
+    else:
+        status["note"] = (
+            "Redis is configured but unavailable; identity continuity is running in degraded-local "
+            "mode with process-local session bindings and PostgreSQL persistence."
+        )
+        status["warning"] = (
+            "Redis connectivity failed during startup; degraded-local continuity is active."
+        )
+
+
 async def probe_identity_continuity_status() -> Dict[str, Any]:
     """Probe actual Redis operability and PG migration 091 schema before announcing continuity mode."""
     redis_configured = False
@@ -168,44 +207,8 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
     status = get_identity_continuity_status(
         redis_present=redis_operational,
         redis_operational=redis_operational,
+        redis_configured=redis_configured,
     )
-    if redis_configured and not redis_operational:
-        status["configured_but_unavailable"] = True
-        status["status"] = "warning"
-        caps = status.get("capabilities")
-        if isinstance(caps, dict) and "metadata_cache" in caps:
-            caps["metadata_cache"] = (
-                "in-process (optional redis cache configured but unavailable)"
-            )
-        if _pg_primary_sessions_enabled() and _pg_session_shadow_enabled():
-            status["note"] = (
-                "PostgreSQL is authoritative for identities, session bindings, onboard pins, "
-                "identity anchors, OAuth state, and provider cooldowns. Optional Redis cache "
-                "is configured but unavailable."
-            )
-            status["warning"] = (
-                "Optional Redis cache is configured but unreachable; PostgreSQL remains "
-                "authoritative for all durable session and identity state."
-            )
-        elif _pg_primary_sessions_enabled():
-            status["note"] = (
-                "Misconfigured session continuity: UNITARES_SESSION_MIRROR_APPLY=1 is enabled "
-                "while UNITARES_SESSION_MIRROR_SHADOW=0 disables PostgreSQL session writes, "
-                "and optional Redis is configured but unavailable."
-            )
-            status["warning"] = (
-                "UNITARES_SESSION_MIRROR_APPLY is enabled while UNITARES_SESSION_MIRROR_SHADOW "
-                "is disabled and Redis is unavailable; new session bindings are not durable."
-            )
-        else:
-            status["note"] = (
-                "Redis is configured but unavailable; identity continuity is running in degraded-local "
-                "mode with process-local session bindings and PostgreSQL persistence."
-            )
-            status["warning"] = (
-                "Redis connectivity failed during startup; degraded-local continuity is active."
-            )
-
     await apply_migration_091_probe(status)
     return status
 
@@ -214,6 +217,7 @@ def get_identity_continuity_status(
     *,
     redis_present: Optional[bool] = None,
     redis_operational: Optional[bool] = None,
+    redis_configured: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Describe the active identity continuity backing store and posture."""
     if redis_present is None:
@@ -226,6 +230,11 @@ def get_identity_continuity_status(
 
     if redis_operational is None:
         redis_operational = bool(redis_present)
+
+    def _finalize(result: Dict[str, Any]) -> Dict[str, Any]:
+        if redis_configured is True and not redis_operational:
+            _apply_configured_redis_unavailable(result)
+        return result
 
     pg_apply = _pg_primary_sessions_enabled()
     pg_shadow = _pg_session_shadow_enabled()
@@ -283,14 +292,14 @@ def get_identity_continuity_status(
                 "Optional Redis cache is present but not operating cleanly; "
                 "PostgreSQL remains authoritative."
             )
-        return payload
+        return _finalize(payload)
 
     if pg_apply and not pg_shadow:
         # Misconfigured posture: PostgreSQL reads are enabled while PostgreSQL
         # writes (UNITARES_SESSION_MIRROR_SHADOW) are disabled. Do NOT report
         # healthy PG durability.
         fallback_binding = "redis" if redis_present else "in-memory"
-        return {
+        return _finalize({
             "status": "warning",
             "mode": "degraded-postgres",
             "redis_present": bool(redis_present),
@@ -340,7 +349,7 @@ def get_identity_continuity_status(
                 "(UNITARES_SESSION_MIRROR_APPLY=1) while PostgreSQL session writes are disabled "
                 "(UNITARES_SESSION_MIRROR_SHADOW=0)."
             ),
-        }
+        })
 
     # Legacy rollback mode (UNITARES_SESSION_MIRROR_APPLY=0)
     mode = "redis" if redis_present else "degraded-local"
@@ -405,7 +414,7 @@ def get_identity_continuity_status(
         payload["warning"] = (
             "Redis is present but not operating cleanly; fallback session behavior may be active."
         )
-    return payload
+    return _finalize(payload)
 
 
 def format_identity_continuity_startup_message(status: Optional[Dict[str, Any]] = None) -> str:

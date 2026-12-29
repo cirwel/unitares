@@ -428,3 +428,35 @@ async def test_unbind_shields_pg_delete_against_outer_timeout(monkeypatch):
 
     assert completed["deleted"] is True
     assert completed["cancelled"] is False
+
+
+@pytest.mark.asyncio
+async def test_session_cache_get_stays_within_outer_1s_budget(monkeypatch):
+    """Round-26 Claude [P3] #5: SessionCache.get() bounds PG read within
+    _PG_SESSION_CACHE_GET_TIMEOUT (< 1.0s) so callers wrapping get() in a 1.0s
+    _REDIS_WRITE_TIMEOUT (handlers.py:729) receive a clean result rather than
+    outer cancellation."""
+    import asyncio
+    import time
+    from src.cache import session_cache as sc_mod
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    assert sc_mod._PG_SESSION_CACHE_GET_TIMEOUT < 1.0
+
+    async def _slow_pg_get(_session_id):
+        await asyncio.sleep(2.0)
+        return None
+
+    fake_db = type("SlowDB", (), {"get_session_binding": staticmethod(_slow_pg_get)})()
+    cache = SessionCache()
+    _fallback_cache.clear()
+
+    started = time.monotonic()
+    with patch("src.cache.session_cache.get_redis", return_value=None), \
+         patch("src.db.get_db", return_value=fake_db):
+        res = await asyncio.wait_for(cache.get("sess-slow-pg"), timeout=1.0)
+    elapsed = time.monotonic() - started
+
+    assert res is None
+    assert elapsed < 1.0

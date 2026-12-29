@@ -1647,16 +1647,30 @@ async def resolve_session_identity(
                 pg_reachable = False
                 logger.warning(f"[PATH2_DB_FAIL] PostgreSQL session lookup failed: {e}")
 
+            pg_source = "postgres"
+            if pg_binding is not None and not session_key.startswith("oauth:"):
+                try:
+                    from src.cache.session_cache import reconcile_pg_binding_with_fallback
+                    reconciled_binding, pg_source = await reconcile_pg_binding_with_fallback(
+                        session_key, pg_binding,
+                    )
+                    if pg_source == "pg_lookup_exception":
+                        pg_binding = None
+                        pg_reachable = False
+                    elif reconciled_binding is None:
+                        # Clean miss after rejected heal (concurrently expired/unbound):
+                        # never return superseded pg_binding.
+                        pg_binding = None
+                    else:
+                        pg_binding = reconciled_binding
+                except Exception as _rec_err:
+                    logger.warning(
+                        f"[PATH2_DB_FAIL] PostgreSQL session reconciliation failed: {_rec_err}"
+                    )
+                    pg_binding = None
+                    pg_reachable = False
+
             if pg_binding is not None:
-                pg_source = "postgres"
-                if not session_key.startswith("oauth:"):
-                    try:
-                        from src.cache.session_cache import reconcile_pg_binding_with_fallback
-                        pg_binding, pg_source = await reconcile_pg_binding_with_fallback(
-                            session_key, pg_binding,
-                        )
-                    except Exception:
-                        pg_source = "postgres"
                 agent_uuid, agent_id = await _decode_stored_identity(
                     str(pg_binding["agent_uuid"]),
                     pg_binding.get("display_agent_id") or pg_binding.get("public_agent_id"),

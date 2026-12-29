@@ -250,8 +250,8 @@ tool runs:
      (`git pull && docker compose up -d`) must **stop `governance-mcp` first**
      (while keeping PostgreSQL and Redis up, so OAuth refresh rotations cannot
      race the scan), apply migrations, run
-     `scripts/migration/migrate_redis_to_postgres.py --delete-migrated`, then
-     start the upgraded server and stop Redis — or keep Redis attached during
+     `docker compose run --rm --no-deps -v "$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro" -e REDIS_URL=redis://redis:6379/0 governance-mcp python3 /tmp/migrate_redis_to_postgres.py --delete-migrated`,
+     then start the upgraded server and stop Redis — or keep Redis attached during
      a rolling cutover by setting `REDIS_URL=redis://redis:6379/0` in `.env`
      and starting with `docker compose --profile redis up -d` (or
      `COMPOSE_PROFILES=redis`) until legacy OAuth clients and sessions age out.

@@ -1249,9 +1249,11 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
     # anyio task group entirely (the original reason the BEAM port exists).
     checks["lease_plane"] = await _probe_lease_plane_boundary(loop)
 
+    redis_check_status = checks.get("redis_cache", {}).get("status")
     continuity_status = get_identity_continuity_status(
         redis_present=checks.get("redis_cache", {}).get("present"),
-        redis_operational=checks.get("redis_cache", {}).get("status") not in {"error", "unavailable", NOT_CONFIGURED},
+        redis_operational=redis_check_status not in {"error", "unavailable", NOT_CONFIGURED},
+        redis_configured=redis_check_status != NOT_CONFIGURED,
     )
     if (
         continuity_status.get("mode") == "postgres"

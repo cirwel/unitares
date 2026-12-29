@@ -2039,10 +2039,36 @@ async def test_health_check_tailored_first_action_for_unreachable_optional_redis
 
     assert data["identity_continuity_mode"] == "postgres"
     assert data["checks"]["redis_cache"]["status"] == "unavailable"
+    assert data["checks"]["identity_continuity"]["status"] == "warning"
     assert "redis_cache" in data["operator_summary"]["degraded_checks"]
+    assert "identity_continuity" in data["operator_summary"]["degraded_checks"]
     assert data["operator_summary"]["failing_checks"] == []
     assert "Check optional Redis cache connectivity" in data["operator_summary"]["first_action"]
     assert "PostgreSQL remains authoritative" in data["operator_summary"]["first_action"]
+
+    # Round-26 Claude [P3] #3: lite=False also reports configured_but_unavailable
+    # (never claiming "not configured" when Redis is enabled and unreachable).
+    with patch("src.calibration.calibration_checker", fake_cal), \
+         patch("src.telemetry.telemetry_collector", MagicMock()), \
+         patch("src.audit_log.audit_logger", mock_audit), \
+         patch("src.db.get_db", return_value=fake_db), \
+         patch("src.embeddings.embeddings_available", return_value=True), \
+         patch("src.knowledge_graph.backend_supports_semantic_search", return_value=True), \
+         patch("src.calibration_db.calibration_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.audit_db.audit_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=fake_kg)), \
+         patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.is_redis_available", return_value=False), \
+         patch("src.cache.get_redis", AsyncMock(return_value=None)), \
+         patch("src.services.runtime_queries._probe_lease_plane_boundary", AsyncMock(return_value={"status": "not_configured"})), \
+         patch("src.background_task_health.health_check", return_value={"status": "healthy"}):
+        full_data = await runtime_queries.get_health_check_data({"lite": False}, server=fake_server)
+
+    full_ic = full_data["checks"]["identity_continuity"]
+    assert full_ic["status"] == "warning"
+    assert full_ic["configured_but_unavailable"] is True
+    assert "not configured" not in full_ic["note"].lower()
+    assert "not configured" not in full_ic["capabilities"]["metadata_cache"].lower()
 
 
 @pytest.mark.asyncio
@@ -2114,3 +2140,94 @@ async def test_health_check_deep_probes_missing_migration_091(monkeypatch, tmp_p
     ]
     assert "identity_continuity" in data["operator_summary"]["degraded_checks"]
     assert "091_identity_anchors.sql" in data["operator_summary"]["first_action"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reread_mode", ["error", "timeout", "miss"])
+async def test_rejected_conditional_heal_reread_failure_never_returns_stale_owner_a(
+    monkeypatch, reread_mode
+):
+    """Round-26 Codex [P1]: when conditional heal is rejected (concurrent writer
+    committed a newer binding C) and the subsequent PG reread errors, times out,
+    or observes a clean miss, NEITHER resolution.py NOR SessionCache.get() may
+    return the superseded owner A. On reread error/timeout, resolution.py fails
+    closed with pg_lookup_exception and preserves the fallback entry."""
+    import asyncio
+    from src.cache import session_cache as sc_mod
+    from src.cache.session_cache import (
+        SessionCache,
+        _fallback_cache,
+        bind_in_memory_fallback,
+    )
+    from src.mcp_handlers.identity import resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+    monkeypatch.setattr(sc_mod, "_PG_SESSION_OP_TIMEOUT", 0.05)
+    monkeypatch.setattr(sc_mod, "_PG_SESSION_CACHE_GET_TIMEOUT", 0.15)
+
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    sk = f"agent-{au_a[:12]}"
+    t_old = datetime.now(timezone.utc) - timedelta(seconds=60)
+    stale_a_row = {
+        "session_key": sk,
+        "agent_uuid": au_a,
+        "display_agent_id": "SupersededA",
+        "bound_at": t_old,
+        "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+        "agent_label": "SupersededA",
+    }
+
+    calls = {"reads": 0}
+
+    async def _get_binding(_key):
+        calls["reads"] += 1
+        if calls["reads"] % 2 == 1:
+            return dict(stale_a_row)
+        if reread_mode == "error":
+            raise ConnectionError("PG dropped during reread")
+        if reread_mode == "timeout":
+            await asyncio.sleep(5.0)
+        return None
+
+    fake_db = MagicMock()
+    fake_db.get_session_binding = AsyncMock(side_effect=_get_binding)
+    fake_db.upsert_session_binding = AsyncMock(return_value=None)  # rejected atomically!
+    fake_db.get_session = AsyncMock(return_value=None)
+
+    _fallback_cache.clear()
+    try:
+        bind_in_memory_fallback(sk, au_b, display_agent_id="FailedRebindB", pg_write_failed=True)
+        with patch.object(resolution, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch.object(shared, "_session_identities", {}), \
+             patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+             patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+             patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+            res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res.get("agent_uuid") != au_a
+            if reread_mode in ("error", "timeout"):
+                assert res.get("resume_failed") is True
+                assert res.get("error") == "session_resolve_miss"
+                assert res.get("reason") == "pg_lookup_exception"
+                assert sk in _fallback_cache and _fallback_cache[sk]["pg_write_failed"] is True
+            else:
+                # Clean miss confirmed: fallback cleared, never returned stale A!
+                assert sk not in _fallback_cache
+
+            # SessionCache.get() also never returns superseded A!
+            calls["reads"] = 0
+            bind_in_memory_fallback(sk, au_b, display_agent_id="FailedRebindB", pg_write_failed=True)
+            sc_val = await SessionCache().get(sk)
+            assert sc_val is None
+            if reread_mode in ("error", "timeout"):
+                assert sk in _fallback_cache and _fallback_cache[sk]["pg_write_failed"] is True
+            else:
+                assert sk not in _fallback_cache
+    finally:
+        _fallback_cache.clear()

@@ -1981,6 +1981,7 @@ cmd_export "$@"
 
 _REDIS_HELPER_SED = (
     "/^_env_value()/,/^}/p;"
+    "/^_recover_same_target_migration_failure()/,/^}/p;"
     "/^_rollback_code()/,/^}/p;"
     "/^_redis_is_opted_in()/,/^}/p;"
     "/^_legacy_redis_pending_prune_file()/,/^}/p;"
@@ -3420,3 +3421,54 @@ _migrate_legacy_redis_state
     run_idx = next(i for i, line in enumerate(calls_ok) if "migrate_redis_to_postgres.py" in line)
     assert build_idx < run_idx
     assert "--no-build" in calls_ok[run_idx]
+
+
+def test_same_target_failed_legacy_redis_migration_refuses_to_restart_detached_writers(tmp_path):
+    """Round-26 Claude [P2] #1: when the checkout is already on target and
+    _migrate_legacy_redis_state() fails (e.g. exit 3 owner conflict),
+    _recover_same_target_migration_failure() must NOT run '_compose up' on the
+    new optional-Redis Compose config — it must keep writers stopped and print
+    recovery instructions (while cross-version _rollback_code still rolls back
+    cleanly on exit 3)."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_same_target"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_st_fail\n")
+    log = tmp_path / "same_target_fail.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+MIGRATION_RUNNING_BEFORE="governance-mcp lease-plane"
+MIGRATION_RUNNING_BEFORE_OK=1
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            echo "warning: owner conflict in session_bindings" >&2
+            return 3 ;;
+    esac
+    return 0
+}}
+if ! _migrate_legacy_redis_state; then
+    echo "MIG_FAILED=$LEGACY_REDIS_MIGRATION_FAILED ROLLBACK_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    _recover_same_target_migration_failure "v5.3.0" || true
+fi
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "MIG_FAILED=1 ROLLBACK_BLOCKED=0" in out.stdout
+    assert "REFUSING to restart application services on v5.3.0 with optional Redis detached" in out.stderr
+    assert "docker compose --profile redis up -d" in out.stderr
+    calls = log.read_text(encoding="utf-8")
+    assert "stop governance-mcp lease-plane" in calls
+    assert "up -d" not in calls

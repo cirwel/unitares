@@ -22,6 +22,11 @@ from src.logging_utils import get_logger
 logger = get_logger(__name__)
 
 _PG_SESSION_OP_TIMEOUT = 2.0
+# Callers such as src/mcp_handlers/identity/handlers.py:729 wrap
+# SessionCache.get() in a 1.0s _REDIS_WRITE_TIMEOUT. Bound SessionCache.get()'s
+# PostgreSQL read + conditional heal inside a 0.75s total budget so it returns
+# cleanly before the outer 1.0s caller timeout cancels it.
+_PG_SESSION_CACHE_GET_TIMEOUT = 0.75
 
 
 def _pg_session_read_enabled() -> bool:
@@ -45,7 +50,11 @@ def _pg_session_write_enabled() -> bool:
         return True
 
 
-async def _pg_get_session_binding(session_id: str) -> Optional[Dict[str, Any]]:
+async def _pg_get_session_binding(
+    session_id: str,
+    *,
+    timeout: float = _PG_SESSION_OP_TIMEOUT,
+) -> Optional[Dict[str, Any]]:
     """Read a live session binding from PostgreSQL core.session_bindings."""
     try:
         from src.db import get_db
@@ -56,7 +65,7 @@ async def _pg_get_session_binding(session_id: str) -> Optional[Dict[str, Any]]:
             return None
         res = get_fn(session_id)
         row = (
-            await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
+            await asyncio.wait_for(res, timeout=timeout)
             if inspect.isawaitable(res)
             else res
         )
@@ -265,31 +274,40 @@ def clear_in_memory_fallback(session_id: str) -> None:
     _fallback_cache.pop(session_id, None)
 
 
-async def _pg_get_session_binding_raw(session_id: str) -> Optional[Dict[str, Any]]:
-    """Read a live PG binding normalized with BOTH ``agent_uuid`` and ``agent_id``."""
+async def _pg_get_session_binding_raw(
+    session_id: str,
+    *,
+    timeout: float = _PG_SESSION_OP_TIMEOUT,
+) -> tuple[Optional[Dict[str, Any]], bool]:
+    """Read a live PG binding normalized with BOTH ``agent_uuid`` and ``agent_id``.
+
+    Returns ``(binding_or_none, ok)`` so callers can distinguish a clean miss
+    ``(None, True)`` from a lookup error/timeout ``(None, False)`` and fail
+    closed rather than falling back to a superseded binding.
+    """
     try:
         from src.db import get_db
 
         db = get_db()
         get_fn = getattr(db, "get_session_binding", None)
         if not callable(get_fn):
-            return None
+            return None, False
         res = get_fn(session_id)
         row = (
-            await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
+            await asyncio.wait_for(res, timeout=timeout)
             if inspect.isawaitable(res)
             else res
         )
         if not isinstance(row, dict) or not row.get("agent_uuid"):
-            return None
+            return None, True
         normalized = dict(row)
         normalized["agent_id"] = str(row["agent_uuid"])
         if row.get("agent_label") and not normalized.get("label"):
             normalized["label"] = row["agent_label"]
-        return normalized
+        return normalized, True
     except Exception as e:
-        logger.debug(f"PostgreSQL raw session binding re-read skipped: {e}")
-        return None
+        logger.warning(f"[SESSION_HEAL] PostgreSQL binding re-read failed for {session_id[:20]}...: {e}")
+        return None, False
 
 
 async def _pg_heal_session_binding(
@@ -297,6 +315,7 @@ async def _pg_heal_session_binding(
     mem: Dict[str, Any],
     *,
     if_bound_before: Optional[datetime] = None,
+    timeout: float = _PG_SESSION_OP_TIMEOUT,
 ) -> str:
     """Atomically heal PostgreSQL ``core.session_bindings`` from a fresher
     in-process failed-rebind fallback entry (``mint_guard=False``).
@@ -319,7 +338,7 @@ async def _pg_heal_session_binding(
         if callable(init_fn):
             init_res = init_fn()
             if inspect.isawaitable(init_res):
-                await asyncio.wait_for(init_res, timeout=_PG_SESSION_OP_TIMEOUT)
+                await asyncio.wait_for(init_res, timeout=timeout)
         expires_at = _parse_utc_timestamp(mem.get("expires_at"))
         if expires_at is None:
             try:
@@ -341,7 +360,7 @@ async def _pg_heal_session_binding(
             if_bound_before=if_bound_before,
         )
         outcome = (
-            await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
+            await asyncio.wait_for(res, timeout=timeout)
             if inspect.isawaitable(res)
             else res
         )
@@ -383,7 +402,9 @@ def _fallback_to_binding_dict(session_id: str, mem: Dict[str, Any]) -> Dict[str,
 async def reconcile_pg_binding_with_fallback(
     session_id: str,
     pg_binding: Dict[str, Any],
-) -> tuple[Dict[str, Any], str]:
+    *,
+    timeout: float = _PG_SESSION_OP_TIMEOUT,
+) -> tuple[Optional[Dict[str, Any]], str]:
     """Reconcile a live PostgreSQL binding against a failed in-process rebind.
 
     When a non-mint_guard rebind failed to write PostgreSQL in this process,
@@ -394,8 +415,12 @@ async def reconcile_pg_binding_with_fallback(
          ``upsert_session_binding(mint_guard=False, if_bound_before=written_at)``.
       2. On ``"healed"``, clear the fallback entry and return ``(binding, "postgres")``.
       3. On ``"rejected"`` (an intervening writer committed a newer binding C
-         with ``bound_at >= written_at``), re-read PG, clear the stale fallback
-         entry, and return the fresher PG binding ``(fresh_pg, "postgres")``.
+         with ``bound_at >= written_at``), re-read PG:
+         - Live row confirmed -> clear fallback and return ``(fresh_pg, "postgres")``.
+         - Clean miss confirmed (concurrently expired/unbound) -> clear fallback
+           and return ``(None, "miss")`` (never return superseded ``pg_binding``).
+         - Reread error/timeout -> fail closed with ``(None, "pg_lookup_exception")``
+           leaving fallback intact (never return superseded ``pg_binding``).
       4. On ``"error"``, keep the fallback entry armed and honor the fresher
          in-process owner as ``(binding, "memory_fallback")``.
     If PostgreSQL's ``bound_at`` is ``>= written_at`` or already matches the
@@ -420,15 +445,21 @@ async def reconcile_pg_binding_with_fallback(
         return pg_binding, "postgres"
 
     heal_status = await _pg_heal_session_binding(
-        session_id, mem, if_bound_before=fb_written_at,
+        session_id, mem, if_bound_before=fb_written_at, timeout=timeout,
     )
     if heal_status == "healed":
         _fallback_cache.pop(session_id, None)
         return _fallback_to_binding_dict(session_id, mem), "postgres"
     if heal_status == "rejected":
+        fresh_pg, reread_ok = await _pg_get_session_binding_raw(
+            session_id, timeout=timeout,
+        )
+        if not reread_ok:
+            return None, "pg_lookup_exception"
         _fallback_cache.pop(session_id, None)
-        fresh_pg = await _pg_get_session_binding_raw(session_id)
-        return (fresh_pg if fresh_pg is not None else pg_binding), "postgres"
+        if fresh_pg is not None:
+            return fresh_pg, "postgres"
+        return None, "miss"
     return _fallback_to_binding_dict(session_id, mem), "memory_fallback"
 
 
@@ -578,11 +609,28 @@ class SessionCache:
             Keys: agent_id, bound_at, api_key_hash, bind_count
         """
         if _pg_session_read_enabled():
-            pg_binding = await _pg_get_session_binding(session_id)
+            # Keep total PG read + conditional heal inside _PG_SESSION_CACHE_GET_TIMEOUT
+            # (0.75s) so callers bounding SessionCache.get() at 1.0s (handlers.py:729)
+            # receive a clean result rather than outer wait_for cancellation.
+            loop = asyncio.get_running_loop()
+            budget_deadline = loop.time() + _PG_SESSION_CACHE_GET_TIMEOUT
+            has_pending_heal = bool(
+                isinstance(_fallback_cache.get(session_id), dict)
+                and _fallback_cache[session_id].get("pg_write_failed")
+            )
+            read_timeout = (
+                min(0.45, _PG_SESSION_CACHE_GET_TIMEOUT)
+                if has_pending_heal
+                else _PG_SESSION_CACHE_GET_TIMEOUT
+            )
+            pg_binding = await _pg_get_session_binding(session_id, timeout=read_timeout)
             if pg_binding is not None:
-                effective, _source = await reconcile_pg_binding_with_fallback(
-                    session_id, pg_binding,
+                remaining = max(0.05, budget_deadline - loop.time())
+                effective, source = await reconcile_pg_binding_with_fallback(
+                    session_id, pg_binding, timeout=remaining,
                 )
+                if source in ("pg_lookup_exception", "miss"):
+                    return None
                 return effective
 
         # Try Redis (primary in rollback mode; rolling-upgrade read-through when PG is primary)
