@@ -1943,11 +1943,15 @@ def _inspect_client_report(
                         env_exposed = tool.program in ("codex", "opencode")
                         default_home = (user_home / ".local" / "share").resolve() / "unitares" / "server"
                         home_raw = stdio_env.get("UNITARES_LOCAL_HOME", "").strip()
-                        effective_home = (
-                            Path(home_raw).expanduser().resolve()
-                            if home_raw
-                            else (default_home if env_exposed else None)
-                        )
+                        xdg_raw = stdio_env.get("XDG_DATA_HOME", "").strip()
+                        if home_raw:
+                            effective_home: Path | None = Path(home_raw).expanduser().resolve()
+                        elif xdg_raw:
+                            effective_home = Path(xdg_raw).expanduser().resolve() / "unitares" / "server"
+                        elif env_exposed:
+                            effective_home = default_home
+                        else:
+                            effective_home = None
                         same_local_home = (
                             server_mode == "local"
                             and effective_home is not None

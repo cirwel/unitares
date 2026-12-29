@@ -1969,6 +1969,30 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert any("differs from diagnosed server home" in i for i in codex_fb_issues)
     assert any("omits UNITARES_LOCAL_PORT" in i for i in codex_fb_issues)
 
+    # OpenCode stdio entry setting XDG_DATA_HOME matches `<XDG_DATA_HOME>/unitares/server` cleanly.
+    xdg_data = tmp_path / "xdg-data"
+    xdg_home = xdg_data / "unitares" / "server"
+    xdg_home.mkdir(parents=True)
+    (xdg_home / "server.json").write_text(json.dumps({"port": port}))
+    xdg_dir = tmp_path / "xdg_match"
+    xdg_dir.mkdir()
+    _fake_tools(xdg_dir, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {
+                    "type": "local",
+                    "command": ["uvx", "unitares"],
+                    "environment": {"XDG_DATA_HOME": str(xdg_data)},
+                }}},
+            }},
+        ]),
+    })
+    with local_install._only_server(xdg_home):
+        monkeypatch.setattr(local_install, "DEFAULT_PORT", 8767)
+        xdg_report = local_install.doctor(xdg_home, user_home=user_home, run_probe=False)
+    assert xdg_report["ok"] is True
+    assert xdg_report["clients"][0]["issues"] == []
+
     # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
     monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
     monkeypatch.setattr(local_install, "_inspect_lease_plane", lambda: {"configured": False, "url": None, "status": "not_configured"})
