@@ -100,10 +100,11 @@ class MigrationConflictError(PreCommitMigrationError):
         if len(self.conflicts) > 5:
             preview += f" (+{len(self.conflicts) - 5} more)"
         super().__init__(
-            f"{len(self.conflicts)} live Redis vs PostgreSQL owner conflict(s): {preview}. "
+            f"{len(self.conflicts)} live Redis vs PostgreSQL shadow conflict(s): {preview}. "
             "If upgrading from pre-cutover UNITARES_SESSION_MIRROR_SHADOW=1 where Redis was "
             "authoritative, stop all UNITARES writers and re-run with "
-            "--prefer-redis --delete-migrated to overwrite stale PostgreSQL shadow rows from Redis."
+            "--prefer-redis --delete-migrated to overwrite stale PostgreSQL shadow rows and "
+            "prune unmatched PostgreSQL-only shadow rows from Redis."
         )
 
 
@@ -113,6 +114,7 @@ class FamilyStats:
     migrated: int = 0
     reconciled_existing: int = 0
     overwritten_conflicts: int = 0
+    pruned_pg_only_shadow: int = 0
     skipped_existing: int = 0
     skipped_expired: int = 0
     skipped_no_ttl: int = 0
@@ -125,6 +127,7 @@ class FamilyStats:
             "migrated": self.migrated,
             "reconciled_existing": self.reconciled_existing,
             "overwritten_conflicts": self.overwritten_conflicts,
+            "pruned_pg_only_shadow": self.pruned_pg_only_shadow,
             "skipped_existing": self.skipped_existing,
             "skipped_expired": self.skipped_expired,
             "skipped_no_ttl": self.skipped_no_ttl,
@@ -164,6 +167,12 @@ class MigrationReport:
             "identity_anchors": [],
         }
     )
+    pruned_pg_only_keys: dict[str, list[str]] = field(
+        default_factory=lambda: {
+            "session_bindings": [],
+            "onboard_pins": [],
+        }
+    )
     conflicts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -177,6 +186,10 @@ class MigrationReport:
     @property
     def total_overwritten_conflicts(self) -> int:
         return sum(f.overwritten_conflicts for f in self.families.values())
+
+    @property
+    def total_pruned_pg_only_shadow(self) -> int:
+        return sum(f.pruned_pg_only_shadow for f in self.families.values())
 
     @property
     def total_reconciled_existing(self) -> int:
@@ -195,12 +208,16 @@ class MigrationReport:
             "total_migrated": self.total_migrated,
             "total_reconciled_existing": self.total_reconciled_existing,
             "total_overwritten_conflicts": self.total_overwritten_conflicts,
+            "total_pruned_pg_only_shadow": self.total_pruned_pg_only_shadow,
             "total_deleted_from_redis": self.total_deleted_from_redis,
             "families": {name: stats.to_dict() for name, stats in self.families.items()},
             "processed_redis_keys": list(self.processed_redis_keys),
             "written_pg_keys": {name: list(keys) for name, keys in self.written_pg_keys.items()},
             "overwritten_pg_keys": {
                 name: list(keys) for name, keys in self.overwritten_pg_keys.items()
+            },
+            "pruned_pg_only_keys": {
+                name: list(keys) for name, keys in self.pruned_pg_only_keys.items()
             },
             "conflicts": list(self.conflicts),
         }
@@ -502,6 +519,7 @@ async def _migrate_session_bindings(
     processed_keys: list[str],
     written_keys: list[str],
     overwritten_keys: list[str],
+    pruned_pg_only_keys: list[str],
     conflicts: list[dict[str, Any]],
     *,
     dry_run: bool,
@@ -510,6 +528,7 @@ async def _migrate_session_bindings(
     scan_count: int,
 ) -> None:
     has_sessions_table = bool(await pg_conn.fetchval("SELECT to_regclass('core.sessions')"))
+    seen_session_keys: set[str] = set()
     for full_key in await _scan_keys(redis_client, f"{SESSION_PREFIX}*", scan_count=scan_count):
         stats.scanned += 1
         session_key = full_key[len(SESSION_PREFIX):]
@@ -557,6 +576,7 @@ async def _migrate_session_bindings(
         if not isinstance(agent_uuid, str) or not _UUID_RE.match(agent_uuid):
             stats.skipped_invalid += 1
             continue
+        seen_session_keys.add(session_key)
 
         public_agent_id = data.get("public_agent_id")
         display_agent_id = data.get("display_agent_id")
@@ -576,45 +596,53 @@ async def _migrate_session_bindings(
         spawn_val = spawn_reason if isinstance(spawn_reason, str) and spawn_reason else None
         fp_val = bind_ip_ua if isinstance(bind_ip_ua, str) and bind_ip_ua else None
 
-        async def _reconcile_same_owner() -> None:
+        async def _reconcile_same_owner() -> bool:
             # Reconcile authoritative Redis metadata and sliding TTL into the
             # matching live PG shadow row before pruning Redis. Pre-existing
             # rows are intentionally NOT added to written_keys so rollback
-            # revert never deletes them.
-            if not dry_run:
-                await pg_conn.execute(
-                    "UPDATE core.session_bindings SET "
-                    "public_agent_id = COALESCE($3, public_agent_id), "
-                    "display_agent_id = COALESCE($4, display_agent_id), "
-                    "api_key_hash = COALESCE($5, api_key_hash), "
-                    "spawn_reason = COALESCE($6, spawn_reason), "
-                    "bind_ip_ua = COALESCE($7, bind_ip_ua), "
-                    "trajectory_required = trajectory_required OR $8, "
-                    "bind_count = GREATEST(bind_count, $9), "
-                    "bound_at = CASE "
-                    "WHEN $10::timestamptz IS NOT NULL "
-                    "AND (bound_at IS NULL OR $10::timestamptz > bound_at) "
-                    "THEN $10::timestamptz ELSE bound_at END, "
-                    "expires_at = CASE "
-                    "WHEN expires_at IS NULL OR $11::bigint IS NULL THEN NULL "
-                    "ELSE GREATEST(expires_at, clock_timestamp() + ($11::bigint * INTERVAL '1 millisecond')) END, "
-                    "agent_label = COALESCE($12, agent_label) "
-                    "WHERE session_key = $1 AND agent_uuid = $2 "
-                    "AND (expires_at IS NULL OR expires_at > clock_timestamp())",
-                    session_key,
-                    agent_uuid,
-                    pub_id_val,
-                    disp_id_val,
-                    api_hash_val,
-                    spawn_val,
-                    fp_val,
-                    trajectory_required,
-                    bind_count,
-                    bound_at,
-                    ttl_ms,
-                    agent_label,
-                )
-            stats.reconciled_existing += 1
+            # revert never deletes them. Returns True iff a live row was
+            # actually reconciled (UPDATE 1); returns False on UPDATE 0 so the
+            # caller falls through to expired-row reclaim instead of pruning
+            # the only live Redis binding.
+            if dry_run:
+                stats.reconciled_existing += 1
+                return True
+            upd_tag = await pg_conn.execute(
+                "UPDATE core.session_bindings SET "
+                "public_agent_id = COALESCE($3, public_agent_id), "
+                "display_agent_id = COALESCE($4, display_agent_id), "
+                "api_key_hash = COALESCE($5, api_key_hash), "
+                "spawn_reason = COALESCE($6, spawn_reason), "
+                "bind_ip_ua = COALESCE($7, bind_ip_ua), "
+                "trajectory_required = trajectory_required OR $8, "
+                "bind_count = GREATEST(bind_count, $9), "
+                "bound_at = CASE "
+                "WHEN $10::timestamptz IS NOT NULL "
+                "AND (bound_at IS NULL OR $10::timestamptz > bound_at) "
+                "THEN $10::timestamptz ELSE bound_at END, "
+                "expires_at = CASE "
+                "WHEN expires_at IS NULL OR $11::bigint IS NULL THEN NULL "
+                "ELSE GREATEST(expires_at, clock_timestamp() + ($11::bigint * INTERVAL '1 millisecond')) END, "
+                "agent_label = COALESCE($12, agent_label) "
+                "WHERE session_key = $1 AND agent_uuid = $2 "
+                "AND (expires_at IS NULL OR expires_at > clock_timestamp())",
+                session_key,
+                agent_uuid,
+                pub_id_val,
+                disp_id_val,
+                api_hash_val,
+                spawn_val,
+                fp_val,
+                trajectory_required,
+                bind_count,
+                bound_at,
+                ttl_ms,
+                agent_label,
+            )
+            if upd_tag == "UPDATE 1":
+                stats.reconciled_existing += 1
+                return True
+            return False
 
         existing_row = await pg_conn.fetchrow(
             "SELECT agent_uuid FROM core.session_bindings "
@@ -644,17 +672,20 @@ async def _migrate_session_bindings(
                     file=sys.stderr,
                 )
             else:
-                await _reconcile_same_owner()
-                stats.skipped_existing += 1
-                await _record_and_maybe_delete_redis_key(
-                    redis_client,
-                    full_key,
-                    stats,
-                    processed_keys,
-                    dry_run=dry_run,
-                    delete_migrated=delete_migrated,
-                )
-                continue
+                if await _reconcile_same_owner():
+                    stats.skipped_existing += 1
+                    await _record_and_maybe_delete_redis_key(
+                        redis_client,
+                        full_key,
+                        stats,
+                        processed_keys,
+                        dry_run=dry_run,
+                        delete_migrated=delete_migrated,
+                    )
+                    continue
+                # Row expired or vanished between SELECT and UPDATE: fall
+                # through to the expired-row reclaim INSERT path instead of
+                # counting reconciliation or pruning Redis.
 
         if dry_run:
             stats.migrated += 1
@@ -726,7 +757,10 @@ async def _migrate_session_bindings(
                     "redis_owner": {"agent_uuid": agent_uuid},
                 })
                 continue
-            await _reconcile_same_owner()
+            if not await _reconcile_same_owner():
+                raise PreCommitMigrationError(
+                    f"session_bindings:{session_key} could not be reclaimed or reconciled in PostgreSQL"
+                )
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
@@ -737,6 +771,50 @@ async def _migrate_session_bindings(
             delete_migrated=delete_migrated,
         )
 
+    # Detect (strict default -> conflict/exit 3) or prune (--prefer-redis) live
+    # PostgreSQL-only shadow rows absent from authoritative Redis (e.g. legacy
+    # SessionCache.unbind() leftovers under pre-cutover SHADOW=1).
+    if await pg_conn.fetchval("SELECT to_regclass('core.session_bindings')"):
+        unmatched_rows = await pg_conn.fetch(
+            "SELECT session_key, agent_uuid FROM core.session_bindings "
+            "WHERE (expires_at IS NULL OR expires_at > clock_timestamp()) "
+            "AND NOT (session_key = ANY($1::text[]))",
+            sorted(seen_session_keys),
+        )
+        if unmatched_rows:
+            if not prefer_redis:
+                for row in unmatched_rows:
+                    key_str = str(row["session_key"])
+                    conflicts.append({
+                        "family": "session_bindings",
+                        "conflict_kind": "pg_only_shadow",
+                        "key": key_str,
+                        "redis_key": f"{SESSION_PREFIX}{key_str}",
+                        "pg_owner": {"agent_uuid": str(row["agent_uuid"])},
+                        "redis_owner": None,
+                    })
+            else:
+                unmatched_keys = [str(row["session_key"]) for row in unmatched_rows]
+                for row in unmatched_rows:
+                    print(
+                        f"notice: --prefer-redis pruning unmatched live PostgreSQL-only shadow row in "
+                        f"session_bindings for key={str(row['session_key'])!r} "
+                        f"(pg_owner={{'agent_uuid': {str(row['agent_uuid'])!r}}}, redis_owner=None)",
+                        file=sys.stderr,
+                    )
+                if dry_run:
+                    stats.pruned_pg_only_shadow += len(unmatched_keys)
+                else:
+                    deleted_rows = await pg_conn.fetch(
+                        "DELETE FROM core.session_bindings "
+                        "WHERE session_key = ANY($1::text[]) "
+                        "AND (expires_at IS NULL OR expires_at > clock_timestamp()) "
+                        "RETURNING session_key",
+                        unmatched_keys,
+                    )
+                    stats.pruned_pg_only_shadow += len(deleted_rows)
+                    pruned_pg_only_keys.extend(str(r["session_key"]) for r in deleted_rows)
+
 
 async def _migrate_onboard_pins(
     redis_client: Any,
@@ -745,6 +823,7 @@ async def _migrate_onboard_pins(
     processed_keys: list[str],
     written_keys: list[str],
     overwritten_keys: list[str],
+    pruned_pg_only_keys: list[str],
     conflicts: list[dict[str, Any]],
     *,
     dry_run: bool,
@@ -752,6 +831,7 @@ async def _migrate_onboard_pins(
     prefer_redis: bool = False,
     scan_count: int,
 ) -> None:
+    seen_pin_fingerprints: set[str] = set()
     for full_key in await _scan_keys(
         redis_client, f"{ONBOARD_PIN_PREFIX}*", scan_count=scan_count
     ):
@@ -793,23 +873,29 @@ async def _migrate_onboard_pins(
         ):
             stats.skipped_invalid += 1
             continue
+        seen_pin_fingerprints.add(fingerprint)
 
-        async def _reconcile_same_owner_pin() -> None:
-            if not dry_run:
-                await pg_conn.execute(
-                    "UPDATE core.onboard_pins SET "
-                    "expires_at = GREATEST("
-                    "expires_at, "
-                    "clock_timestamp() + ($4::bigint * INTERVAL '1 millisecond')"
-                    ") "
-                    "WHERE fingerprint = $1 AND agent_uuid = $2 "
-                    "AND client_session_id = $3 AND expires_at > clock_timestamp()",
-                    fingerprint,
-                    agent_uuid,
-                    client_session_id,
-                    pttl,
-                )
-            stats.reconciled_existing += 1
+        async def _reconcile_same_owner_pin() -> bool:
+            if dry_run:
+                stats.reconciled_existing += 1
+                return True
+            upd_tag = await pg_conn.execute(
+                "UPDATE core.onboard_pins SET "
+                "expires_at = GREATEST("
+                "expires_at, "
+                "clock_timestamp() + ($4::bigint * INTERVAL '1 millisecond')"
+                ") "
+                "WHERE fingerprint = $1 AND agent_uuid = $2 "
+                "AND client_session_id = $3 AND expires_at > clock_timestamp()",
+                fingerprint,
+                agent_uuid,
+                client_session_id,
+                pttl,
+            )
+            if upd_tag == "UPDATE 1":
+                stats.reconciled_existing += 1
+                return True
+            return False
 
         existing_row = await pg_conn.fetchrow(
             "SELECT agent_uuid, client_session_id FROM core.onboard_pins "
@@ -839,17 +925,19 @@ async def _migrate_onboard_pins(
                     file=sys.stderr,
                 )
             else:
-                await _reconcile_same_owner_pin()
-                stats.skipped_existing += 1
-                await _record_and_maybe_delete_redis_key(
-                    redis_client,
-                    full_key,
-                    stats,
-                    processed_keys,
-                    dry_run=dry_run,
-                    delete_migrated=delete_migrated,
-                )
-                continue
+                if await _reconcile_same_owner_pin():
+                    stats.skipped_existing += 1
+                    await _record_and_maybe_delete_redis_key(
+                        redis_client,
+                        full_key,
+                        stats,
+                        processed_keys,
+                        dry_run=dry_run,
+                        delete_migrated=delete_migrated,
+                    )
+                    continue
+                # Pin expired/vanished between SELECT and UPDATE: fall through
+                # to expired-row reclaim INSERT before pruning Redis.
 
         if dry_run:
             stats.migrated += 1
@@ -899,7 +987,10 @@ async def _migrate_onboard_pins(
                     "redis_owner": {"agent_uuid": agent_uuid, "client_session_id": client_session_id},
                 })
                 continue
-            await _reconcile_same_owner_pin()
+            if not await _reconcile_same_owner_pin():
+                raise PreCommitMigrationError(
+                    f"onboard_pins:{fingerprint} could not be reclaimed or reconciled in PostgreSQL"
+                )
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
@@ -909,6 +1000,53 @@ async def _migrate_onboard_pins(
             dry_run=dry_run,
             delete_migrated=delete_migrated,
         )
+
+    # Detect (strict default -> conflict/exit 3) or prune (--prefer-redis) live
+    # PostgreSQL-only onboard_pins shadow rows absent from authoritative Redis.
+    if await pg_conn.fetchval("SELECT to_regclass('core.onboard_pins')"):
+        unmatched_pins = await pg_conn.fetch(
+            "SELECT fingerprint, agent_uuid, client_session_id FROM core.onboard_pins "
+            "WHERE expires_at > clock_timestamp() "
+            "AND NOT (fingerprint = ANY($1::text[]))",
+            sorted(seen_pin_fingerprints),
+        )
+        if unmatched_pins:
+            if not prefer_redis:
+                for row in unmatched_pins:
+                    fp_str = str(row["fingerprint"])
+                    conflicts.append({
+                        "family": "onboard_pins",
+                        "conflict_kind": "pg_only_shadow",
+                        "key": fp_str,
+                        "redis_key": f"{ONBOARD_PIN_PREFIX}{fp_str}",
+                        "pg_owner": {
+                            "agent_uuid": str(row["agent_uuid"]),
+                            "client_session_id": str(row["client_session_id"]),
+                        },
+                        "redis_owner": None,
+                    })
+            else:
+                unmatched_fps = [str(row["fingerprint"]) for row in unmatched_pins]
+                for row in unmatched_pins:
+                    print(
+                        f"notice: --prefer-redis pruning unmatched live PostgreSQL-only shadow row in "
+                        f"onboard_pins for key={str(row['fingerprint'])!r} "
+                        f"(pg_owner={{'agent_uuid': {str(row['agent_uuid'])!r}, "
+                        f"'client_session_id': {str(row['client_session_id'])!r}}}, redis_owner=None)",
+                        file=sys.stderr,
+                    )
+                if dry_run:
+                    stats.pruned_pg_only_shadow += len(unmatched_fps)
+                else:
+                    deleted_rows = await pg_conn.fetch(
+                        "DELETE FROM core.onboard_pins "
+                        "WHERE fingerprint = ANY($1::text[]) "
+                        "AND expires_at > clock_timestamp() "
+                        "RETURNING fingerprint",
+                        unmatched_fps,
+                    )
+                    stats.pruned_pg_only_shadow += len(deleted_rows)
+                    pruned_pg_only_keys.extend(str(r["fingerprint"]) for r in deleted_rows)
 
 
 async def _migrate_identity_anchors(
@@ -970,26 +1108,31 @@ async def _migrate_identity_anchors(
 
         csid_val = client_session_id if isinstance(client_session_id, str) and client_session_id else None
 
-        async def _reconcile_same_owner_anchor() -> None:
-            if not dry_run:
-                await pg_conn.execute(
-                    "UPDATE core.identity_anchors SET "
-                    "session_key = COALESCE(NULLIF($3, ''), session_key), "
-                    "client_session_id = COALESCE(NULLIF($4, ''), client_session_id), "
-                    "expires_at = GREATEST("
-                    "expires_at, "
-                    "clock_timestamp() + ($5::bigint * INTERVAL '1 millisecond')"
-                    "), "
-                    "updated_at = clock_timestamp() "
-                    "WHERE fingerprint = $1 AND agent_uuid = $2 "
-                    "AND expires_at > clock_timestamp()",
-                    fingerprint,
-                    agent_uuid,
-                    session_key,
-                    csid_val,
-                    pttl,
-                )
-            stats.reconciled_existing += 1
+        async def _reconcile_same_owner_anchor() -> bool:
+            if dry_run:
+                stats.reconciled_existing += 1
+                return True
+            upd_tag = await pg_conn.execute(
+                "UPDATE core.identity_anchors SET "
+                "session_key = COALESCE(NULLIF($3, ''), session_key), "
+                "client_session_id = COALESCE(NULLIF($4, ''), client_session_id), "
+                "expires_at = GREATEST("
+                "expires_at, "
+                "clock_timestamp() + ($5::bigint * INTERVAL '1 millisecond')"
+                "), "
+                "updated_at = clock_timestamp() "
+                "WHERE fingerprint = $1 AND agent_uuid = $2 "
+                "AND expires_at > clock_timestamp()",
+                fingerprint,
+                agent_uuid,
+                session_key,
+                csid_val,
+                pttl,
+            )
+            if upd_tag == "UPDATE 1":
+                stats.reconciled_existing += 1
+                return True
+            return False
 
         existing_row = await pg_conn.fetchrow(
             "SELECT agent_uuid FROM core.identity_anchors "
@@ -1018,17 +1161,19 @@ async def _migrate_identity_anchors(
                     file=sys.stderr,
                 )
             else:
-                await _reconcile_same_owner_anchor()
-                stats.skipped_existing += 1
-                await _record_and_maybe_delete_redis_key(
-                    redis_client,
-                    full_key,
-                    stats,
-                    processed_keys,
-                    dry_run=dry_run,
-                    delete_migrated=delete_migrated,
-                )
-                continue
+                if await _reconcile_same_owner_anchor():
+                    stats.skipped_existing += 1
+                    await _record_and_maybe_delete_redis_key(
+                        redis_client,
+                        full_key,
+                        stats,
+                        processed_keys,
+                        dry_run=dry_run,
+                        delete_migrated=delete_migrated,
+                    )
+                    continue
+                # Anchor expired/vanished between SELECT and UPDATE: fall
+                # through to expired-row reclaim INSERT before pruning Redis.
 
         if dry_run:
             stats.migrated += 1
@@ -1081,7 +1226,10 @@ async def _migrate_identity_anchors(
                     "redis_owner": {"agent_uuid": agent_uuid},
                 })
                 continue
-            await _reconcile_same_owner_anchor()
+            if not await _reconcile_same_owner_anchor():
+                raise PreCommitMigrationError(
+                    f"identity_anchors:{fingerprint} could not be reclaimed or reconciled in PostgreSQL"
+                )
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
@@ -1266,6 +1414,7 @@ async def migrate_redis_to_postgres(
             report.processed_redis_keys,
             report.written_pg_keys["session_bindings"],
             report.overwritten_pg_keys["session_bindings"],
+            report.pruned_pg_only_keys["session_bindings"],
             report.conflicts,
             dry_run=dry_run,
             delete_migrated=False,
@@ -1279,6 +1428,7 @@ async def migrate_redis_to_postgres(
             report.processed_redis_keys,
             report.written_pg_keys["onboard_pins"],
             report.overwritten_pg_keys["onboard_pins"],
+            report.pruned_pg_only_keys["onboard_pins"],
             report.conflicts,
             dry_run=dry_run,
             delete_migrated=False,
@@ -1311,8 +1461,9 @@ async def migrate_redis_to_postgres(
 
     def _emit_conflict_warnings() -> None:
         for c in report.conflicts:
+            kind = c.get("conflict_kind") or "owner_mismatch"
             print(
-                f"warning: owner conflict in {c['family']} for key={c['key']!r} "
+                f"warning: owner conflict ({kind}) in {c['family']} for key={c['key']!r} "
                 f"(redis_key={c['redis_key']!r}): pg_owner={c['pg_owner']} "
                 f"vs redis_owner={c['redis_owner']}",
                 file=sys.stderr,
@@ -1565,12 +1716,22 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 if s.overwritten_conflicts > 0 or report.prefer_redis
                 else ""
             )
+            + (
+                f"pruned_pg_only_shadow={s.pruned_pg_only_shadow}, "
+                if s.pruned_pg_only_shadow > 0 or report.prefer_redis
+                else ""
+            )
             + f"deleted_redis={s.deleted_from_redis})"
             for name, s in report.families.items()
         ]
         conflict_note = (
-            f", {report.total_overwritten_conflicts} conflict(s) overwritten (--prefer-redis)"
-            if report.total_overwritten_conflicts > 0 or report.prefer_redis
+            f", {report.total_overwritten_conflicts} conflict(s) overwritten, "
+            f"{report.total_pruned_pg_only_shadow} unmatched PG-only shadow row(s) pruned (--prefer-redis)"
+            if (
+                report.total_overwritten_conflicts > 0
+                or report.total_pruned_pg_only_shadow > 0
+                or report.prefer_redis
+            )
             else ""
         )
         print(
