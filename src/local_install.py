@@ -633,15 +633,19 @@ def serve() -> int:
             if stopping:
                 return 0
             port = _choose_port()
+            env = server_environment(database.get_uri(DATABASE), settings)
             child = subprocess.Popen(
                 [sys.executable, str(program / "src" / "mcp_server.py"), "--host", "127.0.0.1", "--port", str(port)],
-                cwd=program, env=server_environment(database.get_uri(DATABASE), settings),
+                cwd=program, env=env,
             )
             if stopping:  # It arrived before there was a child to pass it to.
                 child.terminate()
             record = home / "server.json"
             partial = record.with_suffix(".tmp")
-            partial.write_text(json.dumps({"port": port}), encoding="utf-8")
+            partial.write_text(
+                json.dumps({"port": port, "assessor": env.get("UNITARES_CHECKIN_ASSESSOR")}),
+                encoding="utf-8",
+            )
             partial.replace(record)
             code = child.wait()
             return 0 if stopping else code
@@ -822,22 +826,32 @@ _HERMES_VERSION_RE = re.compile(
 )
 
 
-def _hermes_plugin_compat_warning(home: Path) -> str | None:
-    """Warn if an installed Hermes plugin < 0.4.0 runs against check_in_scores = false."""
+def _running_assessor(home: Path) -> str | None:
+    """Return the assessor recorded for the running server, or fall back to settings/env."""
+    try:
+        recorded = json.loads((home / "server.json").read_text(encoding="utf-8")).get("assessor")
+    except (OSError, ValueError, AttributeError):
+        recorded = None
+    if isinstance(recorded, str) and recorded.strip():
+        return recorded.strip().lower()
     override = os.environ.get("UNITARES_CHECKIN_ASSESSOR", "").strip().lower()
     if override:
-        if override != "none":
-            return None
-    else:
-        path = settings_file(home)
-        if not path.exists():
-            return None
-        try:
-            chosen = read_settings(home)
-        except LocalInstallError:
-            return None
-        if chosen.get("UNITARES_CHECKIN_ASSESSOR") != "none":
-            return None
+        return override
+    path = settings_file(home)
+    if not path.exists():
+        return None
+    try:
+        chosen = read_settings(home)
+    except LocalInstallError:
+        return None
+    val = chosen.get("UNITARES_CHECKIN_ASSESSOR")
+    return val.strip().lower() if isinstance(val, str) and val.strip() else None
+
+
+def _hermes_plugin_compat_warning(home: Path) -> str | None:
+    """Warn if an installed Hermes plugin < 0.4.0 runs against an unassessed server."""
+    if _running_assessor(home) != "none":
+        return None
     hermes_home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
     manifest = hermes_home / "plugins" / "unitares" / "plugin.yaml"
     try:

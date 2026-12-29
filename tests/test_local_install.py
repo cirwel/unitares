@@ -425,6 +425,30 @@ def test_hermes_plugin_compat_warning_flags_pre_0_4_0_when_scores_off(tmp_path, 
     assert local_install._hermes_plugin_compat_warning(home) is None
 
 
+def test_hermes_plugin_compat_warning_reads_running_server_assessor_over_settings(tmp_path, monkeypatch):
+    home = tmp_path / "server"
+    home.mkdir()
+    hermes_home = tmp_path / "hermes"
+    manifest = hermes_home / "plugins" / "unitares" / "plugin.yaml"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("name: unitares\nversion: 0.3.3\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+
+    # Server started with UNITARES_CHECKIN_ASSESSOR=none despite settings.toml having true:
+    # warning must still fire from another shell without the env override.
+    local_install.settings_file(home).write_text("check_in_scores = true\n", encoding="utf-8")
+    (home / "server.json").write_text(json.dumps({"port": 8767, "assessor": "none"}), encoding="utf-8")
+    warning = local_install._hermes_plugin_compat_warning(home)
+    assert warning is not None and "0.3.3" in warning
+
+    # Server started with assessor=eisv despite settings.toml edited to false before restart:
+    # warning stays silent until restart activates none.
+    local_install.settings_file(home).write_text("check_in_scores = false\n", encoding="utf-8")
+    (home / "server.json").write_text(json.dumps({"port": 8767, "assessor": "eisv"}), encoding="utf-8")
+    assert local_install._hermes_plugin_compat_warning(home) is None
+
+
 @pytest.mark.parametrize(("text", "says"), [
     ("file_claim = false", "no setting 'file_claim'; the settings are file_claims, other_models"),
     ("file_claims = 0", "file_claims must be true or false"),
