@@ -41,7 +41,6 @@ also carries it under `raw_governance`.
 - Codex uses slash commands and explicit tool calls; its lifecycle hooks are synchronous and do not imply a continuously running agent
 - the plugin's Stop hook may record a `substrate_interpretation` row after a turn; that is the substrate's reading, not an agent check-in, so do not echo it
 - agent-authored check-ins are yours to make, and require both a meaningful milestone and a judgment the substrate cannot infer
-- Watcher findings are manual unless you invoke the watcher CLI yourself
 - `.unitares/session.json` is local workspace state; use its `uuid` as a lineage candidate, not a resume credential
 
 ## Continuity Model
@@ -60,7 +59,7 @@ Codex-specific:
 the observed resolution source. It assists the client; the server remains the
 source of truth. Do not treat every edit or tool call as a governance event.
 
-The machine-facing rules, Watcher commands, surface-claim procedure, tests, and
+The machine-facing rules, surface-claim procedure, tests, and
 delivery checks live in [`AGENTS.md`](../../AGENTS.md). Repository delivery uses a
 draft PR, then the merge queue once the owning agent labels it
 `approved-to-merge` (a `governance-sensitive` PR first needs `review` passing with two model families);

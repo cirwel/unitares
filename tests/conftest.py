@@ -661,6 +661,17 @@ def _safe_background_task_spawns(monkeypatch):
     monkeypatch.setattr(background_tasks, "create_tracked_task", _safe_create_task)
 
 
+@pytest.fixture
+def no_live_embeddings(monkeypatch):
+    """Keep text-only KG tests independent of installed embedding models.
+
+    Writes can schedule a background vector refresh and searches can encode a
+    query even for rows without vectors. Loading a model can contact the model
+    hub and leave OpenMP variables in the test process.
+    """
+    monkeypatch.setenv("UNITARES_EMBEDDING_RUNTIME", "none")
+
+
 @pytest.fixture(autouse=True)
 def _isolate_knowledge_graph_singleton():
     """
@@ -692,6 +703,26 @@ def _isolate_knowledge_graph_singleton():
     if module is not None:
         module._graph_instance = None
         module._graph_lock = None
+        module._age_deprecation_warned = False
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sentence_transformers(monkeypatch):
+    """Prevent accidental live SentenceTransformer loads and OpenMP env leaks.
+
+    On machines where ``sentence-transformers`` is installed globally,
+    background ``kg_embedding_refresh`` tasks spawned by ``KnowledgeGraphPostgres``
+    would otherwise hit HuggingFace over the network and import PyTorch/OpenMP
+    (setting ``KMP_DUPLICATE_LIB_OK`` / ``KMP_INIT_AT_FORK`` in ``os.environ``).
+    Tests exercising the SentenceTransformer path explicitly patch
+    ``SENTENCE_TRANSFORMERS_AVAILABLE = True`` with a fake module.
+    """
+    import src.embeddings as emb_module
+
+    monkeypatch.setattr(emb_module, "SENTENCE_TRANSFORMERS_AVAILABLE", False)
+    yield
+    emb_module._embeddings_service = None
+    emb_module._service_lock = None
 
 
 @pytest.fixture(autouse=True)

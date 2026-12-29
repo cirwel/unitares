@@ -868,6 +868,19 @@ with no hint of known defects or the verdict wanted, and record its text
 unedited. Name the model the provider reports having run. Send GLM only content
 that is already public, never a private repository's diff.
 
+A pull request with no identifiable model author cannot pass on these paths,
+so that removing a signature never turns a self-review into an independent
+one. A Dependabot pull request is the one exception, because its authorship
+can be shown: Dependabot opened it from a branch of this repository, no model
+is named in it, and every commit is either Dependabot's own (one parent,
+signed by GitHub, and pushed by Dependabot according to the branch's activity
+log) or a push that adds nothing of its own to the diff: GitHub's "update
+branch" merge or an empty commit. No model wrote such a pull request, so any
+two families can review it. It takes no waiver. If any part cannot be shown,
+authorship is unknown again. That includes an agent's fix pushed to the
+branch, and a skill attestation re-stamp, which an agent writes (operator
+go-ahead, 2026-12-28; `dependabot_authors` in `review_gate.py`).
+
 If a second independent family is unavailable, wait for coverage or an
 applicable per-PR operator waiver. A passing review is
 `CLEAN`, or `FINDINGS` with every disposition recorded; a fix-verification

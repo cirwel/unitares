@@ -117,48 +117,6 @@ classify_worktree() {
     classify_paths "$files"
 }
 
-# Emit unresolved Watcher fingerprints touching staged files, comma-separated.
-# Empty if nothing staged, no findings file, or no matches. Closes the race
-# where ship.sh would otherwise compose a commit message before the operator
-# processed a Watcher chime — CLAUDE.md asks for fingerprints in commit
-# messages, but post-edit-hook → next-turn-chime is a separate channel from
-# commit-message authorship. This pulls them back together.
-watcher_findings_file() {
-    local primary legacy
-    primary=$(python3 - <<'PY'
-import os
-from pathlib import Path
-
-override = os.environ.get("UNITARES_WATCHER_DATA_DIR")
-if override:
-    state_dir = Path(override).expanduser()
-else:
-    state_dir = Path.home() / ".unitares" / "watcher"
-print(state_dir / "findings.jsonl")
-PY
-)
-    legacy="$PROJECT_ROOT/data/watcher/findings.jsonl"
-
-    if [[ -s "$primary" ]]; then
-        printf '%s\n' "$primary"
-    elif [[ -s "$legacy" ]]; then
-        printf '%s\n' "$legacy"
-    elif [[ -f "$primary" ]]; then
-        printf '%s\n' "$primary"
-    else
-        printf '%s\n' "$legacy"
-    fi
-}
-
-collect_watcher_fingerprints() {
-    local files; files=$(git diff --cached --name-only)
-    [[ -n "$files" ]] || return 0
-    local findings; findings=$(watcher_findings_file)
-    [[ -f "$findings" ]] || return 0
-    awk -v root="$PROJECT_ROOT" '{print root"/"$0}' <<< "$files" \
-        | python3 "$PROJECT_ROOT/scripts/dev/_ship_watcher_fingerprints.py" "$findings"
-}
-
 usage() {
     cat >&2 <<'USAGE'
 usage: ship.sh [--stage-all] [--draft-pr|--open-pr|--auto-merge|--direct] "commit message"
@@ -344,17 +302,7 @@ if [[ -n "$LEASE_ID" ]]; then
     trap 'python3 "$PROJECT_ROOT/scripts/dev/_ship_lease_advisory.py" release --lease-id="$LEASE_ID" >/dev/null 2>&1 || true' EXIT
 fi
 
-# Append Watcher-Findings trailer if any unresolved findings touch staged files.
-# COMMIT_MESSAGE is what `git commit -m` sees; MESSAGE stays clean for PR title.
-WATCHER_FPS=$(collect_watcher_fingerprints || true)
-if [[ -n "$WATCHER_FPS" ]]; then
-    COMMIT_MESSAGE="$MESSAGE
-
-Watcher-Findings: $WATCHER_FPS"
-    echo "[ship] appended Watcher-Findings trailer: $WATCHER_FPS"
-else
-    COMMIT_MESSAGE="$MESSAGE"
-fi
+COMMIT_MESSAGE="$MESSAGE"
 
 # S15-d gate: if this commit touches skills/, the plugin's mirror must be
 # in sync with unitares canonical. Fires only when skills/ is staged AND the

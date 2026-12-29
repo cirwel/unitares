@@ -1,8 +1,9 @@
 """Opt-in native acceptance against a private, Unix-socket-only PG17 cluster.
 
 UNITARES_NATIVE_TEST_PG_BIN=/opt/homebrew/opt/postgresql@17/bin pytest ...
-Requires the installed AGE/pgvector libraries. Never touches brew services or
-the operator's databases. The cluster is stopped in the fixture's finalizer.
+Requires only stock PostgreSQL contrib extensions (pgcrypto, pg_trgm). Never
+touches brew services or the operator's databases. The cluster is stopped in
+the fixture's finalizer.
 """
 import asyncio
 import os
@@ -25,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def cluster(tmp_path, monkeypatch):
     configured = os.environ.get('UNITARES_NATIVE_TEST_PG_BIN')
     if not configured:
-        pytest.skip('opt-in private PG17/AGE/pgvector acceptance')
+        pytest.skip('opt-in private PG17 acceptance')
     binaries = Path(configured)
     prefix = tmp_path / 'brew'
     data = prefix / 'var/postgresql@17'
@@ -35,7 +36,7 @@ def cluster(tmp_path, monkeypatch):
     execute = subprocess.run
     def command(args, **kwargs):
         return execute(args, env=env, text=True, capture_output=True, check=True, **kwargs)
-    command([str(binaries / 'initdb'), '-D', str(data), '-A', 'trust', '--no-locale'])
+    command([str(binaries / 'initdb'), '-D', str(data), '-A', 'trust', '--no-locale', '-E', 'UTF8'])
     # Require password authentication for the provisioned role while keeping
     # the private-cluster administrator on local trust for setup/cleanup.
     hba = data / 'pg_hba.conf'
@@ -52,8 +53,8 @@ def cluster(tmp_path, monkeypatch):
                 if user:
                     args += ['-U', user]
                 return command(args, input=statement).stdout.strip()
-            available = sql("SELECT count(*) FROM pg_available_extensions WHERE name IN ('age','vector')")
-            assert available == '2', 'Native acceptance requires AGE and pgvector for this PG17'
+            available = sql("SELECT count(*) FROM pg_available_extensions WHERE name IN ('pgcrypto','pg_trgm')")
+            assert available == '2', 'Native acceptance requires pgcrypto and pg_trgm for this PG17'
             yield prefix, socket, env, sql, execute, binaries
         finally:
             command([str(binaries / 'pg_ctl'), '-D', str(data), '-m', 'fast', 'stop'])
@@ -107,24 +108,21 @@ def test_real_provisioning_nonsuperuser_graph_and_no_bootstrap_replay(cluster, m
     assert rejected.returncode != 0
     assert 'password authentication failed' in rejected.stderr
     assert sql("SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname='unitares'") == 'f'
-    assert sql("SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('core','audit','knowledge','governance_graph')", 'unitares') == 'unitares'
-    assert sql("SET search_path=ag_catalog,public; SELECT * FROM cypher('governance_graph', $$ CREATE (n:Acceptance {value: 7}) RETURN n.value $$) AS (v agtype)", 'unitares', 'unitares') == '7'
+    assert sql("SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('core','audit','knowledge')", 'unitares') == 'unitares'
+    assert sql("SELECT count(*) FROM knowledge.discoveries", 'unitares', 'unitares') == '0'
     async def runtime_readiness():
         import asyncpg
-        from src.db.mixins.graph import GraphMixin
-        graph = GraphMixin()
-        graph._age_graph = 'governance_graph'
         conn = await asyncpg.connect(host=socket, port=15437, user='unitares', database='unitares', password=password)
         try:
-            async with conn.transaction():
-                await graph._prepare_age_connection(conn)
-                await graph._ensure_age_graph_exists(conn, external_conn=True)
-                await graph._probe_age_graph(conn)
+            exts = {
+                r['extname']
+                for r in await conn.fetch("SELECT extname FROM pg_extension WHERE extname IN ('pgcrypto','pg_trgm')")
+            }
+            assert exts == {'pgcrypto', 'pg_trgm'}
         finally:
             await conn.close()
     asyncio.run(runtime_readiness())
-    # AGE's extension configuration tables are included in database backups.
-    # The application role must be able to dump them without becoming superuser.
+    # The application role must be able to dump the database without becoming superuser.
     backup = prefix / 'acceptance.dump'
     result = execute([str(binaries / 'pg_dump'), '-h', socket, '-p', '15437', '-U', 'unitares',
                       '-d', 'unitares', '-Fc', '-f', str(backup)], env=env, text=True, capture_output=True)
@@ -139,7 +137,7 @@ def test_real_provisioning_nonsuperuser_graph_and_no_bootstrap_replay(cluster, m
     assert replay.returncode != 0
     assert 'Bootstrap refused' in replay.stderr
     assert sql('SELECT count(*) FROM core.schema_migrations', 'unitares') == before
-    assert sql("SET search_path=ag_catalog,public; SELECT * FROM cypher('governance_graph', $$ MATCH (n:Acceptance) RETURN n.value $$) AS (v agtype)", 'unitares', 'unitares') == '7'
+    assert sql('SELECT count(*) FROM knowledge.discoveries', 'unitares', 'unitares') == '0'
     config = brew.config.read_bytes()
     provision.NativeProvisioner(brew).setup(apply=True)
     assert brew.config.read_bytes() == config

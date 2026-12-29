@@ -16,6 +16,7 @@ run_migration() {
     "${PSQL[@]}" -f "$path"
 }
 
+run_sql "init-extensions.sql"
 run_sql "schema.sql"
 run_sql "knowledge_schema.sql"
 "${PSQL[@]}" -c "INSERT INTO core.schema_migrations (version, name, applied_at) VALUES (2, 'knowledge_schema', NOW()) ON CONFLICT (version) DO NOTHING;"
@@ -38,7 +39,6 @@ for migration in "${ROOT}"/migrations/*.sql; do
 done
 
 run_sql "partitions.sql"
-run_sql "graph_schema.sql"
 
 for migration in "${ROOT}"/migrations/*.sql; do
     base="$(basename "$migration")"

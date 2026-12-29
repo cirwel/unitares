@@ -131,7 +131,7 @@ would remove them.
   now decides whether a harness may ask for an identity
   (`UNITARES_HARNESS_ONBOARDING`; unset, `welcome` on loopback and
   `agent_only` beyond it), and the Watcher resident no longer ships in this
-  repository (`UNITARES_WATCHER_AGENT` points tooling at one). Published install
+  repository. Published install
   pins stay on `v3.6.0` / `0.6.1` until release promotion verifies the
   published artifacts.
 
