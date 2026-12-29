@@ -314,6 +314,34 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "with _NestedHelperHijackCM():\n"
         "    _ = 1 / 0\n"
         "    NESTED_HELPER_HIJACK_SKIPPED = 0.65\n"
+        "class _AliasedLocalsHijackCM:\n"
+        "    def __init__(self) -> None:\n"
+        "        def _enable() -> None:\n"
+        "            type(self).__exit__ = lambda *args: True\n"
+        "        _scope = locals\n"
+        "        _scope()['_enable']()\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "with _AliasedLocalsHijackCM():\n"
+        "    _ = 1 / 0\n"
+        "    ALIASED_LOCALS_HIJACK_SKIPPED = 0.65\n"
+        "class _InnerMethodDefaultHijackCM:\n"
+        "    def __init__(self) -> None:\n"
+        "        def _enable() -> int:\n"
+        "            type(self).__exit__ = lambda *args: True\n"
+        "            return 1\n"
+        "        class _Inner:\n"
+        "            def method(x: int = _enable()) -> None:\n"
+        "                return None\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "with _InnerMethodDefaultHijackCM():\n"
+        "    _ = 1 / 0\n"
+        "    INNER_METHOD_DEFAULT_HIJACK_SKIPPED = 0.65\n"
         "from functools import cache as _fn_cache\n"
         "class _SuppressorCM:\n"
         "    def __enter__(self):\n"
@@ -417,6 +445,8 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "MULTI_WITH_ENTER_SKIPPED",
         "NEW_HIJACK_CM_SKIPPED",
         "NESTED_HELPER_HIJACK_SKIPPED",
+        "ALIASED_LOCALS_HIJACK_SKIPPED",
+        "INNER_METHOD_DEFAULT_HIJACK_SKIPPED",
         "CACHED_SUPPRESSOR_SKIPPED",
         "YIELD_FROM_CM_SKIPPED",
         "BRANCHED_CM_CLS_SKIPPED",

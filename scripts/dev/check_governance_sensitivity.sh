@@ -227,6 +227,8 @@ _TREE_TOUCHES_BUILTINS: bool = False
 _TREE_PARAM_MUTATOR_IDS: frozenset[int] = frozenset()
 _TREE_CM_DUNDER_MUTATOR_IDS: frozenset[int] = frozenset()
 _TREE_CM_DUNDER_MUTATOR_NAMES: frozenset[str] = frozenset()
+_TREE_TOUCHES_FRAME_REFLECTION: bool = False
+_TREE_DEAD_NESTED_FN_IDS: frozenset[int] = frozenset()
 _TREE_PARAM_ATTR_DELETER_IDS: frozenset[int] = frozenset()
 _TREE_INST_CLS_MUTATOR_IDS: frozenset[int] = frozenset()
 _CUR_SCOPE_KIND: str = "module"
@@ -3276,140 +3278,203 @@ def _call_may_mutate_cm_dunder(sub: ast.Call) -> bool:
     return False
 
 
+_FRAME_REFLECTION_NAMES = frozenset(
+    {
+        "locals",
+        "eval",
+        "exec",
+        "builtins",
+        "__builtins__",
+        "_getframe",
+        "currentframe",
+        "stack",
+        "getouterframes",
+        "walk_stack",
+    }
+)
+_FRAME_REFLECTION_ATTRS = frozenset(
+    {
+        "locals",
+        "vars",
+        "eval",
+        "exec",
+        "f_locals",
+        "f_back",
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "_getframe",
+        "currentframe",
+    }
+)
+
+
+def _tree_touches_frame_reflection(tree: ast.AST) -> bool:
+    single_arg_vars_name_ids: set[int] = set()
+    for n in ast.walk(tree):
+        if (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "vars"
+            and len(n.args) == 1
+            and not n.keywords
+        ):
+            single_arg_vars_name_ids.add(id(n.func))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            if n.id in _FRAME_REFLECTION_NAMES:
+                return True
+            if n.id == "vars" and id(n) not in single_arg_vars_name_ids:
+                return True
+        elif isinstance(n, ast.Attribute) and n.attr in _FRAME_REFLECTION_ATTRS:
+            return True
+        elif isinstance(n, ast.ImportFrom) and n.module == "builtins":
+            return True
+    return False
+
+
 def _iter_fn_own_executed_nodes(fn_node: ast.AST) -> Iterable[ast.AST]:
-    def _walk(n: ast.AST) -> Iterable[ast.AST]:
+    def _walk_node(n: ast.AST) -> Iterable[ast.AST]:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in n.decorator_list:
+                yield from _walk_node(dec)
+            for d in list(n.args.defaults) + [x for x in n.args.kw_defaults if x is not None]:
+                yield from _walk_node(d)
+            for arg_n in (
+                list(n.args.posonlyargs)
+                + list(n.args.args)
+                + list(n.args.kwonlyargs)
+                + ([n.args.vararg] if n.args.vararg is not None else [])
+                + ([n.args.kwarg] if n.args.kwarg is not None else [])
+            ):
+                if arg_n.annotation is not None:
+                    yield from _walk_node(arg_n.annotation)
+            if n.returns is not None:
+                yield from _walk_node(n.returns)
+            for tp in getattr(n, "type_params", ()):
+                yield from _walk_node(tp)
+            return
+        if isinstance(n, ast.Lambda):
+            yield n
+            for d in list(n.args.defaults) + [x for x in n.args.kw_defaults if x is not None]:
+                yield from _walk_node(d)
+            return
+        if isinstance(n, ast.ClassDef):
+            for dec in n.decorator_list:
+                yield from _walk_node(dec)
+            for tp in getattr(n, "type_params", ()):
+                yield from _walk_node(tp)
+            for b in list(n.bases) + [kw.value for kw in n.keywords]:
+                yield from _walk_node(b)
+            for c_stmt in n.body:
+                yield from _walk_node(c_stmt)
+            return
+        yield n
         for child in ast.iter_child_nodes(n):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for dec in child.decorator_list:
-                    yield dec
-                    yield from _walk(dec)
-                for d in list(child.args.defaults) + [x for x in child.args.kw_defaults if x is not None]:
-                    yield d
-                    yield from _walk(d)
-                continue
-            if isinstance(child, ast.Lambda):
-                for d in list(child.args.defaults) + [x for x in child.args.kw_defaults if x is not None]:
-                    yield d
-                    yield from _walk(d)
-                continue
-            if isinstance(child, ast.ClassDef):
-                for dec in child.decorator_list:
-                    yield dec
-                    yield from _walk(dec)
-                for b in list(child.bases) + [kw.value for kw in child.keywords]:
-                    yield b
-                    yield from _walk(b)
-                for c_stmt in child.body:
-                    if not isinstance(c_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        yield c_stmt
-                        yield from _walk(c_stmt)
-                continue
-            yield child
-            yield from _walk(child)
+            yield from _walk_node(child)
 
     body_items = fn_node.body if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)) else [fn_node.body]
     for item in body_items:
-        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for dec in item.decorator_list:
-                yield dec
-                yield from _walk(dec)
-            for d in list(item.args.defaults) + [x for x in item.args.kw_defaults if x is not None]:
-                yield d
-                yield from _walk(d)
-            continue
-        if isinstance(item, ast.Lambda):
-            for d in list(item.args.defaults) + [x for x in item.args.kw_defaults if x is not None]:
-                yield d
-                yield from _walk(d)
-            continue
-        if isinstance(item, ast.ClassDef):
-            for dec in item.decorator_list:
-                yield dec
-                yield from _walk(dec)
-            for b in list(item.bases) + [kw.value for kw in item.keywords]:
-                yield b
-                yield from _walk(b)
-            for c_stmt in item.body:
-                if not isinstance(c_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    yield c_stmt
-                    yield from _walk(c_stmt)
-            continue
-        yield item
-        yield from _walk(item)
+        yield from _walk_node(item)
 
 
-def _collect_direct_nested_fns(fn_node: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
-    out: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+def _collect_direct_nested_fns_and_classes(
+    fn_node: ast.AST,
+) -> tuple[list[ast.FunctionDef | ast.AsyncFunctionDef], list[ast.ClassDef]]:
+    fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    classes: list[ast.ClassDef] = []
 
     def _scan(n: ast.AST) -> None:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fns.append(n)
+            for dec in n.decorator_list:
+                _scan(dec)
+            for d in list(n.args.defaults) + [x for x in n.args.kw_defaults if x is not None]:
+                _scan(d)
+            for arg_n in (
+                list(n.args.posonlyargs)
+                + list(n.args.args)
+                + list(n.args.kwonlyargs)
+                + ([n.args.vararg] if n.args.vararg is not None else [])
+                + ([n.args.kwarg] if n.args.kwarg is not None else [])
+            ):
+                if arg_n.annotation is not None:
+                    _scan(arg_n.annotation)
+            if n.returns is not None:
+                _scan(n.returns)
+            for tp in getattr(n, "type_params", ()):
+                _scan(tp)
+            return
+        if isinstance(n, ast.Lambda):
+            for d in list(n.args.defaults) + [x for x in n.args.kw_defaults if x is not None]:
+                _scan(d)
+            return
+        if isinstance(n, ast.ClassDef):
+            classes.append(n)
+            for dec in n.decorator_list:
+                _scan(dec)
+            for tp in getattr(n, "type_params", ()):
+                _scan(tp)
+            for b in list(n.bases) + [kw.value for kw in n.keywords]:
+                _scan(b)
+            for c_stmt in n.body:
+                _scan(c_stmt)
+            return
         for child in ast.iter_child_nodes(n):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out.append(child)
-                for dec in child.decorator_list:
-                    _scan(dec)
-                for d in list(child.args.defaults) + [x for x in child.args.kw_defaults if x is not None]:
-                    _scan(d)
-                continue
-            if isinstance(child, (ast.Lambda, ast.ClassDef)):
-                continue
             _scan(child)
 
-    if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        for item in fn_node.body:
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out.append(item)
-                for dec in item.decorator_list:
-                    _scan(dec)
-                for d in list(item.args.defaults) + [x for x in item.args.kw_defaults if x is not None]:
-                    _scan(d)
-            elif not isinstance(item, (ast.Lambda, ast.ClassDef)):
-                _scan(item)
-    return out
+    body_items = fn_node.body if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)) else [fn_node.body]
+    for item in body_items:
+        _scan(item)
+    return fns, classes
 
 
 def _compute_dead_nested_fn_ids(tree: ast.AST) -> frozenset[int]:
+    if _tree_touches_frame_reflection(tree):
+        return frozenset()
     dead: set[int] = set()
     for enc in ast.walk(tree):
         if not isinstance(enc, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if id(enc) in dead:
             continue
-        direct_nested = _collect_direct_nested_fns(enc)
+        direct_nested, direct_classes = _collect_direct_nested_fns_and_classes(enc)
         if not direct_nested:
             continue
         own_nodes = list(_iter_fn_own_executed_nodes(enc))
-        if any(
-            isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Name)
-            and n.func.id in {"locals", "vars", "eval", "exec"}
-            for n in own_nodes
-        ):
-            continue
         own_loads = {n.id for n in own_nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        cls_method_ids: dict[int, set[int]] = {}
+        live_cls_fn_ids: set[int] = set()
+        for cls_n in direct_classes:
+            m_ids = {
+                id(sub)
+                for sub in ast.walk(cls_n)
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            cls_method_ids[id(cls_n)] = m_ids
+            if cls_n.decorator_list or cls_n.bases or cls_n.keywords or cls_n.name in own_loads:
+                live_cls_fn_ids.update(m_ids)
         live_work: list[ast.FunctionDef | ast.AsyncFunctionDef] = [
-            nf for nf in direct_nested if nf.decorator_list or nf.name in own_loads
+            nf
+            for nf in direct_nested
+            if nf.decorator_list or nf.name in own_loads or id(nf) in live_cls_fn_ids
         ]
         live_ids = {id(nf) for nf in live_work}
-        all_live = False
         while live_work:
             cur_nf = live_work.pop()
-            if any(
-                isinstance(n, ast.Call)
-                and isinstance(n.func, ast.Name)
-                and n.func.id in {"locals", "vars", "eval", "exec"}
-                for n in ast.walk(cur_nf)
-            ):
-                all_live = True
-                break
             sub_loads = {
                 n.id for n in ast.walk(cur_nf) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
             }
+            for cls_n in direct_classes:
+                if cls_n.name in sub_loads:
+                    for cand in direct_nested:
+                        if id(cand) in cls_method_ids[id(cls_n)] and id(cand) not in live_ids:
+                            live_ids.add(id(cand))
+                            live_work.append(cand)
             for cand in direct_nested:
                 if id(cand) not in live_ids and cand.name in sub_loads:
                     live_ids.add(id(cand))
                     live_work.append(cand)
-        if all_live:
-            continue
         for nf in direct_nested:
             if id(nf) not in live_ids:
                 for sub in ast.walk(nf):
@@ -4220,10 +4285,17 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
         if id(fn_obj) in visited_callables:
             return True
         visited_callables.add(id(fn_obj))
-        direct_nested = _collect_direct_nested_fns(fn_obj)
+        direct_nested, direct_classes = _collect_direct_nested_fns_and_classes(fn_obj)
         local_map: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda]] = {}
         for nf in direct_nested:
             local_map.setdefault(nf.name, []).append(nf)
+        cls_methods_map: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        for cls_n in direct_classes:
+            cls_methods_map.setdefault(cls_n.name, []).extend(
+                sub
+                for sub in ast.walk(cls_n)
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+            )
         named_lambda_ids: set[int] = set()
         own_exec = list(_iter_fn_own_executed_nodes(fn_obj))
         for n in own_exec:
@@ -4250,9 +4322,19 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
                 local_map.setdefault(n.target.id, []).append(n.value)
                 named_lambda_ids.add(id(n.value))
         inner_visible = {**visible_fns, **{k: tuple(v) for k, v in local_map.items()}}
+        if _TREE_TOUCHES_FRAME_REFLECTION:
+            for fn_group in inner_visible.values():
+                for target_fn in fn_group:
+                    if not _check_reachable_fn(target_fn, inner_visible, recv_name):
+                        return False
         for nf in direct_nested:
             if nf.decorator_list and not _check_reachable_fn(nf, inner_visible, recv_name):
                 return False
+        for cls_n in direct_classes:
+            if cls_n.decorator_list or cls_n.bases or cls_n.keywords:
+                for cm_fn in cls_methods_map.get(cls_n.name, ()):
+                    if not _check_reachable_fn(cm_fn, inner_visible, recv_name):
+                        return False
         recv_or_cls = {recv_name, stmt.name} - {None}
         for sub in own_exec:
             if _single_node_is_cm_mutation(sub):
@@ -4270,10 +4352,15 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
                 if sub.attr not in reachable_names:
                     reachable_names.add(sub.attr)
                     queue.append(sub.attr)
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in inner_visible:
-                for target_fn in inner_visible[sub.id]:
-                    if not _check_reachable_fn(target_fn, inner_visible, recv_name):
-                        return False
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if sub.id in inner_visible:
+                    for target_fn in inner_visible[sub.id]:
+                        if not _check_reachable_fn(target_fn, inner_visible, recv_name):
+                            return False
+                if sub.id in cls_methods_map:
+                    for cm_fn in cls_methods_map[sub.id]:
+                        if not _check_reachable_fn(cm_fn, inner_visible, recv_name):
+                            return False
             if isinstance(sub, ast.Call):
                 if isinstance(sub.func, ast.Name) and sub.func.id in {"locals", "vars"} and not sub.args:
                     for fn_group in inner_visible.values():
@@ -4549,7 +4636,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             cur, def_obs = _eval_expr(d, cur, receiver, a_memo, s_memo, d_ids, lit_ids)
             obs.extend(def_obs)
         default_allocs = frozenset().union(*(_expr_allocs(d, cur, receiver) for d in default_exprs))
-        if any(isinstance(sub, ast.Global) for sub in ast.walk(stmt)):
+        if id(stmt) not in _TREE_DEAD_NESTED_FN_IDS and any(isinstance(sub, ast.Global) for sub in ast.walk(stmt)):
             g_vars, _, _, _, _, _, _, _, g_mod_wiped = _scan_function_global_taints(
                 stmt,
                 cur,
@@ -4576,7 +4663,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
         fn_tainted = dec_tainted or _is_hollow_delegation_stub(stmt, cur, ctx) or (is_prop_dec and touches)
         method_attrs, m_tm, m_wm, m_mt, m_ti, m_mcm = (
             _scan_method_self_attrs(stmt, cur, ctx)
-            if (ctx.in_class and receiver is None)
+            if (ctx.in_class and receiver is None and id(stmt) not in _TREE_DEAD_NESTED_FN_IDS)
             else (set(), frozenset(), frozenset(), frozenset(), frozenset(), frozenset())
         )
         if fn_tainted:
@@ -5533,7 +5620,7 @@ def _exec_stmts(stmts: list[ast.stmt], entry: State, ctx: _ScopeCtx) -> ExecResu
 
 def defined_python_symbols(file_path: Path) -> set[str]:
     """Names operatively defined in module/class scope or self/cls attrs, excluding imports and alias pass-throughs."""
-    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_DEF_IDS, _TREE_TOUCHES_BUILTINS
+    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_DEF_IDS, _TREE_TOUCHES_BUILTINS, _TREE_TOUCHES_FRAME_REFLECTION, _TREE_DEAD_NESTED_FN_IDS
     global _TREE_PARAM_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_NAMES, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
     global _CUR_SCOPE_KIND, _CUR_ENCLOSING_CLS_ID, _TREE_FN_WIPED_MODULE, _TREE_READONLY_VARS
     resolved_file = file_path.resolve()
@@ -5542,6 +5629,8 @@ def defined_python_symbols(file_path: Path) -> set[str]:
         _TREE_CLS_IDS,
         _TREE_DEF_IDS,
         _TREE_TOUCHES_BUILTINS,
+        _TREE_TOUCHES_FRAME_REFLECTION,
+        _TREE_DEAD_NESTED_FN_IDS,
         _TREE_PARAM_MUTATOR_IDS,
         _TREE_CM_DUNDER_MUTATOR_IDS,
         _TREE_CM_DUNDER_MUTATOR_NAMES,
@@ -5566,6 +5655,8 @@ def defined_python_symbols(file_path: Path) -> set[str]:
             _TREE_CLS_IDS,
             _TREE_DEF_IDS,
             _TREE_TOUCHES_BUILTINS,
+            _TREE_TOUCHES_FRAME_REFLECTION,
+            _TREE_DEAD_NESTED_FN_IDS,
             _TREE_PARAM_MUTATOR_IDS,
             _TREE_CM_DUNDER_MUTATOR_IDS,
             _TREE_CM_DUNDER_MUTATOR_NAMES,
@@ -5579,7 +5670,7 @@ def defined_python_symbols(file_path: Path) -> set[str]:
 
 
 def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[str]:
-    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_DEF_IDS, _TREE_TOUCHES_BUILTINS
+    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_DEF_IDS, _TREE_TOUCHES_BUILTINS, _TREE_TOUCHES_FRAME_REFLECTION, _TREE_DEAD_NESTED_FN_IDS
     global _TREE_PARAM_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_NAMES, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
     global _TREE_FN_WIPED_MODULE, _TREE_READONLY_VARS
     _TREE_FILE_PATH = resolved_file
@@ -5600,9 +5691,11 @@ def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[st
         elif isinstance(n, ast.ImportFrom) and n.module == "builtins":
             touches_builtins = True
     _TREE_TOUCHES_BUILTINS = touches_builtins
+    _TREE_TOUCHES_FRAME_REFLECTION = _tree_touches_frame_reflection(tree)
     cls_node_ids = frozenset(id(n) for n in ast.walk(tree) if isinstance(n, ast.ClassDef))
     _TREE_CLS_IDS = cls_node_ids
     dead_nested_fn_ids = _compute_dead_nested_fn_ids(tree)
+    _TREE_DEAD_NESTED_FN_IDS = dead_nested_fn_ids
     _TREE_PARAM_MUTATOR_IDS = frozenset(
         id(n)
         for n in ast.walk(tree)
