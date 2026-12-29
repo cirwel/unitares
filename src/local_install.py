@@ -7,7 +7,7 @@ One command does everything a person needs:
   machine, however it was installed, the agent joins that one instead.
 - Typed in a terminal, it starts the server and prints the dashboard address.
 
-``unitares status``, ``unitares stop`` and ``unitares connect`` are the only other commands.
+``unitares status``, ``unitares stop``, ``unitares connect`` and ``unitares doctor`` are the other commands.
 
 Everything lives in one directory (``$XDG_DATA_HOME/unitares/server``): the
 database, the settings, the server's own data and its log. The database is a private
@@ -38,6 +38,7 @@ import time
 import tomllib
 from typing import Any, Iterator, NamedTuple
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -882,10 +883,22 @@ _TURN_ON = {
 }
 
 
+class _ServerEntry(NamedTuple):
+    name: str
+    enabled: bool
+    failed: bool = False
+    needs_auth: bool = False
+    connected: bool = False
+    transport: str | None = None
+    target: str | None = None
+    auth_configured: bool | None = None
+
+
 class _Listing(NamedTuple):
-    state: str | None  # "connected", "failing", "off" or "missing"; None: the tool could not say.
+    state: str | None  # "connected", "duplicate", "failing", "off", "missing"; None: unreadable.
     plugin: bool
-    off: str = "unitares"  # The name of an entry that is turned off or failing.
+    off: str = "unitares"  # The name of an entry that is turned off, failing, or duplicated.
+    entries: tuple[_ServerEntry, ...] = ()
 
 
 def _ours(name: str) -> bool:
@@ -896,9 +909,46 @@ def _ours(name: str) -> bool:
     return name in ("unitares", "unitares-governance") or name.startswith("plugin:unitares-governance:")
 
 
-def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
-    """(name, turned on, failed its tool's last check) for each server in a
-    tool's list, or None if unreadable. Only Claude Code says the last."""
+def _is_plugin_entry(entry: _ServerEntry) -> bool:
+    low = entry.name.lower()
+    return low == "unitares-governance" or low.startswith("plugin:unitares-governance:")
+
+
+def _opencode_entry(name: str, cfg: dict[str, Any], enabled: bool) -> _ServerEntry:
+    raw_type = str(cfg.get("type") or "").lower()
+    url = cfg.get("url").strip() if isinstance(cfg.get("url"), str) and cfg["url"].strip() else None
+    cmd = cfg.get("command")
+    if isinstance(cmd, list):
+        cmd_str = " ".join(x for x in cmd if isinstance(x, str)).strip() or None
+    elif isinstance(cmd, str):
+        cmd_str = cmd.strip() or None
+    else:
+        cmd_str = None
+    if raw_type in ("remote", "http", "sse") or url:
+        transport = "http"
+    elif raw_type in ("local", "stdio") or cmd_str:
+        transport = "stdio"
+    else:
+        transport = None
+    headers = cfg.get("headers") if isinstance(cfg.get("headers"), dict) else {}
+    has_auth_hdr = any(
+        str(k).lower() in ("authorization", "x-api-key", "api-key", "x-auth-token")
+        and isinstance(v, str)
+        and v.strip()
+        for k, v in headers.items()
+    )
+    auth_configured = has_auth_hdr if transport == "http" else None
+    return _ServerEntry(
+        name=name,
+        enabled=enabled,
+        transport=transport,
+        target=url or cmd_str,
+        auth_configured=auth_configured,
+    )
+
+
+def _servers(tool: _Tool, output: str) -> list[_ServerEntry] | None:
+    """Structured server entries from a tool's list output, or None if unreadable."""
     if tool.program == "codex":
         try:
             entries = json.loads(output)
@@ -906,12 +956,55 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
             return None
         if not isinstance(entries, list):
             return None
-        return [(str(entry.get("name", "")), entry.get("enabled") is not False, False)
-                for entry in entries if isinstance(entry, dict)]
+        result: list[_ServerEntry] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            tr = entry.get("transport") if isinstance(entry.get("transport"), dict) else {}
+            t_type = str(tr.get("type") or "").lower()
+            if t_type in ("streamable_http", "http", "sse"):
+                transport = "http"
+            elif t_type == "stdio":
+                transport = "stdio"
+            else:
+                transport = None
+            url = tr.get("url").strip() if isinstance(tr.get("url"), str) and tr["url"].strip() else None
+            cmd = tr.get("command").strip() if isinstance(tr.get("command"), str) and tr["command"].strip() else None
+            args = [a for a in (tr.get("args") or []) if isinstance(a, str)] if isinstance(tr.get("args"), list) else []
+            target = url or (" ".join([cmd, *args]) if cmd else None)
+            auth_configured: bool | None = None
+            if transport == "http":
+                auth_configured = bool(
+                    tr.get("bearer_token_env_var")
+                    or tr.get("http_headers")
+                    or tr.get("env_http_headers")
+                    or tr.get("http_headers_helper")
+                )
+            auth_status = str(entry.get("auth_status") or "").lower()
+            result.append(_ServerEntry(
+                name=str(entry.get("name", "")),
+                enabled=entry.get("enabled") is not False,
+                needs_auth=auth_status in ("unauthenticated", "needs_auth", "expired"),
+                transport=transport,
+                target=target,
+                auth_configured=auth_configured,
+            ))
+        return result
     if tool.program == "agy":
         # A table: NAME TYPE STATUS COMMAND/URL, after a header row.
-        rows = [line.split() for line in output.splitlines() if line.strip()]
-        return [(row[0], len(row) < 3 or row[2].lower() != "disabled", False) for row in rows if row[0] != "NAME"]
+        result = []
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split(None, 3)
+            if parts[0] == "NAME":
+                continue
+            raw_t = parts[1].lower() if len(parts) >= 2 else None
+            transport = "http" if raw_t in ("http", "streamable_http", "sse") else raw_t
+            enabled = len(parts) < 3 or parts[2].lower() != "disabled"
+            target = parts[3].strip() if len(parts) >= 4 else None
+            result.append(_ServerEntry(name=parts[0], enabled=enabled, transport=transport, target=target))
+        return result
     if tool.program == "opencode":
         # OpenCode v2.6+: `opencode debug config --standalone` emits JSON config
         # source documents without starting MCP servers or requiring a running
@@ -925,7 +1018,7 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
         docs = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else None)
         if docs is None:
             return None
-        by_name: dict[str, bool] = {}
+        by_name: dict[str, _ServerEntry] = {}
         v1_flags: dict[str, bool] = {}
 
         for doc in docs:
@@ -939,9 +1032,9 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
             if isinstance(servers, dict):
                 for name, cfg in servers.items():
                     if isinstance(cfg, dict):
-                        by_name[str(name)] = (
-                            cfg.get("disabled") is not True and cfg.get("enabled") is not False
-                        )
+                        key = str(name)
+                        enabled = cfg.get("disabled") is not True and cfg.get("enabled") is not False
+                        by_name[key] = _opencode_entry(key, cfg, enabled)
             # v1 fallback shape: `mcp.<name>` directly under `mcp`. Track flag-only
             # entries across docs so deep-merge works in either order, while still
             # requiring a server-shaped key before reporting a server as present.
@@ -953,44 +1046,101 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
                 is_server = any(k in cfg for k in ("type", "command", "url"))
                 if has_flag:
                     v1_flags[key] = cfg.get("disabled") is not True and cfg.get("enabled") is not False
-                    if key in by_name or is_server:
-                        by_name[key] = v1_flags[key]
+                    if is_server:
+                        prev = by_name.get(key)
+                        new = _opencode_entry(key, cfg, v1_flags[key])
+                        if prev is not None:
+                            new = new._replace(
+                                transport=new.transport or prev.transport,
+                                target=new.target or prev.target,
+                                auth_configured=new.auth_configured if new.auth_configured is not None else prev.auth_configured,
+                            )
+                        by_name[key] = new
+                    elif key in by_name:
+                        by_name[key] = by_name[key]._replace(enabled=v1_flags[key])
                 elif is_server:
-                    by_name[key] = v1_flags.get(key, by_name.get(key, True))
-        return [(name, on, False) for name, on in by_name.items()]
+                    prev = by_name.get(key)
+                    enabled = v1_flags.get(key, prev.enabled if prev is not None else True)
+                    new = _opencode_entry(key, cfg, enabled)
+                    if prev is not None:
+                        new = new._replace(
+                            transport=new.transport or prev.transport,
+                            target=new.target or prev.target,
+                            auth_configured=new.auth_configured if new.auth_configured is not None else prev.auth_configured,
+                        )
+                    by_name[key] = new
+        return list(by_name.values())
     if tool.program == "claude":
-        # Claude Code: one "name: command - status" line per server.
-        return [
-            (match.group(1), True, "failed" in line.rsplit(" - ", 1)[-1].lower())
-            for line in output.splitlines() if (match := re.match(r"(\S+): ", line))
-        ]
+        # Claude Code: one "name: command - status" entry per server (occasionally
+        # wrapped across continuation lines in narrow terminals).
+        records: list[tuple[str, str]] = []
+        for raw_line in output.splitlines():
+            clean = raw_line.replace("\r", "").strip()
+            if not clean:
+                continue
+            match = re.match(r"^(\S+): (.*)$", clean)
+            if match:
+                records.append((match.group(1), match.group(2)))
+            elif records and not re.match(r"^[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)+:\s+", clean):
+                prev_name, prev_body = records[-1]
+                records[-1] = (prev_name, f"{prev_body} {clean}")
+        result = []
+        for name, body in records:
+            target_part, sep, status_part = body.rpartition(" - ")
+            status = status_part.lower() if sep else ""
+            raw_target = target_part.strip() if sep else body.strip()
+            failed = "failed" in status or "✘" in status
+            needs_auth = "needs authentication" in status or "needs auth" in status
+            connected = (not failed and not needs_auth) and (
+                "connected" in status or "✔" in status or "✓" in status
+            )
+            low_target = raw_target.lower()
+            is_http = "(http)" in low_target or "(sse)" in low_target or low_target.startswith(("http://", "https://"))
+            clean_target = re.sub(r"\s*\((?:http|sse|stdio)\)\s*$", "", raw_target, flags=re.IGNORECASE).strip() or None
+            transport = "http" if is_http else ("stdio" if clean_target else None)
+            result.append(_ServerEntry(
+                name=name,
+                enabled=True,
+                failed=failed,
+                needs_auth=needs_auth,
+                connected=connected,
+                transport=transport,
+                target=clean_target,
+            ))
+        return result
     return None
 
 
 def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
     """What a tool's own server list says about UNITARES."""
+    import tempfile
+
     try:
-        # From this install's folder, which no tool trusts as a project, so
-        # Claude Code lists its servers without starting each one to check it.
-        done = subprocess.run(
-            [path, *tool.list_args], cwd=home, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=30,
-        )
+        # Run from an untrusted directory so Claude Code lists servers without
+        # starting project-local stdio servers. Never create `home` on read-only checks.
+        with contextlib.ExitStack() as stack:
+            cwd = home if home.is_dir() else Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="unitares-probe-")))
+            done = subprocess.run(
+                [path, *tool.list_args], cwd=cwd, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=30,
+            )
     except (OSError, subprocess.TimeoutExpired):
         return _Listing(None, False)
     servers = _servers(tool, done.stdout) if done.returncode == 0 else None
     if servers is None:
         return _Listing(None, False)
-    ours = [(name, on, failed) for name, on, failed in servers if _ours(name)]
-    plugin = any(
-        name.lower() == "unitares-governance" or name.lower().startswith("plugin:unitares-governance:")
-        for name, _, _ in servers
-    )
-    if any(on and not failed for _, on, failed in ours):
-        return _Listing("connected", plugin)
-    if any(on for _, on, _ in ours):
-        return _Listing("failing", plugin, next(name for name, on, _ in ours if on))
-    return _Listing("off", plugin, ours[0][0]) if ours else _Listing("missing", plugin)
+    ours = tuple(entry for entry in servers if _ours(entry.name))
+    enabled_ours = [entry for entry in ours if entry.enabled]
+    plugin = any(_is_plugin_entry(entry) for entry in ours)
+    if len(enabled_ours) > 1 and any(not entry.failed for entry in enabled_ours):
+        manual = [entry for entry in enabled_ours if not _is_plugin_entry(entry)]
+        dup_name = manual[0].name if manual else enabled_ours[0].name
+        return _Listing("duplicate", plugin, dup_name, ours)
+    if any(not entry.failed for entry in enabled_ours):
+        return _Listing("connected", plugin, entries=ours)
+    if enabled_ours:
+        return _Listing("failing", plugin, enabled_ours[0].name, ours)
+    return _Listing("off", plugin, ours[0].name, ours) if ours else _Listing("missing", plugin)
 
 
 def _agent_entry() -> list[str] | None:
@@ -1036,6 +1186,16 @@ def _add_command(tool: _Tool, path: str, entry: list[str], env: dict[str, str]) 
         # Antigravity reads its options only before the name.
         return [path, "mcp", "add", *[part for setting in settings for part in ("--env", setting)], "unitares", *entry]
     raise LocalInstallError(f"unsupported tool: {tool.program}")
+
+
+def _remove_command(tool: _Tool, path: str, name: str = "unitares") -> list[str] | None:
+    if tool.program == "claude":
+        return [path, "mcp", "remove", name, "-s", "user"]
+    if tool.program == "codex":
+        return [path, "mcp", "remove", name]
+    if tool.program == "agy":
+        return [path, "mcp", "remove", name]
+    return None
 
 
 def _shown(command: list[str], tool: _Tool) -> str:
@@ -1176,16 +1336,41 @@ def _welcome(
         plugin = any(listing.plugin for listing in listings)
         width = max(len(tool.name) for tool, _ in found)
         missing = []
+        dedupe_candidates: list[tuple[_Tool, str, list[str]]] = []
         for (tool, path), listing in zip(found, listings):
-            state = {
-                "connected": "set up", "off": "set up, but turned off in its settings",
-                "failing": "set up, but it did not connect when last checked",
-                "missing": "not set up", None: "could not check",
-            }[listing.state]
+            enabled_ours = [e for e in listing.entries if e.enabled]
+            if listing.state == "duplicate":
+                names = ", ".join(e.name for e in enabled_ours)
+                state = f"duplicate entries ({names}) — every tool shows twice"
+            else:
+                state = {
+                    "connected": "set up", "off": "set up, but turned off in its settings",
+                    "failing": "set up, but it did not connect when last checked",
+                    "missing": "not set up", None: "could not check",
+                }[listing.state]
             print(f"  {tool.name:<{width}}  {state}")
             if listing.state == "failing":
                 print(f"  {'':<{width}}  to see why: {tool.program} mcp get {listing.off}")
-            if listing.state in ("connected", "failing", "off"):
+            if listing.state == "duplicate":
+                plugin_entries = [e for e in enabled_ours if _is_plugin_entry(e)]
+                manual_entries = [e for e in enabled_ours if not _is_plugin_entry(e)]
+                plugin_healthy = any(
+                    not e.failed and not e.needs_auth and (tool.program != "claude" or e.connected)
+                    for e in plugin_entries
+                )
+                has_manual_unitares = any(e.name == "unitares" for e in manual_entries)
+                remove_cmd = _remove_command(tool, path, "unitares") if tool.program in ("claude", "codex") else None
+                if plugin_entries and not plugin_healthy:
+                    print(f"  {'':<{width}}  keep the working manual entry until the plugin entry is healthy")
+                elif plugin_entries and plugin_healthy and has_manual_unitares and remove_cmd is not None:
+                    print(
+                        f"  {'':<{width}}  the plugin's HTTP entry does not start UNITARES after a reboot; "
+                        "the manual entry does"
+                    )
+                    dedupe_candidates.append((tool, path, remove_cmd))
+                else:
+                    print(f"  {'':<{width}}  remove one entry in {tool.name}'s settings so tools do not appear twice")
+            if listing.state in ("connected", "duplicate", "failing", "off"):
                 already.append(tool.name)
             if listing.state == "off":
                 # Turned off on purpose, perhaps, so it is not changed here.
@@ -1193,6 +1378,40 @@ def _welcome(
                 print(f"  {'':<{width}}  {hint}")
             if listing.state in ("missing", None):
                 missing.append((tool, path, listing.state is None))
+        if dedupe_candidates:
+            if should_offer and _ask(
+                f"Remove the duplicate manual `unitares` entry from "
+                f"{_listed([tool.name for tool, _, _ in dedupe_candidates])}?"
+            ):
+                for tool, path, remove_cmd in dedupe_candidates:
+                    try:
+                        done = subprocess.run(
+                            remove_cmd, cwd=home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                        )
+                        failure = None if done.returncode == 0 else (
+                            (done.stderr.strip() or done.stdout.strip()).splitlines() or [f"exit {done.returncode}"]
+                        )[-1]
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        failure = str(exc)
+                    restore = _shown(_add_command(tool, path, entry, env), tool) if entry is not None else None
+                    if failure is not None:
+                        print(f"  {tool.name}: could not remove duplicate ({failure}). By hand: {_shown(remove_cmd, tool)}")
+                        continue
+                    recheck = _listing(path, tool, home)
+                    if recheck.state == "connected":
+                        print(f"  {tool.name}: removed duplicate manual entry. After a reboot, run `uvx unitares` to start the server.")
+                        if restore:
+                            print(f"  To restore it: {restore}")
+                    elif recheck.state == "duplicate":
+                        print(f"  {tool.name}: duplicate entry still present. By hand: {_shown(remove_cmd, tool)}")
+                    else:
+                        print(f"  {tool.name}: warning — UNITARES is no longer connected after removal.")
+                        if restore:
+                            print(f"  To restore it: {restore}")
+            else:
+                print("To remove duplicate entries by hand (after a reboot, run `uvx unitares` to start the server):")
+                for tool, _, remove_cmd in dedupe_candidates:
+                    print(f"  {_shown(remove_cmd, tool)}")
         if missing and entry is None:
             waiting_for_uv = True
             print("To set them up, install uv (https://docs.astral.sh/uv/) and run this again.")
@@ -1273,6 +1492,457 @@ def _installed_version() -> str:
     return load_version_from_file(PACKAGE_ROOT)
 
 
+# --- doctor (read-only structured diagnostics) --------------------------------
+
+_DOCTOR_SCHEMA = "unitares.doctor.v1"
+_HOOK_PYTHON = Path("/usr/bin/python3")
+
+
+def _read_json_readonly(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _inspect_settings_readonly(home: Path) -> tuple[dict[str, bool] | None, str | None]:
+    """Read settings.toml without creating `home` or writing defaults."""
+    path = settings_file(home)
+    if not path.is_file():
+        return None, None
+    try:
+        chosen = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"cannot read {path}: {exc}"
+    parsed: dict[str, bool] = {}
+    for name, value in chosen.items():
+        if name not in _SWITCHES:
+            return None, f"{path}: unknown setting {name!r}"
+        if not isinstance(value, bool):
+            return None, f"{path}: {name} must be true or false"
+        parsed[name] = value
+    return {name: parsed.get(name, switch.default) for name, switch in _SWITCHES.items()}, None
+
+
+def _extract_url_host_port(raw: str | None) -> tuple[str, int] | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return parsed.hostname.lower(), port or (443 if parsed.scheme == "https" else 80)
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host.lower() in ("localhost", "127.0.0.1", "::1")
+
+
+def _inspect_lease_plane() -> dict[str, Any]:
+    raw = os.environ.get("LEASE_PLANE_BASE_URL", "").strip()
+    if not raw:
+        return {"configured": False, "url": None, "status": "not_configured"}
+    parsed = _extract_url_host_port(raw)
+    if parsed is None:
+        return {"configured": True, "url": raw, "status": "invalid"}
+    url = raw.rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{url}/health", timeout=1.0) as reply:
+            ok = 200 <= getattr(reply, "status", 200) < 300
+    except (OSError, ValueError, http.client.HTTPException):
+        ok = False
+    return {"configured": True, "url": url, "status": "ok" if ok else "unreachable"}
+
+
+def _claude_entry_trusted(entry_name: str, allow_rules: list[Any]) -> bool:
+    low = entry_name.lower()
+    if low.startswith("plugin:unitares-governance:"):
+        server_part = low.split(":", 2)[2]
+        prefix = f"mcp__plugin_unitares-governance_{server_part}__"
+    else:
+        prefix = f"mcp__{low}__"
+    return any(isinstance(rule, str) and rule.lower().startswith(prefix) for rule in allow_rules)
+
+
+def _exact_governance_plugin_id(name: Any) -> bool:
+    return str(name).strip().lower().partition("@")[0] == "unitares-governance"
+
+
+def _inspect_client_report(
+    tool: _Tool,
+    path: str,
+    listing: _Listing,
+    *,
+    user_home: Path,
+    hook_python_ok: bool,
+    mcp_bearer_required: bool | None,
+    active_port: int | None,
+    server_url_env: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build one client's 5-layer doctor report (registration, reachability, auth, trust, enforcement)."""
+    enabled_ours = [e for e in listing.entries if e.enabled]
+    issues: list[str] = []
+    actions: list[str] = []
+
+    if listing.state is None:
+        registration = "unknown"
+    elif listing.state == "duplicate":
+        registration = "duplicate"
+    elif listing.state in ("connected", "failing"):
+        registration = "configured"
+    elif listing.state == "off":
+        registration = "disabled"
+    else:
+        registration = "missing"
+
+    if listing.state is None or not enabled_ours:
+        reachability = "unknown"
+    elif any(e.failed for e in enabled_ours):
+        reachability = "failing"
+    elif any(e.connected for e in enabled_ours):
+        reachability = "ok"
+    else:
+        reachability = "unknown"
+
+    if any(e.needs_auth for e in enabled_ours):
+        auth = "missing"
+    elif mcp_bearer_required is True:
+        if any(e.auth_configured is True for e in enabled_ours):
+            auth = "configured"
+        elif any(e.auth_configured is False for e in enabled_ours):
+            auth = "missing"
+        else:
+            auth = "unknown"
+    elif any(e.auth_configured is True for e in enabled_ours):
+        auth = "configured"
+    elif mcp_bearer_required is False and enabled_ours:
+        auth = "not_required"
+    else:
+        auth = "unknown"
+
+    trust = "unknown"
+    enforcement = "unknown"
+    hooks_installed = False
+
+    if tool.program == "claude":
+        settings = _read_json_readonly(user_home / ".claude" / "settings.json")
+        if isinstance(settings, dict):
+            perms = settings.get("permissions")
+            allow_rules = perms.get("allow") if isinstance(perms, dict) and isinstance(perms.get("allow"), list) else []
+            if enabled_ours:
+                trust = "trusted" if any(_claude_entry_trusted(e.name, allow_rules) for e in enabled_ours) else "untrusted"
+            enabled_plugins = settings.get("enabledPlugins")
+            hooks_installed = isinstance(enabled_plugins, dict) and any(
+                _exact_governance_plugin_id(k) and v is True for k, v in enabled_plugins.items()
+            )
+            if hooks_installed:
+                enforcement = "enforced" if hook_python_ok else "none"
+            elif enabled_ours:
+                enforcement = "none"
+            else:
+                enforcement = "none"
+        elif listing.plugin and enabled_ours:
+            hooks_installed = True
+            enforcement = "enforced" if hook_python_ok else "none"
+        elif registration == "missing":
+            enforcement = "none"
+    elif tool.program == "codex":
+        cfg_path = user_home / ".codex" / "config.toml"
+        try:
+            codex_cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else None
+        except (OSError, ValueError):
+            codex_cfg = None
+        plugins = codex_cfg.get("plugins") if isinstance(codex_cfg, dict) else None
+        hooks_installed = isinstance(plugins, dict) and any(
+            _exact_governance_plugin_id(k) and (not isinstance(v, dict) or v.get("enabled") is not False)
+            for k, v in plugins.items()
+        )
+        if hooks_installed:
+            # Codex hook execution requires interactive `/hooks` trust, which
+            # config.toml alone does not prove; report unknown honestly.
+            enforcement = "unknown" if hook_python_ok else "none"
+        elif registration in ("configured", "duplicate", "missing"):
+            enforcement = "none"
+    elif tool.program == "agy":
+        hooks_cfg = _read_json_readonly(user_home / ".gemini" / "config" / "hooks.json")
+        ug = hooks_cfg.get("unitares-governance") if isinstance(hooks_cfg, dict) else None
+        hooks_installed = isinstance(ug, dict) and all(
+            isinstance(ug.get(ev), list) and bool(ug[ev]) for ev in ("SessionStart", "PreToolUse", "Stop")
+        )
+        if hooks_installed:
+            enforcement = "enforced" if hook_python_ok else "none"
+        elif registration in ("configured", "duplicate", "missing"):
+            enforcement = "none"
+    elif tool.program == "opencode":
+        # OpenCode relies on AGENTS.md, permissions, and skills (no pre-write
+        # lease interception proof), so advertise it honestly as advisory.
+        enforcement = "advisory" if enabled_ours else "none"
+
+    if registration == "duplicate":
+        names = ", ".join(e.name for e in enabled_ours)
+        issues.append(f"{tool.name}: duplicate UNITARES entries ({names})")
+        plugin_entries = [e for e in enabled_ours if _is_plugin_entry(e)]
+        plugin_healthy = any(
+            not e.failed and not e.needs_auth and (tool.program != "claude" or e.connected)
+            for e in plugin_entries
+        )
+        if tool.program in ("claude", "codex") and plugin_healthy and any(e.name == "unitares" for e in enabled_ours):
+            actions.append(_REMOVE[tool.program])
+        elif plugin_entries and not plugin_healthy:
+            issues.append(f"{tool.name}: keep the working manual entry until the plugin entry is healthy")
+    elif registration == "disabled":
+        issues.append(f"{tool.name}: UNITARES entry {listing.off!r} is disabled")
+        hint = _TURN_ON.get(tool.program)
+        if hint:
+            actions.append(hint.format(name=listing.off))
+    elif registration == "unknown":
+        issues.append(f"{tool.name}: could not inspect MCP registrations")
+
+    if reachability == "failing":
+        failing_name = next((e.name for e in enabled_ours if e.failed), listing.off)
+        issues.append(f"{tool.name}: UNITARES entry {failing_name!r} failed its last connection check")
+        actions.append(f"{tool.program} mcp get {failing_name}")
+    if auth == "missing":
+        issues.append(f"{tool.name}: server requires authentication that the client entry does not carry")
+    if hooks_installed and not hook_python_ok:
+        issues.append(f"{tool.name}: plugin hooks require {_HOOK_PYTHON} on the reset PATH")
+
+    expected_hp = _extract_url_host_port(server_url_env) if server_url_env else (
+        ("127.0.0.1", active_port) if active_port is not None else None
+    )
+    if expected_hp is not None:
+        exp_host, exp_port = expected_hp
+        for entry in enabled_ours:
+            hp = _extract_url_host_port(entry.target)
+            if hp is None:
+                continue
+            if _is_loopback_host(exp_host) and _is_loopback_host(hp[0]) and hp[1] != exp_port:
+                issues.append(
+                    f"{tool.name}: entry {entry.name!r} targets port {hp[1]}, "
+                    f"but expected UNITARES endpoint is port {exp_port}"
+                )
+            elif not _is_loopback_host(exp_host) and _is_loopback_host(hp[0]):
+                issues.append(
+                    f"{tool.name}: entry {entry.name!r} targets loopback ({entry.target}), "
+                    f"but UNITARES_SERVER_URL points to remote host {exp_host}"
+                )
+
+    report = {
+        "host": tool.program,
+        "name": tool.name,
+        "cli": path,
+        "registration": registration,
+        "reachability": reachability,
+        "auth": auth,
+        "trust": trust,
+        "enforcement": enforcement,
+        "plugin_present": listing.plugin or hooks_installed,
+        "entries": [
+            {
+                "name": e.name,
+                "enabled": e.enabled,
+                "failed": e.failed,
+                "transport": e.transport,
+                "target": e.target,
+            }
+            for e in listing.entries
+        ],
+        "issues": issues,
+    }
+    return report, actions
+
+
+def doctor(
+    home: Path,
+    *,
+    user_home: Path | None = None,
+    run_probe: bool = True,
+) -> dict[str, Any]:
+    """Read-only diagnostics across server, deployment profile, prerequisites, and clients."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    resolved_user_home = user_home or Path.home()
+    port = running_port(home)
+    own = _own_port(home)
+    health = _health(port) if port is not None else None
+    running = port is not None and health is not None
+    mode = "stopped" if not running else ("local" if own == port else "external")
+
+    parsed_settings, settings_error = _inspect_settings_readonly(home)
+    auth_block = health.get("auth") if isinstance(health, dict) and isinstance(health.get("auth"), dict) else {}
+    mcp_bearer_required = auth_block.get("mcp_bearer_required") if isinstance(auth_block.get("mcp_bearer_required"), bool) else None
+    db_block = health.get("database") if isinstance(health, dict) and isinstance(health.get("database"), dict) else {}
+
+    server_info = {
+        "running": running,
+        "mode": mode,
+        "port": port,
+        "url": f"http://127.0.0.1:{port}" if running else None,
+        "dashboard": f"http://127.0.0.1:{port}/dashboard" if running else None,
+        "status": health.get("status") if isinstance(health, dict) else "stopped",
+        "version": (health.get("version") or health.get("server_version")) if isinstance(health, dict) else None,
+        "build_sha": health.get("build_sha") if isinstance(health, dict) else None,
+        "database": db_block.get("status", "unknown") if running else "stopped",
+        "mcp_bearer_required": mcp_bearer_required,
+        "home": str(home),
+        "settings_path": str(settings_file(home)),
+        "settings": parsed_settings,
+        "settings_error": settings_error,
+    }
+
+    issues: list[str] = []
+    next_actions: list[str] = []
+
+    if not running:
+        issues.append("UNITARES server is not running")
+        next_actions.append("uvx unitares")
+    elif server_info["status"] != "ok":
+        issues.append(f"UNITARES server status is {server_info['status']!r}")
+    if settings_error:
+        issues.append(settings_error)
+
+    lease_plane = _inspect_lease_plane()
+    if lease_plane["status"] in ("unreachable", "invalid"):
+        issues.append(f"LEASE_PLANE_BASE_URL ({lease_plane['url']}) is {lease_plane['status']}")
+
+    # Profile consistency: verify MCP endpoint env and lease plane agree.
+    server_url_env = os.environ.get("UNITARES_SERVER_URL", "").strip()
+    profile_issues: list[str] = []
+    if server_url_env:
+        srv_hp = _extract_url_host_port(server_url_env)
+        if srv_hp is None:
+            profile_issues.append(f"UNITARES_SERVER_URL ({server_url_env!r}) is not a valid HTTP(S) URL")
+        else:
+            if running and _is_loopback_host(srv_hp[0]) and srv_hp[1] != port:
+                profile_issues.append(
+                    f"UNITARES_SERVER_URL ({server_url_env}) points to port {srv_hp[1]}, "
+                    f"but local server is on port {port}"
+                )
+            if not _is_loopback_host(srv_hp[0]):
+                lp_hp = _extract_url_host_port(lease_plane["url"])
+                if not lease_plane["configured"] or (lp_hp is not None and _is_loopback_host(lp_hp[0])):
+                    profile_issues.append(
+                        f"UNITARES_SERVER_URL targets remote host {srv_hp[0]}, "
+                        "but LEASE_PLANE_BASE_URL is unset or loopback (hooks would silently fall back to localhost)"
+                    )
+    issues.extend(profile_issues)
+
+    entry = _agent_entry()
+    env = _entry_environment(home)
+    hook_python_ok = _HOOK_PYTHON.is_file() and os.access(_HOOK_PYTHON, os.X_OK)
+    prerequisites = {
+        "launcher": {"available": entry is not None, "command": entry},
+        "hook_python": {"available": hook_python_ok, "path": str(_HOOK_PYTHON)},
+    }
+
+    if not running:
+        probe: dict[str, Any] = {"status": "skipped", "reason": "server not running"}
+    elif not run_probe:
+        probe = {"status": "skipped", "reason": "disabled via --no-probe"}
+    elif entry is None:
+        probe = {"status": "skipped", "reason": "uvx/unitares not found on PATH"}
+    else:
+        problem = _entry_answers(entry, env)
+        cmd_str = " ".join([Path(entry[0]).name, *entry[1:]])
+        if problem is None:
+            probe = {"status": "ok", "command": cmd_str}
+        else:
+            probe = {"status": "failed", "command": cmd_str, "error": problem}
+            issues.append(f"MCP initialize probe `{cmd_str}` failed: {problem}")
+
+    found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
+    clients: list[dict[str, Any]] = []
+    if found:
+        with ThreadPoolExecutor(len(found)) as pool:
+            listings = list(pool.map(lambda item: _listing(item[1], item[0], home), found))
+        for (tool, path), listing in zip(found, listings):
+            client_report, client_actions = _inspect_client_report(
+                tool,
+                path,
+                listing,
+                user_home=resolved_user_home,
+                hook_python_ok=hook_python_ok,
+                mcp_bearer_required=mcp_bearer_required,
+                active_port=port if running else None,
+                server_url_env=server_url_env,
+            )
+            clients.append(client_report)
+            issues.extend(client_report["issues"])
+            for action in client_actions:
+                if action not in next_actions:
+                    next_actions.append(action)
+
+        if not any(c["registration"] in ("configured", "duplicate") for c in clients):
+            issues.append("no installed coding agent is connected to UNITARES")
+            if "uvx unitares connect" not in next_actions:
+                next_actions.append("uvx unitares connect")
+
+    return {
+        "schema": _DOCTOR_SCHEMA,
+        "ok": not issues,
+        "server": server_info,
+        "lease_plane": lease_plane,
+        "prerequisites": prerequisites,
+        "probe": probe,
+        "clients": clients,
+        "issues": issues,
+        "next_actions": next_actions,
+    }
+
+
+def _format_doctor(report: dict[str, Any]) -> str:
+    srv = report["server"]
+    lines: list[str] = []
+    if srv["running"]:
+        ver = f" v{srv['version']}" if srv.get("version") else ""
+        lines.append(f"Server:   running ({srv['mode']}{ver}, port {srv['port']}, status={srv['status']})")
+        lines.append(f"  Dashboard: {srv['dashboard']}")
+    else:
+        lines.append("Server:   not running")
+    lp = report["lease_plane"]
+    if lp["configured"]:
+        lines.append(f"Leases:   {lp['status']} ({lp['url']})")
+    probe = report["probe"]
+    if probe["status"] == "ok":
+        lines.append(f"Probe:    ok (`{probe['command']}` completed MCP initialize)")
+    elif probe["status"] == "failed":
+        lines.append(f"Probe:    FAILED (`{probe['command']}`: {probe['error']})")
+    else:
+        lines.append(f"Probe:    skipped ({probe['reason']})")
+    clients = report["clients"]
+    if not clients:
+        lines.append("Clients:  none of Claude Code, Codex, Antigravity or OpenCode found on PATH")
+    else:
+        lines.append("Clients:")
+        width = max(len(c["name"]) for c in clients)
+        for c in clients:
+            lines.append(
+                f"  {c['name']:<{width}}  reg={c['registration']}  reach={c['reachability']}  "
+                f"auth={c['auth']}  trust={c['trust']}  enforce={c['enforcement']}"
+            )
+    if report["issues"]:
+        lines.append("Issues:")
+        for issue in report["issues"]:
+            lines.append(f"  - {issue}")
+    if report["next_actions"]:
+        lines.append("Next:")
+        for action in report["next_actions"]:
+            lines.append(f"  {action}")
+    return "\n".join(lines)
+
+
+def _show_doctor(home: Path, *, as_json: bool = False, run_probe: bool = True) -> int:
+    report = doctor(home, run_probe=run_probe)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(_format_doctor(report))
+    return 0 if report["ok"] else 1
+
+
 def cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="unitares",
@@ -1282,23 +1952,30 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("status", "stop", "connect", "serve"),
-        metavar="{status,stop,connect}",
+        choices=("status", "stop", "connect", "doctor", "serve"),
+        metavar="{status,stop,connect,doctor}",
         help="status: show whether it is running and where your data and settings are. "
         "stop: stop the server and keep your data. "
-        "connect: start the server if needed, detect installed agents, and offer to connect any missing ones.",
+        "connect: start the server if needed, detect installed agents, and offer to connect any missing ones. "
+        "doctor: check server, profile consistency, and each installed agent (registration, reachability, auth, trust, enforcement).",
     )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="doctor: output diagnostics as JSON.")
+    parser.add_argument("--no-probe", action="store_true", help="doctor: skip the live MCP initialize probe.")
     parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
     args = parser.parse_args(argv)
     try:
         if fcntl is None:
             raise LocalInstallError("Windows is not supported yet; run it inside WSL, or use the Docker install")
+        if (args.as_json or args.no_probe) and args.command != "doctor":
+            raise LocalInstallError("--json and --no-probe are only supported with `unitares doctor`")
         if args.command == "serve":
             return serve()
         if args.command == "status":
             return _show_status(server_home())
         if args.command == "stop":
             return _stop(server_home())
+        if args.command == "doctor":
+            return _show_doctor(server_home(), as_json=args.as_json, run_probe=not args.no_probe)
         if args.command == "connect":
             interactive = sys.stdin.isatty()
             port = ensure_running(announce=interactive)

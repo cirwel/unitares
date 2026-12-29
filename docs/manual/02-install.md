@@ -25,7 +25,8 @@ entry; otherwise they start a second server with its own data.
 | In a terminal | |
 |---|---|
 | `uvx unitares` | start it, print the dashboard address, offer to connect Claude Code, Codex, Antigravity and OpenCode, and check that an agent's command reaches it |
-| `uvx unitares connect` | start it if needed, detect installed coding agents, and offer to connect any missing ones |
+| `uvx unitares connect` | start it if needed, detect installed coding agents, offer to connect missing ones, and flag duplicate plugin + manual entries |
+| `uvx unitares doctor` | read-only check of server health, profile consistency, live MCP handshake, and each installed agent (`--json`, `--no-probe`) |
 | `uvx unitares status` | show the dashboard, your data and your settings file |
 | `uvx unitares stop` | stop it and keep your data |
 

@@ -860,9 +860,10 @@ def test_help_lists_the_commands_a_user_can_type(capsys):
 
     assert exit_info.value.code == 0
     text = capsys.readouterr().out
-    assert "{status,stop,connect}" in text
+    assert "{status,stop,connect,doctor}" in text
     assert "stop the server and keep your data" in " ".join(text.split())
     assert "detect installed agents" in " ".join(text.split())
+    assert "registration, reachability, auth, trust, enforcement" in " ".join(text.split())
     assert "serve" not in text.replace(",", " ").replace("{", " ").replace("}", " ").split()
 
 
@@ -1564,3 +1565,169 @@ def test_connect_non_tty_and_unhealthy_status_never_consume_first_welcome(tmp_pa
     out = capsys.readouterr().out
     assert "To set up by hand:" in out
     assert "opencode mcp add --global unitares --" in out
+
+
+def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_plugin_healthy(
+    tmp_path, monkeypatch, capsys
+):
+    # Healthy plugin + manual `unitares` -> detects duplicate, explains startup
+    # ownership, removes manual entry on consent, re-checks, and prints restore cmd.
+    state = tmp_path / "removed"
+    calls = tmp_path / "calls"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "uvx").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "uvx").chmod(0o755)
+    (bin_dir / "claude").write_text(
+        f'#!/bin/sh\necho "claude $*" >> "{calls}"\n'
+        'if [ "$2" = remove ]; then\n'
+        f'  : > "{state}"\n'
+        '  exit 0\n'
+        'fi\n'
+        f'if [ -f "{state}" ]; then\n'
+        '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        'else\n'
+        '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        '  printf "unitares: uvx unitares - - Not checked\\n"\n'
+        'fi\n'
+    )
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
+    asked = _answers(monkeypatch, True)
+
+    local_install._welcome(_home(tmp_path), 8767, offer_missing=True, interactive=True, record_welcome=False)
+
+    out = capsys.readouterr().out
+    assert asked == ["Remove the duplicate manual `unitares` entry from Claude Code?"]
+    assert "duplicate entries (plugin:unitares-governance:unitares, unitares)" in out
+    assert "does not start UNITARES after a reboot" in out
+    assert "removed duplicate manual entry" in out
+    assert "To restore it: claude mcp add unitares --scope user" in out
+    assert f"-- {bin_dir / 'uvx'} unitares" in out
+    assert any("claude mcp remove unitares -s user" in line for line in _calls(calls))
+
+    # Unchecked Claude plugin + working manual entry also MUST NOT offer removal.
+    unchecked_dir = tmp_path / "unchecked_plugin"
+    unchecked_dir.mkdir()
+    unchecked_calls = _fake_tools(unchecked_dir, monkeypatch, {
+        "claude": (
+            "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - - Not checked\n"
+            "unitares: uvx unitares - ✔ Connected\n"
+        ),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(unchecked_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    assert "keep the working manual entry until the plugin entry is healthy" in capsys.readouterr().out
+    assert not any("remove" in line for line in _calls(unchecked_calls))
+
+    # Failing plugin + working manual `unitares` -> MUST NOT offer removal.
+    bad_dir = tmp_path / "bad_plugin"
+    bad_dir.mkdir()
+    bad_calls = _fake_tools(bad_dir, monkeypatch, {
+        "claude": (
+            "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✘ Failed to connect\n"
+            "unitares: uvx unitares - ✔ Connected\n"
+        ),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(bad_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    bad_out = capsys.readouterr().out
+    assert "keep the working manual entry until the plugin entry is healthy" in bad_out
+    assert not any("remove" in line for line in _calls(bad_calls))
+
+
+def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
+    tmp_path, monkeypatch, capsys, answering_server
+):
+    port = answering_server({
+        "status": "ok",
+        "version": "5.2.0",
+        "build_sha": "abc123",
+        "database": {"status": "connected"},
+        "auth": {"enabled": True, "mcp_bearer_required": False},
+        "onboarding": {"harness": "agent_only"},
+        "transports": {"streamable_http": "/mcp"},
+    })
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+    monkeypatch.delenv("LEASE_PLANE_BASE_URL", raising=False)
+
+    # Set up realistic user home with Claude (trusted + plugin), Codex (plugin -> enforcement unknown),
+    # Antigravity (hooks -> enforced), and OpenCode (always advisory, never enforced).
+    user_home = tmp_path / "user"
+    (user_home / ".claude").mkdir(parents=True)
+    (user_home / ".claude" / "settings.json").write_text(json.dumps({
+        "enabledPlugins": {"unitares-governance@unitares-governance": True},
+        "permissions": {"allow": ["mcp__plugin_unitares-governance_unitares__*"]},
+    }))
+    (user_home / ".codex").mkdir(parents=True)
+    (user_home / ".codex" / "config.toml").write_text('[plugins."unitares-governance@unitares-governance"]\nenabled = true\n')
+    (user_home / ".gemini" / "config").mkdir(parents=True)
+    (user_home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({
+        "unitares-governance": {
+            "SessionStart": [{"command": "hook"}],
+            "PreToolUse": [{"command": "hook"}],
+            "Stop": [{"command": "hook"}],
+        }
+    }))
+
+    _fake_tools(tmp_path, monkeypatch, {
+        "claude": f"plugin:unitares-governance:unitares: http://localhost:{port}/mcp/ (HTTP) - ✔\nConnected\n",
+        "codex": json.dumps([{
+            "name": "unitares-governance",
+            "enabled": True,
+            "transport": {"type": "streamable_http", "url": f"http://localhost:{port}/mcp/"},
+            "auth_status": "unknown",
+        }]),
+        "agy": f"NAME      TYPE  STATUS   COMMAND/URL\nunitares  http  enabled  http://localhost:{port}/mcp/\n",
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": f"http://localhost:{port}/mcp/"}}},
+            }},
+        ]),
+    })
+    fake_py = tmp_path / "python3"
+    fake_py.write_text("#!/bin/sh\nexit 0\n")
+    fake_py.chmod(0o755)
+    monkeypatch.setattr(local_install, "_HOOK_PYTHON", fake_py)
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
+
+    # Non-existent server home must NOT be created by doctor (read-only guarantee).
+    missing_home = tmp_path / "nonexistent-server-home"
+    report = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+    assert not missing_home.exists()
+    assert report["schema"] == "unitares.doctor.v1"
+    assert report["ok"] is True
+    assert report["probe"]["status"] == "ok"
+    by_host = {c["host"]: c for c in report["clients"]}
+    assert by_host["claude"]["registration"] == "configured"
+    assert by_host["claude"]["reachability"] == "ok"
+    assert by_host["claude"]["auth"] == "not_required"
+    assert by_host["claude"]["trust"] == "trusted"
+    assert by_host["claude"]["enforcement"] == "enforced"
+    assert by_host["codex"]["reachability"] == "unknown"
+    assert by_host["codex"]["trust"] == "unknown"
+    assert by_host["codex"]["enforcement"] == "unknown"  # Codex /hooks trust is not readable from config.toml.
+    assert by_host["agy"]["enforcement"] == "enforced"
+    assert by_host["opencode"]["enforcement"] == "advisory"
+
+    # Profile mismatch: remote UNITARES_SERVER_URL with unset LEASE_PLANE_BASE_URL
+    # and loopback client entries MUST be flagged (no silent localhost fallback).
+    monkeypatch.setenv("UNITARES_SERVER_URL", "https://gov.example.invalid")
+    bad_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+    assert bad_report["ok"] is False
+    assert bad_report["probe"]["status"] == "skipped"
+    assert any("LEASE_PLANE_BASE_URL is unset or loopback" in i for i in bad_report["issues"])
+    assert any("targets loopback" in i for i in bad_report["issues"])
+
+    # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
+    monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+    monkeypatch.setattr(local_install, "server_home", lambda: missing_home)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
+    assert local_install.cli_main(["doctor", "--json", "--no-probe"]) == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["schema"] == "unitares.doctor.v1"
+    assert cli_payload["probe"]["status"] == "skipped"
+    assert local_install.cli_main(["status", "--json"]) == 1
+    assert "only supported with `unitares doctor`" in capsys.readouterr().err
