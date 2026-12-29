@@ -17,7 +17,7 @@ to the successful response of ANY tool:
     "identity_warnings": [
       {
         "code": "continuity_token_invalid",
-        "resolved_via": "<the proof that won>",
+        "resolved_via": "<session source, or unbound>",
         "message": "..."
       }
     ]
@@ -49,6 +49,7 @@ async def apply_identity_warnings(name: str, arguments: Dict[str, Any], ctx, res
     try:
         from ..context import (
             get_continuity_token_invalid,
+            get_context_resolved_agent_id,
             get_session_resolution_source,
         )
         from ..identity_bootstrap import identity_refusal_status
@@ -61,9 +62,9 @@ async def apply_identity_warnings(name: str, arguments: Dict[str, Any], ctx, res
         payload = json.loads(result[0].text)
         if not isinstance(payload, dict):
             return result
-        if payload.get("success") is False or "error" in payload:
+        if payload.get("success") is False or "error" in payload or payload.get("refused") is True:
             return result  # failure/refusal responses explain themselves
-        # #2134: that guard says "refusal" but only catches error-SHAPED ones. A
+        # Older responses can omit refused. A
         # #425 typed identity refusal carries `success: true` with no `error`
         # key, so it reached this step and got a warning appended saying "the
         # call succeeded via '<fallback>' instead" — stapled onto a payload
@@ -73,16 +74,18 @@ async def apply_identity_warnings(name: str, arguments: Dict[str, Any], ctx, res
         if identity_refusal_status(payload) is not None:
             return result
 
-        resolved_via = get_session_resolution_source() or "unknown"
+        # A derived session key (e.g. an OAuth client id) does not mean
+        # an identity resolved. A lifecycle handler may bind after dispatch.
+        bound = bool(getattr(ctx, "bound_agent_id", None) or get_context_resolved_agent_id())
+        state = "This call has a bound identity." if bound else "This call remained unbound."
         warning = {
             "code": "continuity_token_invalid",
-            "resolved_via": resolved_via,
+            "resolved_via": (get_session_resolution_source() or "unknown") if bound else "unbound",
+            "bound": bound,
             "message": (
-                "The continuity_token presented with this call failed "
-                "verification (malformed, expired, or signed with a rotated "
-                f"secret); the call succeeded via '{resolved_via}' instead. "
-                "That fallback proof can rotate without notice — refresh your "
-                "token via identity() or re-onboard before relying on it."
+                f"The continuity_token failed verification. {state} Omit the invalid token. "
+                "For writes, use this process's saved client_session_id. "
+                "If it is missing, stop and check the original session before retrying."
             ),
         }
         existing = payload.get("identity_warnings")

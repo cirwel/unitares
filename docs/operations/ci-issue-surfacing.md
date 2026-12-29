@@ -4,9 +4,8 @@ An experiment in wiring UNITARES's "issue surfacing" instinct into GitHub CI:
 run deterministic collectors on a PR / on demand, and turn each *new* finding
 into a deduped GitHub issue.
 
-This is the CI-side counterpart to the in-server surfacing agents
-(a deployment's Watcher and Vigil residents). Those need a live governance server and an
-LLM detector; a stock GitHub runner has neither. So the CI bridge uses
+This is the CI-side counterpart to in-server diagnostic checks. Those need a
+live governance server; a stock GitHub runner has none. So the CI bridge uses
 collectors that run on a vanilla `ubuntu-latest` with no Postgres, no Ollama,
 and no secrets beyond `GITHUB_TOKEN`.
 
@@ -31,10 +30,6 @@ producer that reads those issues into the governance record.
   checks. Meaningful only on a host that *has* the governance stack; on a bare
   runner it would surface "no Postgres" noise, so it is **not** a default.
   Enable it (`--collectors ruff doctor`) on a job that provisions Postgres.
-- **`watcher`** (opt-in, LLM) — defers to a deployment's own Watcher, loaded
-  from the agent script named in `UNITARES_WATCHER_AGENT`; this repository
-  ships none. Skips cleanly when that is unset or `WATCHER_OLLAMA_URL` does not
-  answer (the normal CI case). Off unless `--enable-watcher` is passed.
 
 ## Dedup contract
 
@@ -95,9 +90,9 @@ and the hidden `<!-- finding-fingerprint: X -->` marker.
 
 Before this producer, nothing carried a finding into the record at all. The CI
 side files GitHub issues, `scripts/ci/surface_findings.py` emits the findings
-JSON the workflow files them from, and the in-server surfacing agents
-(a deployment's Watcher and Vigil residents) read governance anomalies rather than GitHub
-issues. A finding could therefore sit fully visible on the issue board and be
+JSON the workflow files them from, and in-server diagnostic checks read
+governance anomalies rather than GitHub issues. A finding could therefore sit
+fully visible on the issue board and be
 entirely absent from the record a later agent searches. The previous section
 names the deduped `ci-finding` issues as the hand-off point a fix loop would
 consume; this producer consumes that same hand-off point for the record rather

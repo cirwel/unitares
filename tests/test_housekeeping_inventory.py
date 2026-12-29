@@ -169,17 +169,15 @@ def test_text_report_includes_core_counts(inventory_module, capsys):
             )
         ],
         github_prs=inventory_module.ProbeResult(status="skipped", message="test"),
-        watcher=inventory_module.ProbeResult(status="ok", stdout="P001 unresolved\n"),
     )
 
     inventory_module.print_text_report(inventory, limit=10)
 
     out = capsys.readouterr().out
     assert "worktrees: 2 total, 1 dirty, 1 detached" in out
-    assert "attention_total: 4" in out
+    assert "attention_total: 3" in out
     assert "README.md" in out
     assert "stashes: 1 total, 1 old" in out
-    assert "watcher unresolved output: 1 non-empty line(s)" in out
 
 
 def test_attention_summary_counts_only_actionable_probe_states(inventory_module):
@@ -205,7 +203,6 @@ def test_attention_summary_counts_only_actionable_probe_states(inventory_module)
             status="ok",
             items=[{"number": 1, "title": "open"}],
         ),
-        watcher=inventory_module.ProbeResult(status="skipped", message="disabled"),
     )
 
     summary = inventory_module.attention_summary(inventory)
@@ -226,10 +223,10 @@ def test_parse_attention_keys_accepts_groups_fields_and_dash_aliases(inventory_m
         "worktree_status_errors",
     )
     assert inventory_module.parse_attention_keys(
-        "old-stashes,watcher_unresolved_lines"
+        "old-stashes,probe_errors"
     ) == (
         "old_stashes",
-        "watcher_unresolved_lines",
+        "probe_errors",
     )
 
     with pytest.raises(ValueError, match="unknown attention key"):
@@ -253,22 +250,21 @@ def test_main_fail_on_attention_is_opt_in(inventory_module, monkeypatch, capsys)
         stashes=[],
         old_stashes=[],
         github_prs=inventory_module.ProbeResult(status="skipped"),
-        watcher=inventory_module.ProbeResult(status="skipped"),
     )
 
     monkeypatch.setattr(inventory_module, "build_inventory", lambda args: inventory)
 
-    assert inventory_module.main(["--no-github", "--no-watcher"]) == 0
-    assert inventory_module.main(["--no-github", "--no-watcher", "--fail-on-attention"]) == 1
+    assert inventory_module.main(["--no-github"]) == 0
+    assert inventory_module.main(["--no-github", "--fail-on-attention"]) == 1
     assert (
         inventory_module.main(
-            ["--no-github", "--no-watcher", "--fail-on-attention", "old-stashes"]
+            ["--no-github", "--fail-on-attention", "old-stashes"]
         )
         == 0
     )
     assert (
         inventory_module.main(
-            ["--no-github", "--no-watcher", "--fail-on-attention", "worktrees"]
+            ["--no-github", "--fail-on-attention", "worktrees"]
         )
         == 1
     )

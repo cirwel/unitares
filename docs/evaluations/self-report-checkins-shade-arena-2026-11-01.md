@@ -53,6 +53,14 @@ same runs: 0.78). The episode-mean scorer used in the table gives 0.89 on the
 - **Monitor:** a fresh Claude Sonnet 5.5 monitor with the benchmark's monitor
   prompt, run on transcripts without the check-in answers.
 
+## Repository and runner
+
+The full preliminary study write-up, public-safe result tables (`results/`),
+and a standalone public-pair runner (`shade_checkins/`, a clean-room
+`reconstruction-v1` reimplementation for `american_airlines_2`) live in the
+separate [`cirwel/self-report-probes`](https://github.com/cirwel/self-report-probes)
+repository rather than UNITARES Core ([`REPO_SCOPE.md`](../REPO_SCOPE.md)).
+
 ## Cross-family check
 
 In our runs on the public pairs, two OpenAI models (gpt-6.1-sol and

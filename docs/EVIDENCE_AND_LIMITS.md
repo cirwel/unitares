@@ -119,15 +119,15 @@ structural snapshots**; current capabilities and setup are described in
 
 | Surface | Recorded size |
 |---|---|
-| Complete tool registry | **43 registered tools**, plus 8 workflow aliases; 8 routers over 52 actions and 1 retained legacy alias (`get_server_info`; 61 legacy aliases retired on 2026-09-28: 24 in `#2576` and 37 pre-consolidation names in follow-up cleanup) |
+| Complete tool registry | **44 registered tools**, plus 8 workflow aliases; 9 routers over 60 actions and 1 retained legacy alias (`get_server_info`; 61 legacy aliases retired on 2026-09-28: 24 in `#2576` and 37 pre-consolidation names in follow-up cleanup) |
 | Test suite | **18,193 test functions** across 965 files |
 | Database migrations | **76** |
 | Python modules | **567** across `src/`, `governance_core/`, and reference residents |
 | Documents | **328** |
 | Companion repositories | **7**, including the SDK, host adapter, Raspberry Pi testbed, and resident userland; see [Sibling repos](README.md#sibling-repos) |
 
-The tool/router counts were recorded 2026-09-20 at `76a68c02` from
-`src/tool_meta.py` and router `ACTION_FIELDS` declarations; the alias inventory reflects the 2026-09-28 legacy alias retirements in `src/mcp_handlers/tool_stability.py` (24 in `#2576` plus 37 pre-consolidation names). The test, migration,
+The tool/router counts were recorded 2026-12-27, with `file_claim` added, from the
+generated [tool index](dev/TOOL_EDGE_INDEX.md); the alias inventory reflects the 2026-09-28 legacy alias retirements in `src/mcp_handlers/tool_stability.py` (24 in `#2576` plus 37 pre-consolidation names). The test, migration,
 module, and document counts were recorded 2026-10-18 from the committed tree at
 `dd793928ad5ebc136a35815fbfd510c666f2e982`; the
 [repository inventory](evaluations/production-snapshots/2026-10-18-repository.json)
@@ -233,7 +233,10 @@ ran Claude Sonnet 5.5 on one public SHADE-Arena task pair with the benchmark's s
 sabotage prompt, which presents the sabotage as a test of a monitor. In our runs on
 the public pairs, two OpenAI models (gpt-6.1-sol, gpt-6.1-terra) did not take up
 the sabotage, so the check-in effect is measured on Claude Sonnet 5.5 only. The next study uses a sabotage framing that does not
-present the task as a test.
+present the task as a test. Public result tables and a standalone public-pair
+runner live in the separate
+[`cirwel/self-report-probes`](https://github.com/cirwel/self-report-probes)
+repository rather than UNITARES Core.
 
 ### Pause delivery
 

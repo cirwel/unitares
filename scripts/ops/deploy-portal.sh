@@ -41,7 +41,7 @@ deploy_lib_nudge_lease_plane "$TAG" "deploy-portal.sh" "$DEPLOY"
 roll_back() {
   echo "[deploy] FAILED — $1" >&2
   echo "[deploy] Rolling the worktree back to ${PREV:0:8} and restarting." >&2
-  git -C "$DEPLOY" reset --hard "$PREV"
+  deploy_lib_reset_worktree_hard "$TAG" "$DEPLOY" "$PREV" || exit 1
   # PREV may predate the hub; then there is nothing of it to rebuild.
   if [ -x "$DEPLOY/elixir/portal/scripts/build-assets.sh" ]; then
     ( cd "$DEPLOY/elixir/portal" && export MIX_ENV=prod && mix compile && scripts/build-assets.sh --strict ) || \

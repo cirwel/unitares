@@ -478,7 +478,7 @@ binding and a non-`approve`/`guide` action still veto in both postures
 |---|---|---|
 | `confidence (reported forecast)` | What probability did the caller state for a result that can later be graded? Supplying `confidence` can mint a `prediction_id`; retain it for `record_result`. | `docs/guides/AGENT_SESSION_WALKTHROUGH.md`; `src/mcp_handlers/updates/post_update_helpers.py::_self_report_record` |
 | `confidence (effective)` | What value reached the update after identity-assurance dampening? It can differ from `confidence_reported`. | `src/mcp_handlers/updates/post_update_helpers.py::_self_report_record` |
-| `confidence (derived fallback)` | What internal estimate is used when the caller omits confidence? Its legacy coherence dependency is disclosed in `confidence_reliability`; it does not become an agent-reported forecast or mint a tactical prediction. | `src/confidence.py`; `docs/EISV_COMPUTATION.md` |
+| `confidence (derived fallback)` | What internal estimate does the estimator use on every check-in, whether or not the caller states a confidence? Its legacy coherence dependency is disclosed in `confidence_reliability`; it does not become an agent-reported forecast or mint a tactical prediction. | `src/confidence.py`; `docs/EISV_COMPUTATION.md` |
 | `confidence (behavioral / baseline)` | Is there enough history to use behavioral assessment or self-relative deviation? This is estimator maturity, not a probability the work will succeed. | `src/behavioral_state.py`; `docs/EISV_COMPUTATION.md` |
 
 Omit forecast confidence when there is no forecast to score. An assurance tier,

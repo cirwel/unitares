@@ -27,7 +27,7 @@ If you are not using commands directly, the equivalent raw tool flow is:
 3. `sync_state()` only at a meaningful milestone when you also hold a judgment the substrate cannot infer
 4. Same live owner / proof-owned rebind only: `identity(agent_uuid=..., continuity_token=..., resume=true)`
 5. `check_working_state()` for read-only state checks
-6. `health_check()` only if the system itself may be part of the problem
+6. `health_check(client_session_id=<your client_session_id>)` for suspected system problems. Unbound calls omit component checks and `operator_summary`.
 
 Canonical/raw equivalents are `onboard(...)`, `process_agent_update(...)`, and
 `get_governance_metrics(...)`. Friendly alias calls return the agent-experience
@@ -41,7 +41,6 @@ also carries it under `raw_governance`.
 - Codex uses slash commands and explicit tool calls; its lifecycle hooks are synchronous and do not imply a continuously running agent
 - the plugin's Stop hook may record a `substrate_interpretation` row after a turn; that is the substrate's reading, not an agent check-in, so do not echo it
 - agent-authored check-ins are yours to make, and require both a meaningful milestone and a judgment the substrate cannot infer
-- Watcher findings are manual unless you invoke the watcher CLI yourself
 - `.unitares/session.json` is local workspace state; use its `uuid` as a lineage candidate, not a resume credential
 
 ## Continuity Model
@@ -60,7 +59,7 @@ Codex-specific:
 the observed resolution source. It assists the client; the server remains the
 source of truth. Do not treat every edit or tool call as a governance event.
 
-The machine-facing rules, Watcher commands, surface-claim procedure, tests, and
+The machine-facing rules, surface-claim procedure, tests, and
 delivery checks live in [`AGENTS.md`](../../AGENTS.md). Repository delivery uses a
 draft PR, then the merge queue once the owning agent labels it
 `approved-to-merge` (a `governance-sensitive` PR first needs `review` passing with two model families);

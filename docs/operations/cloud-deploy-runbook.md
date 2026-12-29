@@ -48,8 +48,8 @@ compared with full-text search alone:
 
 | Tier | Compose files | Minimum spec | Why |
 |---|---|---|---|
-| **Base FTS** | `docker-compose.yml` + `docker-compose.cloud.yml` | **4 GB RAM / 40 GB SSD** | Comfortable for PostgreSQL 18 + AGE, Redis, BEAM lease plane, Python server, and rolling local backup staging. |
-| **Full Hybrid (`bge-m3`)** | Base + `docker-compose.full.yml` | **8 GB RAM / 80 GB NVMe** | `governance-mcp` holds ~1.7–2.2 GB RSS with `bge-m3` loaded, `/app/data/hf` caches ~4.3 GB of weights, and long-lived Postgres/AGE clusters plus 14-archive backup retention (`KEEP_COUNT=14`, two weeks on a daily schedule) routinely exceed 20–35 GB. |
+| **Base (pure-NumPy MiniLM)** | `docker-compose.yml` + `docker-compose.cloud.yml` | **4 GB RAM / 40 GB SSD** | Comfortable for PostgreSQL 18 (`pgcrypto`, `pg_trgm`; optional `pgvector`), Redis, BEAM lease plane, Python server with pure-NumPy MiniLM semantic search, and rolling local backup staging. |
+| **Full Hybrid (`bge-m3`)** | Base + `docker-compose.full.yml` | **8 GB RAM / 80 GB NVMe** | `governance-mcp` holds ~1.7–2.2 GB RSS with `bge-m3` loaded, `/app/data/hf` caches ~4.3 GB of weights, and long-lived Postgres clusters plus 14-archive backup retention (`KEEP_COUNT=14`, two weeks on a daily schedule) routinely exceed 20–35 GB. |
 
 - **Plain Linux VPS (recommended default).** Plain Docker Engine on Ubuntu/Debian
   is the least surprising environment for these Compose files. Pick a region near
@@ -60,10 +60,11 @@ compared with full-text search alone:
   an optional local Ollama model. Treat them as opportunistic: capacity is
   scarce in popular regions and every image in the stack must be `arm64`
   (the published release images ship `linux/amd64` and `linux/arm64`).
-- **Container PaaS (Fly.io, Railway, Render) works but is fiddlier.** No
-  managed Postgres product supports Apache AGE, so Postgres must run as an
-  ordinary container from `db/postgres/Dockerfile.age-vector` with a persistent
-  volume — at which point a plain VPS is simpler and usually cheaper.
+- **Container PaaS (Fly.io, Railway, Render) or managed PostgreSQL.** Now that
+  Apache AGE is retired, any standard PostgreSQL 17/18 instance with `pgcrypto`
+  and `pg_trgm` works (with optional `pgvector` for `bge-m3`/HNSW); a plain VPS
+  running the Compose stack remains the simplest default when you want Redis,
+  the BEAM lease plane, and Postgres colocated on one loopback bridge.
 
 ## Deploy
 

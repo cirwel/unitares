@@ -78,7 +78,7 @@ SEEDED = (OLD_STRONG, MID, NEW_WEAK, NEWEST_UNRELATED)
 
 
 @pytest_asyncio.fixture
-async def seeded_db(live_postgres_backend):
+async def seeded_db(live_postgres_backend, no_live_embeddings):
     for node in SEEDED:
         await live_postgres_backend.kg_add_discovery(node)
     return live_postgres_backend

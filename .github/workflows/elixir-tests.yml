@@ -42,6 +42,8 @@ name: Elixir Tests
 #   dialectic_live suite reads), docker-compose.yml, docker-compose.admin.yml,
 #   Dockerfile, .dockerignore, .github/workflows/elixir-tests.yml,
 #   scripts/ci/elixir_paths_changed.py, scripts/ci/elixir_gate.py,
+#   scripts/ops/deploy-lease-plane.sh, scripts/dev/test-deploy-lease-plane.sh,
+#   scripts/dev/plistbuddy-fixture.py (lease deployment preflight),
 #   src/mcp_handlers/support/claude_cli_client.py,
 #   src/mcp_handlers/support/codex_app_server_client.py,
 #   src/mcp_handlers/support/antigravity_cli_client.py,
@@ -434,6 +436,11 @@ jobs:
     - name: Install dependencies
       working-directory: elixir/lease_plane
       run: mix deps.get
+
+    - name: Exercise the lease deployment checks with the real Elixir parser
+      run: |
+        command -v elixir
+        bash scripts/dev/test-deploy-lease-plane.sh
 
     - name: Run tests (real governance DB)
       working-directory: elixir/lease_plane

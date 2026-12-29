@@ -39,9 +39,10 @@ readout, not the product.
 `social-preview.png` (1280×640) is the card GitHub shows when the repo is linked
 on X, LinkedIn, Slack, or Discord. **It is a repository setting, not part of the
 README**: Settings → General → Social preview → Edit → Upload an image. It
-carries the mark, the README's current tagline, the repo URL, the DOI, and the
-start date. It carries no counts, because a count on a card is wrong the day
-after it is rendered.
+carries the mark, the README's current tagline, the plain-language summary, the
+repo URL, the one-command install (`uvx unitares`), and the site URL. It
+carries no counts, because a count on a card is wrong the day after it is
+rendered.
 
 Regenerate after a copy or palette change, from `scripts/dev/brand/`:
 
