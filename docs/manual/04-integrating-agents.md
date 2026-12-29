@@ -119,8 +119,12 @@ routine replies (`raw_governance_hint` points to how to read more):
   with `response_shape="full"`). Repeating an identical `record_result` with
   the same `prediction_id`, identity, and `response_mode="full"` returns the
   stored record (`idempotent_replay: true`); changing the outcome returns
-  `PREDICTION_REUSE_CONFLICT`. Non-strong or caller-unproven bindings include
-  `written_as` so the caller sees which identity owns the write.
+  `PREDICTION_REUSE_CONFLICT`. Finding writes carry `agent_uuid` and add
+  `written_as` whenever the binding is not strong and caller-proven;
+  `record_result` carries `agent_uuid` (and `written_as` unless strong and
+  caller-proven) only when its binding was not server-inferred (for example,
+  when `client_session_id` was passed), because `outcome_event` signs nothing
+  for a server-inferred binding.
 - **Shared memory (`search_shared_memory`):** Returns a lean digest by default
   (pass both `response_mode="full"` and `include_details=true` to expand all
   rows, or read one entry with `knowledge(action="details", discovery_id=...)`).
