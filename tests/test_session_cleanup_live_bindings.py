@@ -88,8 +88,8 @@ async def test_live_binding_survives_its_expired_pg_row(wire, fake_redis):
 
     assert await fake_redis.exists("session:agent-live-0001") == 1
     assert (pg_deleted, redis_deleted, kept) == (1, 0, 1)
-    # The PG side is unchanged: the expired row is still deleted.
-    assert conn.executed == ["DELETE FROM core.sessions WHERE expires_at <= now()"]
+    # The PG side is unchanged: the expired core.sessions row is still deleted first.
+    assert conn.executed[0] == "DELETE FROM core.sessions WHERE expires_at <= now()"
 
 
 @pytest.mark.asyncio
@@ -155,3 +155,48 @@ async def test_pg_failure_touches_no_redis_key(wire, fake_redis, monkeypatch):
 
     assert await background_tasks._session_cleanup_pass() == (0, 0, 0)
     assert await fake_redis.exists("session:agent-orphan-03") == 1
+
+
+@pytest.mark.asyncio
+async def test_cleanup_pass_reaps_all_durable_state_tables(wire):
+    conn = wire([])
+
+    assert await background_tasks._session_cleanup_pass() == (0, 0, 0)
+
+    assert conn.executed == [
+        "DELETE FROM core.sessions WHERE expires_at <= now()",
+        "DELETE FROM core.session_bindings WHERE expires_at IS NOT NULL AND expires_at < now()",
+        "DELETE FROM core.onboard_pins WHERE expires_at < now()",
+        "DELETE FROM core.oauth_state WHERE expires_at < now()",
+        "DELETE FROM core.provider_cooldowns WHERE expires_at < now()",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_missing_durable_table_fails_soft_without_blocking_other_reaps(monkeypatch, fake_redis):
+    class _MissingOAuthTableConn(_FakeConn):
+        async def execute(self, sql):
+            self.executed.append(sql)
+            if "core.oauth_state" in sql:
+                raise RuntimeError('relation "core.oauth_state" does not exist')
+            return "DELETE 1"
+
+    conn = _MissingOAuthTableConn(["agent-live-0099"])
+    await fake_redis.setex("session:agent-live-0099", 3600, '{"agent_id": "u"}')
+
+    import src.db as db_module
+    import src.cache.redis_client as redis_module
+
+    monkeypatch.setattr(db_module, "get_db", lambda: _FakeDB(conn))
+
+    async def _get_redis():
+        return fake_redis
+
+    monkeypatch.setattr(redis_module, "get_redis", _get_redis)
+
+    pg_deleted, redis_deleted, kept = await background_tasks._session_cleanup_pass()
+
+    assert (pg_deleted, redis_deleted, kept) == (1, 0, 1)
+    assert await fake_redis.exists("session:agent-live-0099") == 1
+    # Still proceeded past the missing core.oauth_state table to reap cooldowns.
+    assert any("core.provider_cooldowns" in sql for sql in conn.executed)

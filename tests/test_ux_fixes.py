@@ -376,7 +376,7 @@ class TestLiteResponseMode:
 class TestDispatchAliasInjection:
     """Test that dispatch correctly injects action from aliases"""
 
-    async def test_dispatch_search_shared_memory_injects_action(self):
+    async def test_dispatch_search_shared_memory_injects_action(self, no_live_embeddings):
         """dispatch_tool('search_shared_memory') injects action='search' for knowledge"""
         from src.mcp_handlers import dispatch_tool
 
