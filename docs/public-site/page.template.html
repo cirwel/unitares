@@ -114,8 +114,9 @@
   .retrieval-score .hit{background:currentColor;border-color:currentColor;print-color-adjust:exact}
   @media(forced-colors:active){.retrieval-score .hit{forced-color-adjust:none;background:CanvasText;border-color:CanvasText}}
   .retrieval-score.memory{color:rgb(var(--acc))}
-  .retrieval-live section{grid-row:span 5}
-  .retrieval-live h3{margin:0 0 6px;font-size:24px}
+  .retrieval-live section,.retrieval-followup section{grid-row:span 5}
+  .retrieval h3{margin:0 0 6px;font-size:24px}
+  .retrieval-followup .retrieval-score span{grid-template-columns:none;grid-auto-flow:column;grid-auto-columns:1fr}
   .retrieval-live .retrieval-score>span,.retrieval-topics{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
   .retrieval-live .retrieval-score span span{grid-column:auto;grid-template-columns:1fr 1fr;gap:3px}
   .retrieval-topics{margin:-4px 0 6px;text-align:center;font-size:15px;overflow-wrap:anywhere;color:rgb(var(--dim))}

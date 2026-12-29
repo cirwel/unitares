@@ -150,7 +150,7 @@ Identity is **not** auto-resumed across process boundaries. Per the v2 identity 
 
 ## Knowledge Graph
 
-Agents contribute discoveries to a shared store. **The relational rows are canonical.** The Docker quickstart and `.env.example` set `UNITARES_KNOWLEDGE_BACKEND=age`, which also writes the graph over those rows in Apache AGE; unset, a native install resolves to `postgres` (`auto` with `DB_BACKEND=postgres`), which serves the rows and full-text search without the graph. The AGE *extension* is required either way — lineage and other graph reads use it through `graph_query`. The factory lives in [`src/knowledge_graph.py`](../src/knowledge_graph.py).
+Agents contribute discoveries to a shared store. **The relational rows are canonical.** The Docker quickstart and `.env.example` set `UNITARES_KNOWLEDGE_BACKEND=age`, which also writes the graph over those rows in Apache AGE; unset, a native install resolves to `postgres` (`auto` with `DB_BACKEND=postgres`), which serves the rows and full-text search without the graph. The AGE *extension* is still required on this revision (until PR #3759 retires it) because `REQUIRED_EXTENSIONS` in `src/db/postgres_backend.py` still lists `age`, connection setup still runs `LOAD 'age'`, and `UNITARES_KNOWLEDGE_BACKEND=age` (`knowledge_graph_age.py` / `knowledge_graph_age_search.py`) calls `graph_query` (agent lineage, concept extraction, and `/v1/knowledge/flow` now use relational SQL and no longer read AGE). The factory lives in [`src/knowledge_graph.py`](../src/knowledge_graph.py).
 
 - Discoveries tagged with agent state, severity, and type
 - Searchable across all agents and sessions; hybrid RRF (vector + FTS) requires the AGE backend and `UNITARES_ENABLE_HYBRID`, which defaults off. The `unitares` command has it on without AGE: [`KnowledgeGraphLocalSearch`](../src/storage/knowledge_graph_local_search.py) compares vectors in memory
@@ -164,7 +164,7 @@ each discovery:
 
 - **relational** `knowledge.discoveries` — the canonical record (+ FTS).
 - **pgvector** `core.discovery_embeddings_bge_m3` — semantic search.
-- **AGE property graph** `governance_graph` — `Agent`/`Discovery`/`Tag` vertices; `AUTHORED`/`RELATED_TO`/`SUPERSEDES`/`SPAWNED`/`TAGGED` edges — the live relationship layer (supersession chains, lineage, relatedness).
+- **AGE property graph** `governance_graph` — `Agent`/`Discovery`/`Tag` vertices; `AUTHORED`/`RELATED_TO`/`SUPERSEDES`/`TAGGED` edges (relationship projection used by the AGE backend's connectivity blend; agent lineage is canonical in relational `core.identities`, and new `SPAWNED` edges are no longer written — existing historical edges remain frozen until AGE is removed).
 
 Hybrid retrieval, where enabled, is RRF-fused (vector + FTS) and **honestly
 self-reports low confidence** when a query matches only semantically. Write

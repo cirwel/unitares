@@ -5,8 +5,9 @@ recovered all four by searching UNITARES. What changed when the answers
 were also in the conversation history?
 {: .lead }
 
-Internal case study by the UNITARES project · 27 December 2026 ·
-[Third test with 24 fresh agents](#searching-across-sessions)
+Internal case study by the UNITARES project · Updated 28 December 2026<br>
+[Searching across sessions](#searching-across-sessions) ·
+[Using the latest reply](#using-the-latest-reply)
 {: .meta }
 
 <figure class="retrieval">
@@ -214,6 +215,92 @@ in other projects or which search ranks the same material better.
 
 </details>
 
+## Using the latest reply
+
+One draft warned that tool calls in T3 Code still hung. Another
+proposed retiring Discord dispatch as soon as the calls worked again.
+We asked fresh agents to correct one draft each. The user had asked to
+keep Discord as a fallback. A later reply reported that the problem
+had cleared in one test session.
+
+**All 12 agents working on these drafts received the reply in their
+live UNITARES results. Eleven used it and cited it.** The twelfth
+opened the right record on its last read, then said the status was
+unknown. All 12 recommended keeping Discord. None claimed a permanent fix.
+
+In this fourth test, we asked 24 fresh agents to search UNITARES.
+Eight chose how to search with no extra guidance. Eight got a one-sentence
+reminder to follow later notes, corrections and replies, even on records
+still marked open. Eight got excerpts we picked by hand before they
+searched. In each group, four agents answered the handoff questions
+and four reviewed lists of unfinished work.
+
+<figure class="retrieval retrieval-followup">
+<figcaption>Three ways to use live UNITARES search <span>Solid blocks count handoffs that met both criteria or settled tasks removed.</span></figcaption>
+<div class="retrieval-pair">
+<section>
+<h3>Cited the recovery and kept the fallback</h3>
+<div class="retrieval-score memory">
+  Search alone <strong>3<small>/4</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i></i></span>
+</div>
+<div class="retrieval-score memory">
+  With reminder <strong>4<small>/4</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i></span>
+</div>
+<div class="retrieval-score memory">
+  With excerpts <strong>4<small>/4</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i></span>
+</div>
+<p>Two models reviewed two drafts about one incident. All four agents in each group received the reply.</p>
+</section>
+<section>
+<h3>Removed a settled task from the list</h3>
+<div class="retrieval-score memory">
+  Search alone <strong>8<small>/8</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i></span>
+</div>
+<div class="retrieval-score memory">
+  With reminder <strong>7<small>/8</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i></i></span>
+</div>
+<div class="retrieval-score memory">
+  With excerpts <strong>7<small>/8</small></strong>
+  <span aria-hidden="true"><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i class="hit"></i><i></i></span>
+</div>
+<p>Each model reviewed four settled tasks and two open ones. Every group recognized settled work in 8 of 8 decisions and kept open work in 4 of 4.</p>
+</section>
+</div>
+</figure>
+
+When we counted only removals with evidence visible in the logs or
+supplied excerpts, **all three groups scored 7 out of 8**. One agent
+using search alone cited the right record and gave the right recovery
+time. We verified both against the source, but the saved log cut off
+before the passage.
+
+The two requests for another check concerned the same alert. A service
+had missed check-ins, then resumed them. One agent with the reminder
+and one with the excerpts saw the recovery and wanted to check its
+cause or whether it would last.
+
+<details class="retrieval-method" markdown="1">
+<summary>How did we check the live search answers?</summary>
+
+Both models tried four prompts in each group. Each agent could use up to
+ten UNITARES searches and reads combined, without T3 conversation history.
+We checked decisions as of the dates in the prompts using records available
+on the day of the test. One Codex grader scored shuffled answers with model
+and group labels hidden before checking citations and activity for each
+batch. The grader knew the cases and had selected the excerpts from known
+records.
+
+</details>
+
+The one-sentence reminder matched the hand-picked excerpts on the
+handoff. With just one answer separating them from search alone, we
+can't tell how often either would help on a new incident.
+
 ## Did a briefing help when the history was complete?
 
 In an earlier exercise, the history already contained
@@ -230,7 +317,7 @@ the freeze.
 ## Study limits
 
 We used Gemini 4 Neon High and Claude Opus 5.6 in fresh T3 Code sessions.
-We matched the question, model and reasoning setting within each pair.
+We matched the question, model and reasoning setting across conditions.
 Some sessions overlapped.
 
 In the first two retrieval tests, we told agents when to search and

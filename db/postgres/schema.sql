@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS core.identities (
     disabled_at         TIMESTAMPTZ NULL,
     last_activity_at    TIMESTAMPTZ NULL,
 
-    -- Lineage (shortcut; full lineage in AGE graph)
+    -- Lineage (canonical; traversed via recursive CTE in lineage_reachability.py)
     parent_agent_id     TEXT NULL REFERENCES core.agents(id),
     spawn_reason        TEXT NULL,
 
@@ -139,6 +139,34 @@ CREATE TABLE IF NOT EXISTS core.sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_identity_id ON core.sessions(identity_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON core.sessions(expires_at) WHERE is_active = TRUE;
 CREATE INDEX IF NOT EXISTS idx_sessions_active ON core.sessions(is_active, last_active DESC);
+
+-- -----------------------------------------------------------------------------
+-- Durable runtime state (migration 090): OAuth state and provider cooldowns
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS core.oauth_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_state_expires
+    ON core.oauth_state (expires_at);
+
+CREATE TABLE IF NOT EXISTS core.provider_cooldowns (
+    host_id            TEXT PRIMARY KEY,
+    reason             TEXT,
+    retry_after        DOUBLE PRECISION NOT NULL,
+    retry_after_source TEXT NOT NULL CHECK (retry_after_source IN ('provider', 'backoff')),
+    failures           INTEGER NOT NULL DEFAULT 1,
+    detail             TEXT NOT NULL DEFAULT '',
+    recorded_at        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    expires_at         TIMESTAMPTZ NOT NULL,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_cooldowns_expires
+    ON core.provider_cooldowns (expires_at);
 
 -- -----------------------------------------------------------------------------
 -- Agent State (EISV metrics, regime, coherence)
@@ -475,14 +503,37 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION core.cleanup_expired_sessions()
 RETURNS INTEGER AS $$
 DECLARE
-    v_count INTEGER;
+    v_count INTEGER := 0;
+    v_sub   INTEGER := 0;
 BEGIN
-    WITH deleted AS (
-        DELETE FROM core.sessions
-        WHERE expires_at < now() OR (is_active = FALSE AND last_active < now() - INTERVAL '1 hour')
-        RETURNING 1
-    )
-    SELECT COUNT(*) INTO v_count FROM deleted;
+    DELETE FROM core.sessions
+    WHERE expires_at < now() OR (is_active = FALSE AND last_active < now() - INTERVAL '1 hour');
+    GET DIAGNOSTICS v_sub = ROW_COUNT;
+    v_count := v_count + v_sub;
+
+    IF to_regclass('core.session_bindings') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.session_bindings WHERE expires_at IS NOT NULL AND expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.onboard_pins') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.onboard_pins WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.oauth_state') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.oauth_state WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
+
+    IF to_regclass('core.provider_cooldowns') IS NOT NULL THEN
+        EXECUTE 'DELETE FROM core.provider_cooldowns WHERE expires_at < now()';
+        GET DIAGNOSTICS v_sub = ROW_COUNT;
+        v_count := v_count + v_sub;
+    END IF;
 
     RETURN v_count;
 END;

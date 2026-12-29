@@ -661,6 +661,17 @@ def _safe_background_task_spawns(monkeypatch):
     monkeypatch.setattr(background_tasks, "create_tracked_task", _safe_create_task)
 
 
+@pytest.fixture
+def no_live_embeddings(monkeypatch):
+    """Keep text-only KG tests independent of installed embedding models.
+
+    Writes can schedule a background vector refresh and searches can encode a
+    query even for rows without vectors. Loading a model can contact the model
+    hub and leave OpenMP variables in the test process.
+    """
+    monkeypatch.setenv("UNITARES_EMBEDDING_RUNTIME", "none")
+
+
 @pytest.fixture(autouse=True)
 def _isolate_knowledge_graph_singleton():
     """
@@ -1102,9 +1113,12 @@ def set_governance_config(monkeypatch):
 @pytest.fixture(autouse=True)
 def _reset_host_availability_cooldowns(monkeypatch):
     """Provider cooldowns are process-global; one test's recorded usage limit
-    must not make a host unavailable in the next. Their Redis copy is cut off
-    too, so a cooldown a test records is never written anywhere; the root
-    conftest already points REDIS_URL at an unreachable port as the backstop.
+    must not make a host unavailable in the next. Both its PostgreSQL and
+    legacy Redis copies are cut off too, so a cooldown a test records is never
+    written anywhere; the root conftest already mocks get_db() and points
+    REDIS_URL at an unreachable port as backstops.
+
+    Also resets in-process enrichment dedup fallback caches when loaded.
 
     Only a module already loaded is touched: importing it here would break
     files that stub ``src.mcp_handlers`` in ``sys.modules`` at import time
@@ -1114,17 +1128,28 @@ def _reset_host_availability_cooldowns(monkeypatch):
     def _loaded():
         return sys.modules.get("src.mcp_handlers.support.host_availability")
 
+    def _enrichment_helpers():
+        return sys.modules.get("src.mcp_handlers.updates.enrichment_helpers")
+
     module = _loaded()
     if module is not None:
         async def _no_redis():
             return None
 
         monkeypatch.setattr(module, "_get_redis", _no_redis)
+        if hasattr(module, "_get_db"):
+            monkeypatch.setattr(module, "_get_db", lambda: None)
         module._reset_for_tests()
+    eh = _enrichment_helpers()
+    if eh is not None and hasattr(eh, "_reset_enrichment_dedup_caches_for_tests"):
+        eh._reset_enrichment_dedup_caches_for_tests()
     yield
     module = _loaded()
     if module is not None:
         module._reset_for_tests()
+    eh = _enrichment_helpers()
+    if eh is not None and hasattr(eh, "_reset_enrichment_dedup_caches_for_tests"):
+        eh._reset_enrichment_dedup_caches_for_tests()
 
 
 @pytest.fixture

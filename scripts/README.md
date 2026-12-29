@@ -12,7 +12,7 @@
 
 | Script | Description |
 |--------|-------------|
-| `autopilot_closeout.py` | Policy-bounded workflow wrapper for Watcher diagnostics, optional test-cache, closeout, branch hygiene, and explicit ship.sh plan/delivery |
+| `autopilot_closeout.py` | Policy-bounded workflow wrapper for optional test-cache, closeout, branch hygiene, and explicit ship.sh plan/delivery |
 | `bump_epoch.py` | Bump governance epoch |
 | `check-wave3-prereq-data-window.sh` | Wave 3 §14 data-window gate over `audit.coordination_measurements` |
 | `check_ci_python_version_sync.py` | Verify CI Python version matches project |
