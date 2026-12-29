@@ -1044,10 +1044,13 @@ has_capability_classification() {
 }
 
 unmet_required_checks() {
-  local check state unmet="" checks="$REQUIRED_CHECKS" auth="" cap_req=""
+  local check state unmet="" checks="$REQUIRED_CHECKS" auth="" cap_req="" cap_why=""
   # Review is advisory, except on an auth/second-family path (auth_path below)
   # or a PR declaring Classification: capability: there it is required whatever
   # PR_QUEUE_REQUIRED_CHECKS says.
+  if has_capability_classification "$1"; then
+    cap_req="1"
+  fi
   case " $checks " in
     *" review "*) ;;
     *)
@@ -1055,8 +1058,7 @@ unmet_required_checks() {
         checks+=" review"
       else
         auth=""
-        if has_capability_classification "$1"; then
-          cap_req="1"
+        if [ -n "$cap_req" ]; then
           checks+=" review"
         fi
       fi ;;
@@ -1066,10 +1068,20 @@ unmet_required_checks() {
              | (.conclusion // .state // "") | if . == "" then "PENDING" else . end]
              | if length == 0 then "MISSING" elif all(. == "SUCCESS") then "SUCCESS"
                else map(select(. != "SUCCESS")) | .[0] end' <<<"$1")
-    [ "$state" = "SUCCESS" ] && continue
+    if [ "$state" = "SUCCESS" ]; then
+      if [ "$check" = "review" ] && [ -n "$cap_req" ]; then
+        if cap_why=$(capability_review_unverified \
+             "$(jq -r .number <<<"$1")" \
+             "$(jq -r .headRefOid <<<"$1")" \
+             "$1"); then
+          unmet+=" review=PENDING ($cap_why)"
+        fi
+      fi
+      continue
+    fi
     unmet+=" $check=$state"
     [ "$check" = "review" ] && [ -n "$auth" ] && unmet+=" (required on an auth path: $auth)"
-    [ "$check" = "review" ] && [ -n "$cap_req" ] && unmet+=" (required on a capability PR)"
+    [ "$check" = "review" ] && [ -z "$auth" ] && [ -n "$cap_req" ] && unmet+=" (required on a capability PR)"
   done
   echo "${unmet# }"
 }
@@ -1319,6 +1331,42 @@ review_waived() {
                  | sort_by([(.started_at // .completed_at // ""), (.completed_at // "")]) | last
                  | if . == null or (.status // "completed") != "completed" then "" else (.output.title // "") end' <<<"$runs")
   grep -qi 'waived' <<<"$title" && { echo "its review passed on an operator waiver, not on two model families"; return 0; }
+  return 1
+}
+
+# <pr> <head-sha> <pr-json> -> prints why the PR's passing `review` check does
+# not prove review-gate evaluated this exact body under capability rules; fails
+# (returns 1) when verified. Closes the race where an unlisted PR is edited
+# from fix -> capability (before or during a tick) while a prior single-family
+# review=SUCCESS check run is still on the head.
+capability_review_unverified() {
+  local runs body_sha marker deciding conclusion summary
+  runs=$(review_check_runs "$2") || { echo "its review check could not be read for capability verification"; return 0; }
+  runs=$(jq -c --arg id "unitares-review:$1:$2" \
+           '[.check_runs[] | select(.name == "review")] as $all
+            | (any($all[]; (.external_id // "") != "")) as $tagged
+            | .check_runs = [$all[] | select(if $tagged then .external_id == $id else true end)]' <<<"$runs") \
+    || { echo "its review check could not be read for capability verification"; return 0; }
+  deciding=$(jq -c '[.check_runs[] | select(.name == "review" and (.conclusion // "") != "skipped")]
+                    | sort_by([(.started_at // .completed_at // ""), (.completed_at // "")]) | last // empty' <<<"$runs")
+  if [ -z "$deciding" ] || [ "$(jq -r '.status // "completed"' <<<"$deciding")" != "completed" ]; then
+    echo "review check for the current capability PR body is still pending"
+    return 0
+  fi
+  conclusion=$(jq -r '(.conclusion // "") | ascii_downcase' <<<"$deciding")
+  if [ -n "$conclusion" ] && [ "$conclusion" != "success" ]; then
+    echo "review check has not passed for the current capability PR body (conclusion=$conclusion)"
+    return 0
+  fi
+  # Use `jq -j` directly into shasum so trailing newlines in `.body` are never
+  # stripped by bash command substitution, matching review_gate.py's UTF-8 SHA-256.
+  body_sha=$(jq -j '.body // ""' <<<"$3" | shasum -a 256 | cut -c1-16)
+  marker="<!-- unitares-review-check body_sha256=${body_sha} capability=1 -->"
+  summary=$(jq -r '.output.summary // ""' <<<"$deciding")
+  if ! grep -Fq -- "$marker" <<<"$summary"; then
+    echo "review check has not yet evaluated the current capability PR body (expected body_sha256=${body_sha})"
+    return 0
+  fi
   return 1
 }
 
@@ -2802,15 +2850,19 @@ while read -r labelled_at n head last_act; do
   fi
   # Recheck capability classification on the live body: a PR edited from fix to
   # capability (or any body edit on a capability PR, which re-runs review-gate)
-  # invalidates the snapshot's review check; defer to the next tick so a fresh
-  # snapshot re-evaluates classification and two-family review coverage.
+  # invalidates the snapshot's review check; require proof that review-gate
+  # evaluated this exact live body under capability=1 before arming.
   if has_capability_classification "$live_pr"; then
     if ! has_capability_classification "$pr"; then
       log "#$n became classified as capability since this tick began; deferring arming until fresh review check"
       continue
     fi
-    if [ "$(jq -r '.body // ""' <<<"$live_pr")" != "$(jq -r '.body // ""' <<<"$pr")" ]; then
+    if [ "$(jq -j '.body // ""' <<<"$live_pr" | shasum -a 256)" != "$(jq -j '.body // ""' <<<"$pr" | shasum -a 256)" ]; then
       log "#$n body changed on a capability PR since this tick began; deferring arming until fresh review check"
+      continue
+    fi
+    if cap_why=$(capability_review_unverified "$n" "$head" "$live_pr"); then
+      log "#$n $cap_why; not armed"
       continue
     fi
   fi

@@ -6435,6 +6435,20 @@ def review_check(rec: Record | None, *, requested: bool = False, held: bool = Fa
     return "success", rec.status()[1]
 
 
+_CHECK_SUMMARY_META: dict[tuple[str, int, str], str] = {}
+
+
+def review_check_body_hash(body: str) -> str:
+    """Short SHA-256 digest of the PR body evaluated by ``cmd_ci``."""
+    return hashlib.sha256((body or "").encode("utf-8")).hexdigest()[:16]
+
+
+def review_check_body_marker(body: str, capability: bool) -> str:
+    """Machine-readable check-run summary marker binding a review pass to the evaluated PR body."""
+    return (f"<!-- unitares-review-check body_sha256={review_check_body_hash(body)} "
+            f"capability={'1' if capability else '0'} -->")
+
+
 def post_check(repo: str, pr: int, head: str, conclusion: str, description: str,
                url: str) -> None:
     """Use neutral for outages; commit statuses cannot represent a warning."""
@@ -6444,9 +6458,11 @@ def post_check(repo: str, pr: int, head: str, conclusion: str, description: str,
     existing = [c for page in pages for c in page.get("check_runs", [])
                 if c.get("external_id") == external_id
                 and (c.get("app") or {}).get("slug") == "github-actions"]
+    meta = _CHECK_SUMMARY_META.pop((repo, pr, head), "")
+    summary = f"{description}\n\n{url}" + (f"\n\n{meta}" if meta else "")
     payload = {"name": STATUS_CONTEXT, "head_sha": head, "external_id": external_id,
                "status": "completed", "conclusion": conclusion,
-               "output": {"title": description, "summary": f"{description}\n\n{url}"}}
+               "output": {"title": description, "summary": summary}}
     if url:
         payload["details_url"] = url
     endpoint = f"repos/{repo}/check-runs"
@@ -6553,7 +6569,11 @@ def cmd_ci(args) -> int:
     if conclusion == "neutral":
         print(f"::warning::{desc}")
     if args.post_status:
-        post_check(repo, pr, head, conclusion, desc, url)
+        _CHECK_SUMMARY_META[(repo, pr, head)] = review_check_body_marker(info.get("body") or "", capability)
+        try:
+            post_check(repo, pr, head, conclusion, desc, url)
+        finally:
+            _CHECK_SUMMARY_META.pop((repo, pr, head), None)
     return 0
 
 

@@ -8989,6 +8989,36 @@ def test_capability_pr_requires_two_independent_families_in_ci_and_local_review(
     assert rg.second_family_pass(prop_args, "o/r", 1, key, "h", 0) == 0
 
 
+def test_post_check_records_evaluated_body_hash_and_capability_marker(monkeypatch):
+    import json as _json
+    posted_payloads = []
+    monkeypatch.setattr(rg, "gh_json", lambda *a: (
+        [{"check_runs": []}] if any("check-runs" in str(x) for x in a) else {
+            "state": "open", "head": {"sha": "h", "ref": "codex/new-feature"},
+            "base": {"ref": "master"}, "body": "Adds tool.\n\nClassification: capability\n\n" + _signed("gpt-6.3-astra"),
+        }
+    ))
+    monkeypatch.setattr(rg, "git", lambda *a, **k: "")
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: ["src/new_feature.py"])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: _PATHS)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "a" * 64)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [
+        _comment(full_record("a" * 64, "CLEAN", 0, False, "claude")),
+        _comment(full_record("a" * 64, "CLEAN", 0, False, "antigravity", model="gemini-4-neon-high")),
+    ])
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "_launch", lambda cmd, **kw: posted_payloads.append(_json.loads(kw["input"])) or SimpleNamespace(returncode=0, stdout="", stderr=""))
+
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=1, post_status=True)) == 0
+    assert len(posted_payloads) == 1
+    body = "Adds tool.\n\nClassification: capability\n\n" + _signed("gpt-6.3-astra")
+    expected_marker = rg.review_check_body_marker(body, capability=True)
+    assert posted_payloads[0]["conclusion"] == "success"
+    assert expected_marker in posted_payloads[0]["output"]["summary"]
+    assert rg.review_check_body_marker("Classification: fix\n", capability=False) != expected_marker
+    assert ("o/r", 1, "h") not in rg._CHECK_SUMMARY_META
+
+
 # --- a pull request Dependabot provably wrote -----------------------------------
 
 _BOT = {"login": "dependabot[bot]", "id": 49699333, "type": "Bot"}
