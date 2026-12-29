@@ -459,6 +459,7 @@ class KnowledgeParams(AgentIdentityMixin):
         "notices": ("acknowledge", "acknowledge_gap", "muted"),
         "audit": (
                 "scope", "top_n", "use_model", "comparison_key",
+                "exclude_types", "exclude_tags",
         ),
     }
     # Parameters an action's handler refuses to run without, although the
@@ -705,6 +706,25 @@ class KnowledgeParams(AgentIdentityMixin):
     scope: Optional[Literal["open", "all", "by_agent"]] = Field(None, description="KG audit scope for action=audit")
     top_n: Optional[int] = Field(None, description="Maximum stale entries returned by action=audit")
     use_model: Union[bool, str, None] = Field(None, description="Use the local model to assess stale entries for action=audit")
+    exclude_types: Optional[List[str]] = Field(
+        None,
+        max_length=50,
+        description=(
+            "action=audit: entry types to leave out of top_stale, applied before "
+            "the list is cut to top_n. Bucket counts still include them."
+        ),
+        json_schema_extra={"brief": "audit: types left out of top_stale."},
+    )
+    exclude_tags: Optional[List[str]] = Field(
+        None,
+        max_length=50,
+        description=(
+            "action=audit: tags to leave out of top_stale, applied before the "
+            "list is cut to top_n; * matches any run of characters within a tag "
+            "(source-*-memory). Bucket counts still include them."
+        ),
+        json_schema_extra={"brief": "audit: tags left out of top_stale; * wildcard."},
+    )
     dry_run: Union[bool, str, None] = Field(None, description="Dry run mode (for action=cleanup, synthesize)")
     # Synthesis (action=synthesize): roll discoveries up into topic summaries.
     topic: Optional[str] = Field(None, description="Synthesize just this one tag/topic (for action=synthesize). Omit to sweep the densest topics.")
