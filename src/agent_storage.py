@@ -315,8 +315,16 @@ async def set_response_waiting(
 ) -> bool:
     """Persist response state, both lifecycle statuses and the event together."""
     await _ensure_db_ready()
-    return await get_db().set_response_waiting(
-        agent_id, waiting=waiting, lifecycle_event=lifecycle_event,
+    return await get_db().transition_response_state(
+        agent_id, transition="complete" if waiting else "resume", lifecycle_event=lifecycle_event,
+    )
+
+
+async def clear_active_loop(agent_id: str, *, lifecycle_event: dict[str, Any]) -> bool:
+    """Clear loop markers only while both durable lifecycle rows are active."""
+    await _ensure_db_ready()
+    return await get_db().transition_response_state(
+        agent_id, transition="unstick", lifecycle_event=lifecycle_event,
     )
 
 

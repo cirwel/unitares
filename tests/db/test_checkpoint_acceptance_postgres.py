@@ -189,7 +189,8 @@ async def test_complete_resume_and_check_in_again(identities, monkeypatch):
         assert second.seq == 2 and second.prev_checkpoint_id == first.checkpoint_id
 
 
-async def test_keyed_retry_racing_completion_rechecks_receipt(identities):
+@pytest.mark.parametrize("status", ["waiting_input", "paused", "archived"])
+async def test_keyed_retry_racing_lifecycle_change_rechecks_receipt(identities, status):
     identity = identities[0]
     writer = Backend()
 
@@ -197,15 +198,70 @@ async def test_keyed_retry_racing_completion_rechecks_receipt(identities):
         async def lock_active_checkpoint_identity(self, conn, agent_id):
             # Deterministic interleaving after the first lookup missed.
             self.original = await accept(writer, identity)
-            assert await writer.set_response_waiting(
-                agent_id, waiting=True, lifecycle_event={"timestamp": "now"},
-            )
+            if status == "waiting_input":
+                assert await writer.transition_response_state(
+                    agent_id, transition="complete", lifecycle_event={"timestamp": "now"},
+                )
+            else:
+                async with writer.acquire() as other, other.transaction():
+                    await other.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent_id, status)
+                    await other.execute("UPDATE core.identities SET status=$2 WHERE agent_id=$1", agent_id, status)
             return await super().lock_active_checkpoint_identity(conn, agent_id)
 
     retry = Retry()
     receipt = await accept(retry, identity)
     assert receipt.replayed and receipt.checkpoint_id == retry.original.checkpoint_id
+    with pytest.raises(CheckpointIdentityRefused, match="identity_not_active"):
+        await accept(writer, identity, key="new")
+    with pytest.raises(CheckpointConflict):
+        await accept(writer, identity, payload=b"changed")
     assert await counts(identity[1]) == {"checkpoints": 1, "events": 1, "last_seq": 1}
+
+
+@pytest.mark.parametrize("state", ["active", "paused", "archived", "waiting_input", "split", "token", "disabled"])
+async def test_owner_unstick_requires_durable_active_state(identities, monkeypatch, state):
+    from src.db.mixins.agent import AgentMixin
+    from src.mcp_handlers.lifecycle.operations import handle_resume_agent
+    from tests.helpers import make_agent_meta, make_mock_server, patch_lifecycle_server
+    from tests.lifecycle_auth import bound_caller, no_operator
+
+    class RecoveryBackend(Backend, AgentMixin):
+        pass
+
+    db, agent = RecoveryBackend(), identities[0][0]
+    monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    server = make_mock_server()
+    meta = make_agent_meta(status="active")
+    server.agent_metadata = {agent: meta}
+    status = state if state in ("paused", "archived", "waiting_input") else "active"
+    metadata = {"loop_detected_at": "old", "loop_cooldown_until": "later", "last_response_at": "prior"}
+    if state in ("paused", "token"):
+        metadata["paused_at"] = "held"
+    async with db.acquire() as conn:
+        await conn.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent, status)
+        await conn.execute(
+            """UPDATE core.identities SET status=$2, metadata=$3::jsonb,
+                      disabled_at=CASE WHEN $4 THEN now() END WHERE agent_id=$1""",
+            agent, "paused" if state == "split" else status, json.dumps(metadata), state == "disabled",
+        )
+        before = await response_state(db, agent)
+        with patch_lifecycle_server(server, require_registered=(agent, None)), bound_caller(agent), no_operator():
+            result = await handle_resume_agent({"agent_id": agent, "unstick": True})
+        body = json.loads(result[0].text)
+        row = await conn.fetchrow("SELECT metadata, disabled_at FROM core.identities WHERE agent_id=$1", agent)
+        stored = json.loads(row["metadata"])
+        if state == "active":
+            assert body["success"], body
+            assert await response_state(db, agent) == ("active", "active", None, "unstuck")
+            assert stored["loop_detected_at"] is stored["loop_cooldown_until"] is None
+            assert stored["last_response_at"] == "prior"
+        else:
+            assert body.get("error_code") == "AGENT_NOT_RESUMABLE", body
+            assert await response_state(db, agent) == before
+            assert stored == metadata
+            assert (row["disabled_at"] is not None) == (state == "disabled")
+            meta.add_lifecycle_event.assert_not_called()
 
 
 async def test_partial_response_write_rolls_back(identities, monkeypatch):
@@ -219,8 +275,8 @@ async def test_partial_response_write_rolls_back(identities, monkeypatch):
 
     monkeypatch.setattr(ConnectionProxy, "execute", miss_identity)
     with pytest.raises(RuntimeError, match="Incomplete response"):
-        await db.set_response_waiting(
-            agent, waiting=True, lifecycle_event={"event": "response_completed", "timestamp": "now"},
+        await db.transition_response_state(
+            agent, transition="complete", lifecycle_event={"event": "response_completed", "timestamp": "now"},
         )
     assert await response_state(db, agent) == ("active", "active", None, None)
 
@@ -234,8 +290,8 @@ async def test_response_cannot_overwrite_other_lifecycle_states(identities, agen
     async with db.acquire() as conn:
         await conn.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent, agent_status)
         await conn.execute("UPDATE core.identities SET status=$2 WHERE agent_id=$1", agent, identity_status)
-    for waiting in (True, False):
-        assert not await db.set_response_waiting(agent, waiting=waiting, lifecycle_event={"timestamp": "now"})
+    for transition in ("complete", "resume", "unstick"):
+        assert not await db.transition_response_state(agent, transition=transition, lifecycle_event={"timestamp": "now"})
     assert await response_state(db, agent) == (agent_status, identity_status, None, None)
 
 

@@ -120,10 +120,11 @@ class CheckpointMixin:
                 try:
                     locked_identity = await self.lock_active_checkpoint_identity(conn, agent_id)
                 except CheckpointIdentityRefused as exc:
-                    # The original append and completion may both have committed
-                    # between our optimistic receipt read and the lifecycle lock.
-                    # Read again under that lock. Never authorize a new append.
-                    if retry_safe and exc.agent_status == exc.identity_status == "waiting_input":
+                    # A concurrent append and lifecycle change may both have
+                    # committed since our first read. Only recover a receipt
+                    # for the same identity under the locks, never append here.
+                    if retry_safe and exc.reason == "identity_not_active":
+                        await self.verify_checkpoint_identity_scope(conn, agent_id, identity_id)
                         prior = await _existing_receipt(conn, identity_id, key, payload, retry_safe=True)
                         if prior is not None:
                             return prior
