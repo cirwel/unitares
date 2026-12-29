@@ -28,8 +28,77 @@ def _pg_session_shadow_enabled() -> bool:
         return True
 
 
+async def _probe_pg_migration_091_missing() -> Optional[list[str]]:
+    """Probe PostgreSQL for migration 091 schema objects when a real DB is available.
+
+    Returns:
+      - ``None`` if no real DB connection is available (e.g. mocked unit tests
+        or unreachable DB, which primary_db health reports separately).
+      - ``[]`` when ``core.session_bindings``, ``core.session_bindings.agent_label``,
+        and ``core.identity_anchors`` all exist.
+      - Non-empty list of missing object names when migration 091 has not been applied.
+    """
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        if db is None:
+            return None
+        acquire_fn = getattr(db, "acquire", None)
+        if not callable(acquire_fn):
+            return None
+
+        async def _check() -> Optional[list[str]]:
+            ctx = acquire_fn()
+            if not hasattr(ctx, "__aenter__"):
+                return None
+            async with ctx as conn:
+                fetchrow = getattr(conn, "fetchrow", None)
+                if not callable(fetchrow):
+                    return None
+                row = await fetchrow(
+                    """
+                    SELECT
+                        to_regclass('core.session_bindings') IS NOT NULL AS has_session_bindings,
+                        EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'core'
+                              AND table_name = 'session_bindings'
+                              AND column_name = 'agent_label'
+                        ) AS has_agent_label,
+                        to_regclass('core.identity_anchors') IS NOT NULL AS has_identity_anchors
+                    """
+                )
+                if row is None:
+                    return None
+                try:
+                    has_sb = row["has_session_bindings"]
+                    has_al = row["has_agent_label"]
+                    has_ia = row["has_identity_anchors"]
+                except Exception:
+                    return None
+                if not (
+                    isinstance(has_sb, bool)
+                    and isinstance(has_al, bool)
+                    and isinstance(has_ia, bool)
+                ):
+                    return None
+                missing: list[str] = []
+                if not has_sb:
+                    missing.append("core.session_bindings")
+                elif not has_al:
+                    missing.append("core.session_bindings.agent_label")
+                if not has_ia:
+                    missing.append("core.identity_anchors")
+                return missing
+
+        return await asyncio.wait_for(_check(), timeout=_REDIS_PROBE_TIMEOUT_SECONDS)
+    except Exception:
+        return None
+
+
 async def probe_identity_continuity_status() -> Dict[str, Any]:
-    """Probe actual Redis operability before announcing continuity mode."""
+    """Probe actual Redis operability and PG migration 091 schema before announcing continuity mode."""
     redis_configured = False
     redis_operational = False
     try:
@@ -94,6 +163,34 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
             status["warning"] = (
                 "Redis connectivity failed during startup; degraded-local continuity is active."
             )
+
+    if status.get("mode") == "postgres":
+        missing_091 = await _probe_pg_migration_091_missing()
+        if missing_091:
+            missing_csv = ", ".join(missing_091)
+            msg = (
+                f"PostgreSQL migration 091_identity_anchors.sql is not applied "
+                f"(missing {missing_csv}); apply db/postgres/migrations/091_identity_anchors.sql."
+            )
+            status["status"] = "warning"
+            status["migration_091_missing"] = missing_091
+            degraded = status.setdefault("degraded_capabilities", [])
+            if isinstance(degraded, list):
+                degraded.append(f"migration_091: missing {missing_csv}")
+            caps = status.get("capabilities")
+            if isinstance(caps, dict):
+                if "core.identity_anchors" in missing_091:
+                    caps["identity_anchors"] = (
+                        "unavailable (apply db/postgres/migrations/091_identity_anchors.sql)"
+                    )
+                if "core.session_bindings.agent_label" in missing_091:
+                    caps["session_binding"] = (
+                        "postgres (pre-091 fallback: agent_label column missing; apply 091_identity_anchors.sql)"
+                    )
+            if status.get("warning"):
+                status["warning"] = f"{status['warning']} {msg}"
+            else:
+                status["warning"] = msg
     return status
 
 

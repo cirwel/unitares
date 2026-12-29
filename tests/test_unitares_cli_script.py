@@ -3339,3 +3339,84 @@ _migrate_legacy_redis_state
     assert r4.returncode == 0, r4.stderr
     calls4 = log4.read_text(encoding="utf-8")
     assert "migrate_redis_to_postgres.py" in calls4
+
+
+def test_phase1_image_build_failure_allows_clean_rollback_without_blocking(tmp_path):
+    """Claude [P2] #1: _migrate_legacy_redis_state builds governance-mcp BEFORE
+    running the Phase-1 migration container with --no-build. If building the
+    image fails before PG is touched, LEGACY_REDIS_ROLLBACK_BLOCKED stays 0,
+    migrate_redis_to_postgres.py never runs, staging files are cleaned up, and
+    code rollback leaves Redis intact."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_p1_build_fail"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_p1build\n")
+    log_fail = tmp_path / "p1_build_fail.log"
+    log_ok = tmp_path / "p1_build_ok.log"
+
+    s_fail = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{log_fail}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_fail}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 1 ;;
+    esac
+    return 0
+}}
+if ! _migrate_legacy_redis_state; then
+    echo "P1_FAIL_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    if [ "${{LEGACY_REDIS_ROLLBACK_BLOCKED:-0}}" = "0" ]; then
+        _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+    fi
+fi
+'''
+    r_fail = subprocess.run(["bash", "-c", s_fail], capture_output=True, text=True, timeout=30)
+    assert r_fail.returncode == 0, r_fail.stderr
+    assert "P1_FAIL_BLOCKED=0" in r_fail.stdout
+    assert "could not build governance-mcp image before legacy Redis migration" in r_fail.stderr
+    assert "Rolling the code back to v5.2.0" in r_fail.stderr
+    calls_fail = log_fail.read_text(encoding="utf-8")
+    assert "build governance-mcp" in calls_fail
+    assert "migrate_redis_to_postgres.py" not in calls_fail
+    assert "GIT_CALLED:-C" in calls_fail
+    assert not list(state_dir.glob("*"))
+
+    # Happy path confirms Phase-1 _compose run passes --no-build after build governance-mcp.
+    state_ok = tmp_path / "state_p1_build_ok"
+    s_ok = f'''
+export UNITARES_STATE_DIR="{state_ok}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_ok}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+'''
+    r_ok = subprocess.run(["bash", "-c", s_ok], capture_output=True, text=True, timeout=30)
+    assert r_ok.returncode == 0, r_ok.stderr
+    calls_ok = log_ok.read_text(encoding="utf-8").splitlines()
+    build_idx = next(i for i, line in enumerate(calls_ok) if line == "build governance-mcp")
+    run_idx = next(i for i, line in enumerate(calls_ok) if "migrate_redis_to_postgres.py" in line)
+    assert build_idx < run_idx
+    assert "--no-build" in calls_ok[run_idx]

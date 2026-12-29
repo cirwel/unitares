@@ -1517,6 +1517,11 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
             "Re-enable UNITARES_SESSION_MIRROR_SHADOW=1 (or unset it) so PostgreSQL "
             "session writes match UNITARES_SESSION_MIRROR_APPLY=1."
         )
+    elif "redis_cache" in degraded_checks and continuity_mode == "postgres":
+        first_action = (
+            "Check optional Redis cache connectivity or unset REDIS_URL / set REDIS_ENABLED=0; "
+            "PostgreSQL remains authoritative for durable session and identity state."
+        )
     elif degraded_checks:
         first_action = f"Review the first degraded component: {degraded_checks[0]}."
 

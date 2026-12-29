@@ -325,8 +325,12 @@ async def _cache_session(
     # - For mint_guard=True writes when Redis is disabled, record fallback with
     #   pg_write_failed=False so clean PG misses survive a transient PG blip
     #   without ever overriding a pre-existing live PG owner (S21-a).
+    rebind_failed = (
+        pg_outcome == "error"
+        and not mint_guard
+        and not session_key.startswith("oauth:")
+    )
     if pg_outcome == "error" and not session_key.startswith("oauth:"):
-        rebind_failed = not mint_guard
         if rebind_failed or not _redis_enabled():
             try:
                 from src.cache.session_cache import bind_in_memory_fallback
@@ -360,6 +364,7 @@ async def _cache_session(
                         spawn_reason,
                         bind_ip_ua,
                         mint_guard=mint_guard,
+                        pg_write_failed=rebind_failed,
                     ),
                     timeout=_REDIS_WRITE_TIMEOUT,
                 )
@@ -570,6 +575,7 @@ async def _cache_session_redis_write(
     bind_ip_ua: Optional[str],
     *,
     mint_guard: bool = False,
+    pg_write_failed: bool = False,
 ) -> None:
     """Inner: Redis writes for _cache_session, wrapped by asyncio.wait_for.
 
@@ -618,18 +624,22 @@ async def _cache_session_redis_write(
                 data["bind_ip_ua"] = bind_ip_ua
             await redis.setex(redis_slot, GovernanceConfig.SESSION_TTL_SECONDS, json.dumps(data))
             # Keep SessionCache's in-memory fallback coherent with the richer
-            # raw Redis payload so subsequent lookups see the same binding
-            # even if they fall back from Redis during this process lifetime.
+            # raw Redis payload while preserving any armed failed-PG-rebind
+            # recovery metadata (pg_write_failed / written_at).
             try:
                 from src.cache import session_cache as _session_cache_mod
-                _session_cache_mod._fallback_cache[session_key] = data
+                _session_cache_mod._fallback_cache[session_key] = (
+                    _session_cache_mod._merge_pg_write_failed_meta(
+                        session_key, data, pg_write_failed=pg_write_failed,
+                    )
+                )
             except Exception:
                 pass
         else:
             # Raw Redis unavailable but degraded-local cache is still usable.
             if mint_guard and await _session_cache_blocks_overwrite(session_cache, session_key, agent_uuid):
                 return
-            await session_cache.bind(session_key, agent_uuid)
+            await session_cache.bind(session_key, agent_uuid, pg_write_failed=pg_write_failed)
             try:
                 from src.cache import session_cache as _session_cache_mod
                 existing = _session_cache_mod._fallback_cache.get(session_key, {})
@@ -648,13 +658,17 @@ async def _cache_session_redis_write(
                     data["bind_ip_ua"] = bind_ip_ua
                 if label:
                     data["label"] = label
-                _session_cache_mod._fallback_cache[session_key] = data
+                _session_cache_mod._fallback_cache[session_key] = (
+                    _session_cache_mod._merge_pg_write_failed_meta(
+                        session_key, data, pg_write_failed=pg_write_failed,
+                    )
+                )
             except Exception:
                 pass
     else:
         if mint_guard and await _session_cache_blocks_overwrite(session_cache, session_key, agent_uuid):
             return
-        await session_cache.bind(session_key, agent_uuid)
+        await session_cache.bind(session_key, agent_uuid, pg_write_failed=pg_write_failed)
 
 
 async def _check_redis_mint_guard(

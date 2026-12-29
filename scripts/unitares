@@ -2089,6 +2089,13 @@ _migrate_legacy_redis_state() {
     }
     chmod 600 "$raw_out" "$err_file" "$tmp_journal" 2>/dev/null || :
 
+    echo "… Building governance-mcp image before legacy Redis migration"
+    if ! _compose build governance-mcp; then
+        rm -f "$raw_out" "$err_file" "$tmp_journal"
+        echo "error: could not build governance-mcp image before legacy Redis migration; rolling back cleanly with Redis intact." >&2
+        return 1
+    fi
+
     echo "… Migrating legacy Redis state into PostgreSQL"
     if ! printf '%s\n' "$running_services" | grep -qx "redis"; then
         if ! _compose --profile redis start redis >/dev/null 2>&1; then
@@ -2099,7 +2106,7 @@ _migrate_legacy_redis_state() {
         fi
     fi
 
-    _compose run --rm --no-deps -T \
+    _compose run --rm --no-deps --no-build -T \
         -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
         governance-mcp python /tmp/migrate_redis_to_postgres.py \
         --redis-url redis://redis:6379/0 --json >"$raw_out" 2>"$err_file" || rc=$?

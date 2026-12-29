@@ -218,21 +218,103 @@ def bind_in_memory_fallback(
     _fallback_cache[session_id] = data
 
 
+def _merge_pg_write_failed_meta(
+    session_id: str,
+    data: Dict[str, Any],
+    *,
+    pg_write_failed: bool = False,
+) -> Dict[str, Any]:
+    """Copy ``data`` for ``_fallback_cache`` while preserving failed-PG-rebind
+    recovery metadata (``pg_write_failed``, ``written_at``, ``expires_at``).
+
+    Never mutates ``data`` (which may be serialized to Redis), and never lets
+    an optional Redis mirror write erase an armed ``pg_write_failed`` marker
+    for the same ``(session_id, agent_id)``.
+    """
+    merged = dict(data)
+    prior = _fallback_cache.get(session_id)
+    same_prior = (
+        isinstance(prior, dict)
+        and prior.get("agent_id") == merged.get("agent_id")
+    )
+    if pg_write_failed:
+        merged["pg_write_failed"] = True
+        merged["written_at"] = (
+            (prior.get("written_at") if same_prior else None)
+            or merged.get("written_at")
+            or merged.get("bound_at")
+            or datetime.now(timezone.utc).isoformat()
+        )
+        if "expires_at" not in merged and same_prior and prior.get("expires_at"):
+            merged["expires_at"] = prior["expires_at"]
+    elif same_prior and prior.get("pg_write_failed"):
+        merged["pg_write_failed"] = True
+        merged["written_at"] = (
+            prior.get("written_at")
+            or prior.get("bound_at")
+            or merged.get("bound_at")
+            or datetime.now(timezone.utc).isoformat()
+        )
+        if "expires_at" not in merged and prior.get("expires_at"):
+            merged["expires_at"] = prior["expires_at"]
+    return merged
+
+
 def clear_in_memory_fallback(session_id: str) -> None:
     """Clear any in-memory fallback entry once a PG write or unbind succeeds."""
     _fallback_cache.pop(session_id, None)
 
 
-async def _pg_heal_session_binding(session_id: str, mem: Dict[str, Any]) -> bool:
-    """Attempt to heal PostgreSQL core.session_bindings from a fresher in-process
-    failed-rebind fallback entry (mint_guard=False)."""
+async def _pg_get_session_binding_raw(session_id: str) -> Optional[Dict[str, Any]]:
+    """Read a live PG binding normalized with BOTH ``agent_uuid`` and ``agent_id``."""
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        get_fn = getattr(db, "get_session_binding", None)
+        if not callable(get_fn):
+            return None
+        res = get_fn(session_id)
+        row = (
+            await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
+            if inspect.isawaitable(res)
+            else res
+        )
+        if not isinstance(row, dict) or not row.get("agent_uuid"):
+            return None
+        normalized = dict(row)
+        normalized["agent_id"] = str(row["agent_uuid"])
+        if row.get("agent_label") and not normalized.get("label"):
+            normalized["label"] = row["agent_label"]
+        return normalized
+    except Exception as e:
+        logger.debug(f"PostgreSQL raw session binding re-read skipped: {e}")
+        return None
+
+
+async def _pg_heal_session_binding(
+    session_id: str,
+    mem: Dict[str, Any],
+    *,
+    if_bound_before: Optional[datetime] = None,
+) -> str:
+    """Atomically heal PostgreSQL ``core.session_bindings`` from a fresher
+    in-process failed-rebind fallback entry (``mint_guard=False``).
+
+    Returns:
+      - ``"healed"``: PG atomically accepted the conditional update.
+      - ``"rejected"``: PG was reachable and atomically rejected the update
+        because an intervening writer committed a newer binding
+        (``bound_at >= if_bound_before``).
+      - ``"error"``: PG write errored or timed out (fallback stays armed).
+    """
     try:
         from src.db import get_db
 
         db = get_db()
         upsert_fn = getattr(db, "upsert_session_binding", None)
         if not callable(upsert_fn):
-            return False
+            return "error"
         init_fn = getattr(db, "init", None)
         if callable(init_fn):
             init_res = init_fn()
@@ -256,16 +338,21 @@ async def _pg_heal_session_binding(session_id: str, mem: Dict[str, Any]) -> bool
             expires_at=expires_at,
             mint_guard=False,
             agent_label=mem.get("label") or mem.get("agent_label"),
+            if_bound_before=if_bound_before,
         )
         outcome = (
             await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
             if inspect.isawaitable(res)
             else res
         )
-        return outcome in ("inserted", "updated")
+        if outcome in ("inserted", "updated"):
+            return "healed"
+        if outcome is None or outcome in ("blocked", "stale", False):
+            return "rejected"
+        return "error"
     except Exception as e:
         logger.warning(f"[SESSION_HEAL] PG rebind heal failed for {session_id[:20]}...: {e}")
-        return False
+        return "error"
 
 
 def _fallback_to_binding_dict(session_id: str, mem: Dict[str, Any]) -> Dict[str, Any]:
@@ -303,13 +390,16 @@ async def reconcile_pg_binding_with_fallback(
     ``_fallback_cache`` holds the fresher owner with ``pg_write_failed=True``
     and UTC ``written_at``. If PostgreSQL still returns a different owner whose
     ``bound_at`` is strictly earlier than ``written_at``:
-      1. Attempt to heal PostgreSQL via ``upsert_session_binding(mint_guard=False)``.
-      2. On heal success, clear the fallback entry and return ``(binding, "postgres")``.
-      3. On heal failure, keep the fallback entry armed and honor the fresher
+      1. Attempt an atomic conditional heal via
+         ``upsert_session_binding(mint_guard=False, if_bound_before=written_at)``.
+      2. On ``"healed"``, clear the fallback entry and return ``(binding, "postgres")``.
+      3. On ``"rejected"`` (an intervening writer committed a newer binding C
+         with ``bound_at >= written_at``), re-read PG, clear the stale fallback
+         entry, and return the fresher PG binding ``(fresh_pg, "postgres")``.
+      4. On ``"error"``, keep the fallback entry armed and honor the fresher
          in-process owner as ``(binding, "memory_fallback")``.
-    If PostgreSQL's ``bound_at`` is ``>= written_at`` (another writer bound
-    more recently) or already matches the fallback owner, clear the stale
-    fallback entry and return ``(pg_binding, "postgres")``.
+    If PostgreSQL's ``bound_at`` is ``>= written_at`` or already matches the
+    fallback owner, clear the stale fallback entry and return ``(pg_binding, "postgres")``.
     """
     if session_id.startswith("oauth:"):
         return pg_binding, "postgres"
@@ -329,12 +419,17 @@ async def reconcile_pg_binding_with_fallback(
         _fallback_cache.pop(session_id, None)
         return pg_binding, "postgres"
 
-    healed = await _pg_heal_session_binding(session_id, mem)
-    rebound = _fallback_to_binding_dict(session_id, mem)
-    if healed:
+    heal_status = await _pg_heal_session_binding(
+        session_id, mem, if_bound_before=fb_written_at,
+    )
+    if heal_status == "healed":
         _fallback_cache.pop(session_id, None)
-        return rebound, "postgres"
-    return rebound, "memory_fallback"
+        return _fallback_to_binding_dict(session_id, mem), "postgres"
+    if heal_status == "rejected":
+        _fallback_cache.pop(session_id, None)
+        fresh_pg = await _pg_get_session_binding_raw(session_id)
+        return (fresh_pg if fresh_pg is not None else pg_binding), "postgres"
+    return _fallback_to_binding_dict(session_id, mem), "memory_fallback"
 
 
 def get_in_memory_fallback(session_id: str) -> Optional[Dict[str, Any]]:
@@ -378,6 +473,7 @@ class SessionCache:
         agent_id: str,
         *,
         api_key_hash: Optional[str] = None,
+        pg_write_failed: bool = False,
     ) -> bool:
         """
         Bind session to agent.
@@ -386,6 +482,8 @@ class SessionCache:
             session_id: Session identifier
             agent_id: Agent UUID to bind
             api_key_hash: Optional API key hash for validation
+            pg_write_failed: When True, preserve failed-PG-rebind recovery
+                metadata in the in-memory fallback cache.
 
         Returns:
             True if binding succeeded
@@ -412,8 +510,10 @@ class SessionCache:
                         pass
                 from config.governance_config import GovernanceConfig
                 await redis.setex(key, GovernanceConfig.SESSION_TTL_SECONDS, json.dumps(data))
-                # Also update in-memory cache to prevent stale data
-                _fallback_cache[session_id] = data
+                # Also update in-memory cache without erasing failed-PG-rebind metadata
+                _fallback_cache[session_id] = _merge_pg_write_failed_meta(
+                    session_id, data, pg_write_failed=pg_write_failed,
+                )
                 logger.debug("Session bound in Redis")
                 return True
             except Exception as e:
@@ -424,7 +524,9 @@ class SessionCache:
         existing = _fallback_cache.get(session_id)
         if existing:
             data["bind_count"] = existing.get("bind_count", 0) + 1
-        _fallback_cache[session_id] = data
+        _fallback_cache[session_id] = _merge_pg_write_failed_meta(
+            session_id, data, pg_write_failed=pg_write_failed,
+        )
         logger.debug("Session bound in memory")
         return True
 
@@ -491,8 +593,8 @@ class SessionCache:
                 data = await redis.get(key)
                 if data:
                     result = json.loads(data)
-                    # Sync in-memory cache with Redis
-                    _fallback_cache[session_id] = result
+                    # Sync in-memory cache with Redis without erasing armed PG recovery metadata
+                    _fallback_cache[session_id] = _merge_pg_write_failed_meta(session_id, result)
                     return result
                 else:
                     # Key expired or deleted in Redis — evict stale fallback

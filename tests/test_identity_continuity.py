@@ -216,3 +216,62 @@ async def test_report_identity_continuity_logs_healthy_postgres_and_redis_at_inf
     else:
         mock_warn.assert_called_once()
         mock_info.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_probe_identity_continuity_warns_when_migration_091_missing(monkeypatch):
+    """Claude [P2] #3: when PG is primary and migration 091 columns/tables are
+    absent, probe_identity_continuity_status() reports status='warning' naming
+    091_identity_anchors.sql instead of 'healthy'."""
+    from contextlib import asynccontextmanager
+    from src.services.identity_continuity import probe_identity_continuity_status
+
+    class _SchemaConn:
+        def __init__(self, row):
+            self._row = row
+
+        async def fetchrow(self, _sql):
+            return self._row
+
+    class _SchemaDB:
+        def __init__(self, row):
+            self._row = row
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield _SchemaConn(self._row)
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    # Pre-091 DB: missing agent_label & core.identity_anchors -> status='warning'!
+    pre_091_db = _SchemaDB({
+        "has_session_bindings": True,
+        "has_agent_label": False,
+        "has_identity_anchors": False,
+    })
+    with patch("src.cache.is_redis_enabled", return_value=False), \
+         patch("src.db.get_db", return_value=pre_091_db):
+        status = await probe_identity_continuity_status()
+
+    assert status["mode"] == "postgres"
+    assert status["status"] == "warning"
+    assert status["migration_091_missing"] == [
+        "core.session_bindings.agent_label",
+        "core.identity_anchors",
+    ]
+    assert "091_identity_anchors.sql" in status["warning"]
+
+    # Post-091 DB: all present -> status='healthy'!
+    post_091_db = _SchemaDB({
+        "has_session_bindings": True,
+        "has_agent_label": True,
+        "has_identity_anchors": True,
+    })
+    with patch("src.cache.is_redis_enabled", return_value=False), \
+         patch("src.db.get_db", return_value=post_091_db):
+        ok_status = await probe_identity_continuity_status()
+
+    assert ok_status["mode"] == "postgres"
+    assert ok_status["status"] == "healthy"
+    assert "migration_091_missing" not in ok_status

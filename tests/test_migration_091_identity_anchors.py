@@ -1652,3 +1652,394 @@ async def test_live_pg_upsert_session_binding_does_not_carry_spawn_reason_or_fin
             assert row_reclaimed["bind_ip_ua"] is None
         finally:
             await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rich_payload", [False, True])
+async def test_failed_pg_rebind_preserves_recovery_state_with_optional_redis_enabled(
+    monkeypatch, rich_payload
+):
+    """Codex [P1] #1: when optional Redis IS enabled and a PG rebind fails
+    (pg_outcome == 'error'), mirroring into Redis via SessionCache.bind() or
+    raw redis.setex() MUST preserve pg_write_failed=True and written_at in
+    _fallback_cache so the next read heals PG instead of reverting to old owner A."""
+    import fakeredis.aioredis
+    from src.cache.session_cache import SessionCache, _fallback_cache
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    sk = f"agent-{au_a[:12]}"
+    t_old = datetime.now(timezone.utc) - timedelta(seconds=60)
+
+    pg_store: dict[str, dict] = {
+        sk: {
+            "session_key": sk,
+            "agent_uuid": au_a,
+            "display_agent_id": "OldA",
+            "bound_at": t_old,
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+            "agent_label": "OldA",
+        }
+    }
+    fail_upsert = {"on": True}
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    session_cache_inst = SessionCache()
+
+    fake_db = MagicMock()
+
+    async def _get_binding(key):
+        row = pg_store.get(key)
+        return dict(row) if row else None
+
+    async def _upsert_binding(session_key, agent_uuid, **kwargs):
+        if fail_upsert["on"]:
+            raise RuntimeError("transient PG blip")
+        pg_store[session_key] = {
+            "session_key": session_key,
+            "agent_uuid": agent_uuid,
+            "display_agent_id": kwargs.get("display_agent_id"),
+            "bound_at": datetime.now(timezone.utc),
+            "expires_at": kwargs.get("expires_at"),
+            "agent_label": kwargs.get("agent_label"),
+        }
+        return "updated"
+
+    fake_db.get_session_binding = AsyncMock(side_effect=_get_binding)
+    fake_db.upsert_session_binding = AsyncMock(side_effect=_upsert_binding)
+    fake_db.get_session = AsyncMock(return_value=None)
+    fake_db.refresh_session_binding_ttl = AsyncMock(return_value=True)
+
+    _fallback_cache.clear()
+    in_memory: dict = {}
+    try:
+        with patch.object(persistence, "get_db", return_value=fake_db), \
+             patch.object(resolution, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch.object(persistence, "_get_redis", return_value=session_cache_inst), \
+             patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=fake_redis)), \
+             patch.object(shared, "_session_identities", in_memory), \
+             patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+             patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+             patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})):
+            # Failed PG rebind continues into optional Redis mirror write.
+            await persistence._cache_session(
+                sk,
+                au_b,
+                display_agent_id=("NewB" if rich_payload else None),
+                label=("NewBLabel" if rich_payload else None),
+                mint_guard=False,
+            )
+            assert _fallback_cache[sk]["agent_id"] == au_b
+            assert _fallback_cache[sk]["pg_write_failed"] is True
+            assert _fallback_cache[sk].get("written_at")
+            assert pg_store[sk]["agent_uuid"] == au_a
+
+            # PG recovers -> next read heals PG atomically and returns B!
+            fail_upsert["on"] = False
+            res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res["agent_uuid"] == au_b
+            assert res["source"] == "postgres"
+            assert pg_store[sk]["agent_uuid"] == au_b
+            assert sk not in _fallback_cache
+    finally:
+        _fallback_cache.clear()
+        await fake_redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_atomic_conditional_heal_does_not_overwrite_concurrent_owner_c(monkeypatch):
+    """Codex [P1] #2 (unit): if an intervening writer commits owner C with
+    bound_at >= fallback.written_at BETWEEN our PG read (which saw stale owner A)
+    and our conditional heal (if_bound_before=written_at), the heal rejects
+    atomically, re-reads PG, clears the stale fallback, and returns owner C."""
+    from src.cache.session_cache import (
+        SessionCache,
+        _fallback_cache,
+        bind_in_memory_fallback,
+    )
+    from src.mcp_handlers.identity import resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    au_c = str(uuid.uuid4())
+    sk = f"agent-{au_a[:12]}"
+    t_old = datetime.now(timezone.utc) - timedelta(seconds=60)
+    t_future = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+    pg_store: dict[str, dict] = {
+        sk: {
+            "session_key": sk,
+            "agent_uuid": au_a,
+            "display_agent_id": "OldA",
+            "bound_at": t_old,
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+            "agent_label": "OldA",
+        }
+    }
+    seen_if_bound_before: list = []
+
+    fake_db = MagicMock()
+
+    async def _get_binding(key):
+        row = pg_store.get(key)
+        return dict(row) if row else None
+
+    async def _upsert_binding(session_key, agent_uuid, **kwargs):
+        if_bound_before = kwargs.get("if_bound_before")
+        seen_if_bound_before.append(if_bound_before)
+        # Simulate concurrent writer committing owner C right before our heal lands!
+        pg_store[session_key] = {
+            "session_key": session_key,
+            "agent_uuid": au_c,
+            "display_agent_id": "ConcurrentC",
+            "bound_at": t_future,
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+            "agent_label": "ConcurrentC",
+        }
+        if if_bound_before is not None and pg_store[session_key]["bound_at"] >= if_bound_before:
+            return None  # atomic SQL WHERE guard rejected stale overwrite!
+        pg_store[session_key]["agent_uuid"] = agent_uuid
+        return "updated"
+
+    fake_db.get_session_binding = AsyncMock(side_effect=_get_binding)
+    fake_db.upsert_session_binding = AsyncMock(side_effect=_upsert_binding)
+    fake_db.get_session = AsyncMock(return_value=None)
+    fake_db.refresh_session_binding_ttl = AsyncMock(return_value=True)
+
+    _fallback_cache.clear()
+    try:
+        bind_in_memory_fallback(sk, au_b, display_agent_id="FailedRebindB", pg_write_failed=True)
+        with patch.object(resolution, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch.object(shared, "_session_identities", {}), \
+             patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+             patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+             patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+            res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res["agent_uuid"] == au_c
+            assert res["source"] == "postgres"
+            assert pg_store[sk]["agent_uuid"] == au_c
+            assert sk not in _fallback_cache
+            assert len(seen_if_bound_before) == 1 and seen_if_bound_before[0] is not None
+
+            # Verify SessionCache.get() also honors concurrent owner C when heal rejects.
+            pg_store[sk]["agent_uuid"] = au_a
+            pg_store[sk]["bound_at"] = t_old
+            bind_in_memory_fallback(sk, au_b, display_agent_id="FailedRebindB", pg_write_failed=True)
+            sc_res = await SessionCache().get(sk)
+            assert sc_res is not None
+            assert sc_res["agent_id"] == au_c
+            assert sk not in _fallback_cache
+    finally:
+        _fallback_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_live_pg_upsert_session_binding_if_bound_before_atomic_guard():
+    """Codex [P1] #2 (live PostgreSQL): if_bound_before atomically rejects
+    overwriting a live row with bound_at >= if_bound_before (returning None),
+    accepts when bound_at < if_bound_before, and reclaims expired rows."""
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    au_c = str(uuid.uuid4())
+    sk = f"agent-ifbb-{uuid.uuid4().hex[:10]}"
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        try:
+            assert await backend.upsert_session_binding(
+                sk, au_a, expires_at=future,
+            ) == "inserted"
+            row_a = await backend.get_session_binding(sk)
+            t_a = row_a["bound_at"]
+
+            # Stale if_bound_before <= t_a -> atomically rejected (returns None), au_a preserved!
+            rejected = await backend.upsert_session_binding(
+                sk, au_b, expires_at=future, mint_guard=False, if_bound_before=t_a,
+            )
+            assert rejected is None
+            assert (await backend.get_session_binding(sk))["agent_uuid"] == au_a
+
+            # Strictly newer if_bound_before > t_a -> atomically updated to au_b!
+            accepted = await backend.upsert_session_binding(
+                sk,
+                au_b,
+                expires_at=future,
+                mint_guard=False,
+                if_bound_before=t_a + timedelta(seconds=5),
+            )
+            assert accepted == "updated"
+            assert (await backend.get_session_binding(sk))["agent_uuid"] == au_b
+
+            # Expired row is reclaimable even when if_bound_before <= bound_at!
+            await conn.execute(
+                "UPDATE core.session_bindings SET expires_at = now() - INTERVAL '5 minutes' WHERE session_key = $1",
+                sk,
+            )
+            reclaimed = await backend.upsert_session_binding(
+                sk,
+                au_c,
+                expires_at=future,
+                mint_guard=False,
+                if_bound_before=t_a - timedelta(hours=1),
+            )
+            assert reclaimed == "updated"
+            assert (await backend.get_session_binding(sk))["agent_uuid"] == au_c
+        finally:
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_session_mixin_pre_091_fallback_without_agent_label_or_anchors(monkeypatch, caplog):
+    """Claude [P2] #3: on a pre-091 DB lacking core.session_bindings.agent_label
+    and core.identity_anchors, SessionMixin warns once per process and falls
+    back cleanly to pre-091 SQL without failing resumes."""
+    import logging
+    from contextlib import asynccontextmanager
+    from src.db.mixins import session as session_mixin_mod
+
+    monkeypatch.setattr(session_mixin_mod, "_WARNED_MISSING_091_AGENT_LABEL", False)
+    monkeypatch.setattr(session_mixin_mod, "_WARNED_MISSING_091_IDENTITY_ANCHORS", False)
+
+    class _FakeUndefinedCol(Exception):
+        sqlstate = "42703"
+
+    class _FakeUndefinedTable(Exception):
+        sqlstate = "42P01"
+
+    class _Pre091Conn:
+        def __init__(self):
+            self.queries: list[str] = []
+
+        async def fetchrow(self, sql, *args):
+            self.queries.append(sql)
+            if "core.identity_anchors" in sql:
+                raise _FakeUndefinedTable('relation "core.identity_anchors" does not exist')
+            if "agent_label" in sql and "NULL::text AS agent_label" not in sql:
+                raise _FakeUndefinedCol('column "agent_label" does not exist')
+            if "INSERT INTO core.session_bindings" in sql:
+                return {"inserted": True}
+            return {
+                "session_key": args[0],
+                "agent_uuid": "11111111-1111-1111-1111-111111111111",
+                "public_agent_id": None,
+                "display_agent_id": "Pre091Agent",
+                "api_key_hash": None,
+                "spawn_reason": None,
+                "bind_ip_ua": None,
+                "trajectory_required": False,
+                "bind_count": 1,
+                "bound_at": datetime.now(timezone.utc),
+                "expires_at": None,
+                "agent_label": None,
+            }
+
+        async def execute(self, sql, *args):
+            self.queries.append(sql)
+            if "core.identity_anchors" in sql:
+                raise _FakeUndefinedTable('relation "core.identity_anchors" does not exist')
+            return "INSERT 0 1"
+
+    class _Pre091Backend(session_mixin_mod.SessionMixin):
+        def __init__(self):
+            self.conn = _Pre091Conn()
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield self.conn
+
+    backend = _Pre091Backend()
+    with caplog.at_level(logging.WARNING, logger="src.db.mixins.session"):
+        # First get_session_binding hits UndefinedColumnError -> warns once -> falls back cleanly!
+        row1 = await backend.get_session_binding("agent-pre091")
+        assert row1 is not None and row1["display_agent_id"] == "Pre091Agent" and row1["agent_label"] is None
+        assert backend._has_session_binding_agent_label is False
+
+        # Subsequent upsert & get go straight to pre-091 SQL (no extra error query!).
+        q_before = len(backend.conn.queries)
+        assert await backend.upsert_session_binding(
+            "agent-pre091", "11111111-1111-1111-1111-111111111111", agent_label="IgnoredPre091",
+        ) == "inserted"
+        row2 = await backend.get_session_binding("agent-pre091")
+        assert row2 is not None
+        assert len(backend.conn.queries) == q_before + 2
+
+        # Missing core.identity_anchors fails soft with once-per-process warning!
+        assert await backend.set_identity_anchor_pg("ua:fp", "uuid-1", "agent-1") is False
+        assert await backend.lookup_identity_anchor_pg("ua:fp") is None
+
+    label_warns = [r for r in caplog.records if "agent_label column is absent" in r.message]
+    anchor_warns = [r for r in caplog.records if "core.identity_anchors table is absent" in r.message]
+    assert len(label_warns) == 1
+    assert len(anchor_warns) == 1
+
+
+@pytest.mark.asyncio
+async def test_health_check_tailored_first_action_for_unreachable_optional_redis_in_postgres_mode(
+    monkeypatch, tmp_path
+):
+    """Claude [P3] #4: when identity_continuity_mode == 'postgres' and
+    configured optional Redis is unreachable (redis_cache.status == 'unavailable'
+    in degraded_checks), first_action must surface the tailored optional-Redis
+    guidance instead of generic 'Review the first degraded component: ...'."""
+    from src.services import runtime_queries
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    mock_audit = MagicMock()
+    mock_audit.log_file = tmp_path / "audit_log.jsonl"
+    mock_audit.log_file.write_text("{}\n")
+
+    fake_db = AsyncMock()
+    fake_db.health_check = AsyncMock(return_value={"status": "healthy", "backend": "postgres"})
+    fake_db.init = AsyncMock()
+    fake_cal = MagicMock()
+    fake_cal.get_pending_updates.return_value = 0
+    fake_kg = AsyncMock()
+    fake_kg.health_check = AsyncMock(return_value={"status": "healthy"})
+
+    fake_server = MagicMock()
+    fake_server.SERVER_VERSION = "5.3.0"
+    fake_server.agent_metadata = {}
+    fake_server.monitors = {}
+
+    with patch("src.calibration.calibration_checker", fake_cal), \
+         patch("src.telemetry.telemetry_collector", MagicMock()), \
+         patch("src.audit_log.audit_logger", mock_audit), \
+         patch("src.db.get_db", return_value=fake_db), \
+         patch("src.embeddings.embeddings_available", return_value=True), \
+         patch("src.knowledge_graph.backend_supports_semantic_search", return_value=True), \
+         patch("src.calibration_db.calibration_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.audit_db.audit_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=fake_kg)), \
+         patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.is_redis_available", return_value=False), \
+         patch("src.cache.get_redis", AsyncMock(return_value=None)), \
+         patch("src.services.runtime_queries._probe_lease_plane_boundary", AsyncMock(return_value={"status": "not_configured"})), \
+         patch("src.background_task_health.health_check", return_value={"status": "healthy"}):
+        data = await runtime_queries.get_health_check_data({"lite": True}, server=fake_server)
+
+    assert data["identity_continuity_mode"] == "postgres"
+    assert data["checks"]["redis_cache"]["status"] == "unavailable"
+    assert "redis_cache" in data["operator_summary"]["degraded_checks"]
+    assert data["operator_summary"]["failing_checks"] == []
+    assert "Check optional Redis cache connectivity" in data["operator_summary"]["first_action"]
+    assert "PostgreSQL remains authoritative" in data["operator_summary"]["first_action"]
