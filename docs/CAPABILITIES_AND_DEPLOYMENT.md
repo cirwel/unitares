@@ -48,18 +48,23 @@ not target authorization.
 
 | Profile | Supplied services | What the operator supplies or verifies |
 |---|---|---|
-| Local single-operator Compose | PostgreSQL with AGE/pgvector, Redis, lease plane, HTTP/MCP server | Client integration, inference providers, and participating reviewers. Use the verified release in the [quickstart](../README.md#install). |
-| Private provider-hosted Glama bundle | Private PostgreSQL with AGE/pgvector, Redis, lease plane and HTTP runtime behind stdio; persistent `/data` | Glama runs the compute and stores the volume; the operator controls account configuration and credentials. Persistence, resource limits, and deployment validation must be verified. No model, automated reviewer fleet, or resident fleet is bundled. See [Glama installation](deployment/glama.md). |
+| Local single-operator Compose | PostgreSQL with optional pgvector, Redis, lease plane, HTTP/MCP server | Client integration, inference providers, and participating reviewers. Use the verified release in the [quickstart](../README.md#install). |
+| Private provider-hosted Glama bundle | Private PostgreSQL with optional pgvector, Redis, lease plane and HTTP runtime behind stdio; persistent `/data` | Glama runs the compute and stores the volume; the operator controls account configuration and credentials. Persistence, resource limits, and deployment validation must be verified. No model, automated reviewer fleet, or resident fleet is bundled. See [Glama installation](deployment/glama.md). |
 | Client connected to an existing server | MCP/HTTP access to the operator's deployment | Server provisioning, available integrations, access policy, and lifecycle hooks are the operator's responsibility. |
 | Bare process / incomplete dependencies | May initialize MCP and advertise tools | Unsupported for durable use: storage-backed calls need PostgreSQL and Redis. |
 
-Full-text knowledge search is the default in Compose and the Glama bundle
-(semantic search requires `docker-compose.full.yml`). Compose sets
-`UNITARES_KNOWLEDGE_BACKEND=age`: AGE enables graph-specific behavior,
-including replacement-link and response-chain traversal. The Glama bundle and
-unset source installs (`auto`) use the `postgres` backend, which marks an older
-finding superseded but cannot retain the successor edge. That backend choice is
-distinct from discovery tiers.
+PostgreSQL (`UNITARES_KNOWLEDGE_BACKEND=postgres`) is the sole canonical
+knowledge backend across Compose, Glama, Homebrew, and local installs, storing
+findings, tags, typed edges (`related`, `responds_to`, `supersedes`), and
+replacement links in relational tables (Apache AGE is retired; legacy `age`
+settings alias to `postgres`). Fresh installs across all four install surfaces
+configure pure-NumPy `UNITARES_EMBEDDING_RUNTIME=numpy` for zero-PyTorch
+semantic search out of the box (falling back to PostgreSQL full-text search
+when offline or disabled); existing Homebrew installs intentionally preserve
+their existing `native.env` across `unitares update`, so operators upgrading
+from a pre-retirement release can add `UNITARES_EMBEDDING_RUNTIME=numpy` to
+`native.env` to enable it. `docker-compose.full.yml` adds optional `bge-m3`
+with `pgvector` HNSW. That backend choice is distinct from discovery tiers.
 Redis carries live session bindings; without it the server runs in a degraded
 local-only mode.
 

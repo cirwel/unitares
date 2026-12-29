@@ -415,13 +415,13 @@ def test_allows_coupled_eisv_authority_and_relative_assessment(tmp_path, monkeyp
 @pytest.mark.parametrize(
     "claim",
     [
-        "# Optional: AGE graph backend for graph-specific traversal work",
-        "AGE is optional for most deployments.",
-        "Postgres + AGE (optional) + pgvector",
+        "AGE is required for all deployments.",
+        "The AGE extension is required.",
+        "Postgres + AGE (required) + pgvector",
         "REDIS_ENABLED: Set to 0 to disable Redis entirely",
     ],
 )
-def test_flags_optional_age_and_redis_off_claims(
+def test_flags_required_age_and_redis_off_claims(
     tmp_path, monkeypatch, doc_health, claim
 ):
     warnings = _warnings(tmp_path, monkeypatch, doc_health, claim)
@@ -431,11 +431,12 @@ def test_flags_optional_age_and_redis_off_claims(
 @pytest.mark.parametrize(
     "line",
     [
-        "Opt-in: knowledge-graph traversal through AGE",
-        "The stage is optional for this step.",
+        "Apache AGE is no longer required.",
+        "AGE is optional for legacy deployments.",
+        "The stage is required for this step.",
     ],
 )
-def test_age_pattern_ignores_opt_in_store_and_lowercase_age(
+def test_age_pattern_allows_retired_optional_and_lowercase_age(
     tmp_path, monkeypatch, doc_health, line
 ):
     assert _warnings(tmp_path, monkeypatch, doc_health, line) == []

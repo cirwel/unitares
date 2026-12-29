@@ -27,7 +27,7 @@ env:
 # One release publishes three images from the same tag, with the same
 # hardening: the server (`ghcr.io/<repo>`), the Compose lease plane
 # (`ghcr.io/<repo>-lease-plane`) and the Compose database
-# (`ghcr.io/<repo>-postgres`: Postgres with Apache AGE and pgvector).
+# (`ghcr.io/<repo>-postgres`: Postgres 18 with pgvector).
 # docker-compose.yml pins all three to the verified release and falls back to
 # building each from source when its tag cannot be pulled. No image gets
 # `latest` here; Promote Release moves only the server's `latest` and pins the

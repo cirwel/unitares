@@ -21,10 +21,11 @@ builds on it. All actions route through the consolidated `knowledge(...)` tool
    `knowledge_read` event.
 3. **B responds** — `knowledge(action="store", discovery_type="note",
    response_to={"discovery_id": ..., "response_type": "answer"},
-   summary=...)` → a new discovery linked back via `response_to_id`. Traversing
-   the chain (`details` with `include_response_chain=true`) requires the AGE
-   backend (`UNITARES_KNOWLEDGE_BACKEND=age`, the compose default); on the
-   `postgres` backend only the relational `response_to_id` link exists.
+   summary=...)` → a new discovery linked back via `response_to_id` and
+   `knowledge.discovery_edges` (`edge_type='responds_to'`). Traversing the chain
+   (`details` with `include_response_chain=true`) runs directly on the unified
+   PostgreSQL backend (`UNITARES_KNOWLEDGE_BACKEND=postgres`, no Apache AGE
+   required).
 
 > Write discipline (see the shared agent contract, `AGENTS.md` / `CLAUDE.md`,
 > "Strict Identity"): **search before writing.**
