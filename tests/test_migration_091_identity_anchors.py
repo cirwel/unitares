@@ -3169,3 +3169,116 @@ async def test_choose_fresh_persist_session_key_fails_closed_on_session_cache_er
 
     assert chosen == own_sk
     assert chosen != foreign_sk
+
+
+@pytest.mark.asyncio
+async def test_persisted_force_new_guards_against_live_session_binding_in_pg(monkeypatch):
+    """Round-39 Claude [P2]: persisted force_new mint must check
+    core.session_bindings (not only core.sessions) and fail closed on lookup
+    error so a live lazy binding for agent A on session_key X is never
+    overwritten by persisted agent B."""
+    from src.mcp_handlers.identity import resolution, shared
+
+    agent_a = str(uuid.uuid4())
+    session_key_x = f"mcp-lazy-holder-{uuid.uuid4().hex[:8]}"
+
+    for mode in ("live_conflict", "lookup_error"):
+        created_sessions = []
+        cached_calls = []
+
+        fake_identity = MagicMock()
+        fake_identity.identity_id = 42
+
+        fake_db = MagicMock()
+        fake_db.init = AsyncMock(return_value=None)
+        fake_db.upsert_agent = AsyncMock(return_value=None)
+        fake_db.upsert_identity = AsyncMock(return_value=None)
+        fake_db.get_session = AsyncMock(return_value=None)
+        if mode == "live_conflict":
+            fake_db.get_session_binding = AsyncMock(
+                return_value={"session_key": session_key_x, "agent_uuid": agent_a}
+            )
+        else:
+            fake_db.get_session_binding = AsyncMock(
+                side_effect=RuntimeError("PG binding lookup unavailable")
+            )
+        fake_db.get_identity = AsyncMock(return_value=fake_identity)
+
+        async def _create_session(**kwargs):
+            created_sessions.append(kwargs)
+
+        fake_db.create_session = AsyncMock(side_effect=_create_session)
+
+        async def _fake_cache_session(sk, au, **kwargs):
+            cached_calls.append((sk, au, kwargs))
+            return "inserted"
+
+        monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+        with patch.object(resolution, "get_db", return_value=fake_db), \
+             patch.object(resolution, "_cache_session", side_effect=_fake_cache_session), \
+             patch.object(shared, "_session_identities", {}):
+            res = await resolution.resolve_session_identity(
+                session_key_x,
+                persist=True,
+                force_new=True,
+            )
+
+        assert res["created"] is True
+        assert res["persisted"] is True
+        assert res["agent_uuid"] != agent_a
+        # Neither core.sessions nor _cache_session may clobber session_key_x owned by A.
+        assert all(c["session_id"] != session_key_x for c in created_sessions)
+        assert all(sk != session_key_x for sk, _, _ in cached_calls)
+
+
+@pytest.mark.asyncio
+async def test_persisted_mint_blocked_cache_falls_back_to_own_session_key(monkeypatch):
+    """Round-39 Claude [P2]: if a concurrent bind races with persisted mint so
+    _cache_session(session_key, B, mint_guard=True) returns 'blocked',
+    resolve_session_identity falls back to binding make_client_session_id(B)
+    (both create_session and _cache_session) so B is never left unbound."""
+    from src.mcp_handlers.identity import resolution, shared
+
+    session_key_x = f"mcp-race-holder-{uuid.uuid4().hex[:8]}"
+    created_sessions = []
+    cached_calls = []
+
+    fake_identity = MagicMock()
+    fake_identity.identity_id = 99
+
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock(return_value=None)
+    fake_db.upsert_agent = AsyncMock(return_value=None)
+    fake_db.upsert_identity = AsyncMock(return_value=None)
+    fake_db.get_session = AsyncMock(return_value=None)
+    fake_db.get_session_binding = AsyncMock(return_value=None)
+    fake_db.get_identity = AsyncMock(return_value=fake_identity)
+
+    async def _create_session(**kwargs):
+        created_sessions.append(kwargs)
+
+    fake_db.create_session = AsyncMock(side_effect=_create_session)
+
+    async def _fake_cache_session(sk, au, **kwargs):
+        cached_calls.append((sk, au, kwargs))
+        if sk == session_key_x:
+            return "blocked"
+        return "inserted"
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    with patch.object(resolution, "get_db", return_value=fake_db), \
+         patch.object(resolution, "_cache_session", side_effect=_fake_cache_session), \
+         patch.object(shared, "_session_identities", {}):
+        res = await resolution.resolve_session_identity(
+            session_key_x,
+            persist=True,
+            force_new=True,
+        )
+
+    assert res["created"] is True
+    assert res["persisted"] is True
+    own_key = shared.make_client_session_id(res["agent_uuid"])
+    assert own_key != session_key_x
+    # First attempt on session_key_x was blocked; fallback bound own_key in both PG and cache!
+    assert [sk for sk, _, _ in cached_calls] == [session_key_x, own_key]
+    assert [c["session_id"] for c in created_sessions] == [session_key_x, own_key]

@@ -1153,6 +1153,10 @@ cmd_start() {
     local pre_redis_opt_rc=0 pre_apply_dis_rc=0 pre_db_rec_rc=0
     _redis_is_opted_in || pre_redis_opt_rc=$?
     _session_mirror_apply_disabled || pre_apply_dis_rc=$?
+    if [ "$pre_redis_opt_rc" -gt 1 ] || [ "$pre_apply_dis_rc" -gt 1 ]; then
+        echo "error: could not determine effective governance-mcp Redis/session settings from 'docker compose config --format json'; refusing to start." >&2
+        return 1
+    fi
     local has_unretired_legacy_redis=0
     if [ "$pre_redis_opt_rc" -eq 1 ]; then
         if [ "$pre_ps_ok" -ne 1 ] || [ "$pre_storage_ok" -ne 1 ] \

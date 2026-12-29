@@ -830,7 +830,7 @@ async def _migrate_session_bindings(
             delete_migrated=delete_migrated,
         )
 
-    # Detect (strict default -> conflict/exit 3) or prune (--prefer-redis) live
+    # Detect (strict default -> conflict/exit 4) or prune (--prefer-redis) live
     # PostgreSQL-only shadow rows absent from authoritative Redis (e.g. legacy
     # SessionCache.unbind() leftovers under pre-cutover SHADOW=1). Skipped under
     # --prefer-postgres because live PG-only rows are authoritative.
@@ -1076,7 +1076,7 @@ async def _migrate_onboard_pins(
             delete_migrated=delete_migrated,
         )
 
-    # Detect (strict default -> conflict/exit 3) or prune (--prefer-redis) live
+    # Detect (strict default -> conflict/exit 4) or prune (--prefer-redis) live
     # PostgreSQL-only onboard_pins shadow rows absent from authoritative Redis.
     # Skipped under --prefer-postgres because live PG-only pins are authoritative.
     if not prefer_postgres and await pg_conn.fetchval("SELECT to_regclass('core.onboard_pins')"):
@@ -1621,11 +1621,12 @@ async def migrate_redis_to_postgres(
 
     if not dry_run and hasattr(pg_conn, "transaction"):
         # Wrap all PG writes (including the durable core.runtime_state
-        # reconciliation marker) in a single explicit transaction so a pre-commit
-        # failure or owner conflict rolls back cleanly and raises
-        # PreCommitMigrationError (exit 3). Errors during/after commit (or if
-        # rollback itself fails) raise a normal exception (non-3 exit) so
-        # callers block rollback by default.
+        # reconciliation marker) in a single explicit transaction so an owner or
+        # PG-only shadow conflict rolls back cleanly and raises
+        # MigrationConflictError (exit 4), while any other pre-commit failure
+        # rolls back cleanly and raises PreCommitMigrationError (exit 3).
+        # Errors during/after commit (or if rollback itself fails) raise a
+        # normal exception (non-3/4 exit) so callers block rollback by default.
         tr = pg_conn.transaction()
         await tr.start()
         commit_attempted = False
@@ -1983,7 +1984,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "shadow rows from Redis and pruning unmatched PG-only shadow rows (use "
             "ONLY when upgrading from pre-cutover UNITARES_SESSION_MIRROR_SHADOW=1 "
             "where Redis was authoritative). Mutually exclusive with --prefer-postgres. "
-            "Default is strict fail-closed abort (exit 3)."
+            "Default is strict fail-closed abort (exit 4 for conflicts; exit 3 for other pre-commit errors)."
         ),
     )
     parser.add_argument(
@@ -1994,7 +1995,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "onboard_pins, and identity_anchors as authoritative (leaving PG rows "
             "untouched while migrating remaining Redis-only keys and staging stale "
             "Redis keys for pruning). Use when detaching optional Redis from a host "
-            "already running PostgreSQL as primary. Mutually exclusive with --prefer-redis."
+            "already running PostgreSQL as primary. Mutually exclusive with --prefer-redis. "
+            "Default is strict fail-closed abort (exit 4 for conflicts; exit 3 for other pre-commit errors)."
         ),
     )
     parser.add_argument(

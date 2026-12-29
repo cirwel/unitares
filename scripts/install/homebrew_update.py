@@ -1058,13 +1058,16 @@ class NativeUpdater:
     def reconcile_redis_if_needed(self, state: dict) -> None:
         """Reconcile legacy Redis runtime state into PostgreSQL while writers are quiesced.
 
-        Runs right after ``apply_migrations()`` and agent-count verification:
+        Runs at the start of the ``migrated``/``restart_failed`` phase (after
+        ``apply_migrations()`` and any identity-count verification acceptance,
+        before writers start or schema completion):
         - When ``UNITARES_SESSION_MIRROR_APPLY=0`` (Redis-primary rollback):
           clears ``session_primary_mode`` in ``core.runtime_state`` so restoring
           PG-primary later re-reconciles Redis -> PG.
         - When optional Redis IS configured and ``APPLY`` is enabled: skips if
           ``core.runtime_state`` already records ``postgres_reconciled``; else
-          runs ``scripts/migration/migrate_redis_to_postgres.py`` in no-delete
+          re-verifies quiescence and runs
+          ``scripts/migration/migrate_redis_to_postgres.py`` in no-delete
           reconciliation mode (honoring ``UNITARES_PREFER_REDIS_MIGRATION`` /
           ``UNITARES_PREFER_POSTGRES_MIGRATION``).
         - When Redis is NOT configured and this update crossed migration 091:
@@ -1125,6 +1128,7 @@ class NativeUpdater:
                 mig_env.update(db_env)
                 mig_env["DB_POSTGRES_URL"] = public_url
 
+            self.verify_quiesced()
             print("… Reconciling Redis runtime state into PostgreSQL")
             result = run(cmd, env=mig_env, timeout=300)
             if result.returncode:
@@ -1584,15 +1588,15 @@ class NativeUpdater:
                     "Identity count changed during the quiesced update. Writers remain stopped; inspect the database and backup, "
                     "then explicitly continue with `unitares update --resume --accept-identity-change`."
                 )
-            try:
-                self.reconcile_redis_if_needed(state)
-            except Refusal:
-                state["stage"] = "migration_failed"
-                self.write_journal(state)
-                raise
             state["stage"] = "migrated"
             self.write_journal(state)
         if state["stage"] in {"migrated", "restart_failed"}:
+            try:
+                self.reconcile_redis_if_needed(state)
+            except Refusal:
+                state["stage"] = "migrated"
+                self.write_journal(state)
+                raise
             if state["writers_were_running"]:
                 try:
                     self.brew.start(allow_update_stage=True)

@@ -1234,7 +1234,7 @@ def _fake_bin(tmp_path, *, launchd: bool, compose: bool, services: str = "govern
         '    done\n'
         '  fi\n'
         '  [ -n "$proj" ] || proj="unitares"\n'
-        '  printf \'{"name":"%s","services":{"postgres-age":{"volumes":[{"type":"volume","source":"postgres-age-data","target":"/var/lib/postgresql"}]}},"volumes":{"postgres-age-data":{"name":"%s_postgres-age-data"}}}\\n\' "$proj" "$proj"\n'
+        '  printf \'{"name":"%s","services":{"governance-mcp":{"environment":{}},"postgres-age":{"volumes":[{"type":"volume","source":"postgres-age-data","target":"/var/lib/postgresql"}]}},"volumes":{"postgres-age-data":{"name":"%s_postgres-age-data"}}}\\n\' "$proj" "$proj"\n'
         '  exit 0\n'
         ';; esac\n'
         'case "$*" in "volume inspect"*)\n'
@@ -4654,6 +4654,66 @@ echo "RETIRED_RC=$?"
     assert "up -d --wait" in log_allowed.read_text(encoding="utf-8")
 
 
+def test_cmd_start_fails_closed_on_compose_config_inspection_errors(tmp_path):
+    """Round-39 Codex [P1]: when `_redis_is_opted_in` or
+    `_session_mirror_apply_disabled` returns rc > 1 (e.g. exit 2 on
+    `docker compose config --format json` failure), `cmd_start()` MUST fail
+    closed with non-zero exit BEFORE invoking `_compose up`."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state_dir = tmp_path / "state_cfg_err"
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_cfg_err\n")
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+    log_redis_err = tmp_path / "redis_rc2.log"
+    log_apply_err = tmp_path / "apply_rc2.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_redis_storage_fingerprint() {{ echo ""; return 0; }}
+
+# Case 1: _redis_is_opted_in returns 2 (compose config --format json fails) -> refuses!
+CUR_LOG="{log_redis_err}"
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "config --format json") return 1 ;;
+        "--profile redis ps -a --services") printf 'governance-mcp\\n'; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "REDIS_OPT_ERR_RC=$?"
+
+# Case 2: _redis_is_opted_in returns 1, _session_mirror_apply_disabled returns 2 -> refuses!
+CUR_LOG="{log_apply_err}"
+_redis_is_opted_in() {{ return 1; }}
+_session_mirror_apply_disabled() {{ return 2; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "--profile redis ps -a --services") printf 'governance-mcp\\n'; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "APPLY_DIS_ERR_RC=$?"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "REDIS_OPT_ERR_RC=1" in out.stdout
+    assert "APPLY_DIS_ERR_RC=1" in out.stdout
+    assert "could not determine effective governance-mcp Redis/session settings" in out.stderr
+    assert "up -d --wait" not in log_redis_err.read_text(encoding="utf-8")
+    assert "up -d --wait" not in log_apply_err.read_text(encoding="utf-8")
+
+
 def test_migrate_quiesced_runs_migrations_before_image_swap_and_blocks_while_age_installed(tmp_path):
     """On an already-running postgres-age container, _migrate_quiesced runs
     backup + migrations BEFORE swapping the image, then fails closed if 'age'
@@ -5301,6 +5361,7 @@ def test_cmd_start_writes_no_age_marker_and_allows_subsequent_compose_down_resta
     cfg_json = json.dumps({
         "name": repo.name.lower(),
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -5466,6 +5527,7 @@ def test_migrate_quiesced_backup_failure_allows_same_target_recovery_when_age_fr
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -5550,6 +5612,7 @@ def test_migrate_quiesced_blocks_swap_when_age_extension_absent_but_preload_rema
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -5686,6 +5749,7 @@ def test_guard_detects_overlay_project_name_and_external_volume_without_labels(t
     cfg_json = json.dumps({
         "name": "production",
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "ext-pg-data", "target": "/var/lib/postgresql"}
@@ -5755,6 +5819,7 @@ def test_replaced_volume_with_new_created_at_invalidates_no_age_stamp(tmp_path):
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -5921,6 +5986,7 @@ def test_guard_formats_multiple_volumes_and_blocks_pg_file_settings_shared_prelo
     cfg_json = json.dumps({
         "name": "multi",
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "vol-a", "target": "/var/lib/postgresql"},
@@ -5987,6 +6053,7 @@ def test_guard_protects_bind_mounted_postgres_data_dir_and_invalidates_stamp_on_
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "bind", "source": str(bind_dir), "target": "/var/lib/postgresql/data"},
@@ -6094,6 +6161,7 @@ def test_guard_refuses_when_overlay_switches_container_to_different_existing_vol
     cfg_json = json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -6208,6 +6276,7 @@ def test_update_unconditionally_refuses_postgres_mount_or_pgdata_change_even_whe
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -6236,6 +6305,7 @@ def test_update_unconditionally_refuses_postgres_mount_or_pgdata_change_even_whe
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -6259,6 +6329,7 @@ def test_update_unconditionally_refuses_postgres_mount_or_pgdata_change_even_whe
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/var/lib/postgresql/other"},
                 "volumes": [
@@ -6311,7 +6382,7 @@ def test_compose_preload_guard_blocks_override_command_or_entrypoint_with_age(
     }
     cfg_json = json.dumps({
         "name": proj,
-        "services": {"postgres-age": pg_service},
+        "services": {"governance-mcp": {"environment": {}}, "postgres-age": pg_service},
         "volumes": {"postgres-age-data": {"name": vol_name}},
     })
     mounts_json = json.dumps({
@@ -6384,7 +6455,7 @@ def test_compose_preload_guard_allows_stock_image_cmd_and_non_age_extensions(tmp
             pg_service["command"] = cmd_override
         cfg_json = json.dumps({
             "name": proj,
-            "services": {"postgres-age": pg_service},
+            "services": {"governance-mcp": {"environment": {}}, "postgres-age": pg_service},
             "volumes": {"postgres-age-data": {"name": vol_name}},
         })
         mounts_json = json.dumps({
@@ -6433,6 +6504,7 @@ def test_non_data_named_volumes_ignored_by_postgres_mount_guard(tmp_path):
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql/data"},
@@ -6579,6 +6651,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/pgdata"},
                 "volumes": [
@@ -6622,6 +6695,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": ["PGDATA=/pgdata"],
                 "volumes": [
@@ -6648,6 +6722,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
         cfg_file.write_text(json.dumps({
             "name": proj,
             "services": {
+                "governance-mcp": {"environment": {}},
                 "postgres-age": {
                     "environment": {"PGDATA": "/pgdata"},
                     "volumes": [bad_mount],
@@ -6667,6 +6742,7 @@ def test_custom_pgdata_volumes_binds_and_unidentifiable_mounts(tmp_path):
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/pgdata/18/docker"},
                 "volumes": [
@@ -6762,6 +6838,7 @@ def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stam
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/var/lib/postgresql/other"},
                 "volumes": [
@@ -6790,6 +6867,7 @@ def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stam
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
@@ -6831,6 +6909,7 @@ def test_cluster_path_and_mount_destination_mismatch_blocks_and_invalidates_stam
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "environment": {"PGDATA": "/var/lib/postgresql/other"},
                 "volumes": [
@@ -6869,6 +6948,7 @@ def test_cluster_wide_age_extension_probe_checks_every_database_and_fails_closed
     cfg_file.write_text(json.dumps({
         "name": proj,
         "services": {
+            "governance-mcp": {"environment": {}},
             "postgres-age": {
                 "volumes": [
                     {"type": "volume", "source": "postgres-age-data", "target": "/var/lib/postgresql"}
