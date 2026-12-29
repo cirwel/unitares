@@ -47,6 +47,11 @@ def tag_drift(expected: set[Pair], projected: set[Pair], limit: int) -> Section:
     }
 
 
+def relation_pair(src: str, dst: str) -> Pair:
+    """Use the same ordering on both sides, independent of database collation."""
+    return (src, dst) if src <= dst else (dst, src)
+
+
 def overlap(sql: set, legacy: set) -> dict[str, int]:
     return {
         "shared": len(sql & legacy),
@@ -145,7 +150,7 @@ async def compare_legacy(
                 unresolved += 1
                 continue
             if relation:
-                src, dst = sorted((src, dst))
+                src, dst = relation_pair(src, dst)
                 weighted.add((src, dst, weight))
             pairs.add((src, dst))
         sql = {(s, t) for s, t, _ in current} if relation else current
@@ -219,10 +224,9 @@ async def graph_report(
         )
     }
     relation_rows = await conn.fetch("""
-        SELECT least(src_concept_id, dst_concept_id), greatest(src_concept_id, dst_concept_id),
-               strength FROM knowledge.concept_relations
+        SELECT src_concept_id, dst_concept_id, strength FROM knowledge.concept_relations
     """)
-    relations = set(map(tuple, relation_rows))
+    relations = {(*relation_pair(a, b), weight) for a, b, weight in relation_rows}
     # ConceptExtractor takes the union of discoveries for each concept's tags.
     by_tag: dict[str, set[str]] = defaultdict(set)
     for did, tag in tags:

@@ -139,15 +139,38 @@ def test_plain_postgres_one_readonly_snapshot(monkeypatch, capsys):
 
 def test_requested_but_unavailable_is_not_an_empty_comparison(monkeypatch, capsys):
     monkeypatch.setattr(audit.asyncpg, "connect", AsyncMock(return_value=Snapshot()))
-    rc = audit.main(
-        ["--compare-age", "EmptyGraph", "--sample-ids", "1", "--check-content", "2"]
-    )
+    rc = audit.main(["--compare-age", "EmptyGraph", "--sample-ids", "1"])
     report = json.loads(capsys.readouterr().out)
     assert rc == 2
     assert report["legacy"]["state"] == "unavailable"
-    assert report["embeddings"]["content"]["state"] == "no_matching_vectors"
+    assert "content" not in report["embeddings"]
     assert report["supersession"]["sample_unresolved_ids"] == ["legacy"]
     assert report["tag_drift"]["sample_ids"] == ["cold"]
+
+
+def test_content_requested_without_embedding_table(monkeypatch, capsys):
+    monkeypatch.setattr(audit.asyncpg, "connect", AsyncMock(return_value=Snapshot()))
+    assert audit.main(["--check-content", "2"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["embeddings"]["content"]["state"] == "no_matching_vectors"
+
+
+@pytest.mark.asyncio
+async def test_sql_relations_fold_opposite_directions_with_mixed_case_ids(monkeypatch):
+    class Relations(Snapshot):
+        async def fetch(self, sql, *args):
+            if "FROM knowledge.concept_relations" in sql:
+                return [("a", "B", 0.75), ("B", "a", 0.75)]
+            return await super().fetch(sql, *args)
+
+    conn = Relations()
+    legacy = AsyncMock(return_value={"state": "compared"})
+    monkeypatch.setattr(audit, "compare_legacy", legacy)
+    async with conn.transaction(isolation="repeatable_read", readonly=True):
+        report = await audit.graph_report(conn, compare_age="OldGraph")
+    assert report["concepts"]["relation_rows"] == 2
+    assert report["concepts"]["relation_pairs"] == 1
+    assert legacy.await_args.args[-1] == {("B", "a", 0.75)}
 
 
 @pytest.mark.asyncio
