@@ -277,14 +277,13 @@ Symptom:
 
 Interpretation:
 
-- The `health_check` knowledge graph check does not touch the database or AGE. It reports capability only: `degraded` means semantic search is unreachable (no embedder loaded while `UNITARES_EMBEDDING_MODEL` asks for one, an embedder with a backend that has no semantic search, or an unknown `UNITARES_KNOWLEDGE_BACKEND`). Its `warning` field names which.
-- AGE drift does not show up there. If server logs mention `graph with oid ... does not exist`, the AGE catalog and schema drifted out of sync; the query path repairs the stale graph by recreating it empty. It does not refill it: `KnowledgeGraphAGE.load()` rehydrates AGE from durable PostgreSQL tables only when the AGE knowledge backend (`UNITARES_KNOWLEDGE_BACKEND=age`) initializes (first KG access after a server restart), so drift persists until then. Under the default postgres backend nothing refills AGE, so a restart does not clear the drift.
-- If recovery succeeds after that restart (AGE backend only), `./scripts/diagnostics/check_health.sh` reports the durable and AGE counts as matching, and the server log shows a `Rehydrated AGE graph ...` or `Rehydrated missing AGE rows ...` line.
+- The `health_check` knowledge graph check does not touch the database directly. It reports capability only: `degraded` means semantic search is unreachable (no embedder loaded while `UNITARES_EMBEDDING_MODEL` asks for one, an embedder with a backend that has no semantic search, or an unknown `UNITARES_KNOWLEDGE_BACKEND`). Its `warning` field names which.
+- Durable discoveries, tags, and typed edges (`related`, `responds_to`, `supersedes`) all live in canonical PostgreSQL tables (`knowledge.discoveries`, `knowledge.discovery_tags`, `knowledge.discovery_edges`); verify database connectivity and table counts with `./scripts/diagnostics/check_health.sh`.
 
 What to check:
 
 - `health_check(client_session_id=<your client_session_id>, lite=false).checks.knowledge_graph` (`backend`, `embedder_available`, `semantic_backend_available`, `warning`)
-- `./scripts/diagnostics/check_health.sh` for `Knowledge graph drift: durable=N AGE=M`
+- `./scripts/diagnostics/check_health.sh`
 - server logs during startup or first KG access
 
 ### Weak continuity

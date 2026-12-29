@@ -102,6 +102,7 @@ from .validation_helpers import (
     _split_note_text,
     _infer_note_severity,
     _supersede_notes_block_details,
+    _supersede_notes_updates,
     _utc_now_iso,
 )
 
@@ -1120,12 +1121,42 @@ async def _capture_store_provenance(arguments: Dict[str, Any], agent_id: str) ->
     return _tag_src(provenance, "explicit_store"), provenance_chain
 
 
+async def _stamp_target_claim_sha256_on_provenance(
+    graph: Any,
+    response_to: Optional[ResponseTo],
+    provenance: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Record parent claim SHA-256 on correction/supersedes replies across store, batch, and note paths."""
+    if response_to is None or response_to.response_type not in ("correction", "supersedes"):
+        return provenance
+    try:
+        parent_node = await graph.get_discovery(response_to.discovery_id)
+    except Exception:
+        parent_node = None
+    if not isinstance(parent_node, DiscoveryNode):
+        return provenance
+    from src.knowledge_graph import compute_claim_content_sha256
+
+    updated = dict(provenance or {})
+    updated["target_claim_sha256"] = compute_claim_content_sha256(
+        parent_node.summary,
+        parent_node.details,
+        parent_node.provenance if isinstance(parent_node.provenance, dict) else None,
+    )
+    return updated
+
+
 async def _build_store_discovery(state: _KnowledgeStoreState) -> None:
     request = state.request
     arguments = request.arguments
     state.response_to = _parse_store_response_to(arguments)
     state.severity = _parse_store_severity(arguments)
     state.provenance, state.provenance_chain = await _capture_store_provenance(arguments, request.agent_id)
+    state.provenance = await _stamp_target_claim_sha256_on_provenance(
+        state.graph,
+        state.response_to,
+        state.provenance,
+    )
     state.discovery = DiscoveryNode(
         id=_new_discovery_id(),
         agent_id=request.agent_id,
@@ -1950,6 +1981,11 @@ async def _persist_batch_discovery(
 ) -> dict[str, Any]:
     """Apply graph-side enrichment, authorization, and persistence."""
     discovery = prepared.discovery
+    discovery.provenance = await _stamp_target_claim_sha256_on_provenance(
+        graph,
+        discovery.response_to,
+        discovery.provenance,
+    )
     _annotate_knowledge_confidence_authority(discovery)
 
     if _auto_link_requested(disc_data.get("auto_link_related")):
@@ -2158,6 +2194,11 @@ async def _persist_note_discovery(
     graph: Any, note: DiscoveryNode, agent_id: str
 ) -> None:
     """Link, store, and broadcast one prepared note."""
+    note.provenance = await _stamp_target_claim_sha256_on_provenance(
+        graph,
+        note.response_to,
+        note.provenance,
+    )
     if note.tags:
         similar = await graph.find_similar(note, limit=3)
         note.related_to = [item.id for item in similar]
@@ -2472,6 +2513,12 @@ def _locked_row_to_discovery_node(
     """Build the subset of DiscoveryNode fields needed for note authorization/append."""
     if not isinstance(row, dict):
         return None
+    raw_prov = row.get("provenance")
+    if isinstance(raw_prov, str):
+        try:
+            raw_prov = json.loads(raw_prov)
+        except Exception:
+            raw_prov = None
     return DiscoveryNode(
         id=str(row.get("id") or old_id),
         agent_id=str(row.get("agent_id") or ""),
@@ -2481,17 +2528,18 @@ def _locked_row_to_discovery_node(
         tags=list(row.get("tags") or []),
         severity=row.get("severity"),
         status=str(row.get("status") or "open"),
+        provenance=raw_prov if isinstance(raw_prov, dict) else None,
     )
 
 
-def _supersede_flip_details_from_node(
+def _supersede_flip_updates_from_node(
     request: _KnowledgeUpdateRequest,
     latest: Optional[DiscoveryNode],
     old_id: str,
     *,
     inferred_exempt: Optional[bool],
-) -> tuple[Optional[str], Optional[str]]:
-    """Compute (details, problem) for ``latest`` without releasing row/advisory locks."""
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Compute (notes_updates, problem) for ``latest`` without releasing row/advisory locks."""
     if latest is None:
         return None, f"'{old_id}' could not be read again before the flip."
     try:
@@ -2504,7 +2552,7 @@ def _supersede_flip_details_from_node(
             "ran, and only its owner may add notes to it now."
         )
     try:
-        return _supersede_notes_block_details(request, latest), None
+        return _supersede_notes_updates(request, latest), None
     except _UpdateResponseError:
         return None, (
             f"The details of '{old_id}' grew while the supersede ran and no "
@@ -2512,24 +2560,36 @@ def _supersede_flip_details_from_node(
         )
 
 
+def _supersede_flip_details_from_node(
+    request: _KnowledgeUpdateRequest,
+    latest: Optional[DiscoveryNode],
+    old_id: str,
+    *,
+    inferred_exempt: Optional[bool],
+) -> tuple[Optional[str], Optional[str]]:
+    """Compute (details, problem) for ``latest`` without releasing row/advisory locks."""
+    upd, problem = _supersede_flip_updates_from_node(
+        request, latest, old_id, inferred_exempt=inferred_exempt
+    )
+    return (upd.get("details") if isinstance(upd, dict) else None), problem
+
+
+async def _supersede_flip_updates(
+    graph: Any, request: _KnowledgeUpdateRequest, old_id: str
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    latest = await graph.get_discovery(old_id)
+    inferred_exempt = await _inferred_writer_exempt()
+    return _supersede_flip_updates_from_node(
+        request, latest, old_id, inferred_exempt=inferred_exempt
+    )
+
+
 async def _supersede_flip_details(
     graph: Any, request: _KnowledgeUpdateRequest, old_id: str
 ) -> tuple[Optional[str], Optional[str]]:
-    """(details, problem) for the flip, from a fresh read of the older finding.
-
-    Read after the edge is created and just before the flip, so the window
-    in which a concurrent edit can be overwritten is the read-then-write gap
-    an update has, not that gap plus the edge work. The bound and the owner
-    rule are checked again on the fresh read: if the details grew past the
-    bound meanwhile, the finding was raised to high or critical and the
-    caller is not its owner, or the finding is gone, the flip goes ahead
-    without notes and ``problem`` says why.
-    """
-    latest = await graph.get_discovery(old_id)
-    inferred_exempt = await _inferred_writer_exempt()
-    return _supersede_flip_details_from_node(
-        request, latest, old_id, inferred_exempt=inferred_exempt
-    )
+    """(details, problem) for the flip, from a fresh read of the older finding."""
+    upd, problem = await _supersede_flip_updates(graph, request, old_id)
+    return (upd.get("details") if isinstance(upd, dict) else None), problem
 
 
 async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[TextContent]:
@@ -2596,14 +2656,17 @@ async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[Tex
                 ) -> tuple[dict[str, Any], Optional[str]]:
                     next_flip = dict(flip)
                     latest_node = _locked_row_to_discovery_node(str(old_id), locked_row)
-                    details, problem = _supersede_flip_details_from_node(
+                    notes_upd, problem = _supersede_flip_updates_from_node(
                         notes_request,
                         latest_node,
                         str(old_id),
                         inferred_exempt=inferred_exempt,
                     )
-                    if details is not None:
-                        next_flip["details"] = details
+                    if isinstance(notes_upd, dict):
+                        if "details" in notes_upd:
+                            next_flip["details"] = notes_upd["details"]
+                        if "provenance" in notes_upd:
+                            next_flip["provenance"] = notes_upd["provenance"]
                     return next_flip, problem
 
                 result = await atomic_fn(
@@ -2629,11 +2692,14 @@ async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[Tex
             flipped = False
             if result.get("success"):
                 if notes_request is not None:
-                    details, notes_problem = await _supersede_flip_details(
+                    notes_upd, notes_problem = await _supersede_flip_updates(
                         graph, notes_request, str(old_id)
                     )
-                    if details is not None:
-                        flip["details"] = details
+                    if isinstance(notes_upd, dict):
+                        if "details" in notes_upd:
+                            flip["details"] = notes_upd["details"]
+                        if "provenance" in notes_upd:
+                            flip["provenance"] = notes_upd["provenance"]
                 try:
                     flipped = await graph.update_discovery(old_id, flip)
                     details_updated = bool(flipped and "details" in flip)
