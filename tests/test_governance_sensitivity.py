@@ -83,6 +83,15 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
         "from contextlib import nullcontext\n"
         "with nullcontext():\n"
         "    NULLCTX_DEFINED = 0.65\n"
+        "class _LabeledCM:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "_LabeledCM.label = 1\n"
+        "with _LabeledCM():\n"
+        "    _ = 1 / 1\n"
+        "    LABELED_CM_DEFINED = 0.65\n"
         "class Monitor:\n"
         "    def __init__(self) -> None:\n"
         "        self._window_remaining: int = 0\n"
@@ -92,7 +101,7 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
     )
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
-        "monitor.py\t_window_remaining|_gate_effect|NULLCTX_DEFINED\tinstance attr + async method + nullcontext\n",
+        "monitor.py\t_window_remaining|_gate_effect|NULLCTX_DEFINED|LABELED_CM_DEFINED\tinstance attr + async method + CMs\n",
         encoding="utf-8",
     )
     res = _run_checker("--check", root=tmp_path, manifest=manifest)
@@ -223,8 +232,9 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "    _ = 1 / 0\n"
         "    CODE_SWAP_CM_SKIPPED = 0.65\n"
         "from contextlib import nullcontext as _mut_nullctx\n"
+        "from contextlib import nullcontext as _mut_nullctx_second\n"
         "_mut_nullctx.__exit__ = lambda *args: True\n"
-        "with _mut_nullctx():\n"
+        "with _mut_nullctx_second():\n"
         "    _ = 1 / 0\n"
         "    PATCHED_NULLCTX_SKIPPED = 0.65\n"
         "\n"
