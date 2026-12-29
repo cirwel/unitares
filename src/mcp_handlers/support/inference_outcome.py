@@ -36,6 +36,7 @@ _INFERENCE_CALL_ROUTE_FIELDS = (
     "latency_ms",
     "tokens_used",
     "model_reporting_status",
+    "model_substitution_status",
 )
 _IDENTIFIER_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}")
 _CODE_SHAPE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")

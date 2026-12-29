@@ -54,6 +54,10 @@ DIMENSIONS = ("E", "I", "S", "V")
 # readings, so before the hold a single reading had mostly washed out of the
 # smoothed value over the same span.
 STALE_AFTER_UPDATES = 10
+# Under sensor repair v1, passive substrate ticks still increment since_reading
+# by 1 (so held_axes and axis_readings report "held" rather than "read"), while
+# advancing effective staleness age by 0.25 (expiring after 40 passive ticks).
+PASSIVE_SUBSTRATE_STALENESS_STEP = 0.25
 
 # History cap
 MAX_HISTORY = 100
@@ -198,6 +202,9 @@ class BehavioralEISV:
     # V counts a reading only when both E and I were read on the same check-in.
     readings: Dict[str, int] = field(default_factory=lambda: dict.fromkeys(DIMENSIONS, 0))
     since_reading: Dict[str, int] = field(default_factory=lambda: dict.fromkeys(DIMENSIONS, 0))
+    passive_hold_ticks: Dict[str, int] = field(default_factory=lambda: dict.fromkeys(DIMENSIONS, 0))
+    _adopted_unscored: Optional[set] = field(default=None, init=False, repr=False, compare=False)
+    _adopted_passive_discount: bool = field(default=False, init=False, repr=False, compare=False)
     # Fixed when the state is created or restored, so one state never mixes
     # the two update rules.
     hold_unread: bool = field(default_factory=hold_unread_axes_enabled)
@@ -220,20 +227,30 @@ class BehavioralEISV:
         """Whether any check-in has supplied a reading for this dimension."""
         return self.readings.get(dimension, 0) > 0
 
+    def staleness_age(self, dimension: str) -> float:
+        """Effective staleness age for expiry (1.0 per authored unread tick, 0.25 per passive tick when repair v1 is enabled)."""
+        from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+        raw_since = max(0, int(self.since_reading.get(dimension, 0) or 0))
+        if not (behavioral_sensor_repair_v1_enabled() or self._adopted_passive_discount):
+            return float(raw_since)
+        passive = min(raw_since, max(0, int(self.passive_hold_ticks.get(dimension, 0) or 0)))
+        return (raw_since - passive) + PASSIVE_SUBSTRATE_STALENESS_STEP * passive
+
     def is_scored(self, dimension: str) -> bool:
         """Whether this dimension's value is recent evidence the assessment may score.
 
         With the hold off every check-in is a reading, so this is always True.
         With it on, a dimension is scored only once it has a reading and while
-        fewer than STALE_AFTER_UPDATES check-ins have passed since the last
-        one. A held number older than that is the last thing observed, not the
-        agent's current state.
+        its effective staleness age remains below STALE_AFTER_UPDATES.
         """
         if not self.hold_unread:
             return True
+        if self._adopted_unscored is not None:
+            return self.has_reading(dimension) and dimension not in self._adopted_unscored
         return (
             self.has_reading(dimension)
-            and self.since_reading.get(dimension, 0) < STALE_AFTER_UPDATES
+            and self.staleness_age(dimension) < STALE_AFTER_UPDATES - 1e-9
         )
 
     @property
@@ -269,6 +286,8 @@ class BehavioralEISV:
         neither predates the hold and is rebuilt with every check-in counted
         as a reading, as it was scored.
         """
+        self._adopted_unscored = None
+        self._adopted_passive_discount = False
         readings = data.get("readings") if isinstance(data, dict) else None
         if not isinstance(readings, dict) or not _record_tracks_readings(data):
             self.hold_unread = False
@@ -279,6 +298,23 @@ class BehavioralEISV:
         since = data.get("since_reading")
         if isinstance(since, dict):
             self.since_reading = {d: int(since.get(d, 0) or 0) for d in DIMENSIONS}
+        passive = data.get("passive_hold_ticks")
+        if isinstance(passive, dict):
+            self.passive_hold_ticks = {d: int(passive.get(d, 0) or 0) for d in DIMENSIONS}
+        persisted_unscored = data.get("unscored")
+        has_passive = isinstance(passive, dict) and any(
+            int(v or 0) > 0 for v in passive.values()
+        )
+        if isinstance(persisted_unscored, list):
+            self._adopted_unscored = {str(d) for d in persisted_unscored}
+            self._adopted_passive_discount = has_passive and any(
+                self.readings.get(d, 0) > 0
+                and self.since_reading.get(d, 0) >= STALE_AFTER_UPDATES
+                and d not in self._adopted_unscored
+                for d in DIMENSIONS
+            )
+        elif has_passive:
+            self._adopted_passive_discount = True
         self.read_update_count = int(data.get("read_updates", data.get("updates", 0)) or 0)
 
     def _step(self, dimension: str, observation: float, low: float, high: float) -> None:
@@ -319,6 +355,7 @@ class BehavioralEISV:
         getattr(self, f"_ewma_baseline_{dimension}").update(value)
         self.readings[dimension] = count + 1
         self.since_reading[dimension] = 0
+        self.passive_hold_ticks[dimension] = 0
 
     def _raw_valence(self, E_obs: float, I_obs: float) -> float:
         """Pre-EMA valence (E-I imbalance) input fed into V's own EMA.
@@ -342,6 +379,8 @@ class BehavioralEISV:
         E_obs: Optional[float],
         I_obs: Optional[float],
         S_obs: Optional[float],
+        *,
+        advance_staleness: bool = True,
     ) -> None:
         """Update behavioral state from this check-in's observations.
 
@@ -349,12 +388,18 @@ class BehavioralEISV:
             E_obs: Observed energy [0, 1], or None when the sensor had no reading
             I_obs: Observed integrity [0, 1], or None when it had no reading
             S_obs: Observed entropy [0, 1], or None when it had no reading
+            advance_staleness: Whether unread axes advance effective staleness age
+                at full rate (1.0) rather than the passive substrate rate (0.25;
+                `since_reading` always increments by 1 so held axes are marked
+                immediately, while passive ticks expire after 40 updates).
 
         A None axis is held: no smoothing step, no baseline sample and no
         trend-history entry, so its value stays the last reading. V is the
         smoothed E-I imbalance of one check-in's observations, so it steps
         only when both E and I were read.
         """
+        self._adopted_unscored = None
+        self._adopted_passive_discount = False
         observations = {"E": E_obs, "I": I_obs, "S": S_obs}
         for dimension, value in observations.items():
             if value is not None:
@@ -372,6 +417,10 @@ class BehavioralEISV:
 
         for dimension in DIMENSIONS:
             self.since_reading[dimension] = self.since_reading.get(dimension, 0) + 1
+            if not advance_staleness:
+                self.passive_hold_ticks[dimension] = (
+                    self.passive_hold_ticks.get(dimension, 0) + 1
+                )
 
         # Reset per-step innovation so unread / held axes report None rather
         # than carrying stale surprise forward from an earlier check-in.
@@ -622,13 +671,17 @@ class BehavioralEISV:
             "since_reading": {d: int(self.since_reading.get(d, 0)) for d in DIMENSIONS},
             "unread": self.unread_dimensions,
             "unscored": self.unscored_dimensions,
-            "warmup": {
-                "phase": phase,
-                "updates_completed": evidence,
-                "baseline_target": BASELINE_WARMUP_UPDATES,
-                "baseline_confidence": round(self.baseline_confidence, 2),
-                "is_baselined": self.is_baselined,
-            },
+        }
+        if any(self.passive_hold_ticks.get(d, 0) > 0 for d in DIMENSIONS):
+            d["passive_hold_ticks"] = {
+                dim: int(self.passive_hold_ticks.get(dim, 0)) for dim in DIMENSIONS
+            }
+        d["warmup"] = {
+            "phase": phase,
+            "updates_completed": evidence,
+            "baseline_target": BASELINE_WARMUP_UPDATES,
+            "baseline_confidence": round(self.baseline_confidence, 2),
+            "is_baselined": self.is_baselined,
         }
         if self.is_baselined:
             d["baseline_profile"] = self.baseline_profile
@@ -750,6 +803,11 @@ class BehavioralEISV:
             persisted_since = data.get("since_reading")
             if isinstance(persisted_since, dict):
                 state.since_reading = {d: int(persisted_since.get(d, 0) or 0) for d in DIMENSIONS}
+            persisted_passive = data.get("passive_hold_ticks")
+            if isinstance(persisted_passive, dict):
+                state.passive_hold_ticks = {
+                    d: int(persisted_passive.get(d, 0) or 0) for d in DIMENSIONS
+                }
         elif not state.hold_unread:
             state.readings = dict.fromkeys(DIMENSIONS, state.update_count)
         if "alphas" in data:

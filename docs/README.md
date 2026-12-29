@@ -95,7 +95,7 @@ User- and integrator-facing how-tos. Thin by design — most architecture lives 
 
 ### `ontology/` — identity ontology
 
-The system's versioned identity ontology, the resolution ledger, and the working RFCs that evolve them. Has its own reader's guide because the folder is dense. The question-keyed vocabulary glossary also lives here: [`ontology/glossary.md`](ontology/glossary.md), published with an interactive viewer at [cirwel.github.io/unitares](https://cirwel.github.io/unitares/glossary.html).
+The system's versioned identity ontology, the resolution ledger, and the working RFCs that evolve them. Has its own reader's guide because the folder is dense. The question-keyed vocabulary glossary also lives here: [`ontology/glossary.md`](ontology/glossary.md), published at [cirwel.github.io/unitares/glossary.html](https://cirwel.github.io/unitares/glossary.html) (with the [interactive viewer](https://cirwel.github.io/unitares/glossary-viewer.html) and [public site overview](https://cirwel.github.io/unitares/)).
 
 → Start at **[`ontology/README.md`](ontology/README.md)**.
 

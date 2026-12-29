@@ -1,0 +1,37 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-governance",
+  "verified_at": "2026-12-27T00:58:12Z",
+  "verified_date": "2026-12-27",
+  "verifier": "claude-opus-5-6 (re-checked its pointers into governance-lifecycle: the six rules, acceptance and retry, restricted profiles, resume)",
+  "source_digests": {
+    "unitares/docs/EISV_COMPUTATION.md": "6198422c9bcb5754",
+    "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
+    "unitares/skills/governance-fundamentals/SKILL.md": "0ee028d600d52682",
+    "unitares/skills/governance-lifecycle/SKILL.md": "f1f2f417b1fcec85",
+    "unitares/skills/knowledge-graph/SKILL.md": "ab58a5bd7a21a4ab",
+    "unitares/skills/unitares-dashboard/SKILL.md": "70e1890f000043df",
+    "unitares/src/agent_loop_detection.py": "62e5dac787ce1608",
+    "unitares/src/coherence_provenance.py": "f41f8d84e58fa321",
+    "unitares/src/eisv/adapter.py": "8fb7c3a47b9271fa",
+    "unitares/src/identity/lineage_semantics.py": "a6613f2493f6b97c",
+    "unitares/src/mcp_handlers/core.py": "f890b6b71117c454",
+    "unitares/src/mcp_handlers/identity/handlers.py": "cdd152cd778ca1de",
+    "unitares/src/mcp_handlers/identity/session.py": "3aad2255608df456",
+    "unitares/src/mcp_handlers/introspection/tool_introspection.py": "da56804e1672d77e",
+    "unitares/src/mcp_handlers/lifecycle/recovery_policy.py": "3d108c675fb24421",
+    "unitares/src/mcp_handlers/middleware/envelope_step.py": "ea7b9efc4b33e8ef",
+    "unitares/src/mcp_handlers/middleware/identity_step.py": "34d824640ecf5159",
+    "unitares/src/mcp_handlers/schemas/identity.py": "c2e33cf58c810689",
+    "unitares/src/mcp_handlers/tool_stability.py": "932798689d36ce9d",
+    "unitares/src/monitor_metrics.py": "917751788c5e3ff1",
+    "unitares/src/schema_brief.py": "401bbce563c30439",
+    "unitares/src/tool_modes.py": "8aece85a97377355"
+  },
+  "skill_digest": "15cd139c279725c4",
+  "superseded_digests": {
+    "unitares/skills/governance-lifecycle/SKILL.md": [
+      "7b485ebc96753245"
+    ]
+  }
+}

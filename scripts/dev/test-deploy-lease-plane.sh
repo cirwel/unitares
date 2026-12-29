@@ -7,6 +7,12 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SOURCE="$ROOT/scripts/ops/deploy-lease-plane.sh"
 PLIST_BUDDY_FIXTURE="$ROOT/scripts/dev/plistbuddy-fixture.py"
+TEST_ELIXIR="$(command -v elixir || true)"
+if [[ -z "$TEST_ELIXIR" ]]; then
+  echo "NOTICE: Elixir unavailable. File-write tests cover shell wiring only, skipping the real root parser."
+else
+  echo "Checking file-write roots with the runtime parser ($TEST_ELIXIR)."
+fi
 SB="$(mktemp -d)"
 trap 'rm -rf "$SB"' EXIT
 pass=0
@@ -42,6 +48,7 @@ deploy_lib_restore_reviewed_worktree() {
 }
 deploy_lib_restart_service() {
   printf 'restart\n' >> "$FAKE_LOG"
+  printf 'force-reload %s\n' "${DEPLOY_LIB_FORCE_RELOAD:-0}" >> "$FAKE_LOG"
   printf 'restart-home %s\n' "$HOME" >> "$FAKE_LOG"
   return "${FAKE_RESTART_RC:-0}"
 }
@@ -89,6 +96,15 @@ SH
   cat > "$CASE/bash-env" <<'SH'
 python3() { "$FAKE_BIN/python3" "$@"; }
 mix() { "$FAKE_BIN/mix" "$@"; }
+elixir() {
+  echo "validate-roots" >> "$FAKE_LOG"
+  if [[ -n "$TEST_ELIXIR" ]]; then
+    "$TEST_ELIXIR" "$@"
+  else
+    # The shell-only CI job lacks Elixir. Still verify environment forwarding.
+    [[ "$(printenv UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS)" == "$HOME/data" && -d "$HOME/data" ]]
+  fi
+}
 git() { "$FAKE_BIN/git" "$@"; }
 launchctl() {
   printf 'launchctl %s\n' "$*" >> "$FAKE_LOG"
@@ -97,7 +113,7 @@ launchctl() {
   fi
   return 0
 }
-export -f python3 mix git launchctl
+export -f python3 mix elixir git launchctl
 SH
 
   cat > "$CASE/home/.config/unitares/secrets.env" <<'SH'
@@ -129,8 +145,10 @@ run_case() {
   set +e
   env \
     HOME="$CASE/home" \
+    UNITARES_DEPLOY_STATE_DIR="$CASE/state-dir" \
     BASH_ENV="$CASE/bash-env" \
     FAKE_BIN="$CASE/bin" \
+    TEST_ELIXIR="$TEST_ELIXIR" \
     FAKE_LOG="$CASE/log" \
     FAKE_STATE="$CASE/state" \
     FAKE_VERIFY_STATE="$CASE/verify-state" \
@@ -246,6 +264,65 @@ if [[ "$LAST_RC" == 0 ]] \
   ok "the environment opt-in with the writer attestation stays schema-only"
 else
   bad "environment opt-in with the writer attestation"
+fi
+
+setup_case file-write-no-roots
+mkdir "$CASE/home/data"
+ln -s "$ROOT/elixir/lease_plane/lib" "$CASE/deploy/elixir/lease_plane/lib"
+: > "$CASE/deploy/scripts/dev/apply_migrations.py"
+"$PLIST_BUDDY_FIXTURE" -c 'Add :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE string 1' "$CASE/fixture.plist"
+run_case "" UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS="$CASE/home/data"
+if [[ "$LAST_RC" != 0 ]] && grep -q '^validate-roots$' "$CASE/log" \
+  && grep -q 'UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS' "$CASE/out" \
+  && grep -q '^restore-target previous-revision$' "$CASE/log" \
+  && ! grep -qE '^(mix|restart)' "$CASE/log"; then
+  ok "an ambient root cannot authorize a dry-run deployment"
+else
+  bad "file_write missing service roots"
+fi
+
+"$PLIST_BUDDY_FIXTURE" -c 'Add :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS string /' "$CASE/fixture.plist"
+for invalid in / "$CASE/home/missing" "$CASE/fixture.plist"; do
+  : > "$CASE/log"
+  "$PLIST_BUDDY_FIXTURE" -c "Set :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS $invalid" "$CASE/fixture.plist"
+  run_case
+  if [[ "$LAST_RC" != 0 ]] && grep -q '^validate-roots$' "$CASE/log" \
+    && grep -q '^restore$' "$CASE/log" && ! grep -qE '^(mix|restart)' "$CASE/log"; then
+    ok "unusable root refused before compilation ($invalid)"
+  else
+    bad "unusable file_write directory ($invalid)"
+  fi
+done
+: > "$CASE/log"
+"$PLIST_BUDDY_FIXTURE" -c "Set :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS $CASE/home/data" "$CASE/fixture.plist"
+run_case
+if [[ "$LAST_RC" == 0 ]] && grep -q '^validate-roots$' "$CASE/log" && grep -q '^restart$' "$CASE/log"; then
+  ok "a valid root from the plist reaches the validator"
+else
+  bad "file_write plist root forwarding"
+fi
+: > "$CASE/log"
+"$PLIST_BUDDY_FIXTURE" -c 'Set :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS /' "$CASE/fixture.plist"
+echo 'export UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS="$HOME/data"' >> "$CASE/home/.config/unitares/secrets.env"
+run_case
+if [[ "$LAST_RC" == 0 ]] && grep -q '^validate-roots$' "$CASE/log" \
+  && grep -q '^force-reload 1$' "$CASE/log" \
+  && grep -q '^restart$' "$CASE/log"; then
+  ok "selected environment overrides the plist and no baseline forces a reload"
+else
+  bad "file_write environment precedence"
+fi
+
+setup_case file-write-commit-only
+: > "$CASE/deploy/scripts/dev/apply_migrations.py"
+"$PLIST_BUDDY_FIXTURE" -c 'Add :EnvironmentVariables:UNITARES_GOVERNED_EFFECT_EXECUTE_FILE_WRITE_COMMIT string 1' "$CASE/fixture.plist"
+run_case
+if [[ "$LAST_RC" != 0 ]] && grep -q 'commit requires' "$CASE/out" \
+  && grep -q '^restore-target previous-revision$' "$CASE/log" \
+  && ! grep -qE '^(mix|restart)' "$CASE/log"; then
+  ok "commit without dispatch is caught before restart"
+else
+  bad "file_write commit without dispatch"
 fi
 
 setup_case restart-failure-keeps-forward-tree

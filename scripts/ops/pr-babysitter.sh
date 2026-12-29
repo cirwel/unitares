@@ -5,7 +5,8 @@
 # (`strict`), so every merge re-dirties every other open PR. GitHub's own merge
 # queue would handle this at the root, but it is unavailable on a user-owned
 # repo (verified 2026-08-02: the rulesets API 422s on the merge_queue rule
-# type), and conventions §4 records the CodeQL work it would need besides.
+# type); in `cirwel/unitares`, all seven required checks — including
+# `.github/workflows/codeql.yml` — now carry `merge_group` triggers.
 #
 # With auto-merge set, GitHub updates an armed PR's branch itself when the base
 # moves, but not reliably and not for every armed PR at once: on 2026-09-27 it
@@ -41,6 +42,12 @@
 #      leaves the retry unspent, up to PR_QUEUE_RERUN_TRIES ticks on one head;
 #      after that the label stays on, since each try adds two label events to
 #      the PR and past a few hundred GitHub stops showing it new ones (#3036).
+#      Positively classified unassigned macOS runner starvation
+#      (scripts/ops/classify_infra_failure.py) is handled in a separate
+#      exponential-backoff lane (up to PR_QUEUE_INFRA_RETRY_MAX unlabelled
+#      attempts per approval/declaration lineage, including recovery when the
+#      retried label is already present) and yields the slot while pending or
+#      backing off.
 #
 # The approval label is the merge decision. The authorized delivery owner applies
 # it when entering the queue, at readiness or after a later verified grant and
@@ -52,9 +59,12 @@
 # This script checks label/head coverage, not the human origin of a handover.
 # The maintainer vetoes by removing the label. It approves the PR as it stood when the label went on. The
 # script pins the head and diff fingerprint it first sees under a label
-# (STATE_FILE); a later head stays covered only while the diff is unchanged
-# (a clean base update), and a commit dated after the label is refused
-# outright. Anything else is stale
+# (STATE_FILE); a later head stays covered while the diff is unchanged across a
+# GitHub base update, or when scripts/ops/verify_clean_base_merge.py proves a
+# chain of clean two-parent merges onto the base branch with zero edits or
+# conflict resolutions (the verifier also refuses distinct-content 3-way
+# overlaps on second_family_paths). Any other
+# commit or diff change is stale
 # until the label is removed and re-added, which pins afresh. A label is pinned only if
 # the script sees it within PR_QUEUE_PIN_WINDOW_MIN of going on; an older one
 # with no pin (the script was down, or its state lost) must be removed and re-added. The
@@ -118,6 +128,7 @@
 #   - arming anything that does not carry the label, or that targets a branch
 #     other than PR_QUEUE_BASE (a stacked PR runs no CI; arming it merges it).
 set -uo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # The engine has no deployment selected. Host wrappers provide their own
 # repository/base and preserve any existing queue-state location.
@@ -142,11 +153,16 @@ held() {  # <pr-json> -> the hold label it carries, if any
 READY_HOLD_LABELS="${PR_QUEUE_READY_HOLD_LABELS-$HOLD_LABELS}"
 RETRIED_LABEL="${PR_QUEUE_RETRIED_LABEL:-merge-retried}"
 RERUN_TRIES="${PR_QUEUE_RERUN_TRIES:-3}"
+INFRA_RETRY_MAX="${PR_QUEUE_INFRA_RETRY_MAX:-4}"
+INFRA_RETRY_BACKOFF_MIN="${PR_QUEUE_INFRA_RETRY_BACKOFF_MIN:-20}"
 BASE_GRACE_MIN="${PR_QUEUE_BASE_GRACE_MIN:-3}"
 STALL_WARN_MIN="${PR_QUEUE_STALL_WARN_MIN:-90}"
 OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_OPAQUE_BLOCK_GRACE_MIN:-90}"
 DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN="${PR_QUEUE_DEPENDABOT_OPAQUE_BLOCK_GRACE_MIN:-15}"
 PIN_WINDOW_MIN="${PR_QUEUE_PIN_WINDOW_MIN:-15}"
+CLEAN_MERGE_MAX_HOPS="${PR_QUEUE_CLEAN_MERGE_MAX_HOPS:-8}"
+MERGE_PROOF_TIMEOUT_SEC="${PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC:-45}"
+MERGE_PROOF_TICK_BUDGET_SEC="${PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC:-90}"
 # Extra checks (space-separated names) that must have passed on the head before
 # it is armed, beyond the ones branch protection requires. Empty by default:
 # review is advisory (operator decision, 2026-10-08), so the queue merges on
@@ -154,6 +170,18 @@ PIN_WINDOW_MIN="${PR_QUEUE_PIN_WINDOW_MIN:-15}"
 # old gate; note a NEUTRAL `review` conclusion means "unreviewed".
 # An auth-path diff needs `review` regardless (auth_path, below).
 REQUIRED_CHECKS="${PR_QUEUE_REQUIRED_CHECKS-}"
+# Fast preflight checks (space-separated, whitespace-free check names) that must
+# conclude SUCCESS before Step 0 adds `review-requested` to a declared draft
+# that does not already carry the label, preventing the shared review sweep from
+# starting on an unlabelled draft whose fast lint/freshness gate is still
+# pending. (Does not remove an already-present `review-requested` label across
+# later pushes, and does not gate ready/queued PRs, which review_gate.py sweeps
+# without `review-requested`.) Unset (default): waits on `smoke` whenever
+# `smoke` appears in REQUIRED_CHECKS, FLEET_QUEUE_REQUIRED_CHECKS (JSON array),
+# or the PR's check rollup. Set to "" to disable, or to explicit check names
+# (e.g. "smoke validate") to override.
+REVIEW_PREFLIGHT_CHECKS_SET="${PR_QUEUE_REVIEW_PREFLIGHT_CHECKS+set}"
+REVIEW_PREFLIGHT_CHECKS="${PR_QUEUE_REVIEW_PREFLIGHT_CHECKS-}"
 # PRs carrying any of these labels are never armed: the operator merges them
 # by hand. `governance-sensitive` is what CI applies to a PR touching an
 # enforcement constant. It is the one exception: while delegation is on
@@ -444,6 +472,16 @@ DECLARED_DEADLINE_SEC="${PR_QUEUE_DECLARED_DEADLINE_SEC:-120}"
 case "$DECLARED_DEADLINE_SEC" in
   ''|*[!0-9]*) log "PR_QUEUE_DECLARED_DEADLINE_SEC must be a whole number of seconds; nothing done"; exit 1 ;;
 esac
+case "$CLEAN_MERGE_MAX_HOPS" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_CLEAN_MERGE_MAX_HOPS must be a positive whole number; nothing done"; exit 1 ;;
+esac
+case "$MERGE_PROOF_TIMEOUT_SEC" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TIMEOUT_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
+esac
+case "$MERGE_PROOF_TICK_BUDGET_SEC" in
+  ''|0|0?*|*[!0-9]*) log "PR_QUEUE_MERGE_PROOF_TICK_BUDGET_SEC must be a positive whole number of seconds; nothing done"; exit 1 ;;
+esac
+[ "$MERGE_PROOF_TIMEOUT_SEC" -gt "$MERGE_PROOF_TICK_BUDGET_SEC" ] && MERGE_PROOF_TIMEOUT_SEC="$MERGE_PROOF_TICK_BUDGET_SEC"
 # At most six digits (about 694 days), so the shell's integer comparison
 # below can never overflow into an error that reads as "no window", and no
 # leading zero, which jq --argjson rejects when it computes the window's end.
@@ -456,6 +494,12 @@ case "$REQUIRE_EFFECT" in
 esac
 case "$ADOPT_MIN" in
   ''|*[!0-9]*) log "PR_QUEUE_ADOPT_MIN must be a whole number of minutes; nothing done"; exit 1 ;;
+esac
+case "$INFRA_RETRY_MAX" in
+  ''|0?*|*[!0-9]*) log "PR_QUEUE_INFRA_RETRY_MAX must be a whole number (no leading zero); nothing done"; exit 1 ;;
+esac
+case "$INFRA_RETRY_BACKOFF_MIN" in
+  ''|0?*|*[!0-9]*) log "PR_QUEUE_INFRA_RETRY_BACKOFF_MIN must be a whole number of minutes (no leading zero); nothing done"; exit 1 ;;
 esac
 
 READ_RETRY_DELAY="${PR_QUEUE_READ_RETRY_DELAY:-1}"
@@ -486,6 +530,87 @@ clear_unreadable() {  # <slot>
   [ "$DRY_RUN" = "1" ] && return 0
   [ -f "$UNREADABLE_FILE" ] || return 0
   awk -v s="$1" '$1 != s' "$UNREADABLE_FILE" >"$UNREADABLE_FILE.tmp" 2>/dev/null && mv "$UNREADABLE_FILE.tmp" "$UNREADABLE_FILE" 2>/dev/null || true
+}
+
+# Spaced exponential backoff retries for positively-classified unassigned-runner
+# starvation: "<pr> <lineage-ts> <attempts> <next-retry-epoch>" per PR. Keyed to
+# the approval/declaration lineage (not per head) so base updates cannot reset
+# the budget, and kept separate from code-failure `merge-retried`.
+INFRA_RETRIES_FILE="$STATE_FILE.infra-retries"
+infra_retry_state() {  # <pr> <lineage-ts> -> "<attempts> <next-epoch>"; fails closed on unreadable/corrupt file
+  local row
+  if [ -e "$INFRA_RETRIES_FILE" ]; then
+    [ -f "$INFRA_RETRIES_FILE" ] && [ -r "$INFRA_RETRIES_FILE" ] || return 1
+  else
+    echo "0 0"
+    return 0
+  fi
+  row=$(awk -v n="$1" -v l="$2" '
+    $1 == n && $2 == l {
+      found = 1
+      if (NF >= 4 && $3 ~ /^(0|[1-9][0-9]*)$/ && $4 ~ /^(0|[1-9][0-9]*)$/) {
+        val = $3 " " $4
+      } else {
+        val = "BAD"
+      }
+    }
+    END { if (found) print val; else print "0 0" }
+  ' "$INFRA_RETRIES_FILE" 2>/dev/null) || return 1
+  [ "$row" != "BAD" ] && [ -n "$row" ] || return 1
+  echo "$row"
+}
+infra_backoff_seconds() {  # <attempt-number (1-based)> -> exponential backoff seconds (capped at 2^6x)
+  local exp=$(( $1 - 1 ))
+  [ "$exp" -lt 0 ] && exp=0
+  [ "$exp" -gt 6 ] && exp=6
+  echo $(( INFRA_RETRY_BACKOFF_MIN * 60 * (1 << exp) ))
+}
+record_infra_retry() {  # <pr> <lineage-ts> <attempts> <next-epoch>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  mkdir -p "$(dirname "$INFRA_RETRIES_FILE")" || return 1
+  tmp="$INFRA_RETRIES_FILE.tmp.$$"
+  if [ -f "$INFRA_RETRIES_FILE" ]; then
+    [ -r "$INFRA_RETRIES_FILE" ] || return 1
+    awk -v n="$1" '$1 != n' "$INFRA_RETRIES_FILE" >"$tmp" || { rm -f "$tmp"; return 1; }
+  else
+    : >"$tmp" || { rm -f "$tmp"; return 1; }
+  fi
+  echo "$1 $2 $3 $4" >>"$tmp" && mv "$tmp" "$INFRA_RETRIES_FILE" || { rm -f "$tmp"; return 1; }
+}
+clear_infra_retries() {  # <pr>
+  local tmp
+  [ "$DRY_RUN" = "1" ] && return 0
+  [ -f "$INFRA_RETRIES_FILE" ] || return 0
+  [ -r "$INFRA_RETRIES_FILE" ] || return 1
+  tmp="$INFRA_RETRIES_FILE.tmp.$$"
+  awk -v n="$1" '$1 != n' "$INFRA_RETRIES_FILE" >"$tmp" && mv "$tmp" "$INFRA_RETRIES_FILE" || { rm -f "$tmp"; return 1; }
+}
+# Prints the single Actions run ID when every failed check is strictly a subset
+# of {`macos platform tests`, `test (3.12)`}, `macos platform tests` concluded
+# CANCELLED, and every failed entry resolves to the same Actions run ID; returns
+# 1 otherwise with zero API calls.
+macos_runner_candidate_run() {  # <pr-json>
+  local run_id
+  run_id=$(q -r '
+    failed as $f
+    | if ($f | length) == 0 then empty
+      elif all($f[]; ((.name // .context // "") == "macos platform tests" or (.name // .context // "") == "test (3.12)"))
+           and any($f[]; (.name // .context // "") == "macos platform tests" and (.conclusion // "") == "CANCELLED")
+      then
+        [$f[] | (.detailsUrl // .targetUrl // "") | try (capture("/actions/runs/(?<id>[0-9]+)").id) catch null] as $ids
+        | if all($ids[]; . != null) and (($ids | unique | length) == 1) then $ids[0] else empty end
+      else empty end' <<<"$1" 2>/dev/null) || return 1
+  [ -n "$run_id" ] || return 1
+  echo "$run_id"
+}
+# Exit codes: 0=unassigned-runner (prints failure epoch on stdout),
+# 2=retry in flight/CI grace, 3=transient API/tool error (defer), 1=not starvation
+classify_infra_failure() {  # <run-id> <head-sha>
+  local classifier="$SCRIPT_DIR/classify_infra_failure.py"
+  [ -f "$classifier" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 "$classifier" --repo "$REPO" --run-id "$1" --head "$2"
 }
 
 # Pin the base before reading the PRs, so the rules, the diffs and the PRs'
@@ -733,20 +858,132 @@ approval_times() {
 # mid-tick). Per file: name, status, previous name, and only the patch's added
 # and removed lines (no hunk headers, no context, both of which a clean base
 # update can shift), so a clean base update leaves the fingerprint unchanged; a file with no patch (binary, or too large) contributes its blob
-# SHA instead. A later head stays covered only while the fingerprint matches:
-# commit metadata (committer name, message, even a web-flow signature) is
-# author-controlled or API-mintable, so it cannot prove a commit was only a
-# base update, but the content can. A removed-and-re-added label pins afresh.
+# SHA instead. A later head stays covered when the fingerprint matches across a
+# GitHub base update, or when clean_base_merge_proof proves a clean base-merge
+# chain from the pinned head (including across stacked-parent landings or
+# clean agent-pushed base merges): commit metadata (committer name, message,
+# even a web-flow signature) is author-controlled or API-mintable, so it cannot
+# prove a commit was only a base update, whereas the verified merge content can.
+# A removed-and-re-added label pins afresh.
 # A missing state file reads as no pins; an unreadable one is an error, never
 # "no pins", since that would re-approve whatever head is there now.
-pinned() {  # <pr> <labelled-at> -> "<sha> <fingerprint>"
+pinned() {  # <pr> <labelled-at> -> "<sha> <fingerprint>[ <provenance>]"
   [ -e "$STATE_FILE" ] || return 0
   [ -f "$STATE_FILE" ] && [ -r "$STATE_FILE" ] || return 1
-  awk -v n="$1" -v l="$2" '$1 == n && $3 == l { h = $2 " " $4 } END { if (h) print h }' "$STATE_FILE"
+  awk -v n="$1" -v l="$2" '$1 == n && $3 == l { h = ($5 != "" ? $2 " " $4 " " $5 : $2 " " $4) } END { if (h) print h }' "$STATE_FILE"
 }
-pin() {  # <pr> <sha> <labelled-at> <fingerprint>
+pin() {  # <pr> <sha> <labelled-at> <fingerprint> [provenance]
   [ "$DRY_RUN" = "1" ] && return 0
-  mkdir -p "$(dirname "$STATE_FILE")" && echo "$1 $2 $3 $4" >>"$STATE_FILE"
+  mkdir -p "$(dirname "$STATE_FILE")" && echo "$1 $2 $3 $4${5:+ $5}" >>"$STATE_FILE"
+}
+MERGE_PROOF_NEG_FILE="$STATE_FILE.merge-proof-neg"
+merge_proof_spent_sec=0
+merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
+merge_proof_skip_strike=""  # "", "budget", or "policy"
+# Prove that <head-sha> is reachable from <pinned-sha> by 1..CLEAN_MERGE_MAX_HOPS
+# clean two-parent merges with BASE (zero manual edits or conflict resolutions,
+# and no 3-way overlaps on second_family_paths).
+# Exit codes: 0=clean, 1=definitive refusal (cached in MERGE_PROOF_NEG_FILE),
+# 2=transient API/timeout/budget/unexpected error (never cached; Steps 0/2 defer
+# and escalate after UNREADABLE_TICKS, Step 1 disarms fail-closed while holding the slot).
+clean_base_merge_proof() {  # <pinned-sha> <head-sha>
+  local verifier="$SCRIPT_DIR/verify_clean_base_merge.py" rc=0 glob cache_tag rem call_timeout shortened=0 t0 elapsed
+  local -a args
+  merge_proof_skip_strike=""
+  [ -f "$verifier" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  cache_tag=$(printf '%s\n%s\n%s\n%s\n' "$BASE" "$CLEAN_MERGE_MAX_HOPS" "${auth_state:-none}" "$auth_globs" | shasum -a 256 | cut -c1-16)
+  if [ -f "$MERGE_PROOF_NEG_FILE" ] && [ -r "$MERGE_PROOF_NEG_FILE" ] \
+     && awk -v a="$1" -v b="$2" -v c="$cache_tag" \
+          '$1 == a && $2 == b && $3 == c { f = 1; exit } END { exit !f }' "$MERGE_PROOF_NEG_FILE" 2>/dev/null; then
+    return 1
+  fi
+  rem=$(( merge_proof_budget_cap - merge_proof_spent_sec ))
+  if [ "$rem" -le 0 ]; then
+    merge_proof_skip_strike="budget"
+    return 2
+  fi
+  call_timeout="$MERGE_PROOF_TIMEOUT_SEC"
+  if [ "$rem" -lt "$call_timeout" ]; then
+    call_timeout="$rem"
+    shortened=1
+  fi
+  args=(--repo "$REPO" --base "$BASE" --pinned "$1" --head "$2"
+        --max-hops "$CLEAN_MERGE_MAX_HOPS" --timeout "$call_timeout")
+  if [ "$auth_state" = "ok" ]; then
+    while IFS= read -r glob; do
+      [ -n "$glob" ] && args+=(--forbid-overlap-glob "$glob")
+    done <<<"$auth_globs"
+  elif [ "$auth_state" = "unreadable" ]; then
+    args+=(--forbid-overlap-glob "*")
+  fi
+  t0=$SECONDS
+  python3 "$verifier" "${args[@]}" >/dev/null || rc=$?
+  elapsed=$(( SECONDS - t0 ))
+  merge_proof_spent_sec=$(( merge_proof_spent_sec + elapsed ))
+  case "$rc" in
+    0|1) ;;
+    *) rc=2 ;;
+  esac
+  if [ "$rc" -eq 2 ] && [ "$shortened" -eq 1 ] && [ "$elapsed" -ge "$call_timeout" ]; then
+    merge_proof_skip_strike="budget"
+    return 2
+  fi
+  if [ "$rc" -eq 1 ] && [ "$auth_state" = "unreadable" ]; then
+    merge_proof_skip_strike="policy"
+    return 2
+  fi
+  if [ "$rc" -eq 1 ] && [ "$DRY_RUN" != "1" ]; then
+    mkdir -p "$(dirname "$MERGE_PROOF_NEG_FILE")" 2>/dev/null \
+      && echo "$1 $2 $cache_tag" >>"$MERGE_PROOF_NEG_FILE" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+# Returns 0 if <slot>/<head> already escalated past UNREADABLE_TICKS, re-invoking
+# deduplicated notify so a failed comment post on the escalation tick recovers.
+merge_proof_locked_out() {  # <slot> <pr-json> <stage> <n> <head> <pinned-sha> <label> <reason-key> <last-act>
+  local slot="$1" pr_json="$2" stage="$3" pr_n="$4" pr_head="$5" pin_sha="$6" lbl="$7" rkey="$8" lact="$9" tries
+  tries=$(unreadable_ticks "$slot" "$pr_head")
+  [ "$tries" -ge "$UNREADABLE_TICKS" ] || return 1
+  log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} previously failed across $tries ticks; skipped"
+  notify "$pr_n" "$rkey" "$pr_head" "skipped: clean base-merge verification from \`${pin_sha:0:8}\` to \`${pr_head:0:8}\` failed or timed out across $tries consecutive checks. Once validation passes on \`${pr_head:0:8}\`, renew the \`$lbl\` label (remove it, then add it)."
+  record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification unreadable across $tries checks; renew $lbl" "$lact"
+  return 0
+}
+# Handle a transient exit-2 merge proof in Step 0 / Step 2:
+# - per-tick budget exhaustion or unreadable review policy defers without
+#   recording strikes against the PR so recovery is automatic next tick;
+# - otherwise record_unreadable escalates after UNREADABLE_TICKS with one notice
+#   and stops re-running the slow proof on subsequent ticks for the same head.
+handle_unreadable_merge_proof() {  # <slot> <pr-json> <stage> <n> <head> <pinned-sha> <label> <reason-key> <last-act>
+  local slot="$1" pr_json="$2" stage="$3" pr_n="$4" pr_head="$5" pin_sha="$6" lbl="$7" rkey="$8" lact="$9" tries
+  if [ "$merge_proof_skip_strike" = "budget" ]; then
+    log "#$pr_n clean base merge verification deferred: per-tick proof budget (${merge_proof_budget_cap}s) exhausted"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification deferred: per-tick proof budget exhausted" "$lact"
+    return 0
+  fi
+  if [ "$merge_proof_skip_strike" = "policy" ]; then
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} temporarily unreadable (review policy unreadable); skipped"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification deferred: review policy unreadable" "$lact"
+    return 0
+  fi
+  if ! record_unreadable "$slot" "$pr_head"; then
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} temporarily unreadable, and state could not be recorded ($UNREADABLE_FILE); skipped"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification temporarily unreadable" "$lact"
+    return 0
+  fi
+  tries=$(unreadable_ticks "$slot" "$pr_head")
+  if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} unreadable across $tries ticks; skipped"
+    notify "$pr_n" "$rkey" "$pr_head" "skipped: clean base-merge verification from \`${pin_sha:0:8}\` to \`${pr_head:0:8}\` failed or timed out across $tries consecutive checks. Once validation passes on \`${pr_head:0:8}\`, renew the \`$lbl\` label (remove it, then add it)."
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification unreadable across $tries checks; renew $lbl" "$lact"
+  else
+    log "#$pr_n clean base merge verification from ${pin_sha:0:8} to ${pr_head:0:8} temporarily unreadable ($tries of $UNREADABLE_TICKS); skipped"
+    record_observation "$pr_json" "$stage" automation_broken "$rkey" "clean base merge verification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$lact"
+  fi
+}
+update_pr_branch() {  # <pr> <expected-head-sha>
+  act gh api -X PUT "repos/$REPO/pulls/$1/update-branch" -f "expected_head_sha=$2"
 }
 # <head-sha>. GitHub's compare lists at most 300 files; a list that long may
 # be cut short, so it fails, and so does the approval that depends on it.
@@ -759,20 +996,42 @@ fingerprint() {
     | tojson' 2>/dev/null | shasum -a 256 | cut -c1-64
 }
 
-# An armed, labelled PR whose head has moved since its pin stays armed only if
-# its content still matches (GitHub's base updates move the head too).
+# An armed, labelled PR whose head has moved since its pin stays armed when a
+# GitHub base update preserves its fingerprint, or when clean_base_merge_proof
+# verifies a clean base-merge chain (required whenever a non-updater commit
+# postdates the label, even if the fingerprint matches).
 # --match-head-commit binds only the arming; a push after it would otherwise
 # merge. With no pin (armed by hand, or state lost) it is left alone.
+# Returns 0=approved, 1=changed/unverified, 2=transient proof error (disarm + hold).
 still_approved() {  # <pr> <head>
-  local at line sha fp now
-  at=$(latest_label_time "$1") || return 1
+  local times at pushed_at line sha fp prov now rc=0
+  times=$(approval_times "$1") || return 1
+  at=$({ grep '^L ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
+  pushed_at=$({ grep '^C ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$at" ] || return 0
   line=$(pinned "$1" "$at") || return 1
   [ -n "$line" ] || return 0
-  read -r sha fp <<<"$line"
+  read -r sha fp prov <<<"$line"
   [ "$sha" = "$2" ] && return 0
-  now=$(fingerprint "$2") && [ "$now" = "$fp" ] || return 1
-  pin "$1" "$2" "$at" "$fp" || true
+  now=$(fingerprint "$2") || return 1
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$at" ]]; then
+    clean_base_merge_proof "$sha" "$2" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      pin "$1" "$2" "$at" "$now" clean_merge || return 1
+      return 0
+    fi
+    return "$rc"
+  fi
+  if [ "$now" = "$fp" ]; then
+    pin "$1" "$2" "$at" "$now" || return 1
+    return 0
+  fi
+  clean_base_merge_proof "$sha" "$2" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    pin "$1" "$2" "$at" "$now" clean_merge || return 1
+    return 0
+  fi
+  return "$rc"
 }
 
 # Prints the latest label time, or nothing when there is no label event;
@@ -797,6 +1056,36 @@ unmet_required_checks() {
     unmet+=" $check=$state"
     [ "$check" = "review" ] && [ -n "$auth" ] && unmet+=" (required on an auth path: $auth)"
   done
+  echo "${unmet# }"
+}
+
+# <pr-json> -> space-separated "<check>=<state>" for each fast preflight check
+# that has not concluded SUCCESS on this head; empty when review may be requested.
+unmet_review_preflight_checks() {
+  local check state unmet="" checks=""
+  if [ -n "$REVIEW_PREFLIGHT_CHECKS_SET" ]; then
+    checks="$REVIEW_PREFLIGHT_CHECKS"
+  else
+    case " $REQUIRED_CHECKS " in
+      *" smoke "*) checks="smoke" ;;
+      *)
+        if [ -n "${FLEET_QUEUE_REQUIRED_CHECKS:-}" ] \
+           && jq -e 'type == "array" and any(.[]; . == "smoke")' <<<"$FLEET_QUEUE_REQUIRED_CHECKS" >/dev/null 2>&1; then
+          checks="smoke"
+        elif q -e '[rollup[] | select((.name // .context) == "smoke")] | length > 0' <<<"$1" >/dev/null; then
+          checks="smoke"
+        fi ;;
+    esac
+  fi
+  while IFS= read -r check; do
+    [ -n "$check" ] || continue
+    state=$(q -r --arg c "$check" '[rollup[] | select((.name // .context) == $c)
+             | (.conclusion // .state // "") | if . == "" then "PENDING" else . end]
+             | if length == 0 then "MISSING" elif all(. == "SUCCESS") then "SUCCESS"
+               else map(select(. != "SUCCESS")) | .[0] end' <<<"$1")
+    [ "$state" = "SUCCESS" ] && continue
+    unmet+=" $check=$state"
+  done < <(printf '%s\n' "$checks" | tr ' \t' '\n')
   echo "${unmet# }"
 }
 
@@ -1140,6 +1429,14 @@ declared=$(q -c --arg b "$BASE" --arg r "$READY_LABEL" --argjson turns "$declare
 declared_deferred=0
 declared_worked=0
 turn_open=""  # "<pr> <head>" of the draft being worked, closed when the step moves on
+# Reserve one full proof out of the shared tick budget for Steps 1 and 2
+# whenever the tick budget fits two or more proofs, without resetting total spend.
+merge_proof_spent_sec=0
+if [ "$MERGE_PROOF_TICK_BUDGET_SEC" -ge $(( MERGE_PROOF_TIMEOUT_SEC * 2 )) ]; then
+  merge_proof_budget_cap=$(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC ))
+else
+  merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
+fi
 while read -r pr; do
   [ -n "$pr" ] || continue
   [ -z "$turn_open" ] || { record_turn $turn_open; turn_open=""; }
@@ -1259,14 +1556,38 @@ while read -r pr; do
   pushed_at=$(grep '^C ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
   declared_last_act=$({ grep '^A ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$declared_at" ] || { log "#$n has no readable $READY_LABEL event; skipped"; record_observation "$pr" declared automation_broken declared-unreadable "no readable $READY_LABEL event" "$declared_last_act"; continue; }
-  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$declared_at" ]]; then
-    log "#$n has a commit from $pushed_at, after its declaration at $declared_at; remove and re-add $READY_LABEL to declare it"
-    notify "$n" declared-stale-push "$head" "not promoted: a commit from $pushed_at came after the \`$READY_LABEL\` label ($declared_at), so the declaration no longer covers this head. To declare this head, remove the label, then add it (AGENTS.md says who may)."
-    record_observation "$pr" declared needs_owner declared-stale-push "not promoted: commit after $READY_LABEL ($declared_at); renew label" "$declared_last_act"
-    continue
-  fi
   pinned_line=$(STATE_FILE="$READY_STATE_FILE" pinned "$n" "$declared_at") \
     || { log "#$n declaration state unreadable ($READY_STATE_FILE); skipped"; record_observation "$pr" declared automation_broken declared-unreadable "declaration state unreadable" "$declared_last_act"; continue; }
+  verified_clean_merge=0
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$declared_at" ]]; then
+    stale_ok=0
+    if [ -n "$pinned_line" ]; then
+      read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
+      if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
+        stale_ok=1
+      elif [ "$pinned_sha" != "$head" ]; then
+        if merge_proof_locked_out "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"; then
+          continue
+        fi
+        proof_rc=0
+        clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+        if [ "$proof_rc" -eq 0 ]; then
+          clear_unreadable "declared-merge-proof-$n"
+          stale_ok=1
+          verified_clean_merge=1
+        elif [ "$proof_rc" -eq 2 ]; then
+          handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"
+          continue
+        fi
+      fi
+    fi
+    if [ "$stale_ok" -ne 1 ]; then
+      log "#$n has a commit from $pushed_at, after its declaration at $declared_at; remove and re-add $READY_LABEL to declare it"
+      notify "$n" declared-stale-push "$head" "not promoted: a commit from $pushed_at came after the \`$READY_LABEL\` label ($declared_at), so the declaration no longer covers this head. To declare this head, remove the label, then add it (AGENTS.md says who may)."
+      record_observation "$pr" declared needs_owner declared-stale-push "not promoted: commit after $READY_LABEL ($declared_at); renew label" "$declared_last_act"
+      continue
+    fi
+  fi
   if [ -z "$pinned_line" ]; then
     age=$(minutes_since "$declared_at")
     if [ "$age" -gt "$PIN_WINDOW_MIN" ]; then
@@ -1280,17 +1601,42 @@ while read -r pr; do
       || { log "#$n could not record its declaration; skipped"; continue; }
     declared_fp="$fp"
   else
-    read -r pinned_sha pinned_fp <<<"$pinned_line"
+    read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
     declared_fp="$pinned_fp"
     if [ "$pinned_sha" != "$head" ]; then
       fp=$(fingerprint "$head") || { log "#$n diff unreadable; declaration skipped"; record_observation "$pr" declared automation_broken declared-unreadable "diff unreadable for pin verify" "$declared_last_act"; continue; }
       if [ "$fp" != "$pinned_fp" ]; then
-        log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
-        notify "$n" declared-changed "$head" "not promoted: the change differs from what was declared at \`${pinned_sha:0:8}\` (more than a base update). To declare \`${head:0:8}\`, remove the \`$READY_LABEL\` label, then add it (AGENTS.md says who may)."
-        record_observation "$pr" declared needs_owner declared-changed "not promoted: diff changed since declaration at ${pinned_sha:0:8}; renew $READY_LABEL" "$declared_last_act"
-        continue
+        if [ "$verified_clean_merge" -eq 1 ]; then
+          log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
+        else
+          if merge_proof_locked_out "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"; then
+            continue
+          fi
+          proof_rc=0
+          clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+          if [ "$proof_rc" -eq 0 ]; then
+            clear_unreadable "declared-merge-proof-$n"
+            verified_clean_merge=1
+            log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying declaration forward"
+          elif [ "$proof_rc" -eq 2 ]; then
+            handle_unreadable_merge_proof "declared-merge-proof-$n" "$pr" declared "$n" "$head" "$pinned_sha" "$READY_LABEL" declared-merge-proof-unreadable "$declared_last_act"
+            continue
+          else
+            log "#$n changed since its declaration at ${pinned_sha:0:8}; remove and re-add $READY_LABEL to declare ${head:0:8}"
+            notify "$n" declared-changed "$head" "not promoted: the change differs from what was declared at \`${pinned_sha:0:8}\` (more than a base update). To declare \`${head:0:8}\`, remove the \`$READY_LABEL\` label, then add it (AGENTS.md says who may)."
+            record_observation "$pr" declared needs_owner declared-changed "not promoted: diff changed since declaration at ${pinned_sha:0:8}; renew $READY_LABEL" "$declared_last_act"
+            continue
+          fi
+        fi
       fi
-      STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" || true
+      if [ "$verified_clean_merge" -eq 1 ]; then
+        STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" clean_merge \
+          || { log "#$n could not record its carried declaration; skipped"; continue; }
+      else
+        STATE_FILE="$READY_STATE_FILE" pin "$n" "$head" "$declared_at" "$fp" \
+          || { log "#$n could not record its declaration update; skipped"; continue; }
+      fi
+      declared_fp="$fp"
     fi
   fi
 
@@ -1308,6 +1654,79 @@ while read -r pr; do
 
   others='[rollup[] | select((.name // .context) != "review")] as $o | {statusCheckRollup: $o}'
   if [ "$(q "$others | failed | length" <<<"$pr")" -gt 0 ]; then
+    if [ "$INFRA_RETRY_MAX" -gt 0 ] \
+       && [ "$(q "$others | pending | length" <<<"$pr")" -eq 0 ] \
+       && infra_run=$(macos_runner_candidate_run "$(q -c "$others" <<<"$pr")"); then
+      infra_rc=0
+      infra_failed_epoch=$(classify_infra_failure "$infra_run" "$head") || infra_rc=$?
+      case "$infra_failed_epoch" in ''|*[!0-9]*) infra_failed_epoch=0 ;; esac
+      if [ "$infra_rc" -eq 2 ]; then
+        clear_unreadable "declared-infra-$n"
+        log "#$n declared ready; unassigned-runner retry already in progress or in CI grace on run $infra_run; waiting"
+        continue
+      elif [ "$infra_rc" -ge 3 ]; then
+        if ! record_unreadable "declared-infra-$n" "$head"; then
+          log "#$n declared ready; unassigned-runner classification unreadable on run $infra_run, and state could not be recorded ($UNREADABLE_FILE); deferring"
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification temporarily unreadable" "$declared_last_act"
+          continue
+        fi
+        tries=$(unreadable_ticks "declared-infra-$n" "$head")
+        if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+          log "#$n declared ready; unassigned-runner classification unreadable on run $infra_run across $tries ticks; skipped"
+          notify "$n" declared-infra-unreadable "$head" "not promoted: \`macos platform tests\` failure on run \`$infra_run\` could not be classified across $tries consecutive checks. Re-run the workflow or check CI manually."
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification unreadable across $tries checks" "$declared_last_act"
+        else
+          log "#$n declared ready; unassigned-runner classification temporarily unreadable on run $infra_run ($tries of $UNREADABLE_TICKS); deferring"
+          record_observation "$pr" declared automation_broken declared-unreadable "unassigned-runner classification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$declared_last_act"
+        fi
+        continue
+      elif [ "$infra_rc" -eq 0 ]; then
+        clear_unreadable "declared-infra-$n"
+        if ! infra_state=$(infra_retry_state "$n" "$declared_at"); then
+          log "#$n declared ready; infra retry state unreadable ($INFRA_RETRIES_FILE); skipping retry"
+          record_observation "$pr" declared automation_broken declared-unreadable "infra retry state unreadable" "$declared_last_act"
+          continue
+        fi
+        read -r infra_attempts infra_next_at <<<"$infra_state"
+        now_epoch=$(date -u +%s)
+        if [ "$infra_attempts" -ge "$INFRA_RETRY_MAX" ]; then
+          log "#$n declared ready; macOS runner starvation exhausted ($infra_attempts/$INFRA_RETRY_MAX) on run $infra_run; skipped"
+          notify "$n" declared-infra-exhausted "$head" "not promoted: \`macos platform tests\` exhausted $infra_attempts automatic macOS runner recovery attempt(s) (repeated runner unavailability or refused re-runs). Re-run the workflow once runners recover, or remove and re-add \`$READY_LABEL\` to reset retries."
+          record_observation "$pr" declared automation_broken declared-infra-exhausted "not promoted: macos platform tests exhausted $infra_attempts automatic recovery attempts" "$declared_last_act"
+          continue
+        fi
+        next_attempts=$((infra_attempts + 1))
+        wait_until="$infra_next_at"
+        if [ "$infra_failed_epoch" -gt 0 ]; then
+          cool_until=$(( infra_failed_epoch + $(infra_backoff_seconds "$next_attempts") ))
+          [ "$cool_until" -gt "$wait_until" ] && wait_until="$cool_until"
+        fi
+        if [ "$now_epoch" -lt "$wait_until" ]; then
+          rem_min=$(( (wait_until - now_epoch + 59) / 60 ))
+          log "#$n declared ready; macOS runner starvation on run $infra_run; backoff ${rem_min}m remaining (retry $next_attempts of $INFRA_RETRY_MAX)"
+          continue
+        fi
+        next_at=$(( now_epoch + $(infra_backoff_seconds $((next_attempts + 1))) ))
+        # Persist first: if state cannot be recorded, re-running would repeat forever.
+        if ! record_infra_retry "$n" "$declared_at" "$next_attempts" "$next_at"; then
+          log "#$n declared ready; could not record infra retry state ($INFRA_RETRIES_FILE); not re-running"
+          record_observation "$pr" declared automation_broken declared-unreadable "could not persist infra retry state" "$declared_last_act"
+          continue
+        fi
+        if infra_out=$(act gh run rerun "$infra_run" --failed -R "$REPO" 2>&1); then
+          [ -n "$infra_out" ] && echo "$infra_out"
+          log "#$n declared ready; macOS runner starvation on run $infra_run; started infra retry $next_attempts of $INFRA_RETRY_MAX"
+        elif grep -qiE "already running|already in progress|status is (in_progress|queued|waiting|pending|requested)" <<<"$infra_out"; then
+          record_infra_retry "$n" "$declared_at" "$infra_attempts" "$infra_next_at" || true
+          log "#$n declared ready; run $infra_run already in progress; waiting without burning infra retry"
+        else
+          log "#$n declared ready; infra rerun of $infra_run refused (counted as attempt $next_attempts of $INFRA_RETRY_MAX): $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
+        fi
+        continue
+      else
+        clear_unreadable "declared-infra-$n"
+      fi
+    fi
     failed_names=$(q -r "$others | failed | map(.name // .context) | unique | join(\", \")" <<<"$pr")
     log "#$n declared ready but checks failed on ${head:0:8}; skipped"
     notify "$n" declared-failing "$head" "not promoted: $failed_names failed on this head. Fix it, then renew the declaration (remove the \`$READY_LABEL\` label, then add it)."
@@ -1325,24 +1744,34 @@ while read -r pr; do
         notify "$n" declared-review "$head" "not promoted: the \`review\` check needs action on this head (open findings, or a required model family still missing). Fix or dispose the findings; a push needs the declaration renewed (remove the \`$READY_LABEL\` label, then add it)."
         record_observation "$pr" declared needs_owner declared-review "not promoted: review=ACTION_REQUIRED (open findings or missing required family)" "$declared_last_act"
         # A missing second family reads as ACTION_REQUIRED too, and the shared
-        # sweep supplies it to a draft only on request.
+        # sweep supplies it to a draft only on request. Wait for fast preflight
+        # checks (such as `smoke`) before spending a shared-host review slot.
         if ! q -e --arg a "$REVIEW_REQUEST_LABEL" --arg h "$REVIEW_HOLD_LABEL" 'labelled($a) or labelled($h)' <<<"$pr" >/dev/null; then
-          log "#$n declared ready; requesting the review it still needs"
-          act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-            || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+          if preflight_unmet=$(unmet_review_preflight_checks "$pr") && [ -n "$preflight_unmet" ]; then
+            log "#$n declared ready; deferring $REVIEW_REQUEST_LABEL until preflight passes ($preflight_unmet)"
+          else
+            log "#$n declared ready; requesting the review it still needs"
+            act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+              || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+          fi
         fi ;;
       *review=*)
         # Not reviewed yet. A draft is reviewed by the shared sweep only on
         # request, so the declaration carries the request: added once, and
-        # only while there is no passing review to wait for.
+        # only while there is no passing review to wait for and fast preflight
+        # checks (such as `smoke`) have passed.
         if q -e --arg h "$REVIEW_HOLD_LABEL" 'labelled($h)' <<<"$pr" >/dev/null; then
           log "#$n declared ready but labelled $REVIEW_HOLD_LABEL; no review is requested for it"
           notify "$n" declared-review-held "$head" "waiting: this PR carries both \`$READY_LABEL\` and \`$REVIEW_HOLD_LABEL\`. It is promoted only once its \`review\` check passes, and the hold stops the shared host reviewing it; remove one of the two, or record a review yourself."
           record_observation "$pr" declared needs_owner declared-review-held "waiting: carries both $READY_LABEL and $REVIEW_HOLD_LABEL" "$declared_last_act"
         elif ! q -e --arg a "$REVIEW_REQUEST_LABEL" 'labelled($a)' <<<"$pr" >/dev/null; then
-          log "#$n declared ready; requesting its review"
-          act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
-            || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+          if preflight_unmet=$(unmet_review_preflight_checks "$pr") && [ -n "$preflight_unmet" ]; then
+            log "#$n declared ready; deferring $REVIEW_REQUEST_LABEL until preflight passes ($preflight_unmet)"
+          else
+            log "#$n declared ready; requesting its review"
+            act gh pr edit "$n" -R "$REPO" --add-label "$REVIEW_REQUEST_LABEL" \
+              || log "#$n could not be labelled $REVIEW_REQUEST_LABEL; retried next tick"
+          fi
         fi ;;
     esac
     continue
@@ -1405,6 +1834,7 @@ while read -r pr; do
   # approval that cannot be pinned is withdrawn; the declaration then stands
   # and the next tick promotes it again.
   if at=$(latest_label_time "$n") && [ -n "$at" ] && pin "$n" "$head" "$at" "$declared_fp"; then
+    clear_infra_retries "$n" || true
     act gh pr edit "$n" -R "$REPO" --remove-label "$READY_LABEL" \
       || log "#$n queued; $READY_LABEL could not be removed and is retried next tick"
   else
@@ -1416,6 +1846,15 @@ done <<<"$declared"
 [ -z "$turn_open" ] || record_turn $turn_open
 [ "$declared_deferred" -eq 0 ] \
   || log "$declared_deferred declared draft(s) left for the next tick: ${SECONDS}s in, past PR_QUEUE_DECLARED_DEADLINE_SEC=$DECLARED_DEADLINE_SEC, so the approved PRs keep their time"
+
+# Unlock the reserved proof budget for Steps 1 and 2 while keeping total
+# Step 0 + Steps 1-2 proof spend bounded by MERGE_PROOF_TICK_BUDGET_SEC
+# (clamping any 1s timer overshoot from Step 0 so the reserved proof still fits).
+if [ "$MERGE_PROOF_TICK_BUDGET_SEC" -ge $(( MERGE_PROOF_TIMEOUT_SEC * 2 )) ] \
+   && [ "$merge_proof_spent_sec" -gt $(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC )) ]; then
+  merge_proof_spent_sec=$(( MERGE_PROOF_TICK_BUDGET_SEC - MERGE_PROOF_TIMEOUT_SEC ))
+fi
+merge_proof_budget_cap="$MERGE_PROOF_TICK_BUDGET_SEC"
 
 # --- 1. tidy the slot -----------------------------------------------------------
 # Arms this script made: "<pr> <armed-at> <subject-key>" per line. An armed PR
@@ -1510,10 +1949,10 @@ clear_refused_arms() {  # <pr>
   awk -v n="$1" '$1 != n' "$ARM_REFUSALS_FILE" >"$ARM_REFUSALS_FILE.tmp" && mv "$ARM_REFUSALS_FILE.tmp" "$ARM_REFUSALS_FILE"
 }
 # A refusal is not always a check that is late or stuck: a required check may
-# never have started on the head at all. CodeQL default setup does not start
-# its analysis on a head Dependabot pushed itself, so branch protection waits
-# on `Analyze (...)` checks that will never come, and re-running a job cannot
-# help. From the PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS-th refusal on a head
+# never have started on the head at all — for example, `Analyze (...)` when a
+# branch predates the repository's CodeQL workflow or its `pull_request`
+# trigger did not run on that head, so re-running a job cannot help. From the
+# PR_QUEUE_ARM_ABSENT_CHECK_NOTICE_TICKS-th refusal on a head
 # (default 3), the queue looks for required checks with no run and no status
 # on it and, if it finds any, says so on the PR. The required names are the
 # ones the fleet runner's pre-arm wrapper enforces, FLEET_QUEUE_REQUIRED_CHECKS
@@ -1555,7 +1994,7 @@ absent_checks_notice() {  # <names, one per line> -> what to tell the PR about t
     echo "queue found no run or status for $names on this head. Check the workflow trigger and prerequisite jobs."
     return 0
   fi
-  echo "$names never started on this head, so the queue cannot arm it. If Dependabot pushed this head itself, CodeQL default setup does not start its analysis; a push by the agents' GitHub App does (\`gh pr update-branch\` when the branch is behind its base, otherwise an empty commit). A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
+  echo "$names never started on this head, so the queue cannot arm it. Update the branch from \`$BASE\` (\`gh pr update-branch\` when behind, otherwise push an empty commit from the agents' GitHub App) so CodeQL analysis starts on this head. A push makes the approval stale, so remove and re-add \`$LABEL\` once checks pass."
 }
 armed_by_script() {  # <pr> <enabledAt>
   local at
@@ -1646,8 +2085,13 @@ while read -r pr; do
     hold_reason="a disarmed PR needs its squash subject refreshed"
   elif [ "$(jq -r .mergeable <<<"$pr")" = "CONFLICTING" ]; then
     reason="CONFLICTING"
-  elif ! still_approved "$n" "$(jq -r .headRefOid <<<"$pr")"; then
-    reason="its head changed since the approval"
+  elif still_rc=0; still_approved "$n" "$(jq -r .headRefOid <<<"$pr")" || still_rc=$?; [ "$still_rc" -ne 0 ]; then
+    if [ "$still_rc" -eq 2 ]; then
+      reason="its approval check could not run"
+      hold_reason="a disarmed PR's approval check could not run"
+    else
+      reason="its head changed since the approval"
+    fi
   elif unmet=$(REQUIRED_CHECKS="$REQUIRED_CHECKS${verdict:+ review}" unmet_required_checks "$pr") && [ -n "$unmet" ]; then
     # Anything but SUCCESS disarms: review is not a branch-protection check,
     # so an armed PR would otherwise merge without it (NEUTRAL means
@@ -1725,15 +2169,41 @@ while read -r pr; do
   pushed_at=$(grep '^C ' <<<"$times" | cut -d' ' -f2 | sort | tail -1)
   last_act=$({ grep '^A ' <<<"$times" || true; } | cut -d' ' -f2 | sort | tail -1)
   [ -n "$labelled_at" ] || { log "#$n has no readable label event; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken timeline-unreadable "no readable $LABEL event" "$last_act"; continue; }
-  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$labelled_at" ]]; then
-    log "#$n has a commit from $pushed_at, after its approval at $labelled_at; remove and re-add $LABEL to approve it"
-    notify "$n" stale-push "$(jq -r .headRefOid <<<"$pr")" "skipped: a commit from $pushed_at came after the \`$LABEL\` label ($labelled_at), so the approval no longer covers this head. Once validation passes again, the approval needs renewing: remove the label, then add it (AGENTS.md says who may)."
-    mark_evaluated "$n"
-    record_observation "$pr" queued needs_owner stale-push "skipped: commit from $pushed_at after $LABEL ($labelled_at); renew label" "$last_act"
-    continue
-  fi
   head=$(jq -r .headRefOid <<<"$pr")
   pinned_line=$(pinned "$n" "$labelled_at") || { log "#$n approval state unreadable ($STATE_FILE); skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken state-unreadable "approval state unreadable" "$last_act"; continue; }
+  verified_clean_merge=0
+  if [ -n "$pushed_at" ] && [[ "$pushed_at" > "$labelled_at" ]]; then
+    stale_ok=0
+    if [ -n "$pinned_line" ]; then
+      read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
+      if [ "$pinned_sha" = "$head" ] && [ "$pinned_prov" = "clean_merge" ]; then
+        stale_ok=1
+      elif [ "$pinned_sha" != "$head" ]; then
+        if merge_proof_locked_out "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"; then
+          mark_evaluated "$n"
+          continue
+        fi
+        proof_rc=0
+        clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+        if [ "$proof_rc" -eq 0 ]; then
+          clear_unreadable "queue-merge-proof-$n"
+          stale_ok=1
+          verified_clean_merge=1
+        elif [ "$proof_rc" -eq 2 ]; then
+          mark_evaluated "$n"
+          handle_unreadable_merge_proof "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"
+          continue
+        fi
+      fi
+    fi
+    if [ "$stale_ok" -ne 1 ]; then
+      log "#$n has a commit from $pushed_at, after its approval at $labelled_at; remove and re-add $LABEL to approve it"
+      notify "$n" stale-push "$head" "skipped: a commit from $pushed_at came after the \`$LABEL\` label ($labelled_at), so the approval no longer covers this head. Once validation passes again, the approval needs renewing: remove the label, then add it (AGENTS.md says who may)."
+      mark_evaluated "$n"
+      record_observation "$pr" queued needs_owner stale-push "skipped: commit from $pushed_at after $LABEL ($labelled_at); renew label" "$last_act"
+      continue
+    fi
+  fi
   if [ -z "$pinned_line" ]; then
     # Pin only a label the script sees soon after it went on. An older label
     # with no pin (the script was down, or its state was lost) no longer says
@@ -1749,17 +2219,43 @@ while read -r pr; do
     fp=$(fingerprint "$head") || { log "#$n diff unreadable; cannot record what was approved; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken diff-unreadable "diff unreadable for approval pin" "$last_act"; continue; }
     pin "$n" "$head" "$labelled_at" "$fp" || { log "#$n could not record its approval; skipped"; continue; }
   else
-    read -r pinned_sha pinned_fp <<<"$pinned_line"
+    read -r pinned_sha pinned_fp pinned_prov <<<"$pinned_line"
     if [ "$pinned_sha" != "$head" ]; then
       fp=$(fingerprint "$head") || { log "#$n diff unreadable; skipped"; mark_evaluated "$n"; record_observation "$pr" queued automation_broken diff-unreadable "diff unreadable for approval verify" "$last_act"; continue; }
       if [ "$fp" != "$pinned_fp" ]; then
-        log "#$n changed since its approval at ${pinned_sha:0:8}; remove and re-add $LABEL to approve ${head:0:8}"
-        notify "$n" changed "$head" "skipped: the change differs from what was approved at \`${pinned_sha:0:8}\` (more than a base update). Once validation passes on \`${head:0:8}\`, the approval needs renewing: remove the \`$LABEL\` label, then add it (AGENTS.md says who may)."
-        mark_evaluated "$n"
-        record_observation "$pr" queued needs_owner changed "skipped: diff changed since approval at ${pinned_sha:0:8}; renew $LABEL" "$last_act"
-        continue
+        if [ "$verified_clean_merge" -eq 1 ]; then
+          log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying approval forward"
+        else
+          if merge_proof_locked_out "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"; then
+            mark_evaluated "$n"
+            continue
+          fi
+          proof_rc=0
+          clean_base_merge_proof "$pinned_sha" "$head" || proof_rc=$?
+          if [ "$proof_rc" -eq 0 ]; then
+            clear_unreadable "queue-merge-proof-$n"
+            verified_clean_merge=1
+            log "#$n clean base merge from ${pinned_sha:0:8} to ${head:0:8} verified; carrying approval forward"
+          elif [ "$proof_rc" -eq 2 ]; then
+            mark_evaluated "$n"
+            handle_unreadable_merge_proof "queue-merge-proof-$n" "$pr" queued "$n" "$head" "$pinned_sha" "$LABEL" diff-unreadable "$last_act"
+            continue
+          else
+            log "#$n changed since its approval at ${pinned_sha:0:8}; remove and re-add $LABEL to approve ${head:0:8}"
+            notify "$n" changed "$head" "skipped: the change differs from what was approved at \`${pinned_sha:0:8}\` (more than a base update). Once validation passes on \`${head:0:8}\`, the approval needs renewing: remove the \`$LABEL\` label, then add it (AGENTS.md says who may)."
+            mark_evaluated "$n"
+            record_observation "$pr" queued needs_owner changed "skipped: diff changed since approval at ${pinned_sha:0:8}; renew $LABEL" "$last_act"
+            continue
+          fi
+        fi
       fi
-      pin "$n" "$head" "$labelled_at" "$fp" || true
+      if [ "$verified_clean_merge" -eq 1 ]; then
+        pin "$n" "$head" "$labelled_at" "$fp" clean_merge \
+          || { log "#$n could not record its carried approval; skipped"; continue; }
+      else
+        pin "$n" "$head" "$labelled_at" "$fp" \
+          || { log "#$n could not record its approval update; skipped"; continue; }
+      fi
     fi
   fi
   ordered+="$labelled_at $n $head ${last_act:--}"$'\n'
@@ -1811,6 +2307,7 @@ if [ -n "$holder" ]; then
     fi
   fi
   if [ "$(jq -r .mergeStateStatus <<<"$holder")" = "BEHIND" ]; then
+    holder_head=$(jq -r .headRefOid <<<"$holder")
     # The operator's label outranks arm attribution here as in the tidy loop:
     # a re-arm within the tolerance of the queue's own record is still theirs.
     if ! jq -e --arg l "$OPERATOR_ARMED_LABEL" 'any(.labels[]?; .name == $l)' <<<"$holder" >/dev/null \
@@ -1820,7 +2317,7 @@ if [ -n "$holder" ]; then
       # Disarm now and update; the queue re-arms it once the new head passes.
       log "#$n armed and BEHIND; disarming to update"
       act gh pr merge "$n" -R "$REPO" --disable-auto || { log "#$n disarm failed; not updating"; exit 0; }
-      act gh pr update-branch "$n" -R "$REPO" || true
+      update_pr_branch "$n" "$holder_head" || true
     else
       # A hand-armed PR is the operator's: only update it, after the grace.
       moved=$(gh api "repos/$REPO/commits/$BASE" --jq .commit.committer.date) || moved=""
@@ -1830,7 +2327,7 @@ if [ -n "$holder" ]; then
         idle=$(minutes_since "$since")
         if [ "$idle" -ge "$BASE_GRACE_MIN" ]; then
           log "#$n armed and BEHIND, ${idle}m without GitHub updating it; updating"
-          act gh pr update-branch "$n" -R "$REPO" || true
+          update_pr_branch "$n" "$holder_head" || true
         fi
       fi
     fi
@@ -2019,78 +2516,195 @@ while read -r labelled_at n head last_act; do
       record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
     fi
   fi
-  if [ "$failed" -gt 0 ] && { [ "$(jq -r .mergeStateStatus <<<"$pr")" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; }; then
+  infra_state_ok=1
+  infra_attempts=0
+  infra_next_at=0
+  if [ "$INFRA_RETRY_MAX" -gt 0 ]; then
+    if infra_state=$(infra_retry_state "$n" "$labelled_at"); then
+      read -r infra_attempts infra_next_at <<<"$infra_state"
+    else
+      infra_state_ok=0
+    fi
+  fi
+  pr_merge_state=$(jq -r .mergeStateStatus <<<"$pr")
+  infra_run=""
+  if [ "$failed" -gt 0 ] && [ "$INFRA_RETRY_MAX" -gt 0 ]; then
+    infra_run=$(macos_runner_candidate_run "$pr") || infra_run=""
+  fi
+  if [ "$failed" -gt 0 ] && { [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ] || [ "$infra_attempts" -gt 0 ] || [ "$infra_state_ok" -eq 0 ] || [ -n "$infra_run" ]; }; then
     # An unretried BEHIND PR is updated onto the fresh base first; once its
-    # retry is spent on this head (or an unrecorded pre-existing label) and
-    # checks still fail, base moves no longer re-update it.
+    # retry is spent on this head (or an unrecorded pre-existing label), or while
+    # an infra-retry lineage is in backoff (including initial cooldown) or
+    # exhausted, base moves do not loop it back into update-branch.
     if [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
       continue  # its run is still going; failed jobs can be re-run once it ends
     fi
-    if [ "$has_retried" -eq 1 ]; then
-      failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
-      mark_evaluated "$n"
-      if [ "$(refused_reruns "$n" "$head")" -ge "$RERUN_TRIES" ]; then
-        log "#$n: GitHub would not re-run its failed checks on ${head:0:8}; skipped until $RETRIED_LABEL is removed"
-        record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names; re-run/fix and remove $RETRIED_LABEL" "$last_act"
-        continue
-      fi
-      log "#$n: $failed check(s) still failing after one retry; skipped until $RETRIED_LABEL is removed"
-      notify "$n" failing "$head" "skipped: $failed_names still failing after one automatic re-run. Fix it, then remove the \`$RETRIED_LABEL\` label."
-      record_observation "$pr" queued needs_owner failing "skipped: $failed_names still failing after auto-retry; fix and remove $RETRIED_LABEL" "$last_act"
-      continue
-    fi
-    runs=$(q -r 'failed | [.[] | (.detailsUrl // .targetUrl // "")
-                           | capture("/actions/runs/(?<id>[0-9]+)") | .id]
-                 | unique | .[]' <<<"$pr") \
-      || { log "#$n could not read its failing checks; skipped"; continue; }
-    if [ -z "$runs" ]; then
-      log "#$n: $failed failing check(s) are not Actions runs; skipped"
-      mark_evaluated "$n"
-      record_observation "$pr" queued needs_owner failing "skipped: failing non-Actions check(s)" "$last_act"
-      continue
-    fi
-    # Mark first: if the marker cannot be applied, re-running would repeat forever.
-    act gh pr edit "$n" -R "$REPO" --add-label "$RETRIED_LABEL" \
-      || { log "#$n could not apply $RETRIED_LABEL; not re-running"; continue; }
-    record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
-    started=0
-    for run in $runs; do
-      if out=$(act gh run rerun "$run" --failed -R "$REPO" 2>&1); then
-        started=$((started + 1))
-        [ -n "$out" ] && echo "$out"
-      else
-        log "#$n: run $run did not re-run: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
-      fi
-    done
-    if [ "$started" -eq 0 ]; then
-      if ! record_refused_rerun "$n" "$head"; then
-        # Uncounted, the tries never run out: keep the marker rather than loop.
-        log "#$n: no re-run started, and the refusal could not be recorded ($RERUNS_FILE); leaving $RETRIED_LABEL on"
-        continue
-      fi
-      tries=$(refused_reruns "$n" "$head")
-      if [ "$tries" -ge "$RERUN_TRIES" ]; then
-        # Toggling the label every tick would bury the PR's timeline (#3036).
-        failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
-        log "#$n: no re-run started in $tries tries on ${head:0:8}; leaving $RETRIED_LABEL on"
-        notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $failed_names ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
+    if [ -n "$infra_run" ]; then
+      infra_rc=0
+      infra_failed_epoch=$(classify_infra_failure "$infra_run" "$head") || infra_rc=$?
+      case "$infra_failed_epoch" in ''|*[!0-9]*) infra_failed_epoch=0 ;; esac
+      if [ "$infra_rc" -eq 2 ]; then
+        clear_unreadable "queue-infra-$n"
+        log "#$n: unassigned-runner retry already in progress or in CI grace on run $infra_run; trying next PR"
         mark_evaluated "$n"
-        record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names ($tries tries)" "$last_act"
-      elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
-        clear_retried_head "$n" || true
-        log "#$n: no re-run started; retry not spent ($tries of $RERUN_TRIES)"
+        continue
+      elif [ "$infra_rc" -ge 3 ]; then
+        mark_evaluated "$n"
+        if ! record_unreadable "queue-infra-$n" "$head"; then
+          log "#$n: unassigned-runner classification unreadable on run $infra_run, and state could not be recorded ($UNREADABLE_FILE); deferring and trying next PR"
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification temporarily unreadable" "$last_act"
+          continue
+        fi
+        tries=$(unreadable_ticks "queue-infra-$n" "$head")
+        if [ "$tries" -ge "$UNREADABLE_TICKS" ]; then
+          log "#$n: unassigned-runner classification unreadable on run $infra_run across $tries ticks; trying next PR"
+          notify "$n" infra-unreadable "$head" "skipped: \`macos platform tests\` failure on run \`$infra_run\` could not be classified across $tries consecutive checks. Re-run the workflow or check CI manually."
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification unreadable across $tries checks" "$last_act"
+        else
+          log "#$n: unassigned-runner classification temporarily unreadable on run $infra_run ($tries of $UNREADABLE_TICKS); deferring and trying next PR"
+          record_observation "$pr" queued automation_broken infra-unreadable "unassigned-runner classification temporarily unreadable ($tries/$UNREADABLE_TICKS)" "$last_act"
+        fi
+        continue
+      elif [ "$infra_rc" -eq 0 ]; then
+        clear_unreadable "queue-infra-$n"
+        if [ "$infra_state_ok" -ne 1 ]; then
+          log "#$n: infra retry state unreadable ($INFRA_RETRIES_FILE); skipping retry"
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken state-unreadable "infra retry state unreadable" "$last_act"
+          continue
+        fi
+        now_epoch=$(date -u +%s)
+        if [ "$infra_attempts" -ge "$INFRA_RETRY_MAX" ]; then
+          log "#$n: macOS runner starvation exhausted ($infra_attempts/$INFRA_RETRY_MAX) on run $infra_run; skipped"
+          mark_evaluated "$n"
+          notify "$n" infra-exhausted "$head" "skipped: \`macos platform tests\` exhausted $infra_attempts automatic macOS runner recovery attempt(s) (repeated runner unavailability or refused re-runs). Re-run the workflow once runners recover, or remove and re-add \`$LABEL\` to reset retries."
+          record_observation "$pr" queued automation_broken infra-exhausted "skipped: macos platform tests exhausted $infra_attempts automatic recovery attempts" "$last_act"
+          continue
+        fi
+        next_attempts=$((infra_attempts + 1))
+        wait_until="$infra_next_at"
+        if [ "$infra_failed_epoch" -gt 0 ]; then
+          cool_until=$(( infra_failed_epoch + $(infra_backoff_seconds "$next_attempts") ))
+          [ "$cool_until" -gt "$wait_until" ] && wait_until="$cool_until"
+        fi
+        if [ "$now_epoch" -lt "$wait_until" ]; then
+          rem_min=$(( (wait_until - now_epoch + 59) / 60 ))
+          log "#$n: macOS runner starvation on run $infra_run; backoff ${rem_min}m remaining (retry $next_attempts of $INFRA_RETRY_MAX); trying next PR"
+          mark_evaluated "$n"
+          continue
+        fi
+        next_at=$(( now_epoch + $(infra_backoff_seconds $((next_attempts + 1))) ))
+        # Persist first: if state cannot be recorded, re-running would repeat forever.
+        if ! record_infra_retry "$n" "$labelled_at" "$next_attempts" "$next_at"; then
+          log "#$n: could not record infra retry state ($INFRA_RETRIES_FILE); not re-running"
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken state-unreadable "could not persist infra retry state" "$last_act"
+          continue
+        fi
+        if [ "$pr_merge_state" = "BEHIND" ]; then
+          log "#$n: macOS runner starvation backoff elapsed while BEHIND; updating onto $BASE (infra retry $next_attempts of $INFRA_RETRY_MAX)"
+          act gh pr update-branch "$n" -R "$REPO" || log "#$n: infra backoff update-branch failed (counted as attempt $next_attempts of $INFRA_RETRY_MAX)"
+          mark_evaluated "$n"
+          exit 0
+        fi
+        if infra_out=$(act gh run rerun "$infra_run" --failed -R "$REPO" 2>&1); then
+          [ -n "$infra_out" ] && echo "$infra_out"
+          log "#$n: macOS runner starvation on run $infra_run; started infra retry $next_attempts of $INFRA_RETRY_MAX (without $RETRIED_LABEL); trying next PR"
+        elif grep -qiE "already running|already in progress|status is (in_progress|queued|waiting|pending|requested)" <<<"$infra_out"; then
+          record_infra_retry "$n" "$labelled_at" "$infra_attempts" "$infra_next_at" || true
+          log "#$n: run $infra_run already in progress; trying next PR without burning infra retry"
+        else
+          log "#$n: infra rerun of $infra_run refused (counted as attempt $next_attempts of $INFRA_RETRY_MAX): $(tr '\n' ' ' <<<"$infra_out" | cut -c1-300)"
+        fi
+        mark_evaluated "$n"
+        continue
       else
-        log "#$n: no re-run started, and $RETRIED_LABEL could not be removed; remove it by hand to retry"
+        clear_unreadable "queue-infra-$n"
       fi
-    else
-      log "#$n: $failed failing check(s); re-ran $started run(s) once"
     fi
-    continue
+    if [ "$pr_merge_state" != "BEHIND" ] || [ "$has_retried" -eq 1 ]; then
+      if [ "$has_retried" -eq 1 ]; then
+        failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
+        mark_evaluated "$n"
+        if [ "$(refused_reruns "$n" "$head")" -ge "$RERUN_TRIES" ]; then
+          log "#$n: GitHub would not re-run its failed checks on ${head:0:8}; skipped until $RETRIED_LABEL is removed"
+          record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names; re-run/fix and remove $RETRIED_LABEL" "$last_act"
+          continue
+        fi
+        log "#$n: $failed check(s) still failing after one retry; skipped until $RETRIED_LABEL is removed"
+        notify "$n" failing "$head" "skipped: $failed_names still failing after one automatic re-run. Fix it, then remove the \`$RETRIED_LABEL\` label."
+        record_observation "$pr" queued needs_owner failing "skipped: $failed_names still failing after auto-retry; fix and remove $RETRIED_LABEL" "$last_act"
+        continue
+      fi
+      runs=$(q -r 'failed | [.[] | (.detailsUrl // .targetUrl // "")
+                             | capture("/actions/runs/(?<id>[0-9]+)") | .id]
+                   | unique | .[]' <<<"$pr") \
+        || { log "#$n could not read its failing checks; skipped"; continue; }
+      if [ -z "$runs" ]; then
+        log "#$n: $failed failing check(s) are not Actions runs; skipped"
+        mark_evaluated "$n"
+        record_observation "$pr" queued needs_owner failing "skipped: failing non-Actions check(s)" "$last_act"
+        continue
+      fi
+      # Mark first: if the marker cannot be applied, re-running would repeat forever.
+      act gh pr edit "$n" -R "$REPO" --add-label "$RETRIED_LABEL" \
+        || { log "#$n could not apply $RETRIED_LABEL; not re-running"; continue; }
+      record_retried_head "$n" "$head" || log "#$n could not record retried head ($RETRIED_HEADS_FILE)"
+      started=0
+      for run in $runs; do
+        if out=$(act gh run rerun "$run" --failed -R "$REPO" 2>&1); then
+          started=$((started + 1))
+          [ -n "$out" ] && echo "$out"
+        else
+          log "#$n: run $run did not re-run: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+        fi
+      done
+      if [ "$started" -eq 0 ]; then
+        if ! record_refused_rerun "$n" "$head"; then
+          # Uncounted, the tries never run out: keep the marker rather than loop.
+          log "#$n: no re-run started, and the refusal could not be recorded ($RERUNS_FILE); leaving $RETRIED_LABEL on"
+          continue
+        fi
+        tries=$(refused_reruns "$n" "$head")
+        if [ "$tries" -ge "$RERUN_TRIES" ]; then
+          # Toggling the label every tick would bury the PR's timeline (#3036).
+          failed_names=$(q -r 'failed | map(.name // .context) | unique | join(", ")' <<<"$pr")
+          log "#$n: no re-run started in $tries tries on ${head:0:8}; leaving $RETRIED_LABEL on"
+          notify "$n" rerun-refused "$head" "skipped: GitHub would not re-run $failed_names ($tries tries on this head). Re-run or fix it by hand, then remove the \`$RETRIED_LABEL\` label."
+          mark_evaluated "$n"
+          record_observation "$pr" queued automation_broken rerun-refused "skipped: GitHub refused to re-run $failed_names ($tries tries)" "$last_act"
+        elif act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL"; then
+          clear_retried_head "$n" || true
+          log "#$n: no re-run started; retry not spent ($tries of $RERUN_TRIES)"
+        else
+          log "#$n: no re-run started, and $RETRIED_LABEL could not be removed; remove it by hand to retry"
+        fi
+      else
+        log "#$n: $failed failing check(s); re-ran $started run(s) once"
+      fi
+      continue
+    fi
   elif [ "$failed" -eq 0 ] && [ "$has_retried" -eq 1 ] && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ]; then
     log "#$n: checks passed; clearing stale $RETRIED_LABEL"
     act gh pr edit "$n" -R "$REPO" --remove-label "$RETRIED_LABEL" \
       && { clear_retried_head "$n" || true; } \
       || log "#$n: could not remove $RETRIED_LABEL; retried next tick"
+  fi
+  # A PR with an active infra retry whose rollup now shows only pending checks
+  # (failed=0, pending>0) yields the slot rather than arming across a scarce
+  # macOS runner wait or replacing its in-flight head with update-branch.
+  if [ "$failed" -eq 0 ] && [ "$infra_attempts" -gt 0 ] && [ "$(q 'pending | length' <<<"$pr")" -gt 0 ]; then
+    log "#$n: infra retry $infra_attempts of $INFRA_RETRY_MAX still pending; trying next PR"
+    mark_evaluated "$n"
+    continue
+  fi
+  # Clear infra-retry budget only once the affected Tests checks actually
+  # concluded cleanly (`test (3.12)` SUCCESS and `macos platform tests` SUCCESS
+  # or SKIPPED) — never on an empty, review-only, or partial rollup.
+  if [ "$failed" -eq 0 ] \
+     && [ "$(q 'pending | length' <<<"$pr")" -eq 0 ] \
+     && [ "$(q 'any(rollup[]; (.name // .context // "") == "test (3.12)" and ((.conclusion // .state // "") == "SUCCESS")) and any(rollup[]; (.name // .context // "") == "macos platform tests" and ((.conclusion // .state // "") == "SUCCESS" or (.conclusion // .state // "") == "SKIPPED"))' <<<"$pr")" = "true" ]; then
+    clear_infra_retries "$n" || true
   fi
 
   # A delegated sensitive PR needs `review` to have passed, stated here and
@@ -2143,7 +2757,7 @@ while read -r labelled_at n head last_act; do
     # no help anyway: it acted for 1 of 16 queue arms on 2026-09-27.
     mark_evaluated "$n"
     log "#$n updating before arming (head of queue)"
-    act gh pr update-branch "$n" -R "$REPO" || log "#$n update failed; retried next tick"
+    update_pr_branch "$n" "$head" || log "#$n update failed; retried next tick"
     exit 0
   fi
 

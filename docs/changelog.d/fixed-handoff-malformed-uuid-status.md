@@ -1,0 +1,1 @@
+- **Lease plane:** a handoff offer with a malformed recipient or lease UUID now gets 422 `schema_invalid` naming the field. It was reported as 503, which reads as an outage.

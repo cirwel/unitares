@@ -77,11 +77,10 @@ async def test_kg_query_applies_lifecycle_exclusions_before_limit():
 
 @pytest.mark.asyncio
 async def test_kg_add_discovery_persists_provenance_chain():
-    captured = {}
+    captured = []
 
     async def fake_execute(query, *args):
-        captured["query"] = query
-        captured["args"] = args
+        captured.append((query, args))
 
     conn = MagicMock()
     conn.execute = AsyncMock(side_effect=fake_execute)
@@ -95,15 +94,18 @@ async def test_kg_add_discovery_persists_provenance_chain():
             type="note",
             summary="summary",
             provenance_chain=chain,
+            confidence=0.85,
         )
     )
 
-    assert "provenance_chain" in captured["query"]
-    assert len(captured["args"]) == 18
-    assert json.loads(captured["args"][13]) == chain
-    # closure_class, closure_evidence: an unclassified node writes neither.
-    assert "closure_class" in captured["query"]
-    assert captured["args"][16:] == (None, None)
+    insert_query, insert_args = captured[0]
+    assert "provenance_chain" in insert_query
+    assert "related_to = EXCLUDED.related_to" in insert_query
+    assert len(insert_args) == 19
+    assert json.loads(insert_args[13]) == chain
+    # closure_class, closure_evidence, confidence
+    assert "closure_class" in insert_query
+    assert insert_args[16:] == (None, None, 0.85)
 
 
 @pytest.mark.asyncio
@@ -118,8 +120,9 @@ async def test_kg_add_discovery_default_is_still_an_upsert():
         DiscoveryNode(id="rollup::auth", agent_id="agent-1", type="topic_rollup", summary="s")
     )
 
-    query = conn.execute.await_args.args[0]
-    assert "ON CONFLICT (id) DO UPDATE" in query
+    first_query = conn.execute.await_args_list[0].args[0]
+    assert "ON CONFLICT (id) DO UPDATE" in first_query
+    assert "related_to = EXCLUDED.related_to" in first_query
     conn.fetchval.assert_not_awaited()
 
 
@@ -140,7 +143,7 @@ async def test_kg_add_discovery_must_be_new_inserts_without_the_upsert():
     query, *args = conn.fetchval.await_args.args
     assert "ON CONFLICT (id) DO NOTHING" in query and "RETURNING id" in query
     assert "DO UPDATE" not in query
-    assert len(args) == 18 and args[0] == "2026-11-27T00:00:00.000001+00:00"
+    assert len(args) == 19 and args[0] == "2026-11-27T00:00:00.000001+00:00"
     conn.execute.assert_not_awaited()
 
 

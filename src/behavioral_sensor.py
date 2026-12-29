@@ -443,6 +443,14 @@ REGIME_NEUTRAL_INSTABILITY = 0.12
 # src/outcomes_in_e.py states the same map instead of a copy of it.
 OUTCOME_E_FLOOR = 0.3
 OUTCOME_E_SPAN = 0.6
+REPAIRED_OUTCOME_E_SPAN = 0.7
+
+
+def effective_outcome_e_span() -> float:
+    """Active outcome_success span: 0.70 ([0.30, 1.00]) under sensor repair v1, else 0.60 ([0.30, 0.90])."""
+    from config.governance_config import behavioral_sensor_repair_v1_enabled
+
+    return REPAIRED_OUTCOME_E_SPAN if behavioral_sensor_repair_v1_enabled() else OUTCOME_E_SPAN
 
 
 def compute_behavioral_sensor_eisv(
@@ -1437,7 +1445,7 @@ def _compute_E_components(
     if has_outcomes and filtered_outcomes is not None:
         good_count = sum(1 for o in filtered_outcomes if not o.get('is_bad', False))
         success_rate = good_count / len(filtered_outcomes)
-        outcome_e = OUTCOME_E_FLOOR + success_rate * OUTCOME_E_SPAN  # [0,1] -> [0.3, 0.9]
+        outcome_e = OUTCOME_E_FLOOR + success_rate * effective_outcome_e_span()
 
     if neutralize_self_loops:
         # Exclude controller self-loops (decision_history, legacy_coherence_level)

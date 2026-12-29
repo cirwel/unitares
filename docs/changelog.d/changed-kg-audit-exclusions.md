@@ -1,0 +1,1 @@
+- Interface contract 3.12.0: knowledge(action='audit') takes optional exclude_types and exclude_tags, applied before top_stale is cut to top_n, and its reply adds top_stale_matching_total, top_stale_truncated and top_stale_exclusions; bucket counts are unchanged.

@@ -14,9 +14,9 @@
 #   downloads it once (a few GB, network required) and later starts reuse it;
 # - mounts ./scripts read-only, for the one-time re-embed below.
 #
-# The knowledge backend must be `age` (the quickstart default): semantic search
-# runs only on the AGE backend. The cross-encoder reranker and graph expansion
-# stay off; see docs/manual/02-install.md for what each flag does.
+# Runs on the unified `postgres` knowledge backend with pgvector HNSW. The
+# cross-encoder reranker and graph expansion stay off; see
+# docs/manual/02-install.md for what each flag does.
 #
 # Findings stored before this override have no vector, and nothing adds one on
 # its own. Embed them once after the first start:
@@ -33,6 +33,7 @@ services:
       args:
         INSTALL_EMBEDDINGS: "1"
     environment:
+      UNITARES_EMBEDDING_RUNTIME: ""
       UNITARES_EMBEDDING_MODEL: bge-m3
       UNITARES_ENABLE_HYBRID: "1"
       HF_HOME: /app/data/hf

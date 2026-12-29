@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from starlette.responses import JSONResponse
 
@@ -243,6 +243,7 @@ async def _execute_http_tool_in_context(
     arguments: dict,
     client_session_id: str | None,
     agent_scope: str | None = None,
+    execute: Callable[[str, dict], Awaitable[Any]] | None = None,
 ):
     from src.mcp_handlers.context import (
         reset_session_context,
@@ -252,6 +253,15 @@ async def _execute_http_tool_in_context(
     )
 
     signals = access._build_http_session_signals(request)
+    if agent_scope is None and access._is_http_diagnostic_call(tool_name, arguments):
+        from dataclasses import replace
+
+        # A dashboard session or configured bearer can read diagnostics.
+        # Admission on the local network alone conveys no such credential.
+        signals = replace(signals, diagnostic_reader=access._check_http_auth(
+            request, http_api_token=os.getenv("UNITARES_HTTP_API_TOKEN"),
+            allow_trusted_network=False,
+        ))
     signals_token = set_session_signals(signals)
     # Start the identity context unbound. ``X-Agent-Id`` remains available in
     # SessionSignals as a compatibility/recovery hint, but it is caller input —
@@ -294,7 +304,7 @@ async def _execute_http_tool_in_context(
                     },
                     status_code=403,
                 )
-        return await execute_http_tool(tool_name, arguments)
+        return await (execute or execute_http_tool)(tool_name, arguments)
     finally:
         reset_session_context(context_token)
         reset_session_signals(signals_token)
@@ -422,16 +432,22 @@ async def http_call_tool(request):
                 "[HTTP] Auto-detected model_type=%s from headers", detected_model
             )
 
-        client_session_id = await _inject_http_client_session(
-            request, parsed.arguments
-        )
-        result = await _execute_http_tool_in_context(
-            request,
-            parsed.tool_name,
-            parsed.arguments,
-            client_session_id,
-            agent_scope,
-        )
+        async def _answer():
+            client_session_id = await _inject_http_client_session(
+                request, parsed.arguments
+            )
+            return await _execute_http_tool_in_context(
+                request,
+                parsed.tool_name,
+                parsed.arguments,
+                client_session_id,
+                agent_scope,
+            )
+
+        # Around the identity prebind, which can wait on the database.
+        from src.services.checkin_intake_notices import with_notices
+
+        result = await with_notices(parsed.tool_name, parsed.arguments, _answer)
         return JSONResponse(
             _build_http_tool_response(parsed.tool_name, result)
         )
