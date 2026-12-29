@@ -32,7 +32,7 @@ On/off switches in `settings.toml`, for the one-command install.
 
 | Flag | Reader fallback(s) | Purpose | Read at |
 |---|---|---|---|
-| `UNITARES_CHECKIN_ASSESSOR` | `'eisv'` | Return the operator-selected check-in assessor, ``eisv`` or ``none`` | src/checkin_assessor.py |
+| `UNITARES_CHECKIN_ASSESSOR` | varies: `'eisv'` (src/checkin_assessor.py); `''` (src/local_install.py) | Return the operator-selected check-in assessor, ``eisv`` or ``none`` | src/checkin_assessor.py, src/local_install.py |
 | `UNITARES_EMBEDDING_RUNTIME` | `''` | True when the pure-NumPy local MiniLM runtime is enabled | src/local_embedding_model.py |
 | `UNITARES_FILE_LEASES_ENABLED` | `'1'` | Answer the plugin while the main server runs, on a private database only | src/lease_plane/file_claims.py |
 | `UNITARES_HOST_ADAPTER_ENABLED` | `''` | Opt-in flag | src/mcp_handlers/support/host_adapter.py |
