@@ -134,10 +134,14 @@ transitional read-through on clean PostgreSQL miss during rolling upgrades.
 
 ## Rollback
 
-Setting `UNITARES_SESSION_MIRROR_APPLY=0` (with `REDIS_URL` / `REDIS_ENABLED=1`)
-restores legacy Redis-first resolution as an emergency rollback. Setting
-`UNITARES_SESSION_MIRROR_SHADOW=0` disables PG binding/pin/anchor writes. Plan
-any flag change as an identity change with its existing review requirements.
+Emergency rollback off PostgreSQL-primary sessions requires setting **both**
+`UNITARES_SESSION_MIRROR_APPLY=0` **and** enabling Redis (`REDIS_ENABLED=1` or
+`REDIS_URL`) **before** setting `UNITARES_SESSION_MIRROR_SHADOW=0` (which
+disables PG binding/pin/anchor writes). Do not set
+`UNITARES_SESSION_MIRROR_SHADOW=0` alone while `UNITARES_SESSION_MIRROR_APPLY=1`
+— that leaves session continuity misconfigured (`degraded-postgres`: PG reads
+without PG writes). Plan any flag change as an identity change with its
+existing review requirements.
 
 ## Invariant
 

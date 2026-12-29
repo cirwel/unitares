@@ -390,3 +390,41 @@ class TestCacheCoherency:
             result = await cache.get("sess-sync")
             assert result["agent_id"] == "agent-new"
             assert _fallback_cache["sess-sync"]["agent_id"] == "agent-new"
+
+
+@pytest.mark.asyncio
+async def test_unbind_shields_pg_delete_against_outer_timeout(monkeypatch):
+    """Claude [P3] #2: an outer wait_for timeout (like handlers.py's 1.0s
+    _REDIS_WRITE_TIMEOUT) cancelling SessionCache.unbind() must NOT cancel an
+    in-flight PostgreSQL delete_session_binding() before it completes."""
+    import asyncio
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    completed = {"deleted": False, "cancelled": False}
+    finished_evt = asyncio.Event()
+
+    async def _slow_pg_delete(_session_id):
+        try:
+            await asyncio.sleep(0.15)
+            completed["deleted"] = True
+            return True
+        except asyncio.CancelledError:
+            completed["cancelled"] = True
+            raise
+        finally:
+            finished_evt.set()
+
+    fake_db = type("FakeDB", (), {"delete_session_binding": staticmethod(_slow_pg_delete)})()
+    cache = SessionCache()
+
+    with patch("src.cache.session_cache.get_redis", return_value=None), \
+         patch("src.db.get_db", return_value=fake_db):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(cache.unbind("sess-shield"), timeout=0.05)
+
+        await asyncio.wait_for(finished_evt.wait(), timeout=1.0)
+
+    assert completed["deleted"] is True
+    assert completed["cancelled"] is False

@@ -1637,8 +1637,11 @@ def session_mirror_shadow_enabled() -> bool:
 
     PostgreSQL is the durable primary store for session bindings, onboard pins,
     and identity anchors; optional Redis mirrors only run when Redis is
-    configured and enabled. Set to "0"/"false"/"off"/"no" only for emergency
-    rollback.
+    configured and enabled. Emergency rollback off PostgreSQL-primary sessions
+    requires setting BOTH UNITARES_SESSION_MIRROR_APPLY=0 AND enabling Redis
+    (REDIS_ENABLED=1 or REDIS_URL) BEFORE setting
+    UNITARES_SESSION_MIRROR_SHADOW=0 — setting SHADOW=0 alone while APPLY=1
+    leaves session continuity misconfigured (degraded-postgres).
     """
     return os.getenv("UNITARES_SESSION_MIRROR_SHADOW", "1").strip().lower() not in {"0", "false", "off", "no"}
 

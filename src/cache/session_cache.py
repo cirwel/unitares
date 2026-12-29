@@ -645,9 +645,23 @@ class SessionCache:
             del _fallback_cache[session_id]
             removed = True
 
-        # Remove durable PostgreSQL binding when PG session mirror/primary is active
+        # Remove durable PostgreSQL binding when PG session mirror/primary is active.
+        # Shield the PG delete task so an outer timeout (e.g. handlers.py's 1.0s
+        # _REDIS_WRITE_TIMEOUT) cannot cancel an in-flight PG delete mid-way and
+        # strand a declined identity's binding in core.session_bindings; the inner
+        # coroutine stays bounded by _PG_SESSION_OP_TIMEOUT (2.0s).
         if _pg_session_write_enabled():
-            if await _pg_delete_session_binding(session_id):
+            pg_delete_task = asyncio.create_task(_pg_delete_session_binding(session_id))
+
+            def _consume_pg_delete_result(task: asyncio.Task) -> None:
+                if task.cancelled():
+                    return
+                exc = task.exception()
+                if exc is not None:
+                    logger.debug(f"Shielded PostgreSQL session binding delete failed: {exc}")
+
+            pg_delete_task.add_done_callback(_consume_pg_delete_result)
+            if await asyncio.shield(pg_delete_task):
                 removed = True
 
         return removed

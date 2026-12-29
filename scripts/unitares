@@ -2042,8 +2042,8 @@ _migrate_legacy_redis_state() {
         fi
         echo "error: redis container is absent, but unmigrated Redis storage still exists:" >&2
         printf '%s\n' "$storage_fp" | sed 's/^/       - /' >&2
-        echo "       Start Redis ('docker compose --profile redis up -d redis') and re-run 'unitares update' so legacy OAuth/session/cooldown state is migrated into PostgreSQL," >&2
-        echo "       or remove the obsolete volume (e.g. 'docker volume rm <volume>') if you do not want to migrate it, then re-run 'unitares update'." >&2
+        echo "       If this volume holds pre-cutover Redis data, start Redis ('docker compose --profile redis up -d redis') and re-run 'unitares update' so legacy OAuth/session/cooldown state is migrated into PostgreSQL." >&2
+        echo "       If this is an empty/unused volume left behind by an older Compose version (or you do not want to migrate it), confirm it is empty and remove it (e.g. 'docker volume rm <volume>'), then re-run 'unitares update'." >&2
         return 1
     fi
 

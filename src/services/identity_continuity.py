@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from typing import Any, Dict, Optional
 
 _REDIS_PROBE_TIMEOUT_SECONDS = 2.0
@@ -51,6 +52,8 @@ async def _probe_pg_migration_091_missing() -> Optional[list[str]]:
         async def _check() -> Optional[list[str]]:
             ctx = acquire_fn()
             if not hasattr(ctx, "__aenter__"):
+                if inspect.iscoroutine(ctx):
+                    ctx.close()
                 return None
             async with ctx as conn:
                 fetchrow = getattr(conn, "fetchrow", None)
@@ -95,6 +98,45 @@ async def _probe_pg_migration_091_missing() -> Optional[list[str]]:
         return await asyncio.wait_for(_check(), timeout=_REDIS_PROBE_TIMEOUT_SECONDS)
     except Exception:
         return None
+
+
+def _apply_migration_091_warning(status: Dict[str, Any], missing_091: list[str]) -> None:
+    """Annotate a postgres-mode continuity status dict when migration 091 is absent."""
+    if not missing_091:
+        return
+    missing_csv = ", ".join(missing_091)
+    msg = (
+        f"PostgreSQL migration 091_identity_anchors.sql is not applied "
+        f"(missing {missing_csv}); apply db/postgres/migrations/091_identity_anchors.sql."
+    )
+    status["status"] = "warning"
+    status["migration_091_missing"] = list(missing_091)
+    degraded = status.setdefault("degraded_capabilities", [])
+    if isinstance(degraded, list):
+        degraded.append(f"migration_091: missing {missing_csv}")
+    caps = status.get("capabilities")
+    if isinstance(caps, dict):
+        if "core.identity_anchors" in missing_091:
+            caps["identity_anchors"] = (
+                "unavailable (apply db/postgres/migrations/091_identity_anchors.sql)"
+            )
+        if "core.session_bindings.agent_label" in missing_091:
+            caps["session_binding"] = (
+                "postgres (pre-091 fallback: agent_label column missing; apply 091_identity_anchors.sql)"
+            )
+    if status.get("warning"):
+        status["warning"] = f"{status['warning']} {msg}"
+    else:
+        status["warning"] = msg
+
+
+async def apply_migration_091_probe(status: Dict[str, Any]) -> Dict[str, Any]:
+    """Probe PostgreSQL for migration 091 schema objects and annotate ``status`` in place."""
+    if isinstance(status, dict) and status.get("mode") == "postgres":
+        missing_091 = await _probe_pg_migration_091_missing()
+        if missing_091:
+            _apply_migration_091_warning(status, missing_091)
+    return status
 
 
 async def probe_identity_continuity_status() -> Dict[str, Any]:
@@ -164,33 +206,7 @@ async def probe_identity_continuity_status() -> Dict[str, Any]:
                 "Redis connectivity failed during startup; degraded-local continuity is active."
             )
 
-    if status.get("mode") == "postgres":
-        missing_091 = await _probe_pg_migration_091_missing()
-        if missing_091:
-            missing_csv = ", ".join(missing_091)
-            msg = (
-                f"PostgreSQL migration 091_identity_anchors.sql is not applied "
-                f"(missing {missing_csv}); apply db/postgres/migrations/091_identity_anchors.sql."
-            )
-            status["status"] = "warning"
-            status["migration_091_missing"] = missing_091
-            degraded = status.setdefault("degraded_capabilities", [])
-            if isinstance(degraded, list):
-                degraded.append(f"migration_091: missing {missing_csv}")
-            caps = status.get("capabilities")
-            if isinstance(caps, dict):
-                if "core.identity_anchors" in missing_091:
-                    caps["identity_anchors"] = (
-                        "unavailable (apply db/postgres/migrations/091_identity_anchors.sql)"
-                    )
-                if "core.session_bindings.agent_label" in missing_091:
-                    caps["session_binding"] = (
-                        "postgres (pre-091 fallback: agent_label column missing; apply 091_identity_anchors.sql)"
-                    )
-            if status.get("warning"):
-                status["warning"] = f"{status['warning']} {msg}"
-            else:
-                status["warning"] = msg
+    await apply_migration_091_probe(status)
     return status
 
 

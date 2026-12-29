@@ -1253,6 +1253,13 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         redis_present=checks.get("redis_cache", {}).get("present"),
         redis_operational=checks.get("redis_cache", {}).get("status") not in {"error", "unavailable", NOT_CONFIGURED},
     )
+    if (
+        continuity_status.get("mode") == "postgres"
+        and checks.get("primary_db", {}).get("status") != "error"
+    ):
+        from src.services.identity_continuity import apply_migration_091_probe
+
+        await apply_migration_091_probe(continuity_status)
     checks["identity_continuity"] = continuity_status
 
     # KG check: get_knowledge_graph() initializes the AGE backend which acquires a
@@ -1517,6 +1524,12 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
             "Re-enable UNITARES_SESSION_MIRROR_SHADOW=1 (or unset it) so PostgreSQL "
             "session writes match UNITARES_SESSION_MIRROR_APPLY=1."
         )
+    elif isinstance(continuity_status, dict) and continuity_status.get("migration_091_missing"):
+        missing_csv = ", ".join(continuity_status["migration_091_missing"])
+        first_action = (
+            f"Apply db/postgres/migrations/091_identity_anchors.sql "
+            f"(missing {missing_csv})."
+        )
     elif "redis_cache" in degraded_checks and continuity_mode == "postgres":
         first_action = (
             "Check optional Redis cache connectivity or unset REDIS_URL / set REDIS_ENABLED=0; "
@@ -1568,7 +1581,7 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         # to opt into lite=false.
         lite_keys = (
             "mode", "redis_present", "present", "source_of_truth",
-            "session_binding_backend", "backend",
+            "session_binding_backend", "backend", "migration_091_missing",
             "embedder_available", "semantic_backend_available",
             "semantic_search_reachable", "retrieval_config",
         )

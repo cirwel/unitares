@@ -2043,3 +2043,74 @@ async def test_health_check_tailored_first_action_for_unreachable_optional_redis
     assert data["operator_summary"]["failing_checks"] == []
     assert "Check optional Redis cache connectivity" in data["operator_summary"]["first_action"]
     assert "PostgreSQL remains authoritative" in data["operator_summary"]["first_action"]
+
+
+@pytest.mark.asyncio
+async def test_health_check_deep_probes_missing_migration_091(monkeypatch, tmp_path):
+    """Round-25 Codex [P2]: get_health_check_data() probes PostgreSQL migration
+    091 schema when continuity mode is 'postgres' and surfaces status='warning',
+    migration_091_missing, and actionable first_action naming 091_identity_anchors.sql."""
+    from contextlib import asynccontextmanager
+    from src.services import runtime_queries
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    mock_audit = MagicMock()
+    mock_audit.log_file = tmp_path / "audit_log.jsonl"
+    mock_audit.log_file.write_text("{}\n")
+
+    class _Pre091HealthConn:
+        async def fetchrow(self, _sql):
+            return {
+                "has_session_bindings": True,
+                "has_agent_label": False,
+                "has_identity_anchors": False,
+            }
+
+    class _Pre091HealthDB:
+        async def init(self):
+            return None
+
+        async def health_check(self):
+            return {"status": "healthy", "backend": "postgres"}
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Pre091HealthConn()
+
+    fake_cal = MagicMock()
+    fake_cal.get_pending_updates.return_value = 0
+    fake_kg = AsyncMock()
+    fake_kg.health_check = AsyncMock(return_value={"status": "healthy"})
+
+    fake_server = MagicMock()
+    fake_server.SERVER_VERSION = "5.3.0"
+    fake_server.agent_metadata = {}
+    fake_server.monitors = {}
+
+    with patch("src.calibration.calibration_checker", fake_cal), \
+         patch("src.telemetry.telemetry_collector", MagicMock()), \
+         patch("src.audit_log.audit_logger", mock_audit), \
+         patch("src.db.get_db", return_value=_Pre091HealthDB()), \
+         patch("src.embeddings.embeddings_available", return_value=True), \
+         patch("src.knowledge_graph.backend_supports_semantic_search", return_value=True), \
+         patch("src.calibration_db.calibration_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.audit_db.audit_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=fake_kg)), \
+         patch("src.cache.is_redis_enabled", return_value=False), \
+         patch("src.cache.is_redis_available", return_value=False), \
+         patch("src.services.runtime_queries._probe_lease_plane_boundary", AsyncMock(return_value={"status": "not_configured"})), \
+         patch("src.background_task_health.health_check", return_value={"status": "healthy"}):
+        data = await runtime_queries.get_health_check_data({"lite": True}, server=fake_server)
+
+    ic = data["checks"]["identity_continuity"]
+    assert ic["mode"] == "postgres"
+    assert ic["status"] == "warning"
+    assert ic["migration_091_missing"] == [
+        "core.session_bindings.agent_label",
+        "core.identity_anchors",
+    ]
+    assert "identity_continuity" in data["operator_summary"]["degraded_checks"]
+    assert "091_identity_anchors.sql" in data["operator_summary"]["first_action"]
