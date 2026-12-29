@@ -1107,6 +1107,7 @@ def test_serve_wires_and_cleans_private_socket_root_and_refuses_root_before_inst
     seen: dict[str, object] = {}
 
     class FakePostgresServer:
+        _lock = Path("shared")
         runtime_path = None
 
     class FakeDatabase:
