@@ -661,7 +661,7 @@ async def test_get_enforces_shared_deadline_across_rejected_heal_and_reread(monk
     calls = {"read": 0}
     reread_timeouts = []
 
-    async def _slow_raw_read(_session_id, timeout=0.75):
+    async def _slow_raw_read(_session_id, timeout=0.75, include_tombstone=False):
         calls["read"] += 1
         if calls["read"] == 1:
             await asyncio.sleep(0.40)

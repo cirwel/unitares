@@ -752,6 +752,8 @@ class TestHealthCheck:
 
         session_cache = AsyncMock()
         session_cache.health_check = AsyncMock(return_value={"status": "healthy", "backend": "redis"})
+        dist_lock = AsyncMock()
+        dist_lock.health_check = AsyncMock(return_value={"status": "healthy", "backend": "redis"})
         raw_redis = AsyncMock()
         raw_redis.info = AsyncMock(return_value={"keyspace_hits": 5, "keyspace_misses": 1, "total_commands_processed": 12})
 
@@ -777,6 +779,7 @@ class TestHealthCheck:
              patch("src.cache.is_redis_available", return_value=True), \
              patch("src.cache.is_redis_enabled", return_value=True), \
              patch("src.cache.get_session_cache", return_value=session_cache), \
+             patch("src.cache.get_distributed_lock", return_value=dist_lock), \
              patch("src.cache.get_redis", new_callable=AsyncMock, return_value=raw_redis), \
              patch("src.knowledge_graph.get_knowledge_graph",
                    new_callable=AsyncMock) as mock_kg:
@@ -850,13 +853,17 @@ class TestHealthCheck:
 
         session_cache = AsyncMock()
         session_cache.health_check = AsyncMock(return_value={"status": "healthy", "backend": "redis"})
+        dist_lock = AsyncMock()
+        dist_lock.health_check = AsyncMock(return_value={"status": "healthy", "backend": "redis"})
 
         # Per-pattern key counts — chosen to exercise both the under-cap and over-cap paths.
         # `session:*` is set just over the cap (via the test patching cap=10) so the helper must
-        # short-circuit; `agent_meta:*` stays below cap and returns the real count.
+        # short-circuit; the others stay below cap and return real counts.
         per_pattern_keys = {
             "session:*": 25,        # over cap (10) → "10+"
+            "rate_limit:*": 3,
             "agent_meta:*": 5,
+            "lock:*": 0,
         }
 
         raw_redis = AsyncMock()
@@ -883,6 +890,7 @@ class TestHealthCheck:
              patch("src.cache.is_redis_available", return_value=True), \
              patch("src.cache.is_redis_enabled", return_value=True), \
              patch("src.cache.get_session_cache", return_value=session_cache), \
+             patch("src.cache.get_distributed_lock", return_value=dist_lock), \
              patch("src.cache.get_redis", new_callable=AsyncMock, return_value=raw_redis), \
              patch("src.services.runtime_queries._HEALTH_KEYS_CAP", 10):
 
@@ -890,8 +898,11 @@ class TestHealthCheck:
             data = await get_health_check_data({"lite": False})
 
         keys = data["checks"]["redis_cache"]["keys"]
-        assert keys == {"sessions": "10+", "metadata": 5}
-        assert data["checks"]["redis_cache"]["features"] == ["session_cache", "metadata_cache"]
+        assert keys == {"sessions": "10+", "rate_limits": 3, "metadata": 5, "locks": 0}
+        assert data["checks"]["redis_cache"]["distributed_lock"] == {"status": "healthy", "backend": "redis"}
+        assert data["checks"]["redis_cache"]["features"] == [
+            "session_cache", "distributed_locking", "rate_limiting", "metadata_cache"
+        ]
 
     @pytest.mark.asyncio
     async def test_health_check_knowledge_graph_lifecycle_warning(self, mock_mcp_server, patch_context_agent_id):

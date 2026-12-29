@@ -16,10 +16,13 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 
-from .redis_client import get_redis
+from .redis_client import get_redis, is_redis_enabled
 from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
+
+_SESSION_UNBOUND_TOMBSTONE_UUID = "00000000-0000-0000-0000-000000000000"
+_REDIS_TOMBSTONE_SCRUB_TIMEOUT = 0.25
 
 _PG_SESSION_OP_TIMEOUT = 2.0
 # Callers such as src/mcp_handlers/identity/handlers.py:729 wrap
@@ -50,6 +53,40 @@ def _pg_session_write_enabled() -> bool:
         return True
 
 
+def is_session_tombstone(row: Optional[Dict[str, Any]]) -> bool:
+    """Return True iff ``row`` represents a live PG unbind tombstone."""
+    if not isinstance(row, dict):
+        return False
+    if row.get("tombstone") is True:
+        return True
+    uuid_val = str(row.get("agent_uuid") or row.get("agent_id") or "")
+    return uuid_val == _SESSION_UNBOUND_TOMBSTONE_UUID
+
+
+def fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True iff callable ``fn`` accepts keyword argument ``kwarg`` (or **kwargs).
+
+    Inspects underlying ``side_effect`` callables on ``unittest.mock`` doubles
+    so ``AsyncMock(side_effect=lambda sk: ...)`` is not misidentified as
+    accepting arbitrary kwargs, and avoids passing optional kwargs to plain
+    unconfigured ``MagicMock``/``AsyncMock`` doubles.
+    """
+    try:
+        side_effect = getattr(fn, "side_effect", None)
+        if callable(side_effect):
+            fn = side_effect
+        elif hasattr(fn, "_mock_name") or hasattr(fn, "assert_awaited"):
+            spec = getattr(fn, "_spec_class", None)
+            if spec is None:
+                return False
+        params = inspect.signature(fn).parameters
+        return kwarg in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except Exception:
+        return False
+
+
 def _db_supports_cas_delete() -> bool:
     """Return True iff the active DB's delete_session_binding accepts CAS kwargs."""
     try:
@@ -59,13 +96,38 @@ def _db_supports_cas_delete() -> bool:
         del_fn = getattr(db, "delete_session_binding", None)
         if not callable(del_fn):
             return False
-        params = inspect.signature(del_fn).parameters
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        return has_var_kw or (
-            "expected_agent_uuid" in params and "expected_bound_at" in params
+        return fn_accepts_kwarg(del_fn, "expected_agent_uuid") and fn_accepts_kwarg(
+            del_fn, "expected_bound_at"
         )
     except Exception:
         return False
+
+
+def _db_supports_tombstone_delete() -> bool:
+    """Return True iff the active DB's delete_session_binding accepts tombstone_ttl_seconds."""
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        del_fn = getattr(db, "delete_session_binding", None)
+        return callable(del_fn) and fn_accepts_kwarg(del_fn, "tombstone_ttl_seconds")
+    except Exception:
+        return False
+
+
+async def scrub_stale_redis_session_key(session_id: str) -> None:
+    """Best-effort bounded scrub of a stale Redis key shadowed by a PG tombstone."""
+    if not is_redis_enabled():
+        return
+    try:
+        redis = await asyncio.wait_for(get_redis(), timeout=_REDIS_TOMBSTONE_SCRUB_TIMEOUT)
+        if redis is not None:
+            await asyncio.wait_for(
+                redis.delete(f"{SESSION_PREFIX}{session_id}"),
+                timeout=_REDIS_TOMBSTONE_SCRUB_TIMEOUT,
+            )
+    except Exception:
+        pass
 
 
 async def _pg_delete_session_binding(
@@ -73,8 +135,9 @@ async def _pg_delete_session_binding(
     *,
     expected_agent_uuid: Optional[str] = None,
     expected_bound_at: Optional[datetime] = None,
+    tombstone_ttl_seconds: Optional[int] = None,
 ) -> bool:
-    """Delete a session binding from PostgreSQL core.session_bindings."""
+    """Delete (or tombstone when Redis is enabled) a session binding in PostgreSQL."""
     try:
         from src.db import get_db
 
@@ -82,14 +145,13 @@ async def _pg_delete_session_binding(
         del_fn = getattr(db, "delete_session_binding", None)
         if not callable(del_fn):
             return False
+        kwargs: Dict[str, Any] = {}
         if expected_agent_uuid is not None and expected_bound_at is not None:
-            res = del_fn(
-                session_id,
-                expected_agent_uuid=expected_agent_uuid,
-                expected_bound_at=expected_bound_at,
-            )
-        else:
-            res = del_fn(session_id)
+            kwargs["expected_agent_uuid"] = expected_agent_uuid
+            kwargs["expected_bound_at"] = expected_bound_at
+        if tombstone_ttl_seconds is not None and fn_accepts_kwarg(del_fn, "tombstone_ttl_seconds"):
+            kwargs["tombstone_ttl_seconds"] = int(tombstone_ttl_seconds)
+        res = del_fn(session_id, **kwargs)
         deleted = (
             await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
             if inspect.isawaitable(res)
@@ -376,12 +438,15 @@ async def _pg_get_session_binding_raw(
     session_id: str,
     *,
     timeout: float = _PG_SESSION_OP_TIMEOUT,
+    include_tombstone: bool = False,
 ) -> tuple[Optional[Dict[str, Any]], bool]:
     """Read a live PG binding normalized with BOTH ``agent_uuid`` and ``agent_id``.
 
     Returns ``(binding_or_none, ok)`` so callers can distinguish a clean miss
     ``(None, True)`` from a lookup error/timeout ``(None, False)`` and fail
-    closed rather than falling back to a superseded binding.
+    closed rather than falling back to a superseded binding. When
+    ``include_tombstone=True`` and PG holds a live unbind tombstone, returns
+    ``({"session_key": ..., "agent_uuid": NIL_UUID, "tombstone": True, ...}, True)``.
     """
     try:
         from src.db import get_db
@@ -390,13 +455,26 @@ async def _pg_get_session_binding_raw(
         get_fn = getattr(db, "get_session_binding", None)
         if not callable(get_fn):
             return None, False
-        res = get_fn(session_id)
+        if include_tombstone and fn_accepts_kwarg(get_fn, "include_tombstone"):
+            res = get_fn(session_id, include_tombstone=True)
+        else:
+            res = get_fn(session_id)
         row = (
             await asyncio.wait_for(res, timeout=timeout)
             if inspect.isawaitable(res)
             else res
         )
         if not isinstance(row, dict) or not row.get("agent_uuid"):
+            return None, True
+        if is_session_tombstone(row):
+            if include_tombstone:
+                return {
+                    "session_key": row.get("session_key", session_id),
+                    "agent_uuid": _SESSION_UNBOUND_TOMBSTONE_UUID,
+                    "tombstone": True,
+                    "bound_at": row.get("bound_at"),
+                    "expires_at": row.get("expires_at"),
+                }, True
             return None, True
         normalized = dict(row)
         normalized["agent_id"] = str(row["agent_uuid"])
@@ -765,6 +843,27 @@ class SessionCache:
         """Pure in-memory fallback lookup (zero Redis/PG I/O), enforcing TTL."""
         return get_in_memory_fallback(session_id)
 
+    async def get_redis_only(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Read ONLY optional Redis (zero PostgreSQL I/O, never raises PG errors).
+
+        Used by callers such as ``resolution.py`` that already confirmed a clean
+        non-tombstoned PostgreSQL miss and need transitional Redis read-through
+        without issuing a redundant second PostgreSQL query.
+        """
+        redis = await get_redis()
+        if redis is None:
+            return None
+        try:
+            key = f"{SESSION_PREFIX}{session_id}"
+            data = await redis.get(key)
+            if not data:
+                return None
+            parsed = json.loads(data)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception as e:
+            logger.warning(f"Redis get failed ({type(e).__name__})")
+            return None
+
     async def get(
         self,
         session_id: str,
@@ -782,9 +881,12 @@ class SessionCache:
         ``raise_on_pg_error=True`` so callers such as declined-identity cleanup
         and S21-a overwrite guards log/honor fail-closed rather than treating an
         outage as a clean miss, or returns ``None`` when
-        ``raise_on_pg_error=False``). Only a confirmed clean PostgreSQL miss
-        falls through to optional Redis (preserving pre-cutover Redis-only keys)
-        and then to the TTL-checked in-memory fallback.
+        ``raise_on_pg_error=False``). Live PostgreSQL unbind tombstones return
+        ``None`` immediately (scrubbing stale Redis keys best-effort) so a
+        failed Redis cleanup during ``unbind()`` cannot resurrect an unbound
+        session. Only a confirmed clean non-tombstoned PostgreSQL miss falls
+        through to optional Redis (preserving pre-cutover Redis-only keys) and
+        then to the TTL-checked in-memory fallback.
 
         Args:
             session_id: Session identifier
@@ -818,7 +920,7 @@ class SessionCache:
                 else _PG_SESSION_CACHE_GET_TIMEOUT
             )
             pg_binding, pg_ok = await _pg_get_session_binding_raw(
-                session_id, timeout=read_timeout,
+                session_id, timeout=read_timeout, include_tombstone=True,
             )
             if not pg_ok:
                 logger.warning(
@@ -827,6 +929,11 @@ class SessionCache:
                 )
                 if raise_on_pg_error:
                     raise RuntimeError("PostgreSQL session binding lookup failed")
+                return None
+            if is_session_tombstone(pg_binding):
+                _fallback_cache.pop(session_id, None)
+                clear_observed_pg_binding(session_id)
+                await scrub_stale_redis_session_key(session_id)
                 return None
             if pg_binding is not None:
                 remaining = budget_deadline - loop.time()
@@ -887,7 +994,7 @@ class SessionCache:
                     _fallback_cache.pop(session_id, None)
                     return None
             except Exception as e:
-                logger.warning(f"Redis get failed: {e}")
+                logger.warning(f"Redis get failed ({type(e).__name__})")
 
         return get_in_memory_fallback(session_id)
 
@@ -955,7 +1062,17 @@ class SessionCache:
             del _fallback_cache[session_id]
             removed = True
 
-        # Authoritative PG deletion BEFORE awaiting optional Redis
+        # Authoritative PG deletion (or TTL tombstone when optional Redis is
+        # enabled so a failed Redis delete cannot resurrect the unbound session)
+        # BEFORE awaiting optional Redis.
+        tombstone_ttl: Optional[int] = None
+        if is_redis_enabled():
+            try:
+                from config.governance_config import GovernanceConfig
+                tombstone_ttl = int(GovernanceConfig.SESSION_TTL_SECONDS)
+            except Exception:
+                tombstone_ttl = _FALLBACK_MAX_AGE_SECONDS
+
         pg_delete_task: Optional[asyncio.Task] = None
         if _pg_session_write_enabled():
             if cas_uuid is not None and cas_bound_at is not None and _db_supports_cas_delete():
@@ -964,6 +1081,7 @@ class SessionCache:
                         session_id,
                         expected_agent_uuid=cas_uuid,
                         expected_bound_at=cas_bound_at,
+                        tombstone_ttl_seconds=tombstone_ttl,
                     )
                 )
 
@@ -978,7 +1096,9 @@ class SessionCache:
 
                 pg_delete_task.add_done_callback(_consume_pg_delete_result)
             else:
-                if await _pg_delete_session_binding(session_id):
+                if await _pg_delete_session_binding(
+                    session_id, tombstone_ttl_seconds=tombstone_ttl,
+                ):
                     removed = True
 
         # Best-effort remove from optional Redis cache

@@ -12,6 +12,13 @@ from src.logging_utils import get_logger
 
 logger = get_logger(__name__)
 
+# Sentinel NIL UUID written to core.session_bindings when SessionCache.unbind()
+# runs with optional Redis enabled so a failed Redis delete cannot resurrect
+# the unbound session via transitional Redis read-through once Redis recovers.
+# Satisfies CHECK (agent_uuid ~ '^[0-9a-fA-F-]{36}$') and is reaped by
+# core.cleanup_expired_sessions() when expires_at elapses.
+SESSION_UNBOUND_TOMBSTONE_UUID = "00000000-0000-0000-0000-000000000000"
+
 _SESSION_IDENTITY_JOIN_SQL = identity_join_on_id_sql("s", "i")
 
 
@@ -353,6 +360,7 @@ class SessionMixin:
 
             guard_clause = (
                 "WHERE (core.session_bindings.agent_uuid = EXCLUDED.agent_uuid "
+                f"OR core.session_bindings.agent_uuid = '{SESSION_UNBOUND_TOMBSTONE_UUID}' "
                 "OR (core.session_bindings.expires_at IS NOT NULL "
                 "AND core.session_bindings.expires_at <= now()))"
                 if mint_guard
@@ -437,7 +445,12 @@ class SessionMixin:
                 pass
         return "inserted" if row["inserted"] else "updated"
 
-    async def get_session_binding(self, session_key: str) -> Optional[Dict[str, Any]]:
+    async def get_session_binding(
+        self,
+        session_key: str,
+        *,
+        include_tombstone: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """Read a live (unexpired) session binding as a plain dict, or None.
 
         Returns a dict (not a dataclass) so callers like the PATH 2 fingerprint
@@ -445,6 +458,11 @@ class SessionMixin:
         (expires_at <= now) are treated as absent — Redis enforced this via TTL;
         PG must filter explicitly. expires_at IS NULL means permanent.
         Falls back cleanly to ``NULL::text AS agent_label`` on pre-091 databases.
+
+        Live unbind tombstones (``agent_uuid == SESSION_UNBOUND_TOMBSTONE_UUID``)
+        return ``None`` by default so callers never mistake the NIL sentinel for
+        an agent; pass ``include_tombstone=True`` on Redis read-through paths to
+        distinguish an explicit unbind from an absent row.
         """
         sql_with_label = """
             SELECT session_key, agent_uuid, public_agent_id, display_agent_id,
@@ -462,23 +480,40 @@ class SessionMixin:
             WHERE session_key = $1
               AND (expires_at IS NULL OR expires_at > now())
         """
+
+        def _format_row(row: Any) -> Optional[Dict[str, Any]]:
+            if not row:
+                return None
+            data = dict(row)
+            if str(data.get("agent_uuid") or "") == SESSION_UNBOUND_TOMBSTONE_UUID:
+                if include_tombstone:
+                    return {
+                        "session_key": data.get("session_key", session_key),
+                        "agent_uuid": SESSION_UNBOUND_TOMBSTONE_UUID,
+                        "tombstone": True,
+                        "bound_at": data.get("bound_at"),
+                        "expires_at": data.get("expires_at"),
+                    }
+                return None
+            return data
+
         has_label = getattr(self, "_has_session_binding_agent_label", None)
         if has_label is False:
             async with self.acquire() as conn:
                 row = await conn.fetchrow(sql_without_label, session_key)
-                return dict(row) if row else None
+                return _format_row(row)
         try:
             async with self.acquire() as conn:
                 row = await conn.fetchrow(sql_with_label, session_key)
                 self._has_session_binding_agent_label = True
-                return dict(row) if row else None
+                return _format_row(row)
         except Exception as exc:
             if _is_undefined_column_error(exc, "agent_label"):
                 self._has_session_binding_agent_label = False
                 _warn_missing_091_agent_label_once()
                 async with self.acquire() as conn:
                     row = await conn.fetchrow(sql_without_label, session_key)
-                    return dict(row) if row else None
+                    return _format_row(row)
             raise
 
     async def refresh_session_binding_fingerprint(
@@ -524,55 +559,130 @@ class SessionMixin:
         *,
         expected_agent_uuid: Optional[str] = None,
         expected_bound_at: Optional[datetime] = None,
+        tombstone_ttl_seconds: Optional[int] = None,
     ) -> bool:
         """Remove a session binding (e.g. on force_new). True if a row was removed.
 
         When both ``expected_agent_uuid`` and ``expected_bound_at`` are supplied,
-        executes an exact-row CAS delete so a delayed delete cannot erase a newer
-        replacement binding committed for the same ``session_key``.
+        executes an exact-row CAS delete/tombstone so a delayed unbind cannot
+        erase a newer replacement binding committed for the same ``session_key``.
+
+        When ``tombstone_ttl_seconds`` is supplied (used when optional Redis is
+        enabled), writes a TTL-bounded NIL-UUID tombstone row instead of hard
+        deleting so a failed Redis delete cannot resurrect the unbound session
+        via transitional Redis read-through once Redis recovers.
         """
-        async with self.acquire() as conn:
-            if expected_agent_uuid is not None and expected_bound_at is not None:
-                expected_dt = (
-                    expected_bound_at.replace(tzinfo=timezone.utc)
-                    if expected_bound_at.tzinfo is None
-                    else expected_bound_at.astimezone(timezone.utc)
-                )
-                result = await conn.execute(
-                    """
-                    DELETE FROM core.session_bindings
-                    WHERE session_key = $1
-                      AND agent_uuid = $2
-                      AND bound_at = $3
-                    """,
-                    session_key,
-                    expected_agent_uuid,
-                    expected_dt,
-                )
-            else:
-                expected_dt = None
-                result = await conn.execute(
-                    "DELETE FROM core.session_bindings WHERE session_key = $1",
-                    session_key,
-                )
-            deleted = "DELETE 1" in result
-            if deleted:
-                try:
-                    from src.cache.session_cache import (
-                        clear_observed_pg_binding,
-                        get_observed_pg_binding,
-                    )
+        expected_dt: Optional[datetime] = None
+        if expected_agent_uuid is not None and expected_bound_at is not None:
+            expected_dt = (
+                expected_bound_at.replace(tzinfo=timezone.utc)
+                if expected_bound_at.tzinfo is None
+                else expected_bound_at.astimezone(timezone.utc)
+            )
+
+        if tombstone_ttl_seconds is not None:
+            ttl_secs = max(1, int(tombstone_ttl_seconds))
+
+            async def _execute_tombstone(*, include_agent_label: bool) -> str:
+                label_set = ", agent_label = NULL" if include_agent_label else ""
+                async with self.acquire() as conn:
                     if expected_agent_uuid is not None and expected_dt is not None:
-                        if get_observed_pg_binding(session_key) == (
-                            str(expected_agent_uuid),
+                        return await conn.execute(
+                            f"""
+                            UPDATE core.session_bindings
+                            SET agent_uuid = $4,
+                                public_agent_id = NULL,
+                                display_agent_id = NULL,
+                                api_key_hash = NULL,
+                                spawn_reason = NULL,
+                                bind_ip_ua = NULL,
+                                trajectory_required = FALSE,
+                                bound_at = now(),
+                                expires_at = now() + make_interval(secs => $5){label_set}
+                            WHERE session_key = $1
+                              AND agent_uuid = $2
+                              AND bound_at = $3
+                            """,
+                            session_key,
+                            expected_agent_uuid,
                             expected_dt,
-                        ):
-                            clear_observed_pg_binding(session_key)
+                            SESSION_UNBOUND_TOMBSTONE_UUID,
+                            float(ttl_secs),
+                        )
+                    return await conn.execute(
+                        f"""
+                        INSERT INTO core.session_bindings (
+                            session_key, agent_uuid, bound_at, expires_at
+                        ) VALUES ($1, $2, now(), now() + make_interval(secs => $3))
+                        ON CONFLICT (session_key) DO UPDATE SET
+                            agent_uuid = EXCLUDED.agent_uuid,
+                            public_agent_id = NULL,
+                            display_agent_id = NULL,
+                            api_key_hash = NULL,
+                            spawn_reason = NULL,
+                            bind_ip_ua = NULL,
+                            trajectory_required = FALSE,
+                            bound_at = now(),
+                            expires_at = EXCLUDED.expires_at{label_set}
+                        """,
+                        session_key,
+                        SESSION_UNBOUND_TOMBSTONE_UUID,
+                        float(ttl_secs),
+                    )
+
+            has_label = getattr(self, "_has_session_binding_agent_label", None)
+            if has_label is False:
+                result = await _execute_tombstone(include_agent_label=False)
+            else:
+                try:
+                    result = await _execute_tombstone(include_agent_label=True)
+                    self._has_session_binding_agent_label = True
+                except Exception as exc:
+                    if _is_undefined_column_error(exc, "agent_label"):
+                        self._has_session_binding_agent_label = False
+                        _warn_missing_091_agent_label_once()
+                        result = await _execute_tombstone(include_agent_label=False)
                     else:
+                        raise
+            deleted = ("UPDATE 1" in result) or ("INSERT 0 1" in result)
+        else:
+            async with self.acquire() as conn:
+                if expected_agent_uuid is not None and expected_dt is not None:
+                    result = await conn.execute(
+                        """
+                        DELETE FROM core.session_bindings
+                        WHERE session_key = $1
+                          AND agent_uuid = $2
+                          AND bound_at = $3
+                        """,
+                        session_key,
+                        expected_agent_uuid,
+                        expected_dt,
+                    )
+                else:
+                    result = await conn.execute(
+                        "DELETE FROM core.session_bindings WHERE session_key = $1",
+                        session_key,
+                    )
+            deleted = "DELETE 1" in result
+
+        if deleted:
+            try:
+                from src.cache.session_cache import (
+                    clear_observed_pg_binding,
+                    get_observed_pg_binding,
+                )
+                if expected_agent_uuid is not None and expected_dt is not None:
+                    if get_observed_pg_binding(session_key) == (
+                        str(expected_agent_uuid),
+                        expected_dt,
+                    ):
                         clear_observed_pg_binding(session_key)
-                except Exception:
-                    pass
-            return deleted
+                else:
+                    clear_observed_pg_binding(session_key)
+            except Exception:
+                pass
+        return deleted
 
     async def refresh_session_binding_ttl(
         self,
@@ -582,8 +692,9 @@ class SessionMixin:
     ) -> bool:
         """Slide expires_at forward on a live, non-permanent session binding.
 
-        Permanent rows (expires_at IS NULL) and expired rows (expires_at <= now())
-        are intentionally untouched. Returns True iff a row was updated.
+        Permanent rows (expires_at IS NULL), expired rows (expires_at <= now()),
+        and unbind tombstones are intentionally untouched. Returns True iff a row
+        was updated.
         """
         if ttl_seconds is None:
             from config.governance_config import GovernanceConfig
@@ -591,10 +702,11 @@ class SessionMixin:
             ttl_seconds = int(GovernanceConfig.SESSION_TTL_SECONDS)
         async with self.acquire() as conn:
             result = await conn.execute(
-                """
+                f"""
                 UPDATE core.session_bindings
                 SET expires_at = now() + ($2 * interval '1 second')
                 WHERE session_key = $1
+                  AND agent_uuid <> '{SESSION_UNBOUND_TOMBSTONE_UUID}'
                   AND expires_at IS NOT NULL
                   AND expires_at > now()
                 """,

@@ -3445,3 +3445,206 @@ async def test_unknown_prior_failed_rebind_fails_closed_once_then_resolves_pg():
     finally:
         _fallback_cache.clear()
         _observed_pg_rows.clear()
+
+
+@pytest.mark.asyncio
+async def test_live_pg_unbind_tombstone_prevents_redis_resurrection_and_allows_rebind(monkeypatch):
+    """Round-41 Codex [P1] (live PostgreSQL): when optional Redis is enabled,
+    SessionCache.unbind() writes a TTL-bounded NIL-UUID tombstone in
+    core.session_bindings so a failed Redis delete cannot resurrect the unbound
+    session via SessionCache.get() or resolution.py once Redis recovers;
+    stale Redis keys are lazily scrubbed on read, fresh mint_guard=True binds
+    cleanly reclaim the slot, and a delayed CAS unbind cannot clobber a
+    replacement binding."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from src.cache.session_cache import (
+        SESSION_PREFIX,
+        SessionCache,
+        _fallback_cache,
+        _observed_pg_rows,
+    )
+    from src.db.mixins.session import SESSION_UNBOUND_TOMBSTONE_UUID
+    from src.mcp_handlers.identity import resolution, shared
+
+    sk = f"mcp-tomb-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_c = str(uuid.uuid4())
+    exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    redis_store: dict[str, str] = {}
+    fail_delete = {"v": True}
+
+    class _FakeRedis:
+        async def get(self, key):
+            return redis_store.get(key)
+
+        async def delete(self, key):
+            if fail_delete["v"]:
+                raise ConnectionError("redis unreachable during unbind")
+            return 1 if redis_store.pop(key, None) is not None else 0
+
+    fake_redis = _FakeRedis()
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            # 1. Bind A in both PG and Redis.
+            assert await backend.upsert_session_binding(sk, au_a, expires_at=exp) == "inserted"
+            row_a = await backend.get_session_binding(sk)
+            assert row_a is not None
+            t_a = row_a["bound_at"]
+            redis_store[f"{SESSION_PREFIX}{sk}"] = json.dumps({
+                "agent_id": au_a,
+                "bound_at": t_a.isoformat(),
+                "api_key_hash": "",
+                "bind_count": 1,
+            })
+
+            # 2. Unbind while Redis delete FAILS -> PG writes NIL-UUID tombstone!
+            with patch("src.db.get_db", return_value=backend), \
+                 patch("src.cache.session_cache.get_redis", AsyncMock(return_value=fake_redis)):
+                removed = await SessionCache().unbind(sk)
+            assert removed is True
+            assert f"{SESSION_PREFIX}{sk}" in redis_store  # Redis delete failed!
+            # Default get_session_binding hides tombstone; include_tombstone=True surfaces it.
+            assert await backend.get_session_binding(sk) is None
+            tomb = await backend.get_session_binding(sk, include_tombstone=True)
+            assert tomb is not None
+            assert tomb["tombstone"] is True
+            assert tomb["agent_uuid"] == SESSION_UNBOUND_TOMBSTONE_UUID
+
+            # 3. Redis recovers with stale key intact -> SessionCache.get() MUST NOT resurrect and scrubs Redis!
+            fail_delete["v"] = False
+            with patch("src.db.get_db", return_value=backend), \
+                 patch("src.cache.session_cache.get_redis", AsyncMock(return_value=fake_redis)):
+                assert await SessionCache().get(sk) is None
+            assert f"{SESSION_PREFIX}{sk}" not in redis_store
+            assert await backend.get_session_binding(sk) is None
+
+            # 4. Re-seed stale Redis key -> resolution.py MUST NOT resurrect and scrubs Redis!
+            redis_store[f"{SESSION_PREFIX}{sk}"] = json.dumps({
+                "agent_id": au_a,
+                "bound_at": t_a.isoformat(),
+            })
+            with patch.object(resolution, "get_db", return_value=backend), \
+                 patch("src.db.get_db", return_value=backend), \
+                 patch("src.cache.session_cache.get_redis", AsyncMock(return_value=fake_redis)), \
+                 patch.object(resolution, "_get_redis", return_value=SessionCache()), \
+                 patch.object(shared, "_session_identities", {}):
+                res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res.get("resume_failed") is True
+            assert res.get("error") == "session_resolve_miss"
+            assert res.get("reason") != "pg_lookup_exception"
+            assert f"{SESSION_PREFIX}{sk}" not in redis_store
+            assert await backend.get_session_binding(sk) is None
+
+            # 5. Fresh mint_guard=True bind for C cleanly reclaims tombstoned slot!
+            assert await backend.upsert_session_binding(
+                sk, au_c, expires_at=exp, mint_guard=True,
+            ) == "updated"
+            row_c = await backend.get_session_binding(sk)
+            assert row_c is not None
+            assert row_c["agent_uuid"] == au_c
+
+            # 6. Delayed CAS unbind targeting old (au_a, t_a) MUST NOT clobber replacement C!
+            assert await backend.delete_session_binding(
+                sk,
+                expected_agent_uuid=au_a,
+                expected_bound_at=t_a,
+                tombstone_ttl_seconds=3600,
+            ) is False
+            row_c_after = await backend.get_session_binding(sk)
+            assert row_c_after is not None
+            assert row_c_after["agent_uuid"] == au_c
+        finally:
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+            await conn.execute(
+                "DELETE FROM core.session_bindings WHERE session_key = $1", sk,
+            )
+
+
+@pytest.mark.asyncio
+async def test_pg_primary_redis_readthrough_outranks_stale_core_sessions_and_uses_get_redis_only(monkeypatch):
+    """Round-41 Claude [P2] + [P3] #1: under APPLY=1 with optional Redis
+    enabled, on a clean non-tombstoned core.session_bindings miss:
+    1. Transitional Redis read-through runs BEFORE core.sessions (PATH 2) so a
+       live Redis-only rebind K->B outranks a stale core.sessions row K->A
+       instead of looping on mint_guard 'blocked'.
+    2. Redis read-through calls SessionCache.get_redis_only() (NOT .get()),
+       issuing zero redundant second PostgreSQL reads."""
+    import json
+    from types import SimpleNamespace
+    from src.cache.session_cache import SESSION_PREFIX, SessionCache
+    from src.mcp_handlers.identity import resolution, shared
+
+    sk = f"mcp-rebind-rt-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+
+    get_binding_calls = 0
+    promoted_calls: list[tuple[str, str]] = []
+
+    async def _fake_get_session_binding(session_key, *, include_tombstone=False):
+        nonlocal get_binding_calls
+        get_binding_calls += 1
+        return None
+
+    stale_core_session = SimpleNamespace(
+        session_id=sk,
+        agent_id=au_a,
+        is_active=True,
+        expires_at=None,
+        client_info={},
+    )
+
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock(return_value=None)
+    fake_db.get_session_binding = _fake_get_session_binding
+    fake_db.get_session = AsyncMock(return_value=stale_core_session)
+
+    raw_redis = MagicMock()
+    raw_redis.get = AsyncMock(
+        return_value=json.dumps({
+            "agent_id": au_b,
+            "display_agent_id": "AgentB",
+            "label": "LiveRedisB",
+        })
+    )
+
+    async def _fake_shadow_mirror(session_key, agent_uuid, **kwargs):
+        promoted_calls.append((session_key, agent_uuid))
+        return "inserted"
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+
+    real_sc = SessionCache()
+    with patch.object(resolution, "get_db", return_value=fake_db), \
+         patch("src.db.get_db", return_value=fake_db), \
+         patch("src.cache.session_cache.get_redis", AsyncMock(return_value=raw_redis)), \
+         patch.object(resolution, "_get_redis", return_value=real_sc), \
+         patch.object(resolution, "_shadow_mirror_session_binding", side_effect=_fake_shadow_mirror), \
+         patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=True)), \
+         patch.object(resolution, "_get_agent_label", AsyncMock(return_value="LiveRedisB")), \
+         patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")), \
+         patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+         patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+         patch.object(resolution, "_refresh_session_ttl", AsyncMock(return_value=None)), \
+         patch.object(shared, "_session_identities", {}):
+        res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+
+    assert res["agent_uuid"] == au_b
+    assert res["source"] == "redis"
+    assert promoted_calls == [(sk, au_b)]
+    # Exactly ONE PG binding lookup (no redundant second PG read via SessionCache.get!)
+    assert get_binding_calls == 1
+    # Stale core.sessions K->A was never even queried because live Redis K->B won!
+    fake_db.get_session.assert_not_awaited()
+    raw_redis.get.assert_awaited_once_with(f"{SESSION_PREFIX}{sk}")

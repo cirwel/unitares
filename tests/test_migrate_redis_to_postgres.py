@@ -2393,3 +2393,59 @@ async def test_reconciled_marker_written_atomically_and_reverted_on_rollback(tmp
     assert rev["reconciled_marker_reverted"] is True
     assert "session_primary_mode" not in pg.runtime_state
     await r.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_pg_migration_respects_session_tombstones_without_pg_only_shadow_conflict():
+    """Round-41 Codex [P1] (live PostgreSQL): live NIL-UUID unbind tombstones in
+    core.session_bindings are excluded from pg_only_shadow detection, prevent
+    stale Redis session:* keys from being resurrected, and stage stale Redis
+    keys for deletion under --delete-migrated."""
+    sk_with_redis = f"mig-tomb-redis-{uuid.uuid4().hex[:8]}"
+    sk_pg_only = f"mig-tomb-only-{uuid.uuid4().hex[:8]}"
+    stale_uuid = str(uuid.uuid4())
+    tomb_uuid = mig.SESSION_UNBOUND_TOMBSTONE_UUID
+
+    async with _live_test_db_conn() as conn:
+        # Ensure clean slate for any pre-existing session_bindings inside outer tx
+        await conn.execute("DELETE FROM core.session_bindings")
+        await conn.execute("DELETE FROM core.onboard_pins")
+        await conn.execute("DELETE FROM core.identity_anchors")
+        await conn.execute(
+            "INSERT INTO core.session_bindings (session_key, agent_uuid, bound_at, expires_at) "
+            "VALUES ($1, $3, now(), now() + INTERVAL '1 hour'), "
+            "       ($2, $3, now(), now() + INTERVAL '1 hour')",
+            sk_with_redis,
+            sk_pg_only,
+            tomb_uuid,
+        )
+
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.set(
+            f"session:{sk_with_redis}",
+            json.dumps({"agent_id": stale_uuid, "display_agent_id": "StaleUnbound"}),
+            ex=3600,
+        )
+
+        # Strict mode (prefer_redis=False, prefer_postgres=False) + delete_migrated=True:
+        # MUST succeed with ZERO conflicts (no pg_only_shadow on sk_pg_only, no owner
+        # conflict on sk_with_redis), preserve both tombstones, and prune stale Redis!
+        report = await mig.migrate_redis_to_postgres(
+            r, conn, dry_run=False, delete_migrated=True,
+        )
+        assert report.families["session_bindings"].skipped_existing == 1
+        assert report.families["session_bindings"].migrated == 0
+        assert report.families["session_bindings"].deleted_from_redis == 1
+        assert await r.exists(f"session:{sk_with_redis}") == 0
+
+        row1 = await conn.fetchrow(
+            "SELECT agent_uuid FROM core.session_bindings WHERE session_key = $1",
+            sk_with_redis,
+        )
+        row2 = await conn.fetchrow(
+            "SELECT agent_uuid FROM core.session_bindings WHERE session_key = $1",
+            sk_pg_only,
+        )
+        assert row1["agent_uuid"] == tomb_uuid
+        assert row2["agent_uuid"] == tomb_uuid
+        await r.aclose()

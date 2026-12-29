@@ -1161,19 +1161,28 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
 
     try:
         from config.governance_config import session_mirror_apply_enabled
-        from src.cache import get_redis, get_session_cache, is_redis_available, is_redis_enabled
+        from src.cache import (
+            get_distributed_lock,
+            get_redis,
+            get_session_cache,
+            is_redis_available,
+            is_redis_enabled,
+        )
 
         redis_available = is_redis_available()
         redis_enabled = is_redis_enabled()
         pg_primary = session_mirror_apply_enabled()
         if redis_available:
             session_cache = get_session_cache()
+            dist_lock = get_distributed_lock()
             cache_health = await session_cache.health_check()
+            lock_health = await dist_lock.health_check()
             checks["redis_cache"] = {
                 "status": cache_health.get("status", "unknown"),
                 "present": True,
                 "session_cache": cache_health,
-                "features": ["session_cache", "metadata_cache"],
+                "distributed_lock": lock_health,
+                "features": ["session_cache", "distributed_locking", "rate_limiting", "metadata_cache"],
             }
             try:
                 redis = await get_redis()
@@ -1194,8 +1203,8 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
                         # Count active key prefixes in parallel with a per-prefix ceiling.
                         # `_bounded_scan_count` streams the cursor without materializing the
                         # key list and short-circuits at `cap`, returning `f"{cap}+"`.
-                        labels = ("sessions", "metadata")
-                        patterns = ("session:*", "agent_meta:*")
+                        labels = ("sessions", "rate_limits", "metadata", "locks")
+                        patterns = ("session:*", "rate_limit:*", "agent_meta:*", "lock:*")
                         # Read cap/page from module namespace so test patches and operator
                         # overrides take effect without per-call argument plumbing.
                         results = await asyncio.gather(

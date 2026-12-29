@@ -25,9 +25,14 @@ def durable_checkpoint_backend(_isolate_db_backend):
     receipts = {}
     claims = {}
 
+    from src.db.mixins.session import SESSION_UNBOUND_TOMBSTONE_UUID
+
     def _binding_is_live(row, now):
         exp = row.get("expires_at")
         return exp is None or exp > now
+
+    def _binding_is_tombstone(row):
+        return str(row.get("agent_uuid") or "") == SESSION_UNBOUND_TOMBSTONE_UUID
 
     async def upsert_session_binding(
         session_key,
@@ -69,9 +74,10 @@ def durable_checkpoint_backend(_isolate_db_backend):
                 return "blocked"
         if existing is not None:
             live = _binding_is_live(existing, now)
-            if mint_guard and live and existing["agent_uuid"] != agent_uuid:
+            is_tomb = _binding_is_tombstone(existing)
+            if mint_guard and live and not is_tomb and existing["agent_uuid"] != agent_uuid:
                 return "blocked"
-            same_live = live and existing["agent_uuid"] == agent_uuid
+            same_live = live and not is_tomb and existing["agent_uuid"] == agent_uuid
             session_bindings[session_key] = {
                 "session_key": session_key,
                 "agent_uuid": agent_uuid,
@@ -123,9 +129,19 @@ def durable_checkpoint_backend(_isolate_db_backend):
             pass
         return "inserted"
 
-    async def get_session_binding(session_key):
+    async def get_session_binding(session_key, *, include_tombstone=False):
         row = session_bindings.get(session_key)
         if row is None or not _binding_is_live(row, datetime.now(timezone.utc)):
+            return None
+        if _binding_is_tombstone(row):
+            if include_tombstone:
+                return {
+                    "session_key": session_key,
+                    "agent_uuid": SESSION_UNBOUND_TOMBSTONE_UUID,
+                    "tombstone": True,
+                    "bound_at": row.get("bound_at"),
+                    "expires_at": row.get("expires_at"),
+                }
             return None
         return dict(row)
 
@@ -134,8 +150,57 @@ def durable_checkpoint_backend(_isolate_db_backend):
         *,
         expected_agent_uuid=None,
         expected_bound_at=None,
+        tombstone_ttl_seconds=None,
     ):
         existing = session_bindings.get(session_key)
+        now = datetime.now(timezone.utc)
+        if tombstone_ttl_seconds is not None:
+            ttl_secs = max(1, int(tombstone_ttl_seconds))
+            if expected_agent_uuid is not None and expected_bound_at is not None:
+                if existing is None:
+                    return False
+                parsed_dt = (
+                    expected_bound_at.replace(tzinfo=timezone.utc)
+                    if getattr(expected_bound_at, "tzinfo", None) is None
+                    else expected_bound_at.astimezone(timezone.utc)
+                )
+                if (
+                    existing.get("agent_uuid") != expected_agent_uuid
+                    or existing.get("bound_at") != parsed_dt
+                ):
+                    return False
+            else:
+                parsed_dt = None
+            session_bindings[session_key] = {
+                "session_key": session_key,
+                "agent_uuid": SESSION_UNBOUND_TOMBSTONE_UUID,
+                "public_agent_id": None,
+                "display_agent_id": None,
+                "api_key_hash": None,
+                "spawn_reason": None,
+                "bind_ip_ua": None,
+                "trajectory_required": False,
+                "bind_count": existing["bind_count"] if existing else 1,
+                "bound_at": now,
+                "expires_at": now + timedelta(seconds=ttl_secs),
+                "agent_label": None,
+            }
+            try:
+                from src.cache.session_cache import (
+                    clear_observed_pg_binding,
+                    get_observed_pg_binding,
+                )
+                if expected_agent_uuid is not None and parsed_dt is not None:
+                    if get_observed_pg_binding(session_key) == (
+                        str(expected_agent_uuid),
+                        parsed_dt,
+                    ):
+                        clear_observed_pg_binding(session_key)
+                else:
+                    clear_observed_pg_binding(session_key)
+            except Exception:
+                pass
+            return True
         if existing is None:
             return False
         if expected_agent_uuid is not None and expected_bound_at is not None:
@@ -177,7 +242,11 @@ def durable_checkpoint_backend(_isolate_db_backend):
         return [
             dict(row)
             for row in session_bindings.values()
-            if row["agent_uuid"] == agent_uuid and _binding_is_live(row, now)
+            if (
+                not _binding_is_tombstone(row)
+                and row["agent_uuid"] == agent_uuid
+                and _binding_is_live(row, now)
+            )
         ]
 
     async def upsert_identity(

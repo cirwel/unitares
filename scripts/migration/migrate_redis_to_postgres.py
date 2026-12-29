@@ -67,6 +67,7 @@ _UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 
 OAUTH_PREFIX = "unitares:oauth:"
 SESSION_PREFIX = "session:"
+SESSION_UNBOUND_TOMBSTONE_UUID = "00000000-0000-0000-0000-000000000000"
 ONBOARD_PIN_PREFIX = "recent_onboard:"
 IDENTITY_ANCHOR_PREFIX = "identity_anchor:"
 HOST_COOLDOWN_PREFIX = "unitares:host_cooldown:"
@@ -695,6 +696,20 @@ async def _migrate_session_bindings(
         )
         conflict_overwrite = False
         if existing_row is not None:
+            pg_uuid = str(existing_row["agent_uuid"])
+            if pg_uuid == SESSION_UNBOUND_TOMBSTONE_UUID:
+                # Live PostgreSQL unbind tombstone: never resurrect an unbound
+                # session from stale Redis; stage the stale Redis key for pruning.
+                stats.skipped_existing += 1
+                await _record_and_maybe_delete_redis_key(
+                    redis_client,
+                    full_key,
+                    stats,
+                    processed_keys,
+                    dry_run=dry_run,
+                    delete_migrated=delete_migrated,
+                )
+                continue
             if prefer_postgres:
                 # PostgreSQL is already authoritative: leave live PG row
                 # untouched and stage the stale Redis key for pruning.
@@ -708,7 +723,6 @@ async def _migrate_session_bindings(
                     delete_migrated=delete_migrated,
                 )
                 continue
-            pg_uuid = str(existing_row["agent_uuid"])
             if pg_uuid != agent_uuid:
                 if not prefer_redis:
                     conflicts.append({
@@ -807,7 +821,9 @@ async def _migrate_session_bindings(
                     session_key,
                 )
                 raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
-                if raced_uuid != agent_uuid:
+                if raced_uuid == SESSION_UNBOUND_TOMBSTONE_UUID:
+                    stats.skipped_existing += 1
+                elif raced_uuid != agent_uuid:
                     conflicts.append({
                         "family": "session_bindings",
                         "key": session_key,
@@ -816,11 +832,12 @@ async def _migrate_session_bindings(
                         "redis_owner": {"agent_uuid": agent_uuid},
                     })
                     continue
-                if not await _reconcile_same_owner():
-                    raise PreCommitMigrationError(
-                        f"session_bindings:{session_key} could not be reclaimed or reconciled in PostgreSQL"
-                    )
-                stats.skipped_existing += 1
+                else:
+                    if not await _reconcile_same_owner():
+                        raise PreCommitMigrationError(
+                            f"session_bindings:{session_key} could not be reclaimed or reconciled in PostgreSQL"
+                        )
+                    stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
             full_key,
@@ -838,6 +855,7 @@ async def _migrate_session_bindings(
         unmatched_rows = await pg_conn.fetch(
             "SELECT session_key, agent_uuid FROM core.session_bindings "
             "WHERE (expires_at IS NULL OR expires_at > clock_timestamp()) "
+            f"AND agent_uuid <> '{SESSION_UNBOUND_TOMBSTONE_UUID}' "
             "AND NOT (session_key = ANY($1::text[]))",
             sorted(seen_session_keys),
         )
