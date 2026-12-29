@@ -571,7 +571,37 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "class HolderSetattrAlias:\n"
         "    FLOOR_SETATTR_ALIAS = 0.65\n"
         "_sa_fn = setattr\n"
-        "_sa_fn(HolderSetattrAlias, 'FLOOR_SETATTR_ALIAS', _F)\n",
+        "_sa_fn(HolderSetattrAlias, 'FLOOR_SETATTR_ALIAS', _F)\n"
+        "\n"
+        "# 6. Class-body, function-body, comprehension, and lambda reflective module mutations without `global`.\n"
+        "CLS_NS_POP = 0.65\n"
+        "class _NsPopShim:\n"
+        "    globals().pop('CLS_NS_POP')\n"
+        "\n"
+        "CLS_NS_ASSIGN = 0.65\n"
+        "class _NsAssignShim:\n"
+        "    globals()['CLS_NS_ASSIGN'] = _F\n"
+        "\n"
+        "FN_NS_POP = 0.65\n"
+        "def _fn_ns_pop() -> None:\n"
+        "    globals().pop('FN_NS_POP')\n"
+        "_fn_ns_pop()\n"
+        "\n"
+        "COMP_NS_POP = 0.65\n"
+        "_ = [globals().pop('COMP_NS_POP') for _ in (1,)]\n"
+        "\n"
+        "LAMBDA_NS_POP = 0.65\n"
+        "(lambda: globals().pop('LAMBDA_NS_POP'))()\n"
+        "\n"
+        "class HolderClsLocals:\n"
+        "    FLOOR_CLS_LOCALS_POP = 0.65\n"
+        "    locals().pop('FLOOR_CLS_LOCALS_POP')\n"
+        "    FLOOR_CLS_LOCALS_FALLBACK = FLOOR_CLS_LOCALS_POP if False else _F\n"
+        "\n"
+        "class HolderClsLocalsFallback:\n"
+        "    _F = 0.65\n"
+        "    locals().pop('_F')\n"
+        "    FLOOR_CLS_FALLBACK_ALIAS = _F\n",
         encoding="utf-8",
     )
     (src_dir / "exec_alias_shim.py").write_text(
@@ -631,6 +661,13 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "DICT_POP_ALIAS_DEL",
         "FLOOR_DELATTR_ALIAS",
         "FLOOR_SETATTR_ALIAS",
+        "CLS_NS_POP",
+        "CLS_NS_ASSIGN",
+        "FN_NS_POP",
+        "COMP_NS_POP",
+        "LAMBDA_NS_POP",
+        "FLOOR_CLS_LOCALS_POP",
+        "FLOOR_CLS_FALLBACK_ALIAS",
     ):
         manifest = tmp_path / f"manifest_{sym}.tsv"
         manifest.write_text(f"src/class_and_exc_shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
@@ -682,6 +719,68 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
     )
     res_anchored = _run_checker("--check", root=tmp_path, manifest=manifest_anchored)
     assert res_anchored.returncode == 0, res_anchored.stderr
+
+    # Policy table whose key binding is reassigned after dict construction (or table mutated) must fail.
+    (src_dir / "stale_key_table.py").write_text(
+        "LOW = 'low'\n"
+        "HIGH = 'high'\n"
+        "WEIGHTS = {LOW: 0.2, HIGH: 0.8}\n"
+        "HIGH = 'missing'\n",
+        encoding="utf-8",
+    )
+    (src_dir / "stale_key_consumer.py").write_text(
+        "from src.stale_key_table import WEIGHTS, HIGH\n"
+        "STALE_ADMISSION_FLOOR = WEIGHTS[HIGH]\n",
+        encoding="utf-8",
+    )
+    manifest_stale_key = tmp_path / "manifest_stale_key_policy.tsv"
+    manifest_stale_key.write_text(
+        "src/stale_key_table.py\tWEIGHTS\tanchored policy table with later key rebind\n"
+        "src/stale_key_consumer.py\tSTALE_ADMISSION_FLOOR\tconsumer indexing stale key\n",
+        encoding="utf-8",
+    )
+    res_stale_key = _run_checker("--check", root=tmp_path, manifest=manifest_stale_key)
+    assert res_stale_key.returncode == 1
+    assert "not operatively defined in src/stale_key_consumer.py" in res_stale_key.stderr
+
+    (src_dir / "mutated_table.py").write_text(
+        "LOW = 'low'\n"
+        "HIGH = 'high'\n"
+        "WEIGHTS = {LOW: 0.2, HIGH: 0.8}\n"
+        "WEIGHTS.pop(HIGH)\n",
+        encoding="utf-8",
+    )
+    (src_dir / "mutated_table_consumer.py").write_text(
+        "from src.mutated_table import WEIGHTS, HIGH\n"
+        "MUTATED_ADMISSION_FLOOR = WEIGHTS[HIGH]\n",
+        encoding="utf-8",
+    )
+    manifest_mutated_table = tmp_path / "manifest_mutated_table_policy.tsv"
+    manifest_mutated_table.write_text(
+        "src/mutated_table.py\tWEIGHTS\tanchored policy table mutated after construction\n"
+        "src/mutated_table_consumer.py\tMUTATED_ADMISSION_FLOOR\tconsumer indexing popped key\n",
+        encoding="utf-8",
+    )
+    res_mutated_table = _run_checker("--check", root=tmp_path, manifest=manifest_mutated_table)
+    assert res_mutated_table.returncode == 1
+    assert "not operatively defined in src/mutated_table_consumer.py" in res_mutated_table.stderr
+
+    (src_dir / "consumer_mutates_table.py").write_text(
+        "from src.policy_table import WEIGHTS, HIGH\n"
+        "_w_alias = WEIGHTS\n"
+        "_w_alias.clear()\n"
+        "CLEARED_ADMISSION_FLOOR = WEIGHTS[HIGH]\n",
+        encoding="utf-8",
+    )
+    manifest_consumer_mut = tmp_path / "manifest_consumer_mut_policy.tsv"
+    manifest_consumer_mut.write_text(
+        "src/policy_table.py\tWEIGHTS\tanchored policy table\n"
+        "src/consumer_mutates_table.py\tCLEARED_ADMISSION_FLOOR\tconsumer clears imported table\n",
+        encoding="utf-8",
+    )
+    res_consumer_mut = _run_checker("--check", root=tmp_path, manifest=manifest_consumer_mut)
+    assert res_consumer_mut.returncode == 1
+    assert "not operatively defined in src/consumer_mutates_table.py" in res_consumer_mut.stderr
 
 
 def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
