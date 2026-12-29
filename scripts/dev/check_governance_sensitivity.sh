@@ -828,9 +828,7 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
         ):
             return frozenset({_NONSUPPRESSING_CM_OBJ_ID})
         raw_fn_only = _expr_allocs(expr.func, state, receiver)
-        if _NONSUPPRESSING_CM_FN_ID in raw_fn_only and not (
-            isinstance(expr.func, ast.Name) and expr.func.id in state.tainted_containers
-        ):
+        if _NONSUPPRESSING_CM_FN_ID in raw_fn_only:
             return frozenset({_NONSUPPRESSING_CM_OBJ_ID})
         if isinstance(expr.func, ast.Name) and expr.func.id in {
             "frozenset",
@@ -2777,26 +2775,34 @@ def _body_touches_taint(node: ast.AST, state: State, ctx: _ScopeCtx) -> bool:
     )
     tainted_aids = state.tainted_allocs | ctx.pinned_allocs
     wild = state.wildcard_imported or ctx.late_module_wildcard
-    for sub in ast.walk(node):
-        if isinstance(sub, (ast.Import, ast.ImportFrom)):
-            return True
-        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in _REFLECTIVE_CALLS:
-            return True
-        if (
-            isinstance(sub, ast.Name)
-            and isinstance(sub.ctx, ast.Load)
-            and sub.id in (_MUTATING_REFLECTIVE_CALLS | {"__builtins__", "__import__"})
-        ):
-            return True
-        if isinstance(sub, ast.Attribute) and sub.attr.startswith("__"):
-            return True
-        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+    walk_roots: list[ast.AST] = (
+        list(node.body)
+        + list(node.args.defaults)
+        + [d for d in node.args.kw_defaults if d is not None]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        else [node]
+    )
+    for root_node in walk_roots:
+        for sub in ast.walk(root_node):
+            if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                return True
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in _REFLECTIVE_CALLS:
+                return True
             if (
-                sub.id in tainted_names
-                or bool(_var_alloc_ids(state, sub.id) & (tainted_aids | _REFLECTIVE_OR_MUTATOR_SENTINELS))
-                or (wild and sub.id not in state.defined)
+                isinstance(sub, ast.Name)
+                and isinstance(sub.ctx, ast.Load)
+                and sub.id in (_MUTATING_REFLECTIVE_CALLS | {"__builtins__", "__import__"})
             ):
                 return True
+            if isinstance(sub, ast.Attribute) and sub.attr.startswith("__"):
+                return True
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if (
+                    sub.id in tainted_names
+                    or bool(_var_alloc_ids(state, sub.id) & (tainted_aids | _REFLECTIVE_OR_MUTATOR_SENTINELS))
+                    or (wild and sub.id not in state.defined)
+                ):
+                    return True
     return False
 
 
