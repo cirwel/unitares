@@ -4132,6 +4132,178 @@ fi
     assert "GIT_CALLED" not in calls
 
 
+def test_cmd_start_pg_reconciled_stamp_fresh_with_redis_non_fresh_and_apply_disabled(tmp_path):
+    """Round-36 Claude [P2] #2:
+    1. Brand-new fresh `cmd_start` WITH optional Redis opted in + APPLY=1
+       (no pre-existing governance-mcp/redis containers or Redis storage before
+       `compose up`) writes pg-primary-reconciled-<project>.stamp so a subsequent
+       `unitares update` with Redis attached skips strict migration cleanly.
+    2. Non-fresh `cmd_start` (pre-existing redis or governance-mcp container
+       before `compose up`) with Redis opted in does NOT forge the stamp.
+    3. `cmd_start` with UNITARES_SESSION_MIRROR_APPLY=0 clears an existing
+       pg-primary-reconciled-<project>.stamp."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_start_st\n")
+
+    attached_pg_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    rollback_apply0_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "0",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+    empty_vol_cfg = json.dumps(
+        {"name": "unitares_start_st", "services": {"redis": {}}, "volumes": {}},
+        separators=(",", ":"),
+    )
+
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+
+    # 1. Fresh stack with Redis opted in + APPLY=1 -> stamps pg-primary-reconciled;
+    #    subsequent _migrate_legacy_redis_state with Redis attached is a clean no-op!
+    state_fresh = tmp_path / "state_fresh_redis"
+    log_upd = tmp_path / "upd_after_fresh.log"
+    s1 = f'''
+export UNITARES_STATE_DIR="{state_fresh}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+
+UP_DONE=0
+_compose() {{
+    case "$*" in
+        "up -d --wait"*) UP_DONE=1; return 0 ;;
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services")
+            if [ "$UP_DONE" = "1" ]; then printf 'governance-mcp\\nredis\\n'; fi
+            return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+STAMP="{state_fresh}/pg-primary-reconciled-unitares_start_st.stamp"
+echo "FRESH_REDIS_STAMP=$( [ -f "$STAMP" ] && echo present || echo absent )"
+
+_compose() {{
+    printf '%s\\n' "$*" >> "{log_upd}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "NEXT_UPDATE_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+'''
+    r1 = subprocess.run(["bash", "-c", s1], capture_output=True, text=True, timeout=30)
+    assert r1.returncode == 0, r1.stderr
+    assert "FRESH_REDIS_STAMP=present" in r1.stdout
+    assert "NEXT_UPDATE_PENDING=0" in r1.stdout
+    assert "migrate_redis_to_postgres.py" not in log_upd.read_text(encoding="utf-8")
+
+    # 2. Non-fresh stack (pre-existing redis or governance-mcp container) with Redis opted in
+    #    must NOT forge pg-primary-reconciled stamp!
+    for pre_service in ("redis", "governance-mcp"):
+        state_nf = tmp_path / f"state_nonfresh_{pre_service}"
+        s2 = f'''
+export UNITARES_STATE_DIR="{state_nf}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+_compose() {{
+    case "$*" in
+        "up -d --wait"*) return 0 ;;
+        "config --format json") printf '%s\\n' '{attached_pg_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf '%s\\n' '{pre_service}'; return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+STAMP="{state_nf}/pg-primary-reconciled-unitares_start_st.stamp"
+echo "NONFRESH_STAMP=$( [ -f "$STAMP" ] && echo present || echo absent )"
+'''
+        r2 = subprocess.run(["bash", "-c", s2], capture_output=True, text=True, timeout=30)
+        assert r2.returncode == 0, r2.stderr
+        assert "NONFRESH_STAMP=absent" in r2.stdout
+
+    # 3. cmd_start with UNITARES_SESSION_MIRROR_APPLY=0 clears an existing stamp!
+    state_rb = tmp_path / "state_start_apply0"
+    state_rb.mkdir(parents=True)
+    rb_stamp = state_rb / "pg-primary-reconciled-unitares_start_st.stamp"
+    rb_stamp.write_text("reconciled\n")
+    s3 = f'''
+export UNITARES_STATE_DIR="{state_rb}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+_compose() {{
+    case "$*" in
+        "up -d --wait"*) return 0 ;;
+        "config --format json") printf '%s\\n' '{rollback_apply0_cfg}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{empty_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "APPLY0_STAMP=$( [ -f "{rb_stamp}" ] && echo present || echo absent )"
+'''
+    r3 = subprocess.run(["bash", "-c", s3], capture_output=True, text=True, timeout=30)
+    assert r3.returncode == 0, r3.stderr
+    assert "APPLY0_STAMP=absent" in r3.stdout
+
+
 def test_migrate_quiesced_runs_migrations_before_image_swap_and_blocks_while_age_installed(tmp_path):
     """On an already-running postgres-age container, _migrate_quiesced runs
     backup + migrations BEFORE swapping the image, then fails closed if 'age'

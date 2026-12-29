@@ -2286,38 +2286,3 @@ async def _set_onboard_pin_candidates_redis(
         raise
     logger.info(f"[ONBOARD_PIN] Set {len(pin_keys)} pins for agent {agent_uuid[:8]}...")
     return True
-
-
-async def _shadow_mirror_onboard_pins(
-    candidates: list,
-    agent_uuid: str,
-    client_session_id: str,
-    *,
-    if_absent: bool = False,
-) -> None:
-    """Best-effort dual-write of onboard pins to core.onboard_pins.
-
-    Gated on session_mirror_shadow_enabled(); no-op when off. Failures swallowed
-    (debug-logged) so the durable mirror never breaks pin-setting. The PG
-    fingerprint column holds the full suffix after "recent_onboard:" — i.e. each
-    candidate fp verbatim — so it matches the future PG lookup. Phase 1A.
-    """
-    try:
-        from config.governance_config import session_mirror_shadow_enabled
-        if not session_mirror_shadow_enabled():
-            return
-    except Exception:
-        return
-    try:
-        from src.db import get_db
-        db = get_db()
-        for fp in candidates:
-            try:
-                await db.set_onboard_pin_pg(
-                    fp, agent_uuid, client_session_id,
-                    ttl_seconds=_PIN_TTL, if_absent=if_absent,
-                )
-            except Exception as e:
-                logger.debug(f"onboard-pin shadow mirror skipped: {e}")
-    except Exception as e:
-        logger.debug(f"onboard-pin shadow mirror unavailable: {e}")

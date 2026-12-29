@@ -117,6 +117,15 @@ async def _cache_session(
             they are corrective writes from authoritative sources and may
             overwrite a stale Redis ghost.
     """
+    # Capture prior PG coordinates BEFORE any await so concurrent commits or
+    # observations during this write can never become this rebind's CAS baseline.
+    prior_pg_snapshot: Any = None
+    try:
+        from src.cache.session_cache import snapshot_prior_pg_coords
+        prior_pg_snapshot = snapshot_prior_pg_coords(session_key)
+    except Exception:
+        prior_pg_snapshot = None
+
     in_memory_blocked = False
     had_prior_in_memory = False
     prior_in_memory_binding = None
@@ -348,6 +357,11 @@ async def _cache_session(
         if rebind_failed or not _redis_enabled():
             try:
                 from src.cache.session_cache import bind_in_memory_fallback
+                fb_extra = (
+                    {"prior_pg_snapshot": prior_pg_snapshot}
+                    if isinstance(prior_pg_snapshot, tuple)
+                    else {}
+                )
                 bind_in_memory_fallback(
                     session_key,
                     agent_uuid,
@@ -357,6 +371,7 @@ async def _cache_session(
                     bind_ip_ua=bind_ip_ua,
                     trajectory_required=trajectory_required,
                     pg_write_failed=rebind_failed,
+                    **fb_extra,
                 )
             except Exception as _fb_err:
                 logger.debug(f"In-memory session fallback bind skipped: {_fb_err}")
@@ -379,6 +394,7 @@ async def _cache_session(
                         bind_ip_ua,
                         mint_guard=mint_guard,
                         pg_write_failed=rebind_failed,
+                        prior_pg_snapshot=prior_pg_snapshot,
                     ),
                     timeout=_REDIS_WRITE_TIMEOUT,
                 )
@@ -591,6 +607,7 @@ async def _cache_session_redis_write(
     *,
     mint_guard: bool = False,
     pg_write_failed: bool = False,
+    prior_pg_snapshot: Any = None,
 ) -> None:
     """Inner: Redis writes for _cache_session, wrapped by asyncio.wait_for.
 
@@ -602,6 +619,33 @@ async def _cache_session_redis_write(
     whose agent_id differs from the one being written. See S21-a for the
     incident this guards against.
     """
+    from src.cache import session_cache as _session_cache_mod
+
+    # Direct callers that omit prior_pg_snapshot (default None) omit the kwarg
+    # so session_cache uses its own _UNSET default, while _cache_session passes
+    # an explicit 2-tuple (e.g. (None, None) or (uuid, dt)).
+    snapshot_kwargs: dict[str, Any] = (
+        {"prior_pg_snapshot": prior_pg_snapshot}
+        if isinstance(prior_pg_snapshot, tuple)
+        else {}
+    )
+
+    def _bind_kwargs() -> dict[str, Any]:
+        if not pg_write_failed:
+            return {}
+        kwargs: dict[str, Any] = {"pg_write_failed": True}
+        if snapshot_kwargs:
+            try:
+                params = inspect.signature(session_cache.bind).parameters
+                if (
+                    "prior_pg_snapshot" in params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                ):
+                    kwargs.update(snapshot_kwargs)
+            except (TypeError, ValueError):
+                pass
+        return kwargs
+
     # Store a richer payload whenever the binding carries metadata that
     # SessionCache.bind() cannot represent. S21-b: spawn_reason must survive
     # across cache hydration or lazy persistence writes NULL lineage.
@@ -640,12 +684,14 @@ async def _cache_session_redis_write(
             await redis.setex(redis_slot, GovernanceConfig.SESSION_TTL_SECONDS, json.dumps(data))
             # Keep SessionCache's in-memory fallback coherent with the richer
             # raw Redis payload while preserving any armed failed-PG-rebind
-            # recovery metadata (pg_write_failed / written_at).
+            # recovery metadata (pg_write_failed / written_at / prior snapshot).
             try:
-                from src.cache import session_cache as _session_cache_mod
                 _session_cache_mod._fallback_cache[session_key] = (
                     _session_cache_mod._merge_pg_write_failed_meta(
-                        session_key, data, pg_write_failed=pg_write_failed,
+                        session_key,
+                        data,
+                        pg_write_failed=pg_write_failed,
+                        **snapshot_kwargs,
                     )
                 )
             except Exception:
@@ -654,12 +700,8 @@ async def _cache_session_redis_write(
             # Raw Redis unavailable but degraded-local cache is still usable.
             if mint_guard and await _session_cache_blocks_overwrite(session_cache, session_key, agent_uuid):
                 return
-            if pg_write_failed:
-                await session_cache.bind(session_key, agent_uuid, pg_write_failed=True)
-            else:
-                await session_cache.bind(session_key, agent_uuid)
+            await session_cache.bind(session_key, agent_uuid, **_bind_kwargs())
             try:
-                from src.cache import session_cache as _session_cache_mod
                 existing = _session_cache_mod._fallback_cache.get(session_key, {})
                 data = {
                     "agent_id": agent_uuid,
@@ -678,7 +720,10 @@ async def _cache_session_redis_write(
                     data["label"] = label
                 _session_cache_mod._fallback_cache[session_key] = (
                     _session_cache_mod._merge_pg_write_failed_meta(
-                        session_key, data, pg_write_failed=pg_write_failed,
+                        session_key,
+                        data,
+                        pg_write_failed=pg_write_failed,
+                        **snapshot_kwargs,
                     )
                 )
             except Exception:
@@ -686,10 +731,7 @@ async def _cache_session_redis_write(
     else:
         if mint_guard and await _session_cache_blocks_overwrite(session_cache, session_key, agent_uuid):
             return
-        if pg_write_failed:
-            await session_cache.bind(session_key, agent_uuid, pg_write_failed=True)
-        else:
-            await session_cache.bind(session_key, agent_uuid)
+        await session_cache.bind(session_key, agent_uuid, **_bind_kwargs())
 
 
 async def _check_redis_mint_guard(

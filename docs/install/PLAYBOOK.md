@@ -92,9 +92,13 @@ python3 scripts/migration/migrate_redis_to_postgres.py \
 # 3. Start the upgraded PostgreSQL-primary server (e.g. brew services start unitares), then stop/retire Redis.
 ```
 
-Alternatively, keep `REDIS_URL=redis://127.0.0.1:6379/0` in `native.env` (or
-`.env`) during a zero-downtime rolling cutover until legacy OAuth clients and
-sessions age out.
+If keeping `REDIS_URL=redis://127.0.0.1:6379/0` in `native.env` (or `.env`)
+during a rolling cutover, **still** quiesce writers, apply migrations, and run
+that pre-start reconciliation pass **without** `--delete-migrated` (adding
+`--prefer-redis` if pre-cutover `SHADOW=1` divergence is reported) before
+starting the PostgreSQL-primary server so stale PostgreSQL shadow rows cannot
+outrank Redis on restart. (On Docker Compose installs, `./scripts/unitares
+update` performs this reconciliation automatically.)
 
 ---
 

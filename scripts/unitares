@@ -1136,6 +1136,14 @@ cmd_start() {
     fi
     _require_compose_install || return 1
     _guard_postgres_age_before_up start || return 1
+    local is_fresh_stack=0 pre_ps="" pre_storage_fp=""
+    if pre_ps=$(_compose --profile redis ps -a --services 2>/dev/null) \
+        && ! printf '%s\n' "$pre_ps" | grep -qx "governance-mcp" \
+        && ! printf '%s\n' "$pre_ps" | grep -qx "redis" \
+        && pre_storage_fp=$(_redis_storage_fingerprint 2>/dev/null) \
+        && [ -z "$pre_storage_fp" ]; then
+        is_fresh_stack=1
+    fi
     _compose up -d --wait "$@" || return $?
     local has_age="" has_age_preload=""
     if has_age=$(_db_has_age_extension) && [ "$has_age" = "f" ] \
@@ -1149,15 +1157,28 @@ cmd_start() {
     local redis_opt_rc=0 apply_dis_rc=0 ps_redis="" storage_fp=""
     _redis_is_opted_in || redis_opt_rc=$?
     _session_mirror_apply_disabled || apply_dis_rc=$?
-    if [ "$redis_opt_rc" -eq 1 ] && [ "$apply_dis_rc" -eq 1 ]; then
-        # Fresh PG-primary install started without Redis: stamp
-        # pg-primary-reconciled once confirmed no legacy redis container or
-        # storage exists so later opting into/out of Redis never hits false
-        # pg_only_shadow conflicts.
-        if ps_redis=$(_compose --profile redis ps -a --services 2>/dev/null) \
-            && ! printf '%s\n' "$ps_redis" | grep -qx "redis" \
-            && storage_fp=$(_redis_storage_fingerprint 2>/dev/null) \
-            && [ -z "$storage_fp" ]; then
+    if [ "$apply_dis_rc" -eq 0 ]; then
+        # Redis-primary rollback mode (UNITARES_SESSION_MIRROR_APPLY=0):
+        # invalidate any stale pg-primary-reconciled stamp so returning to
+        # PG-primary later re-reconciles Redis -> PG.
+        rm -f "$(_pg_primary_reconciled_stamp_file)"
+    elif [ "$apply_dis_rc" -eq 1 ]; then
+        if [ "$redis_opt_rc" -eq 1 ]; then
+            # Fresh PG-primary install started without Redis: stamp
+            # pg-primary-reconciled once confirmed no legacy redis container or
+            # storage exists so later opting into/out of Redis never hits false
+            # pg_only_shadow conflicts.
+            if ps_redis=$(_compose --profile redis ps -a --services 2>/dev/null) \
+                && ! printf '%s\n' "$ps_redis" | grep -qx "redis" \
+                && storage_fp=$(_redis_storage_fingerprint 2>/dev/null) \
+                && [ -z "$storage_fp" ]; then
+                _write_pg_primary_reconciled_stamp || :
+            fi
+        elif [ "$redis_opt_rc" -eq 0 ] && [ "$is_fresh_stack" -eq 1 ]; then
+            # Brand-new PG-primary install started WITH optional Redis opted in:
+            # neither governance-mcp nor redis existed beforehand, so stamp
+            # pg-primary-reconciled to avoid false pg_only_shadow conflicts on
+            # the first `unitares update` with Redis attached.
             _write_pg_primary_reconciled_stamp || :
         fi
     fi

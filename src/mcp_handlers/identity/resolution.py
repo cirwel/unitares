@@ -2289,6 +2289,12 @@ async def resolve_session_identity(
                                     model_type=model_type,
                                     path_label="path1_5_memory_fallback",
                                 )
+                            if _promoted_mem in ("inserted", "updated"):
+                                try:
+                                    from src.cache.session_cache import clear_in_memory_fallback
+                                    clear_in_memory_fallback(session_key)
+                                except Exception:
+                                    pass
                             return _resumed_identity_result(
                                 agent_id=agent_id,
                                 agent_uuid=agent_uuid,

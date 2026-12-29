@@ -50,51 +50,6 @@ def _pg_session_write_enabled() -> bool:
         return True
 
 
-async def _pg_get_session_binding(
-    session_id: str,
-    *,
-    timeout: float = _PG_SESSION_OP_TIMEOUT,
-) -> Optional[Dict[str, Any]]:
-    """Read a live session binding from PostgreSQL core.session_bindings."""
-    try:
-        from src.db import get_db
-
-        db = get_db()
-        get_fn = getattr(db, "get_session_binding", None)
-        if not callable(get_fn):
-            return None
-        res = get_fn(session_id)
-        row = (
-            await asyncio.wait_for(res, timeout=timeout)
-            if inspect.isawaitable(res)
-            else res
-        )
-        if not isinstance(row, dict) or not row.get("agent_uuid"):
-            return None
-        bound_at = row.get("bound_at")
-        if hasattr(bound_at, "isoformat"):
-            bound_at = bound_at.isoformat()
-        payload: Dict[str, Any] = {
-            "agent_id": str(row["agent_uuid"]),
-            "bound_at": bound_at or "",
-        }
-        if row.get("display_agent_id"):
-            payload["display_agent_id"] = row["display_agent_id"]
-        if row.get("public_agent_id"):
-            payload["public_agent_id"] = row["public_agent_id"]
-        if row.get("bind_ip_ua"):
-            payload["bind_ip_ua"] = row["bind_ip_ua"]
-        if row.get("spawn_reason"):
-            payload["spawn_reason"] = row["spawn_reason"]
-        if row.get("agent_label"):
-            payload["label"] = row["agent_label"]
-            payload["agent_label"] = row["agent_label"]
-        return payload
-    except Exception as e:
-        logger.debug(f"PostgreSQL session binding read skipped: {e}")
-        return None
-
-
 async def _pg_delete_session_binding(session_id: str) -> bool:
     """Delete a session binding from PostgreSQL core.session_bindings."""
     try:
@@ -214,14 +169,50 @@ def clear_observed_pg_binding(session_id: str) -> None:
     _observed_pg_rows.pop(session_id, None)
 
 
+_UNSET: Any = object()
+
+
+def snapshot_prior_pg_coords(session_id: str) -> tuple[Optional[str], Optional[datetime]]:
+    """Capture exact prior PostgreSQL (agent_uuid, bound_at) BEFORE a write awaits PG.
+
+    If an armed failed-rebind fallback already exists for ``session_id``, return its
+    recorded prior coordinates verbatim (or ``(None, None)`` if unknown — never
+    falling through to ``_observed_pg_rows``). Otherwise return the last observed
+    PostgreSQL row coordinates or ``(None, None)``.
+    """
+    existing = _fallback_cache.get(session_id)
+    if isinstance(existing, dict) and existing.get("pg_write_failed"):
+        fb_prior_uuid = existing.get("prior_pg_agent_uuid")
+        fb_prior_bound_at = _parse_utc_timestamp(existing.get("prior_pg_bound_at"))
+        if fb_prior_uuid and fb_prior_bound_at is not None:
+            return str(fb_prior_uuid), fb_prior_bound_at
+        return None, None
+    obs = _observed_pg_rows.get(session_id)
+    if obs is not None:
+        return obs
+    return None, None
+
+
 def _resolve_prior_pg_coords(
     session_id: str,
     *,
     prior_pg_agent_uuid: Optional[str] = None,
     prior_pg_bound_at: Optional[Any] = None,
     existing_fallback: Optional[Dict[str, Any]] = None,
+    prior_pg_snapshot: Any = _UNSET,
 ) -> tuple[Optional[str], Optional[datetime]]:
     """Resolve prior PostgreSQL row coordinates for exact-row CAS heal."""
+    if prior_pg_snapshot is not _UNSET:
+        if (
+            isinstance(prior_pg_snapshot, tuple)
+            and len(prior_pg_snapshot) == 2
+            and prior_pg_snapshot[0]
+            and prior_pg_snapshot[1] is not None
+        ):
+            parsed = _parse_utc_timestamp(prior_pg_snapshot[1])
+            if parsed is not None:
+                return str(prior_pg_snapshot[0]), parsed
+        return None, None
     if prior_pg_agent_uuid and prior_pg_bound_at is not None:
         parsed = _parse_utc_timestamp(prior_pg_bound_at)
         if parsed is not None:
@@ -231,6 +222,7 @@ def _resolve_prior_pg_coords(
         fb_prior_bound_at = _parse_utc_timestamp(existing_fallback.get("prior_pg_bound_at"))
         if fb_prior_uuid and fb_prior_bound_at is not None:
             return str(fb_prior_uuid), fb_prior_bound_at
+        return None, None
     obs = _observed_pg_rows.get(session_id)
     if obs is not None:
         return obs
@@ -250,6 +242,7 @@ def bind_in_memory_fallback(
     pg_write_failed: bool = False,
     prior_pg_agent_uuid: Optional[str] = None,
     prior_pg_bound_at: Optional[Any] = None,
+    prior_pg_snapshot: Any = _UNSET,
 ) -> None:
     """Pure in-memory fallback bind (zero Redis/PG I/O) for transient PG write failures."""
     _prune_fallback_cache()
@@ -278,6 +271,7 @@ def bind_in_memory_fallback(
             prior_pg_agent_uuid=prior_pg_agent_uuid,
             prior_pg_bound_at=prior_pg_bound_at,
             existing_fallback=existing if isinstance(existing, dict) else None,
+            prior_pg_snapshot=prior_pg_snapshot,
         )
         if resolved_uuid and resolved_bound_at is not None:
             data["prior_pg_agent_uuid"] = resolved_uuid
@@ -300,6 +294,7 @@ def _merge_pg_write_failed_meta(
     data: Dict[str, Any],
     *,
     pg_write_failed: bool = False,
+    prior_pg_snapshot: Any = _UNSET,
 ) -> Dict[str, Any]:
     """Copy ``data`` for ``_fallback_cache`` while preserving failed-PG-rebind
     recovery metadata (``pg_write_failed``, ``written_at``, ``expires_at``,
@@ -329,10 +324,14 @@ def _merge_pg_write_failed_meta(
             prior_pg_agent_uuid=merged.get("prior_pg_agent_uuid"),
             prior_pg_bound_at=merged.get("prior_pg_bound_at"),
             existing_fallback=prior if isinstance(prior, dict) else None,
+            prior_pg_snapshot=prior_pg_snapshot,
         )
         if resolved_uuid and resolved_bound_at is not None:
             merged["prior_pg_agent_uuid"] = resolved_uuid
             merged["prior_pg_bound_at"] = resolved_bound_at.isoformat()
+        else:
+            merged.pop("prior_pg_agent_uuid", None)
+            merged.pop("prior_pg_bound_at", None)
         if "expires_at" not in merged and same_prior and prior.get("expires_at"):
             merged["expires_at"] = prior["expires_at"]
     return merged
@@ -630,6 +629,7 @@ class SessionCache:
         *,
         api_key_hash: Optional[str] = None,
         pg_write_failed: bool = False,
+        prior_pg_snapshot: Any = _UNSET,
     ) -> bool:
         """
         Bind session to agent.
@@ -640,6 +640,8 @@ class SessionCache:
             api_key_hash: Optional API key hash for validation
             pg_write_failed: When True, preserve failed-PG-rebind recovery
                 metadata in the in-memory fallback cache.
+            prior_pg_snapshot: Optional pre-write ``(agent_uuid, bound_at)``
+                snapshot captured before awaiting PostgreSQL.
 
         Returns:
             True if binding succeeded
@@ -668,12 +670,15 @@ class SessionCache:
                 await redis.setex(key, GovernanceConfig.SESSION_TTL_SECONDS, json.dumps(data))
                 # Also update in-memory cache without erasing failed-PG-rebind metadata
                 _fallback_cache[session_id] = _merge_pg_write_failed_meta(
-                    session_id, data, pg_write_failed=pg_write_failed,
+                    session_id,
+                    data,
+                    pg_write_failed=pg_write_failed,
+                    prior_pg_snapshot=prior_pg_snapshot,
                 )
                 logger.debug("Session bound in Redis")
                 return True
             except Exception as e:
-                logger.warning(f"Redis bind failed: {e}")
+                logger.warning(f"Redis bind failed: {type(e).__name__}")
 
         # Fallback to in-memory (already handles fallback if Redis fails or is None)
         _prune_fallback_cache()
@@ -681,7 +686,10 @@ class SessionCache:
         if existing:
             data["bind_count"] = existing.get("bind_count", 0) + 1
         _fallback_cache[session_id] = _merge_pg_write_failed_meta(
-            session_id, data, pg_write_failed=pg_write_failed,
+            session_id,
+            data,
+            pg_write_failed=pg_write_failed,
+            prior_pg_snapshot=prior_pg_snapshot,
         )
         logger.debug("Session bound in memory")
         return True
@@ -700,6 +708,7 @@ class SessionCache:
         pg_write_failed: bool = False,
         prior_pg_agent_uuid: Optional[str] = None,
         prior_pg_bound_at: Optional[Any] = None,
+        prior_pg_snapshot: Any = _UNSET,
     ) -> None:
         """Pure in-memory fallback bind (zero Redis/PG I/O) for transient PG write failures."""
         bind_in_memory_fallback(
@@ -714,6 +723,7 @@ class SessionCache:
             pg_write_failed=pg_write_failed,
             prior_pg_agent_uuid=prior_pg_agent_uuid,
             prior_pg_bound_at=prior_pg_bound_at,
+            prior_pg_snapshot=prior_pg_snapshot,
         )
 
     def get_in_memory_fallback(self, session_id: str) -> Optional[Dict[str, Any]]:
