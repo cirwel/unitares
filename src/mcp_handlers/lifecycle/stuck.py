@@ -824,8 +824,8 @@ async def _archive_superseded_parents(current_time) -> list:
     # agent (now detectable via its lease-plane presence lease) is never archived
     # regardless of lineage. Env-gated so it is a no-redeploy kill switch.
     #
-    # SHADOW (default): measure-only — log what the expansion WOULD add plus the
-    # AGE-vs-CTE agreement, and drive nothing.
+    # SHADOW (default): measure-only — log what the relational CTE expansion
+    # WOULD add, and drive nothing.
     try:
         child_uuids = _live_child_uuids(current_time)
         if _transitive_archival_enabled():
