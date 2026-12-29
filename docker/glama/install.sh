@@ -14,23 +14,17 @@ printf 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc]
 mkdir -p /etc/postgresql-common
 printf 'create_main_cluster = false\n' > /etc/postgresql-common/createcluster.conf
 apt-get update
-apt-get install -y --no-install-recommends postgresql-18 postgresql-server-dev-18 flex bison
+apt-get install -y --no-install-recommends postgresql-18 postgresql-server-dev-18
 export PATH=/usr/lib/postgresql/18/bin:$PATH
 build_dir=$(mktemp -d)
 trap 'rm -rf "$build_dir"' EXIT
-# Match the existing Compose extensions; version upgrades are a separate change.
-# A git tag can be moved, so right after each clone compare the commit the tag
+# Match the existing Compose pgvector pin; version upgrades are a separate change.
+# A git tag can be moved, so right after the clone compare the commit the tag
 # resolved to against the pinned commit and refuse to build on a mismatch.
 # Nothing checks out a different commit afterwards, so the verified tree is
 # what gets built. Bump version and commit together.
-AGE_VERSION="PG18/v1.7.0-rc0"
-AGE_COMMIT="806fa2ebdb300b3e76ef30cdba61803babbf2683"
 PGVECTOR_VERSION="v0.8.3"
 PGVECTOR_COMMIT="586e7515bafe6912c425164d186d56550657c349"
-git clone --depth 1 --branch "$AGE_VERSION" https://github.com/apache/age.git "$build_dir/age"
-test "$(git -C "$build_dir/age" rev-parse HEAD)" = "$AGE_COMMIT"
-make -C "$build_dir/age" -j2
-make -C "$build_dir/age" install
 git clone --depth 1 --branch "$PGVECTOR_VERSION" https://github.com/pgvector/pgvector.git "$build_dir/vector"
 test "$(git -C "$build_dir/vector" rev-parse HEAD)" = "$PGVECTOR_COMMIT"
 make -C "$build_dir/vector" -j2 OPTFLAGS=""

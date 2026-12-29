@@ -86,7 +86,6 @@ PACK_ALLOWED_MODULES = frozenset({
     "src.http_routes.residents",
     "src.logging_utils",
     "src.mcp_handlers.shared",
-    "src.watcher_state_reader",
 })
 
 # Component -> path prefixes (a prefix ending in "/" is a directory). Used by B3.

@@ -95,7 +95,7 @@ User- and integrator-facing how-tos. Thin by design — most architecture lives 
 
 ### `ontology/` — identity ontology
 
-The system's versioned identity ontology, the resolution ledger, and the working RFCs that evolve them. Has its own reader's guide because the folder is dense. The question-keyed vocabulary glossary also lives here: [`ontology/glossary.md`](ontology/glossary.md), published with an interactive viewer at [cirwel.github.io/unitares](https://cirwel.github.io/unitares/glossary.html).
+The system's versioned identity ontology, the resolution ledger, and the working RFCs that evolve them. Has its own reader's guide because the folder is dense. The question-keyed vocabulary glossary also lives here: [`ontology/glossary.md`](ontology/glossary.md), published at [cirwel.github.io/unitares/glossary.html](https://cirwel.github.io/unitares/glossary.html) (with the [interactive viewer](https://cirwel.github.io/unitares/glossary-viewer.html) and [public site overview](https://cirwel.github.io/unitares/)).
 
 → Start at **[`ontology/README.md`](ontology/README.md)**.
 
@@ -150,7 +150,7 @@ Study protocols, enrollments, schemas and results, one subfolder per study.
 [`EVALUATION_INDEX.md`](EVALUATION_INDEX.md) is the reader's index; the
 subfolders are:
 
-- [`accountability-journey/`](evaluations/accountability-journey/) — accountability-journey rehearsal (mechanism validation only)
+- [`accountability-journey/`](evaluations/accountability-journey/) — accountability-journey rehearsal, `#2168` natural-capture comparison ([`capture-stage-2168-v0.md`](evaluations/accountability-journey/capture-stage-2168-v0.md)), and pre-declared 30-day product validation sprint protocol ([`product-validation-sprint-30d-v0.md`](evaluations/accountability-journey/product-validation-sprint-30d-v0.md))
 - [`accountable-coordination-ablation/`](evaluations/accountable-coordination-ablation/) — draft plumbing pilot plan
 - [`assurance-cases/`](evaluations/assurance-cases/) — draft outcome-binding assurance case
 - [`ax-dogfood/`](evaluations/ax-dogfood/) — exploratory agent-experience dogfood read

@@ -542,14 +542,13 @@ def test_a_refused_agent_is_told_and_leaves_no_process_behind(tmp_path):
         server.server_close()
 
 
-def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
+def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(tmp_path):
     pytest.importorskip("pixeltable_pgserver")
-    # Few enough characters, too many bytes for the database's socket.
-    home = Path(tempfile.gettempdir()) / f"uni{os.getpid()}" / ("\u6587" * 25)
-    assert len(str(home)) < 90
-    home.mkdir(parents=True)
-    request.addfinalizer(lambda: shutil.rmtree(home.parent, ignore_errors=True))
-    command, env = _command(home, 1)
+    server_dir = tmp_path / "s"
+    server_dir.mkdir(parents=True)
+    # Invalid settings fail inside serve() before PostgreSQL starts.
+    local_install.settings_file(server_dir).write_text("file_claims = 0\n", encoding="utf-8")
+    command, env = _command(tmp_path, 1)
     begin = time.monotonic()
     agents = [
         subprocess.Popen(command, env=env, cwd=REPO, text=True, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -557,7 +556,7 @@ def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
     ]
     for agent in agents:
         _, errors = agent.communicate(timeout=60)
-        assert agent.returncode == 1 and "is too long; set UNITARES_LOCAL_HOME" in errors
+        assert agent.returncode == 1 and "file_claims must be true or false" in errors
     assert time.monotonic() - begin < 45
 
 
@@ -926,8 +925,9 @@ def test_help_lists_the_commands_a_user_can_type(capsys):
 
     assert exit_info.value.code == 0
     text = capsys.readouterr().out
-    assert "{status,stop}" in text
+    assert "{status,stop,connect}" in text
     assert "stop the server and keep your data" in " ".join(text.split())
+    assert "detect installed agents" in " ".join(text.split())
     assert "serve" not in text.replace(",", " ").replace("{", " ").replace("}", " ").split()
 
 
@@ -1026,6 +1026,180 @@ def test_long_pgdata_path_error_names_the_byte_limit(monkeypatch, tmp_path):
     assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)
 
 
+def test_long_pgdata_path_uses_private_0700_socket_root_for_non_root(monkeypatch, tmp_path):
+    short_home = Path("/tmp/u-short")
+    pgdata, sock_root = local_install._prepare_pg_socket_root(short_home)
+    assert pgdata == short_home / "database"
+    assert sock_root is None
+
+    long_home = tmp_path / ("a" * 90)
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
+
+    # Non-root with long path gets a short owner-only 0700 socket root.
+    pgdata, sock_root = local_install._prepare_pg_socket_root(long_home)
+    try:
+        assert pgdata == long_home / "database"
+        assert sock_root is not None and sock_root.is_dir()
+        assert (sock_root.stat().st_mode & 0o777) == 0o700
+        assert len(os.fsencode(sock_root)) + local_install._PGSERVER_HASH_SUFFIX_BYTES <= local_install._MAX_PGDATA_BYTES
+    finally:
+        if sock_root is not None:
+            sock_root.rmdir()
+
+    # Prefers an existing short 0700 XDG_RUNTIME_DIR owned by the caller.
+    short_xdg = Path(local_install.tempfile.mkdtemp(prefix="ux-", dir="/tmp"))
+    try:
+        short_xdg.chmod(0o700)
+        owner_uid = short_xdg.stat().st_uid
+        monkeypatch.setattr(local_install.os, "geteuid", lambda: owner_uid)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_xdg))
+        _, xdg_sock = local_install._prepare_pg_socket_root(long_home)
+        try:
+            assert xdg_sock is not None and xdg_sock.parent == short_xdg
+            assert (xdg_sock.stat().st_mode & 0o777) == 0o700
+        finally:
+            if xdg_sock is not None:
+                xdg_sock.rmdir()
+
+        # Ignores a group/world-accessible XDG_RUNTIME_DIR.
+        short_xdg.chmod(0o755)
+        _, fallback_sock = local_install._prepare_pg_socket_root(long_home)
+        try:
+            assert fallback_sock is not None and fallback_sock.parent != short_xdg
+            assert (fallback_sock.stat().st_mode & 0o777) == 0o700
+        finally:
+            if fallback_sock is not None:
+                fallback_sock.rmdir()
+    finally:
+        short_xdg.rmdir()
+
+    # Multibyte path: few characters (< 90), but > 80 UTF-8 bytes.
+    multibyte_home = Path("/tmp") / f"u{os.getpid()}" / ("\u6587" * 25)
+    assert len(str(multibyte_home)) < 90
+    assert len(os.fsencode(multibyte_home / "database")) > local_install._MAX_PGDATA_BYTES
+    _, mb_sock = local_install._prepare_pg_socket_root(multibyte_home)
+    try:
+        assert mb_sock is not None and mb_sock.is_dir()
+        assert (mb_sock.stat().st_mode & 0o777) == 0o700
+        assert len(os.fsencode(mb_sock)) + local_install._PGSERVER_HASH_SUFFIX_BYTES <= local_install._MAX_PGDATA_BYTES
+    finally:
+        if mb_sock is not None:
+            mb_sock.rmdir()
+
+    # Root still refuses long pgdata paths (pixeltable_pgserver chmods fallback to 0777 for pgserver).
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 0)
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(long_home)
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(multibyte_home)
+
+    # No short candidate parent falls back to the same clear byte-limit error.
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(local_install, "_private_socket_parent_candidates", lambda: [])
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(long_home)
+
+
+def test_serve_wires_and_cleans_private_socket_root_and_refuses_root_before_install(
+    monkeypatch, tmp_path
+):
+    long_home = tmp_path / ("a" * 90)
+    seen: dict[str, object] = {}
+
+    class FakePostgresServer:
+        runtime_path = None
+
+    class FakeDatabase:
+        def get_uri(self, name):
+            return f"postgresql:///{name}"
+
+        def cleanup(self):
+            seen["cleaned_db"] = True
+
+    class FakeChild:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_get_server(pgdata):
+        seen["pgdata"] = pgdata
+        seen["runtime_path"] = FakePostgresServer.runtime_path
+        seen["runtime_exists_during_start"] = (
+            FakePostgresServer.runtime_path is not None
+            and Path(FakePostgresServer.runtime_path).is_dir()
+        )
+        seen["runtime_mode"] = (
+            Path(FakePostgresServer.runtime_path).stat().st_mode & 0o777
+            if FakePostgresServer.runtime_path is not None
+            else None
+        )
+        return FakeDatabase()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pixeltable_pgserver",
+        types.SimpleNamespace(PostgresServer=FakePostgresServer, get_server=fake_get_server),
+    )
+    monkeypatch.setattr(local_install, "_refuse_root_where_others_have_accounts", lambda: None)
+    monkeypatch.setattr(local_install.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(local_install.subprocess, "Popen", FakeChild)
+    monkeypatch.setattr(local_install, "server_home", lambda: long_home)
+    monkeypatch.setattr(local_install, "prepare_database", lambda *args: None)
+    monkeypatch.setattr(local_install, "trial_database", lambda: tmp_path / "no-trial.sqlite3")
+    monkeypatch.setattr(local_install, "_choose_port", lambda: 9)
+
+    install_calls: list[Path] = []
+    monkeypatch.setattr(
+        local_install, "install_program", lambda h: install_calls.append(h) or tmp_path
+    )
+
+    # Root refuses before install_program runs or settings.toml is written.
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 0)
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install.serve()
+    assert install_calls == []
+    assert not local_install.settings_file(long_home).exists()
+
+    # Non-root wires PostgresServer.runtime_path to a 0700 dir and removes it on exit.
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
+    assert local_install.serve() == 0
+    assert seen["pgdata"] == long_home / "database"
+    assert seen["runtime_exists_during_start"] is True
+    assert seen["runtime_mode"] == 0o700
+    assert seen["cleaned_db"] is True
+    assert not Path(seen["runtime_path"]).exists()
+
+
+def test_real_pgserver_starts_on_long_pgdata_with_private_socket_root(tmp_path):
+    pgserver = pytest.importorskip("pixeltable_pgserver")
+    if os.geteuid() == 0:
+        pytest.skip("non-root private socket root test")
+    long_home = tmp_path / ("long-pgdata-" + "x" * 75)
+    long_home.mkdir(parents=True)
+    assert len(os.fsencode(long_home / "database")) > local_install._MAX_PGDATA_BYTES
+
+    pgdata, sock_root = local_install._prepare_pg_socket_root(long_home)
+    assert sock_root is not None and (sock_root.stat().st_mode & 0o777) == 0o700
+    previous_runtime_path = pgserver.PostgresServer.runtime_path
+    server = None
+    try:
+        pgserver.PostgresServer.runtime_path = sock_root
+        server = pgserver.get_server(pgdata)
+        assert local_install._psql(server, "SELECT 1;", database="postgres") == "1"
+        sock_dir = Path(server.pgdata_socket_dir if hasattr(server, "pgdata_socket_dir") else sock_root)
+        assert str(sock_dir).startswith(str(sock_root))
+    finally:
+        pgserver.PostgresServer.runtime_path = previous_runtime_path
+        if server is not None:
+            server.cleanup()
+        shutil.rmtree(sock_root, ignore_errors=True)
+
+
 # --- after a start typed in a terminal ----------------------------------------
 
 
@@ -1038,11 +1212,21 @@ def _fake_tools(tmp_path, monkeypatch, listings: dict[str, str]) -> Path:
     for program, listing in listings.items():
         (tmp_path / f"{program}.list").write_text(listing)
         script = bin_dir / program
-        script.write_text(
-            "#!/bin/sh\n"
-            f'echo "{program} $*" >> "{calls}"\n'
-            f'if [ "$2" = list ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
-        )
+        if program == "opencode":
+            script.write_text(
+                "#!/bin/sh\n"
+                f'echo "{program} $*" >> "{calls}"\n'
+                f'if [ "$2" = config ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
+                f'if [ "$2" = add ]; then\n'
+                f'  printf \'%s\\n\' \'[{{"type":"document","info":{{"mcp":{{"servers":{{"unitares":{{"type":"local","command":["uvx","unitares"]}}}}}}}}}}]\' > "{tmp_path / (program + ".list")}"\n'
+                'fi\n'
+            )
+        else:
+            script.write_text(
+                "#!/bin/sh\n"
+                f'echo "{program} $*" >> "{calls}"\n'
+                f'if [ "$2" = list ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
+            )
         script.chmod(0o755)
     uvx = bin_dir / "uvx"
     uvx.write_text("#!/bin/sh\nexit 0\n")
@@ -1428,3 +1612,194 @@ def test_an_entry_that_was_there_before_is_not_called_checked(tmp_path, monkeypa
     assert "to see why: claude mcp get unitares" in out
     assert "Checked: `uvx unitares` reaches this server, as an agent starts it." in out
     assert "Entries already in Claude Code and Codex were not checked here;" in out
+
+
+def test_opencode_is_detected_and_added_on_first_terminal_start(tmp_path, monkeypatch, capsys):
+    # OpenCode v2 debug config with no unitares server yet
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {"mcp": {"servers": {"browse": {"type": "local"}}}}},
+        ]),
+    })
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
+    asked = _answers(monkeypatch, True)
+
+    local_install._welcome(_home(tmp_path), 18767)
+
+    uvx = str(tmp_path / "bin" / "uvx")
+    assert asked == ["Set up OpenCode now?"]
+    assert _calls(calls)[0] == "opencode debug config --standalone"
+    assert _added(calls) == [
+        f"opencode mcp add --global --env UNITARES_LOCAL_PORT=18767 unitares -- {uvx} unitares",
+    ]
+    out = capsys.readouterr().out
+    assert "OpenCode  not set up" in out
+    assert "remove unitares from your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out
+    assert "OpenCode: set up." in out
+
+
+def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_path, monkeypatch, capsys):
+    # v2 shape with unitares connected -> left alone
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/"}}},
+            }},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767)
+    assert not _added(calls)
+    assert "OpenCode  set up\n" in capsys.readouterr().out
+
+    # v2 shape with disabled=true reports turned off with hint.
+    v2_off = tmp_path / "v2_off"
+    v2_off.mkdir()
+    calls_v2_off = _fake_tools(v2_off, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/", "disabled": True}}},
+            }},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(v2_off), 8767)
+    assert not _added(calls_v2_off)
+    out_v2_off = capsys.readouterr().out
+    assert "OpenCode  set up, but turned off in its settings" in out_v2_off
+    assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out_v2_off
+
+    # v2 higher-priority document supplying a complete server object without disabled
+    # replaces the earlier disabled entry and reports set up.
+    v2_override = tmp_path / "v2_override"
+    v2_override.mkdir()
+    calls_v2_override = _fake_tools(v2_override, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/", "disabled": True}}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/"}}},
+            }},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(v2_override), 8767)
+    assert not _added(calls_v2_override)
+    assert "OpenCode  set up\n" in capsys.readouterr().out
+
+    # v1 fallback: deep-merge preserves enabled=false across docs in either order
+    # (flag after definition, or flag before definition, or definition without flag).
+    for sub, docs in (
+        ("v1_flag_after", [
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"unitares": {"enabled": False}},
+            }},
+        ]),
+        ("v1_flag_before", [
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"enabled": False}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+            }},
+        ]),
+        ("v1_redefined_without_flag", [
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "enabled": False}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+            }},
+        ]),
+    ):
+        v1_dir = tmp_path / sub
+        v1_dir.mkdir()
+        calls2 = _fake_tools(v1_dir, monkeypatch, {"opencode": json.dumps(docs)})
+        _never_asked(monkeypatch)
+        local_install._welcome(_home(v1_dir), 8767)
+        assert not _added(calls2)
+        out2 = capsys.readouterr().out
+        assert "OpenCode  set up, but turned off in its settings" in out2
+        assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out2
+
+    # Non-server dict under `unitares` (no type/command/url) is ignored -> not set up.
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir()
+    _fake_tools(meta_dir, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"timeout": 30}},
+            }},
+        ]),
+    })
+    _answers(monkeypatch, False)
+    local_install._welcome(_home(meta_dir), 8767)
+    assert "OpenCode  not set up" in capsys.readouterr().out
+
+    # Interactive/no-op opencode `add` that exits 0 without writing config is caught
+    # without repeating the failing command.
+    noop_dir = tmp_path / "noop"
+    noop_dir.mkdir()
+    noop_calls = _fake_tools(noop_dir, monkeypatch, {"opencode": json.dumps([])})
+    (noop_dir / "bin" / "opencode").write_text(
+        f'#!/bin/sh\necho "opencode $*" >> "{noop_calls}"\n'
+        'if [ "$2" = config ]; then echo "[]"; fi\nexit 0\n'
+    )
+    (noop_dir / "bin" / "opencode").chmod(0o755)
+    _answers(monkeypatch, True)
+    local_install._welcome(_home(noop_dir), 8767)
+    noop_out = capsys.readouterr().out
+    assert "OpenCode: not set up (entry did not appear in opencode config; add unitares in opencode.json)." in noop_out
+    assert "By hand:" not in noop_out
+
+
+def test_connect_subcommand_offers_newly_installed_agent_after_welcome(tmp_path, monkeypatch, capsys):
+    home = _home(tmp_path)
+    (home / "welcomed").write_text("already welcomed\n")
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "codex": json.dumps([{"name": "unitares"}]),
+        "opencode": json.dumps([]),
+    })
+    asked = _answers(monkeypatch, True)
+    monkeypatch.setattr(local_install, "server_home", lambda: home)
+    monkeypatch.setattr(local_install, "ensure_running", lambda announce=False: 7)
+    monkeypatch.setattr(local_install, "_show_status", lambda h: 0)
+    monkeypatch.setattr(local_install.sys.stdin, "isatty", lambda: True)
+
+    assert local_install.cli_main(["connect"]) == 0
+
+    uvx = str(tmp_path / "bin" / "uvx")
+    assert asked == ["Set up OpenCode now?"]
+    assert _added(calls) == [f"opencode mcp add --global unitares -- {uvx} unitares"]
+    out = capsys.readouterr().out
+    assert "Codex     set up" in out and "OpenCode  not set up" in out
+    assert "Checked: `uvx unitares` reaches this server, as an agent starts it." in out
+    assert "Try it:" not in out  # Not repeated after first welcome.
+
+
+def test_connect_non_tty_and_unhealthy_status_never_consume_first_welcome(tmp_path, monkeypatch, capsys):
+    home = _home(tmp_path)
+    calls = _fake_tools(tmp_path, monkeypatch, {"opencode": json.dumps([])})
+    _never_asked(monkeypatch)
+    monkeypatch.setattr(local_install, "server_home", lambda: home)
+    monkeypatch.setattr(local_install, "ensure_running", lambda announce=False: 7)
+    monkeypatch.setattr(local_install.sys.stdin, "isatty", lambda: False)
+
+    # Unhealthy server: _welcome is skipped entirely.
+    monkeypatch.setattr(local_install, "_show_status", lambda h: 1)
+    assert local_install.cli_main(["connect"]) == 1
+    assert not _calls(calls)
+    assert not (home / "welcomed").exists()
+
+    # Non-TTY connect prints by-hand commands, never prompts, and leaves `welcomed` unwritten.
+    monkeypatch.setattr(local_install, "_show_status", lambda h: 0)
+    assert local_install.cli_main(["connect"]) == 0
+    assert not _added(calls)
+    assert not (home / "welcomed").exists()
+    out = capsys.readouterr().out
+    assert "To set up by hand:" in out
+    assert "opencode mcp add --global unitares --" in out

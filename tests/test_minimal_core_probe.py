@@ -204,3 +204,68 @@ def test_summary_table_has_the_core_record_column(tmp_path):
     assert "| core_record |" in table.splitlines()[0]
     assert "| minimal-core | 0 | ✅ | ✅ | ✅ | ❌ |" in table
     assert "minimal-core** core_record: core.agent_state grew by 1" in table
+
+
+def test_lineage_graph_verifies_relational_core_identities(monkeypatch):
+    seen_sql = []
+    monkeypatch.setattr(
+        probe,
+        "call",
+        lambda tool, args: {"success": True, "uuid": "child-uuid-1"} if tool == "onboard" else {},
+    )
+
+    class Out:
+        returncode = 0
+        stdout = json.dumps({"parent_agent_id": "parent-uuid-1", "spawn_reason": "subagent"}) + "\n"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen_sql.append(cmd[-1])
+        return Out()
+
+    monkeypatch.setattr(probe.subprocess, "run", fake_run)
+    res = probe.lineage_graph({"uuid": "parent-uuid-1"})
+    assert res == {
+        "ok": True,
+        "child_uuid": "child-uuid-1",
+        "parent_agent_id": "parent-uuid-1",
+        "spawn_reason": "subagent",
+    }
+    assert seen_sql and "core.identities" in seen_sql[0] and "child-uuid-1" in seen_sql[0]
+
+
+def test_lineage_graph_fails_on_mismatch_or_missing_row(monkeypatch):
+    monkeypatch.setattr(
+        probe,
+        "call",
+        lambda tool, args: {"success": True, "uuid": "child-uuid-2"},
+    )
+
+    class MismatchOut:
+        returncode = 0
+        stdout = json.dumps({"parent_agent_id": "wrong-parent", "spawn_reason": "subagent"})
+        stderr = ""
+
+    monkeypatch.setattr(probe.subprocess, "run", lambda *a, **k: MismatchOut())
+    res = probe.lineage_graph({"uuid": "parent-uuid-1"})
+    assert res["ok"] is False and "lineage mismatch" in res["error"]
+
+    class EmptyOut:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(probe.subprocess, "run", lambda *a, **k: EmptyOut())
+    res = probe.lineage_graph({"uuid": "parent-uuid-1"})
+    assert res["ok"] is False and "missing from core.identities" in res["error"]
+
+    class ErrOut:
+        returncode = 1
+        stdout = ""
+        stderr = "psql: connection refused"
+
+    monkeypatch.setattr(probe.subprocess, "run", lambda *a, **k: ErrOut())
+    res = probe.lineage_graph({"uuid": "parent-uuid-1"})
+    assert res["ok"] is False and "connection refused" in res["error"]
+
+    assert probe.lineage_graph({})["ok"] is False

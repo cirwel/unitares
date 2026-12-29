@@ -244,9 +244,9 @@ jobs:
         # the smallest letter group. Each job gets its own DB and filesystem,
         # avoiding the shared-state hazards of pytest-xdist.
         #
-        # Keep four isolated runners; balance by observed elapsed time rather
-        # than filename counts. The Oct 20 runs left u-z idle for ~5 minutes.
-        # Moving e, l-m and s-t gives a-d / e-k / l-r / s-z + nested/agents.
+        # Keep stable job identities. Move the slow queue simulation to the
+        # lighter s-z leg on both interpreters. The gate test executes the
+        # selector and verifies an exact partition including both test roots.
         # Measurements and limits: docs/operations/ci-coverage-validation.md.
         shard: [tests-a-d, tests-e-k, tests-l-r, tests-s-z-and-agents]
 
@@ -337,10 +337,14 @@ jobs:
             targets=(tests/test_[e-k]*.py)
             ;;
           tests-l-r)
-            targets=(tests/test_[l-r]*.py)
+            targets=()
+            for file in tests/test_[l-r]*.py; do
+              [[ "$file" == tests/test_pr_babysitter_queue.py ]] || targets+=("$file")
+            done
             ;;
           tests-s-z-and-agents)
-            targets=(tests/test_[s-z]*.py agents/ tests/*/ tests/smoke_test.py)
+            targets=(tests/test_[s-z]*.py agents/ tests/*/ tests/smoke_test.py
+                     tests/test_pr_babysitter_queue.py)
             ;;
           *)
             echo "unknown test shard: ${{ matrix.shard }}" >&2
@@ -353,7 +357,8 @@ jobs:
           covargs=(--cov=src --cov=agents/sdk/src/unitares_sdk --cov=agents --cov-report=)
         fi
         python -m pytest "${targets[@]}" -q -ra \
-          "${covargs[@]}" --durations=25 --durations-min=0.5
+          "${covargs[@]}" --durations=25 --durations-min=0.5 \
+          -p scripts.ci.shard_timing --shard-timings="$RUNNER_TEMP/shard-timing.json"
 
     - name: Upload shard coverage data
       if: ${{ always() && matrix.python-version == env.COVERAGE_LEG }}
@@ -364,6 +369,16 @@ jobs:
         include-hidden-files: true
         if-no-files-found: warn
         retention-days: 1
+
+    - name: Upload file timings
+      timeout-minutes: 1
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: timings-${{ matrix.python-version }}-${{ matrix.shard }}
+        path: ${{ runner.temp }}/shard-timing.json
+        retention-days: 14
+        if-no-files-found: warn
 
   test:
     # Preserve the branch-protection context while the expensive work fans out
@@ -998,17 +1013,22 @@ jobs:
         -q
 
   macos-scope:
-    # Decides which runner-heavy jobs this pull request actually needs.
-    # GitHub has gone hours without a free macOS runner (2026-12-02, 2026-12-21,
-    # 2026-12-22, 2026-12-25), and fan-out on docs/dashboard/Elixir PRs also
-    # competes for the account's 20-job concurrency cap.
-    # Every output defaults to `true` (fail closed) on push, merge_group,
-    # incomplete/unreadable PR file lists, renames out of code, or unrecognized
-    # paths. `elixir/lease_plane/*` stays required because
-    # tests/test_lease_plane_canonicalize.py reads its canonicalize.ex directly,
-    # and `unitares/*` stays required because pyproject.toml packages
-    # `unitares/README.md`. `tests/test_macos_scope.py` enforces import-closure
-    # disjointness against the 4 macOS test targets + tests/conftest.py.
+    # Decides which runner-heavy jobs this run actually needs.
+    # GitHub has gone hours without a free macOS arm64 runner (2026-12-02,
+    # 2026-12-21, 2026-12-22, 2026-12-25, 2026-12-28), and the Free/Pro/Team
+    # cap is 5 concurrent macOS jobs even on public repos. Fan-out on
+    # docs/dashboard/Elixir PRs also competes for the account's 20-job cap.
+    #
+    # `required` (macos-platform) uses a positive allowlist covering only the
+    # files in the selected macOS-only tests' runtime closure (plus
+    # `scripts/unitares`, `requirements/*`, `constraints.txt`, `pyproject.toml`,
+    # and the workflow files), on both `pull_request` and fast-forward `push`.
+    # Every output defaults to `true` (fail closed) on merge_group,
+    # workflow_dispatch, incomplete/truncated/unreadable file lists, non-ahead
+    # pushes, or zero-SHA compares. `python_sidecars`, `server_package`, and
+    # `dashboard_tests` keep their broader PR-only isolation rules and stay
+    # `true` on push/merge_group. `tests/test_macos_scope.py` enforces closure
+    # completeness, darwin-skip coverage, and parity with `macos-nightly.yml`.
     name: macos scope
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1027,20 +1047,90 @@ jobs:
         GH_TOKEN: ${{ github.token }}
         EVENT_NAME: ${{ github.event_name }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         REPORTED_FILES: ${{ github.event.pull_request.changed_files }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        PUSH_SHA: ${{ github.sha }}
       run: |
         set -euo pipefail
         required=true
         python_sidecars=true
         server_package=true
         dashboard_tests=true
+        macos_matches_allowlist() {
+          case "$1" in
+            src/__init__.py|\
+            src/http_routes/__init__.py|\
+            src/http_routes/dashboard_paths.py|\
+            src/substrate/__init__.py|\
+            src/substrate/peer_attestation.py|\
+            src/uds_listener.py|\
+            src/perf_monitor.py|\
+            agents/sdk/src/unitares_sdk/*.py|\
+            agents/sdk/src/unitares_sdk/lease_plane/*.py|\
+            scripts/unitares|\
+            tests/__init__.py|\
+            tests/test_db_utils.py|\
+            tests/test_dashboard_macos_paths.py|\
+            tests/test_substrate_peer_attestation.py|\
+            tests/test_uds_listener.py|\
+            tests/test_unitares_cli_script.py|\
+            tests/test_lease_plane_canonicalize.py|\
+            tests/test_macos_scope.py|\
+            requirements/*|\
+            constraints.txt|\
+            pyproject.toml|\
+            .github/workflows/tests.yml|\
+            .github/workflows/macos-nightly.yml)
+              return 0
+              ;;
+            *)
+              return 1
+              ;;
+          esac
+        }
+        check_macos_listing() {
+          local file="$1"
+          local hit=false
+          local count=0
+          while IFS=$'\t' read -r name previous; do
+            if [ -z "$name" ]; then
+              return 1
+            fi
+            count=$((count + 1))
+            for path in "$name" "$previous"; do
+              [ -n "$path" ] || continue
+              if macos_matches_allowlist "$path"; then
+                hit=true
+              fi
+            done
+          done < "$file"
+          [ "$count" -gt 0 ] || return 1
+          if [ "$hit" = false ]; then
+            required=false
+          fi
+        }
+        pr_head_matches() {
+          local live_sha
+          live_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha // ""') || return 1
+          [ "$live_sha" = "$PR_HEAD_SHA" ]
+        }
+        previous_push_succeeded() {
+          local runs_json
+          runs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=push&head_sha=${PUSH_BEFORE}&per_page=10") || return 1
+          jq -e 'any(.workflow_runs[]?; .status == "completed" and .conclusion == "success")' <<< "$runs_json" >/dev/null
+        }
         if [ "$EVENT_NAME" = pull_request ]; then
           listing="$RUNNER_TEMP/changed-files"
-          if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
-              --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' > "$listing"; then
+          if [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] \
+              && pr_head_matches \
+              && gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+                --jq '.[] | [.filename, (.previous_filename // "")] | @tsv' > "$listing" \
+              && pr_head_matches; then
             listed=$(wc -l < "$listing" | tr -d ' ')
             if [ "$listed" -gt 0 ] && [ "$listed" = "$REPORTED_FILES" ]; then
-              macos_isolated=true
+              check_macos_listing "$listing" || required=true
+              sidecars_isolated=true
               server_pkg_isolated=true
               touches_dashboard=false
               while IFS=$'\t' read -r name previous; do
@@ -1053,13 +1143,13 @@ jobs:
                     docs/*|formal/*|commands/*|elixir/agent_orchestrator/*|elixir/dialectic_live/*|elixir/portal/*|elixir/sentinel/*|elixir/wave3a_handlers/*|elixir/unitares_sdk/*)
                       ;;
                     */*)
-                      macos_isolated=false
+                      sidecars_isolated=false
                       server_pkg_isolated=false
                       ;;
                     *.md)
                       ;;
                     *)
-                      macos_isolated=false
+                      sidecars_isolated=false
                       server_pkg_isolated=false
                       ;;
                   esac
@@ -1070,8 +1160,7 @@ jobs:
                   esac
                 done
               done < "$listing"
-              if [ "$macos_isolated" = true ]; then
-                required=false
+              if [ "$sidecars_isolated" = true ]; then
                 python_sidecars=false
               fi
               if [ "$server_pkg_isolated" = true ]; then
@@ -1082,13 +1171,35 @@ jobs:
               fi
             fi
           fi
+        elif [ "$EVENT_NAME" = push ]; then
+          zero_sha="0000000000000000000000000000000000000000"
+          if [[ "$PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]] && [ "$PUSH_BEFORE" != "$zero_sha" ] \
+              && [[ "$PUSH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            compare_json="$RUNNER_TEMP/compare.json"
+            if gh api "repos/$GITHUB_REPOSITORY/compare/${PUSH_BEFORE}...${PUSH_SHA}" > "$compare_json"; then
+              compare_status=$(jq -r '.status // ""' "$compare_json")
+              listed=$(jq -r '(.files // []) | length' "$compare_json")
+              # GitHub's compare API caps `.files` at 300 entries; treat 300 as truncated.
+              if [ "$compare_status" = ahead ] && [ "$listed" -gt 0 ] && [ "$listed" -lt 300 ] \
+                  && jq -e 'all(.files[]; (.filename | type == "string" and length > 0))' "$compare_json" >/dev/null; then
+                listing="$RUNNER_TEMP/push-changed-files"
+                jq -r '.files[] | [.filename, (.previous_filename // "")] | @tsv' "$compare_json" > "$listing"
+                # If the previous push did not complete successfully (e.g., it was
+                # cancelled by this push via concurrency), fail closed so an earlier
+                # allowlisted commit cannot lose macOS coverage under a follow-up push.
+                if previous_push_succeeded; then
+                  check_macos_listing "$listing" || required=true
+                fi
+              fi
+            fi
+          fi
         fi
         echo "required=$required" >> "$GITHUB_OUTPUT"
         echo "python_sidecars=$python_sidecars" >> "$GITHUB_OUTPUT"
         echo "server_package=$server_package" >> "$GITHUB_OUTPUT"
         echo "dashboard_tests=$dashboard_tests" >> "$GITHUB_OUTPUT"
         {
-          echo "PR CI scope decisions:"
+          echo "CI scope decisions ($EVENT_NAME):"
           echo "- macOS platform tests: $required"
           echo "- Python sidecar jobs (native-bootstrap, sdk-package, mcp-newest): $python_sidecars"
           echo "- server-package wheel smoke: $server_package"
@@ -1096,14 +1207,21 @@ jobs:
         } >> "$GITHUB_STEP_SUMMARY"
 
   macos-platform:
-    # The test shards run on Linux, where these files skip themselves: the
+    # The test shards run on Linux, where these tests skip themselves: the
     # substrate identity proof reads a Unix-socket peer's PID, executable path
     # and start time through macOS-only interfaces (LOCAL_PEERPID, proc_pidpath)
     # and checks its launchd label, and the Linux backend raises
     # NotImplementedError (docs/proposals/s19-attestation-mechanism.md). Before
     # this job they ran only when someone ran the suite on a Mac. No services:
-    # the selected tests need neither Postgres nor Redis. Every test here must
-    # run, so a skip fails the job rather than passing quietly.
+    # the selected tests need neither Postgres nor Redis. `--noconftest` keeps
+    # the 470-file tests/conftest.py out of this job's runtime closure while
+    # env vars preserve the root conftest.py guards (EnvLeakGuard is omitted).
+    # Note: three pre-existing full-stack macOS/APFS integration tests in
+    # test_hub_handoff.py and test_dashboard_token_injection.py import
+    # dashboard_auth/server routes and run in macos-nightly.yml (while the
+    # pure-stdlib APFS inode-alias classifier they rely on runs here via
+    # tests/test_dashboard_macos_paths.py; see test_macos_scope.py).
+    # Every selected test must run, so a skip fails the job rather than passing quietly.
     name: macos platform tests
     needs: macos-scope
     if: ${{ needs.macos-scope.outputs.required == 'true' }}
@@ -1135,16 +1253,29 @@ jobs:
     - name: Run the macOS-only tests and refuse skips
       # `shell: bash` is what adds -o pipefail; the default shell is `bash -e`
       # alone, under which a failing pytest piped into tee reports success.
-      # Only the launchd-guard test is taken from the CLI file: the rest of it
-      # needs the Postgres the Linux shards provide.
+      # Select only the macOS-only tests (plus the 104-byte sun_path and
+      # ECONNREFUSED lifetime-lock regressions) from mixed files so unrelated
+      # tests pulling in mcp_transport_service.py or Postgres stay on Linux shards.
       shell: bash
+      env:
+        PYTHON_DOTENV_DISABLED: "1"
+        REDIS_URL: "redis://127.0.0.1:1/0"
       run: |
+        unset REDIS_SENTINEL_HOSTS
         python -m pytest \
           tests/test_substrate_peer_attestation.py \
-          tests/test_uds_listener.py \
+          tests/test_uds_listener.py::test_read_peer_pid_returns_none_for_inet_socket \
+          tests/test_uds_listener.py::test_read_peer_pid_returns_self_pid_via_socketpair \
+          tests/test_uds_listener.py::test_connection_made_stashes_peer_pid_on_self \
+          tests/test_uds_listener.py::test_uds_listener_end_to_end_injects_peer_pid_into_scope \
+          tests/test_uds_listener.py::test_uds_socket_created_mode_0600 \
+          tests/test_uds_listener.py::test_lifetime_lock_prevents_a_misleading_stale_probe \
+          tests/test_uds_listener.py::test_a_socket_path_near_the_length_limit_still_binds \
           tests/test_unitares_cli_script.py::test_install_commands_refuse_a_launchd_install \
-          tests/test_lease_plane_canonicalize.py \
-          -q -rs -p no:cacheprovider | tee macos-tests.log
+          tests/test_lease_plane_canonicalize.py::test_canonicalize_resolves_var_to_private_var_on_macos \
+          tests/test_lease_plane_canonicalize.py::test_file_canonicalization_case_insensitive_apfs \
+          tests/test_dashboard_macos_paths.py \
+          --noconftest -q -rs -p no:cacheprovider | tee macos-tests.log
         if grep -q '^SKIPPED' macos-tests.log; then
           echo "::error::a macOS-only test skipped on macOS; see the summary above"
           exit 1

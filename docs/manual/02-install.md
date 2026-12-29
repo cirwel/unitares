@@ -32,7 +32,8 @@ second server with its own data.
 
 | In a terminal | |
 |---|---|
-| `uvx unitares` | start it, print the dashboard address, offer to connect Claude Code, Codex and Antigravity, and check that an agent's command reaches it |
+| `uvx unitares` | start it, print the dashboard address, offer to connect Claude Code, Codex, Antigravity and OpenCode, and check that an agent's command reaches it |
+| `uvx unitares connect` | start it if needed, detect installed coding agents, and offer to connect any missing ones |
 | `uvx unitares status` | show the dashboard, your data and your settings file |
 | `uvx unitares stop` | stop it and keep your data |
 

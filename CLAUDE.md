@@ -5,7 +5,6 @@ Claude Code bootstrap (`unitares-governance-plugin` owns the adapter bundle and 
 ## Claude-specific wiring
 
 - **Identity:** the plugin `session-start` hook binds this process and the pre-call hook threads its `client_session_id`; do not mint a second identity with `start_session(force_new=true)`. Machine-local hooks are wired in `~/.claude/settings.json`; verify registrations there, since retired scripts stay on disk.
-- **Watcher:** external (`UNITARES_WATCHER_AGENT`). Close findings with `python3 "$UNITARES_WATCHER_AGENT" --resolve|--dismiss <fingerprint> --agent-id <your-uuid>` and cite fingerprints in commits.
 - **Subagents & memory:** definitions live in `agents/` (`scripts/dev/check-repo-scope.sh` rejects tracked `.claude/`); install by copying to `~/.claude/agents/`, and mirror to the plugin with `scripts/dev/sync-plugin-agents.sh`. Harness memory (`MEMORY.md`, `.claude/agent-memory/`) is a private cache, not identity or shared memory.
 - **Local overlay:** gitignored `.claude/CLAUDE.md` wins on local conflicts. `commands/*.md` and `.unitares/session.json` are Codex-only.
 
@@ -59,14 +58,14 @@ EISV runs synchronously on fresh check-ins to summarize observations over time a
 ## Stack
 
 - Python 3.14+, asyncio, Pydantic v2, MCP server
-- PostgreSQL 17+ with AGE 1.7.0 and pgvector (`db/postgres/Dockerfile.age-vector` ships PG18; native Homebrew PostgreSQL@17 in `docs/install/PLAYBOOK.md`)
+- PostgreSQL 17+ with standard contrib extensions `pgcrypto` and `pg_trgm` (`pgvector` optional for `bge-m3`/HNSW; Apache AGE retired; `db/postgres/Dockerfile.age-vector` ships PG18; native Homebrew PostgreSQL@17 in `docs/install/PLAYBOOK.md`)
 - Redis — de-facto primary session/identity store, **not optional** (degraded local-only mode without it)
 
 ## Setup
 
 Quickstart via Docker: `docker compose up -d --wait --build` (`.github/CONTRIBUTING.md`). Native install:
 
-1. Install PostgreSQL 17+ with the AGE and pgvector extensions
+1. Install PostgreSQL 17+ (`pgcrypto` and `pg_trgm` ship in stock contrib; `pgvector` optional)
 2. Create a `governance` database
 3. Install dependencies: `pip install -e ".[full]" -c constraints.txt`
 4. Start: `python src/mcp_server.py --port 8767`
@@ -82,7 +81,7 @@ Quickstart via Docker: `docker compose up -d --wait --build` (`.github/CONTRIBUT
 ## Substrate Tax & Code Notes
 
 - `governance_core/` sits at the repo root. Handlers in `src/mcp_handlers/` use `@mcp_tool` and Pydantic v2 schemas in `src/mcp_handlers/schemas/` (`docs/dev/TOOL_REGISTRATION.md`); import `lazy_mcp_server as mcp_server` from `shared.py` and patch `{MODULE}.mcp_server` in tests.
-- asyncpg from `get_db()` is `ExecutorPool`-wrapped: await it directly. Redis is not: guard every Redis await with `asyncio.wait_for` (`docs/UNIFIED_ARCHITECTURE.md`). AGE KG tests error, not fail, without live AGE.
+- asyncpg from `get_db()` is `ExecutorPool`-wrapped: await it directly. Redis is not: guard every Redis await with `asyncio.wait_for` (`docs/UNIFIED_ARCHITECTURE.md`). Legacy AGE KG tests skip/error without live AGE.
 
 ## Strict Identity, Simple Contract
 

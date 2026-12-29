@@ -1304,13 +1304,16 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
     (
         # Case-sensitive on purpose: lowercase "age" is an ordinary word.
         re.compile(
-            r"\bAGE\b[^.\n]{0,30}\b[Oo]ptional\b"
-            r"|\b[Oo]ptional:?\s+(?:Apache\s+)?AGE\b"
-            r"|\bAGE\s*\(optional\)"
+            r"\bAGE\b(?:\s+\*?extension\*?)?\s+is\s+(?:\*\*)?required\b"
+            r"|\bAGE\s*\(required\)"
+            r"|\bPostgreSQL\s*\+\s*AGE\b"
+            r"|\brequires\s+the\s+AGE\s+backend\b"
+            r"|\bAGE\s+backend\s+only\b"
+            r"|\bwithout\s+the\s+AGE\s+extension\b"
         ),
-        "corrected: the AGE extension is required (lineage and graph reads run "
-        "Cypher via graph_query); only the knowledge-graph *store* is opt-in "
-        "via UNITARES_KNOWLEDGE_BACKEND=age",
+        "corrected: Apache AGE is retired as a required extension; plain "
+        "PostgreSQL (pgcrypto, pg_trgm; optional pgvector) is the sole "
+        "canonical backend (UNITARES_KNOWLEDGE_BACKEND=postgres)",
     ),
     (
         re.compile(r"schema auto.?creates|schema is auto.?created", re.IGNORECASE),

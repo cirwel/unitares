@@ -90,7 +90,6 @@ def test_policy_marks_local_changes_as_human_required(autopilot_module):
     state = _git_state(autopilot_module, entries=[" M src/foo.py"])
     result = autopilot_module.policy_from_result(
         closeout=_closeout(autopilot_module, state),
-        watcher=_probe(autopilot_module, "watcher"),
         tests=_probe(autopilot_module, "test-cache", status="skipped"),
         ship_plan=_probe(autopilot_module, "ship-plan", status="skipped"),
         ship=_probe(autopilot_module, "ship", status="skipped"),
@@ -105,7 +104,6 @@ def test_policy_marks_failed_test_as_blocked(autopilot_module):
     state = _git_state(autopilot_module, entries=[], delivery="pushed_branch")
     result = autopilot_module.policy_from_result(
         closeout=_closeout(autopilot_module, state),
-        watcher=_probe(autopilot_module, "watcher"),
         tests=_probe(
             autopilot_module,
             "test-cache",
@@ -125,7 +123,6 @@ def test_ship_preflight_blocks_on_failed_tests(autopilot_module):
     state = _git_state(autopilot_module, entries=[" M src/foo.py"])
 
     blockers = autopilot_module.ship_preflight_blockers(
-        watcher=_probe(autopilot_module, "watcher"),
         tests=_probe(autopilot_module, "test-cache", status="failed", detail="exit 1"),
         closeout=_closeout(autopilot_module, state),
     )
@@ -133,75 +130,11 @@ def test_ship_preflight_blocks_on_failed_tests(autopilot_module):
     assert blockers == ["tests failed (exit 1)"]
 
 
-def test_run_watcher_reports_attention_for_unresolved_lines(
-    autopilot_module,
-    monkeypatch,
-    tmp_path,
-):
-    watcher = tmp_path / "agents" / "watcher" / "agent.py"
-    watcher.parent.mkdir(parents=True)
-    watcher.write_text("# placeholder\n")
-
-    def fake_run_cmd(args, cwd, *, timeout):
-        return autopilot_module.CommandProbe(
-            name="agent.py",
-            status="ok",
-            detail="exit 0",
-            command=args,
-            returncode=0,
-            stdout="P001 unresolved\n",
-        )
-
-    monkeypatch.setattr(autopilot_module, "run_cmd", fake_run_cmd)
-
-    probe = autopilot_module.run_watcher(tmp_path, "print")
-
-    assert probe.status == "attention"
-    assert probe.detail == "reported 1 unresolved finding(s)"
-
-
-def test_run_watcher_uses_total_count_instead_of_header_lines(
-    autopilot_module,
-    monkeypatch,
-    tmp_path,
-):
-    watcher = tmp_path / "agents" / "watcher" / "agent.py"
-    watcher.parent.mkdir(parents=True)
-    watcher.write_text("# placeholder\n")
-
-    def fake_run_cmd(args, cwd, *, timeout):
-        return autopilot_module.CommandProbe(
-            name="agent.py",
-            status="ok",
-            detail="exit 0",
-            command=args,
-            returncode=0,
-            stdout=(
-                "<unitares-watcher-findings>\n"
-                "Total unresolved: 0 (showing 0)\n"
-                "Plus 1 finding(s) in other worktrees (src=1)\n"
-                "</unitares-watcher-findings>\n"
-            ),
-        )
-
-    monkeypatch.setattr(autopilot_module, "run_cmd", fake_run_cmd)
-
-    probe = autopilot_module.run_watcher(tmp_path, "print")
-
-    assert probe.status == "ok"
-    assert (
-        probe.detail
-        == "no current-worktree unresolved findings; "
-        "1 other-worktree finding(s) listed"
-    )
-
-
 def test_render_text_includes_policy_and_delivery(autopilot_module):
     state = _git_state(autopilot_module, entries=[" M src/foo.py"])
     closeout = _closeout(autopilot_module, state)
     policy = autopilot_module.policy_from_result(
         closeout=closeout,
-        watcher=_probe(autopilot_module, "watcher"),
         tests=_probe(autopilot_module, "test-cache", status="skipped"),
         ship_plan=_probe(autopilot_module, "ship-plan", status="skipped"),
         ship=_probe(autopilot_module, "ship", status="skipped"),
@@ -209,7 +142,6 @@ def test_render_text_includes_policy_and_delivery(autopilot_module):
     )
     result = autopilot_module.AutopilotResult(
         workspace="/repo",
-        watcher=_probe(autopilot_module, "watcher"),
         tests=_probe(autopilot_module, "test-cache", status="skipped"),
         ship_plan=_probe(autopilot_module, "ship-plan", status="skipped"),
         ship=_probe(autopilot_module, "ship", status="skipped"),

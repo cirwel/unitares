@@ -950,7 +950,8 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     refute_receive {:checkin_intake_accepted, _}, 50
 
     tasks = for n <- 4..23, do: Task.async(fn -> Journal.append(j, item(n)) end)
-    Task.await_many(tasks, 15_000)
+    # await_many returns results in task order, even if item 4 reaches the journal later.
+    assert [{:ok, item_four_ordinal} | _] = Task.await_many(tasks, 15_000)
 
     announced =
       for _ <- 4..23 do
@@ -961,7 +962,7 @@ defmodule UnitaresLeasePlane.CheckinIntake.JournalTest do
     assert announced == Enum.to_list(4..23)
 
     # A duplicate is not announced again.
-    assert {:ok, :duplicate, 4} = Journal.append(j, item(4))
+    assert {:ok, :duplicate, ^item_four_ordinal} = Journal.append(j, item(4))
     refute_receive {:checkin_intake_accepted, _}, 50
     stop(j)
   end

@@ -9,7 +9,6 @@ Call `sync_state` sparsely — only at a meaningful milestone with a judgment th
 - **Slash commands (`commands/*.md`):** `/governance-start` (onboard/resume; refreshes `.unitares/session.json`), `/checkin` (milestone judgment), `/diagnose`, `/dialectic`, `/closeout` (hygiene, delivery, repo processes).
 - **Raw flow:** `start_session(force_new=true)` (add `parent_agent_id=<prior_uuid>, spawn_reason="explicit"` **only** for a finished predecessor handoff) → save `agent_uuid` + `client_session_id` → `sync_state(response_text, complexity, client_session_id=...)` at milestones → `check_working_state()` → `health_check(client_session_id=<your client_session_id>)` if suspect (`onboard`, `process_agent_update`, `get_governance_metrics` underneath).
 - **Local continuity (`.unitares/session.json`, `scripts/client/session_cache.py`):** Holds `uuid`, `client_session_id`, `session_resolution_source`, and short-lived proof. Mint fresh (`onboard(force_new=true)`) on new sessions/restarts; if `session_resolution_source` degrades to weak, rerun `/governance-start` or diagnose — never bare-UUID resume.
-- **Watcher (`UNITARES_WATCHER_AGENT`, `~/.unitares/watcher/`):** External to this repo. Plugin `SessionStart` (read-only) and `UserPromptSubmit` (host+worktree receipt) surface findings when its explicit Watcher opt-in is configured; without that plugin wiring, visibility remains manual (`python3 "$UNITARES_WATCHER_AGENT" --list-findings --only-open`, `--print-unresolved`, `--surface-pending`, `--resolve|--dismiss <fingerprint> --agent-id <your-uuid>`). Cite fingerprints in commits.
 - **Ignore Claude-only state:** `.claude/CLAUDE.md` and `~/.claude/projects/.../memory/MEMORY.md`.
 - **Closeout delivery state:** Run `/closeout` or `python3 scripts/dev/workspace_closeout.py` before final replies after edits and report `local_changes` (uncommitted), `unpushed_commits` (local-only), `pushed_branch` (PR/merge unproven locally), or `synced_default` (clean at default upstream) plus any GitHub check; never imply local edits are merged.
 
@@ -63,14 +62,14 @@ EISV runs synchronously on fresh check-ins to summarize observations over time a
 ## Stack
 
 - Python 3.14+, asyncio, Pydantic v2, MCP server
-- PostgreSQL 17+ with AGE 1.7.0 and pgvector (`db/postgres/Dockerfile.age-vector` ships PG18; native Homebrew PostgreSQL@17 in `docs/install/PLAYBOOK.md`)
+- PostgreSQL 17+ with standard contrib extensions `pgcrypto` and `pg_trgm` (`pgvector` optional for `bge-m3`/HNSW; Apache AGE retired; `db/postgres/Dockerfile.age-vector` ships PG18; native Homebrew PostgreSQL@17 in `docs/install/PLAYBOOK.md`)
 - Redis — de-facto primary session/identity store, **not optional** (degraded local-only mode without it)
 
 ## Setup
 
 Quickstart via Docker: `docker compose up -d --wait --build` (`.github/CONTRIBUTING.md`). Native install:
 
-1. Install PostgreSQL 17+ with the AGE and pgvector extensions
+1. Install PostgreSQL 17+ (`pgcrypto` and `pg_trgm` ship in stock contrib; `pgvector` optional)
 2. Create a `governance` database
 3. Install dependencies: `pip install -e ".[full]" -c constraints.txt`
 4. Start: `python src/mcp_server.py --port 8767`
@@ -86,7 +85,7 @@ Quickstart via Docker: `docker compose up -d --wait --build` (`.github/CONTRIBUT
 ## Substrate Tax & Code Notes
 
 - `governance_core/` sits at the repo root. Handlers in `src/mcp_handlers/` use `@mcp_tool` and Pydantic v2 schemas in `src/mcp_handlers/schemas/` (`docs/dev/TOOL_REGISTRATION.md`); import `lazy_mcp_server as mcp_server` from `shared.py` and patch `{MODULE}.mcp_server` in tests.
-- asyncpg from `get_db()` is `ExecutorPool`-wrapped: await it directly. Redis is not: guard every Redis await with `asyncio.wait_for` (`docs/UNIFIED_ARCHITECTURE.md`). AGE KG tests error, not fail, without live AGE.
+- asyncpg from `get_db()` is `ExecutorPool`-wrapped: await it directly. Redis is not: guard every Redis await with `asyncio.wait_for` (`docs/UNIFIED_ARCHITECTURE.md`). Legacy AGE KG tests skip/error without live AGE.
 
 ## Strict Identity, Simple Contract
 

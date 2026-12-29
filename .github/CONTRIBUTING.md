@@ -12,7 +12,7 @@ changing this checkout does not change an installed Homebrew keg.
 
 ```bash
 git clone https://github.com/cirwel/unitares.git && cd unitares
-docker compose up -d --wait --build # Postgres + AGE + pgvector + Redis + lease plane + server
+docker compose up -d --wait --build # Postgres + Redis + lease plane + server (pure-NumPy MiniLM; optional pgvector)
 make demo                           # 60-second install check (six check-ins)
 ```
 
@@ -68,7 +68,7 @@ pip install "$(grep -E '^mcp==' constraints.txt)" -r requirements/full.txt -c co
 See the header of [`constraints.txt`](../constraints.txt) for why each pin is
 there and what bumping one requires.
 
-Pure-unit suites (e.g. `tests/test_naming_helpers.py`, `tests/test_lifecycle_agents.py`) run without a live Postgres/AGE; database-backed tests still need the services from *Quick setup* above.
+Pure-unit suites (e.g. `tests/test_naming_helpers.py`, `tests/test_lifecycle_agents.py`) run without a live Postgres; database-backed tests still need the services from *Quick setup* above.
 
 ## Pull request conventions
 

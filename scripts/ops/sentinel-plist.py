@@ -183,12 +183,25 @@ def _remaining_placeholders(value: Any) -> set[str]:
     return found
 
 
+def _governance_residents(path: Path) -> str | None:
+    try:
+        env = _environment(_load_plist(path), path)
+    except PlistConfigError:
+        return None
+    if "UNITARES_RESIDENTS" not in env:
+        return None
+    value = env.get("UNITARES_RESIDENTS")
+    if isinstance(value, str) and not PLACEHOLDER_RE.search(value):
+        return value.strip()
+    return None
+
+
 def _existing_optional_values(path: Path) -> dict[str, str]:
     if not path.exists():
         return {}
     environment = _environment(_load_plist(path), path)
     values: dict[str, str] = {}
-    for key in (AUDIT_SESSION_KEY, ENFORCED_KINDS_KEY):
+    for key in (AUDIT_SESSION_KEY, ENFORCED_KINDS_KEY, "UNITARES_RESIDENTS"):
         value = environment.get(key)
         if isinstance(value, str) and not PLACEHOLDER_RE.search(value):
             values[key] = value
@@ -244,12 +257,20 @@ def render_plist(
     if enforced_surface_kinds is None:
         enforced_surface_kinds = existing.get(ENFORCED_KINDS_KEY, "")
 
+    gov_residents = _governance_residents(governance_plist)
+    residents = (
+        gov_residents
+        if gov_residents is not None
+        else existing.get("UNITARES_RESIDENTS", "")
+    )
+
     payload = _load_plist(template)
     payload = _replace_placeholders(
         payload,
         {
             "__UNITARES_ROOT__": str(unitares_root),
             "__HOME__": str(home),
+            "__UNITARES_RESIDENTS__": residents,
             "__SENTINEL_AUDIT_SESSION__": audit_session,
             "__LEASE_PLANE_ENFORCED_SURFACE_KINDS__": enforced_surface_kinds,
             # A wrapped job drops this entry below, so it needs no value.

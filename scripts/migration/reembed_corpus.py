@@ -256,7 +256,7 @@ async def main():
 
     db = get_db()
     await ensure_table_exists(db, table)
-    col_is_vec = await embedding_column_is_vector(db, table) if use_local else True
+    col_is_vec = await embedding_column_is_vector(db, table)
 
     all_discoveries = await fetch_all_ids(db)
     already: set[str] = set()
