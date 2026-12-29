@@ -137,7 +137,6 @@ def runtime_environment(work: Path, db_url: str, redis_url: str) -> dict[str, st
                 "PYTHON_DOTENV_DISABLED": "1", "PYTHONNOUSERSITE": "1",
                 "UNITARES_SECRETS_ENV": "/dev/null",
                 "UNITARES_ANCHORS_DIR": str(work / "anchors"),
-                "UNITARES_WATCHER_DATA_DIR": str(work / "watcher"),
                 "UNITARES_KNOWLEDGE_BACKEND": "postgres", "UNITARES_DIALECTIC_BACKEND": "postgres",
                 "UNITARES_MODEL_BASE_URL": "http://127.0.0.1:1",
                 "LEASE_PLANE_BASE_URL": "http://127.0.0.1:1", "UNITARES_LEASE_PLANE_URL": "http://127.0.0.1:1"})

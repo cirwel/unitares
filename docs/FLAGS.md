@@ -308,4 +308,3 @@ ordinary install does not need them.
 | `UNITARES_TRIAL_MODE` | `''` | — | src/mcp_server_std.py |
 | `UNITARES_UDS_SOCKET` | `None (no reader fallback)` | Start the optional kernel-attested resident listener. | src/services/mcp_transport_service.py, agents/sdk/src/unitares_sdk/agent.py, agents/sdk/src/unitares_sdk/client.py |
 | `UNITARES_URL` | `None (no reader fallback)` | read by main() | agents/github_observer/observer.py |
-| `UNITARES_WATCHER_DATA_DIR` | `None (no reader fallback)` | Checkout-independent home for Watcher's local state (reader's view) | src/watcher_state_reader.py |

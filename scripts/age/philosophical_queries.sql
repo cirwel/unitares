@@ -65,6 +65,8 @@ $$) AS (session agtype, synthesis_reasoning agtype, synthesizer agtype);
 -- Map the lineage of agents and their intellectual inheritance.
 
 -- Find agent spawn trees (parent → child relationships)
+-- HISTORICAL / FROZEN: the AGE SPAWNED writer was retired in PR #3750;
+-- query relational core.identities.parent_agent_id for live lineage.
 SELECT * FROM cypher('governance', $$
   MATCH (ancestor:Agent)-[:SPAWNED*1..5]->(descendant:Agent)
   RETURN ancestor.id AS intellectual_parent,

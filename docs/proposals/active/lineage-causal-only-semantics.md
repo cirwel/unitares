@@ -134,8 +134,9 @@ not confirmed data.
 
 The policy fix is forward-only. The five observed reject events retain
 `claimed_parent_id` in `audit.events`, but restoring an edge is not a one-column
-update: `core.identities`, `core.agents`, thread metadata, R2 declaration state,
-and the AGE `SPAWNED` edge must agree. No existing repair primitive performs
-that reconciliation atomically. Treat those audit rows as recovery candidates
-for a separately reviewed, dry-run-first data operation; do not replay them
-blindly from this runtime patch.
+update: `core.identities`, `core.agents`, thread metadata, and R2 declaration
+state must agree (historical note: AGE `SPAWNED` edges were also written when
+#1485 landed, before the `SPAWNED` writer was retired in PR #3750). No existing
+repair primitive performs that reconciliation atomically. Treat those audit rows
+as recovery candidates for a separately reviewed, dry-run-first data operation;
+do not replay them blindly from this runtime patch.
