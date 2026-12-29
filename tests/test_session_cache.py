@@ -531,3 +531,77 @@ async def test_unbind_schedules_pg_delete_before_stalled_redis_under_outer_timeo
         await asyncio.wait_for(pg_done.wait(), timeout=1.0)
 
     assert state["pg_deleted"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_enforces_shared_deadline_across_rejected_heal_and_reread(monkeypatch):
+    """Round-30 Codex [P2]: reconcile_pg_binding_with_fallback shares a single
+    monotonic deadline across heal + rejected-heal reread so a 0.40s read +
+    0.30s rejected heal + 0.30s reread stays strictly inside SessionCache.get()'s
+    0.75s budget instead of exceeding a caller's 1.0s wait_for timeout."""
+    import asyncio
+    from datetime import datetime, timezone
+    import time
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+
+    sid = "sess-shared-deadline"
+    bound_a = datetime(2026, 12, 29, 0, 0, 0, tzinfo=timezone.utc)
+    pg_row_a = {"agent_uuid": "agent-A", "agent_id": "agent-A", "bound_at": bound_a}
+
+    calls = {"read": 0}
+
+    async def _slow_read(_session_id, timeout=0.75):
+        calls["read"] += 1
+        if calls["read"] == 1:
+            await asyncio.sleep(0.40)
+            return pg_row_a
+        await asyncio.sleep(min(0.30, max(0.0, timeout)))
+        return None, False
+
+    reread_timeouts = []
+
+    async def _slow_raw_read(_session_id, timeout=0.75):
+        reread_timeouts.append(timeout)
+        try:
+            await asyncio.wait_for(asyncio.sleep(0.30), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None, False
+        return {"agent_uuid": "agent-C", "agent_id": "agent-C", "bound_at": bound_a}, True
+
+    async def _slow_rejected_heal(*_args, **_kwargs):
+        await asyncio.sleep(0.30)
+        return "rejected"
+
+    from src.cache.session_cache import (
+        bind_in_memory_fallback,
+        clear_observed_pg_binding,
+        record_observed_pg_binding,
+        _fallback_cache,
+    )
+
+    _fallback_cache.pop(sid, None)
+    clear_observed_pg_binding(sid)
+    record_observed_pg_binding(sid, "agent-A", bound_a)
+    bind_in_memory_fallback(sid, "agent-B", pg_write_failed=True)
+
+    cache = SessionCache()
+    t0 = time.monotonic()
+    with patch("src.cache.session_cache._pg_get_session_binding", side_effect=_slow_read), \
+         patch("src.cache.session_cache._pg_heal_session_binding", side_effect=_slow_rejected_heal), \
+         patch("src.cache.session_cache._pg_get_session_binding_raw", side_effect=_slow_raw_read), \
+         patch("src.cache.session_cache.get_redis", return_value=None):
+        try:
+            res = await asyncio.wait_for(cache.get(sid), timeout=1.0)
+        except asyncio.TimeoutError:
+            pytest.fail("SessionCache.get() exceeded 1.0s caller timeout across heal + reread")
+    elapsed = time.monotonic() - t0
+    _fallback_cache.pop(sid, None)
+    clear_observed_pg_binding(sid)
+
+    assert res is None
+    assert elapsed < 0.90
+    if reread_timeouts:
+        assert reread_timeouts[0] < 0.15

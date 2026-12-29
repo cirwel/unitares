@@ -533,12 +533,18 @@ async def reconcile_pg_binding_with_fallback(
         record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
         return pg_binding, "postgres"
 
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, timeout)
+    heal_remaining = deadline - loop.time()
+    if heal_remaining <= 0:
+        return None, "pg_lookup_exception"
+
     heal_status = await _pg_heal_session_binding(
         session_id,
         mem,
         expected_agent_uuid=str(prior_uuid),
         expected_bound_at=prior_bound_at,
-        timeout=timeout,
+        timeout=heal_remaining,
     )
     if heal_status == "written":
         _fallback_cache.pop(session_id, None)
@@ -546,8 +552,11 @@ async def reconcile_pg_binding_with_fallback(
             _observed_pg_rows.pop(session_id, None)
         return _fallback_to_binding_dict(session_id, mem), "postgres"
     if heal_status == "rejected":
+        reread_remaining = deadline - loop.time()
+        if reread_remaining <= 0:
+            return None, "pg_lookup_exception"
         fresh_pg, reread_ok = await _pg_get_session_binding_raw(
-            session_id, timeout=timeout,
+            session_id, timeout=reread_remaining,
         )
         if not reread_ok:
             return None, "pg_lookup_exception"
@@ -735,7 +744,9 @@ class SessionCache:
             )
             pg_binding = await _pg_get_session_binding(session_id, timeout=read_timeout)
             if pg_binding is not None:
-                remaining = max(0.05, budget_deadline - loop.time())
+                remaining = budget_deadline - loop.time()
+                if remaining <= 0:
+                    return None
                 effective, source = await reconcile_pg_binding_with_fallback(
                     session_id, pg_binding, timeout=remaining,
                 )
