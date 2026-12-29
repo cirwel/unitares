@@ -14,10 +14,8 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from src.logging_utils import get_logger
 from src.http_routes import access
 from src.http_routes.dashboard_paths import (
-    AUTHENTICATED_ONLY_FILES as _AUTHENTICATED_ONLY_FILES,
-    AUTH_HANDLER_PAGES as _AUTH_HANDLER_PAGES,
+    AUTHENTICATED_ONLY_FILES as _AUTHENTICATED_ONLY_FILES,  # noqa: F401
     classify_redesign_file,
-    same_file_as_any as _same_file_as_any,
 )
 
 
