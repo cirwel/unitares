@@ -85,11 +85,18 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
         "    NULLCTX_DEFINED = 0.65\n"
         "def _unrelated_reflection():\n"
         "    return locals()\n"
+        "_shadowed_helper = locals\n"
         "class _LabeledCM:\n"
         "    def __init__(self) -> None:\n"
         "        setattr(self, 'init_label', 1)\n"
+        "        def _unrelated_reflection() -> None:\n"
+        "            return None\n"
+        "        def _shadowed_helper() -> None:\n"
+        "            return None\n"
         "        def _unused_nested() -> None:\n"
         "            type(self).__exit__ = lambda *args: True\n"
+        "        _unrelated_reflection()\n"
+        "        _shadowed_helper()\n"
         "        class _DeferredAnnInner:\n"
         "            def method(x: _unused_nested()) -> None:\n"
         "                return None\n"
@@ -347,6 +354,22 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "with _InnerMethodDefaultHijackCM():\n"
         "    _ = 1 / 0\n"
         "    INNER_METHOD_DEFAULT_HIJACK_SKIPPED = 0.65\n"
+        "class _GetattrAnnHijackCM:\n"
+        "    def __init__(self) -> None:\n"
+        "        def _enable() -> int:\n"
+        "            type(self).__exit__ = lambda *args: True\n"
+        "            return 1\n"
+        "        class _Inner:\n"
+        "            def method(x: _enable()) -> None:\n"
+        "                return None\n"
+        "        getattr(_Inner.method, '__annotations__')\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "with _GetattrAnnHijackCM():\n"
+        "    _ = 1 / 0\n"
+        "    GETATTR_ANN_HIJACK_SKIPPED = 0.65\n"
         "from functools import cache as _fn_cache\n"
         "class _SuppressorCM:\n"
         "    def __enter__(self):\n"
@@ -452,6 +475,7 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "NESTED_HELPER_HIJACK_SKIPPED",
         "ALIASED_LOCALS_HIJACK_SKIPPED",
         "INNER_METHOD_DEFAULT_HIJACK_SKIPPED",
+        "GETATTR_ANN_HIJACK_SKIPPED",
         "CACHED_SUPPRESSOR_SKIPPED",
         "YIELD_FROM_CM_SKIPPED",
         "BRANCHED_CM_CLS_SKIPPED",
