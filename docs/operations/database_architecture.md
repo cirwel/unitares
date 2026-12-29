@@ -8,9 +8,7 @@ The canonical Unitares database is whatever instance `DB_POSTGRES_URL` points to
 
 ## Current Storage Model
 
-- PostgreSQL is the sole durable database backend (including session bindings,
-  onboard pins, identity anchors, OAuth state, and provider cooldowns)
-- Apache AGE lives inside PostgreSQL for graph data
+- PostgreSQL is the sole durable database backend (`pgcrypto` and `pg_trgm` required; `pgvector` optional for `bge-m3`/HNSW; Apache AGE is retired, and discovery edges live in relational `knowledge.discovery_edges`; PostgreSQL also owns session bindings, onboard pins, identity anchors, OAuth state, and provider cooldowns)
 - Redis is an optional opt-in acceleration cache (off by default; Compose: set
   `REDIS_URL=redis://redis:6379/0` in `.env` and start with
   `docker compose --profile redis up -d` or `COMPOSE_PROFILES=redis`;
@@ -40,7 +38,7 @@ Stores the durable system of record:
 
 Off unless configured (Compose: `REDIS_URL=redis://redis:6379/0` + `docker compose --profile redis up -d` / `COMPOSE_PROFILES=redis`; native/Homebrew: `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`; Sentinel: `REDIS_SENTINEL_HOSTS`):
 
-- optional session/metadata acceleration cache (`session:*`, `agent_meta:*`)
+- optional metadata acceleration cache (`agent_meta:*`) and rolling-cutover read-through / mirror (`session:*`)
 - ephemeral sticky transport bindings (`transport_binding:*`; falls back to cold resolution across restarts when Redis is disabled)
 - transitional read-through for pre-cutover Redis keys during rolling upgrades
 
@@ -50,7 +48,6 @@ Without Redis, all durable session and runtime state stays in PostgreSQL.
 
 ```bash
 export DB_POSTGRES_URL="postgresql://postgres:postgres@localhost:5432/governance"
-export DB_AGE_GRAPH="governance_graph"  # optional but recommended
 ```
 
 ## Quick Checks
@@ -73,4 +70,4 @@ redis-cli PING
 - [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md): startup, health, triage
 - [../dev/CANONICAL_SOURCES.md](../dev/CANONICAL_SOURCES.md): authority ordering
 
-**Last Updated:** 2026-12-28 (re-verified: PostgreSQL owns durable session bindings, onboard pins, identity anchors, OAuth state, and provider cooldowns; Redis is optional opt-in)
+**Last Updated:** 2026-12-29 (Apache AGE retired as a required extension — standard `pgcrypto` + `pg_trgm` are required with `pgvector` optional; PostgreSQL owns durable session bindings, onboard pins, identity anchors, OAuth state, and provider cooldowns; Redis is optional opt-in; thin infrastructure reference since 2026-04-04)

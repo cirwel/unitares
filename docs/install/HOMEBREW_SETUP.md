@@ -26,14 +26,18 @@ unitares setup --homebrew --provision-db --apply
 ```
 
 The first command prints the plan without changing files, services or databases.
-The second verifies the installed PostgreSQL 17, AGE and pgvector packages and
-the selected cluster, starts PostgreSQL (plus Redis when opted in) if needed,
-and creates a dedicated `unitares` login and database. The application login is **not a
-superuser**. The local administrator installs extensions and configures AGE
-preload only for that role in that database. Setup bootstraps as the application
-role, checks migrations and performs an AGE query before publishing `native.env`
-with a generated password and installation ID. Server and lease-plane writers
-remain stopped. After successful provisioning, run:
+The second verifies the installed PostgreSQL 17 package (and optional
+`pgvector` when present) and the selected cluster, starts PostgreSQL (plus
+Redis when opted in) if needed, and creates a dedicated `unitares` login and
+database. The application login is **not a superuser**. The local administrator
+installs the required standard extensions (`pgcrypto`, `pg_trgm`, plus `vector`
+when available) and strips any legacy `age` entry from
+`session_preload_libraries` for that role/database (preserving any other
+configured libraries). Setup bootstraps as the application role, checks
+migrations and performs a relational verification probe before publishing
+`native.env` with a generated password, installation ID, and
+`UNITARES_EMBEDDING_RUNTIME=numpy`. Server and lease-plane writers remain
+stopped. After successful provisioning, run:
 
 ```sh
 unitares start --homebrew --check
@@ -150,7 +154,7 @@ Setup does not switch clients, copy a Docker database, or change which
 installation owns your data.
 
 If a package build cannot succeed, `unitares update --abort` safely restores the
-prior running/stopped state while the four managed UNITARES packages and schema
+prior running/stopped state while the managed UNITARES packages and schema
 remain at their recorded pre-update versions. Dependency changes made by the
 failed Homebrew transaction are retained and recorded in the journal; inspect
 them before retrying. Once a managed package or the schema changed, abort

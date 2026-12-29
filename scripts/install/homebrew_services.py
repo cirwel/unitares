@@ -228,10 +228,10 @@ class Homebrew:
         return {
             'DB_POSTGRES_URL': db_url,
             'DB_BACKEND': 'postgres',
-            'DB_AGE_GRAPH': 'governance_graph',
             'REDIS_URL': '',
             'REDIS_ENABLED': '',
             'UNITARES_KNOWLEDGE_BACKEND': 'postgres',
+            'UNITARES_EMBEDDING_RUNTIME': 'numpy',
             'UNITARES_DIALECTIC_BACKEND': 'postgres',
             'UNITARES_LEASE_PLANE_DATABASE_URL': db_url,
             'UNITARES_LEASE_PLANE_HTTP_IP': '127.0.0.1',

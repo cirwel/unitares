@@ -66,7 +66,7 @@ deployed Core component.
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ COORDINATION    BEAM lease plane · governed effects · agent messaging        │  single-writer
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ STORAGE         one Postgres (relational + Apache AGE + pgvector) · opt-in Redis │  durable truth
+│ STORAGE         one Postgres (relational + optional pgvector) · opt-in Redis │  durable truth
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -75,7 +75,7 @@ deployed Core component.
 | Layer | Status | One-line status |
 |---|---|---|
 | Identity & lineage | **Mature** | Load-bearing; strict write gate live; anchors everything |
-| Findings & knowledge graph | **Live** | Provenance-tagged relational store + FTS + pgvector + Apache AGE graph links |
+| Findings & knowledge graph | **Live** | Provenance-tagged relational store + FTS + SQL edges/concepts + pure-NumPy MiniLM (or optional pgvector) |
 | Review (dialectic) | **Live** | Thesis/antithesis/synthesis protocol with independent orchestrated reviewer dispatch (`UNITARES_DIALECTIC_ORCHESTRATED_REVIEW`) |
 | Outcomes | **Deployed** | Outcome claims are recorded with provenance; independence depends on the producer |
 | Policy & EISV | **Deployed** | Runtime observations and controller history → smoothed indices → assessment and policy |
@@ -119,7 +119,7 @@ LAN/tunnel exposure is opt-in via env vars (see [`integration/MCP_CLIENTS.md`](i
 | Lease plane + governed-effect plane | `8788` | `/v1/lease/*`, `/v1/effects`, `/v1/dialectic/*`, `/v1/msg/*` (bearer-auth, fail-closed) | Elixir/OTP coordination layer for single-writer surfaces, governed effects, and agent messaging — runbook in [`operations/lease-plane-operator-runbook.md`](operations/lease-plane-operator-runbook.md) |
 | Agent orchestrator | `8789` | — | BEAM orchestrator used for dialectic reviewer dispatch (`src/mcp_handlers/dialectic/orchestrator_dispatch.py`) |
 | Dialectic-live | `8790` | — | Phoenix/LiveView view of dialectic sessions |
-| PostgreSQL + AGE | `5432` | `postgresql://…/governance` | Single source of truth (PG17 on the Homebrew deployment; the Docker image is PG18) |
+| PostgreSQL | `5432` | `postgresql://…/governance` | Single source of truth (PG17 on the Homebrew deployment; the Docker image is PG18; `pgcrypto` + `pg_trgm` required, `pgvector` optional, Apache AGE retired) |
 | Redis | `6379` | `redis://…/0` | Optional opt-in acceleration cache (Compose: set `REDIS_URL=redis://redis:6379/0` in `.env` and start with `docker compose --profile redis up -d` or `COMPOSE_PROFILES=redis`; native/Homebrew: set `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`). PostgreSQL is the primary durable store for identities, session bindings (`core.session_bindings`), onboard pins (`core.onboard_pins`), identity anchors (`core.identity_anchors`), OAuth state (`core.oauth_state`), and provider cooldowns (`core.provider_cooldowns`). |
 
 The authoritative port registry is [`operations/DEFINITIVE_PORTS.md`](operations/DEFINITIVE_PORTS.md). Setting `UNITARES_UDS_SOCKET` adds an optional kernel-attested Unix-socket listener for residents (`src/uds_listener.py`). The [interface contract](INTERFACE_CONTRACT.md) defines the transport-neutral capability names.
@@ -146,32 +146,31 @@ Identity is **not** auto-resumed across process boundaries. Per the v2 identity 
 
 - **Modules:** `src/mcp_handlers/identity/`, `src/mcp_handlers/middleware/identity_step.py`, `src/mcp_handlers/schemas/identity.py`, `core.identities`.
 - **Invariants (structural, do not re-introduce):** never auto-`force_new`; no lookup-by-label; first MCP call is the sole identity source; co-location is not lineage.
-- **Maturity: MATURE / load-bearing.** Strict identity is enforced in production. This layer **anchors the KG** (with the AGE knowledge backend, every discovery has an `Agent` vertex + `AUTHORED` edge) and every verdict (state attributes to a UUID).
+- **Maturity: MATURE / load-bearing.** Strict identity is enforced in production. This layer **anchors the KG** (every discovery records its authoring `agent_id` in `knowledge.discoveries`) and every verdict (state attributes to a UUID).
 
 ## Knowledge Graph
 
-Agents contribute discoveries to a shared store. **The relational rows are canonical.** The Docker quickstart and `.env.example` set `UNITARES_KNOWLEDGE_BACKEND=age`, which also writes the graph over those rows in Apache AGE; unset, a native install resolves to `postgres` (`auto` with `DB_BACKEND=postgres`), which serves the rows and full-text search without the graph. The AGE *extension* is still required on this revision (until PR #3759 retires it) because `REQUIRED_EXTENSIONS` in `src/db/postgres_backend.py` still lists `age`, connection setup still runs `LOAD 'age'`, and `UNITARES_KNOWLEDGE_BACKEND=age` (`knowledge_graph_age.py` / `knowledge_graph_age_search.py`) calls `graph_query` (agent lineage, concept extraction, and `/v1/knowledge/flow` now use relational SQL and no longer read AGE). The factory lives in [`src/knowledge_graph.py`](../src/knowledge_graph.py).
+Agents contribute discoveries to a shared store. **PostgreSQL is the sole canonical knowledge graph backend** (Apache AGE is retired; legacy `UNITARES_KNOWLEDGE_BACKEND=age` is accepted as a deprecated alias for `postgres`). The factory lives in [`src/knowledge_graph.py`](../src/knowledge_graph.py).
 
 - Discoveries tagged with agent state, severity, and type
-- Searchable across all agents and sessions; hybrid RRF (vector + FTS) requires the AGE backend and `UNITARES_ENABLE_HYBRID`, which defaults off. The `unitares` command has it on without AGE: [`KnowledgeGraphLocalSearch`](../src/storage/knowledge_graph_local_search.py) compares vectors in memory
+- Searchable across all agents and sessions; pure-NumPy local MiniLM (`UNITARES_EMBEDDING_RUNTIME=numpy`, [`KnowledgeGraphLocalSearch`](../src/storage/knowledge_graph_local_search.py)) runs semantic search without PyTorch or `pgvector`, while `docker-compose.full.yml` / `UNITARES_EMBEDDING_MODEL=bge-m3` adds optional `pgvector` HNSW + hybrid RRF (`UNITARES_ENABLE_HYBRID`)
 - Agents build on each other's findings — no re-discovery of known issues
 
 What one agent learns, the fleet keeps. Findings carry claims, corrections and
 provenance; **every value is provenance-tagged** (`measured` / `derived` /
-`prior`) so a stored memory never reads as more certain than it is. With the
-AGE knowledge backend, one Postgres database holds **three representations** of
-each discovery:
+`prior`) so a stored memory never reads as more certain than it is. One
+Postgres database holds all discovery data:
 
-- **relational** `knowledge.discoveries` — the canonical record (+ FTS).
-- **pgvector** `core.discovery_embeddings_bge_m3` — semantic search.
-- **AGE property graph** `governance_graph` — `Agent`/`Discovery`/`Tag` vertices; `AUTHORED`/`RELATED_TO`/`SUPERSEDES`/`TAGGED` edges (relationship projection used by the AGE backend's connectivity blend; agent lineage is canonical in relational `core.identities`, and new `SPAWNED` edges are no longer written — existing historical edges remain frozen until AGE is removed).
+- **relational tables** `knowledge.discoveries`, `knowledge.discovery_tags`, `knowledge.discovery_edges` (`related`, `responds_to`, `supersedes`), and `knowledge.concepts` — the canonical record, links, and FTS.
+- **embeddings** `core.discovery_embeddings` (`real[]` or `vector(384)` for MiniLM) and optional `core.discovery_embeddings_bge_m3` (`vector(1024)` when `pgvector` is installed) — semantic search.
 
 Hybrid retrieval, where enabled, is RRF-fused (vector + FTS) and **honestly
 self-reports low confidence** when a query matches only semantically. Write
 discipline: search before writing; supersede over duplicate.
 
-- **Modules:** `src/knowledge_graph.py`, `src/storage/knowledge_graph_age.py`, `src/mcp_handlers/knowledge/`. Semantics: [`dev/KNOWLEDGE_GRAPH_SEMANTICS.md`](dev/KNOWLEDGE_GRAPH_SEMANTICS.md).
-- **Maturity: LIVE / strong bones, two named gaps.** Provenance tagging and cross-agent linking are solid and differentiated. (a) The objective retrieval eval now drives the **live serving path** (the same handler `knowledge(action="search")` uses; [issue #1050](https://github.com/cirwel/unitares/issues/1050) closed 2026-06-26), but the committed baselines predate that fix, so no current serving-path score is on record, and the labeled corpus remains small and skewed toward distinctive-term queries. (b) With the AGE knowledge backend, the AGE graph is **live and 1:1-synced** but **advisory** — graph *traversal/reasoning* is dormant; canonical lineage uses a recursive CTE (AGE 1.7 can't express the causal path filter). It is *not* "dormant/off"; it *is* "not canonical."
+- **Modules:** `src/knowledge_graph.py`, `src/storage/knowledge_graph_postgres.py`, `src/storage/knowledge_graph_local_search.py`, `src/mcp_handlers/knowledge/`. Semantics: [`dev/KNOWLEDGE_GRAPH_SEMANTICS.md`](dev/KNOWLEDGE_GRAPH_SEMANTICS.md).
+- **Upgrading existing AGE volumes:** On Docker Compose deployments upgrading from an AGE-bearing `postgres-age` container, `scripts/unitares update` backs up and applies pending migrations (`086` for `SUPERSEDES`, `089` for `RELATED_TO`/`RESPONDS_TO` from `governance_graph` or the sole auto-detected AGE graph schema into `knowledge.discovery_edges`; `089` creates empty `knowledge.concepts` tables without backfilling AGE `Concept`/`ABOUT`/`RELATES_TO` vertices) on the still-running container first, then fails closed before swapping to the no-AGE PG18 image until the operator verifies `knowledge.discovery_edges` and their backup, drops `age` (`DROP EXTENSION IF EXISTS age CASCADE;`), clears `session_preload_libraries`, and re-runs `unitares update` (see [`db/postgres/README.md`](../db/postgres/README.md#upgrading-an-existing-apache-age-volume-two-step-compose-cutover)).
+- **Maturity: LIVE / strong bones, one named gap.** Provenance tagging and cross-agent linking are solid and differentiated. The objective retrieval eval now drives the **live serving path** (the same handler `knowledge(action="search")` uses; [issue #1050](https://github.com/cirwel/unitares/issues/1050) closed 2026-06-26), but the committed baselines predate that fix, so no current serving-path score is on record, and the labeled corpus remains small and skewed toward distinctive-term queries. Canonical lineage uses a recursive CTE over `core.identities` (Apache AGE is retired).
 
 ## Review: dialectic and recovery
 
@@ -288,10 +287,10 @@ bearer-gated, fail-closed.
 
 ```
 +------------------------------+
-|  PostgreSQL+AGE (port 5432)   |
+|  PostgreSQL (port 5432)      |
 |  core.*                      |     All agent state, audit,
 |    identities, agents,       |     and knowledge lives here.
-|    agent_state, sessions,    |     There is no SQLite.
+|    agent_state, sessions,    |     There is no SQLite or AGE.
 |    session_bindings,         |     durable session bindings
 |    onboard_pins,             |     durable onboard pins
 |    identity_anchors,         |     durable recovery anchors
@@ -300,12 +299,13 @@ bearer-gated, fail-closed.
 |    calibration,              |
 |    dialectic_sessions,       |
 |    dialectic_messages,       |
-|    discovery_embeddings*     |     pgvector (per-model tables)
+|    discovery_embeddings*     |     real[] or optional pgvector
 |  audit.*                     |
 |    events, tool_usage,       |
 |    outcome_events            |
-|  knowledge.discoveries       |     relational KG record + FTS.
-|  governance_graph (AGE)      |
+|  knowledge.*                 |     canonical discoveries, tags,
+|    discoveries, edges,       |     typed edges, concepts + FTS
+|    tags, concepts            |
 |  metrics.series              |     metrics time series
 |  lease_plane.*, effects.*,   |     BEAM coordination planes
 |  coordination.*,             |
@@ -316,7 +316,7 @@ bearer-gated, fail-closed.
 +------------------------------+
 ```
 
-**Ownership is simple:** PostgreSQL+AGE is the single durable source of truth for all governance, identity, session-binding, onboard-pin, identity-anchor, OAuth, and cooldown state. Redis multi-process modules (`redis_client.py`, `metadata_cache.py`, `distributed_lock.py`, `rate_limiter.py`) and Compose `--profile redis` are retained as an optional opt-in acceleration cache: under Docker Compose, set `REDIS_URL=redis://redis:6379/0` in `.env` **and** start with `docker compose --profile redis up -d` (or `COMPOSE_PROFILES=redis`); on native/Homebrew host installs, set `REDIS_URL=redis://127.0.0.1:6379/0` (or `REDIS_ENABLED=1`). Default-off opt-in Redis and default-ON `UNITARES_SESSION_MIRROR_SHADOW`/`UNITARES_SESSION_MIRROR_APPLY` follow the operator's explicit decision (KG `2026-12-28T07:39:22.587940+00:00`, updated `2026-12-29T00:13:07Z`, `operator-decision`: *"(Recommended) Make Redis optional opt-in by default and flip UNITARES_SESSION_MIRROR_SHADOW/APPLY default-ON without a 24h soak, keeping Redis modules and --profile redis available for multi-process opt-in (approve PR #3760)"*), with an explicit revisit trigger if multi-process shared-cache or cross-worker rate-limit/lock scaling becomes the default deployment shape (see [`docs/operations/redis-retirement-soak-runbook.md`](operations/redis-retirement-soak-runbook.md)).
+**Ownership is simple:** PostgreSQL (standard `pgcrypto` + `pg_trgm`, optional `pgvector`, Apache AGE retired) is the single durable source of truth for all governance, identity, session-binding, onboard-pin, identity-anchor, OAuth, and cooldown state. Redis multi-process modules (`redis_client.py`, `metadata_cache.py`, `distributed_lock.py`, `rate_limiter.py`) and Compose `--profile redis` are retained as an optional opt-in acceleration cache: under Docker Compose, set `REDIS_URL=redis://redis:6379/0` in `.env` **and** start with `docker compose --profile redis up -d` (or `COMPOSE_PROFILES=redis`); on native/Homebrew host installs, set `REDIS_URL=redis://127.0.0.1:6379/0` (or `REDIS_ENABLED=1`). Default-off opt-in Redis and default-ON `UNITARES_SESSION_MIRROR_SHADOW`/`UNITARES_SESSION_MIRROR_APPLY` follow the operator's explicit decision (KG `2026-12-28T07:39:22.587940+00:00`, updated `2026-12-29T00:13:07Z`, `operator-decision`: *"(Recommended) Make Redis optional opt-in by default and flip UNITARES_SESSION_MIRROR_SHADOW/APPLY default-ON without a 24h soak, keeping Redis modules and --profile redis available for multi-process opt-in (approve PR #3760)"*), with an explicit revisit trigger if multi-process shared-cache or cross-worker rate-limit/lock scaling becomes the default deployment shape (see [`docs/operations/redis-retirement-soak-runbook.md`](operations/redis-retirement-soak-runbook.md)).
 
 **Upgrading an existing Compose deployment:** `./scripts/unitares update` automatically quiesces writers and runs a two-phase migration (`scripts/migration/migrate_redis_to_postgres.py`) against any pre-existing `redis` container — copying live keys into PostgreSQL before cutover so pre-start and image-build failures revert those PostgreSQL copies and roll back cleanly leaving Redis intact (while post-start failures after the upgraded server launches fence automatic rollback to avoid resurrecting consumed OAuth tokens and require forward recovery), then pruning migrated keys and stopping optional Redis once the upgraded stack is healthy. Manual upgraders (`git pull && docker compose up -d`) must **stop `governance-mcp` first** (keeping PostgreSQL and Redis up so OAuth refresh rotations cannot race the scan), apply migrations, run `docker compose run --rm --no-deps -v "$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro" -e REDIS_URL=redis://redis:6379/0 governance-mcp python3 /tmp/migrate_redis_to_postgres.py --delete-migrated`, then start the upgraded server and retire Redis — or keep Redis attached during rolling cutover (`REDIS_URL=redis://redis:6379/0` in `.env` + `docker compose --profile redis up -d`) until legacy OAuth clients and sessions age out.
 
@@ -410,7 +410,7 @@ anyio isolation (Redis guards, sync blocking I/O, performance caches):
 |------|------|
 | `src/mcp_server.py` | MCP server entry point |
 | `src/mcp_handlers/identity/` | Identity binding, lineage, proof tiers |
-| `src/knowledge_graph.py` | Knowledge-store factory (FTS / AGE backends) |
+| `src/knowledge_graph.py` | Knowledge-store factory (unified PostgreSQL backend) |
 | `src/mcp_handlers/dialectic/handlers.py` | Thesis/antithesis/synthesis |
 | `src/mcp_handlers/observability/outcome_events.py` | Outcome events (`record_result`) |
 | `src/mcp_handlers/core.py` | `process_agent_update` handler |

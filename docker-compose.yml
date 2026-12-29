@@ -12,7 +12,7 @@
 # service below).
 #
 # This brings up:
-#   - postgres-age      Postgres 18 + Apache AGE + pgvector  (internal only)
+#   - postgres-age      Postgres 18 + pgvector (Apache AGE retired; internal only)
 #   - lease-plane       Exclusive surface leases + handoffs   (port 8788)
 #   - governance-mcp    UNITARES governance server            (port 8767)
 # Optional opt-in profile (set `REDIS_URL=redis://redis:6379/0` in `.env` and run
@@ -68,7 +68,7 @@ services:
       - postgres-age-data:/var/lib/postgresql
       # Schema bootstrap: the official Postgres entrypoint runs this script
       # once for an empty data volume. The script owns ordering across base
-      # schema files, migrations, partition setup, and AGE graph setup.
+      # schema files, migrations, and partition setup.
       - ./db/postgres/docker-initdb.sh:/docker-entrypoint-initdb.d/01-unitares-init.sh:ro
       - ./db/postgres:/docker-entrypoint-initdb.d/unitares:ro
     healthcheck:
@@ -199,7 +199,6 @@ services:
     environment:
       DB_POSTGRES_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres-age:5432/${POSTGRES_DB:-governance}
       DB_BACKEND: postgres
-      DB_AGE_GRAPH: governance_graph
       UNITARES_TOOL_ADVERTISEMENT: ${UNITARES_TOOL_ADVERTISEMENT:-progressive}
       # Redis is optional opt-in under Compose: set REDIS_URL=redis://redis:6379/0
       # in .env AND start with `docker compose --profile redis up -d` (or set
@@ -218,14 +217,14 @@ services:
       # .env for emergency rollback to legacy Redis-first resolution.
       UNITARES_SESSION_MIRROR_APPLY: ${UNITARES_SESSION_MIRROR_APPLY:-}
       UNITARES_SESSION_MIRROR_SHADOW: ${UNITARES_SESSION_MIRROR_SHADOW:-}
-      # PostgreSQL rows stay the canonical KG store; the AGE backend also writes
-      # the graph over them (AUTHORED, RELATED_TO, TAGGED, RESPONDS_TO,
-      # SUPERSEDES), which supersession pointers and semantic search need. The
-      # postgres-age image already ships the extension and graph schema. An
-      # install that ran with `postgres` rebuilds the graph from its rows on the
-      # first knowledge-graph access after the switch. Set `postgres` to store
-      # findings without the graph.
-      UNITARES_KNOWLEDGE_BACKEND: ${UNITARES_KNOWLEDGE_BACKEND:-age}
+      # Unified PostgreSQL knowledge graph backend (Apache AGE is retired;
+      # UNITARES_KNOWLEDGE_BACKEND=age is accepted as a deprecated alias for
+      # postgres). Pure-NumPy all-MiniLM-L6-v2 provides zero-PyTorch semantic
+      # search by default; set UNITARES_EMBEDDING_RUNTIME=none for FTS only,
+      # or layer docker-compose.full.yml for bge-m3 + pgvector HNSW.
+      UNITARES_KNOWLEDGE_BACKEND: ${UNITARES_KNOWLEDGE_BACKEND:-postgres}
+      UNITARES_EMBEDDING_RUNTIME: ${UNITARES_EMBEDDING_RUNTIME:-numpy}
+      UNITARES_EMBEDDING_MODEL_DIR: ${UNITARES_EMBEDDING_MODEL_DIR:-/app/data/models}
       UNITARES_DIALECTIC_BACKEND: postgres
       UNITARES_DIALECTIC_BEAM_RESOLUTION: ${UNITARES_DIALECTIC_BEAM_RESOLUTION:-1}
       # Policy actuation and SN1 behavioral sensor defaults (v4.0.0).

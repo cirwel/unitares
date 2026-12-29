@@ -28,7 +28,7 @@ def installation(tmp_path, monkeypatch):
     monkeypatch.setattr(brew, 'check_installation', lambda: None)
     monkeypatch.setattr(brew, 'check_schema', lambda: calls.append('schema-check'))
     records = {name: {'running': name not in native.WRITERS} for name in native.SERVICES}
-    db = dict(cluster='1234', version=170011, extensions={'age': '1.7.0', 'vector': '0.8.0'}, role=None, database=None)
+    db = dict(cluster='1234', version=170011, extensions={'pgcrypto': '1.3', 'pg_trgm': '1.6'}, role=None, database=None)
     fault = {'sql': None, 'after': False, 'bootstrap': None}
 
     class FixtureProvisioner(provision.NativeProvisioner):
@@ -62,7 +62,7 @@ def installation(tmp_path, monkeypatch):
             if fault['sql'] == kind:
                 fault['sql'] = None
                 raise native.Refusal('injected after mutation')
-            return '1\n1' if kind == 'probe' else ''
+            return '2\n1' if kind == 'probe' else ''
 
     def run(args, *, env, timeout):
         assert 'PGHOSTADDR' not in env and 'PGSERVICE' not in env
@@ -260,7 +260,7 @@ def test_resume_refuses_changed_evidence(installation, change, monkeypatch):
         i.brew.config.write_text('DB_POSTGRES_URL=foreign\n')
         i.brew.config.chmod(0o600)
     elif change == 'extensions':
-        i.db['extensions']['age'] = 'different'
+        i.db['extensions']['pgcrypto'] = 'different'
     else:
         monkeypatch.setattr(provision.NativeProvisioner, 'source_hash', lambda self: 'changed')
     calls = i.calls.copy()

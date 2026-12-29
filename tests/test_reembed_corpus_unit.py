@@ -180,3 +180,57 @@ def test_main_runs_sync_local_prepare_in_thread(monkeypatch):
     assert prepared == [True]
     ins_sql = conn.execute.await_args_list[1].args[0]
     assert "$2::real[]" in ins_sql
+
+
+def test_main_sentence_transformers_respects_real_array_and_vector_columns(monkeypatch):
+    import asyncio
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src import local_embedding_model
+
+    for udt_name, expected_cast, expected_is_list in (
+        ("_float4", "$2::real[]", True),
+        ("vector", "$2::vector", False),
+    ):
+        monkeypatch.setenv("UNITARES_EMBEDDED_DATABASE", "")
+        monkeypatch.setenv("UNITARES_KNOWLEDGE_BACKEND", "postgres")
+        monkeypatch.delenv(local_embedding_model.RUNTIME_ENV, raising=False)
+        monkeypatch.setattr(reembed.sys, "argv", ["reembed_corpus.py", "--model", "minilm"])
+
+        fake_svc = MagicMock()
+        fake_svc.table_name = "core.discovery_embeddings"
+        fake_svc.model_name = "all-MiniLM-L6-v2"
+        fake_svc.dim = 384
+        fake_svc._uses_local_model.return_value = False
+        fake_svc.embed_batch = AsyncMock(return_value=[[0.25, 0.5, 0.75]])
+        monkeypatch.setattr(reembed, "EmbeddingsService", lambda model_key: fake_svc)
+
+        rev = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+        conn = AsyncMock()
+        conn.fetchval = AsyncMock(side_effect=[True, udt_name])
+        conn.fetch = AsyncMock(
+            side_effect=[
+                [{"id": "d1", "summary": "s", "details": "d", "revision": rev}],
+                [],
+            ]
+        )
+        conn.execute = AsyncMock(return_value=None)
+
+        acquire_cm = AsyncMock()
+        acquire_cm.__aenter__ = AsyncMock(return_value=conn)
+        acquire_cm.__aexit__ = AsyncMock(return_value=False)
+        db = MagicMock()
+        db.acquire = MagicMock(return_value=acquire_cm)
+        monkeypatch.setattr(reembed, "get_db", lambda: db)
+
+        asyncio.run(reembed.main())
+        assert conn.execute.await_count == 1
+        sql, did, vec_param, model_name = conn.execute.await_args.args
+        assert expected_cast in sql
+        assert did == "d1" and model_name == "all-MiniLM-L6-v2"
+        if expected_is_list:
+            assert "::vector" not in sql
+            assert vec_param == [0.25, 0.5, 0.75]
+        else:
+            assert vec_param == "[0.25,0.5,0.75]"
