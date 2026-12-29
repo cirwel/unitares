@@ -714,6 +714,7 @@ async def test_rolling_upgrade_if_absent_pin_does_not_displace_redis_only_driver
 
     fake_db = MagicMock()
     fake_db.set_onboard_pin_pg = AsyncMock(return_value=True)
+    fake_db.set_onboard_pins_pg = AsyncMock(return_value=(True, set()))
 
     with patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_raw_redis)), \
          patch("src.db.get_db", return_value=fake_db):
@@ -722,6 +723,7 @@ async def test_rolling_upgrade_if_absent_pin_does_not_displace_redis_only_driver
         )
 
     assert claimed is False
+    fake_db.set_onboard_pins_pg.assert_not_awaited()
     fake_db.set_onboard_pin_pg.assert_not_awaited()
 
 
@@ -1466,3 +1468,187 @@ async def test_live_pg_lazy_identity_preserves_label_across_restart_without_redi
             await conn.execute(
                 "DELETE FROM core.session_bindings WHERE session_key = $1", sk
             )
+
+
+@pytest.mark.asyncio
+async def test_failed_pg_rebind_heals_on_next_read_or_honors_fallback_and_yields_to_newer_pg(
+    monkeypatch,
+):
+    """Claude [P2] #1: when _cache_session(..., mint_guard=False) fails on PG
+    while PG still holds an older owner A:
+    1. Next read heals PG via upsert_session_binding(mint_guard=False) and returns B (source='postgres').
+    2. If PG still fails during heal, next read returns B (source='memory_fallback') and keeps pg_write_failed armed.
+    3. If another writer updates PG with bound_at >= fallback.written_at, PG wins and clears fallback."""
+    from src.cache.session_cache import SessionCache, _fallback_cache
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    sk = f"agent-{au_a[:12]}"
+    t_old = datetime.now(timezone.utc) - timedelta(seconds=60)
+    t_future = datetime.now(timezone.utc) + timedelta(seconds=60)
+
+    pg_store: dict[str, dict] = {
+        sk: {
+            "session_key": sk,
+            "agent_uuid": au_a,
+            "display_agent_id": "OldA",
+            "bound_at": t_old,
+            "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+            "agent_label": "OldA",
+        }
+    }
+    fail_upsert = {"on": True}
+    upsert_calls: list[dict] = []
+
+    fake_db = MagicMock()
+
+    async def _get_binding(key):
+        row = pg_store.get(key)
+        return dict(row) if row else None
+
+    async def _upsert_binding(session_key, agent_uuid, **kwargs):
+        upsert_calls.append({"session_key": session_key, "agent_uuid": agent_uuid, **kwargs})
+        if fail_upsert["on"]:
+            raise RuntimeError("transient PG blip")
+        pg_store[session_key] = {
+            "session_key": session_key,
+            "agent_uuid": agent_uuid,
+            "display_agent_id": kwargs.get("display_agent_id"),
+            "bound_at": datetime.now(timezone.utc),
+            "expires_at": kwargs.get("expires_at"),
+            "agent_label": kwargs.get("agent_label"),
+        }
+        return "updated"
+
+    fake_db.get_session_binding = AsyncMock(side_effect=_get_binding)
+    fake_db.upsert_session_binding = AsyncMock(side_effect=_upsert_binding)
+    fake_db.get_session = AsyncMock(return_value=None)
+    fake_db.refresh_session_binding_ttl = AsyncMock(return_value=True)
+
+    _fallback_cache.clear()
+    in_memory: dict = {}
+    try:
+        with patch.object(persistence, "get_db", return_value=fake_db), \
+             patch.object(resolution, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch.object(shared, "_session_identities", in_memory), \
+             patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+             patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+             patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+            # Step 1: Authoritative rebind (mint_guard=False) fails on PG.
+            await persistence._cache_session(
+                sk, au_b, display_agent_id="NewB", label="NewB", mint_guard=False,
+            )
+            assert _fallback_cache[sk]["agent_id"] == au_b
+            assert _fallback_cache[sk]["pg_write_failed"] is True
+            assert pg_store[sk]["agent_uuid"] == au_a
+
+            # Step 2: PG STILL fails on heal -> resolution.py AND SessionCache.get() honor B!
+            res_still_down = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_still_down["agent_uuid"] == au_b
+            assert res_still_down["source"] == "memory_fallback"
+            assert _fallback_cache[sk]["pg_write_failed"] is True
+
+            sc_still_down = await SessionCache().get(sk)
+            assert sc_still_down is not None
+            assert sc_still_down["agent_id"] == au_b
+
+            # Step 3: PG recovers -> next read heals PG (mint_guard=False), clears fallback, returns B as postgres!
+            fail_upsert["on"] = False
+            res_healed = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_healed["agent_uuid"] == au_b
+            assert res_healed["source"] == "postgres"
+            assert pg_store[sk]["agent_uuid"] == au_b
+            assert sk not in _fallback_cache
+            assert upsert_calls[-1]["mint_guard"] is False
+
+            # Step 4: Another failed rebind to A, then external writer updates PG with newer bound_at -> PG wins!
+            fail_upsert["on"] = True
+            await persistence._cache_session(
+                sk, au_a, display_agent_id="StaleRetryA", mint_guard=False,
+            )
+            assert _fallback_cache[sk]["pg_write_failed"] is True
+            pg_store[sk] = {
+                "session_key": sk,
+                "agent_uuid": au_b,
+                "display_agent_id": "ExternalNewerB",
+                "bound_at": t_future,
+                "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+                "agent_label": "ExternalNewerB",
+            }
+            calls_before = len(upsert_calls)
+            res_ext = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_ext["agent_uuid"] == au_b
+            assert res_ext["source"] == "postgres"
+            assert sk not in _fallback_cache
+            assert len(upsert_calls) == calls_before  # did NOT overwrite newer PG row!
+    finally:
+        _fallback_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_live_pg_upsert_session_binding_does_not_carry_spawn_reason_or_fingerprint_across_owner_or_expiry():
+    """Claude [P3] #4 (live PostgreSQL): same-UUID live refresh preserves
+    spawn_reason and bind_ip_ua when omitted, while rebinding to a different
+    UUID OR reclaiming an expired row clears both instead of leaking prior
+    owner/expired values."""
+    au1 = str(uuid.uuid4())
+    au2 = str(uuid.uuid4())
+    sk = f"agent-carry-{uuid.uuid4().hex[:10]}"
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        try:
+            # 1. Initial bind for au1 with spawn_reason and bind_ip_ua.
+            assert await backend.upsert_session_binding(
+                sk, au1, spawn_reason="explicit", bind_ip_ua="10.0.0.1:fp1", expires_at=future,
+            ) == "inserted"
+            row1 = await backend.get_session_binding(sk)
+            assert row1["spawn_reason"] == "explicit"
+            assert row1["bind_ip_ua"] == "10.0.0.1:fp1"
+            t_initial = row1["bound_at"]
+
+            # 2. Same-UUID live refresh with spawn_reason=None, bind_ip_ua=None preserves both.
+            assert await backend.upsert_session_binding(
+                sk, au1, spawn_reason=None, bind_ip_ua=None, expires_at=future,
+            ) == "updated"
+            row_same = await backend.get_session_binding(sk)
+            assert row_same["spawn_reason"] == "explicit"
+            assert row_same["bind_ip_ua"] == "10.0.0.1:fp1"
+            assert row_same["bound_at"] == t_initial
+
+            # 3. Rebind to DIFFERENT UUID au2 with None -> clears BOTH & advances bound_at!
+            assert await backend.upsert_session_binding(
+                sk, au2, spawn_reason=None, bind_ip_ua=None, expires_at=future,
+            ) == "updated"
+            row_other = await backend.get_session_binding(sk)
+            assert row_other["agent_uuid"] == au2
+            assert row_other["spawn_reason"] is None
+            assert row_other["bind_ip_ua"] is None
+            assert row_other["bound_at"] >= t_initial
+
+            # 4. Reclaim an EXPIRED row (even for same UUID au2) with None -> clears stale values!
+            await backend.upsert_session_binding(
+                sk, au2, spawn_reason="old-reason", bind_ip_ua="10.0.0.2:oldfp", expires_at=future,
+            )
+            await conn.execute(
+                "UPDATE core.session_bindings SET expires_at = now() - INTERVAL '5 minutes' WHERE session_key = $1",
+                sk,
+            )
+            assert await backend.upsert_session_binding(
+                sk, au2, spawn_reason=None, bind_ip_ua=None, expires_at=future,
+            ) == "updated"
+            row_reclaimed = await backend.get_session_binding(sk)
+            assert row_reclaimed["spawn_reason"] is None
+            assert row_reclaimed["bind_ip_ua"] is None
+        finally:
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)

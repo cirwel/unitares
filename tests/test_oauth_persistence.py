@@ -1415,6 +1415,40 @@ async def test_postgres_store_set_warns_when_fallback_redis_cleanup_fails(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["returns_false", "raises"])
+async def test_postgres_store_delete_warns_when_fallback_redis_delete_fails(
+    monkeypatch, caplog, mode
+):
+    """Claude [P3] #5: delete() must log a WARNING whenever fallback Redis
+    deletion fails, even when the key already existed in PG and delete()
+    returns True after persisting a 30-day tombstone."""
+    import logging
+
+    fake_pg = _FakeOAuthPG()
+    monkeypatch.setattr("src.db.get_db", lambda: fake_pg)
+
+    class _FailingDelete(OAuthStateStore):
+        async def get(self, key):
+            return None
+
+        async def set(self, key, value, ttl):
+            return True
+
+        async def delete(self, *keys):
+            if mode == "raises":
+                raise ConnectionError("redis down")
+            return False
+
+    store = PostgresOAuthStore(fallback_redis=_FailingDelete())
+    assert await store.set("rt:existing", '{"ok":true}', 300) is True
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.oauth_provider"):
+        assert await store.delete("rt:existing") is True
+    assert "OAuth fallback Redis delete failed" in caplog.text
+    assert "30-day PostgreSQL tombstone" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_postgres_store_bounds_slow_acquire_across_all_ops(monkeypatch):
     """Codex #2 / Claude #1: slow/hanging db.acquire() is bounded by self._timeout
     on get(), set(), and delete() via outer asyncio.wait_for."""

@@ -74,6 +74,27 @@ class _FakePGConn:
             return 1 if self._is_live(self.cooldowns, args[0]) else None
         return None
 
+    async def fetchrow(self, sql: str, *args):
+        if "core.session_bindings" in sql:
+            key = args[0]
+            if self._is_live(self.sessions, key):
+                return {"agent_uuid": self.sessions[key]["agent_uuid"]}
+            return None
+        if "core.onboard_pins" in sql:
+            key = args[0]
+            if self._is_live(self.pins, key):
+                return {
+                    "agent_uuid": self.pins[key]["agent_uuid"],
+                    "client_session_id": self.pins[key]["client_session_id"],
+                }
+            return None
+        if "core.identity_anchors" in sql:
+            key = args[0]
+            if self._is_live(self.anchors, key):
+                return {"agent_uuid": self.anchors[key]["agent_uuid"]}
+            return None
+        return None
+
     async def fetch(self, sql: str, *args):
         self.executed.append((sql, args))
         if "DELETE FROM core.oauth_state" in sql:
@@ -202,7 +223,7 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
         ex=1200,
     )
     pg.sessions["agent-perm-pg"] = {"agent_uuid": u2, "expired": False, "permanent": True}
-    await r.set("session:agent-perm-pg", json.dumps({"agent_id": u1}), ex=1200)
+    await r.set("session:agent-perm-pg", json.dumps({"agent_id": u2}), ex=1200)
     await r.set("session:perm-no-ttl", json.dumps({"agent_id": u1, "label": "PermanentAgent"}))  # PTTL=-1, no expired core.sessions -> migrated as permanent!
     pg.core_sessions["orphan-no-ttl"] = {"expired": True}
     await r.set("session:orphan-no-ttl", json.dumps({"agent_id": u2}))  # PTTL=-1 with expired core.sessions row -> skipped!
@@ -347,7 +368,7 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     # Round-10 Codex #1 + Round-11 Codex #2: all 5 family SQL statements must
     # use clock_timestamp() (never transaction-fixed now()) so PTTL expiry does
     # not drift inside the migration transaction.
-    assert len(pg.executed) == 14
+    assert len(pg.executed) == 13
     seen_tables = set()
     for sql, _args in pg.executed:
         assert "clock_timestamp()" in sql, f"expected clock_timestamp() in SQL: {sql}"
@@ -999,23 +1020,216 @@ def test_stalled_redis_awaits_time_out_cleanly(monkeypatch, hang_op):
 
     pg_conn = _StallPG()
     fake_r = _HangingRedis()
+    monkeypatch.setattr(aioredis, "from_url", lambda *a, **kw: fake_r)
 
     async def _connect(*_a, **_kw):
         return pg_conn
 
-    monkeypatch.setattr(aioredis, "from_url", lambda *a, **kw: fake_r)
     monkeypatch.setattr(asyncpg, "connect", _connect)
-
-    argv = ["--redis-url", "redis://fake:6379/0", "--database-url", "postgresql://fake/db", "--json"]
+    argv = ["--redis-url", "redis://fake:6379/0", "--database-url", "postgresql://fake/db"]
     if hang_op == "delete":
         argv.append("--delete-migrated")
     rc = mig.main(argv)
-
-    if hang_op in ("scan", "get", "pttl"):
+    if hang_op == "delete":
+        assert rc == 1
+        assert pg_conn.tx.committed is True
+    else:
         assert rc == mig.EXIT_PRE_COMMIT_ROLLBACK
         assert pg_conn.tx.rolled_back is True
         assert pg_conn.tx.committed is False
-    else:
-        # Post-commit --delete-migrated stall times out cleanly with non-3 exit!
-        assert rc == 1
-        assert pg_conn.tx.committed is True
+
+
+@pytest.mark.parametrize(
+    "conflict_family",
+    ["session_bindings", "onboard_pins_uuid", "onboard_pins_csid", "identity_anchors"],
+)
+def test_owner_conflict_aborts_rolls_back_pg_exits_3_and_prunes_nothing(
+    monkeypatch, capsys, conflict_family
+):
+    """Codex [P1] + Claude [P2] #2: when an unexpired PG shadow row disagrees on
+    owner with a live Redis binding/pin/anchor, migration MUST record the
+    conflict, warn on stderr, roll back PG cleanly without committing, exit with
+    EXIT_PRE_COMMIT_ROLLBACK (3), and delete ZERO Redis keys (even with
+    --delete-migrated)."""
+    import asyncpg
+    import redis.asyncio as aioredis
+
+    u_pg = str(uuid.uuid4())
+    u_redis = str(uuid.uuid4())
+
+    class _Tx:
+        def __init__(self):
+            self.committed = False
+            self.rolled_back = False
+
+        async def start(self):
+            pass
+
+        async def commit(self):
+            self.committed = True
+
+        async def rollback(self):
+            self.rolled_back = True
+
+    class _TxPG(_FakePGConn):
+        def __init__(self):
+            super().__init__()
+            self.tx = _Tx()
+
+        def transaction(self):
+            return self.tx
+
+        async def close(self):
+            pass
+
+    pg_conn = _TxPG()
+    fake_r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    async def _seed_and_connect(*_a, **_kw):
+        # Also seed a non-conflicting OAuth key to prove nothing is pruned on abort.
+        await fake_r.set("unitares:oauth:rt:clean", '{"ok":true}', ex=600)
+        if conflict_family == "session_bindings":
+            pg_conn.sessions["s-conflict"] = {"agent_uuid": u_pg, "expired": False, "permanent": False}
+            await fake_r.set("session:s-conflict", json.dumps({"agent_id": u_redis}), ex=600)
+        elif conflict_family == "onboard_pins_uuid":
+            pg_conn.pins["ua:pin-c"] = {"agent_uuid": u_pg, "client_session_id": "agent-same", "expired": False}
+            await fake_r.set(
+                "recent_onboard:ua:pin-c",
+                json.dumps({"agent_uuid": u_redis, "client_session_id": "agent-same"}),
+                ex=600,
+            )
+        elif conflict_family == "onboard_pins_csid":
+            pg_conn.pins["ua:pin-csid"] = {"agent_uuid": u_pg, "client_session_id": "agent-pg", "expired": False}
+            await fake_r.set(
+                "recent_onboard:ua:pin-csid",
+                json.dumps({"agent_uuid": u_pg, "client_session_id": "agent-redis"}),
+                ex=600,
+            )
+        elif conflict_family == "identity_anchors":
+            pg_conn.anchors["ua:anc-c"] = {"agent_uuid": u_pg, "expired": False}
+            await fake_r.set(
+                "identity_anchor:ua:anc-c",
+                json.dumps({"agent_uuid": u_redis, "session_key": "agent-redis"}),
+                ex=600,
+            )
+        return pg_conn
+
+    monkeypatch.setattr(aioredis, "from_url", lambda *a, **kw: fake_r)
+    monkeypatch.setattr(asyncpg, "connect", _seed_and_connect)
+
+    rc = mig.main([
+        "--redis-url", "redis://fake:6379/0",
+        "--database-url", "postgresql://fake/db",
+        "--delete-migrated",
+    ])
+    err = capsys.readouterr().err
+    assert rc == mig.EXIT_PRE_COMMIT_ROLLBACK
+    assert pg_conn.tx.rolled_back is True
+    assert pg_conn.tx.committed is False
+    assert "owner conflict" in err
+
+    import asyncio
+
+    async def _check_redis_intact():
+        assert await fake_r.exists("unitares:oauth:rt:clean") == 1
+        if conflict_family == "session_bindings":
+            assert await fake_r.exists("session:s-conflict") == 1
+        elif conflict_family == "onboard_pins_uuid":
+            assert await fake_r.exists("recent_onboard:ua:pin-c") == 1
+        elif conflict_family == "onboard_pins_csid":
+            assert await fake_r.exists("recent_onboard:ua:pin-csid") == 1
+        elif conflict_family == "identity_anchors":
+            assert await fake_r.exists("identity_anchor:ua:anc-c") == 1
+        await fake_r.aclose()
+
+    asyncio.run(_check_redis_intact())
+
+
+@pytest.mark.asyncio
+async def test_live_pg_owner_conflict_rolls_back_all_writes_while_matching_owner_prunes():
+    """Live PostgreSQL verification of Codex [P1] + Claude [P2] #2:
+    1. Matching live PG rows across session_bindings, onboard_pins, and
+       identity_anchors succeed as idempotent skipped_existing and prune Redis.
+    2. Conflicting live PG row rolls back the entire PG transaction (including
+       earlier clean inserts like oauth_state) and prunes ZERO Redis keys."""
+    tag = uuid.uuid4().hex[:10]
+    u_a = str(uuid.uuid4())
+    u_b = str(uuid.uuid4())
+    sk_match = f"mig-match-{tag}"
+    fp_match = f"ua:mig-match-{tag}"
+    sk_conflict = f"mig-conflict-{tag}"
+    oauth_rollback = f"rt:mig-rb-{tag}"
+
+    async with _live_test_db_conn() as conn:
+        try:
+            # 1. Matching live PG rows -> idempotent skipped_existing + pruned from Redis!
+            await conn.execute(
+                "INSERT INTO core.session_bindings (session_key, agent_uuid, expires_at) "
+                "VALUES ($1, $2, now() + INTERVAL '10 minutes')",
+                sk_match, u_a,
+            )
+            await conn.execute(
+                "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) "
+                "VALUES ($1, $2, $3, now() + INTERVAL '10 minutes')",
+                fp_match, u_a, sk_match,
+            )
+            await conn.execute(
+                "INSERT INTO core.identity_anchors (fingerprint, agent_uuid, session_key, client_session_id, expires_at) "
+                "VALUES ($1, $2, $3, $3, now() + INTERVAL '10 minutes')",
+                fp_match, u_a, sk_match,
+            )
+
+            r1 = fakeredis.aioredis.FakeRedis(decode_responses=True)
+            await r1.set(f"session:{sk_match}", json.dumps({"agent_id": u_a}), ex=600)
+            await r1.set(
+                f"recent_onboard:{fp_match}",
+                json.dumps({"agent_uuid": u_a, "client_session_id": sk_match}),
+                ex=600,
+            )
+            await r1.set(
+                f"identity_anchor:{fp_match}",
+                json.dumps({"agent_uuid": u_a, "session_key": sk_match, "client_session_id": sk_match}),
+                ex=600,
+            )
+            ok_report = await mig.migrate_redis_to_postgres(r1, conn, dry_run=False, delete_migrated=True)
+            assert ok_report.conflicts == []
+            assert ok_report.families["session_bindings"].skipped_existing == 1
+            assert ok_report.families["onboard_pins"].skipped_existing == 1
+            assert ok_report.families["identity_anchors"].skipped_existing == 1
+            assert await r1.exists(f"session:{sk_match}") == 0
+            assert await r1.exists(f"recent_onboard:{fp_match}") == 0
+            assert await r1.exists(f"identity_anchor:{fp_match}") == 0
+            await r1.aclose()
+
+            # 2. Conflicting live PG row -> raises MigrationConflictError, rolls
+            #    back oauth_rollback insert too, and preserves ALL Redis keys!
+            await conn.execute(
+                "INSERT INTO core.session_bindings (session_key, agent_uuid, expires_at) "
+                "VALUES ($1, $2, now() + INTERVAL '10 minutes')",
+                sk_conflict, u_a,
+            )
+            r2 = fakeredis.aioredis.FakeRedis(decode_responses=True)
+            await r2.set(f"unitares:oauth:{oauth_rollback}", '{"should":"rollback"}', ex=600)
+            await r2.set(f"session:{sk_conflict}", json.dumps({"agent_id": u_b}), ex=600)
+
+            with pytest.raises(mig.MigrationConflictError) as exc_info:
+                await mig.migrate_redis_to_postgres(r2, conn, dry_run=False, delete_migrated=True)
+            assert len(exc_info.value.conflicts) == 1
+            assert exc_info.value.conflicts[0]["family"] == "session_bindings"
+            assert exc_info.value.conflicts[0]["key"] == sk_conflict
+            # PG transaction rolled back: oauth_rollback was NOT committed, sk_conflict unchanged.
+            assert await conn.fetchval(
+                "SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_rollback
+            ) == 0
+            assert await conn.fetchval(
+                "SELECT agent_uuid FROM core.session_bindings WHERE session_key = $1", sk_conflict
+            ) == u_a
+            # Zero Redis keys deleted!
+            assert await r2.exists(f"unitares:oauth:{oauth_rollback}") == 1
+            assert await r2.exists(f"session:{sk_conflict}") == 1
+            await r2.aclose()
+        finally:
+            await conn.execute("DELETE FROM core.oauth_state WHERE key = $1", oauth_rollback)
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])", [sk_match, sk_conflict])
+            await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = $1", fp_match)
+            await conn.execute("DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp_match)

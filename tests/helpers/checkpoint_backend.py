@@ -56,11 +56,15 @@ def durable_checkpoint_backend(_isolate_db_backend):
                 "public_agent_id": public_agent_id,
                 "display_agent_id": display_agent_id,
                 "api_key_hash": api_key_hash,
-                "spawn_reason": spawn_reason if spawn_reason is not None else existing["spawn_reason"],
-                "bind_ip_ua": bind_ip_ua if bind_ip_ua is not None else existing["bind_ip_ua"],
+                "spawn_reason": (
+                    spawn_reason if spawn_reason is not None else existing["spawn_reason"]
+                ) if same_live else spawn_reason,
+                "bind_ip_ua": (
+                    bind_ip_ua if bind_ip_ua is not None else existing["bind_ip_ua"]
+                ) if same_live else bind_ip_ua,
                 "trajectory_required": trajectory_required,
                 "bind_count": existing["bind_count"] + 1,
-                "bound_at": now if bind_ip_ua is not None else existing["bound_at"],
+                "bound_at": now if (bind_ip_ua is not None or not same_live) else existing["bound_at"],
                 "expires_at": expires_at,
                 "agent_label": (
                     agent_label if agent_label is not None else existing["agent_label"]

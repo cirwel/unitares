@@ -247,9 +247,25 @@ class SessionMixin:
                 public_agent_id     = EXCLUDED.public_agent_id,
                 display_agent_id    = EXCLUDED.display_agent_id,
                 api_key_hash        = EXCLUDED.api_key_hash,
-                spawn_reason        = COALESCE(EXCLUDED.spawn_reason, core.session_bindings.spawn_reason),
-                bind_ip_ua          = COALESCE(EXCLUDED.bind_ip_ua, core.session_bindings.bind_ip_ua),
-                bound_at            = CASE WHEN EXCLUDED.bind_ip_ua IS NOT NULL THEN now() ELSE core.session_bindings.bound_at END,
+                spawn_reason        = CASE
+                    WHEN core.session_bindings.agent_uuid = EXCLUDED.agent_uuid
+                         AND (core.session_bindings.expires_at IS NULL OR core.session_bindings.expires_at > now())
+                    THEN COALESCE(EXCLUDED.spawn_reason, core.session_bindings.spawn_reason)
+                    ELSE EXCLUDED.spawn_reason
+                END,
+                bind_ip_ua          = CASE
+                    WHEN core.session_bindings.agent_uuid = EXCLUDED.agent_uuid
+                         AND (core.session_bindings.expires_at IS NULL OR core.session_bindings.expires_at > now())
+                    THEN COALESCE(EXCLUDED.bind_ip_ua, core.session_bindings.bind_ip_ua)
+                    ELSE EXCLUDED.bind_ip_ua
+                END,
+                bound_at            = CASE
+                    WHEN EXCLUDED.bind_ip_ua IS NOT NULL
+                         OR core.session_bindings.agent_uuid <> EXCLUDED.agent_uuid
+                         OR (core.session_bindings.expires_at IS NOT NULL AND core.session_bindings.expires_at <= now())
+                    THEN now()
+                    ELSE core.session_bindings.bound_at
+                END,
                 trajectory_required = EXCLUDED.trajectory_required,
                 bind_count          = core.session_bindings.bind_count + 1,
                 expires_at          = EXCLUDED.expires_at,

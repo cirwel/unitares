@@ -185,6 +185,11 @@ class RedisOAuthStore(OAuthStateStore):
 
 
 _OAUTH_TOMBSTONE = "__UNITARES_OAUTH_DELETED__"
+# 30-day retention window: blocks resurrection via Redis read-through across
+# server restarts and transient Redis outages during rolling cutover until
+# legacy Redis is retired or pruned via scripts/migration/migrate_redis_to_postgres.py.
+# Not indefinite protection if a TTL-less legacy Redis key fails deletion and
+# Redis remains attached past 30 days.
 _OAUTH_TOMBSTONE_TTL_SECONDS = 30 * 86400
 
 
@@ -215,14 +220,19 @@ class PostgresOAuthStore(OAuthStateStore):
       - If ``fallback_redis.delete()`` fails, every requested key is atomically
         upserted as a durable 30-day tombstone (``_OAUTH_TOMBSTONE``) in
         PostgreSQL — including legacy Redis-only keys previously absent from
-        PostgreSQL — so neither a server restart nor Redis recovery can
-        resurrect a deleted/consumed token via read-through. If every requested
-        key was already a live non-tombstone PostgreSQL row, ``delete()``
-        returns ``True`` (so post-cutover refresh rotation survives a Redis
-        outage). If any requested key was absent from PostgreSQL (a legacy
-        Redis-only key whose Redis deletion failed), ``delete()`` still persists
-        the PostgreSQL tombstone and returns ``False`` so callers log the
-        legacy Redis failure and keep in-process guards armed.
+        PostgreSQL — preventing resurrection via read-through across server
+        restarts and transient Redis outages during the 30-day retention window
+        (until legacy Redis is retired or pruned via
+        ``scripts/migration/migrate_redis_to_postgres.py``; not indefinite
+        protection if a TTL-less legacy Redis key fails deletion and Redis
+        remains attached past 30 days), and logs a ``WARNING`` so operators see
+        any unpruned legacy key. If every requested key was already a live
+        non-tombstone PostgreSQL row, ``delete()`` returns ``True`` (so
+        post-cutover refresh rotation survives a Redis outage). If any requested
+        key was absent from PostgreSQL (a legacy Redis-only key whose Redis
+        deletion failed), ``delete()`` still persists the PostgreSQL tombstone
+        and returns ``False`` so callers log the legacy Redis failure and keep
+        in-process guards armed.
     """
 
     def __init__(
@@ -332,11 +342,14 @@ class PostgresOAuthStore(OAuthStateStore):
                 return False
 
         redis_ok = False
+        redis_err: str | None = None
         try:
             redis_ok = bool(await self._fallback_redis.delete(*unique_keys))
+            if not redis_ok:
+                redis_err = "returned False"
         except Exception as exc:
             redis_ok = False
-            logger.debug("OAuth fallback Redis delete failed (%s)", type(exc).__name__)
+            redis_err = type(exc).__name__
 
         if redis_ok:
             try:
@@ -352,13 +365,21 @@ class PostgresOAuthStore(OAuthStateStore):
                 logger.warning("OAuth Postgres store delete failed (%s)", type(exc).__name__)
                 return False
 
+        logger.warning(
+            "OAuth fallback Redis delete failed (%s) for %d key(s); persisting 30-day "
+            "PostgreSQL tombstone(s) to block resurrection until legacy Redis is pruned or retired",
+            redis_err or "unknown",
+            len(unique_keys),
+        )
+
         # Legacy Redis delete failed: atomically upsert durable 30-day
         # tombstones in PostgreSQL for ALL requested keys (including legacy
-        # Redis-only keys previously absent from PG) so neither a server
-        # restart nor Redis recovery can resurrect a deleted/consumed token via
-        # read-through. Track which keys were already live non-tombstone PG
-        # rows so post-cutover rotations return True while legacy Redis-only
-        # delete failures still return False (fail-closed alerting).
+        # Redis-only keys previously absent from PG) so read-through cannot
+        # resurrect deleted/consumed tokens during the 30-day retention window
+        # (until Redis is retired or pruned via migrate_redis_to_postgres.py).
+        # Track which keys were already live non-tombstone PG rows so
+        # post-cutover rotations return True while legacy Redis-only delete
+        # failures still return False (fail-closed alerting).
         pg_ok = False
         tombstoned: set[str] = set()
         existed_live: set[str] = set()

@@ -154,6 +154,24 @@ def _prune_fallback_cache() -> None:
         logger.debug(f"Pruned {len(stale)} stale sessions from fallback cache")
 
 
+def _parse_utc_timestamp(value: Any) -> Optional[datetime]:
+    """Parse a datetime or ISO-8601 string into an aware UTC datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
 def bind_in_memory_fallback(
     session_id: str,
     agent_id: str,
@@ -164,6 +182,7 @@ def bind_in_memory_fallback(
     bind_ip_ua: Optional[str] = None,
     trajectory_required: bool = False,
     ttl: Optional[int] = None,
+    pg_write_failed: bool = False,
 ) -> None:
     """Pure in-memory fallback bind (zero Redis/PG I/O) for transient PG write failures."""
     _prune_fallback_cache()
@@ -176,12 +195,15 @@ def bind_in_memory_fallback(
             ttl = _FALLBACK_MAX_AGE_SECONDS
     existing = _fallback_cache.get(session_id)
     bind_count = (existing.get("bind_count", 0) + 1) if isinstance(existing, dict) else 1
+    now_iso = now.isoformat()
     data: Dict[str, Any] = {
         "agent_id": agent_id,
-        "bound_at": now.isoformat(),
+        "bound_at": now_iso,
+        "written_at": now_iso,
         "expires_at": (now + timedelta(seconds=max(1, int(ttl)))).isoformat(),
         "api_key_hash": "",
         "bind_count": bind_count,
+        "pg_write_failed": bool(pg_write_failed),
     }
     if display_agent_id:
         data["display_agent_id"] = display_agent_id
@@ -194,6 +216,125 @@ def bind_in_memory_fallback(
     if trajectory_required:
         data["trajectory_required"] = True
     _fallback_cache[session_id] = data
+
+
+def clear_in_memory_fallback(session_id: str) -> None:
+    """Clear any in-memory fallback entry once a PG write or unbind succeeds."""
+    _fallback_cache.pop(session_id, None)
+
+
+async def _pg_heal_session_binding(session_id: str, mem: Dict[str, Any]) -> bool:
+    """Attempt to heal PostgreSQL core.session_bindings from a fresher in-process
+    failed-rebind fallback entry (mint_guard=False)."""
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        upsert_fn = getattr(db, "upsert_session_binding", None)
+        if not callable(upsert_fn):
+            return False
+        init_fn = getattr(db, "init", None)
+        if callable(init_fn):
+            init_res = init_fn()
+            if inspect.isawaitable(init_res):
+                await asyncio.wait_for(init_res, timeout=_PG_SESSION_OP_TIMEOUT)
+        expires_at = _parse_utc_timestamp(mem.get("expires_at"))
+        if expires_at is None:
+            try:
+                from config.governance_config import GovernanceConfig
+                ttl = int(GovernanceConfig.SESSION_TTL_SECONDS)
+            except Exception:
+                ttl = _FALLBACK_MAX_AGE_SECONDS
+            expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(1, ttl))
+        res = upsert_fn(
+            session_id,
+            str(mem["agent_id"]),
+            display_agent_id=mem.get("display_agent_id"),
+            spawn_reason=mem.get("spawn_reason"),
+            bind_ip_ua=mem.get("bind_ip_ua"),
+            trajectory_required=bool(mem.get("trajectory_required", False)),
+            expires_at=expires_at,
+            mint_guard=False,
+            agent_label=mem.get("label") or mem.get("agent_label"),
+        )
+        outcome = (
+            await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
+            if inspect.isawaitable(res)
+            else res
+        )
+        return outcome in ("inserted", "updated")
+    except Exception as e:
+        logger.warning(f"[SESSION_HEAL] PG rebind heal failed for {session_id[:20]}...: {e}")
+        return False
+
+
+def _fallback_to_binding_dict(session_id: str, mem: Dict[str, Any]) -> Dict[str, Any]:
+    """Shape an in-memory fallback entry uniformly for both resolution.py and SessionCache.get()."""
+    fb_uuid = str(mem["agent_id"])
+    bound_at = mem.get("written_at") or mem.get("bound_at") or ""
+    payload: Dict[str, Any] = {
+        "session_key": session_id,
+        "agent_uuid": fb_uuid,
+        "agent_id": fb_uuid,
+        "bound_at": bound_at,
+        "trajectory_required": bool(mem.get("trajectory_required", False)),
+    }
+    if mem.get("display_agent_id"):
+        payload["display_agent_id"] = mem["display_agent_id"]
+        payload["public_agent_id"] = mem["display_agent_id"]
+    if mem.get("bind_ip_ua"):
+        payload["bind_ip_ua"] = mem["bind_ip_ua"]
+    if mem.get("spawn_reason"):
+        payload["spawn_reason"] = mem["spawn_reason"]
+    label = mem.get("label") or mem.get("agent_label")
+    if label:
+        payload["label"] = label
+        payload["agent_label"] = label
+    return payload
+
+
+async def reconcile_pg_binding_with_fallback(
+    session_id: str,
+    pg_binding: Dict[str, Any],
+) -> tuple[Dict[str, Any], str]:
+    """Reconcile a live PostgreSQL binding against a failed in-process rebind.
+
+    When a non-mint_guard rebind failed to write PostgreSQL in this process,
+    ``_fallback_cache`` holds the fresher owner with ``pg_write_failed=True``
+    and UTC ``written_at``. If PostgreSQL still returns a different owner whose
+    ``bound_at`` is strictly earlier than ``written_at``:
+      1. Attempt to heal PostgreSQL via ``upsert_session_binding(mint_guard=False)``.
+      2. On heal success, clear the fallback entry and return ``(binding, "postgres")``.
+      3. On heal failure, keep the fallback entry armed and honor the fresher
+         in-process owner as ``(binding, "memory_fallback")``.
+    If PostgreSQL's ``bound_at`` is ``>= written_at`` (another writer bound
+    more recently) or already matches the fallback owner, clear the stale
+    fallback entry and return ``(pg_binding, "postgres")``.
+    """
+    if session_id.startswith("oauth:"):
+        return pg_binding, "postgres"
+    mem = get_in_memory_fallback(session_id)
+    if not mem or not mem.get("pg_write_failed"):
+        return pg_binding, "postgres"
+
+    pg_uuid = str(pg_binding.get("agent_uuid") or pg_binding.get("agent_id") or "")
+    fb_uuid = str(mem.get("agent_id") or "")
+    if not fb_uuid or pg_uuid == fb_uuid:
+        _fallback_cache.pop(session_id, None)
+        return pg_binding, "postgres"
+
+    fb_written_at = _parse_utc_timestamp(mem.get("written_at") or mem.get("bound_at"))
+    pg_bound_at = _parse_utc_timestamp(pg_binding.get("bound_at"))
+    if fb_written_at is None or (pg_bound_at is not None and pg_bound_at >= fb_written_at):
+        _fallback_cache.pop(session_id, None)
+        return pg_binding, "postgres"
+
+    healed = await _pg_heal_session_binding(session_id, mem)
+    rebound = _fallback_to_binding_dict(session_id, mem)
+    if healed:
+        _fallback_cache.pop(session_id, None)
+        return rebound, "postgres"
+    return rebound, "memory_fallback"
 
 
 def get_in_memory_fallback(session_id: str) -> Optional[Dict[str, Any]]:
@@ -298,6 +439,7 @@ class SessionCache:
         bind_ip_ua: Optional[str] = None,
         trajectory_required: bool = False,
         ttl: Optional[int] = None,
+        pg_write_failed: bool = False,
     ) -> None:
         """Pure in-memory fallback bind (zero Redis/PG I/O) for transient PG write failures."""
         bind_in_memory_fallback(
@@ -309,6 +451,7 @@ class SessionCache:
             bind_ip_ua=bind_ip_ua,
             trajectory_required=trajectory_required,
             ttl=ttl,
+            pg_write_failed=pg_write_failed,
         )
 
     def get_in_memory_fallback(self, session_id: str) -> Optional[Dict[str, Any]]:
@@ -335,7 +478,10 @@ class SessionCache:
         if _pg_session_read_enabled():
             pg_binding = await _pg_get_session_binding(session_id)
             if pg_binding is not None:
-                return pg_binding
+                effective, _source = await reconcile_pg_binding_with_fallback(
+                    session_id, pg_binding,
+                )
+                return effective
 
         # Try Redis (primary in rollback mode; rolling-upgrade read-through when PG is primary)
         redis = await get_redis()

@@ -2067,22 +2067,15 @@ async def _set_onboard_pins_pg(
     ``if_absent=True`` (a live pin already holds the slot), so optional Redis
     mirroring does not displace the driver's slot either.
     """
-    from unittest.mock import NonCallableMock
     from src.db import get_db
 
     db = get_db()
     if db is None:
         return False, set()
 
-    has_batch = (
-        callable(getattr(db, "set_onboard_pins_pg", None))
-        and (
-            not isinstance(db, NonCallableMock)
-            or "set_onboard_pins_pg" in getattr(db, "__dict__", {})
-        )
-    )
-    if has_batch:
-        raw_res = db.set_onboard_pins_pg(
+    batch_fn = getattr(db, "set_onboard_pins_pg", None)
+    if callable(batch_fn):
+        raw_res = batch_fn(
             candidates,
             agent_uuid,
             client_session_id,
@@ -2098,12 +2091,12 @@ async def _set_onboard_pins_pg(
     if not callable(set_fn):
         return False, set()
 
-    if len(candidates) > 1 and not if_absent and not isinstance(db, NonCallableMock):
+    if len(candidates) > 1 and not if_absent:
         raise RuntimeError(
             "Atomic multi-key onboard pin updates require db.set_onboard_pins_pg()"
         )
 
-    # Single-key write (inherently atomic) or NonCallableMock test double:
+    # Single-key write (inherently atomic) or single-candidate fallback:
     # propagate any exception rather than swallowing partial failures.
     wrote_any = False
     nx_blocked: set[str] = set()

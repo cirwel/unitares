@@ -1648,6 +1648,15 @@ async def resolve_session_identity(
                 logger.warning(f"[PATH2_DB_FAIL] PostgreSQL session lookup failed: {e}")
 
             if pg_binding is not None:
+                pg_source = "postgres"
+                if not session_key.startswith("oauth:"):
+                    try:
+                        from src.cache.session_cache import reconcile_pg_binding_with_fallback
+                        pg_binding, pg_source = await reconcile_pg_binding_with_fallback(
+                            session_key, pg_binding,
+                        )
+                    except Exception:
+                        pg_source = "postgres"
                 agent_uuid, agent_id = await _decode_stored_identity(
                     str(pg_binding["agent_uuid"]),
                     pg_binding.get("display_agent_id") or pg_binding.get("public_agent_id"),
@@ -1741,9 +1750,10 @@ async def resolve_session_identity(
                     agent_status = await _get_agent_status(agent_uuid) if persisted else None
                     is_archived = agent_status == "archived"
                     traj_result = await _soft_verify_trajectory(
-                        agent_uuid, trajectory_signature, "postgres"
+                        agent_uuid, trajectory_signature, pg_source
                     )
-                    await _refresh_session_ttl(session_key)
+                    if pg_source == "postgres":
+                        await _refresh_session_ttl(session_key)
                     return _resumed_identity_result(
                         agent_id=agent_id,
                         agent_uuid=agent_uuid,
@@ -1751,7 +1761,7 @@ async def resolve_session_identity(
                         persisted=persisted,
                         is_archived=is_archived,
                         agent_status=agent_status,
-                        source="postgres",
+                        source=pg_source,
                         traj_result=traj_result,
                         session_key=session_key,
                     )

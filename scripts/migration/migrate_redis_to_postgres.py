@@ -86,6 +86,24 @@ class PreCommitMigrationError(RuntimeError):
     and any open PostgreSQL transaction was confirmed rolled back cleanly."""
 
 
+class MigrationConflictError(PreCommitMigrationError):
+    """Raised when live Redis identity/routing keys disagree on owner with
+    unexpired PostgreSQL shadow rows. Always triggers clean pre-commit rollback
+    (EXIT_PRE_COMMIT_ROLLBACK = 3) so Redis keys are never silently pruned."""
+
+    def __init__(self, conflicts: list[dict[str, Any]]):
+        self.conflicts = list(conflicts)
+        preview = "; ".join(
+            f"{c['family']}:{c['key']} (pg={c['pg_owner']}, redis={c['redis_owner']})"
+            for c in self.conflicts[:5]
+        )
+        if len(self.conflicts) > 5:
+            preview += f" (+{len(self.conflicts) - 5} more)"
+        super().__init__(
+            f"{len(self.conflicts)} live Redis vs PostgreSQL owner conflict(s): {preview}"
+        )
+
+
 @dataclass
 class FamilyStats:
     scanned: int = 0
@@ -131,6 +149,7 @@ class MigrationReport:
             "provider_cooldowns": [],
         }
     )
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def total_scanned(self) -> int:
@@ -154,6 +173,7 @@ class MigrationReport:
             "families": {name: stats.to_dict() for name, stats in self.families.items()},
             "processed_redis_keys": list(self.processed_redis_keys),
             "written_pg_keys": {name: list(keys) for name, keys in self.written_pg_keys.items()},
+            "conflicts": list(self.conflicts),
         }
 
 
@@ -452,6 +472,7 @@ async def _migrate_session_bindings(
     stats: FamilyStats,
     processed_keys: list[str],
     written_keys: list[str],
+    conflicts: list[dict[str, Any]],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -505,16 +526,37 @@ async def _migrate_session_bindings(
         if not isinstance(agent_uuid, str) or not _UUID_RE.match(agent_uuid):
             stats.skipped_invalid += 1
             continue
-        if dry_run:
-            live_exists = await pg_conn.fetchval(
-                "SELECT 1 FROM core.session_bindings "
-                "WHERE session_key = $1 AND (expires_at IS NULL OR expires_at > clock_timestamp())",
-                session_key,
+
+        existing_row = await pg_conn.fetchrow(
+            "SELECT agent_uuid FROM core.session_bindings "
+            "WHERE session_key = $1 "
+            "AND (expires_at IS NULL OR expires_at > clock_timestamp())",
+            session_key,
+        )
+        if existing_row is not None:
+            pg_uuid = str(existing_row["agent_uuid"])
+            if pg_uuid != agent_uuid:
+                conflicts.append({
+                    "family": "session_bindings",
+                    "key": session_key,
+                    "redis_key": full_key,
+                    "pg_owner": {"agent_uuid": pg_uuid},
+                    "redis_owner": {"agent_uuid": agent_uuid},
+                })
+                continue
+            stats.skipped_existing += 1
+            await _record_and_maybe_delete_redis_key(
+                redis_client,
+                full_key,
+                stats,
+                processed_keys,
+                dry_run=dry_run,
+                delete_migrated=delete_migrated,
             )
-            if live_exists:
-                stats.skipped_existing += 1
-            else:
-                stats.migrated += 1
+            continue
+
+        if dry_run:
+            stats.migrated += 1
             continue
 
         public_agent_id = data.get("public_agent_id")
@@ -568,6 +610,22 @@ async def _migrate_session_bindings(
             stats.migrated += 1
             written_keys.append(session_key)
         else:
+            raced = await pg_conn.fetchrow(
+                "SELECT agent_uuid FROM core.session_bindings "
+                "WHERE session_key = $1 "
+                "AND (expires_at IS NULL OR expires_at > clock_timestamp())",
+                session_key,
+            )
+            raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
+            if raced_uuid != agent_uuid:
+                conflicts.append({
+                    "family": "session_bindings",
+                    "key": session_key,
+                    "redis_key": full_key,
+                    "pg_owner": {"agent_uuid": raced_uuid},
+                    "redis_owner": {"agent_uuid": agent_uuid},
+                })
+                continue
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
@@ -585,6 +643,7 @@ async def _migrate_onboard_pins(
     stats: FamilyStats,
     processed_keys: list[str],
     written_keys: list[str],
+    conflicts: list[dict[str, Any]],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -631,16 +690,37 @@ async def _migrate_onboard_pins(
         ):
             stats.skipped_invalid += 1
             continue
-        if dry_run:
-            live_exists = await pg_conn.fetchval(
-                "SELECT 1 FROM core.onboard_pins "
-                "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
-                fingerprint,
+
+        existing_row = await pg_conn.fetchrow(
+            "SELECT agent_uuid, client_session_id FROM core.onboard_pins "
+            "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
+            fingerprint,
+        )
+        if existing_row is not None:
+            pg_uuid = str(existing_row["agent_uuid"])
+            pg_csid = str(existing_row["client_session_id"])
+            if pg_uuid != agent_uuid or pg_csid != client_session_id:
+                conflicts.append({
+                    "family": "onboard_pins",
+                    "key": fingerprint,
+                    "redis_key": full_key,
+                    "pg_owner": {"agent_uuid": pg_uuid, "client_session_id": pg_csid},
+                    "redis_owner": {"agent_uuid": agent_uuid, "client_session_id": client_session_id},
+                })
+                continue
+            stats.skipped_existing += 1
+            await _record_and_maybe_delete_redis_key(
+                redis_client,
+                full_key,
+                stats,
+                processed_keys,
+                dry_run=dry_run,
+                delete_migrated=delete_migrated,
             )
-            if live_exists:
-                stats.skipped_existing += 1
-            else:
-                stats.migrated += 1
+            continue
+
+        if dry_run:
+            stats.migrated += 1
             continue
         tag = await pg_conn.execute(
             "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) "
@@ -660,6 +740,22 @@ async def _migrate_onboard_pins(
             stats.migrated += 1
             written_keys.append(fingerprint)
         else:
+            raced = await pg_conn.fetchrow(
+                "SELECT agent_uuid, client_session_id FROM core.onboard_pins "
+                "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
+                fingerprint,
+            )
+            raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
+            raced_csid = str(raced["client_session_id"]) if raced is not None else "<unknown>"
+            if raced_uuid != agent_uuid or raced_csid != client_session_id:
+                conflicts.append({
+                    "family": "onboard_pins",
+                    "key": fingerprint,
+                    "redis_key": full_key,
+                    "pg_owner": {"agent_uuid": raced_uuid, "client_session_id": raced_csid},
+                    "redis_owner": {"agent_uuid": agent_uuid, "client_session_id": client_session_id},
+                })
+                continue
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
@@ -677,6 +773,7 @@ async def _migrate_identity_anchors(
     stats: FamilyStats,
     processed_keys: list[str],
     written_keys: list[str],
+    conflicts: list[dict[str, Any]],
     *,
     dry_run: bool,
     delete_migrated: bool,
@@ -724,16 +821,36 @@ async def _migrate_identity_anchors(
         ):
             stats.skipped_invalid += 1
             continue
-        if dry_run:
-            live_exists = await pg_conn.fetchval(
-                "SELECT 1 FROM core.identity_anchors "
-                "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
-                fingerprint,
+
+        existing_row = await pg_conn.fetchrow(
+            "SELECT agent_uuid FROM core.identity_anchors "
+            "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
+            fingerprint,
+        )
+        if existing_row is not None:
+            pg_uuid = str(existing_row["agent_uuid"])
+            if pg_uuid != agent_uuid:
+                conflicts.append({
+                    "family": "identity_anchors",
+                    "key": fingerprint,
+                    "redis_key": full_key,
+                    "pg_owner": {"agent_uuid": pg_uuid},
+                    "redis_owner": {"agent_uuid": agent_uuid},
+                })
+                continue
+            stats.skipped_existing += 1
+            await _record_and_maybe_delete_redis_key(
+                redis_client,
+                full_key,
+                stats,
+                processed_keys,
+                dry_run=dry_run,
+                delete_migrated=delete_migrated,
             )
-            if live_exists:
-                stats.skipped_existing += 1
-            else:
-                stats.migrated += 1
+            continue
+
+        if dry_run:
+            stats.migrated += 1
             continue
         tag = await pg_conn.execute(
             "INSERT INTO core.identity_anchors "
@@ -757,6 +874,21 @@ async def _migrate_identity_anchors(
             stats.migrated += 1
             written_keys.append(fingerprint)
         else:
+            raced = await pg_conn.fetchrow(
+                "SELECT agent_uuid FROM core.identity_anchors "
+                "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
+                fingerprint,
+            )
+            raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
+            if raced_uuid != agent_uuid:
+                conflicts.append({
+                    "family": "identity_anchors",
+                    "key": fingerprint,
+                    "redis_key": full_key,
+                    "pg_owner": {"agent_uuid": raced_uuid},
+                    "redis_owner": {"agent_uuid": agent_uuid},
+                })
+                continue
             stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
@@ -900,10 +1032,19 @@ async def migrate_redis_to_postgres(
     delete_migrated: bool = False,
     scan_count: int = 200,
 ) -> MigrationReport:
-    """Copy live legacy Redis keys into PostgreSQL without overwriting live rows."""
+    """Copy live legacy Redis keys into PostgreSQL without overwriting live rows.
+
+    If any live Redis session binding, onboard pin, or identity anchor disagrees
+    on owner with an unexpired PostgreSQL row, rolls back the PostgreSQL
+    transaction cleanly without pruning any Redis key and raises
+    ``MigrationConflictError`` (subclass of ``PreCommitMigrationError``, CLI
+    exit code ``3``).
+    """
     report = MigrationReport(dry_run=dry_run, delete_migrated=(delete_migrated and not dry_run))
 
     async def _run_all() -> None:
+        # Always defer Redis deletion until all families succeed cleanly with
+        # zero owner conflicts (and after PostgreSQL COMMIT when transactional).
         await _migrate_oauth_state(
             redis_client,
             pg_conn,
@@ -911,7 +1052,7 @@ async def migrate_redis_to_postgres(
             report.processed_redis_keys,
             report.written_pg_keys["oauth_state"],
             dry_run=dry_run,
-            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            delete_migrated=False,
             scan_count=scan_count,
         )
         await _migrate_session_bindings(
@@ -920,8 +1061,9 @@ async def migrate_redis_to_postgres(
             report.families["session_bindings"],
             report.processed_redis_keys,
             report.written_pg_keys["session_bindings"],
+            report.conflicts,
             dry_run=dry_run,
-            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            delete_migrated=False,
             scan_count=scan_count,
         )
         await _migrate_onboard_pins(
@@ -930,8 +1072,9 @@ async def migrate_redis_to_postgres(
             report.families["onboard_pins"],
             report.processed_redis_keys,
             report.written_pg_keys["onboard_pins"],
+            report.conflicts,
             dry_run=dry_run,
-            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            delete_migrated=False,
             scan_count=scan_count,
         )
         await _migrate_identity_anchors(
@@ -940,8 +1083,9 @@ async def migrate_redis_to_postgres(
             report.families["identity_anchors"],
             report.processed_redis_keys,
             report.written_pg_keys["identity_anchors"],
+            report.conflicts,
             dry_run=dry_run,
-            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            delete_migrated=False,
             scan_count=scan_count,
         )
         await _migrate_provider_cooldowns(
@@ -951,20 +1095,54 @@ async def migrate_redis_to_postgres(
             report.processed_redis_keys,
             report.written_pg_keys["provider_cooldowns"],
             dry_run=dry_run,
-            delete_migrated=False if not dry_run and hasattr(pg_conn, "transaction") else delete_migrated,
+            delete_migrated=False,
             scan_count=scan_count,
         )
 
+    def _emit_conflict_warnings() -> None:
+        for c in report.conflicts:
+            print(
+                f"warning: owner conflict in {c['family']} for key={c['key']!r} "
+                f"(redis_key={c['redis_key']!r}): pg_owner={c['pg_owner']} "
+                f"vs redis_owner={c['redis_owner']}",
+                file=sys.stderr,
+            )
+
+    async def _delete_processed_keys() -> None:
+        if not (delete_migrated and not dry_run and report.processed_redis_keys):
+            return
+        prefix_to_family = (
+            (OAUTH_PREFIX, "oauth_state"),
+            (SESSION_PREFIX, "session_bindings"),
+            (ONBOARD_PIN_PREFIX, "onboard_pins"),
+            (IDENTITY_ANCHOR_PREFIX, "identity_anchors"),
+            (HOST_COOLDOWN_PREFIX, "provider_cooldowns"),
+        )
+        for full_key in report.processed_redis_keys:
+            removed = await asyncio.wait_for(
+                redis_client.delete(full_key),
+                timeout=_REDIS_OP_TIMEOUT,
+            )
+            if removed:
+                for prefix, fam in prefix_to_family:
+                    if full_key.startswith(prefix):
+                        report.families[fam].deleted_from_redis += 1
+                        break
+
     if not dry_run and hasattr(pg_conn, "transaction"):
         # Wrap all PG writes in a single explicit transaction so a pre-commit
-        # failure rolls back cleanly and raises PreCommitMigrationError (exit 3).
-        # Errors during/after commit (or if rollback itself fails) raise a normal
-        # exception (non-3 exit) so callers block rollback by default.
+        # failure or owner conflict rolls back cleanly and raises
+        # PreCommitMigrationError (exit 3). Errors during/after commit (or if
+        # rollback itself fails) raise a normal exception (non-3 exit) so
+        # callers block rollback by default.
         tr = pg_conn.transaction()
         await tr.start()
         commit_attempted = False
         try:
             await _run_all()
+            if report.conflicts:
+                _emit_conflict_warnings()
+                raise MigrationConflictError(report.conflicts)
             commit_attempted = True
             await tr.commit()
         except BaseException as exc:
@@ -975,28 +1153,17 @@ async def migrate_redis_to_postgres(
                     raise RuntimeError(
                         f"migration failed ({exc}) and PostgreSQL rollback could not be confirmed ({rb_exc})"
                     ) from exc
+                if isinstance(exc, PreCommitMigrationError):
+                    raise
                 raise PreCommitMigrationError(str(exc)) from exc
             raise
-        if delete_migrated and report.processed_redis_keys:
-            prefix_to_family = (
-                (OAUTH_PREFIX, "oauth_state"),
-                (SESSION_PREFIX, "session_bindings"),
-                (ONBOARD_PIN_PREFIX, "onboard_pins"),
-                (IDENTITY_ANCHOR_PREFIX, "identity_anchors"),
-                (HOST_COOLDOWN_PREFIX, "provider_cooldowns"),
-            )
-            for full_key in report.processed_redis_keys:
-                removed = await asyncio.wait_for(
-                    redis_client.delete(full_key),
-                    timeout=_REDIS_OP_TIMEOUT,
-                )
-                if removed:
-                    for prefix, fam in prefix_to_family:
-                        if full_key.startswith(prefix):
-                            report.families[fam].deleted_from_redis += 1
-                            break
+        await _delete_processed_keys()
     else:
         await _run_all()
+        if report.conflicts:
+            _emit_conflict_warnings()
+            raise MigrationConflictError(report.conflicts)
+        await _delete_processed_keys()
     return report
 
 

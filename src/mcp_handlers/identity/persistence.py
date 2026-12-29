@@ -304,23 +304,44 @@ async def _cache_session(
             pass
         return
 
-    # When Redis is disabled and a primary PG binding write fails or times out
-    # (non-blocked), preserve the binding in SessionCache's in-memory fallback
-    # so the caller's next call survives the transient PG blip (never OAuth).
-    if pg_outcome == "error" and not _redis_enabled() and not session_key.startswith("oauth:"):
+    # Clear any prior failed-rebind fallback entry once PostgreSQL confirms a
+    # durable write (inserted/updated).
+    if pg_outcome in ("inserted", "updated"):
         try:
-            from src.cache.session_cache import bind_in_memory_fallback
-            bind_in_memory_fallback(
-                session_key,
-                agent_uuid,
-                display_agent_id=display_agent_id,
-                label=label,
-                spawn_reason=spawn_reason,
-                bind_ip_ua=bind_ip_ua,
-                trajectory_required=trajectory_required,
-            )
-        except Exception as _fb_err:
-            logger.debug(f"In-memory session fallback bind skipped: {_fb_err}")
+            from src.cache.session_cache import clear_in_memory_fallback
+            clear_in_memory_fallback(session_key)
+        except Exception:
+            pass
+
+    # When a primary PG binding write fails or times out (non-blocked), record
+    # the binding in SessionCache's in-memory fallback (never OAuth).
+    # - For non-mint_guard rebinds (pg_write_failed=True), the next read in THIS
+    #   process compares PG's bound_at against fallback.written_at: if PG still
+    #   holds an older owner, it heals PG with upsert_session_binding(mint_guard=False)
+    #   (or honors the fresher fallback owner if PG is still failing); if another
+    #   writer updated PG more recently, PG wins and clears the fallback entry.
+    #   Cross-process limit: other server processes still read PG's last
+    #   committed row until this process heals PG or the client rebinds there.
+    # - For mint_guard=True writes when Redis is disabled, record fallback with
+    #   pg_write_failed=False so clean PG misses survive a transient PG blip
+    #   without ever overriding a pre-existing live PG owner (S21-a).
+    if pg_outcome == "error" and not session_key.startswith("oauth:"):
+        rebind_failed = not mint_guard
+        if rebind_failed or not _redis_enabled():
+            try:
+                from src.cache.session_cache import bind_in_memory_fallback
+                bind_in_memory_fallback(
+                    session_key,
+                    agent_uuid,
+                    display_agent_id=display_agent_id,
+                    label=label,
+                    spawn_reason=spawn_reason,
+                    bind_ip_ua=bind_ip_ua,
+                    trajectory_required=trajectory_required,
+                    pg_write_failed=rebind_failed,
+                )
+            except Exception as _fb_err:
+                logger.debug(f"In-memory session fallback bind skipped: {_fb_err}")
 
     # Optional Redis acceleration cache write — skipped completely (zero Redis
     # calls) when Redis is not configured/enabled.
