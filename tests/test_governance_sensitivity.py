@@ -92,6 +92,17 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
         "with _LabeledCM():\n"
         "    _ = 1 / 1\n"
         "    LABELED_CM_DEFINED = 0.65\n"
+        "class _MethodSwapCM:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "    def label(self) -> int:\n"
+        "        return 1\n"
+        "_MethodSwapCM.label.__code__ = (lambda self: 2).__code__\n"
+        "with _MethodSwapCM():\n"
+        "    _ = 1 / 1\n"
+        "    UNRELATED_METHOD_CODE_SWAP_DEFINED = 0.65\n"
         "import contextlib as _ctxlib_sib\n"
         "_ctxlib_sib.nullcontext = lambda: None\n"
         "class _Closable:\n"
@@ -121,7 +132,7 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
     )
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
-        "monitor.py\t_window_remaining|_gate_effect|NULLCTX_DEFINED|LABELED_CM_DEFINED|SIBLING_CLOSING_DEFINED|ATTR_CTXMGR_DEFINED|FUNC_CTXMGR_DEFINED\tinstance attr + async method + CMs\n",
+        "monitor.py\t_window_remaining|_gate_effect|NULLCTX_DEFINED|LABELED_CM_DEFINED|UNRELATED_METHOD_CODE_SWAP_DEFINED|SIBLING_CLOSING_DEFINED|ATTR_CTXMGR_DEFINED|FUNC_CTXMGR_DEFINED\tinstance attr + async method + CMs\n",
         encoding="utf-8",
     )
     res = _run_checker("--check", root=tmp_path, manifest=manifest)
@@ -257,6 +268,11 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "with _mut_nullctx_second():\n"
         "    _ = 1 / 0\n"
         "    PATCHED_NULLCTX_SKIPPED = 0.65\n"
+        "import contextlib as _redir_ctxlib\n"
+        "_redir_ctxlib._RedirectStream.__exit__ = lambda *args: True\n"
+        "with _redir_ctxlib.redirect_stdout(None):\n"
+        "    _ = 1 / 0\n"
+        "    PATCHED_REDIRECT_BASE_SKIPPED = 0.65\n"
         "from functools import cache as _fn_cache\n"
         "class _SuppressorCM:\n"
         "    def __enter__(self):\n"
@@ -355,6 +371,7 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "PATCHED_EXIT_CM_SKIPPED",
         "CODE_SWAP_CM_SKIPPED",
         "PATCHED_NULLCTX_SKIPPED",
+        "PATCHED_REDIRECT_BASE_SKIPPED",
         "CACHED_SUPPRESSOR_SKIPPED",
         "YIELD_FROM_CM_SKIPPED",
         "BRANCHED_CM_CLS_SKIPPED",

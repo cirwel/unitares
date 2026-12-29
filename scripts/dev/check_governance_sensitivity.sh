@@ -86,6 +86,8 @@ _NONSUPPRESSING_CM_OBJ_ID = -15
 _TEMPFILE_MOD_ID = -16
 _CONTEXTMANAGER_DEC_ID = -17
 _UNKNOWN_IMPORT_ALLOC_ID = -18
+_ABC_MOD_ID = -19
+_IO_MOD_ID = -20
 _STDLIB_CM_CANONICAL_IDS: dict[tuple[str, str], int] = {
     ("contextlib", "nullcontext"): 1,
     ("contextlib", "closing"): 2,
@@ -99,17 +101,91 @@ _STDLIB_GEN_CM_CLS_CANONICAL_ID = 10
 _STDLIB_MOD_CANONICAL_IDS: dict[str, int] = {
     "contextlib": 7,
     "tempfile": 8,
+    "abc": 11,
+    "io": 12,
+    "_io": 12,
 }
-_STDLIB_MOD_ATTR_CANONICAL_IDS: dict[tuple[str, str], int] = {
-    **_STDLIB_CM_CANONICAL_IDS,
-    ("contextlib", "contextmanager"): _STDLIB_CONTEXTMANAGER_CANONICAL_ID,
-    ("contextlib", "_GeneratorContextManager"): _STDLIB_GEN_CM_CLS_CANONICAL_ID,
+_STDLIB_MOD_SENTINEL_TO_NAME: dict[int, str] = {
+    _CONTEXTLIB_MOD_ID: "contextlib",
+    _TEMPFILE_MOD_ID: "tempfile",
+    _ABC_MOD_ID: "abc",
+    _IO_MOD_ID: "io",
 }
 _STDLIB_MOD_OWNED_CM_IDS: dict[str, frozenset[int]] = {
     "contextlib": frozenset({1, 2, 3, 4, 7, 9, 10}),
     "tempfile": frozenset({5, 6, 8}),
+    "abc": frozenset({1, 2, 3, 4, 10, 11}),
+    "io": frozenset({6, 12}),
+    "_io": frozenset({6, 12}),
 }
-_ALL_STDLIB_CM_IDS = frozenset(range(1, 11))
+_STDLIB_MOD_ATTR_AFFECTED_CM_IDS: dict[tuple[str, str], frozenset[int]] = {
+    ("contextlib", "nullcontext"): frozenset({1}),
+    ("contextlib", "closing"): frozenset({2}),
+    ("contextlib", "redirect_stdout"): frozenset({3}),
+    ("contextlib", "redirect_stderr"): frozenset({4}),
+    ("contextlib", "_RedirectStream"): frozenset({3, 4}),
+    ("contextlib", "AbstractContextManager"): frozenset({1, 2, 3, 4, 10}),
+    ("contextlib", "AbstractAsyncContextManager"): frozenset({1}),
+    ("contextlib", "contextmanager"): frozenset({9}),
+    ("contextlib", "wraps"): frozenset({9}),
+    ("contextlib", "_GeneratorContextManager"): frozenset({10}),
+    ("contextlib", "_GeneratorContextManagerBase"): frozenset({10}),
+    ("contextlib", "ContextDecorator"): frozenset({10}),
+    **{
+        ("contextlib", k): frozenset()
+        for k in (
+            "suppress",
+            "ExitStack",
+            "AsyncExitStack",
+            "_BaseExitStack",
+            "aclosing",
+            "asynccontextmanager",
+            "_AsyncGeneratorContextManager",
+            "AsyncContextDecorator",
+            "chdir",
+        )
+    },
+    ("tempfile", "TemporaryDirectory"): frozenset({5}),
+    ("tempfile", "mkdtemp"): frozenset({5}),
+    ("tempfile", "NamedTemporaryFile"): frozenset({6}),
+    ("tempfile", "_TemporaryFileWrapper"): frozenset({6}),
+    ("tempfile", "_TemporaryFileCloser"): frozenset({6}),
+    **{
+        ("tempfile", k): frozenset()
+        for k in (
+            "TemporaryFile",
+            "SpooledTemporaryFile",
+            "mkstemp",
+            "mktemp",
+            "gettempdir",
+            "gettempdirb",
+            "gettempprefix",
+            "gettempprefixb",
+            "tempdir",
+            "template",
+        )
+    },
+}
+_CM_PROTOCOL_MEMBER_NAMES = frozenset(
+    {
+        "__enter__",
+        "__exit__",
+        "__aenter__",
+        "__aexit__",
+        "__new__",
+        "__init__",
+        "__call__",
+        "__getattribute__",
+        "__getattr__",
+    }
+)
+_ALL_STDLIB_CM_IDS = frozenset(range(1, 13))
+
+
+def _stdlib_mod_attr_cm_ids(mod_name: str, attr_name: str | None) -> frozenset[int]:
+    if attr_name is not None and (mod_name, attr_name) in _STDLIB_MOD_ATTR_AFFECTED_CM_IDS:
+        return _STDLIB_MOD_ATTR_AFFECTED_CM_IDS[(mod_name, attr_name)]
+    return _STDLIB_MOD_OWNED_CM_IDS[mod_name]
 _ALL_REFLECTIVE_SENTINELS = frozenset(
     {
         _BUILTIN_EXEC_EVAL_ID,
@@ -231,6 +307,7 @@ class State:
     mutated_cm_allocs: frozenset[int] = frozenset()
     nonsuppressing_cls_ids: frozenset[int] = frozenset()
     nonsuppressing_cls_allocs: frozenset[tuple[int, int]] = frozenset()
+    cls_member_def_allocs: frozenset[tuple[int, str, int]] = frozenset()
     nonsuppressing_cm_fn_ids: frozenset[int] = frozenset()
     nonsuppressing_raw_gen_fn_ids: frozenset[int] = frozenset()
     class_members: frozenset[tuple[str, str]] = frozenset()
@@ -383,6 +460,7 @@ def _join(states: Iterable[State]) -> State:
     mcm_alloc = frozenset().union(*(s.mutated_cm_allocs for s in items))
     ns_cls = frozenset().union(*(s.nonsuppressing_cls_ids for s in items))
     ns_cls_alloc = frozenset().union(*(s.nonsuppressing_cls_allocs for s in items))
+    cls_mdef_alloc = frozenset().union(*(s.cls_member_def_allocs for s in items))
     ns_cm_fn = frozenset().union(*(s.nonsuppressing_cm_fn_ids for s in items))
     ns_raw_gen = frozenset().union(*(s.nonsuppressing_raw_gen_fn_ids for s in items))
     raw_c_mem = frozenset.intersection(*(s.class_members for s in items))
@@ -412,6 +490,7 @@ def _join(states: Iterable[State]) -> State:
         mutated_cm_allocs=mcm_alloc,
         nonsuppressing_cls_ids=ns_cls,
         nonsuppressing_cls_allocs=ns_cls_alloc,
+        cls_member_def_allocs=cls_mdef_alloc,
         nonsuppressing_cm_fn_ids=ns_cm_fn,
         nonsuppressing_raw_gen_fn_ids=ns_raw_gen,
         class_members=c_mem,
@@ -813,7 +892,6 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
                     {
                         _NONSUPPRESSING_CM_FN_ID,
                         _STDLIB_CM_CANONICAL_IDS[("contextlib", expr.attr)],
-                        _STDLIB_MOD_CANONICAL_IDS["contextlib"],
                     }
                 )
             if expr.attr == "contextmanager":
@@ -821,27 +899,36 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
                     {
                         _CONTEXTMANAGER_DEC_ID,
                         _STDLIB_CONTEXTMANAGER_CANONICAL_ID,
-                        _STDLIB_MOD_CANONICAL_IDS["contextlib"],
                     }
                 )
-            if expr.attr == "_GeneratorContextManager":
-                return frozenset(
-                    {
-                        _STDLIB_GEN_CM_CLS_CANONICAL_ID,
-                        _STDLIB_MOD_CANONICAL_IDS["contextlib"],
-                    }
-                )
+            sub_cm_ids = _stdlib_mod_attr_cm_ids("contextlib", expr.attr) - frozenset(
+                {_STDLIB_MOD_CANONICAL_IDS["contextlib"]}
+            )
+            return sub_cm_ids | frozenset({_UNKNOWN_IMPORT_ALLOC_ID})
         if base_mod_aids == frozenset({_TEMPFILE_MOD_ID, _STDLIB_MOD_CANONICAL_IDS["tempfile"]}):
             if expr.attr in {"TemporaryDirectory", "NamedTemporaryFile"}:
                 return frozenset(
                     {
                         _NONSUPPRESSING_CM_FN_ID,
                         _STDLIB_CM_CANONICAL_IDS[("tempfile", expr.attr)],
-                        _STDLIB_MOD_CANONICAL_IDS["tempfile"],
                     }
                 )
+            sub_tf_ids = _stdlib_mod_attr_cm_ids("tempfile", expr.attr) - frozenset(
+                {_STDLIB_MOD_CANONICAL_IDS["tempfile"]}
+            )
+            return sub_tf_ids | frozenset({_UNKNOWN_IMPORT_ALLOC_ID})
+        if base_mod_aids == frozenset({_ABC_MOD_ID, _STDLIB_MOD_CANONICAL_IDS["abc"]}):
+            return _STDLIB_MOD_OWNED_CM_IDS["abc"] | frozenset({_UNKNOWN_IMPORT_ALLOC_ID})
+        if base_mod_aids == frozenset({_IO_MOD_ID, _STDLIB_MOD_CANONICAL_IDS["io"]}):
+            return _STDLIB_MOD_OWNED_CM_IDS["io"] | frozenset({_UNKNOWN_IMPORT_ALLOC_ID})
+        if expr.attr == "__class__":
+            if receiver is not None and isinstance(expr.value, ast.Name) and expr.value.id == receiver:
+                return _attr_alloc_ids(state, "__class__") | sent
+            inst_cids = _inst_to_cls_ids(base_mod_aids)
+            if inst_cids:
+                return inst_cids | (base_mod_aids & _ALL_STDLIB_CM_IDS) | sent
         if expr.attr in _CONTAINER_MUTATOR_METHODS:
-            val_aids = _propagate_tainted_allocs(_expr_allocs(expr.value, state, receiver), state.linked_allocs)
+            val_aids = _propagate_tainted_allocs(base_mod_aids, state.linked_allocs)
             if _GLOBALS_DICT_ALLOC_ID in val_aids or _is_globals_dict_expr(expr.value):
                 sent = sent | frozenset({_BOUND_GLOBALS_MUTATOR_ID})
             cls_owner_aids = (val_aids & _TREE_CLS_IDS) | _inst_to_cls_ids(val_aids)
@@ -849,10 +936,25 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
                 sent = sent | frozenset({_BOUND_CLS_METHOD_MARKER_ID}) | cls_owner_aids
         if receiver is not None and isinstance(expr.value, ast.Name) and expr.value.id == receiver:
             return _attr_alloc_ids(state, expr.attr) | sent
+        attr_cls_owners = (base_mod_aids & _TREE_CLS_IDS) | _inst_to_cls_ids(base_mod_aids)
+        if attr_cls_owners:
+            member_defs = frozenset(
+                aid
+                for (cid, m_name, aid) in state.cls_member_def_allocs
+                if cid in attr_cls_owners and m_name == expr.attr
+            )
+            non_def_passthrough = frozenset(
+                aid
+                for aid in base_mod_aids
+                if aid not in _TREE_DEF_IDS
+                and aid not in _TREE_CLS_IDS
+                and not (aid < -100 and (-aid) in _TREE_CLS_IDS)
+            )
+            return member_defs | non_def_passthrough | sent
         return (
             frozenset(
                 aid
-                for aid in _expr_allocs(expr.value, state, receiver)
+                for aid in base_mod_aids
                 if aid not in _TREE_CLS_IDS and not (aid < -100 and (-aid) in _TREE_CLS_IDS)
             )
             | sent
@@ -875,6 +977,22 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
                 and expr.slice.value not in _current_module_names()
             ):
                 sub_sent = frozenset({_GLOBALS_DICT_ALLOC_ID})
+        if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str):
+            sub_cls_owners = _dict_owner_cls_allocs(expr.value, state, receiver)
+            if sub_cls_owners:
+                sub_member_defs = frozenset(
+                    aid
+                    for (cid, m_name, aid) in state.cls_member_def_allocs
+                    if cid in sub_cls_owners and m_name == expr.slice.value
+                )
+                sub_non_def = frozenset(
+                    aid
+                    for aid in _expr_allocs(expr.value, state, receiver)
+                    if aid not in _TREE_DEF_IDS
+                    and aid not in _TREE_CLS_IDS
+                    and not (aid < -100 and (-aid) in _TREE_CLS_IDS)
+                )
+                return sub_member_defs | sub_non_def | sub_sent
         return _expr_allocs(expr.value, state, receiver) | sub_sent
     if isinstance(expr, (ast.Starred, ast.Await)):
         return _expr_allocs(expr.value, state, receiver)
@@ -954,11 +1072,42 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
             and expr.func.id == "type"
             and len(expr.args) == 1
             and not expr.keywords
-            and receiver is not None
-            and isinstance(expr.args[0], ast.Name)
-            and expr.args[0].id == receiver
+            and "type" not in state.defined
+            and "type" not in state.imported
         ):
-            return _attr_alloc_ids(state, "__class__")
+            if receiver is not None and isinstance(expr.args[0], ast.Name) and expr.args[0].id == receiver:
+                return _attr_alloc_ids(state, "__class__")
+            t_arg = _expr_allocs(expr.args[0], state, receiver)
+            t_cids = _inst_to_cls_ids(t_arg)
+            if t_cids or (t_arg & _ALL_STDLIB_CM_IDS):
+                return t_cids | (t_arg & _ALL_STDLIB_CM_IDS)
+        if (
+            (
+                (isinstance(expr.func, ast.Name) and expr.func.id == "getattr" and "getattr" not in state.defined)
+                or (_BUILTIN_GETATTR_FN_ID in fn_raw_allocs)
+            )
+            and len(expr.args) in {2, 3}
+            and not expr.keywords
+            and isinstance(expr.args[1], ast.Constant)
+            and isinstance(expr.args[1].value, str)
+        ):
+            ga_raw = _expr_allocs(expr.args[0], state, receiver)
+            ga_cls = (ga_raw & _TREE_CLS_IDS) | _inst_to_cls_ids(ga_raw)
+            if ga_cls:
+                ga_defs = frozenset(
+                    aid
+                    for (cid, m_name, aid) in state.cls_member_def_allocs
+                    if cid in ga_cls and m_name == expr.args[1].value
+                )
+                ga_non_def = frozenset(
+                    aid
+                    for aid in ga_raw
+                    if aid not in _TREE_DEF_IDS
+                    and aid not in _TREE_CLS_IDS
+                    and not (aid < -100 and (-aid) in _TREE_CLS_IDS)
+                )
+                ga_default = _expr_allocs(expr.args[2], state, receiver) if len(expr.args) == 3 else frozenset()
+                return ga_defs | ga_non_def | ga_default
         if (
             not _TREE_TOUCHES_BUILTINS
             and isinstance(expr.func, ast.Name)
@@ -967,6 +1116,7 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
             and "open" not in state.defined
             and "open" not in state.tainted_containers
             and not state.wildcard_imported
+            and _STDLIB_MOD_CANONICAL_IDS["io"] not in state.mutated_cm_allocs
         ):
             return frozenset({_NONSUPPRESSING_CM_OBJ_ID})
         raw_fn_only = _expr_allocs(expr.func, state, receiver)
@@ -1018,18 +1168,24 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
         }:
             return frozenset()
         raw_fn_allocs = _expr_allocs(expr.func, state, receiver)
-        instantiated_cls = _propagate_tainted_allocs(raw_fn_allocs, state.linked_allocs) & _TREE_CLS_IDS
-        inst_sent = frozenset(-cid for cid in instantiated_cls)
+        direct_cls = raw_fn_allocs & _TREE_CLS_IDS
         allowed_cls_aids = frozenset(
-            aid for (cid, aid) in state.nonsuppressing_cls_allocs if cid in instantiated_cls
+            aid for (cid, aid) in state.nonsuppressing_cls_allocs if cid in direct_cls
         )
         if (
-            instantiated_cls
-            and instantiated_cls.issubset(state.nonsuppressing_cls_ids)
+            direct_cls
+            and direct_cls.issubset(state.nonsuppressing_cls_ids)
             and raw_fn_allocs.issubset(allowed_cls_aids)
         ):
-            cls_member_fn_ids = raw_fn_allocs & _TREE_DEF_IDS
-            return frozenset({_NONSUPPRESSING_CM_OBJ_ID}) | inst_sent | cls_member_fn_ids
+            direct_inst_sent = frozenset(-cid for cid in direct_cls)
+            cls_protocol_fn_ids = frozenset(
+                aid
+                for (cid, m_name, aid) in state.cls_member_def_allocs
+                if cid in direct_cls and m_name in _CM_PROTOCOL_MEMBER_NAMES
+            )
+            return frozenset({_NONSUPPRESSING_CM_OBJ_ID}) | direct_inst_sent | cls_protocol_fn_ids
+        instantiated_cls = _propagate_tainted_allocs(raw_fn_allocs, state.linked_allocs) & _TREE_CLS_IDS
+        inst_sent = frozenset(-cid for cid in instantiated_cls)
         fn_part_allocs = frozenset(
             aid
             for aid in raw_fn_allocs
@@ -1149,6 +1305,31 @@ def _dict_owner_cls_allocs(expr: ast.AST, state: State, receiver: str | None) ->
     return _propagate_tainted_allocs(_expr_allocs(expr, state, receiver), state.linked_allocs) & _TREE_CLS_IDS
 
 
+def _update_cls_member_def_allocs(
+    state: State,
+    cls_owners: frozenset[int],
+    attr_name: str,
+    val_allocs: frozenset[int],
+    def_node_ids: frozenset[int],
+) -> State:
+    if not cls_owners:
+        return state
+    def_vals = val_allocs & def_node_ids
+    base = (
+        frozenset(
+            t
+            for t in state.cls_member_def_allocs
+            if not (t[0] in cls_owners and t[1] == attr_name)
+        )
+        if len(cls_owners) == 1
+        else state.cls_member_def_allocs
+    )
+    updated = base | frozenset((cid, attr_name, aid) for cid in cls_owners for aid in def_vals)
+    if updated == state.cls_member_def_allocs:
+        return state
+    return replace(state, cls_member_def_allocs=updated)
+
+
 def _record_cm_dunder_mutation(
     state: State,
     target_expr: ast.AST,
@@ -1167,28 +1348,29 @@ def _record_cm_dunder_mutation(
         hits = key_name in _CM_DUNDER_ATTRS
     else:
         hits = True
-    if not hits:
+    raw_target_aids = _expr_allocs(target_expr, state, receiver)
+    hit_mod_sents = [s for s in _STDLIB_MOD_SENTINEL_TO_NAME if s in raw_target_aids]
+    if not hits and not hit_mod_sents:
         return state
     tracked = def_node_ids | _ALL_STDLIB_CM_IDS
+    mod_cids_for_sents = frozenset(
+        _STDLIB_MOD_CANONICAL_IDS[_STDLIB_MOD_SENTINEL_TO_NAME[s]] for s in hit_mod_sents
+    )
     owners = (
-        _dict_owner_cls_allocs(target_expr, state, receiver)
-        if is_dict_target
-        else _owner_cls_or_inst_allocs(target_expr, state, receiver)
-    ) | (_expr_allocs(target_expr, state, receiver) & tracked)
-    for mod_name, mod_cid in _STDLIB_MOD_CANONICAL_IDS.items():
-        if mod_cid in owners:
-            owners = owners - frozenset({mod_cid})
-            if key_name is not None and (mod_name, key_name) in _STDLIB_MOD_ATTR_CANONICAL_IDS:
-                owners = owners | frozenset({_STDLIB_MOD_ATTR_CANONICAL_IDS[(mod_name, key_name)]})
-            elif key_name is None or key_name in {
-                "__dict__",
-                "__class__",
-                "__getattr__",
-                "__getattribute__",
-                "__setattr__",
-                "__delattr__",
-            }:
-                owners = owners | _STDLIB_MOD_OWNED_CM_IDS[mod_name]
+        (
+            (
+                _dict_owner_cls_allocs(target_expr, state, receiver)
+                if is_dict_target
+                else _owner_cls_or_inst_allocs(target_expr, state, receiver)
+            )
+            | ((raw_target_aids & tracked) - mod_cids_for_sents)
+        )
+        if hits
+        else frozenset()
+    )
+    for mod_sent in hit_mod_sents:
+        mod_name = _STDLIB_MOD_SENTINEL_TO_NAME[mod_sent]
+        owners = owners | _stdlib_mod_attr_cm_ids(mod_name, key_name)
     if not owners or owners.issubset(state.mutated_cm_allocs):
         return state
     return replace(state, mutated_cm_allocs=state.mutated_cm_allocs | owners)
@@ -2036,6 +2218,14 @@ def _eval_expr(
             sa_var, _ = _root_base_target(t_obj, receiver)
             cur = _strip_raw_import_var(cur, sa_var)
             cur = _record_cm_dunder_mutation(cur, t_obj, a_expr, receiver, def_node_ids)
+            if isinstance(a_expr, ast.Constant) and isinstance(a_expr.value, str):
+                cur = _update_cls_member_def_allocs(
+                    cur,
+                    _expr_allocs(t_obj, cur, receiver) & _TREE_CLS_IDS,
+                    a_expr.value,
+                    _expr_allocs(v_expr, cur, receiver),
+                    def_node_ids,
+                )
             obs.append(cur)
             cur = _link_allocs(cur, _expr_allocs(t_obj, cur, receiver), _expr_allocs(v_expr, cur, receiver))
             val_tainted = (
@@ -2636,6 +2826,8 @@ def _bind_arbitrary_target(
             cur = _record_cm_dunder_mutation(
                 cur, target.value, target.slice, receiver, def_node_ids, is_dict_target=True
             )
+            if owner_aids and isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+                cur = _update_cls_member_def_allocs(cur, owner_aids, target.slice.value, allocs, def_node_ids)
             obs.append(cur)
             if owner_aids and is_bad:
                 in_enclosing_cls = (
@@ -2654,6 +2846,13 @@ def _bind_arbitrary_target(
                 obs.append(cur)
         elif isinstance(target, ast.Attribute):
             cur = _record_cm_dunder_mutation(cur, target.value, target.attr, receiver, def_node_ids)
+            cur = _update_cls_member_def_allocs(
+                cur,
+                _expr_allocs(target.value, cur, receiver) & _TREE_CLS_IDS,
+                target.attr,
+                allocs,
+                def_node_ids,
+            )
             obs.append(cur)
             if is_bad and _is_globals_dict_expr(target.value, cur, receiver):
                 cur = _taint_module_var(cur, target.attr, allocs=allocs)
@@ -3343,6 +3542,7 @@ def _scan_function_global_taints(
         mutated_cm_allocs=outer_state.mutated_cm_allocs,
         nonsuppressing_cls_ids=outer_state.nonsuppressing_cls_ids,
         nonsuppressing_cls_allocs=outer_state.nonsuppressing_cls_allocs,
+        cls_member_def_allocs=outer_state.cls_member_def_allocs,
         nonsuppressing_cm_fn_ids=outer_state.nonsuppressing_cm_fn_ids,
         nonsuppressing_raw_gen_fn_ids=outer_state.nonsuppressing_raw_gen_fn_ids,
         wildcard_imported=outer_state.wildcard_imported or late_module_wildcard,
@@ -3502,6 +3702,7 @@ def _scan_method_self_attrs(
         mutated_cm_allocs=outer_state.mutated_cm_allocs,
         nonsuppressing_cls_ids=outer_state.nonsuppressing_cls_ids,
         nonsuppressing_cls_allocs=outer_state.nonsuppressing_cls_allocs,
+        cls_member_def_allocs=outer_state.cls_member_def_allocs,
         nonsuppressing_cm_fn_ids=outer_state.nonsuppressing_cm_fn_ids,
         nonsuppressing_raw_gen_fn_ids=outer_state.nonsuppressing_raw_gen_fn_ids,
         tainted_init_cls_ids=outer_state.tainted_init_cls_ids,
@@ -3830,7 +4031,15 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                 else (
                     frozenset({_TEMPFILE_MOD_ID, _STDLIB_MOD_CANONICAL_IDS["tempfile"]})
                     if (alias.name == "tempfile")
-                    else frozenset()
+                    else (
+                        frozenset({_ABC_MOD_ID, _STDLIB_MOD_CANONICAL_IDS["abc"]})
+                        if (alias.name == "abc")
+                        else (
+                            frozenset({_IO_MOD_ID, _STDLIB_MOD_CANONICAL_IDS["io"]})
+                            if (alias.name in {"io", "_io"})
+                            else frozenset()
+                        )
+                    )
                 )
             )
             ext_mod_allocs = (
@@ -3889,12 +4098,13 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                         frozenset({_CONTEXTMANAGER_DEC_ID, _STDLIB_CONTEXTMANAGER_CANONICAL_ID})
                         if (stmt.level == 0 and stmt.module == "contextlib" and alias.name == "contextmanager")
                         else (
-                            frozenset({_STDLIB_GEN_CM_CLS_CANONICAL_ID})
-                            if (
-                                stmt.level == 0
-                                and stmt.module == "contextlib"
-                                and alias.name == "_GeneratorContextManager"
+                            (
+                                _stdlib_mod_attr_cm_ids(stmt.module, alias.name)
+                                - frozenset(
+                                    {_STDLIB_MOD_CANONICAL_IDS["contextlib"], _STDLIB_MOD_CANONICAL_IDS["tempfile"]}
+                                )
                             )
+                            if (stmt.level == 0 and stmt.module in _STDLIB_MOD_CANONICAL_IDS)
                             else frozenset()
                         )
                     )
@@ -4034,6 +4244,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             mutated_cm_allocs=cur.mutated_cm_allocs,
             nonsuppressing_cls_ids=cur.nonsuppressing_cls_ids,
             nonsuppressing_cls_allocs=cur.nonsuppressing_cls_allocs,
+            cls_member_def_allocs=cur.cls_member_def_allocs,
             nonsuppressing_cm_fn_ids=cur.nonsuppressing_cm_fn_ids,
             nonsuppressing_raw_gen_fn_ids=cur.nonsuppressing_raw_gen_fn_ids,
             tainted_init_cls_ids=cur.tainted_init_cls_ids,
@@ -4195,6 +4406,11 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             if class_res.observed
             else frozenset()
         )
+        obs_cls_mdef_alloc = (
+            frozenset().union(*(s.cls_member_def_allocs for s in class_res.observed))
+            if class_res.observed
+            else frozenset()
+        )
         obs_ns_cm_fn = (
             frozenset().union(*(s.nonsuppressing_cm_fn_ids for s in class_res.observed))
             if class_res.observed
@@ -4205,6 +4421,15 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             if class_res.observed
             else frozenset()
         )
+        own_cls_mdefs = (
+            frozenset(
+                (id(stmt), v, aid)
+                for (v, aid) in class_res.normal.var_allocs
+                if v in body_bound and aid in d_ids
+            )
+            if class_res.normal is not None
+            else frozenset()
+        )
         merged_links = cur.linked_allocs | obs_links
         merged_t_allocs = _propagate_tainted_allocs(cur.tainted_allocs | obs_t_allocs, merged_links)
         merged_mt = cur.mutated_tainted_allocs | obs_mt
@@ -4213,6 +4438,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
         merged_mcm = cur.mutated_cm_allocs | obs_mcm
         merged_ns_cls = cur.nonsuppressing_cls_ids | obs_ns_cls
         merged_ns_cls_alloc = cur.nonsuppressing_cls_allocs | obs_ns_cls_alloc
+        merged_cls_mdef_alloc = cur.cls_member_def_allocs | obs_cls_mdef_alloc | own_cls_mdefs
         merged_ns_cm_fn = cur.nonsuppressing_cm_fn_ids | obs_ns_cm_fn
         merged_ns_raw_gen = cur.nonsuppressing_raw_gen_fn_ids | obs_ns_raw_gen
         if class_res.normal is not None and not cls_tainted and not had_cls_wildcard:
@@ -4259,6 +4485,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                     mutated_cm_allocs=merged_mcm,
                     nonsuppressing_cls_ids=merged_ns_cls,
                     nonsuppressing_cls_allocs=merged_ns_cls_alloc,
+                    cls_member_def_allocs=merged_cls_mdef_alloc,
                     nonsuppressing_cm_fn_ids=merged_ns_cm_fn,
                     nonsuppressing_raw_gen_fn_ids=merged_ns_raw_gen,
                     tainted_init_cls_ids=merged_ti,
@@ -4277,6 +4504,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                     mutated_cm_allocs=merged_mcm,
                     nonsuppressing_cls_ids=merged_ns_cls,
                     nonsuppressing_cls_allocs=merged_ns_cls_alloc,
+                    cls_member_def_allocs=merged_cls_mdef_alloc,
                     nonsuppressing_cm_fn_ids=merged_ns_cm_fn,
                     nonsuppressing_raw_gen_fn_ids=merged_ns_raw_gen,
                     tainted_init_cls_ids=merged_ti,
@@ -4985,6 +5213,11 @@ def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[st
     all_mod_tm_alloc = frozenset().union(*(s.tainted_member_allocs for s in res.observed))
     all_mod_wm_alloc = frozenset().union(*(s.wiped_member_allocs for s in res.observed))
     all_mod_mcm_alloc = frozenset().union(*(s.mutated_cm_allocs for s in res.observed))
+    all_mod_cls_mdef_alloc = frozenset().union(*(s.cls_member_def_allocs for s in res.observed))
+    all_mod_ns_cls = frozenset().union(*(s.nonsuppressing_cls_ids for s in res.observed))
+    all_mod_ns_cls_alloc = frozenset().union(*(s.nonsuppressing_cls_allocs for s in res.observed))
+    all_mod_ns_cm_fn = frozenset().union(*(s.nonsuppressing_cm_fn_ids for s in res.observed))
+    all_mod_ns_raw_gen = frozenset().union(*(s.nonsuppressing_raw_gen_fn_ids for s in res.observed))
     all_mod_ti_cls = frozenset().union(*(s.tainted_init_cls_ids for s in res.observed))
     all_mod_wild = any(s.wildcard_imported for s in res.observed)
     top_fn_names = {
@@ -5082,6 +5315,11 @@ def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[st
             tainted_member_allocs=frozenset(global_member_taints),
             wiped_member_allocs=frozenset(global_wiped_members),
             mutated_cm_allocs=frozenset(global_mut_cm),
+            nonsuppressing_cls_ids=all_mod_ns_cls,
+            nonsuppressing_cls_allocs=all_mod_ns_cls_alloc,
+            cls_member_def_allocs=all_mod_cls_mdef_alloc,
+            nonsuppressing_cm_fn_ids=all_mod_ns_cm_fn,
+            nonsuppressing_raw_gen_fn_ids=all_mod_ns_raw_gen,
             wildcard_imported=all_mod_wild,
         )
         added_vars: set[str] = set()
