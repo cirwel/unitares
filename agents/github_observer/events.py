@@ -379,23 +379,27 @@ def tested_merge_head_sha(
 
     if pre_merge_reviews:
         pre_merge_reviews.sort(key=lambda item: item[0])
-        open_findings: set[tuple[str, str, int]] = set()
+        open_findings_counts: dict[tuple[str, str, int], int] = {}
         has_passing_review = False
         for _ord, r_key, reviewer, verdict, findings_n, disposed in pre_merge_reviews:
             if verdict == "FINDINGS":
                 ftuple = (r_key, reviewer, findings_n)
                 if disposed:
-                    if ftuple in open_findings:
-                        open_findings.discard(ftuple)
+                    pending_count = open_findings_counts.get(ftuple, 0)
+                    if pending_count > 0:
+                        if pending_count == 1:
+                            open_findings_counts.pop(ftuple, None)
+                        else:
+                            open_findings_counts[ftuple] = pending_count - 1
                         has_passing_review = True
                 else:
-                    open_findings.add(ftuple)
+                    open_findings_counts[ftuple] = open_findings_counts.get(ftuple, 0) + 1
             elif verdict == "CLEAN":
                 # Matches review_gate anti-reroll semantics: a later CLEAN retry
                 # on the same diff key never erases undisposed FINDINGS.
-                if not any(fk == r_key and fr == reviewer for fk, fr, _fn in open_findings):
+                if not any(fk == r_key and fr == reviewer for fk, fr, _fn in open_findings_counts):
                     has_passing_review = True
-        if not open_findings and has_passing_review:
+        if not open_findings_counts and has_passing_review:
             return target_sha
     return None
 

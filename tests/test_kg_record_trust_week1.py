@@ -811,6 +811,21 @@ def test_github_observer_keeps_pre_merge_tested_head_distinct_from_post_merge_pu
         )
         == tested_sha
     )
+    # One disposition consumes at most one matching FINDINGS record when two separate FINDINGS(2) records exist
+    assert (
+        gh_events.tested_merge_head_sha(
+            reader._pr,
+            [],
+            [
+                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 1, "verdict": "FINDINGS", "findings": 2, "disposed": False, "observed_at": "2026-12-28T01:30:00Z"},
+                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 2, "verdict": "FINDINGS", "findings": 2, "disposed": False, "observed_at": "2026-12-28T01:35:00Z"},
+                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 3, "verdict": "FINDINGS", "findings": 2, "disposed": True, "observed_at": "2026-12-28T01:45:00Z"},
+            ],
+            pr_commit_shas=[tested_sha],
+            merged_at="2026-12-28T02:00:00Z",
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
