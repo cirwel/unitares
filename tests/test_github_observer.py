@@ -7437,3 +7437,405 @@ def test_same_name_different_workflow_ids_and_stale_external_check_block_closure
         (1261, "open", None),
         (1261, "closed", "ci_passed"),
     ]
+
+
+def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_parser(
+    tmp_path, pr_open
+):
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+    pr_a = dict(pr_open, number=3259, head={"sha": head_a, "ref": "feat/ext-queued"})
+
+    # 1. CodeQL fix: bounded non-regex joint-list separator parser preserves
+    # supported PR-reference lists and rejects unrelated clauses / huge padding.
+    for valid_sep in (",", ", ", ", and ", " and ", " AND ", " & ", "&", " / ", "/", ",\n    and "):
+        assert ev._is_joint_list_separator(valid_sep) is True
+    for bad_sep in ("", " ", "and", ", and", " tests pass, "):
+        assert ev._is_joint_list_separator(bad_sep) is False
+
+    peers = [
+        {"repo": REPO, "pr": 3259, "head_ref": "feat/ext-queued"},
+        {"repo": REPO, "pr": 3260, "head_ref": "feat/other"},
+    ]
+    assert (
+        ev.scoped_excerpt_for_pr(
+            "PR #3259, and PR #3260 all tests pass.",
+            REPO,
+            3259,
+            "feat/ext-queued",
+            agent_prs=peers,
+            other_agent_prs={3260},
+        )
+        == "PR #3259, and PR #3260 all tests pass"
+    )
+    assert (
+        ev.scoped_excerpt_for_pr(
+            "PR #3259 tests pass, PR #3260 updated docs.",
+            REPO,
+            3259,
+            "feat/ext-queued",
+            agent_prs=peers,
+            other_agent_prs={3260},
+        )
+        == ""
+    )
+
+    # 2. Codex P2: Markdown blockquotes must not open or close claims, while
+    # unquoted follow-on text and mid-line '>' operators remain active.
+    assert ev.is_success_claim("Documented the example:\n> All tests pass.") is False
+    assert ev.is_claim_correction("Documented the example:\n> CI failed.") is False
+    assert ev.is_success_claim("> CI failed.\nAll tests pass.") is True
+    assert ev.is_claim_correction("> All tests pass.\nCI failed on integration.") is True
+    assert ev.is_success_claim("Coverage > 90% and all tests pass.") is True
+
+    wf_fail_only = [
+        {
+            "id": 9951,
+            "workflow_id": 501,
+            "name": "Tests",
+            "event": "pull_request",
+            "head_sha": head_a,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "created_at": "2026-11-14T00:01:00Z",
+            "run_started_at": "2026-11-14T00:01:00Z",
+            "updated_at": "2026-11-14T00:10:00Z",
+        }
+    ]
+    ci_fail_only = ev.ci_events(REPO, pr_a, wf_fail_only, [], AGENT, pr_commit_shas=[head_a])
+    evs_quote_open, _ = ev.claim_checked_events(
+        REPO,
+        pr_a,
+        ci_fail_only,
+        [_checkin(1270, "2026-11-14T00:05:00Z", "Documented the example:\n> All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+        run_events_by_id={9951: "pull_request"},
+        run_workflow_ids_by_id={9951: 501},
+    )
+    assert evs_quote_open == []
+
+    evs_unquoted_follow, recs_unquoted_follow = ev.claim_checked_events(
+        REPO,
+        pr_a,
+        ci_fail_only,
+        [_checkin(1271, "2026-11-14T00:05:00Z", "> CI failed.\nAll tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+        run_events_by_id={9951: "pull_request"},
+        run_workflow_ids_by_id={9951: 501},
+    )
+    assert [(e["checkin_state_id"], e["status"]) for e in evs_unquoted_follow] == [(1271, "open")]
+    saved_1271 = json.loads(json.dumps(next(iter(recs_unquoted_follow.values()))))
+
+    evs_quote_close, _ = ev.claim_checked_events(
+        REPO,
+        pr_a,
+        ci_fail_only,
+        [
+            _checkin(1271, "2026-11-14T00:05:00Z", "> CI failed.\nAll tests pass."),
+            _checkin(1272, "2026-11-14T00:12:00Z", "Documented the example:\n> CI failed."),
+        ],
+        AGENT,
+        prior_claims={1271: saved_1271},
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+        run_events_by_id={9951: "pull_request"},
+        run_workflow_ids_by_id={9951: 501},
+    )
+    assert evs_quote_close == []
+
+    evs_follow_close, _ = ev.claim_checked_events(
+        REPO,
+        pr_a,
+        ci_fail_only,
+        [
+            _checkin(1271, "2026-11-14T00:05:00Z", "> CI failed.\nAll tests pass."),
+            _checkin(1273, "2026-11-14T00:12:00Z", "> All tests pass.\nCI failed on integration."),
+        ],
+        AGENT,
+        prior_claims={1271: saved_1271},
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+        run_events_by_id={9951: "pull_request"},
+        run_workflow_ids_by_id={9951: 501},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_follow_close] == [
+        (1271, "closed", "agent_checkin"),
+    ]
+
+    # 3. Codex P1: queued replacement external check followed by completion across polls.
+    wf_fail_and_pass = [
+        wf_fail_only[0],
+        {
+            "id": 9951,
+            "workflow_id": 501,
+            "name": "Tests",
+            "event": "pull_request",
+            "head_sha": head_a,
+            "run_attempt": 2,
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": "2026-11-14T00:01:00Z",
+            "run_started_at": "2026-11-14T00:15:00Z",
+            "updated_at": "2026-11-14T00:20:00Z",
+        },
+    ]
+    ext_101_green = {
+        "id": 101,
+        "name": "ExtCheck",
+        "app": {"slug": "external-ci"},
+        "head_sha": head_a,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-11-14T00:02:00Z",
+        "completed_at": "2026-11-14T00:08:00Z",
+    }
+
+    def _run_claim_step(checks, *, sid, prior=None):
+        ci_ev = ev.ci_events(REPO, pr_a, wf_fail_and_pass, checks, AGENT, pr_commit_shas=[head_a])
+        pending_by_head = ev.pending_ci_runs_by_head(
+            pr_a, wf_fail_and_pass, checks, pr_commit_shas=[head_a]
+        )
+        slot_starts = ev.slot_start_times_by_head(
+            pr_a, wf_fail_and_pass, checks, pr_commit_shas=[head_a]
+        )
+        exec_starts = ev.execution_start_times(
+            pr_a, wf_fail_and_pass, checks, pr_commit_shas=[head_a]
+        )
+        return ev.claim_checked_events(
+            REPO,
+            pr_a,
+            ci_ev,
+            [_checkin(sid, "2026-11-14T00:05:00Z", "All tests pass.")],
+            AGENT,
+            prior_claims=prior,
+            pr_commit_shas=[head_a],
+            pending_head_shas=frozenset(pending_by_head),
+            pending_runs_by_head=pending_by_head,
+            checked_head_shas={head_a},
+            run_events_by_id={9951: "pull_request"},
+            run_workflow_ids_by_id={9951: 501},
+            slot_started_by_head=slot_starts,
+            execution_started_at=exec_starts,
+        )
+
+    # 3a. created_at absent: Poll 1 observes id 102 queued without started_at -> stays open.
+    ext_102_queued_no_created = {
+        "id": 102,
+        "name": "ExtCheck",
+        "app": {"slug": "external-ci"},
+        "head_sha": head_a,
+        "status": "queued",
+        "conclusion": None,
+        "started_at": None,
+        "completed_at": None,
+    }
+    evs_p1, recs_p1 = _run_claim_step([ext_101_green, ext_102_queued_no_created], sid=1280)
+    assert [(e["status"], e["closed_by"]) for e in evs_p1] == [("open", None)]
+    saved_1280 = json.loads(json.dumps(next(iter(recs_p1.values()))))
+    assert [head_a, "check", 102, 1, None] in saved_1280["observed_queued_checks"]
+
+    # Poll 2 (in_progress at 00:21 after JSON restore) -> still stays open.
+    ext_102_running = {
+        "id": 102,
+        "name": "ExtCheck",
+        "app": {"slug": "external-ci"},
+        "head_sha": head_a,
+        "status": "in_progress",
+        "conclusion": None,
+        "started_at": "2026-11-14T00:21:00Z",
+        "completed_at": None,
+    }
+    evs_p2_run, _ = _run_claim_step(
+        [ext_101_green, ext_102_running], sid=1280, prior={1280: saved_1280}
+    )
+    assert evs_p2_run == []
+
+    # Poll 3a (fails at 00:25 after starting 00:21) -> must stay open (no backdated 00:20 close).
+    ext_102_failed = {
+        "id": 102,
+        "name": "ExtCheck",
+        "app": {"slug": "external-ci"},
+        "head_sha": head_a,
+        "status": "completed",
+        "conclusion": "failure",
+        "started_at": "2026-11-14T00:21:00Z",
+        "completed_at": "2026-11-14T00:25:00Z",
+    }
+    evs_p3_fail, _ = _run_claim_step(
+        [ext_101_green, ext_102_failed], sid=1280, prior={1280: saved_1280}
+    )
+    assert evs_p3_fail == []
+
+    # Poll 3b (passes at 00:25 after starting 00:21) -> closes at 00:25 (not 00:20).
+    ext_102_passed = dict(ext_102_failed, conclusion="success")
+    evs_p3_pass, _ = _run_claim_step(
+        [ext_101_green, ext_102_passed], sid=1280, prior={1280: saved_1280}
+    )
+    assert [(e["status"], e["closed_by"], e["observed_at"]) for e in evs_p3_pass] == [
+        ("closed", "ci_passed", "2026-11-14T00:25:00Z")
+    ]
+
+    # 3b. created_at="00:16:00Z" (registered before 00:20, started 00:21, completed 00:25):
+    ext_102_c16_fail = dict(ext_102_failed, created_at="2026-11-14T00:16:00Z")
+    evs_c16_fail, _ = _run_claim_step([ext_101_green, ext_102_c16_fail], sid=1281)
+    assert [(e["status"], e["closed_by"]) for e in evs_c16_fail] == [("open", None)]
+
+    ext_102_c16_pass = dict(ext_102_passed, created_at="2026-11-14T00:16:00Z")
+    evs_c16_pass, _ = _run_claim_step([ext_101_green, ext_102_c16_pass], sid=1282)
+    assert [(e["status"], e["closed_by"], e["observed_at"]) for e in evs_c16_pass] == [
+        ("open", None, "2026-11-14T00:10:00Z"),
+        ("closed", "ci_passed", "2026-11-14T00:25:00Z"),
+    ]
+
+    # 3b-ii. Metadata changes across polls: Poll 1 sees id 102 queued with
+    # created_at="00:16:00Z" and started_at=None; Poll 2 (in_progress) and Poll 3
+    # (completed) omit created_at and only report started_at="00:21:00Z". Saved claim
+    # preserves earliest registration 00:16 across queued -> running -> fail/pass!
+    ext_102_queued_c16 = dict(ext_102_queued_no_created, created_at="2026-11-14T00:16:00Z")
+    evs_c16_p1, recs_c16_p1 = _run_claim_step([ext_101_green, ext_102_queued_c16], sid=1286)
+    assert [(e["status"], e["closed_by"]) for e in evs_c16_p1] == [("open", None)]
+    saved_1286 = json.loads(json.dumps(next(iter(recs_c16_p1.values()))))
+    assert [head_a, "check", 102, 1, "2026-11-14T00:16:00+00:00"] in saved_1286[
+        "observed_queued_checks"
+    ]
+    evs_c16_p2_run, recs_c16_p2 = _run_claim_step(
+        [ext_101_green, ext_102_running], sid=1286, prior={1286: saved_1286}
+    )
+    assert evs_c16_p2_run == []
+    saved_1286_p2 = json.loads(json.dumps(next(iter(recs_c16_p2.values()))))
+    evs_c16_p3_fail, _ = _run_claim_step(
+        [ext_101_green, ext_102_failed], sid=1286, prior={1286: saved_1286_p2}
+    )
+    assert evs_c16_p3_fail == []
+    evs_c16_p3_pass, _ = _run_claim_step(
+        [ext_101_green, ext_102_passed], sid=1286, prior={1286: saved_1286_p2}
+    )
+    assert [(e["status"], e["closed_by"], e["observed_at"]) for e in evs_c16_p3_pass] == [
+        ("closed", "ci_passed", "2026-11-14T00:25:00Z")
+    ]
+
+    # 3c. Known later registration created_at="00:20:15Z" allows 00:20 closure (even if
+    # a later response omits created_at and only reports started_at="00:21:00Z").
+    ext_102_c2015_fail = dict(ext_102_failed, created_at="2026-11-14T00:20:15Z")
+    evs_c2015, _ = _run_claim_step([ext_101_green, ext_102_c2015_fail], sid=1283)
+    assert [(e["status"], e["closed_by"], e["observed_at"]) for e in evs_c2015] == [
+        ("open", None, "2026-11-14T00:10:00Z"),
+        ("closed", "ci_passed", "2026-11-14T00:20:00Z"),
+    ]
+    saved_1287_later = dict(
+        saved_1286,
+        checkin_state_id=1287,
+        observed_queued_checks=[[head_a, "check", 102, 1, "2026-11-14T00:20:15+00:00"]],
+    )
+    evs_c2015_omitted, _ = _run_claim_step(
+        [ext_101_green, ext_102_failed], sid=1287, prior={1287: saved_1287_later}
+    )
+    assert [(e["status"], e["closed_by"], e["observed_at"]) for e in evs_c2015_omitted] == [
+        ("closed", "ci_passed", "2026-11-14T00:20:00Z")
+    ]
+
+    # 3d. Truly later unrelated check (never observed queued, starts 00:35, fails 00:40)
+    # still allows 00:20 closure.
+    ext_103_late = {
+        "id": 103,
+        "name": "LateUnrelated",
+        "app": {"slug": "external-ci"},
+        "head_sha": head_a,
+        "status": "completed",
+        "conclusion": "failure",
+        "started_at": "2026-11-14T00:35:00Z",
+        "completed_at": "2026-11-14T00:40:00Z",
+    }
+    evs_late_unrel, _ = _run_claim_step([ext_101_green, ext_103_late], sid=1284)
+    assert [(e["status"], e["closed_by"], e["observed_at"]) for e in evs_late_unrel] == [
+        ("open", None, "2026-11-14T00:10:00Z"),
+        ("closed", "ci_passed", "2026-11-14T00:20:00Z"),
+    ]
+
+    # 3e. End-to-end observer run_cycle + FingerprintStore persists observed_queued_checks
+    # on an already-open saved claim across Poll 1 (queued) -> Poll 2 (failed).
+    store_q = FingerprintStore(tmp_path / "queued_ext.sqlite3")
+    store_q.put_open_claim(
+        f"{RID}#3259:claim:1285",
+        RID,
+        3259,
+        1285,
+        {
+            "agent_uuid": AGENT,
+            "repo": REPO,
+            "repo_id": RID,
+            "pr": 3259,
+            "checkin_state_id": 1285,
+            "checkin_ts": "2026-11-14T00:05:00Z",
+            "open_ci_ts": "2026-11-14T00:10:00Z",
+            "head_sha": head_a,
+            "excerpt": "All tests pass.",
+            "ci_conclusion": "failure",
+            "source": "actions",
+            "workflow": "Tests",
+            "workflow_id": 501,
+            "run_id": 9951,
+            "attempt": 1,
+            "ci_event": "pull_request",
+            "body_hash": "init",
+            "body_had_claim": False,
+            "body_line_hashes": [],
+            "failing_slots": [["actions", "id:501", "pull_request"]],
+        },
+    )
+    store_q.add(f"{RID}#3259:claim:1285:open", "github.claim_checked")
+
+    class QueuedExtCycleReader(FakeReader):
+        def __init__(self, ext_102):
+            super().__init__(pulls=[pr_a])
+            self._ext_102 = ext_102
+
+        def commit_shas(self, repo, number):
+            return [head_a]
+
+        def workflow_runs(self, repo, branch):
+            return [wf_fail_and_pass[1]]
+
+        def run_attempt(self, repo, run_id, attempt):
+            return wf_fail_and_pass[0]
+
+        def check_runs(self, repo, sha):
+            return [ext_101_green, self._ext_102] if sha == head_a else []
+
+    tl_q = _StaticTimelineReader(
+        {AGENT: [_checkin(1285, "2026-11-14T00:05:00Z", "All tests pass.")]}
+    )
+    posted_q1: list[dict] = []
+    obs.run_cycle(
+        QueuedExtCycleReader(ext_102_queued_no_created),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted_q1.append(e), "written")[1]})(),
+        seen=store_q.has,
+        mark=store_q.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_q,
+        claim_store=store_q,
+    )
+    assert not [e for e in posted_q1 if e["type"] == "github.claim_checked"]
+    restored_q = store_q.open_claims_for_pr(RID, 3259)[1285]
+    assert [head_a, "check", 102, 1, None] in restored_q["observed_queued_checks"]
+
+    posted_q2: list[dict] = []
+    obs.run_cycle(
+        QueuedExtCycleReader(ext_102_failed),
+        [REPO],
+        type("W", (), {"write": lambda self, e: (posted_q2.append(e), "written")[1]})(),
+        seen=store_q.has,
+        mark=store_q.add,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=tl_q,
+        claim_store=store_q,
+    )
+    store_q.close()
+    assert not [e for e in posted_q2 if e["type"] == "github.claim_checked"]

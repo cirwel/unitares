@@ -888,13 +888,13 @@ def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool
 
 
 _CODE_AND_QUOTE_RE = re.compile(
-    r"```.*?```|`[^`\n]+`|\"[^\"\n]+\"|\u201c[^\u201d\n]+\u201d",
-    re.DOTALL,
+    r"```.*?```|^[ \t]*>[^\n]*|`[^`\n]+`|\"[^\"\n]+\"|\u201c[^\u201d\n]+\u201d",
+    re.DOTALL | re.MULTILINE,
 )
 
 
 def _strip_quoted_and_code_examples(text: str) -> str:
-    """Remove Markdown code blocks, inline code spans, and double-quoted examples."""
+    """Remove Markdown code blocks, blockquote lines, inline code spans, and double-quoted examples."""
     return _CODE_AND_QUOTE_RE.sub(" ", text)
 
 
@@ -1062,7 +1062,19 @@ def _branch_mentioned_in_excerpt(ref: str, excerpt: str) -> bool:
     )
 
 
-_JOINT_LIST_SEP_RE = re.compile(r"^(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*|\s*/\s*)+$", re.IGNORECASE)
+def _is_joint_list_separator(sep: str) -> bool:
+    """Whether ``sep`` between two PR refs is a joint-subject list separator."""
+    if not sep:
+        return False
+    stripped = sep.strip()
+    if stripped in (",", "&", "/"):
+        return True
+    lower = stripped.lower()
+    if lower == "and":
+        return sep[0].isspace() and sep[-1].isspace()
+    if lower.startswith(",") and lower[1:].lstrip() == "and":
+        return sep[-1].isspace()
+    return False
 
 
 def _find_repo_pr_matches(text: str) -> list[tuple[int, int, str, int]]:
@@ -1117,7 +1129,7 @@ def _clause_pr_targets(
         if len(all_targets) <= 1 or len(ref_spans) == 1:
             return all_targets, False
         joint = all(
-            _JOINT_LIST_SEP_RE.match(clause[ref_spans[i][1] : ref_spans[i + 1][0]])
+            _is_joint_list_separator(clause[ref_spans[i][1] : ref_spans[i + 1][0]])
             for i in range(len(ref_spans) - 1)
         )
         return (all_targets, False) if joint else (set(), True)
@@ -1497,7 +1509,12 @@ def execution_start_times(
         c_sha = check.get("head_sha")
         if not isinstance(c_sha, str) or c_sha not in shas or check.get("id") is None:
             continue
-        start_dt = parse_iso_utc(check.get("started_at"))
+        candidates = [
+            ts
+            for key in ("created_at", "started_at")
+            if (ts := parse_iso_utc(check.get(key))) is not None
+        ]
+        start_dt = min(candidates) if candidates else None
         if start_dt is not None:
             out[("check", int(check["id"]), 1)] = start_dt
     return out
@@ -2128,6 +2145,73 @@ def claim_checked_events(
                     required_open_slots.append(slot_t)
         if open_slot is not None and open_slot not in required_open_slots:
             required_open_slots.append(open_slot)
+        # Retain original evidence of pending checks observed on eligible heads —
+        # both undated queued checks (``None``) and each check's earliest observed
+        # registration/start timestamp — so later polls (once the check starts or
+        # completes with ``created_at`` omitted and only ``started_at``) neither
+        # forget an undated queued check nor lose an earlier ``created_at``.
+        observed_pending_reg: dict[tuple[str, str, int, int], datetime | None] = {}
+        observed_pending_order: list[tuple[str, str, int, int]] = []
+
+        def _record_observed_pending(
+            q_key: tuple[str, str, int, int], q_reg: datetime | None
+        ) -> None:
+            if q_key not in observed_pending_reg:
+                observed_pending_reg[q_key] = q_reg
+                observed_pending_order.append(q_key)
+                return
+            existing = observed_pending_reg[q_key]
+            if existing is None:
+                return
+            if q_reg is None or q_reg < existing:
+                observed_pending_reg[q_key] = q_reg
+
+        for raw_q in claim.get("observed_queued_checks") or ():
+            if isinstance(raw_q, (list, tuple)) and len(raw_q) in (4, 5):
+                q_key = (str(raw_q[0]), str(raw_q[1]), int(raw_q[2]), int(raw_q[3]))
+                q_dt = parse_iso_utc(raw_q[4]) if len(raw_q) == 5 else None
+                _record_observed_pending(q_key, q_dt)
+        for p_head, p_runs in (pending_runs_by_head or {}).items():
+            if not isinstance(p_head, str) or not p_head:
+                continue
+            if p_head != open_head and not _head_can_close(
+                open_head, p_head, open_head_seen=open_head_seen
+            ):
+                continue
+            for p_run in p_runs:
+                p_slot = p_run.get("slot")
+                p_id = int(p_run.get("id") or 0)
+                p_att = int(p_run.get("attempt") or 1)
+                if not (
+                    isinstance(p_slot, tuple)
+                    and p_slot
+                    and p_slot[0] in ("check", "actions")
+                    and p_id > 0
+                ):
+                    continue
+                p_reg_dt = p_run.get("registered_at")
+                p_start_dt = p_run.get("started_at")
+                if p_att == 1:
+                    cands = [t for t in (p_reg_dt, p_start_dt) if isinstance(t, datetime)]
+                    eff_obs = min(cands) if cands else None
+                else:
+                    eff_obs = p_start_dt if isinstance(p_start_dt, datetime) else None
+                if eff_obs is None or p_slot[0] == "check":
+                    _record_observed_pending((p_head, str(p_slot[0]), p_id, p_att), eff_obs)
+        if observed_pending_order:
+            stored_record["observed_queued_checks"] = [
+                [
+                    k[0],
+                    k[1],
+                    k[2],
+                    k[3],
+                    observed_pending_reg[k].isoformat()
+                    if observed_pending_reg[k] is not None
+                    else None,
+                ]
+                for k in observed_pending_order
+            ]
+
         # Refresh failing slots from the opening wave on ``open_head`` so a sibling
         # workflow that was still running on the first poll and failed later is
         # still required to pass before emitting ``ci_passed``. Defer ``ci_passed``
@@ -2176,9 +2260,15 @@ def claim_checked_events(
                             wave_closure_min_end[req_slot] = open_ts
                     for p_run in open_pending_runs:
                         p_slot = p_run.get("slot")
+                        p_id = int(p_run.get("id") or 0)
                         p_att = int(p_run.get("attempt") or 1)
                         p_reg = p_run.get("registered_at")
                         p_started = p_run.get("started_at")
+                        p_obs_key = (
+                            (open_head, str(p_slot[0]), p_id, p_att)
+                            if isinstance(p_slot, tuple) and p_slot and p_id > 0
+                            else None
+                        )
                         if p_att == 1:
                             p_cands = [
                                 t for t in (p_reg, p_started) if isinstance(t, datetime)
@@ -2190,6 +2280,12 @@ def claim_checked_events(
                                 if isinstance(p_started, datetime)
                                 else (p_reg if isinstance(p_reg, datetime) else None)
                             )
+                        if p_obs_key in observed_pending_reg:
+                            obs_dt = observed_pending_reg[p_obs_key]
+                            if obs_dt is None:
+                                p_start = None
+                            elif p_start is None or obs_dt < p_start:
+                                p_start = obs_dt
                         if p_start is not None and p_start > wave_ceil:
                             continue
                         if (
@@ -2302,18 +2398,30 @@ def claim_checked_events(
                 blocked_by_pending = False
                 for p_run in pending_on_head:
                     p_slot = p_run.get("slot")
+                    p_attempt = int(p_run.get("attempt") or 1)
+                    p_id = int(p_run.get("id") or 0)
+                    p_obs_key = (
+                        (cand_head, str(p_slot[0]), p_id, p_attempt)
+                        if isinstance(p_slot, tuple) and p_slot and p_id > 0
+                        else None
+                    )
                     done = state_by_slot.get(p_slot) if isinstance(p_slot, tuple) else None
                     p_reg = (
                         slot_registered_at.get(p_slot)
                         if isinstance(p_slot, tuple)
                         else None
                     ) or p_run.get("registered_at") or p_run.get("started_at")
+                    if p_obs_key in observed_pending_reg:
+                        obs_dt = observed_pending_reg[p_obs_key]
+                        if obs_dt is None:
+                            p_reg = None
+                        elif p_reg is None or obs_dt < p_reg:
+                            p_reg = obs_dt
                     if done is None:
                         if isinstance(p_reg, datetime) and p_reg > step_ts:
                             continue
                         blocked_by_pending = True
                         break
-                    p_attempt = int(p_run.get("attempt") or 1)
                     if p_attempt == 1:
                         p_cands = [
                             t
@@ -2327,11 +2435,16 @@ def claim_checked_events(
                             if isinstance(p_run.get("started_at"), datetime)
                             else None
                         )
+                    if p_obs_key in observed_pending_reg:
+                        obs_dt = observed_pending_reg[p_obs_key]
+                        if obs_dt is None:
+                            p_eff_start = None
+                        elif p_eff_start is None or obs_dt < p_eff_start:
+                            p_eff_start = obs_dt
                     if isinstance(p_eff_start, datetime) and p_eff_start > step_ts:
                         continue
                     done_attempt = int(done.get("attempt") or 1)
                     done_id = int(done.get("run_id") or done.get("check_run_id") or 0)
-                    p_id = int(p_run.get("id") or 0)
                     if (
                         p_eff_start is None
                         and done_id > 0
@@ -2340,7 +2453,12 @@ def claim_checked_events(
                         and done["_ts"] == step_ts
                     ):
                         continue
-                    if done_id > 0 and p_id > done_id and p_eff_start is None:
+                    if (
+                        done_id > 0
+                        and p_id > done_id
+                        and p_eff_start is None
+                        and not (isinstance(p_slot, tuple) and p_slot and p_slot[0] == "check")
+                    ):
                         continue
                     blocked_by_pending = True
                     break
@@ -2350,7 +2468,20 @@ def claim_checked_events(
                 for later_ci in all_head_ci:
                     if later_ci["_ts"] <= step_ts:
                         continue
+                    later_src = str(later_ci.get("source") or "")
+                    later_id = int(later_ci.get("run_id") or later_ci.get("check_run_id") or 0)
+                    later_att = int(later_ci.get("attempt") or 1)
+                    later_obs_key = (
+                        (cand_head, later_src, later_id, later_att) if later_id > 0 else None
+                    )
                     later_start = _ci_exec_start(later_ci)
+                    if later_obs_key in observed_pending_reg:
+                        obs_dt = observed_pending_reg[later_obs_key]
+                        if obs_dt is None:
+                            blocked_by_in_flight = True
+                            break
+                        if later_start is None or obs_dt < later_start:
+                            later_start = obs_dt
                     if later_start is None or later_start > step_ts:
                         continue
                     blocked_by_in_flight = True

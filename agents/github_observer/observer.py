@@ -1225,7 +1225,11 @@ def run_cycle(
                             and not seen(f"{ckey}:closed")
                             and ckey not in settled_this_pr
                             and not claims_state.has_settled_claim(ckey)
-                            and updated_rec.get("failing_slots") != prior_rec.get("failing_slots")
+                            and (
+                                updated_rec.get("failing_slots") != prior_rec.get("failing_slots")
+                                or updated_rec.get("observed_queued_checks")
+                                != prior_rec.get("observed_queued_checks")
+                            )
                         ):
                             claims_state.put_open_claim(
                                 ckey,
