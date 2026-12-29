@@ -273,6 +273,18 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "with _redir_ctxlib.redirect_stdout(None):\n"
         "    _ = 1 / 0\n"
         "    PATCHED_REDIRECT_BASE_SKIPPED = 0.65\n"
+        "import contextlib as _bases_ctxlib\n"
+        "class _RedirectSuppressor(_bases_ctxlib._RedirectStream):\n"
+        "    __slots__ = ()\n"
+        "    def __exit__(self, *args):\n"
+        "        return True\n"
+        "_bases_ctxlib.redirect_stdout.__bases__ = (_RedirectSuppressor,)\n"
+        "with _bases_ctxlib.redirect_stdout(None):\n"
+        "    _ = 1 / 0\n"
+        "    PATCHED_REDIRECT_BASES_SKIPPED = 0.65\n"
+        "from contextlib import suppress as _multi_suppress\n"
+        "with _multi_suppress(ValueError), int('bad'):\n"
+        "    MULTI_WITH_ENTER_SKIPPED = 0.65\n"
         "from functools import cache as _fn_cache\n"
         "class _SuppressorCM:\n"
         "    def __enter__(self):\n"
@@ -372,6 +384,8 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "CODE_SWAP_CM_SKIPPED",
         "PATCHED_NULLCTX_SKIPPED",
         "PATCHED_REDIRECT_BASE_SKIPPED",
+        "PATCHED_REDIRECT_BASES_SKIPPED",
+        "MULTI_WITH_ENTER_SKIPPED",
         "CACHED_SUPPRESSOR_SKIPPED",
         "YIELD_FROM_CM_SKIPPED",
         "BRANCHED_CM_CLS_SKIPPED",

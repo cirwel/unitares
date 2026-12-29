@@ -221,6 +221,14 @@ _MANIFEST_DECLARED_PY_SYMBOLS: dict[Path, set[str]] = {}
 _POLICY_TABLE_KEYS_CACHE: dict[tuple[Path, str], frozenset[str] | None] = {}
 _ACTIVE_SYMBOL_FILES: set[Path] = set()
 py_cache: dict[Path, set[str]] = {}
+
+
+def _is_cm_dunder_or_stdlib_attr(name: str) -> bool:
+    return (
+        (name.startswith("__") and name.endswith("__"))
+        or name in _CM_DUNDER_ATTRS
+        or any(attr == name for (_, attr) in _STDLIB_MOD_ATTR_AFFECTED_CM_IDS)
+    )
 _CM_DUNDER_ATTRS = frozenset(
     {
         "__exit__",
@@ -1342,10 +1350,10 @@ def _record_cm_dunder_mutation(
     key_name: str | None = None
     if isinstance(attr_or_key, str):
         key_name = attr_or_key
-        hits = key_name in _CM_DUNDER_ATTRS
+        hits = _is_cm_dunder_or_stdlib_attr(key_name)
     elif isinstance(attr_or_key, ast.Constant) and isinstance(attr_or_key.value, str):
         key_name = attr_or_key.value
-        hits = key_name in _CM_DUNDER_ATTRS
+        hits = _is_cm_dunder_or_stdlib_attr(key_name)
     else:
         hits = True
     raw_target_aids = _expr_allocs(target_expr, state, receiver)
@@ -3199,11 +3207,11 @@ def _callable_mutates_params(node: ast.AST) -> bool:
 def _callable_mutates_cm_dunders(node: ast.AST) -> bool:
     for sub in ast.walk(node):
         if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-            if sub.attr in _CM_DUNDER_ATTRS:
+            if _is_cm_dunder_or_stdlib_attr(sub.attr):
                 return True
         if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
             if not (isinstance(sub.slice, ast.Constant) and isinstance(sub.slice.value, str)) or (
-                sub.slice.value in _CM_DUNDER_ATTRS
+                _is_cm_dunder_or_stdlib_attr(sub.slice.value)
             ):
                 return True
         if isinstance(sub, ast.Call):
@@ -3989,16 +3997,9 @@ def _stmt_is_infallible(stmt: ast.stmt) -> bool:
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
         return True
     if (
-        isinstance(stmt, ast.Assign)
+        _CUR_SCOPE_KIND != "class"
+        and isinstance(stmt, ast.Assign)
         and all(isinstance(t, ast.Name) for t in stmt.targets)
-        and _infallible_const_expr(stmt.value)
-    ):
-        return True
-    if (
-        isinstance(stmt, ast.AnnAssign)
-        and isinstance(stmt.target, ast.Name)
-        and isinstance(stmt.annotation, ast.Constant)
-        and stmt.value is not None
         and _infallible_const_expr(stmt.value)
     ):
         return True
@@ -4757,6 +4758,18 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
         )
 
     if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        if len(stmt.items) > 1:
+            inner_with = (
+                ast.With(items=stmt.items[1:], body=stmt.body)
+                if isinstance(stmt, ast.With)
+                else ast.AsyncWith(items=stmt.items[1:], body=stmt.body)
+            )
+            outer_with = (
+                ast.With(items=[stmt.items[0]], body=[inner_with])
+                if isinstance(stmt, ast.With)
+                else ast.AsyncWith(items=[stmt.items[0]], body=[inner_with])
+            )
+            return _exec_stmt(outer_with, state, ctx)
         pre_bind_states: list[State] = []
         item_cm_allocs: list[frozenset[int]] = []
         all_nonsuppressing = isinstance(stmt, ast.With)
