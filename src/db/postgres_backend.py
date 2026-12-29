@@ -70,7 +70,7 @@ COMMAND_TIMEOUT_SECONDS = 30
 # Postgres extensions the server needs. This tuple is the source of truth for
 # "required": init() logs any that are missing, health_check() reports them as
 # degraded, and tests/test_required_stack_docs.py holds the docs to it.
-#   age      - knowledge-graph and graph traversal run Cypher through graph_query (lineage uses core.identities)
+#   age      - still required by REQUIRED_EXTENSIONS / LOAD 'age' until PR #3759 retires it; used via graph_query only when UNITARES_KNOWLEDGE_BACKEND=age (lineage, concepts, and flow now use relational SQL)
 #   vector   - schema.sql creates core.discovery_embeddings (pgvector)
 #   pgcrypto - core.hash_api_key()/verify_api_key() call crypt()
 #   pg_trgm  - created by schema.sql
@@ -727,7 +727,7 @@ class PostgresBackend(
             try:
                 await self._prepare_age_connection(conn)
             except Exception as e:
-                logger.error(f"LOAD 'age' failed; lineage and graph queries will error: {e}")
+                logger.error(f"LOAD 'age' failed; AGE graph queries will error: {e}")
 
     async def _missing_required_extensions(self, conn) -> Optional[list]:
         """Return REQUIRED_EXTENSIONS absent from pg_extension, or None if the
