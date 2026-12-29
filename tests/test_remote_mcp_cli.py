@@ -92,6 +92,18 @@ def test_remote_doctor_unauthenticated_is_partial(wire, monkeypatch, capsys):
     assert sys.stdin.tell() == 0
 
 
+@pytest.mark.parametrize(("pasted", "advertised"), [("/mcp", "/mcp/"), ("/mcp/", "/mcp")])
+def test_doctor_explains_real_metadata_slash_mismatch(wire, monkeypatch, capsys, pasted, advertised):
+    requests, steps = wire
+    pointer = ORIGIN + "/.well-known/oauth-protected-resource" + advertised
+    steps[0] = httpx.Response(401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{pointer}"'})
+    steps[1] = httpx.Response(200, json={"resource": ORIGIN + advertised, "authorization_servers": [ORIGIN]})
+    assert _run(monkeypatch, "doctor", "--remote", ORIGIN + pasted, "--with-token") == 1
+    assert "trailing slash" in capsys.readouterr().out
+    assert [str(r.url) for r in requests] == [ORIGIN + pasted, pointer]
+    assert sys.stdin.tell() == 0
+
+
 @pytest.mark.parametrize("sse", [False, True])
 def test_credential_only_sent_to_exact_endpoint_after_discovery(wire, monkeypatch, capsys, sse):
     requests, steps = wire

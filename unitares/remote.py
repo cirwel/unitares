@@ -186,7 +186,7 @@ def _doctor(url: str, with_token: bool, as_json: bool) -> int:
     stage = "endpoint"
     status = "failed"
     try:
-        match = re.fullmatch(r"https://([^/]+)(/mcp/?)", url)
+        match = re.fullmatch(r"https://([^/]+)/mcp/?", url)
         if not match:
             raise RemoteError("Use the exact HTTPS endpoint on port 443, e.g. https://gov.example.org/mcp.")
         origin = _origin(match[1])
@@ -203,7 +203,9 @@ def _doctor(url: str, with_token: bool, as_json: bool) -> int:
             checks.append(stage)
             stage = "protected resource metadata"
             well_known = origin + "/.well-known/oauth-protected-resource"
-            if pointers[0] not in (well_known, well_known + match[2]):
+            # Both routes reach the same server. Fetch its advertised
+            # metadata before diagnosing an exact resource spelling mismatch.
+            if pointers[0] not in (well_known, well_known + "/mcp", well_known + "/mcp/"):
                 raise RemoteError("Expected the advertised metadata URL on this HTTPS origin.")
             with client.stream("GET", pointers[0]) as response:
                 metadata = _document(response)
