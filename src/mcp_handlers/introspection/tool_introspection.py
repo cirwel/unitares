@@ -5,7 +5,7 @@ Extracted from admin.py for maintainability.
 """
 
 import json
-from typing import Dict, Any, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 from mcp.types import TextContent
 from src.mcp_compat import get_tool_input_schema
 from ..utils import success_response, error_response
