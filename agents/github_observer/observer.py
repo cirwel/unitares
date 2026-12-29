@@ -41,8 +41,10 @@ from agents.github_observer.events import (
     ci_events,
     ci_fingerprint,
     pr_state_events,
+    repo_key as gh_events_repo_key,
     review_events,
     run_belongs_to_pr,
+    tested_merge_head_sha,
     trusted_pr_author,
 )
 from agents.github_observer.outcomes import (
@@ -241,18 +243,46 @@ def collect_pr_events(
     """
     number = int(pr["number"])
     head = pr.get("head") or {}
-    shas = {*reader.commit_shas(repo, number), *filter(None, [head.get("sha")])}
+    pr_commit_list = [str(s) for s in reader.commit_shas(repo, number) if s]
+    merged_tip_sha = pr_commit_list[-1] if pr_commit_list else None
+    timeline = list(reader.timeline(repo, number))
+    merged_changes = [e for e in timeline if e.get("event") == "merged" and e.get("id") is not None]
+    merged_at = (
+        str(merged_changes[-1].get("created_at"))
+        if merged_changes and merged_changes[-1].get("created_at")
+        else pr.get("merged_at")
+    )
+    prefix = f"{gh_events_repo_key(pr)}#{number}"
+    has_unseen_merge = any(not seen(f"{prefix}:state:{e['id']}") for e in merged_changes)
+
+    shas = {*pr_commit_list, *filter(None, [head.get("sha")])}
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
     runs: list[Mapping[str, Any]] = []
     for run in listed:
         if run.get("id") is None or not run_belongs_to_pr(run, pr, shas):
             continue
         runs.append(run)
+        latest_pre_merge_completed = (
+            run.get("status") == "completed"
+            and isinstance(run.get("updated_at"), str)
+            and bool(run["updated_at"])
+            and isinstance(merged_at, str)
+            and bool(merged_at)
+            and run["updated_at"] <= merged_at
+        )
+        need_tip_history_for_merge = (
+            has_unseen_merge
+            and merged_tip_sha is not None
+            and run.get("head_sha") == merged_tip_sha
+            and not latest_pre_merge_completed
+        )
         # The run list carries only each run's latest attempt. An earlier
         # attempt that failed before a re-run passed is the "caught by CI"
-        # fact, so read each one not yet written.
+        # fact, so read each one not yet written — and also re-read earlier
+        # attempts on the merged tip when an unseen merge landed while the
+        # latest attempt was still in-progress or post-merge.
         for earlier in range(1, int(run.get("run_attempt") or 1)):
-            if not seen(ci_fingerprint(pr, run["id"], earlier)):
+            if need_tip_history_for_merge or not seen(ci_fingerprint(pr, run["id"], earlier)):
                 runs.append(reader.run_attempt(repo, int(run["id"]), earlier))
     # A run kept on its association alone ran on a head the PR no longer
     # lists; its commit was this PR's, so its earlier attempts count too.
@@ -264,22 +294,50 @@ def collect_pr_events(
         key = (int(run["id"]), int(run.get("run_attempt") or 1))
         if not seen(ci_fingerprint(pr, *key)):
             failed[key] = reader.failed_jobs(repo, *key)
-    checks = reader.check_runs(repo, str(head["sha"])) if head.get("sha") else []
+    check_target_shas: list[str] = []
+    if head.get("sha"):
+        check_target_shas.append(str(head["sha"]))
+    if pr_commit_list and pr_commit_list[-1] not in check_target_shas:
+        check_target_shas.append(pr_commit_list[-1])
+    checks: list[dict] = []
+    seen_check_keys: set[tuple[Any, Any]] = set()
+    for check_sha in check_target_shas:
+        for chk in reader.check_runs(repo, check_sha):
+            ck = (chk.get("id"), chk.get("conclusion"))
+            if ck not in seen_check_keys:
+                seen_check_keys.add(ck)
+                checks.append(chk)
     reviews, untrusted = review_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
+    # Only the PR's own ordered commit list (never mutable branch refs or
+    # post-merge orphan pushes) qualifies as a tested PR revision.
+    ci = ci_events(
+        repo,
+        pr,
+        runs,
+        checks,
+        agent_uuid,
+        pr_commit_shas=shas,
+        failed_jobs=failed,
+        skipped_checks=skipped_checks,
+    )
+    tested_sha = tested_merge_head_sha(
+        pr,
+        ci,
+        reviews,
+        pr_commit_shas=pr_commit_list,
+        merged_at=merged_at,
+    )
     events = [
-        *pr_state_events(repo, pr, reader.timeline(repo, number), agent_uuid),
-        *ci_events(
+        *pr_state_events(
             repo,
             pr,
-            runs,
-            checks,
+            timeline,
             agent_uuid,
-            pr_commit_shas=shas,
-            failed_jobs=failed,
-            skipped_checks=skipped_checks,
+            tested_head_sha=tested_sha,
         ),
+        *ci,
         *reviews,
     ]
     events.sort(key=lambda e: (str(e.get("observed_at") or ""), e["fingerprint"]))

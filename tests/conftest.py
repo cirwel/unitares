@@ -223,6 +223,10 @@ def _isolate_db_backend(monkeypatch):
     # redacted public node. Returns None on the real path; AsyncMock
     # leak-prevention requires an explicit stub.
     mock_backend.kg_add_discovery.return_value = None
+    mock_backend.kg_get_superseded_by = AsyncMock(return_value={})
+    mock_backend.kg_get_corrected_by = AsyncMock(return_value={})
+    mock_backend.kg_resolve_supersession = AsyncMock(return_value={})
+    mock_backend.kg_resolve_corrections = AsyncMock(return_value={})
     # Audit/tool operations
     mock_backend.append_audit_event.return_value = True
     mock_backend.query_audit_events.return_value = []
@@ -1105,6 +1109,25 @@ async def live_postgres_backend(monkeypatch):
         await conn.execute(CALIBRATION_RESET_SQL)
 
     yield be
+    bg_mod = sys.modules.get("src.background_tasks")
+    if bg_mod is not None:
+        loop = asyncio.get_running_loop()
+        pending = [
+            t
+            for t in list(getattr(bg_mod, "_supervised_tasks", ()))
+            if not t.done() and t.get_loop() is loop
+        ]
+        if pending:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=2.0,
+                )
+            except asyncio.TimeoutError:
+                for t in pending:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
     await be.close()
 
 

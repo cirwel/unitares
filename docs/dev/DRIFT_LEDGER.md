@@ -16,7 +16,7 @@ seams stay visible instead of being rediscovered each incident.
          │  MCP Streamable HTTP (:8767)
          ▼
   ┌──────────────────────┐      asyncpg (ExecutorPool)   ┌─────────────────┐
-  │   MCP server (hub)    │ ───────────────────────────▶ │ PostgreSQL+AGE  │  ← source of truth
+  │   MCP server (hub)    │ ───────────────────────────▶ │   PostgreSQL    │  ← source of truth
   │  dispatch_tool →      │ ◀─────────────────────────── │ (ID, audit, KG, │
   │  middleware → handler │                              │  durable state) │
   └──────────────────────┘                              └─────────────────┘
@@ -39,7 +39,7 @@ per handler.
 | Channel | Between | Carries |
 |---|---|---|
 | MCP Streamable HTTP (`:8767`) | clients ↔ hub | tool calls / results |
-| asyncpg via `ExecutorPool` | hub ↔ PostgreSQL+AGE | identity, audit trail, KG |
+| asyncpg via `ExecutorPool` | hub ↔ PostgreSQL | identity, audit trail, KG |
 | Redis continuity | hub ↔ runtime store | primary live client→agent/session bindings, metadata TTL; degraded local-only fallback is demo-only |
 | WebSocket `/ws/eisv` | hub → Sentinel | real-time EISV event stream |
 | REST `/v1/tools/call` | agents → hub | check-ins, KG writes |
