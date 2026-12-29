@@ -74,6 +74,10 @@ def test_build_separates_product_landing_from_glossary(tmp_path):
     assert (tmp_path / "drift-audit.html").is_file()
     assert (tmp_path / "favicon.svg").is_file()
     assert 'rel="icon" href="favicon.svg"' in landing
+    assert '<link rel="canonical" href="https://cirwel.github.io/unitares/">' in landing
+    assert '<meta property="og:url" content="https://cirwel.github.io/unitares/">' in landing
+    assert '<link rel="canonical" href="https://cirwel.github.io/unitares/glossary.html">' in glossary
+    assert '<meta property="og:url" content="https://cirwel.github.io/unitares/glossary.html">' in glossary
     assert "docs/public-site/index.md" in landing
 
 
@@ -447,6 +451,13 @@ def test_build_writes_normalized_cname(tmp_path):
     assert (tmp_path / "CNAME").read_text(encoding="utf-8") == (
         "docs.example.org\n"
     )
+    for filename, url in (
+        ("index.html", "https://docs.example.org/"),
+        ("glossary.html", "https://docs.example.org/glossary.html"),
+    ):
+        content = (tmp_path / filename).read_text(encoding="utf-8")
+        assert f'<link rel="canonical" href="{url}">' in content
+        assert f'<meta property="og:url" content="{url}">' in content
 
 
 def test_build_rewrites_relative_markdown_links_to_github_blobs(tmp_path):
