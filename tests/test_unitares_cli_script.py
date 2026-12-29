@@ -4057,6 +4057,81 @@ _migrate_legacy_redis_state
     assert "redis://redis:6379/0" not in sentinel_runs[0]
 
 
+def test_zero_row_keep_attached_migration_still_fences_rollback_on_up_failure(tmp_path):
+    """Round-35 Codex [P1]: when keep_attached=1 and Phase-1 migration copies
+    0 rows (so LEGACY_REDIS_KEYS_FILE is empty, while LEGACY_REDIS_PENDING_CUTOVER=1),
+    _build_and_start_updated_stack() MUST still build first, trip
+    _mark_legacy_redis_cutover_started BEFORE 'compose up', and refuse
+    automatic rollback if 'compose up --wait' fails."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_zero_row_fence"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_zero_fence\n")
+    log = tmp_path / "zero_fence.log"
+
+    attached_cfg = json.dumps(
+        {
+            "services": {
+                "governance-mcp": {
+                    "environment": {
+                        "REDIS_URL": "redis://redis:6379/0",
+                        "REDIS_ENABLED": "",
+                        "REDIS_SENTINEL_HOSTS": "",
+                        "UNITARES_SESSION_MIRROR_APPLY": "",
+                    }
+                }
+            }
+        },
+        separators=(",", ":"),
+    )
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_PREFER_REDIS_MIGRATION UNITARES_PREFER_POSTGRES_MIGRATION
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{attached_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        "build governance-mcp") return 0 ;;
+        "build") return 0 ;;
+        "up -d --no-build --wait") return 1 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":0,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "AFTER_P1_KEYS_FILE=[$LEGACY_REDIS_KEYS_FILE] PENDING=$LEGACY_REDIS_PENDING_CUTOVER KEEP=$LEGACY_REDIS_KEEP_ATTACHED"
+if ! _build_and_start_updated_stack; then
+    echo "AFTER_UP_FAIL_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    if [ "${{LEGACY_REDIS_ROLLBACK_BLOCKED:-0}}" = "1" ]; then
+        _refuse_legacy_redis_rollback "v5.3.0" || true
+    else
+        _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+    fi
+fi
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "AFTER_P1_KEYS_FILE=[] PENDING=1 KEEP=1" in out.stdout
+    assert "AFTER_UP_FAIL_BLOCKED=1" in out.stdout
+    assert "REFUSING automatic code rollback" in out.stderr
+    calls = log.read_text(encoding="utf-8")
+    assert "\nbuild\n" in f"\n{calls}"
+    assert "up -d --no-build --wait" in calls
+    assert "stop governance-mcp lease-plane" in calls
+    assert "GIT_CALLED" not in calls
+
+
 def test_migrate_quiesced_runs_migrations_before_image_swap_and_blocks_while_age_installed(tmp_path):
     """On an already-running postgres-age container, _migrate_quiesced runs
     backup + migrations BEFORE swapping the image, then fails closed if 'age'

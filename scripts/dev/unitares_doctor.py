@@ -486,18 +486,95 @@ def _probe_unconfigured_local_redis_legacy_keys(
     return found
 
 
-def check_redis_continuity(redis_url: str = "") -> CheckResult:
+def _redis_env_file_candidates(repo_root: Path | None = None) -> list[Path]:
+    """Return canonical native.env and project .env paths that may configure Redis."""
+    candidates: list[Path] = []
+    override = os.environ.get("UNITARES_NATIVE_ENV", "").strip()
+    if override:
+        candidates.append(Path(override))
+    candidates.extend([
+        Path.home() / ".config" / "unitares" / "native.env",
+        Path("/opt/homebrew/etc/unitares/native.env"),
+        Path("/usr/local/etc/unitares/native.env"),
+    ])
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent.parent
+    candidates.append(root / ".env")
+    # Deduplicate preserving order.
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        if p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    return deduped
+
+
+def _parse_env_file_redis_state(path: Path) -> str | None:
+    """Inspect a single env file for Redis configuration.
+
+    Returns:
+      - ``"disabled"`` if ``REDIS_ENABLED`` is explicitly off (0/false/no/off)
+      - ``"configured"`` if ``REDIS_ENABLED`` is on, or ``REDIS_URL`` /
+        ``REDIS_SENTINEL_HOSTS`` is non-empty
+      - ``None`` if the file does not exist, cannot be read, or does not configure Redis
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    env: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if key not in ("REDIS_ENABLED", "REDIS_URL", "REDIS_SENTINEL_HOSTS"):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif "#" in val:
+            # Strip unquoted inline comments (matching docker compose / shell env files).
+            for idx, ch in enumerate(val):
+                if ch == "#" and (idx == 0 or val[idx - 1].isspace()):
+                    val = val[:idx].rstrip()
+                    break
+        env[key] = val.strip()
+    raw_enabled = env.get("REDIS_ENABLED", "").lower()
+    if raw_enabled:
+        return "disabled" if raw_enabled in ("0", "false", "no", "off") else "configured"
+    if env.get("REDIS_URL") or env.get("REDIS_SENTINEL_HOSTS"):
+        return "configured"
+    return None
+
+
+def _configured_redis_env_file(repo_root: Path | None = None) -> tuple[Path, str] | None:
+    """Return ``(path, state)`` for the first canonical env file configuring or disabling Redis."""
+    for candidate in _redis_env_file_candidates(repo_root):
+        state = _parse_env_file_redis_state(candidate)
+        if state is not None:
+            return candidate, state
+    return None
+
+
+def check_redis_continuity(redis_url: str = "", *, repo_root: Path | None = None) -> CheckResult:
     """Report optional Redis cache status when configured.
 
     PostgreSQL is the primary durable store for identities, session bindings,
     onboard pins, identity anchors, OAuth state, and provider cooldowns. When
     Redis is explicitly disabled (REDIS_ENABLED=0/false/no/off), report PASS
-    without probing. When Redis is completely unconfigured (REDIS_URL,
-    REDIS_SENTINEL_HOSTS, and REDIS_ENABLED all unset), perform a fast bounded
-    probe of 127.0.0.1:6379 to alert bare-metal source upgraders if a populated
-    local Redis still holds legacy UNITARES keys; otherwise report PASS. When
-    Redis IS explicitly configured (via REDIS_URL, REDIS_SENTINEL_HOSTS, or
-    REDIS_ENABLED), probe reachability.
+    without probing. When Redis is completely unconfigured in the current shell,
+    check canonical ``native.env`` / ``.env`` files first so installs that
+    already configure Redis in an unloaded env file do not get a false
+    migration warning; otherwise perform a fast bounded probe of 127.0.0.1:6379
+    to alert bare-metal source upgraders if a populated local Redis still holds
+    legacy UNITARES keys. When Redis IS explicitly configured (via REDIS_URL,
+    REDIS_SENTINEL_HOSTS, or REDIS_ENABLED), probe reachability.
     """
     name, mode = "redis_continuity", "local"
     raw_enabled = os.environ.get("REDIS_ENABLED", "").strip().lower()
@@ -515,6 +592,22 @@ def check_redis_continuity(redis_url: str = "") -> CheckResult:
         )
 
     if not effective_url and not sentinel_hosts and not explicitly_enabled:
+        env_file_hit = _configured_redis_env_file(repo_root)
+        if env_file_hit is not None:
+            env_path, env_state = env_file_hit
+            if env_state == "disabled":
+                return CheckResult(
+                    name,
+                    mode,
+                    Status.PASS,
+                    f"Redis explicitly disabled in {env_path} (optional; PostgreSQL holds durable runtime state)",
+                )
+            return CheckResult(
+                name,
+                mode,
+                Status.PASS,
+                f"Redis configured in {env_path} (not set in current shell); load that env file to probe live continuity",
+            )
         legacy_patterns = _probe_unconfigured_local_redis_legacy_keys()
         if legacy_patterns:
             matched = ", ".join(legacy_patterns)
@@ -4604,7 +4697,7 @@ def build_checks(
     return [
         Check("python_version", "local", check_python_version),
         Check("postgres_running", "local", lambda: check_postgres_running(db_url)),
-        Check("redis_continuity", "local", lambda: check_redis_continuity(redis_url)),
+        Check("redis_continuity", "local", lambda: check_redis_continuity(redis_url, repo_root=repo_root)),
         Check("governance_database", "local", lambda: check_governance_database(db_url)),
         Check("pg_extensions", "local", lambda: check_pg_extensions(db_url)),
         Check("schema_migrations", "local", lambda: check_schema_migrations(db_url, repo_root)),

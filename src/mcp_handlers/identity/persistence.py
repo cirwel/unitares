@@ -763,9 +763,36 @@ async def _session_cache_blocks_overwrite(session_cache, session_slot: str, agen
     """Return True iff the SessionCache view of the session slot binds a different
     agent_uuid. Used by the S21-a guard for the bare-bind path (raw Redis
     unavailable, falling back through session_cache.bind).
+
+    When PostgreSQL is primary (``session_mirror_apply_enabled()``), passes
+    ``raise_on_pg_error=True`` when supported so a PostgreSQL lookup failure
+    honors ``UNITARES_NX_FAIL_CLOSED`` instead of treating the error as an empty slot.
     """
+    pg_is_primary = False
     try:
-        existing = await session_cache.get(session_slot)
+        from config.governance_config import session_mirror_apply_enabled
+        pg_is_primary = bool(session_mirror_apply_enabled())
+    except Exception:
+        pg_is_primary = False
+
+    try:
+        get_fn = session_cache.get
+        if pg_is_primary:
+            try:
+                params = inspect.signature(get_fn).parameters
+                supports_raise = (
+                    "raise_on_pg_error" in params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                )
+            except (TypeError, ValueError):
+                supports_raise = False
+            existing = (
+                await get_fn(session_slot, raise_on_pg_error=True)
+                if supports_raise
+                else await get_fn(session_slot)
+            )
+        else:
+            existing = await get_fn(session_slot)
         if isinstance(existing, dict):
             existing_id = existing.get("agent_id")
             if existing_id and existing_id != agent_uuid:
@@ -775,7 +802,16 @@ async def _session_cache_blocks_overwrite(session_cache, session_slot: str, agen
                 )
                 return True
     except Exception as e:
-        logger.debug(f"S21-a session_cache guard read failed: {e}")
+        if pg_is_primary:
+            fail_closed = _nx_fail_closed_enabled()
+            logger.warning(
+                "[S21A_SESSION_CACHE_GUARD_READ_FAILED] session_cache guard read failed; "
+                "fail_closed=%s error=%s",
+                fail_closed,
+                type(e).__name__,
+            )
+            return fail_closed
+        logger.debug(f"S21-a session_cache guard read failed: {type(e).__name__}")
     return False
 
 # =============================================================================

@@ -113,6 +113,7 @@ def test_redis_continuity_passes_when_unconfigured(doctor, monkeypatch):
     monkeypatch.delenv("REDIS_ENABLED", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)
     monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+    monkeypatch.setattr(doctor, "_redis_env_file_candidates", lambda repo_root=None: [])
     monkeypatch.setattr(doctor, "_probe_unconfigured_local_redis_legacy_keys", lambda: [])
     result = doctor.check_redis_continuity("")
     assert result.status == doctor.Status.PASS
@@ -129,6 +130,7 @@ def test_redis_continuity_warns_when_unconfigured_local_redis_holds_legacy_keys(
     monkeypatch.delenv("REDIS_ENABLED", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)
     monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+    monkeypatch.setattr(doctor, "_redis_env_file_candidates", lambda repo_root=None: [])
 
     probe_calls: list[tuple] = []
 
@@ -182,6 +184,51 @@ def test_redis_continuity_warns_when_unconfigured_local_redis_holds_legacy_keys(
     closed_res = doctor.check_redis_continuity("")
     assert closed_res.status == doctor.Status.PASS
     assert "optional" in closed_res.message.lower()
+
+
+def test_redis_continuity_skips_legacy_warning_when_env_file_configures_redis(
+    doctor, monkeypatch, tmp_path
+):
+    """Round-35 Claude [P3] #2: when native.env (or project .env) configures
+    Redis (or explicitly disables it), a populated local Redis must NOT emit
+    a false '--delete-migrated' warning when the current shell omits REDIS_URL."""
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+
+    probed = {"called": False}
+
+    def _fail_if_probed():
+        probed["called"] = True
+        return ["session:*"]
+
+    monkeypatch.setattr(doctor, "_probe_unconfigured_local_redis_legacy_keys", _fail_if_probed)
+
+    # 1. native.env configures REDIS_URL -> PASS referencing native.env, no false migration warning.
+    native_env = tmp_path / "native.env"
+    native_env.write_text("REDIS_URL=redis://127.0.0.1:6379/0 # keep redis attached\n")
+    monkeypatch.setattr(doctor, "_redis_env_file_candidates", lambda repo_root=None: [native_env])
+    res_native = doctor.check_redis_continuity("")
+    assert res_native.status == doctor.Status.PASS
+    assert str(native_env) in res_native.message
+    assert "--delete-migrated" not in (res_native.message + (res_native.detail or ""))
+    assert probed["called"] is False
+
+    # 2. native.env explicitly sets REDIS_ENABLED=0 -> PASS without probing.
+    native_env.write_text("REDIS_ENABLED=0 # explicitly off\nREDIS_URL=redis://127.0.0.1:6379/0\n")
+    res_disabled = doctor.check_redis_continuity("")
+    assert res_disabled.status == doctor.Status.PASS
+    assert "explicitly disabled" in res_disabled.message.lower()
+    assert probed["called"] is False
+
+    # 3. Project .env configures REDIS_SENTINEL_HOSTS -> PASS referencing .env.
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("export REDIS_SENTINEL_HOSTS=sentinel1:26379\n")
+    monkeypatch.setattr(doctor, "_redis_env_file_candidates", lambda repo_root=None: [dotenv])
+    res_dotenv = doctor.check_redis_continuity("")
+    assert res_dotenv.status == doctor.Status.PASS
+    assert str(dotenv) in res_dotenv.message
+    assert probed["called"] is False
 
 
 def test_redis_continuity_passes_when_explicitly_disabled(doctor, monkeypatch):

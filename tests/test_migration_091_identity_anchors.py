@@ -2829,3 +2829,40 @@ async def test_apply_disabled_rollback_pg_shadow_blocked_never_vetoes_authoritat
     finally:
         _fallback_cache.clear()
         _observed_pg_rows.clear()
+
+
+@pytest.mark.asyncio
+async def test_session_cache_blocks_overwrite_honors_nx_fail_closed_on_pg_error(monkeypatch):
+    """Round-35 Claude [P2]: with APPLY=1 and UNITARES_NX_FAIL_CLOSED=1,
+    _session_cache_blocks_overwrite() MUST pass raise_on_pg_error=True to
+    SessionCache.get() and return True (block overwrite) when PostgreSQL
+    lookup fails, instead of treating the PG error as an empty slot."""
+    from src.cache.session_cache import SessionCache, _fallback_cache, _observed_pg_rows
+    from src.mcp_handlers.identity import persistence
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+
+    au_b = str(uuid.uuid4())
+    sk = f"mcp-nx-fc-{au_b[:12]}"
+    cache = SessionCache()
+
+    fake_db = MagicMock()
+    fake_db.get_session_binding = AsyncMock(side_effect=RuntimeError("pg down"))
+
+    _fallback_cache.clear()
+    _observed_pg_rows.clear()
+    try:
+        with patch("src.db.get_db", return_value=fake_db), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+            # 1. Fail-closed enabled -> PG lookup error MUST block overwrite (True).
+            monkeypatch.setenv("UNITARES_NX_FAIL_CLOSED", "1")
+            assert await persistence._session_cache_blocks_overwrite(cache, sk, au_b) is True
+
+            # 2. Fail-closed explicitly disabled -> PG lookup error allows (False).
+            monkeypatch.setenv("UNITARES_NX_FAIL_CLOSED", "0")
+            assert await persistence._session_cache_blocks_overwrite(cache, sk, au_b) is False
+    finally:
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()

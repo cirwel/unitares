@@ -169,8 +169,8 @@ class TestGet:
         cache_no_redis.bind_in_memory_fallback("sess-pg-wins", "stale-memory-uuid")
         pg_row = {"agent_id": "authoritative-pg-uuid", "bound_at": "2026-12-28T00:00:00+00:00"}
         with patch(
-            "src.cache.session_cache._pg_get_session_binding",
-            AsyncMock(return_value=pg_row),
+            "src.cache.session_cache._pg_get_session_binding_raw",
+            AsyncMock(return_value=(pg_row, True)),
         ):
             result = await cache_no_redis.get("sess-pg-wins")
         assert result == pg_row
@@ -194,8 +194,8 @@ class TestGet:
             "bound_at": "2026-12-28T00:05:00+00:00",
         }
         with patch(
-            "src.cache.session_cache._pg_get_session_binding",
-            AsyncMock(return_value=pg_row),
+            "src.cache.session_cache._pg_get_session_binding_raw",
+            AsyncMock(return_value=(pg_row, True)),
         ):
             result = await cache.get("sess-rebind")
         assert result == pg_row
@@ -203,12 +203,47 @@ class TestGet:
         # Under rollback mode (UNITARES_SESSION_MIRROR_APPLY=0), Redis wins.
         monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
         with patch(
-            "src.cache.session_cache._pg_get_session_binding",
-            AsyncMock(return_value=pg_row),
+            "src.cache.session_cache._pg_get_session_binding_raw",
+            AsyncMock(return_value=(pg_row, True)),
         ) as pg_mock:
             rollback_result = await cache.get("sess-rebind")
         pg_mock.assert_not_awaited()
         assert rollback_result["agent_id"] == "stale-redis-owner-A"
+
+    @pytest.mark.asyncio
+    async def test_get_fails_closed_on_pg_error_never_serving_stale_redis(
+        self, cache, fake_redis, monkeypatch
+    ):
+        """Round-35 Claude [P2]: with APPLY=1 and optional Redis enabled holding
+        stale owner A, a PG read error/timeout MUST fail closed (return None or
+        raise RuntimeError when raise_on_pg_error=True) instead of falling
+        through to stale Redis A, while a confirmed clean PG miss DOES read
+        through to Redis A."""
+        monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+        stale_redis_data = json.dumps({
+            "agent_id": "stale-redis-owner-A",
+            "bound_at": "2026-12-28T00:00:00+00:00",
+            "bind_count": 1,
+        })
+        await fake_redis.set(f"{SESSION_PREFIX}sess-pg-err", stale_redis_data)
+
+        # 1. PG read error -> fail closed (None), NEVER fall through to stale Redis A.
+        with patch(
+            "src.cache.session_cache._pg_get_session_binding_raw",
+            AsyncMock(return_value=(None, False)),
+        ):
+            assert await cache.get("sess-pg-err") is None
+            with pytest.raises(RuntimeError, match="PostgreSQL session binding lookup failed"):
+                await cache.get("sess-pg-err", raise_on_pg_error=True)
+
+        # 2. Confirmed clean PG miss -> rolling-upgrade read-through to Redis A works.
+        with patch(
+            "src.cache.session_cache._pg_get_session_binding_raw",
+            AsyncMock(return_value=(None, True)),
+        ):
+            res = await cache.get("sess-pg-err")
+            assert res is not None
+            assert res["agent_id"] == "stale-redis-owner-A"
 
 
 # ============================================================================
@@ -606,18 +641,13 @@ async def test_get_enforces_shared_deadline_across_rejected_heal_and_reread(monk
     pg_row_a = {"agent_uuid": "agent-A", "agent_id": "agent-A", "bound_at": bound_a}
 
     calls = {"read": 0}
-
-    async def _slow_read(_session_id, timeout=0.75):
-        calls["read"] += 1
-        if calls["read"] == 1:
-            await asyncio.sleep(0.40)
-            return pg_row_a
-        await asyncio.sleep(min(0.30, max(0.0, timeout)))
-        return None, False
-
     reread_timeouts = []
 
     async def _slow_raw_read(_session_id, timeout=0.75):
+        calls["read"] += 1
+        if calls["read"] == 1:
+            await asyncio.sleep(0.40)
+            return pg_row_a, True
         reread_timeouts.append(timeout)
         try:
             await asyncio.wait_for(asyncio.sleep(0.30), timeout=timeout)
@@ -643,8 +673,7 @@ async def test_get_enforces_shared_deadline_across_rejected_heal_and_reread(monk
 
     cache = SessionCache()
     t0 = time.monotonic()
-    with patch("src.cache.session_cache._pg_get_session_binding", side_effect=_slow_read), \
-         patch("src.cache.session_cache._pg_heal_session_binding", side_effect=_slow_rejected_heal), \
+    with patch("src.cache.session_cache._pg_heal_session_binding", side_effect=_slow_rejected_heal), \
          patch("src.cache.session_cache._pg_get_session_binding_raw", side_effect=_slow_raw_read), \
          patch("src.cache.session_cache.get_redis", return_value=None):
         try:

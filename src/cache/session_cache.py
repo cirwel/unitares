@@ -375,8 +375,23 @@ async def _pg_get_session_binding_raw(
             normalized["label"] = row["agent_label"]
         return normalized, True
     except Exception as e:
-        logger.warning(f"[SESSION_HEAL] PostgreSQL binding re-read failed ({type(e).__name__})")
+        logger.warning(f"[SESSION_HEAL] PostgreSQL binding read failed ({type(e).__name__})")
         return None, False
+
+
+def _format_pg_binding_for_cache(binding: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize a PostgreSQL binding row for SessionCache.get() callers."""
+    out = dict(binding)
+    bound_at = out.get("bound_at")
+    if hasattr(bound_at, "isoformat"):
+        out["bound_at"] = bound_at.isoformat()
+    elif bound_at is None:
+        out["bound_at"] = ""
+    if "agent_id" not in out and out.get("agent_uuid"):
+        out["agent_id"] = str(out["agent_uuid"])
+    if out.get("agent_label") and not out.get("label"):
+        out["label"] = out["agent_label"]
+    return out
 
 
 async def _pg_heal_session_binding(
@@ -705,18 +720,29 @@ class SessionCache:
         """Pure in-memory fallback lookup (zero Redis/PG I/O), enforcing TTL."""
         return get_in_memory_fallback(session_id)
 
-    async def get(self, session_id: str) -> Optional[Dict[str, Any]]:
+    async def get(
+        self,
+        session_id: str,
+        *,
+        raise_on_pg_error: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """
         Get session binding.
 
         When PostgreSQL session-binding primary reads are enabled (default ON),
         queries authoritative PostgreSQL first so a stale Redis mirror entry
-        never shadows a live PostgreSQL rebind, falling through to Redis only
-        on a PostgreSQL miss or unavailability (preserving pre-cutover
-        Redis-only keys), then to the TTL-checked in-memory fallback.
+        never shadows a live PostgreSQL rebind. On a PostgreSQL lookup error,
+        timeout, or reconciliation failure, fails closed (never falls through
+        to stale Redis; raises ``RuntimeError`` when ``raise_on_pg_error=True``,
+        else returns ``None``). Only a confirmed clean PostgreSQL miss falls
+        through to optional Redis (preserving pre-cutover Redis-only keys) and
+        then to the TTL-checked in-memory fallback.
 
         Args:
             session_id: Session identifier
+            raise_on_pg_error: When True and PostgreSQL is primary, raise
+                ``RuntimeError`` on PostgreSQL lookup/reconciliation failure so
+                overwrite guards can honor ``UNITARES_NX_FAIL_CLOSED``.
 
         Returns:
             Binding data dict if found, None otherwise.
@@ -743,17 +769,41 @@ class SessionCache:
                 if has_pending_heal
                 else _PG_SESSION_CACHE_GET_TIMEOUT
             )
-            pg_binding = await _pg_get_session_binding(session_id, timeout=read_timeout)
+            pg_binding, pg_ok = await _pg_get_session_binding_raw(
+                session_id, timeout=read_timeout,
+            )
+            if not pg_ok:
+                logger.warning(
+                    "[SESSION_CACHE] PostgreSQL session binding lookup failed — "
+                    "failing closed without stale Redis fallback"
+                )
+                if raise_on_pg_error:
+                    raise RuntimeError("PostgreSQL session binding lookup failed")
+                return None
             if pg_binding is not None:
                 remaining = budget_deadline - loop.time()
                 if remaining <= 0:
+                    logger.warning(
+                        "[SESSION_CACHE] PostgreSQL session binding reconciliation "
+                        "budget exhausted — failing closed without stale Redis fallback"
+                    )
+                    if raise_on_pg_error:
+                        raise RuntimeError("PostgreSQL session binding lookup failed")
                     return None
                 effective, source = await reconcile_pg_binding_with_fallback(
                     session_id, pg_binding, timeout=remaining,
                 )
-                if source in ("pg_lookup_exception", "miss"):
+                if source == "pg_lookup_exception":
+                    logger.warning(
+                        "[SESSION_CACHE] PostgreSQL session binding reconciliation "
+                        "failed — failing closed without stale Redis fallback"
+                    )
+                    if raise_on_pg_error:
+                        raise RuntimeError("PostgreSQL session binding lookup failed")
                     return None
-                return effective
+                if source == "miss" or effective is None:
+                    return None
+                return _format_pg_binding_for_cache(effective)
 
         # Try Redis (primary in rollback mode; rolling-upgrade read-through when PG is primary)
         redis = await get_redis()

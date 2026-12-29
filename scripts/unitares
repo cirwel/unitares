@@ -2904,26 +2904,29 @@ _pg_primary_reconciled_stamp_file() {
 _mark_legacy_redis_cutover_started() {
     # Point-of-no-return fence: called immediately BEFORE 'docker compose up'
     # starts the upgraded stack (AFTER 'docker compose build' has already
-    # succeeded). Once the new governance-mcp container can launch with Redis
-    # disabled, it may accept OAuth revocations/rotations or session writes in
-    # PostgreSQL before '--wait' finishes or fails. From here on, automatic
-    # rollback to the old Redis-backed release (or reverting PG writes) is
-    # forbidden because untouched Redis would resurrect revoked tokens.
+    # succeeded). Once the new governance-mcp container can launch with
+    # PG-primary sessions enabled (even if Phase-1 copied 0 rows because all
+    # rows were already present in PostgreSQL), it may accept OAuth
+    # revocations/rotations or session writes in PostgreSQL before '--wait'
+    # finishes or fails. From here on, automatic rollback to the old
+    # Redis-backed release (or reverting PG writes) is forbidden because
+    # untouched Redis would resurrect revoked tokens.
     # Recovery is strictly forward-only using the durable pending-prune journal
     # on disk.
-    if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" = "1" ] && [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
+    if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" = "1" ] || [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
         LEGACY_REDIS_ROLLBACK_BLOCKED=1
     fi
 }
 
 _build_and_start_updated_stack() {
-    # When Phase-1 legacy Redis migration staged rows into PostgreSQL, run
-    # 'compose build' BEFORE tripping _mark_legacy_redis_cutover_started so
-    # image-build failures (before any upgraded container launches) can cleanly
-    # revert Phase-1 PG copies and roll back to the prior Redis-backed release.
-    # Only after the build succeeds do we trip the point-of-no-return fence and
-    # launch containers with '--no-build --wait'.
-    if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" = "1" ] && [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
+    # When Phase-1 legacy Redis migration ran (whether or not it copied >0
+    # rows or staged keys to prune), run 'compose build' BEFORE tripping
+    # _mark_legacy_redis_cutover_started so image-build failures (before any
+    # upgraded container launches) can cleanly revert Phase-1 PG copies and
+    # roll back to the prior Redis-backed release. Only after the build
+    # succeeds do we trip the point-of-no-return fence and launch containers
+    # with '--no-build --wait'.
+    if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" = "1" ] || [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
         if ! _compose build; then
             return 1
         fi
