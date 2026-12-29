@@ -401,6 +401,14 @@ class KnowledgeGraphPostgres:
                 tag_join = f"INNER JOIN {_DISCOVERIES_TABLE} d ON d.id = de.discovery_id"
 
             if use_array:
+                # Fallback path executed ONLY when pure-NumPy local search
+                # (UNITARES_EMBEDDING_RUNTIME=numpy, the default across all
+                # install surfaces) is disabled (e.g. sentence-transformers)
+                # AND pgvector is absent (embedding column is real[]).
+                # Performs an O(N) brute-force scan in Python; for large
+                # corpora, enable pgvector HNSW or use the default pure-NumPy
+                # local search (KnowledgeGraphLocalSearch) which caches vectors
+                # in memory and refreshes metadata on a throttled interval.
                 import numpy as np
 
                 rows = await conn.fetch(

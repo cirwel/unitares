@@ -376,7 +376,7 @@ async def test_local_search_incremental_refresh_picks_up_cross_process_inserts_a
         async def kg_get_discoveries_by_ids(self, ids):
             return {did: discoveries[did] for did in ids if did in discoveries}
 
-    graph_a = local.KnowledgeGraphLocalSearch()
+    graph_a = local.KnowledgeGraphLocalSearch(refresh_interval_seconds=0.0)
     graph_a._db = _SharedDb()
     await graph_a._read_stored()
     assert graph_a._vector_revisions == {"d1": t0}
@@ -572,3 +572,145 @@ async def test_semantic_search_survives_concurrent_vector_eviction_in_worker(mon
 
     assert isinstance(result, list), f"unexpected error tuple: {result!r}"
     assert [node.summary for node, _ in result] == ["Database pool exhausted"]
+
+
+@pytest.mark.asyncio
+async def test_semantic_search_throttles_vector_refresh_within_ttl_and_refreshes_after(monkeypatch):
+    """semantic_search(force=False) refreshes on cold load, skips metadata
+    scans during burst queries within refresh_interval_seconds, always
+    refreshes on direct _refresh_vectors_from_db(force=True), and refreshes
+    again once the interval elapses."""
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timedelta, timezone
+
+    from src import local_embedding_model
+
+    model = FakeModel()
+    monkeypatch.setattr(local_embedding_model, "_model", model)
+    clock = [100.0]
+    monkeypatch.setattr(local, "_monotonic", lambda: clock[0])
+
+    t0 = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=10)
+    discoveries = {
+        "d1": {
+            "id": "d1",
+            "agent_id": "a",
+            "type": "insight",
+            "summary": "Login cookies vanish",
+            "details": "",
+            "status": "open",
+            "severity": "low",
+            "tags": [],
+            "timestamp": t0.isoformat(),
+        },
+    }
+    embeddings_table = {
+        "d1": {
+            "discovery_id": "d1",
+            "embedding": model.encode("Login cookies vanish\n").tolist(),
+            "model_name": local_embedding_model.VECTOR_LABEL,
+            "updated_at": t0,
+        },
+    }
+    meta_scans = 0
+
+    class _Conn:
+        async def fetch(self, sql, *args):
+            nonlocal meta_scans
+            model_name = args[0]
+            if "SELECT discovery_id, updated_at FROM" in sql:
+                meta_scans += 1
+                return [
+                    {"discovery_id": row["discovery_id"], "updated_at": row["updated_at"]}
+                    for row in embeddings_table.values()
+                    if row["model_name"] == model_name
+                ]
+            if "discovery_id = ANY($2::text[])" in sql:
+                wanted = set(args[1])
+                return [
+                    row
+                    for row in embeddings_table.values()
+                    if row["model_name"] == model_name and row["discovery_id"] in wanted
+                ]
+            return [row for row in embeddings_table.values() if row["model_name"] == model_name]
+
+    class _Db:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+        async def kg_ids_matching(self, **kwargs):
+            return set(discoveries.keys())
+
+        async def kg_get_discoveries_by_ids(self, ids):
+            return {did: discoveries[did] for did in ids if did in discoveries}
+
+    graph = local.KnowledgeGraphLocalSearch(refresh_interval_seconds=5.0)
+    graph._db = _Db()
+    assert graph._last_refresh_monotonic is None
+
+    async def search_summaries(query: str) -> list[str]:
+        res = await graph.semantic_search(
+            query, connectivity_weight=0.0, temporal_decay=False, status_weight=False
+        )
+        return [node.summary for node, _ in res]
+
+    # 1. Cold load always refreshes (even without prior _read_stored()).
+    assert await search_summaries("signed out") == ["Login cookies vanish"]
+    assert meta_scans == 1
+    assert graph._last_refresh_monotonic == 100.0
+
+    # 2. Burst query within < 5.0s skips DB metadata scan.
+    clock[0] = 102.0
+    assert await search_summaries("signed out") == ["Login cookies vanish"]
+    assert meta_scans == 1
+
+    # 3. Direct _refresh_vectors_from_db() (default force=True) refreshes even within TTL.
+    discoveries["d2"] = {
+        "id": "d2",
+        "agent_id": "b",
+        "type": "insight",
+        "summary": "Database pool exhausted",
+        "details": "",
+        "status": "open",
+        "severity": "low",
+        "tags": [],
+        "timestamp": t1.isoformat(),
+    }
+    embeddings_table["d2"] = {
+        "discovery_id": "d2",
+        "embedding": model.encode("Database pool exhausted\n").tolist(),
+        "model_name": local_embedding_model.VECTOR_LABEL,
+        "updated_at": t1,
+    }
+    clock[0] = 103.0
+    await graph._refresh_vectors_from_db()
+    assert meta_scans == 2
+    assert graph._last_refresh_monotonic == 103.0
+    assert await search_summaries("connection refused") == ["Database pool exhausted"]
+    # Still within 5s of t=103.0, so search did not trigger an extra metadata scan.
+    assert meta_scans == 2
+
+    # 4. Once >= 5.0s have elapsed since last refresh (t=103.0 -> 108.0), search refreshes again.
+    discoveries["d3"] = {
+        "id": "d3",
+        "agent_id": "c",
+        "type": "insight",
+        "summary": "Daylight clock skew",
+        "details": "",
+        "status": "open",
+        "severity": "low",
+        "tags": [],
+        "timestamp": t1.isoformat(),
+    }
+    embeddings_table["d3"] = {
+        "discovery_id": "d3",
+        "embedding": model.encode("Daylight clock skew\n").tolist(),
+        "model_name": local_embedding_model.VECTOR_LABEL,
+        "updated_at": t1,
+    }
+    clock[0] = 108.0
+    assert await search_summaries("clock") == ["Daylight clock skew"]
+    assert meta_scans == 3
+    assert graph._last_refresh_monotonic == 108.0

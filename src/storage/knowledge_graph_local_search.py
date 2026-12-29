@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -29,6 +30,8 @@ logger = get_logger(__name__)
 TABLE = "core.discovery_embeddings"
 BACKFILL_BATCH = 16
 RETRY_DELAYS_S = (2, 10, 60, 300)  # The last one repeats.
+_VECTOR_REFRESH_MIN_INTERVAL_SECONDS = 5.0
+_monotonic = time.monotonic
 
 
 def _text(summary: Optional[str], details: Optional[str]) -> str:
@@ -61,13 +64,19 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
     # 256 tokens, so FTS RRF covers exact identifiers and longer technical text.
     fuses_long_queries = True
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        refresh_interval_seconds: float = _VECTOR_REFRESH_MIN_INTERVAL_SECONDS,
+    ) -> None:
         super().__init__()
         self._vectors: Dict[str, np.ndarray] = {}
         self._vector_revisions: Dict[str, Optional[datetime]] = {}
         self._missed: set[str] = set()  # Findings whose last refresh failed.
         self._catching_up = False
         self._column_is_vector: Optional[bool] = None
+        self._refresh_interval_seconds: float = max(0.0, float(refresh_interval_seconds))
+        self._last_refresh_monotonic: Optional[float] = None
 
     async def load(self) -> None:
         await super().load()
@@ -140,7 +149,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                     self._vectors[did] = vec
                     self._vector_revisions[did] = _row_updated_at(row)
 
-    async def _refresh_vectors_from_db(self) -> None:
+    async def _refresh_vectors_from_db(self, *, force: bool = True) -> None:
         """Diff per-ID ``(discovery_id, updated_at)`` metadata and fetch changed vectors.
 
         Step 1 reads only lightweight ``(discovery_id, updated_at)`` pairs (zero
@@ -149,7 +158,21 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         to out-of-order embedding completion across processes). Step 2 fetches
         embeddings only for those stale/missing IDs. Strictly non-fatal: any DB
         error falls back to cached ``self._vectors``.
+
+        When called from ``semantic_search`` with ``force=False``, skips the
+        metadata query if a refresh succeeded within
+        ``self._refresh_interval_seconds`` (default 5s) so burst queries do not
+        repeatedly scan ``core.discovery_embeddings``. Cold loads
+        (``_last_refresh_monotonic is None``) and direct ``force=True`` calls
+        always refresh.
         """
+        if (
+            not force
+            and self._last_refresh_monotonic is not None
+            and self._refresh_interval_seconds > 0.0
+            and (_monotonic() - self._last_refresh_monotonic) < self._refresh_interval_seconds
+        ):
+            return
         try:
             db = await self._get_db()
             async with db.acquire() as conn:
@@ -171,6 +194,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                     self._vectors.pop(did, None)
                     self._vector_revisions.pop(did, None)
                 if not stale_ids:
+                    self._last_refresh_monotonic = _monotonic()
                     return
                 vec_rows = await conn.fetch(
                     f"""
@@ -188,6 +212,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
                     did = row["discovery_id"]
                     self._vectors[did] = vec
                     self._vector_revisions[did] = _row_updated_at(row)
+            self._last_refresh_monotonic = _monotonic()
         except Exception as exc:  # noqa: BLE001 - search falls back to cached vectors
             logger.debug("Incremental vector refresh failed; using cached vectors: %s", exc)
 
@@ -301,7 +326,7 @@ class KnowledgeGraphLocalSearch(KnowledgeGraphPostgres):
         )
         if not allowed:
             return []
-        await self._refresh_vectors_from_db()
+        await self._refresh_vectors_from_db(force=False)
         snapshot = [
             (found, vec)
             for found, vec in list(self._vectors.items())
