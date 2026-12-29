@@ -3901,3 +3901,37 @@ def test_unlisted_capability_pr_is_not_armed_without_passing_review(tmp_path: Pa
     else:
         assert calls == []
 
+
+def test_unlisted_pr_reclassified_to_capability_mid_tick_is_not_armed(tmp_path: Path) -> None:
+    # Snapshot shows `Classification: fix` with a passing review (single-family
+    # on a fix PR), while the live pre-arm read shows `Classification: capability`.
+    pr = _pr(1, head="aaa", body="Fixes bug.\n\nClassification: fix\n", review="SUCCESS")
+    (tmp_path / "gh").mkdir()
+    (tmp_path / "gh" / "prs_live.json").write_text(
+        json.dumps([{**pr, "body": "Adds a tool.\n\nClassification: capability\n"}])
+    )
+    calls, out = _run(tmp_path, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls if "--auto" in c]
+    assert "#1 became classified as capability since this tick began" in out
+
+
+def test_capability_pr_body_edit_mid_tick_defers_arming_while_unchanged_arms(tmp_path: Path) -> None:
+    cap_body = "Adds a tool.\n\nClassification: capability\n"
+    pr = _pr(1, head="aaa", body=cap_body, review="SUCCESS")
+
+    # Body edit on a capability PR retriggers review-gate; defer arming.
+    d1 = tmp_path / "edited"
+    (d1 / "gh").mkdir(parents=True)
+    (d1 / "gh" / "prs_live.json").write_text(
+        json.dumps([{**pr, "body": cap_body + "\nEdited mid-tick.\n"}])
+    )
+    calls, out = _run(d1, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls if "--auto" in c]
+    assert "#1 body changed on a capability PR since this tick began" in out
+
+    # Unchanged capability PR with passing review arms normally.
+    d2 = tmp_path / "unchanged"
+    d2.mkdir()
+    calls_ok, _ = _run(d2, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert any("--auto" in c for c in calls_ok)
+

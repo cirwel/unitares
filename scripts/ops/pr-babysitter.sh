@@ -1039,6 +1039,10 @@ still_approved() {  # <pr> <head>
 # <pr-json> -> space-separated "<check>=<state>" for each required check that
 # is not SUCCESS; empty when all passed. MISSING and PENDING are normal for
 # about a minute after a base update, while the review gate re-evaluates.
+has_capability_classification() {
+  jq -e '((.body // "") | test("\\b(?:classification|class)(?:\\*{1,2}|_{1,2})?\\s*:\\s*[*_` ]*capability\\b"; "i"))' <<<"$1" >/dev/null 2>&1
+}
+
 unmet_required_checks() {
   local check state unmet="" checks="$REQUIRED_CHECKS" auth="" cap_req=""
   # Review is advisory, except on an auth/second-family path (auth_path below)
@@ -1051,7 +1055,7 @@ unmet_required_checks() {
         checks+=" review"
       else
         auth=""
-        if jq -e '((.body // "") | test("\\b(?:classification|class)(?:\\*{1,2}|_{1,2})?\\s*:\\s*[*_` ]*capability\\b"; "i"))' <<<"$1" >/dev/null 2>&1; then
+        if has_capability_classification "$1"; then
           cap_req="1"
           checks+=" review"
         fi
@@ -2787,9 +2791,28 @@ while read -r labelled_at n head last_act; do
     exit 0
   fi
   # A hold put on since the tick began counts as one that was there.
-  if held_by=$(held "$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$live")"); then
+  live_pr=$(jq -c --argjson n "$n" '.[] | select(.number == $n)' <<<"$live")
+  if [ -z "$live_pr" ]; then
+    log "#$n is no longer open on $BASE; not armed"
+    continue
+  fi
+  if held_by=$(held "$live_pr"); then
     log "#$n was labelled $held_by since this tick began; not armed"
     continue
+  fi
+  # Recheck capability classification on the live body: a PR edited from fix to
+  # capability (or any body edit on a capability PR, which re-runs review-gate)
+  # invalidates the snapshot's review check; defer to the next tick so a fresh
+  # snapshot re-evaluates classification and two-family review coverage.
+  if has_capability_classification "$live_pr"; then
+    if ! has_capability_classification "$pr"; then
+      log "#$n became classified as capability since this tick began; deferring arming until fresh review check"
+      continue
+    fi
+    if [ "$(jq -r '.body // ""' <<<"$live_pr")" != "$(jq -r '.body // ""' <<<"$pr")" ]; then
+      log "#$n body changed on a capability PR since this tick began; deferring arming until fresh review check"
+      continue
+    fi
   fi
   # So does a veto: a delegated PR whose approval came off since the snapshot
   # could otherwise merge before the next tick disarms it.
