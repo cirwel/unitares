@@ -6625,3 +6625,170 @@ def test_unrelated_body_typo_edit_and_pending_sibling_attempt2_do_not_falsely_cl
         checked_head_shas={head_a},
     )
     assert evs_queued == []
+
+
+def test_same_name_different_workflow_ids_and_stale_external_check_block_closure(pr_open):
+    """Codex P1 & P2:
+    1. Two distinct Actions workflows sharing display name 'CI' on 'pull_request'
+       must stay in separate closure slots keyed by workflow_id.
+    2. A completed external check with conclusion 'stale' must block ci_passed closure."""
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+    pr1 = dict(pr_open, number=3259, head={"sha": head_a, "ref": "feat/wf-id-stale"})
+
+    class TwoWorkflowSameNameReader(FakeReader):
+        def __init__(self, *, include_stale_check: bool = False, pass_wf_101: bool = False):
+            super().__init__(pulls=[pr1])
+            self._include_stale = include_stale_check
+            self._pass_wf_101 = pass_wf_101
+
+        def timeline(self, repo, number):
+            return []
+
+        def commit_shas(self, repo, number):
+            return [head_a]
+
+        def workflow_runs(self, repo, branch):
+            base_run = next(r for r in super().workflow_runs(repo, branch) if r["name"] == "Tests")
+            runs_out = [
+                dict(
+                    base_run,
+                    id=9501,
+                    workflow_id=101,
+                    name="CI",
+                    event="pull_request",
+                    head_sha=head_a,
+                    head_branch="feat/wf-id-stale",
+                    status="completed",
+                    conclusion="success" if self._pass_wf_101 else "failure",
+                    run_attempt=2 if self._pass_wf_101 else 1,
+                    created_at="2026-11-14T00:06:00Z",
+                    run_started_at="2026-11-14T00:18:00Z" if self._pass_wf_101 else "2026-11-14T00:07:00Z",
+                    updated_at="2026-11-14T00:25:00Z" if self._pass_wf_101 else "2026-11-14T00:10:00Z",
+                    pull_requests=[{"number": 3259}],
+                ),
+                dict(
+                    base_run,
+                    id=9502,
+                    workflow_id=202,
+                    name="CI",
+                    event="pull_request",
+                    head_sha=head_a,
+                    head_branch="feat/wf-id-stale",
+                    status="completed",
+                    conclusion="success",
+                    run_attempt=1,
+                    created_at="2026-11-14T00:06:00Z",
+                    run_started_at="2026-11-14T00:07:00Z",
+                    updated_at="2026-11-14T00:20:00Z",
+                    pull_requests=[{"number": 3259}],
+                ),
+            ]
+            return runs_out
+
+        def run_attempt(self, repo, run_id, attempt):
+            assert (run_id, attempt) == (9501, 1)
+            base_run = next(r for r in super().workflow_runs(repo, "feat/wf-id-stale") if r["name"] == "Tests")
+            return dict(
+                base_run,
+                id=9501,
+                workflow_id=101,
+                name="CI",
+                event="pull_request",
+                head_sha=head_a,
+                head_branch="feat/wf-id-stale",
+                status="completed",
+                conclusion="failure",
+                run_attempt=1,
+                created_at="2026-11-14T00:06:00Z",
+                run_started_at="2026-11-14T00:07:00Z",
+                updated_at="2026-11-14T00:10:00Z",
+                pull_requests=[{"number": 3259}],
+            )
+
+        def check_runs(self, repo, sha):
+            if not self._include_stale:
+                return []
+            return [
+                {
+                    "id": 9601,
+                    "name": "External-Lint",
+                    "app": {"slug": "external-ci"},
+                    "head_sha": head_a,
+                    "status": "completed",
+                    "conclusion": "stale",
+                    "started_at": "2026-11-14T00:06:00Z",
+                    "completed_at": "2026-11-14T00:12:00Z",
+                }
+            ]
+
+    # 1. P1: workflow 101 fails at 00:10 while distinct workflow 202 (also named "CI")
+    # passes at 00:20 -> claim MUST stay open!
+    out_same_name = io.StringIO()
+    obs.run_cycle(
+        TwoWorkflowSameNameReader(include_stale_check=False, pass_wf_101=False),
+        [REPO],
+        obs.DryRunWriter(out_same_name),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1250, "2026-11-14T00:05:00Z", "All tests pass.")]}
+        ),
+    )
+    claims_1 = [
+        json.loads(line)
+        for line in out_same_name.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims_1] == [
+        (1250, "open", None),
+    ]
+
+    # 2. P2: workflow 101 now passes at 00:25 too, but an external check concluded "stale"
+    # at 00:12 -> claim MUST stay open!
+    out_stale = io.StringIO()
+    obs.run_cycle(
+        TwoWorkflowSameNameReader(include_stale_check=True, pass_wf_101=True),
+        [REPO],
+        obs.DryRunWriter(out_stale),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1251, "2026-11-14T00:05:00Z", "All tests pass.")]}
+        ),
+    )
+    claims_2 = [
+        json.loads(line)
+        for line in out_stale.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims_2] == [
+        (1251, "open", None),
+    ]
+
+    # 3. Without the stale check and with BOTH workflow 101 and workflow 202 passing, closes cleanly.
+    out_ok = io.StringIO()
+    obs.run_cycle(
+        TwoWorkflowSameNameReader(include_stale_check=False, pass_wf_101=True),
+        [REPO],
+        obs.DryRunWriter(out_ok),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1252, "2026-11-14T00:05:00Z", "All tests pass.")]}
+        ),
+    )
+    claims_3 = [
+        json.loads(line)
+        for line in out_ok.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims_3] == [
+        (1252, "open", None),
+        (1252, "closed", "ci_passed"),
+    ]

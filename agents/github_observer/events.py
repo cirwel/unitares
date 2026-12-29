@@ -1308,6 +1308,27 @@ def checkin_applies_to_pr(
     return active == [(repo_lower, pr_number)]
 
 
+def _actions_slot(
+    name: Any,
+    event: Any,
+    workflow_id: Any = None,
+) -> tuple[str, str, str]:
+    """Logical Actions CI slot keyed by ``workflow_id`` when available."""
+    wf_name = str(name or "")
+    ev_name = str(event or "")
+    if workflow_id is not None and str(workflow_id).strip():
+        return ("actions", f"id:{workflow_id}:{wf_name}", ev_name)
+    return ("actions", wf_name, ev_name)
+
+
+def _actions_slot_display_name(slot_wf: str) -> str:
+    if slot_wf.startswith("id:"):
+        parts = slot_wf.split(":", 2)
+        if len(parts) == 3:
+            return parts[2]
+    return slot_wf
+
+
 def pending_ci_runs_by_head(
     pr: Mapping[str, Any],
     workflow_runs: Iterable[Mapping[str, Any]],
@@ -1333,7 +1354,7 @@ def pending_ci_runs_by_head(
             attempt = int(run.get("run_attempt") or 1)
             by_head.setdefault(r_sha, []).append(
                 {
-                    "slot": ("actions", str(run.get("name") or ""), str(run.get("event") or "")),
+                    "slot": _actions_slot(run.get("name"), run.get("event"), run.get("workflow_id")),
                     "registered_at": parse_iso_utc(
                         run.get("created_at") or run.get("run_started_at")
                     ),
@@ -1497,7 +1518,7 @@ def slot_start_times_by_head(
         r_sha = run.get("head_sha")
         if not isinstance(r_sha, str) or not r_sha:
             continue
-        slot = ("actions", str(run.get("name") or ""), str(run.get("event") or ""))
+        slot = _actions_slot(run.get("name"), run.get("event"), run.get("workflow_id"))
         for key in ("created_at", "run_started_at"):
             ts = parse_iso_utc(run.get(key))
             if ts is not None:
@@ -1538,11 +1559,13 @@ def _opening_slot(ci: Mapping[str, Any]) -> tuple[str, Any]:
 def _closure_slot(
     ci: Mapping[str, Any],
     run_events_by_id: Mapping[int, str] | None = None,
+    run_workflow_ids_by_id: Mapping[int, int] | None = None,
 ) -> tuple[str, str, str]:
     """Logical CI check slot across re-runs and newer heads.
 
-    Actions runs supersede within ``(workflow, event)`` (keeping ``push`` and
-    ``pull_request`` siblings distinct while allowing a concurrency replacement
+    Actions runs supersede within ``(workflow_id, workflow, event)`` (keeping
+    distinct workflow files with the same display name and ``push`` vs
+    ``pull_request`` siblings separate while allowing a concurrency replacement
     or ``/rerun`` to supersede an earlier failed/cancelled run). External check
     runs supersede within ``(app, workflow)``, including re-runs under a new
     ``check_run_id`` returned by ``filter=all``.
@@ -1552,13 +1575,16 @@ def _closure_slot(
         ev_name = str(ci.get("ci_event") or "")
         if not ev_name and run_events_by_id and ci.get("run_id") is not None:
             ev_name = str(run_events_by_id.get(int(ci["run_id"])) or "")
-        return ("actions", str(ci.get("workflow") or ""), ev_name)
+        wf_id = ci.get("workflow_id")
+        if wf_id is None and run_workflow_ids_by_id and ci.get("run_id") is not None:
+            wf_id = run_workflow_ids_by_id.get(int(ci["run_id"]))
+        return _actions_slot(ci.get("workflow"), ev_name, wf_id)
     if source == "check":
         return ("check", str(ci.get("app") or ""), str(ci.get("workflow") or ""))
     return (source, str(ci.get("workflow") or ci.get("app") or ""), "")
 
 
-_NON_VERDICT_CLOSURE_CONCLUSIONS = frozenset({"cancelled", "skipped", "neutral"})
+_NON_VERDICT_CLOSURE_CONCLUSIONS = frozenset({"cancelled", "skipped", "neutral", "stale"})
 _PASSING_OR_SKIPPED_CONCLUSIONS = CI_SUCCESS_CONCLUSIONS | frozenset({"skipped", "neutral"})
 
 
@@ -1576,6 +1602,7 @@ def claim_checked_events(
     checked_head_shas: Collection[str] | None = None,
     unreadable_head_shas: Collection[str] = (),
     run_events_by_id: Mapping[int, str] | None = None,
+    run_workflow_ids_by_id: Mapping[int, int] | None = None,
     head_first_seen: Mapping[str, datetime] | None = None,
     slot_started_by_head: Mapping[str, Mapping[tuple[str, str, str], datetime]] | None = None,
     execution_started_at: Mapping[tuple[str, int, int], datetime] | None = None,
@@ -1900,6 +1927,13 @@ def claim_checked_events(
         }
         if fail_ci.get("source") == "actions" and fail_ci.get("run_id") is not None:
             record["ci_event"] = str((run_events_by_id or {}).get(int(fail_ci["run_id"])) or "")
+            wf_id = (
+                fail_ci.get("workflow_id")
+                if fail_ci.get("workflow_id") is not None
+                else (run_workflow_ids_by_id or {}).get(int(fail_ci["run_id"]))
+            )
+            if wf_id is not None:
+                record["workflow_id"] = int(wf_id)
         fail_head = fail_ci.get("head_sha")
         if isinstance(fail_head, str) and fail_head in earliest_head_ts:
             record["head_first_seen"] = earliest_head_ts[fail_head].isoformat()
@@ -1991,7 +2025,7 @@ def claim_checked_events(
         # ``cand_head`` must be non-failing and non-cancelled, and external check runs
         # must have been read for ``cand_head``.
         open_slot = (
-            _closure_slot(claim, run_events_by_id)
+            _closure_slot(claim, run_events_by_id, run_workflow_ids_by_id)
             if (claim.get("source") or claim.get("workflow") or claim.get("app"))
             else None
         )
@@ -2031,7 +2065,7 @@ def claim_checked_events(
                 (slot_started_by_head or {}).get(cand_head, {})
             )
             for ci in all_head_ci:
-                slot = _closure_slot(ci, run_events_by_id)
+                slot = _closure_slot(ci, run_events_by_id, run_workflow_ids_by_id)
                 for ts_key in ("created_at", "run_started_at", "started_at"):
                     reg_dt = parse_iso_utc(ci.get(ts_key))
                     if reg_dt is not None:
@@ -2074,14 +2108,16 @@ def claim_checked_events(
                     return (c_id, c_att) > (p_id, p_att)
                 return (cand["_ts"], c_id, c_att) >= (prev["_ts"], p_id, p_att)
 
-            all_slots_on_head = {_closure_slot(ci, run_events_by_id) for ci in all_head_ci}
+            all_slots_on_head = {
+                _closure_slot(ci, run_events_by_id, run_workflow_ids_by_id) for ci in all_head_ci
+            }
             state_by_slot: dict[tuple[str, str, str], dict[str, Any]] = {}
             idx_ci = 0
             while idx_ci < len(on_head):
                 step_ts = on_head[idx_ci]["_ts"]
                 while idx_ci < len(on_head) and on_head[idx_ci]["_ts"] == step_ts:
                     ci = on_head[idx_ci]
-                    slot = _closure_slot(ci, run_events_by_id)
+                    slot = _closure_slot(ci, run_events_by_id, run_workflow_ids_by_id)
                     prev = state_by_slot.get(slot)
                     if prev is None or _supersedes(ci, prev):
                         state_by_slot[slot] = ci
@@ -2158,12 +2194,19 @@ def claim_checked_events(
                     if (
                         matched_open_ci is None
                         and open_slot[0] == "actions"
-                        and open_slot[2] == ""
+                        and (open_slot[2] == "" or not open_slot[1].startswith("id:"))
                     ):
+                        open_has_id = open_slot[1].startswith("id:")
                         fallback_matches = [
                             v
-                            for (s_src, s_wf, _s_ev), v in state_by_slot.items()
-                            if s_src == "actions" and s_wf == open_slot[1]
+                            for (s_src, s_wf, s_ev), v in state_by_slot.items()
+                            if s_src == "actions"
+                            and (
+                                s_wf == open_slot[1]
+                                if open_has_id
+                                else _actions_slot_display_name(s_wf) == open_slot[1]
+                            )
+                            and (not open_slot[2] or s_ev == open_slot[2])
                         ]
                         if len(fallback_matches) == 1:
                             matched_open_ci = fallback_matches[0]

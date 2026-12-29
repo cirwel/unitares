@@ -720,6 +720,11 @@ def collect_pr_events(
     run_events_by_id = {
         int(r["id"]): str(r.get("event") or "") for r in runs if r.get("id") is not None
     }
+    run_workflow_ids_by_id = {
+        int(r["id"]): int(r["workflow_id"])
+        for r in runs
+        if r.get("id") is not None and r.get("workflow_id") is not None
+    }
     reviews, untrusted = review_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
@@ -776,6 +781,7 @@ def collect_pr_events(
             checked_head_shas=checked_head_shas - unreadable_shas,
             unreadable_head_shas=unreadable_shas,
             run_events_by_id=run_events_by_id,
+            run_workflow_ids_by_id=run_workflow_ids_by_id,
             head_first_seen=starts,
             slot_started_by_head=slot_starts,
             execution_started_at=exec_starts,
