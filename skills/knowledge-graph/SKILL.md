@@ -11,6 +11,7 @@ source_files:
   - unitares/db/postgres/migrations/085_knowledge_notice_actor_and_chain_index.sql
   - unitares/src/knowledge_authority.py
   - unitares/src/mcp_handlers/knowledge/handlers.py
+  - unitares/src/mcp_handlers/knowledge/mutation_helpers.py
   - unitares/src/mcp_handlers/knowledge/read_metadata.py
   - unitares/src/mcp_handlers/knowledge/search_helpers.py
   - unitares/src/mcp_handlers/knowledge/validation_helpers.py
