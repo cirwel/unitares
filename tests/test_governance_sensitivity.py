@@ -514,7 +514,37 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "    del BRANCH_DEL\n"
         "\n"
         "GLOBALS_POP_DEL = 0.65\n"
-        "globals().pop('GLOBALS_POP_DEL')\n",
+        "globals().pop('GLOBALS_POP_DEL')\n"
+        "\n"
+        "NS_ALIAS_POP_DEL = 0.65\n"
+        "_ns_alias = globals()\n"
+        "_ns_alias.pop('NS_ALIAS_POP_DEL')\n"
+        "\n"
+        "NS_ALIAS_SUB_DEL = 0.65\n"
+        "del _ns_alias['NS_ALIAS_SUB_DEL']\n"
+        "\n"
+        "class HolderVarsAlias:\n"
+        "    FLOOR_VARS_ALIAS = 0.65\n"
+        "_cls_ns = vars(HolderVarsAlias)\n"
+        "_cls_ns.pop('FLOOR_VARS_ALIAS')\n"
+        "\n"
+        "def _local_drop_dec(cls):\n"
+        "    del cls.FLOOR_LOCAL_DEC\n"
+        "    return cls\n"
+        "@_local_drop_dec\n"
+        "class HolderLocalDec:\n"
+        "    FLOOR_LOCAL_DEC = 0.65\n"
+        "\n"
+        "def _local_neuter_fn(fn):\n"
+        "    return lambda *a, **kw: None\n"
+        "@_local_neuter_fn\n"
+        "def _neutered_gate():\n"
+        "    if True:\n"
+        "        return 1\n"
+        "    return 0\n"
+        "\n"
+        "if os.getenv('NEVER_SET_BRANCH'):\n"
+        "    CONDITIONAL_ONLY_SYM = 0.65\n",
         encoding="utf-8",
     )
 
@@ -550,6 +580,12 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "FN_GLOBAL_DEL",
         "BRANCH_DEL",
         "GLOBALS_POP_DEL",
+        "NS_ALIAS_POP_DEL",
+        "NS_ALIAS_SUB_DEL",
+        "FLOOR_VARS_ALIAS",
+        "FLOOR_LOCAL_DEC",
+        "_neutered_gate",
+        "CONDITIONAL_ONLY_SYM",
     ):
         manifest = tmp_path / f"manifest_{sym}.tsv"
         manifest.write_text(f"src/class_and_exc_shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
