@@ -6340,3 +6340,106 @@ def test_completed_sibling_run_in_flight_at_rerun_pass_blocks_retroactive_closur
         (1231, "open", None, "2026-11-14T00:10:00Z"),
         (1231, "closed", "ci_passed", "2026-11-14T00:25:00Z"),
     ]
+
+
+def test_unrelated_body_typo_edit_and_pending_sibling_attempt2_do_not_falsely_close(pr_open):
+    """Codex P1s:
+    1. Fixing a typo on the same line as an unchanged baseline 'CI failed.' clause
+       must NOT emit closed_by='pr_body_edit'.
+    2. A pending sibling run with attempt=2 (different run_id) started before a
+       completed run's attempt=1 passed must still block ci_passed closure."""
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+    pr_base = dict(
+        pr_open,
+        number=3259,
+        head={"sha": head_a, "ref": "feat/p1-checks"},
+        updated_at="2026-11-14T00:12:00Z",
+        body_html=f"<p>CI failed. Summary: fixes widget typoo.</p><p>UNITARES agent: {AGENT}</p>",
+    )
+    ci_fail_only = [
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9301,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "observed_at": "2026-11-14T00:10:00Z",
+            "fingerprint": f"{RID}#3259:ci:9301:1",
+        }
+    ]
+
+    # Open claim on baseline body with "CI failed. Summary: fixes widget typoo."
+    open_evs, saved_records = ev.claim_checked_events(
+        REPO,
+        pr_base,
+        ci_fail_only,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert [(e["checkin_state_id"], e["status"]) for e in open_evs] == [(1240, "open")]
+    saved_1240 = next(iter(saved_records.values()))
+
+    # 1. Edit only "typoo" -> "typo" on the same line: unchanged "CI failed." must NOT close.
+    pr_typo = dict(
+        pr_base,
+        updated_at="2026-11-14T00:18:00Z",
+        body_html=f"<p>CI failed. Summary: fixes widget typo.</p><p>UNITARES agent: {AGENT}</p>",
+    )
+    typo_evs, _ = ev.claim_checked_events(
+        REPO,
+        pr_typo,
+        ci_fail_only,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1240: saved_1240},
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert typo_evs == []
+
+    # 2. Run 9302 attempt 1 passes at 00:20 while a DIFFERENT run (9303) attempt 2 has been
+    # pending since 00:15 in the same (actions, Tests, pull_request) slot -> must NOT close!
+    ci_with_pass = [
+        *ci_fail_only,
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9302,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "observed_at": "2026-11-14T00:20:00Z",
+            "fingerprint": f"{RID}#3259:ci:9302:1",
+        },
+    ]
+    pending_sibling = {
+        head_a: [
+            {
+                "slot": ("actions", "Tests", "pull_request"),
+                "registered_at": datetime(2026, 11, 14, 0, 15, tzinfo=timezone.utc),
+                "started_at": datetime(2026, 11, 14, 0, 15, tzinfo=timezone.utc),
+                "attempt": 2,
+                "id": 9303,
+            }
+        ]
+    }
+    pending_evs, _ = ev.claim_checked_events(
+        REPO,
+        pr_base,
+        ci_with_pass,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1240: saved_1240},
+        pr_commit_shas=[head_a],
+        pending_head_shas=frozenset({head_a}),
+        pending_runs_by_head=pending_sibling,
+        checked_head_shas={head_a},
+    )
+    assert pending_evs == []

@@ -709,6 +709,19 @@ def _line_digest(line: str) -> str:
     return hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
 
 
+def _body_prose_digests(lines: Sequence[str]) -> list[str]:
+    """Digests of each rendered body line and its constituent clauses."""
+    digests: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        for piece in (line, *(clause for _sep, clause in _split_clauses_with_seps(line))):
+            digest = _line_digest(piece)
+            if digest not in seen:
+                seen.add(digest)
+                digests.append(digest)
+    return digests
+
+
 def pr_body_prose_lines(body_html: str | None) -> tuple[list[str], str, str]:
     """Rendered PR description lines, joined prose (minus provenance footers), and SHA-256."""
     parser = _RenderedProseParser()
@@ -1869,7 +1882,7 @@ def claim_checked_events(
             "body_had_claim": is_success_claim(
                 body_prose, claim_pattern=claim_pattern, allow_truncated=True
             ),
-            "body_line_hashes": [_line_digest(line) for line in body_lines],
+            "body_line_hashes": _body_prose_digests(body_lines),
             **ci_meta,
         }
         if fail_ci.get("source") == "actions" and fail_ci.get("run_id") is not None:
@@ -1937,10 +1950,14 @@ def claim_checked_events(
             body_corrected = bool(claim.get("body_had_claim"))
             if not body_corrected:
                 saved_line_set = set(claim.get("body_line_hashes") or ())
-                added_lines = [
-                    line for line in body_lines if _line_digest(line) not in saved_line_set
-                ]
-                added_prose = "\n".join(added_lines)
+                added_clauses: list[str] = []
+                for line in body_lines:
+                    if _line_digest(line) in saved_line_set:
+                        continue
+                    for _sep, clause in _split_clauses_with_seps(line):
+                        if _line_digest(clause) not in saved_line_set:
+                            added_clauses.append(clause)
+                added_prose = "\n".join(added_clauses)
                 body_corrected = bool(added_prose) and is_claim_correction(
                     added_prose, correction_pattern=correction_pattern
                 )
@@ -2058,14 +2075,18 @@ def claim_checked_events(
                         blocked_by_pending = True
                         break
                     p_start = p_run.get("started_at")
-                    done_ts = done["_ts"]
-                    if isinstance(p_start, datetime) and p_start >= done_ts:
+                    if isinstance(p_start, datetime) and p_start >= step_ts:
                         continue
                     done_attempt = int(done.get("attempt") or 1)
                     done_id = int(done.get("run_id") or done.get("check_run_id") or 0)
-                    if int(p_run.get("attempt") or 1) > done_attempt:
+                    p_id = int(p_run.get("id") or 0)
+                    if (
+                        done_id > 0
+                        and p_id == done_id
+                        and int(p_run.get("attempt") or 1) > done_attempt
+                    ):
                         continue
-                    if done_id > 0 and int(p_run.get("id") or 0) > done_id and p_start is None:
+                    if done_id > 0 and p_id > done_id and p_start is None:
                         continue
                     blocked_by_pending = True
                     break
