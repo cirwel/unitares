@@ -1,8 +1,10 @@
-"""Transitive lineage-succession reachability (de-risk capability, shadow mode).
+"""Transitive lineage-succession reachability over canonical relational
+``core.identities`` (shadow mode by default).
 
 Pins the recoverable-by-construction contract: any failure yields an EMPTY set
-(caller keeps single-hop behavior), the CTE is authoritative, and the AGE walk is
-advisory cross-check only — its failure can never affect the result.
+(caller keeps single-hop behavior), and the relational CTE over
+``core.identities`` is the sole authoritative path (never invokes AGE
+``db.graph_query``).
 """
 
 import pytest
@@ -41,14 +43,15 @@ async def test_empty_input_returns_empty():
 
 
 @pytest.mark.asyncio
-async def test_returns_cte_set_and_runs_age_crosscheck():
-    age_mock = AsyncMock(return_value={"a", "b", "c"})  # AGE superset
-    with patch.object(lr, "get_db", return_value=object()), \
-         patch.object(lr, "_cte_ancestors", AsyncMock(return_value={"a", "b"})), \
-         patch.object(lr, "_age_ancestors", age_mock):
+async def test_reachable_ancestors_returns_cte_set_and_never_calls_graph_query():
+    conn = AsyncMock()
+    conn.fetch = AsyncMock(return_value=[{"agent_id": "a"}, {"agent_id": "b"}])
+    db = _DbWithConn(conn)
+    db.graph_query = AsyncMock(side_effect=AssertionError("graph_query must not be called"))
+    with patch.object(lr, "get_db", return_value=db):
         result = await lr.reachable_ancestors({"child1"})
-    assert result == {"a", "b"}        # CTE drives the result, not AGE
-    age_mock.assert_awaited_once()      # AGE cross-check still ran
+    assert result == {"a", "b"}
+    db.graph_query.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -56,15 +59,6 @@ async def test_cte_failure_returns_empty_recoverable():
     with patch.object(lr, "get_db", return_value=object()), \
          patch.object(lr, "_cte_ancestors", AsyncMock(side_effect=RuntimeError("db down"))):
         assert await lr.reachable_ancestors({"child1"}) == set()
-
-
-@pytest.mark.asyncio
-async def test_age_crosscheck_failure_does_not_affect_result():
-    # AGE is advisory: its failure must not perturb the authoritative CTE result.
-    with patch.object(lr, "get_db", return_value=object()), \
-         patch.object(lr, "_cte_ancestors", AsyncMock(return_value={"a"})), \
-         patch.object(lr, "_age_ancestors", AsyncMock(side_effect=RuntimeError("age down"))):
-        assert await lr.reachable_ancestors({"child1"}) == {"a"}
 
 
 @pytest.mark.asyncio
@@ -100,20 +94,6 @@ async def test_cte_depth_is_clamped():
 
 
 # --------------------------------------------------------------------------
-# _age_ancestors — map-row parsing
-# --------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_age_ancestors_parses_map_rows():
-    db = AsyncMock()
-    db.graph_query = AsyncMock(
-        return_value=[{"ancestor": "p1"}, {"ancestor": "gp1"}, {"other": 1}, None]
-    )
-    out = await lr._age_ancestors(db, {"c1"}, 5)
-    assert out == {"p1", "gp1"}
-
-
-# --------------------------------------------------------------------------
 # measure_transitive_expansion — shadow delta
 # --------------------------------------------------------------------------
 
@@ -133,12 +113,3 @@ async def test_measure_no_expansion_when_subset():
     with patch.object(lr, "reachable_ancestors", AsyncMock(return_value={"p1"})):
         summary = await lr.measure_transitive_expansion({"c1"}, {"p1", "p2"})
     assert summary["new_beyond_single_hop"] == 0
-
-
-# --------------------------------------------------------------------------
-# agreement logging — exercises match + divergence paths without raising
-# --------------------------------------------------------------------------
-
-def test_record_agreement_paths_do_not_raise():
-    lr._record_reachability_agreement({"a"}, {"a"})                      # match
-    lr._record_reachability_agreement({"a", "coincidental"}, {"a", "missing"})  # divergence

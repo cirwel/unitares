@@ -9,6 +9,7 @@ turn request is sent.  Only the former are safe to retry through ``codex exec``.
 from __future__ import annotations
 
 import getpass
+import importlib.util
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping, Sequence, TextIO
 
 
@@ -159,6 +161,7 @@ def lane_config_overrides(
     extra_read: Sequence[str] = (),
     extra_deny: Sequence[str] = (),
     set_env: Mapping[str, str] | None = None,
+    extra_config: Sequence[str] = (),
 ) -> list[str]:
     """The ``-c key=value`` overrides every codex lane runs with, in order.
 
@@ -171,7 +174,8 @@ def lane_config_overrides(
     A lane that must read more (the PR review lane reads a checkout) passes
     ``extra_read`` paths and ``extra_deny`` globs, applied after them, and
     ``set_env`` for commands: each name is also added to the environment
-    allow-list, which would otherwise drop it."""
+    allow-list, which would otherwise drop it. ``extra_config`` holds further
+    ``key=value`` overrides, appended last."""
     profile = profile or new_profile_name()
     entries = {":root": "deny", ":minimal": "read"}
     for root in codex_readable_roots(cli):
@@ -195,6 +199,7 @@ def lane_config_overrides(
         f"shell_environment_policy.include_only={json.dumps([*_COMMAND_ENV_NAMES, *env])}",
         *(f"shell_environment_policy.set.{name}={json.dumps(value)}" for name, value in env.items()),
         *(f"features.{name}=false" for name in _DISABLED_FEATURES),
+        *extra_config,
     ]
 
 
@@ -337,10 +342,51 @@ def lane_workdir() -> str:
     return tempfile.mkdtemp(prefix="unitares-codex-lane-")
 
 
-def lane_config_args(cli: str, cwd: str) -> list[str]:
+def project_dir() -> str | None:
+    """The project this lane may read (``HA_PROJECT_DIR``), checked against the
+    list its launch profile fixes (``HA_PROJECTS``), or None. Raises ValueError
+    for a directory that is not allowed."""
+    raw = os.environ.get("HA_PROJECT_DIR", "")
+    if not raw:
+        return None
+    path = Path(__file__).with_name("project_access.py")
+    spec = importlib.util.spec_from_file_location("project_access", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("project_access.py cannot be loaded")
+    access = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(access)
+    allowed = [entry for entry in os.environ.get("HA_PROJECTS", "").split(os.pathsep) if entry]
+    found = access.resolve_project_dir(raw, allowed)[0]
+    if under_temp_root(found):
+        raise ValueError("project_dir is under a shared temporary directory, which this lane denies")
+    return found
+
+
+def project_overrides(project: str | None) -> dict[str, list[str]]:
+    """``lane_config_overrides`` keywords that open one project for reading."""
+    if project is None:
+        return {}
+    denied = []
+    for name in (".git", ".env*", "*.env", ".unitares"):
+        for pattern in (name, f"{name}/**"):
+            denied += [f"{project}/{pattern}", f"{project}/**/{pattern}"]
+    # Text in the project must not be able to send its files out in a search,
+    # and the image tool is not known to follow the permission profile.
+    return {"extra_read": [project], "extra_deny": denied,
+            "extra_config": ['web_search="disabled"', "features.view_image=false"]}
+
+
+def project_prompt(prompt: str, project: str | None) -> str:
+    if project is None:
+        return prompt
+    return (f"You can read the project in {project} (not its git history). Your working directory "
+            "is empty, so use absolute paths.\n\n" + prompt)
+
+
+def lane_config_args(cli: str, cwd: str, project: str | None = None) -> list[str]:
     """The full ``-c`` argument list for a lane that loads the operator's
     configuration (the app-server, the dialectic reviewer), run in ``cwd``."""
-    overrides = lane_config_overrides(cli)
+    overrides = lane_config_overrides(cli, **project_overrides(project))
     overrides += mcp_disable_overrides(cli, overrides, cwd)
     args: list[str] = []
     for override in overrides:
@@ -667,13 +713,13 @@ def run_protocol(
         ) from exc
 
 
-def _spawn(cli: str, cwd: str) -> subprocess.Popen[str]:
+def _spawn(cli: str, cwd: str, project: str | None = None) -> subprocess.Popen[str]:
     return subprocess.Popen(
         [
             cli,
             "app-server",
             "--stdio",
-            *lane_config_args(cli, cwd),
+            *lane_config_args(cli, cwd, project),
         ],
         cwd=cwd,
         stdin=subprocess.PIPE,
@@ -700,12 +746,12 @@ def _refusal(cli: str, sandbox: str) -> str | None:
     return None
 
 
-def exec_command(cli: str, model: str | None) -> list[str]:
+def exec_command(cli: str, model: str | None, project: str | None = None) -> list[str]:
     """``codex exec`` with the lane's overrides, reading the prompt from
     standard input (``-``), so a prompt cannot be parsed as an option.
     ``--ignore-user-config`` means no configured MCP server loads."""
     args = [cli, "exec", "--ignore-user-config", "--ephemeral", "--json"]
-    for override in lane_config_overrides(cli):
+    for override in lane_config_overrides(cli, **project_overrides(project)):
         args.extend(["-c", override])
     args.append("--skip-git-repo-check")
     if model:
@@ -728,10 +774,16 @@ def exec_fallback() -> int:
     if refusal:
         print(refusal, file=sys.stderr)
         return 1
+    try:
+        project = project_dir()
+    except ValueError as exc:
+        print(f"Codex lane refused: {exc}", file=sys.stderr)
+        return 1
     workdir = lane_workdir()
     try:
         sys.stdout.flush()
-        return subprocess.run(exec_command(cli, model), cwd=workdir, input=prompt,
+        return subprocess.run(exec_command(cli, model, project), cwd=workdir,
+                              input=project_prompt(prompt, project),
                               text=True, encoding="utf-8").returncode
     except OSError as exc:
         print(f"Codex exec unavailable: {exc}", file=sys.stderr)
@@ -773,7 +825,8 @@ def app_server_main() -> int:
     process: subprocess.Popen[str] | None = None
     workdir = lane_workdir()
     try:
-        process = _spawn(cli, workdir)
+        project = project_dir()
+        process = _spawn(cli, workdir, project)
         if process.stdin is None or process.stdout is None:
             raise AppServerClientError(
                 "Codex app-server pipes unavailable",
@@ -782,7 +835,7 @@ def app_server_main() -> int:
         result = run_protocol(
             process.stdin,
             process.stdout,
-            prompt=prompt,
+            prompt=project_prompt(prompt, project),
             model=model,
             sandbox=sandbox,
             cwd=workdir,

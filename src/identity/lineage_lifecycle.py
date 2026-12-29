@@ -221,8 +221,8 @@ async def pre_check_cross_role(
 
     Caller is the onboard handler: a rejection here clears
     parent_agent_id from the row, emits ``lineage_cross_role_rejected``,
-    and skips the downstream lineage tasks (R1 score, SPAWNED edge,
-    genesis seed). The accept path stamps ``lineage_declared_at``
+    and skips the downstream lineage tasks (R1 score, genesis seed).
+    The accept path stamps ``lineage_declared_at``
     and emits ``lineage_declared``; both are PR 3's audit additions.
     """
     backend = get_db()

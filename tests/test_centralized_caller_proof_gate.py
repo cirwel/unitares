@@ -1746,7 +1746,7 @@ async def test_path1_matching_continuity_token_upgrades_proof_on_model_mismatch(
         warned = await apply_identity_warnings(
             "outcome_event",
             {},
-            SimpleNamespace(original_name=None),
+            SimpleNamespace(original_name=None, bound_agent_id=SIBLING_UUID),
             [TextContent(type="text", text=json.dumps({"success": True}))],
         )
         warned_payload = json.loads(warned[0].text)

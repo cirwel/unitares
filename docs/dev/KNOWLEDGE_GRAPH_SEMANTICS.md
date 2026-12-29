@@ -21,10 +21,11 @@ builds on it. All actions route through the consolidated `knowledge(...)` tool
    `knowledge_read` event.
 3. **B responds** — `knowledge(action="store", discovery_type="note",
    response_to={"discovery_id": ..., "response_type": "answer"},
-   summary=...)` → a new discovery linked back via `response_to_id`. Traversing
-   the chain (`details` with `include_response_chain=true`) requires the AGE
-   backend (`UNITARES_KNOWLEDGE_BACKEND=age`, the compose default); on the
-   `postgres` backend only the relational `response_to_id` link exists.
+   summary=...)` → a new discovery linked back via `response_to_id` and
+   `knowledge.discovery_edges` (`edge_type='responds_to'`). Traversing the chain
+   (`details` with `include_response_chain=true`) runs directly on the unified
+   PostgreSQL backend (`UNITARES_KNOWLEDGE_BACKEND=postgres`, no Apache AGE
+   required).
 
 > Write discipline (see the shared agent contract, `AGENTS.md` / `CLAUDE.md`,
 > "Strict Identity"): **search before writing.**
@@ -124,6 +125,10 @@ validate membership only, not the transition. Treat the lifecycle as advisory.
 - `response_to_id` + `response_type` — relational parent link for dialectic
   chains. Response types: `extend`, `question`, `disagree`, `support`,
   `answer`, `follow_up`, `correction`, `elaboration`, `supersedes`.
+  A `correction` or `supersedes` reply leaves the parent's status alone, so
+  search, listings and details report it on the parent as `corrected_by`
+  (newest first), on either backend. A reply that was itself superseded,
+  disputed or marked wont_fix is left out.
 - `discovery_edges` — graph edges (AGE backend only).
 - **supersession** — marks the old row `status="superseded"` and records a
   `supersedes` edge to the successor. Via store (`supersedes=<old_id>`) the old

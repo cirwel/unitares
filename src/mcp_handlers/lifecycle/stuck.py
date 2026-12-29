@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 from ..decorators import mcp_tool
 from ..utils import success_response, error_response
+from src.diagnostic_visibility import can_read_diagnostics, diagnostic_response
 from src.grounding.class_indicator import NON_REASONING_TAGS
 from src.logging_utils import get_logger
 from .recovery_policy import compute_recovery_margin, read_risk_authority, render_risk
@@ -415,8 +416,9 @@ def _detect_stuck_agents(
     An agent is stuck when it's in a problematic state AND not recovering.
 
     Detection rules:
-    1. Critical margin + no updates > 5 min → stuck (can't proceed safely)
-    2. Tight margin + no updates > 15 min → potentially stuck (struggling)
+    1. Critical margin + inactivity beyond critical_margin_timeout_minutes.
+    2. Tight margin + inactivity beyond max(tight_margin_timeout_minutes, 60)
+       minutes, at least 50 updates and either risk > 0.45 or entropy > 0.5.
     3. Cognitive loop pattern → stuck (repeating unproductive behavior)
     4. Time box exceeded → stuck (taking too long on a task)
     5. Cadence-silence (SOFT) → reason "cadence_silence". An agent that HAD an
@@ -822,8 +824,8 @@ async def _archive_superseded_parents(current_time) -> list:
     # agent (now detectable via its lease-plane presence lease) is never archived
     # regardless of lineage. Env-gated so it is a no-redeploy kill switch.
     #
-    # SHADOW (default): measure-only — log what the expansion WOULD add plus the
-    # AGE-vs-CTE agreement, and drive nothing.
+    # SHADOW (default): measure-only — log what the relational CTE expansion
+    # WOULD add, and drive nothing.
     try:
         child_uuids = _live_child_uuids(current_time)
         if _transitive_archival_enabled():
@@ -1001,20 +1003,19 @@ async def _try_recover_agent(stuck: dict, note_cooldown_minutes: float) -> list:
 
 @mcp_tool("detect_stuck_agents", timeout=15.0, requires_identity="pre_onboard")
 async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
-    """Detect stuck agents using proprioceptive margin + patterns.
+    """Detect stuck agents by margin, activity patterns and reporting cadence.
 
-    IMPORTANT: Inactivity alone does NOT mean stuck!
-
-    Detection rules:
-    1. Critical margin + no updates > 5 min → stuck
-    2. Tight margin + no updates > 15 min → potentially stuck
-    3. Cognitive loop / time box exceeded → stuck
-
-    NOT stuck: Simply being idle (that's normal behavior).
+    A critical margin requires inactivity beyond the critical timeout. A tight
+    margin requires more than max(tight_margin_timeout_minutes, 60) minutes
+    of inactivity, at least 50 updates and either risk > 0.45 or entropy > 0.5.
+    Pattern detection flags cognitive loops and exceeded time boxes. Prolonged
+    silence after an active reporting cadence can trigger the soft signal
+    ``cadence_silence``, which never triggers automatic recovery.
 
     Args:
         critical_margin_timeout_minutes: Timeout for critical margin (default: 5)
-        tight_margin_timeout_minutes: Timeout for tight margin (default: 15)
+        tight_margin_timeout_minutes: Tight timeout (default: 15, floor: 60 minutes)
+        min_updates: Minimum updates for the sweep (default: 1)
         auto_recover: If True, automatically recover safe stuck agents
             (default: False). Requires an operator caller; anyone else is
             refused with NOT_OPERATOR rather than silently downgraded.
@@ -1024,8 +1025,7 @@ async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
     """
     auto_recover = _auto_recover_requested(arguments.get("auto_recover", False))
     if auto_recover:
-        # The sweep itself stays pre_onboard (dashboard refresh, unbound
-        # observers). The mutating branch does not: it archives superseded
+        # Recovery needs more than a diagnostic read. It archives superseded
         # parents, opens dialectic sessions against other agents and resumes
         # them, so it takes the same principal as the other cross-agent
         # lifecycle writes: an X-Unitares-Operator token
@@ -1037,17 +1037,28 @@ async def handle_detect_stuck_agents(arguments: Dict[str, Any]) -> Sequence:
             logger.warning(
                 "[STUCK_AGENT_RECOVERY] auto_recover refused: caller is not an operator"
             )
-            return [error_response(
+            return [diagnostic_response(
+                error_response,
                 "auto_recover=true requires an operator caller "
-                "(X-Unitares-Operator token). Call detect_stuck_agents without "
-                "auto_recover to read the stuck set; recovery of a named agent "
+                "(X-Unitares-Operator token). To read the stuck set, call "
+                "detect_stuck_agents(client_session_id=...) without auto_recover. "
+                "Recovery of a named agent "
                 "goes through operator_resume_agent or self_recovery.",
                 error_code="NOT_OPERATOR",
                 error_category="auth_error",
                 recovery={
-                    "action": "Retry without auto_recover, or present an operator token",
+                    "action": "Read with your client_session_id and no auto_recover, or present an operator token",
                     "related_tools": ["operator_resume_agent", "self_recovery"],
                 },
+            )]
+    else:
+        if not can_read_diagnostics():
+            return [diagnostic_response(
+                error_response,
+                "Fleet diagnostics require a bound session or authenticated dashboard. "
+                "Use your existing client_session_id.",
+                error_code="DIAGNOSTICS_RESTRICTED",
+                error_category="auth_error",
             )]
     return await run_stuck_agent_sweep(arguments, auto_recover=auto_recover)
 

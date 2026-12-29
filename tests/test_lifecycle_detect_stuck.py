@@ -963,6 +963,7 @@ class TestMarginStaleCap:
         assert result[0]["reason"] == "critical_margin_timeout"
 
 
+@pytest.mark.usefixtures("resolved_diagnostic_reader")
 class TestStuckAuditDedupe:
     """stuck_detected audit writes are emit-on-change (stuck_change_token).
 

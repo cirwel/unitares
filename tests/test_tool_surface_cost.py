@@ -36,7 +36,7 @@ def test_progressive_profile_is_measurable_and_smaller_than_full():
     full = cost.measure_profile("full")
 
     assert progressive.available and full.available
-    assert progressive.tool_count == 13
+    assert progressive.tool_count == 14
     assert progressive.total_bytes < full.total_bytes
 
 
@@ -173,7 +173,13 @@ def test_hypothetical_null_cut_preserves_multi_type_unions():
 # Lowered 2026-12-25 to 37,600 B: tool-surface legibility v0 splits advertised
 # wire summaries (routing line + compact Block 2) from full detail served by
 # describe_tool(lite=False), cutting progressive tools/list to 37,118 B.
-PROGRESSIVE_SURFACE_CEILING_BYTES = 37_600
+# Raised 2026-12-26 to 39,000 B: file_claim (interface 3.9.0) measures 38,992 B
+# with short briefs. The operator chose to list it at startup: an agent does not
+# look for a way to announce its files unless it has seen that one exists.
+# Raised 2026-12-27 to 39,200 B: consult's optional project_dir (interface
+# 3.10.0) measures 39,168 B with a one-line brief. Nearly all of it is the
+# property itself; unlisted, an agent would go on pasting code by hand.
+PROGRESSIVE_SURFACE_CEILING_BYTES = 39_200
 # Two-sided: a cut this large that leaves the ceiling where it was would let
 # the surface grow back unnoticed, so the test asks for the ceiling to follow.
 PROGRESSIVE_SURFACE_SLACK_BYTES = 2_000

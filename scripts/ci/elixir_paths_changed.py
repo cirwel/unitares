@@ -76,6 +76,10 @@ RELEVANT_FILES: tuple[str, ...] = (
     ".github/workflows/elixir-tests.yml",
     "scripts/ci/elixir_paths_changed.py",
     "scripts/ci/elixir_gate.py",
+    # The lease-plane deployment test runs the embedded Elixir root parser.
+    "scripts/ops/deploy-lease-plane.sh",
+    "scripts/dev/test-deploy-lease-plane.sh",
+    "scripts/dev/plistbuddy-fixture.py",
     # The agent_orchestrator suite runs each host launch profile's client
     # end to end (generated_profiles_test.exs).
     "src/mcp_handlers/support/claude_cli_client.py",

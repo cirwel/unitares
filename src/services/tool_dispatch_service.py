@@ -187,8 +187,10 @@ async def run_tool_dispatch_pipeline(
                 try:
                     from src.mcp_handlers.context import (
                         get_context_agent_id,
+                        get_context_session_key,
                         get_session_resolution_source,
                     )
+                    from src.mcp_handlers.identity.shared import make_client_session_id
                     current_agent = get_context_agent_id()
                     if current_agent and current_agent != ctx.bound_agent_id:
                         # S3: read whichever proof source the handler established
@@ -200,10 +202,15 @@ async def run_tool_dispatch_pipeline(
                         _rebind_original = get_session_resolution_source() or "unknown"
                         if _rebind_original.startswith("sticky_cache:"):
                             _rebind_original = _rebind_original[len("sticky_cache:"):]
+                        _rebind_session_key = (
+                            get_context_session_key()
+                            or ctx.session_key
+                            or make_client_session_id(current_agent)
+                        )
                         update_transport_binding(
                             ctx._transport_key,
                             current_agent,
-                            ctx.session_key or "",
+                            _rebind_session_key,
                             f"post_handler:{name}",
                             original_session_source=_rebind_original,
                         )

@@ -9,7 +9,7 @@ from src.logging_utils import get_logger
 from src.tool_call_sets import call_set
 from ..utils import error_response
 from ..shared import lazy_mcp_server as mcp_server
-from ..support.param_normalization import ALIAS_RESPONSE_MODE_KEY
+from ..support.param_normalization import ALIAS_RESPONSE_MODE_KEY, SYNC_STATE_ALIAS_KEY
 
 logger = get_logger(__name__)
 
@@ -87,7 +87,7 @@ EXPLICIT_TARGET_CALLS = _EXPLICIT_TARGET_CALLS
 # would turn a session binding into an explicit outer agent_id argument.
 _SELF_RESOLVING_IDENTITY_CALLS = call_set(
     "inject_identity.self_resolving",
-    tools={"bind_session", "use_tool"},
+    tools={"bind_session", "use_tool", "onboard", "identity"},
 )
 SELF_RESOLVING_IDENTITY_CALLS = _SELF_RESOLVING_IDENTITY_CALLS
 
@@ -114,7 +114,9 @@ _VALIDATION_CONTEXT_KEYS = frozenset({
     "_core_agent_row_status",
     "_mangled_s22_recovery_warnings",
     "_param_coercions",
+    "_agent_uuid",
     ALIAS_RESPONSE_MODE_KEY,
+    SYNC_STATE_ALIAS_KEY,
 })
 
 
@@ -316,6 +318,29 @@ async def unwrap_kwargs(name: str, arguments: Dict[str, Any], ctx) -> Any:
     return name, arguments, ctx
 
 
+def review_action_error(name: str, arguments: dict, *, dropped=()):
+    """Apply the same shortcut contract on typed MCP and shared dispatch."""
+    if name != "request_review":
+        return None
+    # The alias injects request before the router reads action or op.
+    # Never silently override a different operation, even another read.
+    action = arguments.get("action", "request")
+    if "kwargs" in dropped:
+        message = "For request_review, pass the parameters directly without kwargs."
+    elif action not in ("request", "list", "get") or arguments.get("op", action) != action:
+        message = (
+            "For other actions, inspect describe_tool(tool_name='dialectic') and call "
+            "use_tool(tool_name='dialectic', arguments={...})."
+        )
+    else:
+        return None
+    return error_response(
+        "No review was opened. " + message,
+        error_code="USE_DIALECTIC",
+        error_category="validation_error",
+    )
+
+
 async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Resolve tool aliases, inject action parameters, normalize alias params."""
     from ..tool_stability import resolve_tool_alias
@@ -339,7 +364,9 @@ async def resolve_alias(name: str, arguments: Dict[str, Any], ctx) -> Any:
             # validate_params rebuilds it from ctx as trusted context.
             ctx.alias_response_mode = alias_info.default_response_mode
 
-        if alias_info.inject_defaults:
+        if alias_info.inject_defaults and (
+            not alias_info.inject_action or arguments.get("action") == alias_info.inject_action
+        ):
             from copy import deepcopy
 
             injected_records = {}
@@ -429,6 +456,8 @@ async def inject_identity(name: str, arguments: Dict[str, Any], ctx) -> Any:
                     and not _EXPLICIT_TARGET_CALLS.matches(name, arguments)
                 ):
                     arguments["agent_id"] = bound_id
+                    from ..context import mark_agent_id_middleware_injected
+                    mark_agent_id_middleware_injected(True)
                     logger.debug(f"Injected session-bound agent_id: {bound_id}")
             elif provided_id != bound_id:
                 # Prevent impersonation
@@ -484,6 +513,12 @@ async def validate_params(name: str, arguments: Dict[str, Any], ctx) -> Any:
     """Parameter validation: aliases → Pydantic model_validate (if available)."""
     from ..validators import apply_param_aliases
 
+    # Keep alias resolution in sync with the identity gate. Check the original
+    # shortcut before normalization can turn an invalid action into a default.
+    error = review_action_error(getattr(ctx, "original_name", None) or name, arguments)
+    if error is not None:
+        return [error]
+
     # The MCP protocol wrapper retains this original dict to attribute its
     # post-dispatch audit row. Validation may replace ``arguments`` with a
     # Pydantic-produced copy, so restore only middleware-rebuilt proof to this
@@ -511,6 +546,8 @@ async def validate_params(name: str, arguments: Dict[str, Any], ctx) -> Any:
     alias_response_mode = getattr(ctx, "alias_response_mode", None)
     if alias_response_mode:
         trusted_context[ALIAS_RESPONSE_MODE_KEY] = alias_response_mode
+    if getattr(ctx, "original_name", None) == "sync_state":
+        trusted_context[SYNC_STATE_ALIAS_KEY] = True
 
     # Step 3: Pydantic model validation (structural + range + enum validation)
     try:

@@ -21,9 +21,11 @@ from starlette.responses import JSONResponse
 
 
 from src.logging_utils import get_logger
+from src.tool_call_sets import call_set
 from src.trusted_networks import (  # noqa: F401  (extra_trusted_networks is re-exported)
     BUILTIN_TRUSTED_NETWORKS,
     extra_trusted_networks,
+    from_this_machine,
     is_trusted_address,
 )
 from src.mcp_listen_config import (
@@ -94,6 +96,7 @@ def _build_http_session_signals(request):
         transport="uds" if peer_pid is not None else "rest",
         peer_pid=peer_pid,
         unitares_operator_token=request.headers.get("x-unitares-operator"),
+        same_machine=from_this_machine(getattr(request, "scope", None) or {}),
     )
 
 # ---------------------------------------------------------------------------
@@ -402,7 +405,9 @@ def _check_ws_auth(websocket, *, http_api_token: str | None) -> bool:
     return False
 
 
-def _check_http_auth(request, *, http_api_token: str | None) -> bool:
+def _check_http_auth(
+    request, *, http_api_token: str | None, allow_trusted_network: bool = True
+) -> bool:
     """Bearer token auth for HTTP endpoints.
 
     Strict mode — selected by ``UNITARES_REST_STRICT``, which defaults to
@@ -443,7 +448,7 @@ def _check_http_auth(request, *, http_api_token: str | None) -> bool:
     # Legacy / local posture: trusted network -> bearer -> validated session.
     # A foreign browser page loses the network bypass but can still present
     # a bearer or session below.
-    if _is_trusted_network(request) and not _foreign_browser_request(request):
+    if allow_trusted_network and _is_trusted_network(request) and not _foreign_browser_request(request):
         return True
     auth = request.headers.get("authorization") or request.headers.get("Authorization")
     token = _bearer_from_header(auth)
@@ -588,11 +593,15 @@ _HTTP_PREBIND_SKIP_TOOLS = {
     "identity",
     "onboard",
     "bind_session",
-    "health_check",
+    # Diagnostic reads use the standard pre_onboard read path so an
+    # explicitly supplied session can resolve on REST as it does on MCP.
     "list_tools",
-    "get_server_info",
     "describe_tool",
     "debug_request_context",
+    # These are not public tool names. Do not attach an inferred caller
+    # to their refusal. The registered admin actions still resolve proof.
+    "get_connection_status",
+    "server_info",
 }
 
 
@@ -718,9 +727,10 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
             )
 
         if not get_csid_transport_injected() and not is_canonical_prefix_form:
+            from src.mcp_handlers.identity.credential_issuance import is_inferred_session_key
             from src.mcp_handlers.identity.handlers import resolve_session_identity
 
-            if normalized:
+            if normalized and not is_inferred_session_key(normalized):
                 try:
                     resolved = await asyncio.wait_for(
                         resolve_session_identity(normalized, persist=False, resume=True),
@@ -862,6 +872,8 @@ def _preserve_explicit_target(arguments: dict, resolved_uuid: str) -> None:
     """
     if not arguments.get("agent_id"):
         arguments["agent_id"] = resolved_uuid
+        from src.mcp_handlers.context import mark_agent_id_middleware_injected
+        mark_agent_id_middleware_injected(True)
 
 
 async def _resolve_http_operator(arguments: dict, signals) -> str | None:
@@ -959,6 +971,9 @@ async def _touch_http_session_activity(
     session_key: str,
     agent_uuid: str,
 ) -> None:
+    from src.mcp_handlers.identity.session import oauth_bare_key_disallowed
+    if oauth_bare_key_disallowed(session_key):
+        return
     for attempt in range(2):
         try:
             from src.db import get_db
@@ -1073,9 +1088,7 @@ async def _resolve_http_session_binding(
     )
     proof_read = False
     if not token_agent_uuid:
-        from src.mcp_handlers.decorators import get_call_identity_requirement
-
-        if get_call_identity_requirement(tool_name, arguments) == "pre_onboard":
+        if _requires_http_read_proof(tool_name, arguments):
             # The REST form of the MCP middleware's rule (#945 section 1): a
             # pre_onboard read short-circuits only when the caller transmitted
             # proof of its own process session in this request. That is a
@@ -1181,6 +1194,15 @@ async def _resolve_http_session_binding(
         )
         return None
 
+    # Proof for a different UUID can identify the caller on a
+    # cross-agent read, but cannot corroborate an explicit diagnostic claim.
+    claimed = arguments.get("agent_id")
+    if (
+        _looks_like_uuid(claimed) and claimed != agent_uuid
+        and tool_name != "use_tool"  # Nested targets run their own prebind.
+        and _is_http_diagnostic_call(tool_name, arguments)
+    ):
+        return None
     update_context_agent_id(agent_uuid)
     if proof_read:
         # A proof-bearing pre_onboard read learns WHO is calling (the context
@@ -1253,6 +1275,34 @@ async def _resolve_http_session_binding(
 
 # How many ``kwargs`` wrappers dispatch actually unwraps on this path.
 _DISPATCH_UNWRAP_DEPTH = 2
+
+
+def _http_dispatch_views(arguments: dict):
+    """Argument views reachable by the REST runner and fallback middleware."""
+    from src.mcp_handlers.middleware.params_step import unwrapped_views
+
+    return unwrapped_views(arguments, _DISPATCH_UNWRAP_DEPTH) if "kwargs" in arguments else (arguments,)
+
+
+_DIAGNOSTIC_CALLS = call_set(
+    "rest.diagnostic_credentials",
+    tools={"health_check", "detect_stuck_agents", "use_tool"},
+    actions={("admin", "server_info"), ("admin", "connections")},
+)
+
+
+def _is_http_diagnostic_call(tool_name: str, arguments: dict) -> bool:
+    return any(_DIAGNOSTIC_CALLS.matches(tool_name, view) for view in _http_dispatch_views(arguments))
+
+
+def _requires_http_read_proof(tool_name: str, arguments: dict) -> bool:
+    """Protect every reachable read from sticky and inferred bindings."""
+    from src.mcp_handlers.decorators import get_call_identity_requirement
+
+    return any(
+        get_call_identity_requirement(tool_name, view) == "pre_onboard"
+        for view in _http_dispatch_views(arguments)
+    )
 
 
 async def _resolve_http_bound_agent(
@@ -1333,15 +1383,29 @@ async def _resolve_http_bound_agent(
             return await _resolve_http_bound_caller(arguments, signals, tool_name)
         finally:
             arguments.pop("agent_id", None)
+            from src.mcp_handlers.context import mark_agent_id_middleware_injected
+            mark_agent_id_middleware_injected(False)
     return await _resolve_http_bound_caller(arguments, signals, tool_name)
 
 
 async def _resolve_http_bound_caller(
     arguments: dict, signals, tool_name: str,
 ) -> str | None:
-    from src.mcp_handlers.decorators import get_call_identity_requirement
+    from src.mcp_handlers.context import get_csid_injected_source
+    from src.mcp_handlers.identity.session import transport_session_is_read_proof
 
-    explicit_agent_id = await _bind_explicit_http_agent(arguments)
+    # Explicit corroboration runs before the read gate below. Apply the
+    # same header rule to diagnostic reads without discarding token proof.
+    source = get_csid_injected_source()
+    claim = arguments
+    if (
+        source is not None
+        and not transport_session_is_read_proof(source)
+        and _is_http_diagnostic_call(tool_name, arguments)
+    ):
+        claim = arguments.copy()
+        claim.pop("client_session_id", None)
+    explicit_agent_id = await _bind_explicit_http_agent(claim)
     if explicit_agent_id:
         return explicit_agent_id
 
@@ -1362,7 +1426,7 @@ async def _resolve_http_bound_caller(
     # session binding below writes no sticky entry for a pre_onboard read.
     # Writes are unchanged: their sticky binding is server_inferred, which
     # the strict write gate refuses unless the agent is substrate-earned.
-    if get_call_identity_requirement(tool_name, arguments) == "pre_onboard":
+    if _requires_http_read_proof(tool_name, arguments):
         consult = None
     else:
         cached_agent_id, consult = await _consult_http_sticky_binding(

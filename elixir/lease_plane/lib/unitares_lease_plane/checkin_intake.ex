@@ -13,6 +13,14 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   `UNITARES_CHECKIN_INTAKE_DIR`, the journal's directory; without it the
   intake does not start and `status/0` says so.
 
+  ## Observing
+
+  `UNITARES_CHECKIN_INTAKE=observe` starts a different, smaller tree: a
+  journal and an `Observer`, which records notices about check-ins that the
+  Python server handles itself. No forwarder runs and `submit/1` stays off,
+  so nothing can be delivered. Its files are in the `observe` directory
+  under the intake's own, so a later switch to `1` never finds them.
+
   ## Before real check-ins are sent here
 
   The Python server must declare `receipt_only` on `process_agent_update`.
@@ -39,12 +47,13 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   require Logger
 
-  alias UnitaresLeasePlane.CheckinIntake.{Forwarder, Journal, PythonClient}
+  alias UnitaresLeasePlane.CheckinIntake.{Compactor, Forwarder, Journal, Observer, PythonClient}
 
   @supervisor __MODULE__.Supervisor
   @journal __MODULE__.JournalServer
   @forwarder __MODULE__.ForwarderServer
   @compactor __MODULE__.CompactorServer
+  @observer __MODULE__.ObserverServer
 
   @max_key_bytes 200
   @default_max_arguments_bytes 262_144
@@ -67,10 +76,20 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   def journal, do: @journal
   def forwarder, do: @forwarder
   def compactor, do: @compactor
+  def observer, do: @observer
   def supervisor, do: @supervisor
 
-  @doc "Whether the switch is on. Says nothing about whether it is running."
+  @doc """
+  Whether the switch is on for storing and delivering check-ins. Says
+  nothing about whether the intake is running.
+  """
   def enabled?, do: Application.get_env(:lease_plane, :checkin_intake_enabled, false) == true
+
+  @doc "Whether the switch is set to observe. Never true together with `enabled?/0`."
+  def observing?,
+    do:
+      not enabled?() and
+        Application.get_env(:lease_plane, :checkin_intake_observe, false) == true
 
   @doc """
   Reads the switch and the directory from the environment into the
@@ -81,6 +100,12 @@ defmodule UnitaresLeasePlane.CheckinIntake do
       :lease_plane,
       :checkin_intake_enabled,
       Map.get(env, "UNITARES_CHECKIN_INTAKE") == "1"
+    )
+
+    Application.put_env(
+      :lease_plane,
+      :checkin_intake_observe,
+      Map.get(env, "UNITARES_CHECKIN_INTAKE") == "observe"
     )
 
     case Map.get(env, "UNITARES_CHECKIN_INTAKE_DIR") do
@@ -99,14 +124,15 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   `:ok`: a failure is logged and kept for `status/0`, never raised, so
   that the caller's own start cannot fail because of it.
 
-  `opts` may replace `:dir`, `:deliver` and `:lookup`, and pass journal
-  and forwarder settings as `:journal_opts` and `:forwarder_opts`.
+  `opts` may replace `:dir`, `:deliver` and `:lookup`, and pass journal,
+  forwarder and observer settings as `:journal_opts`, `:forwarder_opts` and
+  `:observer_opts`.
   """
   def start_under(parent, opts \\ []) do
     Application.delete_env(:lease_plane, :checkin_intake_start_error)
 
     cond do
-      not enabled?() ->
+      not enabled?() and not observing?() ->
         :ok
 
       not is_binary(dir(opts)) ->
@@ -151,10 +177,38 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     use Supervisor
 
     alias UnitaresLeasePlane.CheckinIntake
-    alias UnitaresLeasePlane.CheckinIntake.{Compactor, Forwarder, Journal, PythonClient}
-
     @impl true
     def init(opts) do
+      if CheckinIntake.observing?(), do: init_observing(opts), else: init_delivering(opts)
+    end
+
+    # No forwarder and no Python client: there is nothing here that could
+    # deliver.
+    defp init_observing(opts) do
+      dir = Path.join(Keyword.fetch!(opts, :dir), "observe")
+
+      journal_opts =
+        opts
+        |> Keyword.get(:journal_opts, [])
+        |> Keyword.merge(dir: dir, name: CheckinIntake.journal())
+
+      observer_opts =
+        opts
+        |> Keyword.get(:observer_opts, [])
+        |> Keyword.merge(
+          journal: CheckinIntake.journal(),
+          dir: dir,
+          name: CheckinIntake.observer()
+        )
+
+      supervise([
+        {Journal, journal_opts},
+        {Observer, observer_opts},
+        {Compactor, compactor_opts(opts)}
+      ])
+    end
+
+    defp init_delivering(opts) do
       case PythonClient.ensure_profile() do
         :ok -> :ok
         {:error, reason} -> raise "checkin intake: http profile failed: #{inspect(reason)}"
@@ -175,19 +229,22 @@ defmodule UnitaresLeasePlane.CheckinIntake do
           lookup: Keyword.get(opts, :lookup, &PythonClient.lookup/1)
         )
 
-      compactor_opts =
-        opts
-        |> Keyword.get(:compactor_opts, [])
-        |> Keyword.merge(journal: CheckinIntake.journal(), name: CheckinIntake.compactor())
-
-      children = [
+      supervise([
         {Journal, journal_opts},
         {Forwarder, forwarder_opts},
-        {Compactor, compactor_opts}
-      ]
+        {Compactor, compactor_opts(opts)}
+      ])
+    end
 
-      # The forwarder holds nothing the journal does not, and must start
-      # again from it whenever the journal does.
+    defp compactor_opts(opts) do
+      opts
+      |> Keyword.get(:compactor_opts, [])
+      |> Keyword.merge(journal: CheckinIntake.journal(), name: CheckinIntake.compactor())
+    end
+
+    # What follows the journal reads its state from it, and must start
+    # again from it whenever the journal does.
+    defp supervise(children) do
       Supervisor.init(children,
         strategy: :rest_for_one,
         max_restarts: CheckinIntake.max_restarts(),
@@ -216,6 +273,15 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   with; the same key with different content is a conflict. Without one, a
   second send is a new report.
 
+  A report that was parked is the exception: sending it again makes it
+  pending again with the arguments just sent, and the receipt says
+  `resubmitted`. A report parked because its session had expired is
+  rescued this way, by the same key and content under a current session.
+
+  The arguments must carry the caller's own proof, `client_session_id` or
+  `continuity_token`. Without one the Python server would infer the caller
+  from the connection, which here is the intake's and not the agent's.
+
   Content is compared as sent, apart from proof and reply format. The
   Python server fills in its defaults first, so a field left out once and
   sent as its default the next time is a conflict here and a replay there.
@@ -231,6 +297,7 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   def submit(params) when is_map(params) do
     with {:ok, queue_key} <- queue_key(params),
          {:ok, arguments} <- arguments(params),
+         :ok <- check_proof(arguments),
          {:ok, key, origin} <- effective_key(arguments),
          {:ok, canonical} <- canonical(arguments),
          :ok <- check_size(canonical),
@@ -261,23 +328,23 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   defp append(attrs, origin, retry? \\ true) do
     case Journal.append(@journal, attrs) do
       {:ok, ordinal} ->
-        {:ok, receipt(attrs, origin, ordinal, false)}
+        {:ok, receipt(attrs, origin, ordinal, :new)}
 
-      {:ok, :duplicate, ordinal} ->
-        {:ok, receipt(attrs, origin, ordinal, true)}
+      {:ok, known, ordinal} when known in [:duplicate, :resubmitted] ->
+        {:ok, receipt(attrs, origin, ordinal, known)}
 
       {:error, :id_conflict} ->
         {:error, :key_conflict}
 
       {:error, :full} ->
-        # Full may mean full of settled history. Take that out and try
-        # once more before refusing a report there is room for. With
-        # nothing settled a rewrite frees nothing and only holds the
-        # journal up, so none is made.
-        if retry? and Journal.stats(@journal).settled_held > 0 and
-             Journal.compact(@journal) == :ok,
-           do: append(attrs, origin, false),
-           else: {:error, :full}
+        # Full may mean full of history. Take that out and try once more
+        # before refusing a report there is room for. With no history a
+        # rewrite frees nothing and only holds the journal up, so none is
+        # made; the second try still is, because no history now can mean
+        # that another caller's rewrite has just made the room.
+        if retry? and make_room() == :ok,
+          do: append(attrs, origin, false),
+          else: {:error, :full}
 
       {:error, :integrity} ->
         {:error, :fenced}
@@ -290,13 +357,21 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     :exit, _reason -> {:error, :unavailable}
   end
 
-  defp receipt(attrs, origin, ordinal, duplicate?) do
+  # The count waits as long as a rewrite may take: it can queue behind one.
+  defp make_room do
+    if Compactor.history?(Journal.stats(@journal, 60_000)),
+      do: Journal.compact(@journal),
+      else: :ok
+  end
+
+  defp receipt(attrs, origin, ordinal, arrival) do
     %{
       intake_id: attrs.id,
       idempotency_key: attrs.key,
       key_origin: origin,
       ordinal: ordinal,
-      duplicate: duplicate?,
+      duplicate: arrival != :new,
+      resubmitted: arrival == :resubmitted,
       stored: true,
       accepted_by_server: "not_yet_known"
     }
@@ -315,9 +390,21 @@ defmodule UnitaresLeasePlane.CheckinIntake do
   defp arguments(%{"arguments" => arguments}) when is_map(arguments), do: {:ok, arguments}
   defp arguments(_params), do: {:error, {:invalid, "arguments must be an object"}}
 
+  defp check_proof(arguments) do
+    if Enum.any?(~w(client_session_id continuity_token), &text?(arguments[&1])),
+      do: :ok,
+      else: {:error, {:invalid, "arguments must carry client_session_id or continuity_token"}}
+  end
+
+  defp text?(value), do: is_binary(value) and String.valid?(value) and String.trim(value) != ""
+
+  # The Python server refuses a blank key, so one is refused here first.
   defp effective_key(%{"idempotency_key" => key})
-       when is_binary(key) and key != "" and byte_size(key) <= @max_key_bytes,
-       do: {:ok, key, :caller}
+       when is_binary(key) and byte_size(key) <= @max_key_bytes do
+    if text?(key),
+      do: {:ok, key, :caller},
+      else: {:error, {:invalid, "idempotency_key must not be blank"}}
+  end
 
   defp effective_key(%{"idempotency_key" => _other}),
     do: {:error, {:invalid, "idempotency_key must be a string of 1 to #{@max_key_bytes} bytes"}}
@@ -361,20 +448,44 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
   defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 
+  # ── Observing ─────────────────────────────────────────────────────────
+
+  @doc """
+  Records one notice about a check-in the Python server is handling. See
+  `Observer` for its fields. Returns `:ok` or `{:error, reason}` with
+  `reason` one of `{:invalid, detail}`, `:full`, `:fenced`, `:not_running`
+  and `:unavailable`.
+  """
+  @spec notice(term()) :: :ok | {:error, term()}
+  def notice(params) when is_map(params) do
+    case Observer.notice(@observer, params) do
+      :ok -> :ok
+      {:error, {:invalid, _detail}} = error -> error
+      {:error, :full} -> {:error, :full}
+      {:error, :integrity} -> {:error, :fenced}
+      {:error, _reason} -> {:error, :unavailable}
+    end
+  catch
+    :exit, {:noproc, _} -> {:error, :not_running}
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  def notice(_params), do: {:error, {:invalid, "body must be an object"}}
+
   # ── Status ────────────────────────────────────────────────────────────
 
   @doc """
   The intake's state for the health route. Never raises and never waits
   longer than #{@status_timeout_ms} ms on either process.
 
-  `state` is `"off"`, `"running"`, `"fenced"` (the journal found a gap and
+  `state` is `"off"`, `"running"`, `"observing"`, `"fenced"` (the journal found a gap and
   refuses new items), `"degraded"` (one of its two processes did not
   answer), `"start_failed"` or `"stopped"`.
   """
   @spec status() :: map()
   def status do
     cond do
-      not enabled?() ->
+      not enabled?() and not observing?() ->
         %{enabled: false, state: "off"}
 
       error = Application.get_env(:lease_plane, :checkin_intake_start_error) ->
@@ -382,6 +493,9 @@ defmodule UnitaresLeasePlane.CheckinIntake do
 
       is_nil(Process.whereis(@supervisor)) ->
         %{enabled: true, state: "stopped"}
+
+      observing?() ->
+        observing_status(ask(&Journal.stats/1, @journal), ask(&Observer.summary/1, @observer))
 
       true ->
         running_status(ask(&Journal.stats/1, @journal), ask(&Forwarder.stats/1, @forwarder))
@@ -400,6 +514,19 @@ defmodule UnitaresLeasePlane.CheckinIntake do
     |> Map.merge(journal_status(journal))
     |> Map.put(:forwarder, forwarder)
     |> Map.put(:receipt_lookup, PythonClient.receipt_lookup_state())
+  end
+
+  defp observing_status(journal, observed) do
+    state =
+      cond do
+        is_nil(journal) or is_nil(observed) -> "degraded"
+        journal.integrity != :ok -> "fenced"
+        true -> "observing"
+      end
+
+    %{enabled: true, state: state}
+    |> Map.merge(journal_status(journal))
+    |> Map.put(:observed, observed)
   end
 
   defp journal_status(nil), do: %{journal: nil}

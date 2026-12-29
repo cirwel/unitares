@@ -560,7 +560,7 @@ async def test_age_and_postgres_stats_exclude_cold_and_sort_descending(
 
 @pytest.mark.asyncio
 async def test_self_edits_suppress_self_notice_but_preserve_prior_cross_agent_notice(
-    live_postgres_backend, monkeypatch
+    live_postgres_backend, monkeypatch, no_live_embeddings
 ):
     db = live_postgres_backend
     pg_kg = KnowledgeGraphPostgres()

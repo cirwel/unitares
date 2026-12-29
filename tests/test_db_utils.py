@@ -272,6 +272,7 @@ async def ensure_test_database_schema() -> None:
         try:
             connected_db = await conn.fetchval("SELECT current_database()")
             _assert_safe_test_db_name(str(connected_db or ""))
+            await _execute_sql_file(conn, "db/postgres/init-extensions.sql")
             has_core_schema = await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = 'core')"
             )
@@ -354,6 +355,7 @@ async def ensure_test_database_schema() -> None:
 TRUNCATE_TABLES = [
     "assessment.checkpoint_deliveries",
     "core.checkpoint_outbox",
+    "core.tactical_predictions",
     "core.checkpoints",
     "core.checkpoint_streams",
     "core.calibration_writer_receipts",
@@ -370,6 +372,8 @@ TRUNCATE_TABLES = [
     "core.substrate_claims",
     "core.session_bindings",
     "core.onboard_pins",
+    "core.oauth_state",
+    "core.provider_cooldowns",
     "core.sessions",
     "core.identities",
     "core.agents",
@@ -380,6 +384,9 @@ TRUNCATE_TABLES = [
     "audit.outcome_events",
     "knowledge.change_notices",
     "knowledge.notice_preferences",
+    "knowledge.discovery_concepts",
+    "knowledge.concept_relations",
+    "knowledge.concepts",
     "knowledge.discovery_edges",
     "knowledge.discovery_tags",
     "knowledge.discoveries",

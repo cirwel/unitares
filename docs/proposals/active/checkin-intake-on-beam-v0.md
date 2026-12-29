@@ -4,7 +4,8 @@
 and the build of a version that runs alongside Python without affecting agents (§5, stages 0 and 1).
 It does **not** cover routing real check-ins through the intake: stage 2 returns to the operator with
 the stage 0 and stage 1 results. The §1 approval is this cut's authorisation; no separate
-§11-style gate document is owed for stages 0 and 1. Nothing in this document is built yet.
+§11-style gate document is owed for stages 0 and 1. Stage 0 is built and drilled,
+and stage 1 is built. Both are off by default, and no real check-in has gone through either.
 
 **Reviewed 2026-12-24, before any code:** three independent lanes (code against design, live
 system against stated facts, framing) and one second-family critique. Their findings changed §2,
@@ -222,8 +223,26 @@ are stated in the stage 2 proposal with the measured numbers.
 | **2. Hold and retry real check-ins** | Python hands each check-in to the intake before its first database wait, carrying a delivery grant (§7.2), and answers with a receipt when the assessment does not finish within a set deadline. Needs P3 for "result pending". | Receipt instead of an error | **No. Operator, with stage 0 and 1 results** |
 | **3. Callers that post to the intake directly** | The plugin's automatic check-ins post to the intake; Python verifies identity at delivery. | Automatic check-ins survive a Python restart | **No. Operator, after stage 2** |
 
-**What stage 1 does and does not show.** It shows journal capacity, notice loss, volume and arrival
-order on real traffic. It does not test delivery, retry or attribution: Python supplies both sides
+**How stage 1 is switched on.** Two flags, one on each side. `UNITARES_CHECKIN_INTAKE=observe`
+starts a journal and an observer on the lease plane, with no forwarder and the submit route closed,
+so that tree cannot deliver. Its files are in an `observe` directory the delivering intake never
+opens. `UNITARES_CHECKIN_INTAKE_NOTICES=1` makes Python send the notices. A notice holds the report's
+size and no text, session id or agent id; the journal stores that many empty bytes, so it grows as it
+would with the reports. The identity in an outcome is the database's identity number. Counts are
+under `checkin_intake.observed` on the authenticated `/v1/health`, and in one file per run; the
+observer's module documentation says what each does and does not mean. The arrival notice is sent
+when the tool call reaches the server, before its identity is resolved, because a stalled database
+holds a check-in there first. The server's own heartbeats are not tool calls and are not seen.
+
+**Before the counts are used.** Compare the accepted check-ins with the checkpoints the ledger
+recorded over the same time. Notices lost with a stopped process, or never acknowledged because the
+address or the token is wrong, appear in no count on the lease plane; the second also logs a warning
+on the Python side.
+
+**What stage 1 does and does not show.** It shows report sizes and arrival rate, notice loss, how
+often check-ins of one identity overlap, and how long callers wait, on real traffic. The rate and an
+outage length size the journal's bound; the observing journal's own size does not, since outcomes
+clear it. It does not test delivery, retry or attribution: Python supplies both sides
 of that comparison. Loss, duplication and attribution rest on the stage 0 drills, and the stage 2
 proposal says so.
 

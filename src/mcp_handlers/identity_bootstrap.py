@@ -12,6 +12,8 @@ import asyncio
 import logging
 import os
 
+from src.tool_call_sets import call_set
+
 logger = logging.getLogger(__name__)
 
 
@@ -960,31 +962,34 @@ def inferred_binding_refusal_payload(
 #     unconditionally with NO substrate-resident exemption — covering operator,
 #     admin, observe, calibration, config, lifecycle, dialectic, export,
 #     external-egress/delegation, dashboard, and process-binding surfaces.
-_INFERRED_BINDING_HANDLER_OWNED_TOOLS = frozenset({
-    "process_agent_update",
-    "leave_note",
-})
+_INFERRED_BINDING_HANDLER_OWNED_CALLS = call_set(
+    "identity_bootstrap.inferred_binding_handler_owned",
+    tools=("process_agent_update", "leave_note"),
+    actions=(
+        ("knowledge", "store"),
+        ("knowledge", "update"),
+        ("knowledge", "note"),
+        ("knowledge", "cleanup"),
+        ("knowledge", "synthesize"),
+        ("knowledge", "supersede"),
+        ("knowledge", "promote"),
+        ("knowledge", "audit"),
+    ),
+)
 
-_INFERRED_BINDING_HANDLER_OWNED_ACTIONS = frozenset({
-    ("knowledge", "store"),
-    ("knowledge", "update"),
-    ("knowledge", "note"),
-    ("knowledge", "cleanup"),
-    ("knowledge", "synthesize"),
-    ("knowledge", "supersede"),
-    ("knowledge", "promote"),
-    ("knowledge", "audit"),
-})
-
-_INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS = frozenset({
-    "outcome_event",
-    "record_progress_pulse",
-    "mark_response_complete",
-    "get_trajectory_status",
-    "verify_trajectory_identity",
-    "outcome_correlation",
-    "simulate_update",
-})
+_INFERRED_BINDING_RESIDENT_EXEMPT_CALLS = call_set(
+    "identity_bootstrap.inferred_binding_resident_exempt",
+    tools=(
+        "outcome_event",
+        "record_progress_pulse",
+        "mark_response_complete",
+        "get_trajectory_status",
+        "verify_trajectory_identity",
+        "outcome_correlation",
+        "simulate_update",
+    ),
+)
+_INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS = _INFERRED_BINDING_RESIDENT_EXEMPT_CALLS.tools
 
 _POLICY_SEVERITY = {
     "handler_owned": 0,
@@ -1002,11 +1007,14 @@ def inferred_binding_policy_class(
     external-egress, and future required tools never inherit substrate-resident
     exemption by default.
     """
-    if canonical_name in _INFERRED_BINDING_HANDLER_OWNED_TOOLS:
+    if canonical_name in _INFERRED_BINDING_HANDLER_OWNED_CALLS.tools:
         return "handler_owned"
-    if isinstance(action, str) and (canonical_name, action) in _INFERRED_BINDING_HANDLER_OWNED_ACTIONS:
+    if (
+        isinstance(action, str)
+        and (canonical_name, action) in _INFERRED_BINDING_HANDLER_OWNED_CALLS.actions
+    ):
         return "handler_owned"
-    if canonical_name in _INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS:
+    if canonical_name in _INFERRED_BINDING_RESIDENT_EXEMPT_CALLS.tools:
         return "reject"
     return "reject_no_exempt"
 

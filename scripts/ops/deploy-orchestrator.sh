@@ -13,12 +13,16 @@
 # THREE THINGS THIS SERVICE DOES DIFFERENTLY — all load-bearing:
 #
 # 1. RESTART ONLY WHEN ITS OWN CODE CHANGED. The worktree tracks all of master,
-#    but the orchestrator only runs elixir/agent_orchestrator, and that subdir
-#    has not changed since 2026-06-29 while the tree drifted 200+ commits. A
-#    restart is genuine risk here (see 3) and "N commits behind" is NOT evidence
-#    the orchestrator needs one. So the ff always runs — keeping `behind` a real
-#    signal instead of permanent noise — but the restart is gated on the subdir
-#    actually differing. --force overrides.
+#    but the orchestrator only runs what RUNTIME_PATHS below lists: its own
+#    app, the SDK it compiles in, and the Python its launch profiles are
+#    generated from and point at. A restart is genuine risk here (see 2) and "N commits behind"
+#    is NOT evidence the orchestrator needs one. So the ff always runs — keeping
+#    `behind` a real signal instead of permanent noise — but the restart is
+#    gated on that code differing from the revision this script last saw come up
+#    healthy (RUNNING_REV_FILE), NOT from the pre-ff HEAD: the ff precedes the
+#    migration, compile and test steps, so if one of those stops a run, the next
+#    ff is empty and a pre-ff comparison would skip the restart from then on.
+#    --force overrides.
 #
 # 2. bootout + bootstrap, NOT `kickstart -k`. The plist carries the worktree
 #    path in ProgramArguments/WorkingDirectory and env in EnvironmentVariables;
@@ -47,13 +51,45 @@
 # service's alone, so there is nothing else to disturb.
 set -euo pipefail
 
+APP_SUBDIR="elixir/agent_orchestrator"
+# What the orchestrator runs from. start.sh generates the launch profiles with
+# orchestrator-profiles.py at every start, so a change there or in the modules it
+# imports needs a restart as much as an Elixir change does. The programs the
+# profiles launch are listed with the folders their helpers live in; each launch
+# reads those from disk, and listing them keeps this worktree from lagging.
+# Not covered: the server modules the dialectic reviewer reaches through package
+# imports (most of src/), which would restart the node on nearly every commit.
+# They arrive with the next fast-forward and need no restart.
+# --runtime-paths prints the list for a deployment inventory's subdir column.
+# tests/test_orchestrator_runtime_paths.py checks it against the code. One token
+# per entry, no globs: deploy-status.sh word-splits the list.
+RUNTIME_PATHS=(
+  "$APP_SUBDIR"
+  elixir/unitares_sdk
+  scripts/ops/orchestrator-profiles.py
+  src/__init__.py
+  src/dialectic_reviewer_config.py
+  src/inference_config.py
+  src/local_inference_env.py
+  src/trusted_networks.py
+  src/mcp_handlers/support
+  agents/common
+  agents/dialectic_reviewer
+  agents/sdk/src
+  docs/operations/adopt-lane-brief.md
+)
+if [ "$#" = 1 ] && [ "$1" = --runtime-paths ]; then
+  echo "${RUNTIME_PATHS[*]}"
+  exit 0
+fi
+
 REPO="${UNITARES_REPO:?set the source repository path}"
 DEPLOY="${UNITARES_ORCHESTRATOR_DEPLOY:?set the dedicated deployment worktree path}"
-APP_SUBDIR="elixir/agent_orchestrator"
 LABEL="com.unitares.agent-orchestrator"
 PLIST="${UNITARES_ORCHESTRATOR_PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
 PORT="${AGENT_ORCHESTRATOR_HTTP_PORT:-8789}"
 LOG="${UNITARES_ORCHESTRATOR_LOG:-$HOME/Library/Logs/unitares-agent-orchestrator.log}"
+RUNNING_REV_FILE="${UNITARES_DEPLOY_STATE_DIR:-$HOME/.unitares/deploy-state}/$LABEL.running-rev"
 UID_NUM="$(id -u)"
 TAG="deploy-orch"
 
@@ -93,25 +129,27 @@ deploy_lib_require_plist_target "$TAG" "$PLIST" "$DEPLOY/$APP_SUBDIR" \
 # --detach: `master` is checked out in unitares-deploy, and git permits one
 # branch checkout per repo, so this tree must be detached at origin/master.
 deploy_lib_ff_worktree "$TAG" "$REPO" "$DEPLOY" --detach
-PREV="$DEPLOY_LIB_PREV"
 NOW="$(git -C "$DEPLOY" rev-parse HEAD)"
 
-# Did the orchestrator's OWN code move? Empty diff => the running node is
-# already on this code and a restart buys nothing but risk. The SDK path dep
-# (elixir/unitares_sdk, mix.exs) compiles INTO this node — an SDK-only
-# classifier fix without it here would leave the live service on stale code.
-CODE_CHANGED=0
-if [ "$PREV" != "$NOW" ] && [ -n "$(git -C "$DEPLOY" diff --name-only "$PREV" "$NOW" -- "$APP_SUBDIR" elixir/unitares_sdk 2>/dev/null)" ]; then
-  CODE_CHANGED=1
+# Did the orchestrator's OWN code move since it last came up healthy? No diff =>
+# the running node is already on this code and a restart buys nothing but risk.
+# With no record, or one git cannot resolve, what is running is unknown:
+# restart and record it. `git diff --quiet` is non-zero for "differs" and for
+# "bad revision", so both restart.
+RUNNING="$(cat "$RUNNING_REV_FILE" 2>/dev/null || true)"
+CODE_CHANGED=1
+if [ -n "$RUNNING" ] \
+  && git -C "$DEPLOY" diff --quiet "$RUNNING" "$NOW" -- "${RUNTIME_PATHS[@]}" 2>/dev/null; then
+  CODE_CHANGED=0
 fi
 
 if [ "$CODE_CHANGED" = 0 ] && [ "$FORCE" = 0 ]; then
-  echo "[$TAG] $APP_SUBDIR unchanged ${PREV:0:8}..${NOW:0:8} — worktree is current, NOT restarting."
-  echo "[$TAG] (the orchestrator's code has been frozen since 2026-06-29; commit distance on the"
-  echo "[$TAG]  shared history is not evidence it is stale. Use --force to restart anyway.)"
+  echo "[$TAG] nothing it runs from changed since the running revision (${RUNNING:0:8}..${NOW:0:8}) — NOT restarting."
+  echo "[$TAG] (commit distance on the shared history is not evidence it is stale; --force restarts anyway.)"
   # The lock releases via deploy-lib's EXIT trap; do not release it by hand.
   exit 0
 fi
+echo "[$TAG] restart needed: last healthy revision ${RUNNING:-not recorded}, deploying ${NOW:0:8}"
 
 # ── Migration preflight (gate, not silent) ───────────────────────────────────
 # This service is deliberately NOT pinned to the shared unitares-deploy worktree
@@ -167,6 +205,9 @@ fi
 # deploy with no orchestrator running at all.
 echo "[$TAG] restarting $LABEL (bootout + bootstrap — kickstart would reuse the old service definition)"
 LOG_OFFSET="$(deploy_lib_log_size "$LOG")"
+# From here the old revision is no longer what is running. Without this, a failed
+# restart followed by a revert to that revision's code would diff empty and skip.
+rm -f "$RUNNING_REV_FILE"
 launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
 if ! launchctl bootstrap "gui/$UID_NUM" "$PLIST" 2>/dev/null; then
   echo "[$TAG] first bootstrap failed (the documented I/O footgun) — retrying"
@@ -190,6 +231,9 @@ verify_orchestrator() {
 }
 
 if deploy_lib_poll 20 3 verify_orchestrator; then
+  # Only here: an earlier exit leaves the old record, or none, so the next run retries.
+  { mkdir -p "$(dirname "$RUNNING_REV_FILE")" && printf '%s\n' "$NOW" > "$RUNNING_REV_FILE"; } \
+    || echo "[$TAG] WARN — could not write $RUNNING_REV_FILE; the next deploy may restart again." >&2
   echo "[$TAG] OK — orchestrator serving on :$PORT from $DEPLOY @ $(git -C "$DEPLOY" rev-parse --short HEAD)"
   # Note 4. The not-configured warning is logged at boot, before the port
   # answers, so it is already there; a configured-but-unreachable database

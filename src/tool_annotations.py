@@ -464,6 +464,14 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "idempotentHint": False,
         "openWorldHint": False,
     },
+    "file_claim": {
+        # override ends another agent's claim; a repeated claim moves its expiry.
+        "title": "File Claims",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
     "self_recovery": {
         # A resume drops the pause and cooldown timestamps, and every attempt
         # — refused ones included — stamps a fresh recovery_attempt_at.

@@ -292,15 +292,15 @@ def test_database_image_builds_pgvector_from_a_verified_commit():
 @pytest.mark.parametrize(
     "var_prefix, repo_url, subdir",
     [
-        ("AGE", "https://github.com/apache/age.git", "age"),
         ("PGVECTOR", "https://github.com/pgvector/pgvector.git", "vector"),
     ],
 )
 def test_glama_install_builds_extensions_from_verified_commits(var_prefix, repo_url, subdir):
     """docker/glama/install.sh verifies each cloned extension tag against a
     full 40-hex commit pin before running make, with no HEAD-moving git
-    commands in between."""
+    commands in between, and no longer builds retired Apache AGE."""
     script = (ROOT / "docker/glama/install.sh").read_text()
+    assert "apache/age" not in script
     version_pin = re.search(rf'^{var_prefix}_VERSION="([^"]+)"$', script, re.M)
     commit_pin = re.search(rf'^{var_prefix}_COMMIT="([0-9a-f]{{40}})"$', script, re.M)
     assert version_pin, f"{var_prefix}_VERSION must be defined in docker/glama/install.sh"

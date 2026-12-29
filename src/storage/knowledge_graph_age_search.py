@@ -838,6 +838,8 @@ class KnowledgeGraphAGESearchMixin:
             references_files=d.get("references_files", []),
             resolved_at=d.get("resolved_at"),
             updated_at=d.get("updated_at"),
+            archived_at=d.get("archived_at"),
+            archive_reason=d.get("archive_reason"),
             confidence=d.get("confidence"),
             provenance=d.get("provenance"),
             provenance_chain=d.get("provenance_chain"),
@@ -892,6 +894,8 @@ class KnowledgeGraphAGESearchMixin:
             references_files=metadata.get("references_files", []),
             resolved_at=node_data.get("resolved_at"),
             updated_at=node_data.get("updated_at"),
+            archived_at=node_data.get("archived_at"),
+            archive_reason=node_data.get("archive_reason"),
             confidence=metadata.get("confidence"),
             provenance=metadata.get("provenance"),
             provenance_chain=metadata.get("provenance_chain"),
@@ -2109,6 +2113,17 @@ class KnowledgeGraphAGESearchMixin:
             except Exception as e:
                 logger.warning(f"Failed to create reverse edge: {e}")
 
+        # Mirror manual RELATED_TO edges into canonical SQL so AGE-mode linking
+        # never introduces new SQL/AGE edge drift during transition.
+        if edges_created and callable(getattr(db, "kg_link_discoveries_sql", None)):
+            try:
+                weight_val = float(strength) if strength is not None else 1.0
+                await db.kg_link_discoveries_sql(
+                    edges_created, weight=weight_val, reason=reason
+                )
+            except Exception as e:
+                logger.warning(f"Failed to mirror linked discoveries into SQL (non-fatal): {e}")
+
         return {
             "success": True,
             "edges_created": edges_created,
@@ -2476,6 +2491,20 @@ class KnowledgeGraphAGESearchMixin:
         return sql_res
 
 
+    async def get_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each id to the entries stored as a correction of it, newest first."""
+        if not discovery_ids:
+            return {}
+        try:
+            db = await self._get_db()
+            return await db.kg_get_corrected_by(discovery_ids)
+        except Exception as e:
+            logger.debug(f"get_corrected_by SQL read failed (non-fatal): {e}")
+            return {}
+
     async def get_superseded_by(
         self,
         discovery_ids: List[str],
@@ -2723,11 +2752,14 @@ class KnowledgeGraphAGESearchMixin:
                     UPDATE {_DISCOVERIES_TABLE}
                     SET status = 'archived',
                         resolved_at = COALESCE(resolved_at, now()),
+                        archived_at = now(),
+                        archive_reason = $2,
                         updated_at = now()
                     WHERE id = ANY($1::text[])
                     RETURNING id
                     """,
                     discovery_ids,
+                    reason,
                 )
             archived_ids = {r["id"] for r in rows}
             errors = [

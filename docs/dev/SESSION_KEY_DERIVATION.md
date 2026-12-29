@@ -23,7 +23,7 @@ Highest to lowest (`_derive_session_key_impl` docstring is the source of truth):
 | 2 | `client_session_id` | explicit caller-provided proof string | strong, explicit |
 | 3 | `mcp_session_id` | MCP protocol `mcp-session-id` header | stable per protocol session |
 | 4 | `x_session_id` | `X-Session-ID` HTTP header | stable, client-chosen |
-| 5 | `oauth_client_id` + pin | `oauth:CLIENT_ID` from the Bearer token, checking any recent onboard pin first | per OAuth client (shared across chats; pinned to recent onboard when live) |
+| 5 | `oauth_client_id` + pin | `oauth:CLIENT_ID` from the Bearer token, checking any recent onboard pin first | per OAuth client (application principal, not a durable strict-mode session; pinned to recent onboard when live) |
 | 6 | `x_client_id` | `X-Client-Id` / `X-MCP-Client-Id` header | stable-ish |
 | 7 | `ip_ua_fingerprint` + pin | `IP:MD5(UA)[:6]`, then a Redis onboard-pin lookup | **unstable** — derived, needs a pin |
 | 8 | contextvars fallback | ambient request context | backward-compat only |
@@ -54,7 +54,10 @@ derivation ignores both.
 - **`caller_asserted`** — the caller *transmitted a proof in this request*:
   `continuity_token`, `mcp_session_id`, `x_session_id`, `x_client_id` (the
   `_CALLER_ASSERTED_SOURCES` set), plus an explicit `client_session_id`
-  **only if it was not transport-injected**.
+  **only if it was not transport-injected and is not an inferred key shape**
+  (`oauth:*`, `IP:ua6`, `ua:*`, `stdio:*` are ignored as caller-supplied
+  `client_session_id` values so shared principals cannot be laundered into
+  caller-asserted proof).
   - **Connection-scoped `mcp_session_id` on the centralized strict gate:**
     `derive_session_key` keeps `mcp_session_id` in `_CALLER_ASSERTED_SOURCES`
     so handler-owned check-ins (`process_agent_update`) and knowledge writes
@@ -75,7 +78,8 @@ derivation ignores both.
 - **`server_inferred`** — everything the server *derived* or inferred from a
   shared transport/client credential rather than a per-session proof:
   `oauth_client_id` (an OAuth application principal shared across chats under
-  that connector), the IP/UA fingerprint, the pin lookup, the contextvar/stdio
+  that connector — never persisted to or resumed from durable session stores
+  under `STRICT_IDENTITY_REQUIRED=true`), the IP/UA fingerprint, the pin lookup, the contextvar/stdio
   fallbacks, an invalid token, and a `client_session_id` the transport injected
   on the caller's behalf. These can resolve a session for a write in non-strict
   deployments, and never answer a pre-onboard read. Under strict identity:

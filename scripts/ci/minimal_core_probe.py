@@ -29,7 +29,6 @@ LOG_SIGNATURES = [
     "degraded-local",
     "Redis connection failed",
     "missing required extension(s)",
-    "LOAD 'age' failed",
     "Cypher query failed",
 ]
 
@@ -312,23 +311,44 @@ def coordination_demo() -> dict:
     return {"ok": out.returncode == 0, "rc": out.returncode, "error": None if out.returncode == 0 else tail}
 
 
-def lineage_graph(state: dict, compose: list[str]) -> dict:
-    """Onboard a child with declared lineage; the server writes the AGE SPAWNED
-    edge in the background and logs which way it went."""
+def lineage_graph(state: dict) -> dict:
+    """Onboard a child with declared lineage and verify the canonical
+    relational parent_agent_id / spawn_reason row in PostgreSQL core.identities."""
     if not state.get("uuid"):
         return {"ok": False, "error": "no identity"}
     r = call("onboard", {"name": "matrix-child", "force_new": True,
                          "parent_agent_id": state["uuid"], "spawn_reason": "subagent"})
-    if failed(r) or not first(r, "uuid"):
+    child_uuid = first(r, "uuid")
+    if failed(r) or not child_uuid:
         return {"ok": False, "error": "child onboard: " + (failed(r) or "no uuid")}
-    for _ in range(15):
-        text = service_logs(compose, "governance-mcp")
-        if "SPAWNED edge creation failed" in text:
-            return {"ok": False, "error": "SPAWNED edge creation failed (graph write)"}
-        if "[SPAWNED] Created edge" in text:
-            return {"ok": True}
-        time.sleep(2)
-    return {"ok": False, "error": "no SPAWNED log line within 30s"}
+    if not isinstance(child_uuid, str) or "\x00" in child_uuid:
+        return {"ok": False, "error": f"invalid child uuid: {child_uuid!r}"}
+    safe_id = child_uuid.replace("'", "''")
+    sql = (
+        "select json_build_object('parent_agent_id', parent_agent_id, 'spawn_reason', spawn_reason) "
+        f"from core.identities where agent_id = '{safe_id}'"
+    )
+    out = subprocess.run([*PG, sql], capture_output=True, text=True, timeout=30)
+    if out.returncode != 0:
+        return {"ok": False, "error": f"core.identities query failed: {out.stderr.strip()[:200]}"}
+    raw = out.stdout.strip()
+    if not raw:
+        return {"ok": False, "error": f"child {child_uuid} missing from core.identities"}
+    try:
+        row = json.loads(raw)
+    except ValueError:
+        return {"ok": False, "error": f"unexpected core.identities row: {raw[:200]}"}
+    got_parent = row.get("parent_agent_id")
+    got_reason = row.get("spawn_reason")
+    if got_parent != state["uuid"] or got_reason != "subagent":
+        return {
+            "ok": False,
+            "error": (
+                f"lineage mismatch: parent_agent_id={got_parent!r} "
+                f"(expected {state['uuid']!r}), spawn_reason={got_reason!r}"
+            ),
+        }
+    return {"ok": True, "child_uuid": child_uuid, "parent_agent_id": got_parent, "spawn_reason": got_reason}
 
 
 def service_logs(compose: list[str], service: str) -> str:
@@ -394,7 +414,7 @@ def run(config: str, out: Path, compose: list[str], up_rc: int) -> None:
                          ("identity", lambda: identity_flow(state)),
                          ("knowledge", lambda: knowledge_flow(state)),
                          ("core_record", lambda: core_record(compose)),
-                         ("lineage_graph", lambda: lineage_graph(state, compose)),
+                         ("lineage_graph", lambda: lineage_graph(state)),
                          ("dialectic", lambda: dialectic_flow(state)),
                          ("coordination_demo", coordination_demo),
                          ("logs_before_restart", lambda: log_signatures(compose)),

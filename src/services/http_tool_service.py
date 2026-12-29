@@ -45,10 +45,29 @@ from src.services.tool_usage_recorder import (
     resolve_audit_agent_id,
     resolve_minted_agent_id,
 )
+from src.tool_call_sets import call_set
 from src.wave3a_beam_proxy import proxy_to_beam
-from src.wave3a_routing import get_route as wave3a_get_route
+from src.wave3a_routing import get_route as wave3a_get_route, probe_supports_call
 
 ToolHandler = Callable[[Dict[str, Any]], Awaitable[Any]]
+
+_REST_PROBE_CALLS = call_set(
+    "rest.probe_arguments",
+    tools={"health_check", "describe_tool"},
+    actions={("admin", "server_info")},
+)
+
+# Narrow legacy non-UUID name-reference pass-through: ONLY handlers that
+# enforce their own unbound/unproven-agent_id rules (knowledge, leave_note,
+# process_agent_update) may inspect a non-UUID agent_id without a resolved
+# context binding. Allowing a blanket pass-through for all other tools let
+# an unbound REST caller pass ``{"agent_id": "foo"}`` into admin,
+# calibration, dashboard, delegate_inference, and other handlers that never
+# call require_registered_agent.
+_LEGACY_UNBOUND_NAME_CALLS = call_set(
+    "rest.legacy_unbound_name",
+    tools=("process_agent_update", "knowledge", "leave_note"),
+)
 
 
 # Envelope keys that are transport metadata — stripped before handing the
@@ -281,6 +300,14 @@ async def _execute_http_get_governance_metrics(arguments: Dict[str, Any]) -> Any
 
 
 async def _execute_http_health_check(arguments: Dict[str, Any]) -> Any:
+    from src.diagnostic_visibility import can_read_diagnostics
+
+    if not can_read_diagnostics():
+        # Do not run deep checks (or expose their exception strings) on
+        # behalf of an unbound caller. The MCP handler reads the cache.
+        from src.mcp_handlers.admin.handlers import handle_health_check
+
+        return await handle_health_check(arguments)
     return await get_health_check_data(arguments)
 
 
@@ -393,18 +420,7 @@ def _strict_identity_refusal_or_none(
             return None
     except Exception:
         pass
-    # Narrow legacy non-UUID name-reference pass-through: ONLY handlers that
-    # enforce their own unbound/unproven-agent_id rules (knowledge, leave_note,
-    # process_agent_update) may inspect a non-UUID agent_id without a resolved
-    # context binding. Allowing a blanket pass-through for all other tools let
-    # an unbound REST caller pass ``{"agent_id": "foo"}`` into admin,
-    # calibration, dashboard, delegate_inference, and other handlers that never
-    # call require_registered_agent.
-    _LEGACY_UNBOUND_NAME_TOOLS = frozenset(
-        {"process_agent_update", "knowledge", "leave_note"}
-    )
-    canonical_tool, _, _ = resolve_canonical_action_and_source(tool_name, views[-1])
-    if canonical_tool in _LEGACY_UNBOUND_NAME_TOOLS and all(
+    if _LEGACY_UNBOUND_NAME_CALLS.matches(tool_name, views[-1]) and all(
         isinstance(view, dict) and view.get("agent_id") for view in views
     ):
         from src.http_routes.access import looks_like_uuid
@@ -503,6 +519,25 @@ async def _inferred_binding_refusal_or_none(
     return refusal
 
 
+def _http_probe_arguments(tool_name: str, arguments: dict) -> dict | None:
+    """Separate REST transport metadata from the request the probe understands."""
+    if not _REST_PROBE_CALLS.matches(tool_name, arguments):
+        return arguments
+
+    from src.diagnostic_visibility import can_read_diagnostics
+    from src.mcp_handlers.context import get_csid_transport_injected
+
+    # Privileged REST health reads run live checks, never the snapshot probe.
+    if tool_name == "health_check" and can_read_diagnostics():
+        return None
+    probe = arguments.copy()
+    if get_csid_transport_injected() or not probe.get("client_session_id"):
+        probe.pop("client_session_id", None)
+    probe.pop("client_hint", None)
+    probe.pop("model_type", None)
+    return probe
+
+
 async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
     """Execute a tool for the HTTP API.
 
@@ -574,11 +609,12 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         # the existing Python path — same fallback semantics as the MCP
         # wrapper at ``src/mcp_server.py::get_tool_wrapper``.
         beam_url = wave3a_get_route(tool_name)
-        if beam_url is not None:
+        probe_args = _http_probe_arguments(tool_name, arguments) if beam_url is not None else None
+        if probe_args is not None and probe_supports_call(tool_name, probe_args):
             proxy_result = await proxy_to_beam(
                 tool_name=tool_name,
                 beam_url=beam_url,
-                kwargs=arguments,
+                kwargs=probe_args,
             )
             if proxy_result.ok:
                 latency_ms = int((time.monotonic() - t0) * 1000)
@@ -604,7 +640,12 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         async def _nested_invoker(target_name, target_arguments):
             nonlocal nested_delegated
             nested_delegated = True
-            return await execute_nested_http_tool(target_name, target_arguments)
+            from src.services.checkin_intake_notices import with_notices
+
+            return await with_notices(
+                target_name, target_arguments,
+                lambda: execute_nested_http_tool(target_name, target_arguments),
+            )
 
         invoker_token = set_nested_tool_invoker(_nested_invoker)
         if handler is not None:
