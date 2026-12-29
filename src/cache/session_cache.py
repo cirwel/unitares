@@ -1062,11 +1062,12 @@ class SessionCache:
             del _fallback_cache[session_id]
             removed = True
 
-        # Authoritative PG deletion (or TTL tombstone when optional Redis is
-        # enabled so a failed Redis delete cannot resurrect the unbound session)
+        # Authoritative PG deletion (or TTL tombstone when both optional Redis
+        # and PG-primary APPLY=1 are enabled so a failed Redis delete cannot
+        # resurrect the unbound session; APPLY=0 rollback runs plain DELETE)
         # BEFORE awaiting optional Redis.
         tombstone_ttl: Optional[int] = None
-        if is_redis_enabled():
+        if is_redis_enabled() and _pg_session_read_enabled():
             try:
                 from config.governance_config import GovernanceConfig
                 tombstone_ttl = int(GovernanceConfig.SESSION_TTL_SECONDS)

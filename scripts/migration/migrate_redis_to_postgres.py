@@ -698,19 +698,29 @@ async def _migrate_session_bindings(
         if existing_row is not None:
             pg_uuid = str(existing_row["agent_uuid"])
             if pg_uuid == SESSION_UNBOUND_TOMBSTONE_UUID:
-                # Live PostgreSQL unbind tombstone: never resurrect an unbound
-                # session from stale Redis; stage the stale Redis key for pruning.
-                stats.skipped_existing += 1
-                await _record_and_maybe_delete_redis_key(
-                    redis_client,
-                    full_key,
-                    stats,
-                    processed_keys,
-                    dry_run=dry_run,
-                    delete_migrated=delete_migrated,
+                if not prefer_redis:
+                    # Live PostgreSQL unbind tombstone (strict default or
+                    # --prefer-postgres): never resurrect an unbound session
+                    # from stale Redis; stage the stale Redis key for pruning.
+                    stats.skipped_existing += 1
+                    await _record_and_maybe_delete_redis_key(
+                        redis_client,
+                        full_key,
+                        stats,
+                        processed_keys,
+                        dry_run=dry_run,
+                        delete_migrated=delete_migrated,
+                    )
+                    continue
+                # --prefer-redis: live Redis binding takes precedence over PG tombstone.
+                conflict_overwrite = True
+                print(
+                    f"notice: --prefer-redis overwriting PostgreSQL unbind tombstone in "
+                    f"session_bindings for key={session_key!r} "
+                    f"with live Redis owner={{'agent_uuid': {agent_uuid!r}}}",
+                    file=sys.stderr,
                 )
-                continue
-            if prefer_postgres:
+            elif prefer_postgres:
                 # PostgreSQL is already authoritative: leave live PG row
                 # untouched and stage the stale Redis key for pruning.
                 stats.skipped_existing += 1
@@ -723,7 +733,7 @@ async def _migrate_session_bindings(
                     delete_migrated=delete_migrated,
                 )
                 continue
-            if pg_uuid != agent_uuid:
+            elif pg_uuid != agent_uuid:
                 if not prefer_redis:
                     conflicts.append({
                         "family": "session_bindings",

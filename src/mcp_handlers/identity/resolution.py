@@ -621,12 +621,16 @@ async def _substrate_http_reject(agent_uuid: str, source: str):
 async def _keyed_redis_binding(session_key: str) -> tuple[Optional[str], Optional[str]]:
     """(agent_uuid, bind_ip_ua) of the verified session binding for a keyed id, or Nones.
 
-    Gated on optional Redis being enabled. Calls ``SessionCache.get()``, which
-    reads PostgreSQL ``core.session_bindings`` first when
-    ``UNITARES_SESSION_MIRROR_APPLY=1`` (failing closed on PostgreSQL outage so
+    Returns ``(None, None)`` immediately when optional Redis is disabled (so
+    default Redis-off installs never degrade on identity-table lookup failure
+    and return ``lookup_unavailable``). Only when optional Redis is enabled is
+    ``SessionCache.get()`` consulted — which under
+    ``UNITARES_SESSION_MIRROR_APPLY=1`` reads PostgreSQL
+    ``core.session_bindings`` first (failing closed on PostgreSQL outage so
     this path degrades only when identity-table lookup failed while
-    session-binding lookup succeeded) and degrades to Redis only under
-    ``UNITARES_SESSION_MIRROR_APPLY=0`` rollback with optional Redis enabled.
+    session-binding lookup succeeded) and under
+    ``UNITARES_SESSION_MIRROR_APPLY=0`` rollback degrades to the verified
+    Redis binding.
     """
     if not _redis_enabled():
         return None, None
@@ -640,7 +644,7 @@ async def _keyed_redis_binding(session_key: str) -> tuple[Optional[str], Optiona
             )
             return cached_uuid, cached.get("bind_ip_ua")
     except Exception as e:
-        logger.debug(f"[STABLE_SESSION] redis binding read failed: {e}")
+        logger.debug("[STABLE_SESSION] redis binding read failed (%s)", type(e).__name__)
     return None, None
 
 
@@ -1600,12 +1604,16 @@ async def resolve_session_identity(
             try:
                 _keyed_uuid, _keyed_refusal = await _resolve_keyed(session_key)
             except Exception as e:
-                # Identity-table lookup failed. When optional Redis is enabled,
-                # SessionCache.get() reads PostgreSQL core.session_bindings
-                # first under UNITARES_SESSION_MIRROR_APPLY=1 (failing closed on
-                # PostgreSQL outage, degrading only if identity-table lookup
-                # failed while session-binding lookup succeeded) and degrades
-                # to Redis only under UNITARES_SESSION_MIRROR_APPLY=0 rollback.
+                # Identity-table lookup failed. When optional Redis is disabled
+                # (the default), _keyed_redis_binding is not consulted and this
+                # path returns lookup_unavailable without degrading. Only when
+                # optional Redis is enabled is SessionCache.get() consulted —
+                # under UNITARES_SESSION_MIRROR_APPLY=1 it reads PostgreSQL
+                # core.session_bindings first (failing closed on PostgreSQL
+                # outage, degrading only if identity-table lookup failed while
+                # session-binding lookup succeeded) and under
+                # UNITARES_SESSION_MIRROR_APPLY=0 rollback it degrades to the
+                # verified Redis binding.
                 from .stable_session import verifies_for as _csid_verifies
 
                 _bound_uuid, _bound_fp = (

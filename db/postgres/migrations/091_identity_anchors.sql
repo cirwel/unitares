@@ -30,8 +30,9 @@ COMMENT ON TABLE core.identity_anchors IS
 
 -- Durable deployment-wide runtime state markers (e.g. session_primary_mode =
 -- 'postgres_reconciled'). Intentionally left unseeded by migration 091 so
--- pre-cutover databases upgraded via 091 remain visibly unreconciled until
--- migrate_redis_to_postgres.py (or fresh schema.sql bootstrap) records it.
+-- pre-cutover databases upgraded via 091 remain visibly unreconciled when
+-- Redis is configured until migrate_redis_to_postgres.py (or fresh schema.sql
+-- bootstrap) records it.
 CREATE TABLE IF NOT EXISTS core.runtime_state (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL,

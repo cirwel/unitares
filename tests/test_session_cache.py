@@ -808,3 +808,44 @@ async def test_unbind_unknown_coords_runs_inline_and_cancels_without_erasing_rep
     pg_rows[sid] = {"agent_uuid": "agent-B"}
     await asyncio.sleep(0.1)
     assert pg_rows[sid]["agent_uuid"] == "agent-B"
+
+
+@pytest.mark.asyncio
+async def test_unbind_skips_tombstone_in_apply0_rollback_mode(monkeypatch):
+    """Round-42 Claude [P3] #1: SessionCache.unbind() passes tombstone_ttl_seconds
+    ONLY when BOTH is_redis_enabled() AND UNITARES_SESSION_MIRROR_APPLY=1 are
+    active. Under APPLY=0 rollback (Redis authoritative), unbind() executes
+    plain PG DELETE without writing a 24h tombstone."""
+    seen_calls = []
+
+    async def _rec_delete(
+        session_key,
+        *,
+        expected_agent_uuid=None,
+        expected_bound_at=None,
+        tombstone_ttl_seconds=None,
+    ):
+        seen_calls.append((session_key, tombstone_ttl_seconds))
+        return True
+
+    fake_db = type("TombDB", (), {"delete_session_binding": staticmethod(_rec_delete)})()
+    cache = SessionCache()
+
+    # 1. APPLY=0 + REDIS_ENABLED=1 -> plain DELETE (no tombstone_ttl_seconds)!
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    with patch("src.cache.session_cache.get_redis", return_value=None), \
+         patch("src.db.get_db", return_value=fake_db):
+        await cache.unbind("sess-rollback-unbind")
+    assert seen_calls == [("sess-rollback-unbind", None)]
+
+    # 2. APPLY=1 + REDIS_ENABLED=1 -> writes TTL-bounded tombstone!
+    seen_calls.clear()
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    with patch("src.cache.session_cache.get_redis", return_value=None), \
+         patch("src.db.get_db", return_value=fake_db):
+        await cache.unbind("sess-pg-primary-unbind")
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] == "sess-pg-primary-unbind"
+    assert isinstance(seen_calls[0][1], int) and seen_calls[0][1] > 0

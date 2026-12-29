@@ -197,10 +197,10 @@ async def apply_migration_091_probe(status: Dict[str, Any]) -> Dict[str, Any]:
             if missing_091:
                 _apply_migration_091_warning(status, missing_091)
             reconciled = probe_state.get("pg_primary_reconciled")
-            if reconciled is False:
-                _apply_unreconciled_warning(status)
-            elif reconciled is True:
+            if reconciled is True:
                 status["pg_primary_reconciled"] = True
+            elif reconciled is False and bool(status.get("redis_configured")):
+                _apply_unreconciled_warning(status)
     return status
 
 
@@ -339,6 +339,11 @@ def get_identity_continuity_status(
         redis_operational = bool(redis_present)
 
     def _finalize(result: Dict[str, Any]) -> Dict[str, Any]:
+        result["redis_configured"] = (
+            bool(redis_configured)
+            if redis_configured is not None
+            else bool(redis_present)
+        )
         if redis_configured is True and not redis_operational:
             _apply_configured_redis_unavailable(result)
         return result

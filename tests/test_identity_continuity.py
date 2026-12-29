@@ -322,12 +322,17 @@ async def test_probe_identity_continuity_status_clears_reconciled_marker_on_appl
 
 @pytest.mark.asyncio
 async def test_probe_and_deep_health_surface_unreconciled_runtime_state(monkeypatch):
-    """Round-40 Claude [P2] #2: probe_identity_continuity_status() AND
-    /health/deep (apply_migration_091_probe + runtime_queries first_action)
-    surface status='warning' + reason='pg_primary_unreconciled' when
-    core.runtime_state exists without session_primary_mode='postgres_reconciled',
-    report healthy + pg_primary_reconciled=True when reconciled, and preserve
-    migration_091_missing as higher priority."""
+    """Round-40 Claude [P2] #2 + Round-42 Claude [P1]:
+    1. When Redis is NOT configured (e.g. default no-Redis stack, local_install.py
+       REDIS_ENABLED=0, or upgraded Redis-less native install), an unseeded
+       core.runtime_state MUST stay status='healthy' with zero false warnings on
+       both startup probe and /health/deep.
+    2. When optional Redis IS configured and core.runtime_state lacks
+       session_primary_mode='postgres_reconciled', BOTH startup probe and
+       /health/deep surface status='warning', pg_primary_reconciled=False,
+       reason='pg_primary_unreconciled', and tailored first_action.
+    3. Reconciled DB reports healthy + pg_primary_reconciled=True; missing-091
+       takes priority over pg_primary_unreconciled for `reason`."""
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, MagicMock
     from src.services.identity_continuity import (
@@ -355,6 +360,10 @@ async def test_probe_and_deep_health_surface_unreconciled_runtime_state(monkeypa
         async def acquire(self):
             yield _Conn(self._schema_row, self._mode_row)
 
+    class _HealthyRedis:
+        async def ping(self):
+            return True
+
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
 
@@ -365,26 +374,40 @@ async def test_probe_and_deep_health_surface_unreconciled_runtime_state(monkeypa
         "has_runtime_state": True,
     }
 
-    # 1. Reconciled DB -> healthy + pg_primary_reconciled=True!
-    reconciled_db = _DB(full_091, {"session_primary_mode": "postgres_reconciled"})
-    with patch("src.cache.is_redis_enabled", return_value=False), \
-         patch("src.db.get_db", return_value=reconciled_db):
-        ok = await probe_identity_continuity_status()
-    assert ok["status"] == "healthy"
-    assert ok["pg_primary_reconciled"] is True
-    assert "reason" not in ok
-
-    # 2. Unreconciled DB (no session_primary_mode row) -> warning + pg_primary_unreconciled!
+    # 1. Upgraded no-Redis install (redis_configured=False) with unseeded
+    #    core.runtime_state -> stays healthy, NO false pg_primary_unreconciled warning!
     unreconciled_db = _DB(full_091, None)
     with patch("src.cache.is_redis_enabled", return_value=False), \
          patch("src.db.get_db", return_value=unreconciled_db):
+        no_redis_ok = await probe_identity_continuity_status()
+    assert no_redis_ok["status"] == "healthy"
+    assert no_redis_ok["redis_configured"] is False
+    assert "reason" not in no_redis_ok
+    assert "pg_primary_reconciled" not in no_redis_ok
+
+    # 2. Reconciled DB with Redis configured -> healthy + pg_primary_reconciled=True!
+    reconciled_db = _DB(full_091, {"session_primary_mode": "postgres_reconciled"})
+    with patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.get_redis", AsyncMock(return_value=_HealthyRedis())), \
+         patch("src.db.get_db", return_value=reconciled_db):
+        ok = await probe_identity_continuity_status()
+    assert ok["status"] == "healthy"
+    assert ok["redis_configured"] is True
+    assert ok["pg_primary_reconciled"] is True
+    assert "reason" not in ok
+
+    # 3. Unreconciled DB with Redis configured -> warning + pg_primary_unreconciled!
+    with patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.get_redis", AsyncMock(return_value=_HealthyRedis())), \
+         patch("src.db.get_db", return_value=unreconciled_db):
         warn = await probe_identity_continuity_status()
     assert warn["status"] == "warning"
+    assert warn["redis_configured"] is True
     assert warn["pg_primary_reconciled"] is False
     assert warn["reason"] == "pg_primary_unreconciled"
     assert "migrate_redis_to_postgres.py" in warn["warning"]
 
-    # 3. Missing-091 takes priority over unreconciled for `reason`!
+    # 4. Missing-091 takes priority over unreconciled for `reason`!
     partial_091 = {
         "has_session_bindings": True,
         "has_agent_label": False,
@@ -392,14 +415,18 @@ async def test_probe_and_deep_health_surface_unreconciled_runtime_state(monkeypa
         "has_runtime_state": True,
     }
     partial_db = _DB(partial_091, None)
-    st = get_identity_continuity_status(redis_present=False, redis_operational=False)
+    st = get_identity_continuity_status(
+        redis_present=True, redis_operational=True, redis_configured=True,
+    )
     with patch("src.db.get_db", return_value=partial_db):
         await apply_migration_091_probe(st)
     assert st["status"] == "warning"
     assert st["reason"] == "migration_091_missing"
     assert st["pg_primary_reconciled"] is False
 
-    # 4. /health/deep (`get_health_check_data`) surfaces warning + tailored first_action!
+    # 5. /health/deep (`get_health_check_data`):
+    #    - Redis disabled + unseeded core.runtime_state -> healthy, no false warning!
+    #    - Redis enabled + unseeded core.runtime_state -> warning + tailored first_action!
     from src.services.runtime_queries import get_health_check_data
 
     mock_server = MagicMock()
@@ -423,6 +450,26 @@ async def test_probe_and_deep_health_surface_unreconciled_runtime_state(monkeypa
          patch("src.db.get_db", return_value=fake_primary_db), \
          patch("src.cache.is_redis_available", return_value=False), \
          patch("src.cache.is_redis_enabled", return_value=False), \
+         patch("src.services.runtime_queries._probe_lease_plane_boundary", AsyncMock(return_value={"status": "not_configured"})):
+        no_redis_health = await get_health_check_data({})
+        assert no_redis_health["checks"]["identity_continuity"]["status"] == "healthy"
+        assert "reason" not in no_redis_health["checks"]["identity_continuity"]
+
+    session_cache = AsyncMock()
+    session_cache.health_check = AsyncMock(return_value={"status": "healthy", "backend": "redis"})
+    dist_lock = AsyncMock()
+    dist_lock.health_check = AsyncMock(return_value={"status": "healthy", "backend": "redis"})
+
+    with patch("src.services.runtime_queries.mcp_server", mock_server), \
+         patch("src.calibration.calibration_checker", mock_cal), \
+         patch("src.calibration_db.calibration_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.audit_db.audit_health_check_async", AsyncMock(return_value={"status": "healthy", "backend": "postgres"})), \
+         patch("src.db.get_db", return_value=fake_primary_db), \
+         patch("src.cache.is_redis_available", return_value=True), \
+         patch("src.cache.is_redis_enabled", return_value=True), \
+         patch("src.cache.get_session_cache", return_value=session_cache), \
+         patch("src.cache.get_distributed_lock", return_value=dist_lock), \
+         patch("src.cache.get_redis", AsyncMock(return_value=None)), \
          patch("src.services.runtime_queries._probe_lease_plane_boundary", AsyncMock(return_value={"status": "not_configured"})):
         for args in ({}, {"lite": False}):
             health = await get_health_check_data(args)

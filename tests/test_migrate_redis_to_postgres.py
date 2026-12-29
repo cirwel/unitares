@@ -2448,4 +2448,42 @@ async def test_live_pg_migration_respects_session_tombstones_without_pg_only_sha
         )
         assert row1["agent_uuid"] == tomb_uuid
         assert row2["agent_uuid"] == tomb_uuid
+
+        # --prefer-postgres also keeps live PG tombstone and prunes stale Redis!
+        await r.set(
+            f"session:{sk_with_redis}",
+            json.dumps({"agent_id": stale_uuid, "display_agent_id": "StaleUnbound"}),
+            ex=3600,
+        )
+        rep_pg = await mig.migrate_redis_to_postgres(
+            r, conn, dry_run=False, delete_migrated=True, prefer_postgres=True,
+        )
+        assert rep_pg.families["session_bindings"].skipped_existing == 1
+        assert rep_pg.families["session_bindings"].migrated == 0
+        assert await r.exists(f"session:{sk_with_redis}") == 0
+        row1_pg = await conn.fetchrow(
+            "SELECT agent_uuid FROM core.session_bindings WHERE session_key = $1",
+            sk_with_redis,
+        )
+        assert row1_pg["agent_uuid"] == tomb_uuid
+
+        # Round-42 Claude [P3] #1: --prefer-redis overrides a PG tombstone with a live Redis binding!
+        live_redis_uuid = str(uuid.uuid4())
+        await r.set(
+            f"session:{sk_with_redis}",
+            json.dumps({"agent_id": live_redis_uuid, "display_agent_id": "LiveRedisOwner"}),
+            ex=3600,
+        )
+        rep_redis = await mig.migrate_redis_to_postgres(
+            r, conn, dry_run=False, delete_migrated=True, prefer_redis=True,
+        )
+        assert rep_redis.families["session_bindings"].migrated == 1
+        assert rep_redis.families["session_bindings"].overwritten_conflicts == 1
+        assert rep_redis.families["session_bindings"].deleted_from_redis == 1
+        assert await r.exists(f"session:{sk_with_redis}") == 0
+        row1_after = await conn.fetchrow(
+            "SELECT agent_uuid FROM core.session_bindings WHERE session_key = $1",
+            sk_with_redis,
+        )
+        assert row1_after["agent_uuid"] == live_redis_uuid
         await r.aclose()
