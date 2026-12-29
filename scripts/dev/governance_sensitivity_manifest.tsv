@@ -10,7 +10,7 @@
 # Consumed by scripts/dev/check_governance_sensitivity.sh; documented in
 # docs/dev/GOVERNANCE_SENSITIVITY.md. Keep the three in sync — the checker's
 # --check mode verifies every path here still exists and every Python symbol
-# is operatively defined (not merely re-imported) in its declared module.
+# has an unconditional static AST declaration (not a re-export) in that file.
 config/governance_config.py	GAP_RECOVERY_CYCLES|GAP_RECOVERY_ARM_SECONDS|DT_MAX	gap_suppress window: the 2026-08-06 audit measured 195/218 recorded pauses (89.4%) downgraded once inter-check-in gaps crossed 150s; widening this is the highest-leverage single-constant change. GAP_RECOVERY_ARM_SECONDS is the threshold itself, split out from DT_MAX so it can be set deliberately (docs/proposals/active/gap-recovery-arming-semantics-v0.md)
 config/governance_config.py	RISK_APPROVE_THRESHOLD|RISK_REVISE_THRESHOLD	the two risk decision lines (proceed/guide edge, pause line); also surfaced to agents as thresholds
 config/governance_config.py	COHERENCE_CRITICAL_THRESHOLD	coherence critical line consumed by decision and agent-facing threshold hints
@@ -29,7 +29,7 @@ tests/test_dialectic_attestation.py	-	anti-gaming test class: deleting or skippi
 tests/test_ethical_drift_signals.py	-	anti-gaming test class: deleting or skipping is conspicuous by policy
 tests/test_calibrated_capability_concealment.py	-	anti-gaming test class: the threat model's fixture-demonstrated blind-spot evidence lives here
 tests/test_stated_confidence_inert.py	-	anti-gaming test class: verifies era CI1 stated-confidence invariance across all estimator outputs
-tests/test_governance_sensitivity.py	-	anti-gaming test class: verifies the sensitivity checker rejects missing paths, missing symbols, and hollow re-exports
+tests/test_governance_sensitivity.py	-	anti-gaming test class: verifies the sensitivity checker rejects missing paths, missing symbols, and hollow re-export shims
 scripts/dev/governance_sensitivity_manifest.tsv	-	the advisory's own inventory: removing an entry is itself a governance-posture change
 scripts/dev/check_governance_sensitivity.sh	-	the advisory's own detector: weakening it silently detaches the inventory from CI
 .github/workflows/governance-sensitivity.yml	-	the advisory's own CI wiring: disabling it is itself a governance-posture change

@@ -101,13 +101,20 @@ step stands between that review and the merge.
 - **Checker**:
   [`scripts/dev/check_governance_sensitivity.sh`](../../scripts/dev/check_governance_sensitivity.sh)
   — `--diff <base>` lists touched entries; `--check` fails if a manifest
-  path no longer exists or if a listed Python symbol is no longer operatively
-  defined in that module (catching refactors that extract a gate and leave a
-  compatibility re-import behind).
+  path no longer exists or if a listed Python symbol no longer has a single
+  unconditional static AST declaration in that module (top-level callable/class,
+  top-level static constant/container or `TABLE[KEY]` lookup into another
+  manifest-anchored static `dict`, or unconditional top-level `class`
+  method/attribute/`__init__` `self.<attr>`). Like the label veto itself, this
+  is a syntactic refactor-drift convention among cooperating maintainers
+  (catching `#3169`-style extractions that leave a compatibility re-import
+  behind), not a runtime Python evaluator or adversarial sandbox: conditional
+  (`if`/`try`/`with`/loop) declarations fail by design, and runtime mutations
+  (`dict.pop`, `setattr`, `globals()`) are outside `--check`'s scope.
 - **CI**: `.github/workflows/governance-sensitivity.yml` — pull requests
   only; label + upserted comment. The diff advisory never fails the job; the
-  `--check` step does, when a manifest path or operative symbol has moved or
-  been deleted.
+  `--check` step does, when a manifest path or statically declared symbol has
+  moved or been deleted.
 
 ## What is on the list, and why
 
