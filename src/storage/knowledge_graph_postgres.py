@@ -1109,6 +1109,26 @@ class KnowledgeGraphPostgres:
             self._schedule_embedding_refresh(old_id)
         return result
 
+    async def resolve_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve corrections with conflict/target-hash metadata, raising on DB failure."""
+        if not discovery_ids:
+            return {}
+        db = await self._get_db()
+        return await db.kg_resolve_corrections(discovery_ids)
+
+    async def resolve_superseded_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve supersession chains with conflict/dead-end metadata, raising on DB failure."""
+        if not discovery_ids:
+            return {}
+        db = await self._get_db()
+        return await db.kg_resolve_supersession(discovery_ids)
+
     async def get_corrected_by(
         self,
         discovery_ids: List[str],
@@ -1216,6 +1236,7 @@ class KnowledgeGraphPostgres:
                     [(discovery_id, tag) for tag in normalized_tags],
                 )
 
+        reopening_to_open = updates.get("status") == "open"
         if not actor and not superseded_by and normalized_tags is None:
             query = f"""
                 UPDATE knowledge.discoveries
@@ -1224,7 +1245,22 @@ class KnowledgeGraphPostgres:
                 RETURNING id
             """
             async with db.acquire() as conn:
-                result = await conn.fetchval(query, *params)
+                if reopening_to_open and hasattr(conn, "transaction"):
+                    async with conn.transaction():
+                        await acquire_supersedes_advisory_lock(conn)
+                        result = await conn.fetchval(query, *params)
+                        if result is not None:
+                            await conn.execute(
+                                "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'",
+                                discovery_id,
+                            )
+                else:
+                    result = await conn.fetchval(query, *params)
+                    if result is not None and reopening_to_open and hasattr(conn, "execute"):
+                        await conn.execute(
+                            "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'",
+                            discovery_id,
+                        )
             if result is not None and ("summary" in updates or "details" in updates):
                 self._schedule_embedding_refresh(discovery_id)
             return result is not None
@@ -1232,7 +1268,7 @@ class KnowledgeGraphPostgres:
         try:
             async with db.acquire() as conn:
                 async with conn.transaction():
-                    if superseded_by:
+                    if superseded_by or reopening_to_open:
                         await acquire_supersedes_advisory_lock(conn)
                     if set_clauses:
                         query = f"""
@@ -1247,6 +1283,11 @@ class KnowledgeGraphPostgres:
                         if result is None:
                             return False
                     await _sync_tags_in_tx(conn)
+                    if reopening_to_open:
+                        await conn.execute(
+                            "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'",
+                            discovery_id,
+                        )
                     if superseded_by:
                         await insert_supersedes_edge_or_raise(
                             db, conn, superseded_by, discovery_id

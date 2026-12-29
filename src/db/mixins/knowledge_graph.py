@@ -1075,10 +1075,24 @@ class KnowledgeGraphMixin:
                     WHERE id = $2
                 """, status, discovery_id)
 
-            if actor:
-                async with conn.transaction():
-                    await set_notice_actor(conn, actor)
+            if actor or status == "open":
+                if hasattr(conn, "transaction"):
+                    async with conn.transaction():
+                        if actor:
+                            await set_notice_actor(conn, actor)
+                        result = await _run_status_update()
+                        if status == "open" and "UPDATE 1" in result:
+                            await conn.execute(
+                                "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'",
+                                discovery_id,
+                            )
+                else:
                     result = await _run_status_update()
+                    if status == "open" and "UPDATE 1" in result:
+                        await conn.execute(
+                            "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'",
+                            discovery_id,
+                        )
             else:
                 result = await _run_status_update()
             return "UPDATE 1" in result
@@ -1296,62 +1310,399 @@ class KnowledgeGraphMixin:
             out["notes_problem"] = notes_problem
         return out
 
-    async def kg_get_superseded_by(
+    async def kg_resolve_supersession(
         self,
         discovery_ids: List[str],
-    ) -> Dict[str, List[str]]:
-        """Map each discovery id to replacement ids that supersede it."""
-        if not discovery_ids:
-            return {}
-        async with self.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT dst_id, src_id
-                FROM knowledge.discovery_edges
-                WHERE dst_id = ANY($1::text[]) AND edge_type = 'supersedes'
-                ORDER BY created_at ASC, src_id ASC
-                """,
-                discovery_ids,
-            )
-        out: Dict[str, List[str]] = {}
-        for row in rows:
-            dst = row["dst_id"]
-            src = row["src_id"]
-            if dst and src:
-                bucket = out.setdefault(dst, [])
-                if src not in bucket:
-                    bucket.append(src)
-        return out
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve supersession chains to active terminal leaves with conflict/dead-end metadata.
 
-    async def kg_get_corrected_by(
-        self,
-        discovery_ids: List[str],
-    ) -> Dict[str, List[str]]:
-        """Map each discovery id to the entries stored as a correction of it, newest first.
-
-        The link is the reply link the newer entry was written with. A
-        correction that was itself replaced or rejected no longer counts; one
-        that was resolved, archived or moved to cold by age still does.
+        Walks ``knowledge.discovery_edges`` (``edge_type = 'supersedes'``) with
+        PostgreSQL ``UNION`` deduplication (strictly ``O(V + E)`` across layered
+        diamonds and guaranteed termination on cycles), ordering active
+        replacements newest-first with a deterministic ``(node_ts, edge_ts, id)``
+        tie-breaker. Preserves direct 1-hop targets, contested (``disputed``)
+        leaves, dead-end indicators (``had_edges`` with no active leaf), and
+        ``truncated`` when a cycle is detected.
         """
         if not discovery_ids:
             return {}
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT response_to_id, id
-                FROM knowledge.discoveries
-                WHERE response_to_id = ANY($1::text[])
-                  AND response_type IN ('correction', 'supersedes')
-                  AND COALESCE(status, 'open') NOT IN ('superseded', 'disputed', 'wont_fix')
-                  AND id <> response_to_id
-                ORDER BY created_at DESC, id DESC
+                WITH RECURSIVE walk(root_id, curr_id) AS (
+                    SELECT e.dst_id, e.src_id
+                    FROM knowledge.discovery_edges e
+                    WHERE e.dst_id = ANY($1::text[])
+                      AND e.edge_type = 'supersedes'
+                    UNION
+                    SELECT w.root_id, e.src_id
+                    FROM walk w
+                    JOIN knowledge.discovery_edges e
+                      ON e.dst_id = w.curr_id
+                     AND e.edge_type = 'supersedes'
+                ),
+                sub_edges AS (
+                    SELECT DISTINCT e.dst_id AS u, e.src_id AS v
+                    FROM walk w
+                    JOIN knowledge.discovery_edges e
+                      ON e.dst_id = w.curr_id
+                     AND e.edge_type = 'supersedes'
+                ),
+                cyc(start_node, node) AS (
+                    SELECT u, v FROM sub_edges
+                    UNION
+                    SELECT c.start_node, se.v
+                    FROM cyc c
+                    JOIN sub_edges se ON se.u = c.node
+                    WHERE c.start_node <> c.node
+                )
+                SELECT
+                    w.root_id,
+                    w.curr_id,
+                    EXISTS (
+                        SELECT 1
+                        FROM knowledge.discovery_edges d1
+                        WHERE d1.dst_id = w.root_id
+                          AND d1.src_id = w.curr_id
+                          AND d1.edge_type = 'supersedes'
+                    ) AS is_direct,
+                    EXISTS (
+                        SELECT 1
+                        FROM knowledge.discovery_edges nxt
+                        WHERE nxt.dst_id = w.curr_id
+                          AND nxt.edge_type = 'supersedes'
+                    ) AS has_further_edge,
+                    (
+                        w.root_id = w.curr_id
+                        OR EXISTS (
+                            SELECT 1
+                            FROM cyc
+                            WHERE cyc.start_node = w.curr_id
+                              AND cyc.node = w.curr_id
+                        )
+                    ) AS in_cycle,
+                    (
+                        SELECT MAX(e_in.created_at)
+                        FROM knowledge.discovery_edges e_in
+                        WHERE e_in.src_id = w.curr_id
+                          AND e_in.edge_type = 'supersedes'
+                    ) AS edge_created_at,
+                    d.id AS node_exists,
+                    COALESCE(d.status, 'open') AS status,
+                    d.closure_class AS closure_class,
+                    d.created_at AS node_created_at
+                FROM walk w
+                LEFT JOIN knowledge.discoveries d ON d.id = w.curr_id
                 """,
                 discovery_ids,
             )
-        out: Dict[str, List[str]] = {}
+
+        def _ts_key(val: Any) -> str:
+            if val is None:
+                return ""
+            return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+        invalid_classes = {"obsolete", "duplicate", "not_reproducible"}
+        grouped: Dict[str, Dict[str, Any]] = {}
         for row in rows:
-            out.setdefault(row["response_to_id"], []).append(row["id"])
+            root = row.get("root_id") if isinstance(row, dict) else row["root_id"]
+            curr = row.get("curr_id") if isinstance(row, dict) else row["curr_id"]
+            if not root or not curr:
+                continue
+            bucket = grouped.setdefault(
+                root,
+                {
+                    "active_scores": {},
+                    "contested_scores": {},
+                    "direct_scores": {},
+                    "leaf_timestamps": {},
+                    "had_edges": True,
+                    "truncated": False,
+                },
+            )
+            node_ts = _ts_key(row["node_created_at"])
+            edge_ts = _ts_key(row["edge_created_at"])
+            score = (node_ts or edge_ts, edge_ts, str(curr))
+            if bool(row["is_direct"]) and curr != root:
+                prev = bucket["direct_scores"].get(curr)
+                if prev is None or score > prev:
+                    bucket["direct_scores"][curr] = score
+            if bool(row["in_cycle"]):
+                bucket["truncated"] = True
+                continue
+            if bool(row["has_further_edge"]):
+                continue
+            if row["node_exists"] is None:
+                continue
+            status = str(row["status"] or "open")
+            closure_class = str(row["closure_class"] or "")
+            bucket["leaf_timestamps"][str(curr)] = node_ts or edge_ts
+            if status == "disputed":
+                prev = bucket["contested_scores"].get(curr)
+                if prev is None or score > prev:
+                    bucket["contested_scores"][curr] = score
+            elif status in ("superseded", "wont_fix") or closure_class in invalid_classes:
+                continue
+            else:
+                prev = bucket["active_scores"].get(curr)
+                if prev is None or score > prev:
+                    bucket["active_scores"][curr] = score
+
+        out: Dict[str, Dict[str, Any]] = {}
+        for root, bucket in grouped.items():
+            active = [
+                cid
+                for cid, _score in sorted(
+                    bucket["active_scores"].items(),
+                    key=lambda item: item[1],
+                    reverse=True,
+                )
+                if cid != root
+            ]
+            contested = [
+                cid
+                for cid, _score in sorted(
+                    bucket["contested_scores"].items(),
+                    key=lambda item: item[1],
+                    reverse=True,
+                )
+                if cid != root and cid not in active
+            ]
+            direct = [
+                cid
+                for cid, _score in sorted(
+                    bucket["direct_scores"].items(),
+                    key=lambda item: item[1],
+                    reverse=True,
+                )
+                if cid != root
+            ]
+            out[root] = {
+                "active": active,
+                "contested": contested,
+                "direct": direct,
+                "leaf_timestamps": dict(bucket["leaf_timestamps"]),
+                "had_edges": True,
+                "truncated": bool(bucket["truncated"]),
+            }
         return out
+
+    async def kg_get_superseded_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each discovery id to active terminal replacement ids, newest first."""
+        resolved = await self.kg_resolve_supersession(discovery_ids)
+        return {
+            did: list(info["active"])
+            for did, info in resolved.items()
+            if info.get("active")
+        }
+
+    async def kg_resolve_corrections(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve direct corrections of each discovery, newest first.
+
+        Does NOT collapse correction-of-correction reply chains (a nested
+        correction may retract the first correction rather than replace the
+        parent), but DOES follow ``supersedes`` edges when a correction was
+        itself superseded by an updated finding. Filters out corrections closed
+        with ``closure_class`` in ``('obsolete', 'duplicate', 'not_reproducible')``
+        or ``status = 'wont_fix'``, separates ``disputed`` corrections into
+        ``contested``, and checks stored ``target_claim_sha256`` hashes against
+        the parent's current primary claim content.
+        """
+        if not discovery_ids:
+            return {}
+        from src.knowledge_graph import compute_claim_content_sha256
+
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    c.response_to_id,
+                    c.id,
+                    COALESCE(c.status, 'open') AS status,
+                    c.closure_class AS closure_class,
+                    c.created_at AS created_at,
+                    c.provenance AS provenance,
+                    EXISTS (
+                        SELECT 1
+                        FROM knowledge.discovery_edges e
+                        WHERE e.dst_id = c.id
+                          AND e.edge_type = 'supersedes'
+                    ) AS has_supersedes_edge,
+                    p.summary AS parent_summary,
+                    p.details AS parent_details
+                FROM knowledge.discoveries c
+                LEFT JOIN knowledge.discoveries p ON p.id = c.response_to_id
+                WHERE c.response_to_id = ANY($1::text[])
+                  AND c.response_type IN ('correction', 'supersedes')
+                  AND c.id <> c.response_to_id
+                ORDER BY c.created_at DESC, c.id DESC
+                """,
+                discovery_ids,
+            )
+
+        invalid_classes = {"obsolete", "duplicate", "not_reproducible"}
+
+        def _corr_ts(val: Any) -> str:
+            if val is None:
+                return ""
+            return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+        superseded_corr_ids = list(
+            dict.fromkeys(
+                str(r["id"])
+                for r in rows
+                if r.get("id")
+                and bool(r.get("has_supersedes_edge"))
+                and str(r.get("status") or "open") not in ("disputed", "wont_fix")
+                and str(r.get("closure_class") or "") not in invalid_classes
+            )
+        )
+        sup_map: Dict[str, Dict[str, Any]] = (
+            await self.kg_resolve_supersession(superseded_corr_ids)
+            if superseded_corr_ids
+            else {}
+        )
+
+        parent_hashes: Dict[str, Optional[str]] = {}
+        out: Dict[str, Dict[str, Any]] = {}
+
+        for row in rows:
+            parent_id = row["response_to_id"]
+            corr_id = str(row["id"]) if row.get("id") else ""
+            if not parent_id or not corr_id or corr_id == parent_id:
+                continue
+            bucket = out.setdefault(
+                parent_id,
+                {
+                    "active_scores": {},
+                    "contested_scores": {},
+                    "target_modified": False,
+                    "has_matching_hash": False,
+                    "truncated": False,
+                },
+            )
+            if parent_id not in parent_hashes:
+                p_sum = row.get("parent_summary")
+                p_det = row.get("parent_details")
+                parent_hashes[parent_id] = (
+                    compute_claim_content_sha256(p_sum, p_det)
+                    if (p_sum is not None or p_det is not None)
+                    else None
+                )
+
+            prov = row.get("provenance")
+            if isinstance(prov, str):
+                try:
+                    prov = json.loads(prov)
+                except Exception:
+                    prov = None
+            recorded_target_sha = (
+                prov.get("target_claim_sha256")
+                if isinstance(prov, dict)
+                else None
+            )
+
+            status = str(row.get("status") or "open")
+            closure_class = str(row.get("closure_class") or "")
+            row_ts = _corr_ts(row.get("created_at"))
+            contributed_active = False
+
+            if status == "disputed":
+                score = (row_ts, corr_id)
+                prev = bucket["contested_scores"].get(corr_id)
+                if prev is None or score > prev:
+                    bucket["contested_scores"][corr_id] = score
+            elif status == "wont_fix" or closure_class in invalid_classes:
+                continue
+            elif bool(row.get("has_supersedes_edge")):
+                sup_info = sup_map.get(corr_id) or {}
+                if sup_info.get("truncated"):
+                    bucket["truncated"] = True
+                leaf_ts_map = sup_info.get("leaf_timestamps") or {}
+                for rep_id in sup_info.get("active") or []:
+                    if rep_id != parent_id:
+                        contributed_active = True
+                        score = (str(leaf_ts_map.get(rep_id) or row_ts), str(rep_id))
+                        prev = bucket["active_scores"].get(rep_id)
+                        if prev is None or score > prev:
+                            bucket["active_scores"][rep_id] = score
+                for crep_id in sup_info.get("contested") or []:
+                    if crep_id != parent_id:
+                        score = (str(leaf_ts_map.get(crep_id) or row_ts), str(crep_id))
+                        prev = bucket["contested_scores"].get(crep_id)
+                        if prev is None or score > prev:
+                            bucket["contested_scores"][crep_id] = score
+            elif status == "superseded":
+                continue
+            else:
+                contributed_active = True
+                score = (row_ts, corr_id)
+                prev = bucket["active_scores"].get(corr_id)
+                if prev is None or score > prev:
+                    bucket["active_scores"][corr_id] = score
+
+            current_sha = parent_hashes.get(parent_id)
+            if (
+                contributed_active
+                and isinstance(recorded_target_sha, str)
+                and recorded_target_sha
+                and current_sha is not None
+            ):
+                if recorded_target_sha != current_sha:
+                    bucket["target_modified"] = True
+                else:
+                    bucket["has_matching_hash"] = True
+
+        result: Dict[str, Dict[str, Any]] = {}
+        for parent_id, bucket in out.items():
+            active = [
+                cid
+                for cid, _sc in sorted(
+                    bucket["active_scores"].items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )
+            ]
+            contested = [
+                cid
+                for cid, _sc in sorted(
+                    bucket["contested_scores"].items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )
+                if cid not in bucket["active_scores"]
+            ]
+            target_state: Optional[str] = None
+            if bucket["target_modified"]:
+                target_state = "modified_since_correction"
+            elif bucket["has_matching_hash"]:
+                target_state = "unchanged"
+            if active or contested or bucket["truncated"]:
+                result[parent_id] = {
+                    "active": active,
+                    "contested": contested,
+                    "target_state": target_state,
+                    "truncated": bucket["truncated"],
+                }
+        return result
+
+    async def kg_get_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each discovery id to active entries stored as a correction of it, newest first."""
+        resolved = await self.kg_resolve_corrections(discovery_ids)
+        return {
+            did: list(info["active"])
+            for did, info in resolved.items()
+            if info.get("active")
+        }
 
     async def kg_list_supersedes_with_targets(self) -> List[Dict[str, Any]]:
         """List SQL supersession edges alongside canonical older-target fields."""
@@ -1518,9 +1869,13 @@ class KnowledgeGraphMixin:
                 SELECT t.id,
                   (SELECT count(*) FROM knowledge.discoveries o WHERE t.id = ANY(o.related_to)) AS related,
                   (SELECT count(*) FROM knowledge.discoveries r WHERE r.response_to_id = t.id) AS responds,
-                  (SELECT count(*) FROM knowledge.discovery_edges s
-                    WHERE s.dst_id = t.id AND s.edge_type = 'supersedes') AS superseded
+                  CASE
+                    WHEN COALESCE(d.status, 'open') = 'open' THEN 0
+                    ELSE (SELECT count(*) FROM knowledge.discovery_edges s
+                      WHERE s.dst_id = t.id AND s.edge_type = 'supersedes')
+                  END AS superseded
                 FROM unnest($1::text[]) AS t(id)
+                LEFT JOIN knowledge.discoveries d ON d.id = t.id
                 """,
                 discovery_ids,
             )

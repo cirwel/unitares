@@ -224,13 +224,21 @@ def _base(event: str, repo: str, pr: Mapping[str, Any], agent_uuid: str, **field
 
 
 def pr_state_events(
-    repo: str, pr: Mapping[str, Any], timeline: Iterable[Mapping[str, Any]], agent_uuid: str
+    repo: str,
+    pr: Mapping[str, Any],
+    timeline: Iterable[Mapping[str, Any]],
+    agent_uuid: str,
+    *,
+    tested_head_sha: str | None = None,
 ) -> list[dict]:
     """The PR's opening and each later merge, close and reopen.
 
     ``head_sha_at_observation`` is the head when the observer read the pull
     request, not the head at the moment of the event, which GitHub's timeline
-    does not record.
+    does not record. When pre-merge CI or review observations established the
+    exact PR commit tested before ``merged_at``, ``tested_head_sha`` is carried
+    on ``github.pr_merged`` as ``head_sha`` (never inferred from the post-merge
+    branch tip).
     """
     prefix = f"{repo_key(pr)}#{_number(pr)}"
     head_sha = (pr.get("head") or {}).get("sha")
@@ -267,8 +275,52 @@ def pr_state_events(
         )
         if change["event"] == "merged":
             event["merge_commit_sha"] = change.get("commit_id")
+            if tested_head_sha:
+                event["head_sha"] = tested_head_sha
         events.append(event)
     return events
+
+
+def tested_merge_head_sha(
+    pr: Mapping[str, Any],
+    ci_result_events: Iterable[Mapping[str, Any]],
+    review_record_events: Iterable[Mapping[str, Any]] = (),
+    *,
+    pr_commit_shas: Iterable[str] = (),
+    merged_at: str | None = None,
+) -> str | None:
+    """Return the PR's merged tip SHA iff pre-merge CI or review verified that exact commit.
+
+    Checks only the final commit in ``pr_commit_shas`` (the PR's commit tip,
+    ignoring late CI re-runs on older superseded commits, empty commit lists,
+    missing merge/observation timestamps, and post-merge branch pushes).
+    Requires at least one pre-merge passing CI result (``conclusion == 'success'``)
+    or clean review record (``verdict == 'CLEAN'``) on that exact SHA.
+    """
+    ordered_commits = [str(s) for s in pr_commit_shas if s]
+    if not ordered_commits:
+        return None
+    effective_merged_at = merged_at if merged_at is not None else pr.get("merged_at")
+    if not isinstance(effective_merged_at, str) or not effective_merged_at:
+        return None
+    target_sha = ordered_commits[-1]
+    for ev in ci_result_events:
+        if ev.get("head_sha") != target_sha:
+            continue
+        if ev.get("conclusion") != "success":
+            continue
+        obs = ev.get("observed_at")
+        if isinstance(obs, str) and obs and obs <= effective_merged_at:
+            return target_sha
+    for ev in review_record_events:
+        if ev.get("head_sha") != target_sha:
+            continue
+        if ev.get("verdict") != "CLEAN":
+            continue
+        obs = ev.get("observed_at")
+        if isinstance(obs, str) and obs and obs <= effective_merged_at:
+            return target_sha
+    return None
 
 
 def ci_events(

@@ -43,6 +43,7 @@ from agents.github_observer.events import (
     pr_state_events,
     review_events,
     run_belongs_to_pr,
+    tested_merge_head_sha,
     trusted_pr_author,
 )
 from agents.github_observer.outcomes import (
@@ -241,7 +242,8 @@ def collect_pr_events(
     """
     number = int(pr["number"])
     head = pr.get("head") or {}
-    shas = {*reader.commit_shas(repo, number), *filter(None, [head.get("sha")])}
+    pr_commit_list = [str(s) for s in reader.commit_shas(repo, number) if s]
+    shas = {*pr_commit_list, *filter(None, [head.get("sha")])}
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
     runs: list[Mapping[str, Any]] = []
     for run in listed:
@@ -268,18 +270,41 @@ def collect_pr_events(
     reviews, untrusted = review_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
+    # Only the PR's own ordered commit list (never mutable branch refs or
+    # post-merge orphan pushes) qualifies as a tested PR revision.
+    ci = ci_events(
+        repo,
+        pr,
+        runs,
+        checks,
+        agent_uuid,
+        pr_commit_shas=shas,
+        failed_jobs=failed,
+        skipped_checks=skipped_checks,
+    )
+    timeline = list(reader.timeline(repo, number))
+    merged_changes = [e for e in timeline if e.get("event") == "merged" and e.get("id") is not None]
+    merged_at = (
+        str(merged_changes[-1].get("created_at"))
+        if merged_changes and merged_changes[-1].get("created_at")
+        else pr.get("merged_at")
+    )
+    tested_sha = tested_merge_head_sha(
+        pr,
+        ci,
+        reviews,
+        pr_commit_shas=pr_commit_list,
+        merged_at=merged_at,
+    )
     events = [
-        *pr_state_events(repo, pr, reader.timeline(repo, number), agent_uuid),
-        *ci_events(
+        *pr_state_events(
             repo,
             pr,
-            runs,
-            checks,
+            timeline,
             agent_uuid,
-            pr_commit_shas=shas,
-            failed_jobs=failed,
-            skipped_checks=skipped_checks,
+            tested_head_sha=tested_sha,
         ),
+        *ci,
         *reviews,
     ]
     events.sort(key=lambda e: (str(e.get("observed_at") or ""), e["fingerprint"]))

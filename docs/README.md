@@ -150,7 +150,7 @@ Study protocols, enrollments, schemas and results, one subfolder per study.
 [`EVALUATION_INDEX.md`](EVALUATION_INDEX.md) is the reader's index; the
 subfolders are:
 
-- [`accountability-journey/`](evaluations/accountability-journey/) — accountability-journey rehearsal (mechanism validation only)
+- [`accountability-journey/`](evaluations/accountability-journey/) — accountability-journey rehearsal, `#2168` natural-capture comparison ([`capture-stage-2168-v0.md`](evaluations/accountability-journey/capture-stage-2168-v0.md)), and pre-declared 30-day product validation sprint protocol ([`product-validation-sprint-30d-v0.md`](evaluations/accountability-journey/product-validation-sprint-30d-v0.md))
 - [`accountable-coordination-ablation/`](evaluations/accountable-coordination-ablation/) — draft plumbing pilot plan
 - [`assurance-cases/`](evaluations/assurance-cases/) — draft outcome-binding assurance case
 - [`ax-dogfood/`](evaluations/ax-dogfood/) — exploratory agent-experience dogfood read

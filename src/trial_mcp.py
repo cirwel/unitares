@@ -1042,7 +1042,83 @@ class TrialStore:
                 out["note_appended"] = True
         return out
 
+    def _resolve_supersession_in_lock(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        if not ids:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT s.target_id, s.replacement_id, s.created_at AS edge_created_at,
+                   d.id AS node_exists, d.status AS status, d.closure_class AS closure_class,
+                   d.created_at AS node_created_at
+            FROM trial_supersedes s
+            LEFT JOIN trial_discoveries d ON d.id = s.replacement_id
+            ORDER BY s.created_at ASC, s.replacement_id ASC
+            """
+        ).fetchall()
+        children: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            children.setdefault(str(r["target_id"]), []).append(r)
+
+        invalid_classes = {"obsolete", "duplicate", "not_reproducible"}
+        out: dict[str, dict[str, Any]] = {}
+        for root in ids:
+            if root not in children:
+                continue
+            active_scores: dict[str, tuple[str, str, str]] = {}
+            contested_scores: dict[str, tuple[str, str, str]] = {}
+            truncated = False
+            stack: list[tuple[str, int, frozenset[str]]] = [
+                (root, 0, frozenset({root}))
+            ]
+            while stack:
+                curr, depth, path = stack.pop()
+                for edge_row in children.get(curr, ()):
+                    nxt = str(edge_row["replacement_id"])
+                    if nxt in path or depth >= 16:
+                        truncated = True
+                        continue
+                    if nxt in children:
+                        stack.append((nxt, depth + 1, path | {nxt}))
+                        continue
+                    if edge_row["node_exists"] is None:
+                        continue
+                    st = str(edge_row["status"] or "open")
+                    cc = str(edge_row["closure_class"] or "")
+                    score = (
+                        str(edge_row["node_created_at"] or edge_row["edge_created_at"] or ""),
+                        str(edge_row["edge_created_at"] or ""),
+                        nxt,
+                    )
+                    if st == "disputed":
+                        prev = contested_scores.get(nxt)
+                        if prev is None or score > prev:
+                            contested_scores[nxt] = score
+                    elif st in ("superseded", "wont_fix") or cc in invalid_classes:
+                        continue
+                    else:
+                        prev = active_scores.get(nxt)
+                        if prev is None or score > prev:
+                            active_scores[nxt] = score
+            active = [
+                cid
+                for cid, _sc in sorted(active_scores.items(), key=lambda kv: kv[1], reverse=True)
+                if cid != root
+            ]
+            contested = [
+                cid
+                for cid, _sc in sorted(contested_scores.items(), key=lambda kv: kv[1], reverse=True)
+                if cid != root and cid not in active
+            ]
+            out[root] = {
+                "active": active,
+                "contested": contested,
+                "had_edges": True,
+                "truncated": truncated,
+            }
+        return out
+
     def _superseded_by_map_in_lock(self, ids: list[str]) -> dict[str, list[str]]:
+        """Direct 1-hop supersession edges for lossless bundle export/import."""
         if not ids:
             return {}
         placeholders = ",".join("?" for _ in ids)
@@ -1069,9 +1145,15 @@ class TrialStore:
                 ).fetchone()
                 if row is None:
                     return {"success": False, "error": f"Discovery '{discovery_id}' not found."}
-                sup_map = self._superseded_by_map_in_lock([discovery_id])
+                sup_resolved = self._resolve_supersession_in_lock([discovery_id])
 
-            sup_list = list(dict.fromkeys(sup_map.get(discovery_id, []) + json.loads(row["unresolved_supersedes_json"])))
+            sup_info = sup_resolved.get(discovery_id) or {}
+            sup_list = list(
+                dict.fromkeys(
+                    list(sup_info.get("active") or [])
+                    + json.loads(row["unresolved_supersedes_json"])
+                )
+            )
             rec: dict[str, Any] = {
                 "discovery_id": str(row["id"]),
                 "agent_uuid": str(row["agent_uuid"]),
@@ -1089,10 +1171,21 @@ class TrialStore:
                 rec["resolved_at"] = str(row["resolved_at"])
             if row["closure_class"]:
                 rec["closure_class"] = str(row["closure_class"])
-            elif row["status"] in _CLOSING_STATUSES:
+            elif row["status"] in _CLOSING_STATUSES or (
+                row["status"] in ("archived", "cold") and row["resolved_at"]
+            ):
                 rec["closure_standard"] = "undeclared"
             if sup_list:
                 rec["superseded_by"] = sup_list
+                rec["replacement_state"] = "multiple" if len(sup_list) > 1 else "single"
+            elif row["status"] == "superseded":
+                if sup_info.get("contested"):
+                    rec["contested_replacements"] = list(sup_info["contested"])
+                    rec["replacement_state"] = "contested"
+                elif sup_info.get("had_edges"):
+                    rec["replacement_state"] = "no_active_successor"
+            if sup_info.get("truncated"):
+                rec["annotations_incomplete"] = True
             for k, v in json.loads(row["extra_json"] or "{}").items():
                 if k != "timestamp" and k not in rec:
                     rec[k] = v
@@ -1209,7 +1302,7 @@ class TrialStore:
                     scored_rows = _substring_scan(all_rows)
 
             ids = [str(r["id"]) for _, r in scored_rows]
-            sup_map = self._superseded_by_map_in_lock(ids)
+            sup_resolved = self._resolve_supersession_in_lock(ids)
 
         results: list[dict[str, Any]] = []
         for _, row in scored_rows:
@@ -1222,12 +1315,29 @@ class TrialStore:
                 "severity": str(row["severity"]),
                 "tags": json.loads(row["tags_json"]),
             }
-            sup_list = list(dict.fromkeys(sup_map.get(did, []) + json.loads(row["unresolved_supersedes_json"])))
+            sup_info = sup_resolved.get(did) or {}
+            sup_list = list(
+                dict.fromkeys(
+                    list(sup_info.get("active") or [])
+                    + json.loads(row["unresolved_supersedes_json"])
+                )
+            )
             if sup_list:
                 item["superseded_by"] = sup_list
+                item["replacement_state"] = "multiple" if len(sup_list) > 1 else "single"
+            elif row["status"] == "superseded":
+                if sup_info.get("contested"):
+                    item["contested_replacements"] = list(sup_info["contested"])
+                    item["replacement_state"] = "contested"
+                elif sup_info.get("had_edges"):
+                    item["replacement_state"] = "no_active_successor"
+            if sup_info.get("truncated"):
+                item["annotations_incomplete"] = True
             if row["closure_class"]:
                 item["closure_class"] = str(row["closure_class"])
-            elif row["status"] in _CLOSING_STATUSES:
+            elif row["status"] in _CLOSING_STATUSES or (
+                row["status"] in ("archived", "cold") and row["resolved_at"]
+            ):
                 item["closure_standard"] = "undeclared"
             if full:
                 item["agent_uuid"] = str(row["agent_uuid"])

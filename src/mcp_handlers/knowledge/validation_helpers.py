@@ -1700,6 +1700,15 @@ def _validate_closure_class(
                 ),
             )
 
+    if isinstance(evidence, dict) and "verified_claim_sha256" in evidence:
+        raise _UpdateResponseError(
+            error_response(
+                "closure_evidence.verified_claim_sha256 is server-managed and cannot be supplied by callers.",
+                error_code="INVALID_PARAM",
+                error_category="validation_error",
+            )
+        )
+
     required = _CLOSURE_EVIDENCE_REQUIRED.get(request.closure_class)
     if not required:
         return
@@ -1837,6 +1846,43 @@ def _build_discovery_updates(
     _refuse_oversized_details(request, updates)
     _apply_update_metadata_fields(request, updates)
     _refuse_invalid_operator_decision_update(request, discovery)
+    if (
+        request.closure_class is None
+        and normalized_status not in CLOSURE_CLASS_CLEARING_STATUSES
+        and discovery.closure_class == "fix_verified"
+        and (request.summary is not None or request.details is not None)
+    ):
+        from src.knowledge_graph import compute_claim_content_sha256
+
+        prior_hash = compute_claim_content_sha256(
+            discovery.summary,
+            discovery.details,
+        )
+        effective_summary = updates.get("summary", discovery.summary)
+        effective_details = updates.get("details", discovery.details)
+        next_hash = compute_claim_content_sha256(
+            effective_summary,
+            effective_details,
+        )
+        if next_hash != prior_hash:
+            base_evidence = (
+                dict(discovery.closure_evidence)
+                if isinstance(discovery.closure_evidence, dict)
+                else {}
+            )
+            base_evidence.setdefault("verified_claim_sha256", prior_hash)
+            encoded = closure_evidence_to_json(base_evidence)
+            if encoded is None or len(encoded.encode("utf-8")) > MAX_CLOSURE_EVIDENCE_BYTES:
+                raise _UpdateResponseError(
+                    _write_bound_refusal(
+                        "Editing a fix_verified discovery requires recording its prior claim digest in "
+                        f"closure_evidence, which would exceed {MAX_CLOSURE_EVIDENCE_BYTES:,} bytes. "
+                        "Nothing was changed.",
+                        "Pass concise re-verified closure_evidence with closure_class='fix_verified', "
+                        "or reopen the finding with status='open' before editing its claim.",
+                    )
+                )
+            updates["closure_evidence"] = base_evidence
     if request.superseded_by:
         updates["superseded_by"] = str(request.superseded_by)
     return updates, normalized_status

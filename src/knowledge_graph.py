@@ -12,6 +12,7 @@ Backends:
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Literal, Any, get_args
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import re
@@ -217,6 +218,52 @@ def closure_evidence_from_stored(value: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+_RESOLUTION_NOTES_SPLIT_RE = re.compile(
+    r"(?:\A|\n\n)Resolution notes \([^)\n]+\):\n",
+    re.DOTALL,
+)
+
+
+def primary_claim_details(details: Optional[str]) -> str:
+    """Return discovery details stripped of appended ``Resolution notes (...)`` blocks."""
+    raw = str(details or "")
+    match = _RESOLUTION_NOTES_SPLIT_RE.search(raw)
+    if match is None:
+        return raw
+    return raw[: match.start()]
+
+
+def compute_claim_content_sha256(
+    summary: Optional[str],
+    details: Optional[str],
+) -> str:
+    """Deterministic SHA-256 over primary claim content (excluding appended resolution notes)."""
+    canonical = json.dumps(
+        {
+            "summary": str(summary or "").strip(),
+            "details": primary_claim_details(details).strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def is_verification_stale(
+    summary: Optional[str],
+    details: Optional[str],
+    closure_class: Optional[str],
+    closure_evidence: Optional[Dict[str, Any]],
+) -> bool:
+    """Whether a ``fix_verified`` discovery's primary claim text changed after verification."""
+    if closure_class != "fix_verified" or not isinstance(closure_evidence, dict):
+        return False
+    verified_hash = closure_evidence.get("verified_claim_sha256")
+    if not isinstance(verified_hash, str) or not verified_hash.strip():
+        return False
+    return verified_hash.strip() != compute_claim_content_sha256(summary, details)
+
+
 @dataclass
 class ResponseTo:
     """Typed response link to another discovery"""
@@ -318,6 +365,14 @@ class DiscoveryNode:
             result["closure_class"] = self.closure_class
             if include_details and self.closure_evidence is not None:
                 result["closure_evidence"] = self.closure_evidence
+            if is_verification_stale(
+                self.summary,
+                self.details,
+                self.closure_class,
+                self.closure_evidence,
+            ):
+                result["verification_stale"] = True
+                result["verification_state"] = "claim_modified_after_verification"
 
         # Include provenance if present (agent state at creation)
         if self.provenance:

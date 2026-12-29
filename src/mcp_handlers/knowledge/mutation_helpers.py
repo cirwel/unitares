@@ -1126,6 +1126,22 @@ async def _build_store_discovery(state: _KnowledgeStoreState) -> None:
     state.response_to = _parse_store_response_to(arguments)
     state.severity = _parse_store_severity(arguments)
     state.provenance, state.provenance_chain = await _capture_store_provenance(arguments, request.agent_id)
+    if (
+        state.response_to is not None
+        and state.response_to.response_type in ("correction", "supersedes")
+    ):
+        try:
+            parent_node = await state.graph.get_discovery(state.response_to.discovery_id)
+        except Exception:
+            parent_node = None
+        if isinstance(parent_node, DiscoveryNode):
+            from src.knowledge_graph import compute_claim_content_sha256
+
+            state.provenance = dict(state.provenance or {})
+            state.provenance["target_claim_sha256"] = compute_claim_content_sha256(
+                parent_node.summary,
+                parent_node.details,
+            )
     state.discovery = DiscoveryNode(
         id=_new_discovery_id(),
         agent_id=request.agent_id,

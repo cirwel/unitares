@@ -57,6 +57,88 @@ class _FakeSQLConn:
             self.tx_exits += 1
 
     async def fetch(self, sql: str, *args):
+        if "WITH RECURSIVE walk(" in sql:
+            roots = set(args[0])
+            edge_idx_by_pair: dict[tuple[str, str], int] = {}
+            adj: dict[str, set[str]] = {}
+            max_in_edge: dict[str, int] = {}
+            for idx, (src, dst, etype, *_) in enumerate(self.edges):
+                if etype == "supersedes":
+                    edge_idx_by_pair[(dst, src)] = idx
+                    adj.setdefault(dst, set()).add(src)
+                    max_in_edge[src] = max(max_in_edge.get(src, -1), idx)
+
+            def _can_reach_self(node: str) -> bool:
+                seen_n: set[str] = set()
+                stack_n = list(adj.get(node, ()))
+                while stack_n:
+                    cur = stack_n.pop()
+                    if cur == node:
+                        return True
+                    if cur in seen_n:
+                        continue
+                    seen_n.add(cur)
+                    stack_n.extend(adj.get(cur, ()))
+                return False
+
+            out_rows = []
+            for root_id in roots:
+                if root_id not in adj:
+                    continue
+                visited: set[str] = set()
+                queue_n = list(adj.get(root_id, ()))
+                while queue_n:
+                    curr_id = queue_n.pop(0)
+                    if curr_id in visited:
+                        continue
+                    visited.add(curr_id)
+                    queue_n.extend(adj.get(curr_id, ()))
+                    disc = self.discoveries.get(curr_id)
+                    in_idx = max_in_edge.get(curr_id, -1)
+                    out_rows.append(
+                        {
+                            "root_id": root_id,
+                            "curr_id": curr_id,
+                            "is_direct": (root_id, curr_id) in edge_idx_by_pair,
+                            "has_further_edge": bool(adj.get(curr_id)),
+                            "in_cycle": (curr_id == root_id) or _can_reach_self(curr_id),
+                            "edge_created_at": f"edge-{in_idx:06d}" if in_idx >= 0 else None,
+                            "node_exists": curr_id if disc is not None else None,
+                            "status": (disc.get("status") or "open") if disc is not None else "open",
+                            "closure_class": disc.get("closure_class") if disc is not None else None,
+                            "node_created_at": disc.get("created_at") if disc is not None else None,
+                        }
+                    )
+            return out_rows
+        if "c.response_to_id = ANY($1::text[])" in sql:
+            target_set = set(args[0])
+            rows = []
+            for did, row in self.discoveries.items():
+                parent_id = row.get("response_to_id")
+                if (
+                    parent_id in target_set
+                    and row.get("response_type") in {"correction", "supersedes"}
+                    and did != parent_id
+                ):
+                    parent = self.discoveries.get(parent_id) or {}
+                    rows.append(
+                        {
+                            "response_to_id": parent_id,
+                            "id": did,
+                            "status": row.get("status") or "open",
+                            "closure_class": row.get("closure_class"),
+                            "created_at": row.get("created_at") or "",
+                            "provenance": row.get("provenance"),
+                            "has_supersedes_edge": any(
+                                et == "supersedes" and dst == did
+                                for _src, dst, et, *_ in self.edges
+                            ),
+                            "parent_summary": parent.get("summary"),
+                            "parent_details": parent.get("details"),
+                        }
+                    )
+            rows.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+            return rows
         if "response_to_id = ANY($1::text[])" in sql:
             # Apply the statement's own lists and order, so dropping one from
             # the query changes what this returns.
@@ -192,6 +274,12 @@ class _FakeSQLConn:
         return None
 
     async def execute(self, sql: str, *args):
+        if "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'" in sql:
+            dst_id = args[0]
+            self.edges[:] = [
+                e for e in self.edges if not (e[1] == dst_id and e[2] == "supersedes")
+            ]
+            return "DELETE 1"
         if "pg_advisory_xact_lock" in sql:
             self.advisory_lock_calls += 1
             self.sql_events.append("lock")
@@ -306,7 +394,7 @@ async def test_postgres_backend_supersede_and_update_record_sql_edge():
         {"status": "superseded", "superseded_by": "new-2", "updated_at": "2026-12-02T00:00:00+00:00"},
     )
     assert ok is True
-    assert await pg.get_superseded_by(["old-1"]) == {"old-1": ["new-1", "new-2"]}
+    assert await pg.get_superseded_by(["old-1"]) == {"old-1": ["new-2", "new-1"]}
 
 
 @pytest.mark.asyncio

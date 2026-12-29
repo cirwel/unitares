@@ -122,7 +122,13 @@ def _member_lines(members: List[Dict[str, Any]]) -> List[str]:
         dtype = m.get("type") or "note"
         status = m.get("status") or "open"
         reference = f" [{m['id']}]" if m.get("id") else ""
-        lines.append(f"[{dtype}] {summary} ({status}){reference}")
+        corrections = m.get("corrected_by")
+        corr_note = (
+            f" [corrected by {', '.join(str(c) for c in corrections[:3])}]"
+            if isinstance(corrections, list) and corrections
+            else ""
+        )
+        lines.append(f"[{dtype}] {summary} ({status}){corr_note}{reference}")
     return lines
 
 
@@ -174,6 +180,11 @@ async def _generate_narrative(
             "type": m.get("type") or "note",
             "status": m.get("status") or "open",
             "summary": (m.get("summary") or "").strip()[:MAX_MEMBER_SUMMARY_CHARS],
+            **(
+                {"corrected_by": [str(c) for c in m["corrected_by"][:3]]}
+                if isinstance(m.get("corrected_by"), list) and m["corrected_by"]
+                else {}
+            ),
         }
         for i, m in enumerate(selected)
     ]
@@ -331,9 +342,20 @@ async def synthesize_topic(
         tags=[topic], limit=MAX_MEMBERS_PER_ROLLUP * 3, exclude_archived=True,
         raise_on_error=True,
     )
-    member_dicts = [m.to_dict(include_details=False) for m in members]
+    _INVALID_ROLLUP_STATUSES = {"superseded", "disputed", "wont_fix", "archived", "cold"}
+    _INVALID_ROLLUP_CLOSURE_CLASSES = {"obsolete", "duplicate", "not_reproducible"}
+    member_dicts = [
+        m.to_dict(include_details=False)
+        for m in members
+        if (m.status or "open") not in _INVALID_ROLLUP_STATUSES
+        and (m.closure_class or "") not in _INVALID_ROLLUP_CLOSURE_CLASSES
+    ]
     # Never let an existing rollup row become a member of itself.
     member_dicts = [m for m in member_dicts if not is_rollup(m)]
+    if member_dicts:
+        from src.mcp_handlers.knowledge.search_helpers import _annotate_corrections
+
+        await _annotate_corrections(member_dicts, graph)
 
     if len(member_dicts) < min_members:
         return {"topic": topic, "member_count": len(member_dicts), "action": "skipped", "reason": "below_min_members"}

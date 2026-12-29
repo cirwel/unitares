@@ -133,7 +133,7 @@ check-in 4 once three prior decisions exist, behavioral authority reaches `0.3`
 at check-in 6, and self-relative scoring starts at check-in 28 (check-ins 3 and
 25 respectively when `UNITARES_HOLD_UNREAD_AXES=0`).
 
-State lives in PostgreSQL + AGE. **Behavioral assessment owns the
+State lives in PostgreSQL. **Behavioral assessment owns the
 post-cold-start risk assessment**, using fixed thresholds and, after warmup,
 self-relative comparisons ([`src/behavioral_assessment.py`](../src/behavioral_assessment.py)).
 The coupled ODE state in `governance_core/` also feeds final structural basin,
