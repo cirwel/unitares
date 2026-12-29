@@ -1350,6 +1350,60 @@ def _armed_rebind_conflict_response(
     }
 
 
+def _promotion_blocked_response(
+    *,
+    session_key: str,
+    resume: bool,
+    force_new: bool,
+    token_agent_uuid: Optional[str],
+    client_hint: Optional[str],
+    model_type: Optional[str],
+    path_label: str,
+) -> Dict[str, Any]:
+    """Fail closed when ``mint_guard=True`` promotion from Redis read-through
+    or in-memory fallback returns ``"blocked"`` (another worker atomically
+    committed a different live owner in PostgreSQL between initial miss and
+    promotion). Clears any stale non-``pg_write_failed`` fallback entry and
+    observed PG coordinates so the client retries against authoritative PG.
+    """
+    try:
+        from src.cache.session_cache import (
+            clear_in_memory_fallback,
+            clear_observed_pg_binding,
+            get_in_memory_fallback,
+        )
+        cur_fb = get_in_memory_fallback(session_key)
+        if not (isinstance(cur_fb, dict) and cur_fb.get("pg_write_failed")):
+            clear_in_memory_fallback(session_key)
+        clear_observed_pg_binding(session_key)
+    except Exception:
+        pass
+    logger.warning(
+        "[FALLBACK_PROMOTE_BLOCKED] %s promotion returned blocked — PostgreSQL "
+        "holds a different live owner; refusing stale fallback resume",
+        path_label,
+    )
+    _audit_session_resolve_miss(
+        session_key=session_key,
+        reason="pg_lookup_exception",
+        resume=resume,
+        force_new=force_new,
+        token_agent_uuid=token_agent_uuid,
+        client_hint=client_hint,
+        model_type=model_type,
+    )
+    return {
+        "resume_failed": True,
+        "error": "session_resolve_miss",
+        "session_key": session_key,
+        "reason": "pg_lookup_exception",
+        "message": (
+            "Session binding changed concurrently in PostgreSQL during fallback "
+            "promotion. Retry the call to resolve against the authoritative binding."
+        ),
+    }
+
+
 async def resolve_session_identity(
 
     session_key: str,
@@ -2075,6 +2129,7 @@ async def resolve_session_identity(
                                     )
                                     # Best-effort promote transitional Redis hit
                                     # into PostgreSQL core.session_bindings.
+                                    _promoted: Optional[str] = None
                                     try:
                                         _promoted = await asyncio.wait_for(
                                             _shadow_mirror_session_binding(
@@ -2089,11 +2144,24 @@ async def resolve_session_identity(
                                             ),
                                             timeout=_PG_READ_TIMEOUT,
                                         )
-                                        if _promoted in ("inserted", "updated"):
-                                            from src.cache.session_cache import clear_in_memory_fallback
-                                            clear_in_memory_fallback(session_key)
                                     except Exception:
                                         pass
+                                    if _promoted == "blocked":
+                                        return _promotion_blocked_response(
+                                            session_key=session_key,
+                                            resume=resume,
+                                            force_new=force_new,
+                                            token_agent_uuid=token_agent_uuid,
+                                            client_hint=client_hint,
+                                            model_type=model_type,
+                                            path_label="path1_5_redis_readthrough",
+                                        )
+                                    if _promoted in ("inserted", "updated"):
+                                        try:
+                                            from src.cache.session_cache import clear_in_memory_fallback
+                                            clear_in_memory_fallback(session_key)
+                                        except Exception:
+                                            pass
                                     await _refresh_session_ttl(session_key)
                                     return _resumed_identity_result(
                                         agent_id=agent_id,
@@ -2175,8 +2243,9 @@ async def resolve_session_identity(
                                 agent_uuid, trajectory_signature, "memory_fallback"
                             )
                             # Best-effort self-heal into PG core.session_bindings.
+                            _promoted_mem: Optional[str] = None
                             try:
-                                await asyncio.wait_for(
+                                _promoted_mem = await asyncio.wait_for(
                                     _shadow_mirror_session_binding(
                                         session_key,
                                         agent_uuid,
@@ -2191,6 +2260,16 @@ async def resolve_session_identity(
                                 )
                             except Exception:
                                 pass
+                            if _promoted_mem == "blocked":
+                                return _promotion_blocked_response(
+                                    session_key=session_key,
+                                    resume=resume,
+                                    force_new=force_new,
+                                    token_agent_uuid=token_agent_uuid,
+                                    client_hint=client_hint,
+                                    model_type=model_type,
+                                    path_label="path1_5_memory_fallback",
+                                )
                             return _resumed_identity_result(
                                 agent_id=agent_id,
                                 agent_uuid=agent_uuid,

@@ -148,23 +148,36 @@ in PostgreSQL without a matching live Redis key.
 
 To cut over cleanly from a `SHADOW=1` deployment where Redis was authoritative:
 
-1. Stop all UNITARES writers (`governance-mcp` and `lease-plane` / LaunchAgent /
-   `brew services stop unitares`, plus `unitares-lease-plane` if running) while
-   keeping PostgreSQL and Redis running.
-2. Run the migration **once** (before Redis keys are deleted) with
-   `--prefer-redis --delete-migrated` so conflicting pre-cutover PostgreSQL
-   shadow rows are explicitly overwritten from Redis and unmatched live
-   PostgreSQL-only shadow rows in `core.session_bindings` / `core.onboard_pins`
-   are pruned so PostgreSQL matches authoritative Redis 1-to-1 (do not re-run
-   `--prefer-redis` after Redis has already been emptied; alternatively,
-   truncate/clear stale pre-cutover shadow rows in `core.session_bindings`,
-   `core.onboard_pins`, and `core.identity_anchors` before running the standard
-   migration):
-   - Compose:
-     `docker compose run --rm --no-deps -T -v "$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro" governance-mcp python /tmp/migrate_redis_to_postgres.py --redis-url redis://redis:6379/0 --prefer-redis --delete-migrated`
-   - Native / Homebrew:
-     `python3 scripts/migration/migrate_redis_to_postgres.py --prefer-redis --delete-migrated`
-3. Start the upgraded PostgreSQL-primary server (or re-run `unitares update`).
+- **Compose (`unitares` CLI — recommended):** run
+  `UNITARES_PREFER_REDIS_MIGRATION=1 unitares update`. The updater stops
+  writers, passes `--prefer-redis` during Phase 1 (overwriting conflicting
+  shadow rows and pruning unmatched PostgreSQL-only shadow rows in
+  `core.session_bindings` / `core.onboard_pins`), starts the upgraded stack,
+  prunes migrated Redis keys in Phase 2, stops the retired `redis` container,
+  and writes the `redis-retired` stamp so future `unitares update` runs skip
+  legacy migration cleanly.
+- **Raw manual `docker compose` or native / Homebrew installs:**
+  1. Stop all UNITARES writers (`governance-mcp` and `lease-plane` / LaunchAgent /
+     `brew services stop unitares`, plus `unitares-lease-plane` if running) while
+     keeping PostgreSQL and Redis running.
+  2. Run the migration **once** (before Redis keys are deleted) with
+     `--prefer-redis --delete-migrated` so conflicting pre-cutover PostgreSQL
+     shadow rows are explicitly overwritten from Redis and unmatched live
+     PostgreSQL-only shadow rows in `core.session_bindings` / `core.onboard_pins`
+     are pruned so PostgreSQL matches authoritative Redis 1-to-1 (alternatively,
+     truncate/clear stale pre-cutover shadow rows in `core.session_bindings`,
+     `core.onboard_pins`, and `core.identity_anchors` before running the standard
+     migration):
+     - Compose (raw):
+       `docker compose run --rm --no-deps -T -v "$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro" governance-mcp python /tmp/migrate_redis_to_postgres.py --redis-url redis://redis:6379/0 --prefer-redis --delete-migrated`
+     - Native / Homebrew:
+       `python3 scripts/migration/migrate_redis_to_postgres.py --prefer-redis --delete-migrated`
+  3. On raw Compose, stop and remove the retired `redis` container
+     (`docker compose --profile redis stop redis && docker compose --profile redis rm -f redis`)
+     so a later `unitares update` does not re-scan now-empty Redis against the
+     newly authoritative PostgreSQL rows. **Never** run `--prefer-redis` a second
+     time after `--delete-migrated` has emptied Redis.
+  4. Start the upgraded PostgreSQL-primary server.
 
 ## Rollback
 

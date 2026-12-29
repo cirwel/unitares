@@ -3469,8 +3469,103 @@ fi
     assert out.returncode == 0, out.stderr
     assert "MIG_FAILED=1 ROLLBACK_BLOCKED=0" in out.stdout
     assert "REFUSING to restart application services on v5.3.0 with optional Redis detached" in out.stderr
-    assert "--prefer-redis --delete-migrated" in out.stderr
+    assert "UNITARES_PREFER_REDIS_MIGRATION=1 unitares update" in out.stderr
     assert "docker compose --profile redis up -d" in out.stderr
     calls = log.read_text(encoding="utf-8")
     assert "stop governance-mcp lease-plane" in calls
     assert "up -d" not in calls
+
+
+def test_prefer_redis_migration_env_completes_two_phase_cutover_and_subsequent_update_skips(tmp_path):
+    """Round-31 Codex [P1] #1: UNITARES_PREFER_REDIS_MIGRATION=1 passes
+    --prefer-redis in Phase 1, fences automatic rollback forward-only when
+    pre-existing PG shadow rows are overwritten/pruned, completes Phase-2 Redis
+    key pruning + stops redis + writes redis-retired-<project>.stamp, and
+    causes a subsequent unitares update to skip migration cleanly without
+    touching migrated PG rows."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_prefer_redis"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_pref_e2e\n")
+    log = tmp_path / "prefer_redis.log"
+    compose_cfg = json.dumps(
+        {
+            "name": "unitares_pref_e2e",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_pref_e2e_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+export UNITARES_PREFER_REDIS_MIGRATION=1
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+REDIS_RUNNING=1
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services")
+            if [ "$REDIS_RUNNING" = "1" ]; then printf 'redis\\n'; fi
+            return 0 ;;
+        "build governance-mcp") return 0 ;;
+        "--profile redis stop redis") REDIS_RUNNING=0; return 0 ;;
+        run*--delete-keys-file*)
+            cat >/dev/null
+            printf '{{"requested":1,"deleted_from_redis":1}}\\n'
+            return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"total_overwritten_conflicts":1,"total_pruned_pg_only_shadow":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_pref_e2e_redis-data" ]; then
+        printf '[{{"Name":"unitares_pref_e2e_redis-data","CreatedAt":"2026-12-28T01:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+
+# Run 1: UNITARES_PREFER_REDIS_MIGRATION=1 completes Phase 1 + Phase 2 + stamp.
+_migrate_legacy_redis_state
+echo "RUN1_ROLLBACK_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+echo "RUN1_PENDING_CUTOVER=$LEGACY_REDIS_PENDING_CUTOVER"
+_finalize_legacy_redis_cutover
+
+# Run 2 (subsequent update): stamp exists and redis is stopped -> skips cleanly!
+unset UNITARES_PREFER_REDIS_MIGRATION
+_migrate_legacy_redis_state
+echo "RUN2_PENDING_CUTOVER=$LEGACY_REDIS_PENDING_CUTOVER"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "RUN1_ROLLBACK_BLOCKED=1" in out.stdout
+    assert "RUN1_PENDING_CUTOVER=1" in out.stdout
+    assert "1 conflict(s) overwritten, 1 PG-only shadow row(s) pruned" in out.stdout
+    assert "RUN2_PENDING_CUTOVER=0" in out.stdout
+
+    stamp = state_dir / "redis-retired-unitares_pref_e2e.stamp"
+    pending = state_dir / "pending-redis-prune-unitares_pref_e2e.json"
+    assert stamp.exists()
+    assert not pending.exists()
+
+    calls = log.read_text(encoding="utf-8").splitlines()
+    phase1_runs = [c for c in calls if "migrate_redis_to_postgres.py" in c and "--json" in c]
+    phase2_runs = [c for c in calls if "--delete-keys-file" in c]
+    assert len(phase1_runs) == 1
+    assert "--prefer-redis" in phase1_runs[0]
+    assert "--delete-migrated" not in phase1_runs[0]
+    assert len(phase2_runs) == 1
+    assert any(c == "--profile redis stop redis" for c in calls)
