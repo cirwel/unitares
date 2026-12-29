@@ -2281,3 +2281,49 @@ async def test_live_pg_prefer_postgres_keeps_authoritative_pg_rows_and_imports_r
         assert await r.exists(f"session:{sk_redis_only}") == 0
         assert await r.exists(f"unitares:oauth:{oauth_only}") == 0
         await r.aclose()
+
+
+def test_open_redis_client_supports_explicit_url_sentinel_and_env(monkeypatch):
+    """Round-34 Codex [P2]: _open_redis_client honors explicit --redis-url,
+    else REDIS_SENTINEL_HOSTS + REDIS_SENTINEL_MASTER via Sentinel, else REDIS_URL."""
+    seen: list[tuple] = []
+
+    class _FakeSentinel:
+        def __init__(self, hosts, **kwargs):
+            seen.append(("sentinel_init", hosts, kwargs))
+
+        def master_for(self, master_name, **kwargs):
+            seen.append(("master_for", master_name, kwargs))
+            return ("sentinel-master", master_name)
+
+    class _FakeAioredis:
+        Sentinel = _FakeSentinel
+
+        @staticmethod
+        def from_url(url, **kwargs):
+            seen.append(("from_url", url, kwargs))
+            return ("url-client", url)
+
+    # 1. Explicit --redis-url wins over env.
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "sentinel1:26379")
+    monkeypatch.setenv("REDIS_URL", "redis://env-redis:6379/0")
+    c1 = mig._open_redis_client(_FakeAioredis, "redis://external-redis:6380/2")
+    assert c1 == ("url-client", "redis://external-redis:6380/2")
+
+    # 2. No explicit --redis-url + REDIS_SENTINEL_HOSTS -> Sentinel master.
+    seen.clear()
+    monkeypatch.setenv("REDIS_SENTINEL_HOSTS", "s1:26379, s2")
+    monkeypatch.setenv("REDIS_SENTINEL_MASTER", "unitares-ha")
+    c2 = mig._open_redis_client(_FakeAioredis, None)
+    assert c2 == ("sentinel-master", "unitares-ha")
+    assert seen[0][0] == "sentinel_init"
+    assert seen[0][1] == [("s1", 26379), ("s2", 26379)]
+    assert seen[1][0] == "master_for"
+    assert seen[1][1] == "unitares-ha"
+
+    # 3. No explicit --redis-url and no Sentinel -> REDIS_URL env.
+    seen.clear()
+    monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_MASTER", raising=False)
+    c3 = mig._open_redis_client(_FakeAioredis, None)
+    assert c3 == ("url-client", "redis://env-redis:6379/0")

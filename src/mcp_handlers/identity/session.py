@@ -2018,11 +2018,17 @@ async def set_onboard_pin(
     # Optional mirror: Redis recent_onboard:* (zero Redis calls when disabled).
     redis_ok = False
     if _session_redis_enabled():
-        redis_candidates = (
-            [fp for fp in pg_candidates if fp not in pg_nx_blocked]
-            if if_absent
-            else candidates
-        )
+        if if_absent:
+            # Only let PG NX conflicts veto Redis when PostgreSQL is authoritative
+            # (APPLY=1). In rollback mode (APPLY=0), Redis is authoritative and a
+            # stale PG shadow row must not block writing the Redis pin.
+            redis_candidates = (
+                [fp for fp in pg_candidates if fp not in pg_nx_blocked]
+                if _session_pg_apply_enabled()
+                else list(pg_candidates)
+            )
+        else:
+            redis_candidates = candidates
         if redis_candidates:
             try:
                 redis_ok = await asyncio.wait_for(

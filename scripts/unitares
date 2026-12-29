@@ -1146,6 +1146,22 @@ cmd_start() {
     elif [ "$has_age" = "t" ] || [ "$has_age_preload" = "t" ]; then
         _clear_age_free_marker
     fi
+    local redis_opt_rc=0 apply_dis_rc=0 ps_redis="" storage_fp=""
+    _redis_is_opted_in || redis_opt_rc=$?
+    _session_mirror_apply_disabled || apply_dis_rc=$?
+    if [ "$redis_opt_rc" -eq 1 ] && [ "$apply_dis_rc" -eq 1 ]; then
+        # Fresh PG-primary install started without Redis: stamp
+        # pg-primary-reconciled once confirmed no legacy redis container or
+        # storage exists so later opting into/out of Redis never hits false
+        # pg_only_shadow conflicts.
+        if ps_redis=$(_compose --profile redis ps -a --services 2>/dev/null) \
+            && ! printf '%s\n' "$ps_redis" | grep -qx "redis" \
+            && storage_fp=$(_redis_storage_fingerprint 2>/dev/null) \
+            && [ -z "$storage_fp" ]; then
+            _write_pg_primary_reconciled_stamp || :
+        fi
+    fi
+    return 0
 }
 
 cmd_setup() {
@@ -2800,6 +2816,58 @@ sys.exit(0 if mirror_apply in ("0", "false", "no", "off") else 1)
     return "$py_rc"
 }
 
+_compose_effective_redis_env() {
+    # Extract effective REDIS_URL, REDIS_SENTINEL_HOSTS, and
+    # REDIS_SENTINEL_MASTER from Docker Compose's resolved `governance-mcp`
+    # environment (same source as _redis_is_opted_in, so values set solely in
+    # docker-compose.override.yml, env_file, or shell exports are honored).
+    # Prints 3 lines: REDIS_URL, REDIS_SENTINEL_HOSTS, REDIS_SENTINEL_MASTER.
+    local compose_json
+    if ! compose_json=$(_compose config --format json 2>/dev/null); then
+        return 1
+    fi
+    printf '%s' "$compose_json" | python3 -c '
+import json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+services = data.get("services")
+if not isinstance(services, dict):
+    sys.exit(1)
+svc = services.get("governance-mcp")
+if not isinstance(svc, dict):
+    sys.exit(1)
+
+raw_env = svc.get("environment")
+env: dict[str, str] = {}
+if raw_env is None:
+    pass
+elif isinstance(raw_env, dict):
+    for k, v in raw_env.items():
+        if isinstance(k, str):
+            env[k] = "" if v is None else str(v)
+elif isinstance(raw_env, list):
+    for item in raw_env:
+        if not isinstance(item, str):
+            continue
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+        else:
+            env[item] = ""
+else:
+    sys.exit(1)
+
+for key in ("REDIS_URL", "REDIS_SENTINEL_HOSTS", "REDIS_SENTINEL_MASTER"):
+    val = env.get(key, "").replace("\r", "").replace("\n", "").strip()
+    print(val)
+'
+}
+
 _legacy_redis_pending_prune_file() {
     local state_dir project_raw project_slug
     state_dir="${UNITARES_STATE_DIR:-${HOME}/.unitares}"
@@ -3381,8 +3449,9 @@ _migrate_legacy_redis_state() {
         _session_mirror_apply_disabled || apply_dis_rc=$?
         if [ "$apply_dis_rc" -eq 0 ]; then
             # Staying Redis-primary (UNITARES_SESSION_MIRROR_APPLY=0): invalidate
-            # any retired-storage stamp and skip PG-primary reconciliation.
-            rm -f "$(_legacy_redis_retired_stamp_file)"
+            # both retired-storage and pg-primary-reconciled stamps so restoring
+            # PostgreSQL-primary later re-reconciles Redis -> PG.
+            rm -f "$(_legacy_redis_retired_stamp_file)" "$pg_reconciled_stamp"
             return 0
         elif [ "$apply_dis_rc" -ne 1 ]; then
             LEGACY_REDIS_MIGRATION_FAILED=1
@@ -3431,6 +3500,11 @@ _migrate_legacy_redis_state() {
                 return 1
             fi
             if [ -z "$storage_fp" ]; then
+                local fresh_apply_dis_rc=0
+                _session_mirror_apply_disabled || fresh_apply_dis_rc=$?
+                if [ "$fresh_apply_dis_rc" -eq 1 ]; then
+                    _write_pg_primary_reconciled_stamp || :
+                fi
                 return 0
             fi
             stamp_file="$(_legacy_redis_retired_stamp_file)"
@@ -3534,19 +3608,46 @@ _migrate_legacy_redis_state() {
         prefer_flag=(--prefer-postgres)
     fi
 
-    local redis_url_arg="redis://redis:6379/0"
+    local eff_redis_url="" eff_sentinel_hosts="" eff_sentinel_master=""
+    local -a redis_run_env_args=()
+    local -a redis_cli_args=()
     if [ "$keep_attached" = "1" ]; then
-        local configured_redis_url
-        configured_redis_url="$(_env_value REDIS_URL "")"
-        if [ -n "$configured_redis_url" ]; then
-            redis_url_arg="$configured_redis_url"
+        local eff_redis_lines=""
+        if ! eff_redis_lines=$(_compose_effective_redis_env); then
+            rm -f "$raw_out" "$err_file" "$tmp_journal"
+            LEGACY_REDIS_MIGRATION_FAILED=1
+            echo "error: could not extract effective governance-mcp Redis endpoint from 'docker compose config --format json'; refusing to fall back to hardcoded redis://redis:6379/0." >&2
+            return 1
         fi
+        {
+            IFS= read -r eff_redis_url || true
+            IFS= read -r eff_sentinel_hosts || true
+            IFS= read -r eff_sentinel_master || true
+        } <<< "$eff_redis_lines"
+        if [ -n "$eff_sentinel_hosts" ]; then
+            redis_run_env_args+=(-e "REDIS_SENTINEL_HOSTS=$eff_sentinel_hosts")
+            if [ -n "$eff_sentinel_master" ]; then
+                redis_run_env_args+=(-e "REDIS_SENTINEL_MASTER=$eff_sentinel_master")
+            fi
+            if [ -n "$eff_redis_url" ]; then
+                redis_run_env_args+=(-e "REDIS_URL=$eff_redis_url")
+            fi
+        elif [ -n "$eff_redis_url" ]; then
+            redis_run_env_args+=(-e "REDIS_URL=$eff_redis_url")
+            redis_cli_args+=(--redis-url "$eff_redis_url")
+        else
+            redis_cli_args+=(--redis-url "redis://redis:6379/0")
+        fi
+    else
+        # Retiring an unconfigured legacy local Compose `redis` service.
+        redis_cli_args+=(--redis-url "redis://redis:6379/0")
     fi
 
     _compose run --rm --no-deps -T \
+        ${redis_run_env_args[@]+"${redis_run_env_args[@]}"} \
         -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
         governance-mcp python /tmp/migrate_redis_to_postgres.py \
-        --redis-url "$redis_url_arg" ${prefer_flag[@]+"${prefer_flag[@]}"} --json >"$raw_out" 2>"$err_file" || rc=$?
+        ${redis_cli_args[@]+"${redis_cli_args[@]}"} ${prefer_flag[@]+"${prefer_flag[@]}"} --json >"$raw_out" 2>"$err_file" || rc=$?
     if [ "$rc" -ne 0 ]; then
         LEGACY_REDIS_MIGRATION_FAILED=1
         if [ -s "$err_file" ]; then
@@ -3562,10 +3663,11 @@ _migrate_legacy_redis_state() {
             rm -f "$raw_out" "$err_file" "$tmp_journal"
             echo "error: legacy Redis-to-PostgreSQL migration failed before commit (rolled back cleanly); refusing to orphan existing Redis state." >&2
             echo "       Choose how to resolve the conflict based on which store was authoritative:" >&2
-            echo "       - Upgrading from pre-cutover Redis-primary (UNITARES_SESSION_MIRROR_SHADOW=1) with stale PG shadow rows:" >&2
-            echo "         UNITARES_PREFER_REDIS_MIGRATION=1 unitares update" >&2
             echo "       - Already running PostgreSQL as primary (detaching optional Redis without losing live PG state):" >&2
             echo "         UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update" >&2
+            echo "       - Upgrading from pre-cutover Redis-primary (UNITARES_SESSION_MIRROR_SHADOW=1) with stale PG shadow rows" >&2
+            echo "         (WARNING: do NOT run UNITARES_PREFER_REDIS_MIGRATION=1 if PostgreSQL was already primary — it overwrites/prunes PG rows):" >&2
+            echo "         UNITARES_PREFER_REDIS_MIGRATION=1 unitares update" >&2
             return 1
         fi
         # Default-closed for ANY other non-zero exit (1, 4, 137/SIGKILL, post-commit

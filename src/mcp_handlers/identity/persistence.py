@@ -281,7 +281,7 @@ async def _cache_session(
                 _PG_WRITE_TIMEOUT,
             )
 
-    if pg_outcome == "error" and mint_guard and _nx_fail_closed_enabled():
+    if pg_is_primary and pg_outcome == "error" and mint_guard and _nx_fail_closed_enabled():
         logger.warning(
             "[S21A_PG_GUARD_FAIL_CLOSED] PG mint_guard write failed with "
             "UNITARES_NX_FAIL_CLOSED=1 — refusing bind and rolling back in-memory slot",
@@ -289,20 +289,30 @@ async def _cache_session(
         pg_outcome = "blocked"
 
     if pg_outcome == "blocked":
-        # S21-a: PostgreSQL already holds a live binding for a different UUID.
-        # Undo any fresh in-memory insertion (including bind fingerprint) and
-        # do NOT overwrite Redis.
-        try:
-            from .shared import _bind_fingerprints, _session_identities
-            if had_prior_in_memory:
-                _session_identities[session_key] = prior_in_memory_binding
-            else:
-                _session_identities.pop(session_key, None)
-            if wrote_bind_fingerprint:
-                _bind_fingerprints.pop(session_key, None)
-        except Exception:
-            pass
-        return "blocked"
+        if pg_is_primary:
+            # S21-a: PostgreSQL already holds a live binding for a different UUID.
+            # Undo any fresh in-memory insertion (including bind fingerprint) and
+            # do NOT overwrite Redis.
+            try:
+                from .shared import _bind_fingerprints, _session_identities
+                if had_prior_in_memory:
+                    _session_identities[session_key] = prior_in_memory_binding
+                else:
+                    _session_identities.pop(session_key, None)
+                if wrote_bind_fingerprint:
+                    _bind_fingerprints.pop(session_key, None)
+            except Exception:
+                pass
+            return "blocked"
+        # Rollback mode (UNITARES_SESSION_MIRROR_APPLY=0): Redis is authoritative
+        # and PostgreSQL is shadow-only, so a stale PG shadow row must never veto
+        # the authoritative Redis write.
+        logger.warning(
+            "[S21A_PG_SHADOW_BLOCKED] PG shadow mint_guard conflicted while "
+            "UNITARES_SESSION_MIRROR_APPLY=0 (Redis-authoritative rollback) — "
+            "proceeding with authoritative Redis write",
+        )
+        pg_outcome = "shadow_blocked"
 
     # Clear any prior failed-rebind fallback entry once PostgreSQL confirms a
     # durable write (inserted/updated).

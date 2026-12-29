@@ -41,7 +41,7 @@ per handler.
 |---|---|---|
 | MCP Streamable HTTP (`:8767`) | clients ↔ hub | tool calls / results |
 | asyncpg via `ExecutorPool` | hub ↔ PostgreSQL+AGE | identity, audit trail, KG |
-| Redis (optional) | hub ↔ opt-in cache | optional session/metadata acceleration cache & rolling-cutover read-through; off by default (PostgreSQL is authoritative for live bindings) |
+| Redis (optional) | hub ↔ opt-in cache | optional metadata acceleration cache (`agent_meta:*`) and rolling-cutover read-through / mirror (`session:*`); off by default (PostgreSQL is authoritative for live bindings) |
 | WebSocket `/ws/eisv` | hub → Sentinel | real-time EISV event stream |
 | REST `/v1/tools/call` | agents → hub | check-ins, KG writes |
 | local files (gitignored) | agent ↔ itself | `data/watcher/`, `data/*_state`, `~/.unitares/anchors/` |

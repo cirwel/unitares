@@ -113,9 +113,75 @@ def test_redis_continuity_passes_when_unconfigured(doctor, monkeypatch):
     monkeypatch.delenv("REDIS_ENABLED", raising=False)
     monkeypatch.delenv("REDIS_URL", raising=False)
     monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+    monkeypatch.setattr(doctor, "_probe_unconfigured_local_redis_legacy_keys", lambda: [])
     result = doctor.check_redis_continuity("")
     assert result.status == doctor.Status.PASS
     assert "optional" in result.message.lower()
+
+
+def test_redis_continuity_warns_when_unconfigured_local_redis_holds_legacy_keys(doctor, monkeypatch):
+    """Round-34 Claude [P3] #4: bare-metal source upgraders with an unconfigured
+    populated local Redis (127.0.0.1:6379) get a WARN naming REDIS_URL and
+    migrate_redis_to_postgres.py --delete-migrated; empty/unreachable or
+    explicit REDIS_ENABLED=0 stays PASS without probing."""
+    import types
+
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_SENTINEL_HOSTS", raising=False)
+
+    probe_calls: list[tuple] = []
+
+    class _FakeRedis:
+        def __init__(self, **kwargs):
+            probe_calls.append(("init", kwargs.get("host"), kwargs.get("port")))
+            self.closed = False
+
+        def scan(self, cursor=0, match=None, count=100):
+            if match == "session:*":
+                return (0, ["session:mcp-legacy-1"])
+            return (0, [])
+
+        def close(self):
+            self.closed = True
+
+    fake_redis_mod = types.ModuleType("redis")
+    fake_redis_mod.Redis = _FakeRedis
+    monkeypatch.setitem(sys.modules, "redis", fake_redis_mod)
+
+    # 1. Populated unconfigured local Redis -> WARN with migration & opt-in commands.
+    warn = doctor.check_redis_continuity("")
+    assert warn.status == doctor.Status.WARN
+    assert "127.0.0.1:6379" in warn.message
+    assert "session:*" in warn.message
+    assert "REDIS_URL=redis://localhost:6379/0" in warn.detail
+    assert "scripts/migration/migrate_redis_to_postgres.py --delete-migrated" in warn.detail
+    assert probe_calls == [("init", "127.0.0.1", 6379)]
+
+    # 2. Explicit REDIS_ENABLED=0 -> PASS immediately WITHOUT probing local Redis!
+    probe_calls.clear()
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    disabled = doctor.check_redis_continuity("")
+    assert disabled.status == doctor.Status.PASS
+    assert probe_calls == []
+
+    # 3. Unreachable local Redis (connection error) -> PASS cleanly.
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+
+    class _ClosedRedis:
+        def __init__(self, **kwargs):
+            pass
+
+        def scan(self, cursor=0, match=None, count=100):
+            raise ConnectionRefusedError("connection refused")
+
+        def close(self):
+            pass
+
+    fake_redis_mod.Redis = _ClosedRedis
+    closed_res = doctor.check_redis_continuity("")
+    assert closed_res.status == doctor.Status.PASS
+    assert "optional" in closed_res.message.lower()
 
 
 def test_redis_continuity_passes_when_explicitly_disabled(doctor, monkeypatch):

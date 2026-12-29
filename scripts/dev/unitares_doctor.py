@@ -424,15 +424,80 @@ def _probe_redis_sentinel(
     )
 
 
+_LOCAL_LEGACY_REDIS_PATTERNS = (
+    "session:*",
+    "recent_onboard:*",
+    "unitares:oauth:*",
+    "oauth:*",
+    "identity_anchor:*",
+)
+
+
+def _probe_unconfigured_local_redis_legacy_keys(
+    host: str = "127.0.0.1",
+    port: int = 6379,
+    timeout: float = 0.3,
+) -> list[str]:
+    """Bounded probe of unconfigured local Redis (127.0.0.1:6379) for legacy UNITARES keys.
+
+    Returns the list of matched prefix patterns (empty when Redis is not
+    listening, unreachable, auth-protected, empty, or the redis package is
+    absent). Strictly bounded to <= ``timeout`` seconds so doctor stays fast.
+    """
+    try:
+        import redis
+    except ImportError:
+        return []
+
+    deadline = time.monotonic() + max(0.05, timeout)
+    client = None
+    found: list[str] = []
+    try:
+        remaining = max(0.05, deadline - time.monotonic())
+        client = redis.Redis(
+            host=host,
+            port=port,
+            db=0,
+            socket_connect_timeout=remaining,
+            socket_timeout=remaining,
+            decode_responses=True,
+        )
+        for pattern in _LOCAL_LEGACY_REDIS_PATTERNS:
+            if time.monotonic() >= deadline:
+                break
+            cursor = 0
+            for _ in range(10):
+                if time.monotonic() >= deadline:
+                    break
+                cursor, keys = client.scan(cursor=cursor, match=pattern, count=100)
+                if keys:
+                    found.append(pattern)
+                    break
+                if cursor == 0:
+                    break
+    except Exception:
+        return found
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return found
+
+
 def check_redis_continuity(redis_url: str = "") -> CheckResult:
     """Report optional Redis cache status when configured.
 
     PostgreSQL is the primary durable store for identities, session bindings,
     onboard pins, identity anchors, OAuth state, and provider cooldowns. When
-    Redis is not configured (REDIS_URL, REDIS_SENTINEL_HOSTS, and REDIS_ENABLED
-    all unset, or REDIS_ENABLED explicitly disabled), report PASS (optional/ok)
-    rather than a warning or fault. When Redis IS explicitly configured (via
-    REDIS_URL, REDIS_SENTINEL_HOSTS, or REDIS_ENABLED), probe reachability.
+    Redis is explicitly disabled (REDIS_ENABLED=0/false/no/off), report PASS
+    without probing. When Redis is completely unconfigured (REDIS_URL,
+    REDIS_SENTINEL_HOSTS, and REDIS_ENABLED all unset), perform a fast bounded
+    probe of 127.0.0.1:6379 to alert bare-metal source upgraders if a populated
+    local Redis still holds legacy UNITARES keys; otherwise report PASS. When
+    Redis IS explicitly configured (via REDIS_URL, REDIS_SENTINEL_HOSTS, or
+    REDIS_ENABLED), probe reachability.
     """
     name, mode = "redis_continuity", "local"
     raw_enabled = os.environ.get("REDIS_ENABLED", "").strip().lower()
@@ -441,7 +506,30 @@ def check_redis_continuity(redis_url: str = "") -> CheckResult:
     effective_url = (redis_url or "").strip()
     sentinel_hosts = os.environ.get("REDIS_SENTINEL_HOSTS", "").strip()
 
-    if explicitly_disabled or (not effective_url and not sentinel_hosts and not explicitly_enabled):
+    if explicitly_disabled:
+        return CheckResult(
+            name,
+            mode,
+            Status.PASS,
+            "Redis not configured (optional; PostgreSQL holds durable sessions, pins, anchors, OAuth, and cooldowns)",
+        )
+
+    if not effective_url and not sentinel_hosts and not explicitly_enabled:
+        legacy_patterns = _probe_unconfigured_local_redis_legacy_keys()
+        if legacy_patterns:
+            matched = ", ".join(legacy_patterns)
+            return CheckResult(
+                name,
+                mode,
+                Status.WARN,
+                f"populated local Redis detected at 127.0.0.1:6379 ({matched}) while Redis is now opt-in",
+                detail=(
+                    "Set REDIS_URL=redis://localhost:6379/0 to keep local Redis attached, "
+                    "or stop all UNITARES writers and run "
+                    "scripts/migration/migrate_redis_to_postgres.py --delete-migrated "
+                    "to migrate legacy keys into PostgreSQL (or set REDIS_ENABLED=0 to silence)."
+                ),
+            )
         return CheckResult(
             name,
             mode,

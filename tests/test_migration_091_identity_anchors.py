@@ -2728,3 +2728,104 @@ async def test_path2_core_sessions_promotion_uses_mint_guard_and_refuses_when_bl
     finally:
         _fallback_cache.clear()
         _observed_pg_rows.clear()
+
+
+@pytest.mark.asyncio
+async def test_apply_disabled_rollback_pg_shadow_blocked_never_vetoes_authoritative_redis(
+    monkeypatch,
+):
+    """Round-34 Claude [P2] #1: in Redis-authoritative rollback mode
+    (UNITARES_SESSION_MIRROR_APPLY=0, UNITARES_SESSION_MIRROR_SHADOW=1), a
+    stale pre-existing PG shadow row for owner A MUST NOT veto authoritative
+    Redis writes for owner B in either `_cache_session(mint_guard=True)` or
+    `set_onboard_pin(if_absent=True)`."""
+    import fakeredis.aioredis
+    from src.cache.session_cache import SessionCache, _fallback_cache, _observed_pg_rows
+    from src.mcp_handlers.identity import persistence, session as identity_session, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+
+    au_b = str(uuid.uuid4())
+    sk = f"mcp-rb-shadow-{au_b[:12]}"
+    csid = f"agent-{au_b[:12]}"
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    session_cache_inst = SessionCache()
+
+    # Fake DB simulates a stale PG shadow row owned by another agent A -> NX returns "blocked".
+    fake_db = MagicMock()
+    fake_db.upsert_session_binding = AsyncMock(return_value="blocked")
+    fake_db.set_onboard_pins_batch = AsyncMock(return_value=set())
+
+    _fallback_cache.clear()
+    _observed_pg_rows.clear()
+    in_memory: dict = {}
+    try:
+        # 1. _cache_session(mint_guard=True): PG shadow returns "blocked", Redis is empty ->
+        #    MUST proceed to write owner B into authoritative Redis and NOT return "blocked"!
+        with patch.object(persistence, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch.object(persistence, "_get_redis", return_value=session_cache_inst), \
+             patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=fake_redis)), \
+             patch.object(shared, "_session_identities", in_memory):
+            outcome = await persistence._cache_session(
+                sk,
+                au_b,
+                display_agent_id="OwnerB",
+                mint_guard=True,
+            )
+
+        assert outcome != "blocked"
+        redis_raw = await fake_redis.get(f"session:{sk}")
+        assert redis_raw is not None
+        assert au_b in redis_raw
+        assert in_memory[sk]["agent_uuid"] == au_b
+
+        # 2. set_onboard_pin(if_absent=True): PG shadow reports fp as pg_nx_blocked,
+        #    Redis has no existing pin -> MUST still write owner B's pin into Redis!
+        fp = "fp-rb-shadow-1"
+        with patch.object(
+                 identity_session,
+                 "_set_onboard_pins_pg",
+                 AsyncMock(return_value=(False, {fp})),
+             ), \
+             patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)):
+            pin_ok = await identity_session.set_onboard_pin(
+                fp,
+                au_b,
+                csid,
+                if_absent=True,
+            )
+
+        assert pin_ok is True
+        redis_pin = await fake_redis.get(f"recent_onboard:{fp}")
+        assert redis_pin is not None
+        assert au_b in redis_pin
+        assert csid in redis_pin
+
+        # 3. Conversely, if Redis ALREADY holds owner B's pin, a second caller C
+        #    with if_absent=True in APPLY=0 rollback mode MUST NOT overwrite Redis!
+        au_c = str(uuid.uuid4())
+        csid_c = f"agent-{au_c[:12]}"
+        with patch.object(
+                 identity_session,
+                 "_set_onboard_pins_pg",
+                 AsyncMock(return_value=(False, set())),
+             ), \
+             patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)):
+            pin_c_ok = await identity_session.set_onboard_pin(
+                fp,
+                au_c,
+                csid_c,
+                if_absent=True,
+            )
+        assert pin_c_ok is False
+        redis_pin_after = await fake_redis.get(f"recent_onboard:{fp}")
+        assert au_b in redis_pin_after
+        assert au_c not in redis_pin_after
+    finally:
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()

@@ -1615,6 +1615,44 @@ async def _wait_for_redis(redis_client: Any, *, timeout_seconds: float) -> None:
             await asyncio.sleep(0.5)
 
 
+def _open_redis_client(aioredis: Any, explicit_redis_url: str | None) -> Any:
+    """Open an async Redis client honoring explicit --redis-url, Sentinel env, or REDIS_URL.
+
+    Precedence matches ``src/cache/redis_client.py``:
+    - An explicit ``--redis-url`` CLI flag connects directly to that URL.
+    - Otherwise, non-empty ``REDIS_SENTINEL_HOSTS`` connects via Redis Sentinel
+      using ``REDIS_SENTINEL_MASTER`` (default ``mymaster``).
+    - Otherwise, connects via ``REDIS_URL`` (default ``redis://localhost:6379/0``).
+    """
+    if explicit_redis_url:
+        return aioredis.from_url(explicit_redis_url, decode_responses=True, socket_timeout=5.0)
+
+    sentinel_raw = os.environ.get("REDIS_SENTINEL_HOSTS", "").strip()
+    if sentinel_raw:
+        sentinel_hosts: list[tuple[str, int]] = []
+        for entry in sentinel_raw.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            if ":" in entry:
+                host, port_s = entry.rsplit(":", 1)
+                sentinel_hosts.append((host, int(port_s)))
+            else:
+                sentinel_hosts.append((entry, 26379))
+        if not sentinel_hosts:
+            raise ValueError("REDIS_SENTINEL_HOSTS is set but contains no valid host entries")
+        master_name = os.environ.get("REDIS_SENTINEL_MASTER", "").strip() or "mymaster"
+        sentinel = aioredis.Sentinel(
+            sentinel_hosts,
+            socket_timeout=5.0,
+            socket_connect_timeout=5.0,
+        )
+        return sentinel.master_for(master_name, decode_responses=True)
+
+    redis_url = os.environ.get("REDIS_URL") or "redis://localhost:6379/0"
+    return aioredis.from_url(redis_url, decode_responses=True, socket_timeout=5.0)
+
+
 async def _run_cli(args: argparse.Namespace) -> int:
     if args.delete_keys_file and args.revert_pg_keys_file:
         print(
@@ -1664,8 +1702,6 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
     import redis.asyncio as aioredis
 
-    redis_url = args.redis_url or os.environ.get("REDIS_URL") or "redis://localhost:6379/0"
-
     if args.delete_keys_file:
         keys = _load_keys_file(args.delete_keys_file)
         if not keys:
@@ -1675,7 +1711,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             else:
                 print("Legacy Redis prune: 0/0 key(s) removed from Redis")
             return 0
-        redis_client = aioredis.from_url(redis_url, decode_responses=True, socket_timeout=5.0)
+        redis_client = _open_redis_client(aioredis, args.redis_url)
         try:
             await _wait_for_redis(redis_client, timeout_seconds=args.redis_wait_seconds)
             prune_result = await delete_redis_keys(redis_client, keys, dry_run=args.dry_run)
@@ -1721,7 +1757,10 @@ async def _run_cli(args: argparse.Namespace) -> int:
         )
         return 2
 
-    redis_client = aioredis.from_url(redis_url, decode_responses=True, socket_timeout=5.0)
+    try:
+        redis_client = _open_redis_client(aioredis, args.redis_url)
+    except Exception as exc:
+        raise PreCommitMigrationError(str(exc)) from exc
     pg_conn = None
     try:
         try:
