@@ -934,6 +934,16 @@ def _has_auth_env_header(headers: Any) -> bool:
     )
 
 
+def _deep_merge_dict(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in overlay.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dict(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
 def _opencode_entry(name: str, cfg: dict[str, Any], enabled: bool) -> _ServerEntry:
     raw_type = str(cfg.get("type") or "").lower()
     url = cfg.get("url").strip() if isinstance(cfg.get("url"), str) and cfg["url"].strip() else None
@@ -1037,8 +1047,8 @@ def _servers(tool: _Tool, output: str) -> list[_ServerEntry] | None:
         docs = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else None)
         if docs is None:
             return None
-        by_name: dict[str, _ServerEntry] = {}
-        v1_flags: dict[str, bool] = {}
+        raw_by_name: dict[str, dict[str, Any]] = {}
+        has_server_shape: set[str] = set()
 
         for doc in docs:
             if not isinstance(doc, dict):
@@ -1052,43 +1062,28 @@ def _servers(tool: _Tool, output: str) -> list[_ServerEntry] | None:
                 for name, cfg in servers.items():
                     if isinstance(cfg, dict):
                         key = str(name)
-                        enabled = cfg.get("disabled") is not True and cfg.get("enabled") is not False
-                        by_name[key] = _opencode_entry(key, cfg, enabled)
-            # v1 fallback shape: `mcp.<name>` directly under `mcp`. Track flag-only
-            # entries across docs so deep-merge works in either order, while still
-            # requiring a server-shaped key before reporting a server as present.
+                        raw_by_name[key] = dict(cfg)
+                        has_server_shape.add(key)
+            # v1 fallback shape: `mcp.<name>` directly under `mcp`. Deep-merge
+            # fragments across docs before extracting fields so headers/flags
+            # overlays in either order are preserved, while still requiring a
+            # server-shaped key before reporting a server as present.
             for name, cfg in mcp.items():
                 key = str(name)
                 if name == "servers" or not isinstance(cfg, dict):
                     continue
-                has_flag = "disabled" in cfg or "enabled" in cfg
-                is_server = any(k in cfg for k in ("type", "command", "url"))
-                if has_flag:
-                    v1_flags[key] = cfg.get("disabled") is not True and cfg.get("enabled") is not False
-                    if is_server:
-                        prev = by_name.get(key)
-                        new = _opencode_entry(key, cfg, v1_flags[key])
-                        if prev is not None:
-                            new = new._replace(
-                                transport=new.transport or prev.transport,
-                                target=new.target or prev.target,
-                                auth_configured=new.auth_configured if new.auth_configured is not None else prev.auth_configured,
-                            )
-                        by_name[key] = new
-                    elif key in by_name:
-                        by_name[key] = by_name[key]._replace(enabled=v1_flags[key])
-                elif is_server:
-                    prev = by_name.get(key)
-                    enabled = v1_flags.get(key, prev.enabled if prev is not None else True)
-                    new = _opencode_entry(key, cfg, enabled)
-                    if prev is not None:
-                        new = new._replace(
-                            transport=new.transport or prev.transport,
-                            target=new.target or prev.target,
-                            auth_configured=new.auth_configured if new.auth_configured is not None else prev.auth_configured,
-                        )
-                    by_name[key] = new
-        return list(by_name.values())
+                raw_by_name[key] = _deep_merge_dict(raw_by_name.get(key, {}), cfg)
+                if any(k in cfg for k in ("type", "command", "url")):
+                    has_server_shape.add(key)
+        return [
+            _opencode_entry(
+                key,
+                cfg,
+                cfg.get("disabled") is not True and cfg.get("enabled") is not False,
+            )
+            for key, cfg in raw_by_name.items()
+            if key in has_server_shape
+        ]
     if tool.program == "claude":
         # Claude Code: one "name: command - status" entry per server (occasionally
         # wrapped across continuation lines in narrow terminals).
@@ -1760,15 +1755,12 @@ def _inspect_client_report(
             hooks_installed = isinstance(enabled_plugins, dict) and any(
                 _exact_governance_plugin_id(k) and v is True for k, v in enabled_plugins.items()
             )
-            if hooks_installed:
-                enforcement = "enforced" if hook_python_ok else "none"
-            elif enabled_ours:
-                enforcement = "none"
-            else:
-                enforcement = "none"
+            # Pre-edit hooks default to fail-open (UNITARES_FILE_LEASES_REQUIRED=0),
+            # so installed hooks alone do not prove fail-closed enforcement.
+            enforcement = ("unknown" if hook_python_ok else "none") if hooks_installed else "none"
         elif listing.plugin and enabled_ours:
             hooks_installed = True
-            enforcement = "enforced" if hook_python_ok else "none"
+            enforcement = "unknown" if hook_python_ok else "none"
         elif registration == "missing":
             enforcement = "none"
     elif tool.program == "codex":
@@ -1783,8 +1775,6 @@ def _inspect_client_report(
             for k, v in plugins.items()
         )
         if hooks_installed:
-            # Codex hook execution requires interactive `/hooks` trust, which
-            # config.toml alone does not prove; report unknown honestly.
             enforcement = "unknown" if hook_python_ok else "none"
         elif registration in ("configured", "duplicate", "missing"):
             enforcement = "none"
@@ -1795,7 +1785,8 @@ def _inspect_client_report(
             _agy_event_has_command(ug.get(ev)) for ev in ("SessionStart", "PreToolUse", "Stop")
         )
         if hooks_installed:
-            enforcement = "enforced" if hook_python_ok else "none"
+            # Installed hooks alone do not prove fail-closed enforcement (default fail-open).
+            enforcement = "unknown" if hook_python_ok else "none"
         elif registration in ("configured", "duplicate", "missing"):
             enforcement = "none"
     elif tool.program == "opencode":
@@ -1874,6 +1865,7 @@ def _inspect_client_report(
         "auth": auth,
         "trust": trust,
         "enforcement": enforcement,
+        "hooks_installed": hooks_installed,
         "plugin_present": listing.plugin or hooks_installed,
         "entries": [
             {
@@ -1917,6 +1909,59 @@ def _health_at_url(base_url: str, timeout: float = 2.0) -> dict[str, Any] | None
     if isinstance(data, dict) and ("server_version" in data or {"version", "onboarding", "transports"} <= data.keys()):
         return data
     return None
+
+
+def _probe_mcp_endpoint(base_url: str, timeout: float = 5.0) -> str | None:
+    """Send a strictly read-only MCP JSON-RPC `initialize` request to `<base_url>/mcp/`.
+
+    Never spawns a local server process, never creates files, and refuses HTTP
+    redirects so bearer tokens cannot leak across origins.
+    """
+    endpoint = f"{base_url.rstrip('/')}/mcp/"
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "unitares-doctor", "version": "1"},
+        },
+    }).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        **_authorization(),
+    }
+    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as reply:
+            raw = reply.read(131072).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if 300 <= code < 400:
+            return f"unexpected HTTP {code} redirect"
+        return f"HTTP {code}"
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return str(exc) or type(exc).__name__
+
+    candidates: list[str] = [raw]
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("data:"):
+            candidates.append(stripped[5:].strip())
+    for chunk in candidates:
+        if not chunk:
+            continue
+        try:
+            answer = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(answer, dict) and isinstance(answer.get("result"), dict) and answer["result"].get("serverInfo"):
+            return None
+    return "unexpected MCP initialize response"
 
 
 def doctor(
@@ -2031,27 +2076,18 @@ def doctor(
         "hook_python": {"available": hook_python_ok, "path": str(_HOOK_PYTHON)},
     }
 
-    if not running:
+    if not running or not server_url:
         probe: dict[str, Any] = {"status": "skipped", "reason": "server not running"}
-    elif server_url_env:
-        # Never spawn the local stdio launcher against an explicit UNITARES_SERVER_URL
-        # (remote or custom loopback port), which could start a separate default server.
-        probe = {
-            "status": "skipped",
-            "reason": "explicit UNITARES_SERVER_URL (stdio launcher probe applies to the default local server)",
-        }
     elif not run_probe:
         probe = {"status": "skipped", "reason": "disabled via --no-probe"}
-    elif entry is None:
-        probe = {"status": "skipped", "reason": "uvx/unitares not found on PATH"}
     else:
-        problem = _entry_answers(entry, env)
-        cmd_str = " ".join([Path(entry[0]).name, *entry[1:]])
+        endpoint = f"{server_url.rstrip('/')}/mcp/"
+        problem = _probe_mcp_endpoint(server_url)
         if problem is None:
-            probe = {"status": "ok", "command": cmd_str}
+            probe = {"status": "ok", "endpoint": endpoint}
         else:
-            probe = {"status": "failed", "command": cmd_str, "error": problem}
-            issues.append(f"MCP initialize probe `{cmd_str}` failed: {problem}")
+            probe = {"status": "failed", "endpoint": endpoint, "error": problem}
+            issues.append(f"MCP initialize probe `POST {endpoint}` failed: {problem}")
 
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
     clients: list[dict[str, Any]] = []
@@ -2107,9 +2143,9 @@ def _format_doctor(report: dict[str, Any]) -> str:
         lines.append(f"Leases:   {lp['status']} ({lp['url']})")
     probe = report["probe"]
     if probe["status"] == "ok":
-        lines.append(f"Probe:    ok (`{probe['command']}` completed MCP initialize)")
+        lines.append(f"Probe:    ok (POST {probe['endpoint']} completed MCP initialize)")
     elif probe["status"] == "failed":
-        lines.append(f"Probe:    FAILED (`{probe['command']}`: {probe['error']})")
+        lines.append(f"Probe:    FAILED (POST {probe['endpoint']}: {probe['error']})")
     else:
         lines.append(f"Probe:    skipped ({probe['reason']})")
     clients = report["clients"]

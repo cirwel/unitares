@@ -1744,7 +1744,7 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     fake_py.write_text("#!/bin/sh\nexit 0\n")
     fake_py.chmod(0o755)
     monkeypatch.setattr(local_install, "_HOOK_PYTHON", fake_py)
-    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
+    monkeypatch.setattr(local_install, "_probe_mcp_endpoint", lambda base_url, timeout=5.0: None)
 
     # Non-existent server home must NOT be created by doctor (read-only guarantee).
     missing_home = tmp_path / "nonexistent-server-home"
@@ -1753,16 +1753,21 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert report["schema"] == "unitares.doctor.v1"
     assert report["ok"] is True
     assert report["probe"]["status"] == "ok"
+    assert report["probe"]["endpoint"] == f"http://127.0.0.1:{port}/mcp/"
     by_host = {c["host"]: c for c in report["clients"]}
     assert by_host["claude"]["registration"] == "configured"
     assert by_host["claude"]["reachability"] == "ok"
     assert by_host["claude"]["auth"] == "not_required"
     assert by_host["claude"]["trust"] == "trusted"
-    assert by_host["claude"]["enforcement"] == "enforced"
+    assert by_host["claude"]["hooks_installed"] is True
+    assert by_host["claude"]["enforcement"] == "unknown"  # Installed hooks alone do not prove fail-closed enforcement.
     assert by_host["codex"]["reachability"] == "unknown"
     assert by_host["codex"]["trust"] == "unknown"
-    assert by_host["codex"]["enforcement"] == "unknown"  # Codex /hooks trust is not readable from config.toml.
-    assert by_host["agy"]["enforcement"] == "enforced"
+    assert by_host["codex"]["hooks_installed"] is True
+    assert by_host["codex"]["enforcement"] == "unknown"
+    assert by_host["agy"]["hooks_installed"] is True
+    assert by_host["agy"]["enforcement"] == "unknown"
+    assert by_host["opencode"]["hooks_installed"] is False
     assert by_host["opencode"]["enforcement"] == "advisory"
 
     # Profile mismatch: remote UNITARES_SERVER_URL with unset LEASE_PLANE_BASE_URL,
@@ -1829,21 +1834,33 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     remote_only = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
     assert remote_only["server"]["running"] is True
     assert remote_only["server"]["mode"] == "remote"
-    assert remote_only["probe"]["status"] == "skipped"
-    assert "UNITARES_SERVER_URL" in remote_only["probe"]["reason"]
+    assert remote_only["probe"]["status"] == "ok"
+    assert remote_only["probe"]["endpoint"] == "https://expected.example/mcp/"
     assert "uvx unitares" not in remote_only["next_actions"]
     assert remote_only["clients"][0]["auth"] == "missing"
     assert remote_only["ok"] is False
 
-    # Explicit loopback UNITARES_SERVER_URL MUST ALSO skip the stdio launcher probe so
-    # doctor never starts a separate default-port server.
+    # Doctor MUST NEVER spawn the stdio launcher (`_entry_answers`) even on loopback URLs.
     monkeypatch.setenv("UNITARES_SERVER_URL", "http://localhost:9876")
-    probe_called = []
-    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: probe_called.append(entry) or None)
+    spawn_called = []
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: spawn_called.append(entry) or None)
     loopback_env = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
-    assert loopback_env["probe"]["status"] == "skipped"
-    assert not probe_called
-    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
+    assert loopback_env["probe"]["status"] == "ok"
+    assert loopback_env["probe"]["endpoint"] == "http://localhost:9876/mcp/"
+    assert not spawn_called
+
+    # OpenCode v1 deep-merge preserves headers overlays in both orders.
+    oc_tool = next(t for t in local_install._TOOLS if t.program == "opencode")
+    hdr_after = local_install._servers(oc_tool, json.dumps([
+        {"info": {"mcp": {"unitares": {"type": "remote", "url": "https://expected.example/mcp/"}}}},
+        {"info": {"mcp": {"unitares": {"headers": {"Authorization": "Bearer synthetic-token"}}}}},
+    ]))
+    assert hdr_after is not None and hdr_after[0].auth_configured is True
+    url_after = local_install._servers(oc_tool, json.dumps([
+        {"info": {"mcp": {"unitares": {"type": "remote", "url": "https://a.example/mcp/", "headers": {"Authorization": "Bearer synthetic-token"}}}}},
+        {"info": {"mcp": {"unitares": {"url": "https://b.example/mcp/"}}}},
+    ]))
+    assert url_after is not None and url_after[0].auth_configured is True and url_after[0].target == "https://b.example/mcp/"
 
     # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
     monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
@@ -1880,6 +1897,21 @@ def test_health_at_url_refuses_redirects_and_never_leaks_bearer_token(monkeypatc
             self.end_headers()
             self.wfile.write(body)
 
+        def do_POST(self):  # noqa: N802
+            seen_target_auth.append(self.headers.get("Authorization"))
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            body = (
+                'event: message\n'
+                'data: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"unitares","version":"5.2.0"}}}\n\n'
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, *args):
             pass
 
@@ -1892,6 +1924,14 @@ def test_health_at_url_refuses_redirects_and_never_leaks_bearer_token(monkeypatc
             self.send_header("Location", f"http://127.0.0.1:{target.server_port}/health")
             self.end_headers()
 
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/mcp/")
+            self.end_headers()
+
         def log_message(self, *args):
             pass
 
@@ -1900,7 +1940,11 @@ def test_health_at_url_refuses_redirects_and_never_leaks_bearer_token(monkeypatc
     try:
         monkeypatch.setenv("UNITARES_MCP_BEARER_TOKEN", "synthetic-secret-token")
         assert local_install._health_at_url(f"http://127.0.0.1:{redirect.server_port}") is None
+        assert local_install._probe_mcp_endpoint(f"http://127.0.0.1:{redirect.server_port}") == "unexpected HTTP 307 redirect"
         assert seen_target_auth == []
+        # Direct SSE initialize succeeds on the target endpoint without redirecting.
+        assert local_install._probe_mcp_endpoint(f"http://127.0.0.1:{target.server_port}") is None
+        assert seen_target_auth == ["Bearer synthetic-secret-token"]
     finally:
         redirect.shutdown()
         redirect.server_close()
