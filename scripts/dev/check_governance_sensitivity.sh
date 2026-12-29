@@ -2517,6 +2517,13 @@ def _eval_expr(
         ):
             cur = replace(cur, defined_attrs=frozenset(), wiped_attrs=True)
             obs.append(cur)
+        if isinstance(expr.func, ast.Attribute) and bool(fn_allocs & _TREE_CM_DUNDER_MUTATOR_IDS):
+            recv_cm_owners = _owner_cls_or_inst_allocs(expr.func.value, cur, receiver) | (
+                _expr_allocs(expr.func.value, cur, receiver) & (def_node_ids | _ALL_STDLIB_CM_IDS)
+            )
+            if recv_cm_owners and not recv_cm_owners.issubset(cur.mutated_cm_allocs):
+                cur = replace(cur, mutated_cm_allocs=cur.mutated_cm_allocs | recv_cm_owners)
+                obs.append(cur)
         if all_arg_allocs and not is_readonly_literal_method:
             reachable_arg_allocs = _propagate_tainted_allocs(all_arg_allocs, cur.linked_allocs)
             if _BUILTIN_EXEC_EVAL_ID in reachable_arg_allocs:
@@ -2783,8 +2790,6 @@ def _bind_arbitrary_target(
         and target.value.id == receiver
     ):
         cur = _bind_attr(cur, target.attr, tainted=is_bad, carrier=is_bad, allocs=allocs)
-        if _CUR_ENCLOSING_CLS_ID is not None and _is_cm_dunder_or_stdlib_attr(target.attr):
-            cur = replace(cur, mutated_cm_allocs=cur.mutated_cm_allocs | frozenset({_CUR_ENCLOSING_CLS_ID}))
         obs.append(cur)
     elif isinstance(target, (ast.Tuple, ast.List)):
         for elt in target.elts:
@@ -3224,6 +3229,52 @@ def _callable_mutates_params(node: ast.AST) -> bool:
     return False
 
 
+def _call_may_mutate_cm_dunder(sub: ast.Call) -> bool:
+    if isinstance(sub.func, ast.Name):
+        if sub.func.id in {"exec", "eval"}:
+            return True
+        if sub.func.id in {"setattr", "delattr"}:
+            if (
+                len(sub.args) >= 2
+                and isinstance(sub.args[1], ast.Constant)
+                and isinstance(sub.args[1].value, str)
+                and not _is_cm_dunder_or_stdlib_attr(sub.args[1].value)
+            ):
+                return False
+            return True
+    if isinstance(sub.func, ast.Attribute):
+        if sub.func.attr in {"__setattr__", "__delattr__"}:
+            attr_arg = (
+                sub.args[1]
+                if (
+                    len(sub.args) >= 2
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id in {"object", "type", "builtins", "__builtins__"}
+                )
+                else (sub.args[0] if sub.args else None)
+            )
+            if (
+                attr_arg is not None
+                and isinstance(attr_arg, ast.Constant)
+                and isinstance(attr_arg.value, str)
+                and not _is_cm_dunder_or_stdlib_attr(attr_arg.value)
+            ):
+                return False
+            return True
+        if sub.func.attr in {"__setitem__", "__delitem__", "setitem", "delitem", "pop", "setdefault"}:
+            if (
+                sub.args
+                and isinstance(sub.args[0], ast.Constant)
+                and isinstance(sub.args[0].value, str)
+                and not _is_cm_dunder_or_stdlib_attr(sub.args[0].value)
+            ):
+                return False
+            return True
+        if sub.func.attr in _CONTAINER_MUTATOR_METHODS:
+            return True
+    return False
+
+
 def _callable_mutates_cm_dunders(node: ast.AST) -> bool:
     for sub in ast.walk(node):
         if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
@@ -3234,11 +3285,8 @@ def _callable_mutates_cm_dunders(node: ast.AST) -> bool:
                 _is_cm_dunder_or_stdlib_attr(sub.slice.value)
             ):
                 return True
-        if isinstance(sub, ast.Call):
-            if isinstance(sub.func, ast.Name) and sub.func.id in {"setattr", "delattr", "exec", "eval"}:
-                return True
-            if isinstance(sub.func, ast.Attribute) and sub.func.attr in _CONTAINER_MUTATOR_METHODS:
-                return True
+        if isinstance(sub, ast.Call) and _call_may_mutate_cm_dunder(sub):
+            return True
     return False
 
 
@@ -3870,18 +3918,50 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
         return False
     if any(not (isinstance(b, ast.Name) and b.id == "object") for b in stmt.bases):
         return False
-    for sub in ast.walk(stmt):
-        if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-            if sub.attr in {"__class__", "__bases__", "__exit__", "__enter__", "__new__"}:
-                return False
-        elif isinstance(sub, ast.Call):
-            if isinstance(sub.func, ast.Name) and sub.func.id in {"setattr", "delattr", "exec", "eval"}:
-                return False
-            if isinstance(sub.func, ast.Attribute) and sub.func.attr in {"__setattr__", "__delattr__"}:
-                return False
     enter_fns: list[ast.FunctionDef] = []
     exit_fns: list[ast.FunctionDef] = []
+    own_methods: dict[str, list[ast.FunctionDef]] = {}
     forbidden_cls_names = {"__enter__", "__exit__", "__new__"}
+
+    def _node_has_own_scope_cm_mutation(node: ast.AST) -> bool:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(child, ast.Attribute) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                if _is_cm_dunder_or_stdlib_attr(child.attr):
+                    return True
+            elif isinstance(child, ast.Subscript) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                if (
+                    (isinstance(child.value, ast.Attribute) and child.value.attr == "__dict__")
+                    or (
+                        isinstance(child.value, ast.Call)
+                        and isinstance(child.value.func, ast.Name)
+                        and child.value.func.id == "vars"
+                    )
+                ) and (
+                    not (isinstance(child.slice, ast.Constant) and isinstance(child.slice.value, str))
+                    or _is_cm_dunder_or_stdlib_attr(child.slice.value)
+                ):
+                    return True
+            elif isinstance(child, ast.Call) and _call_may_mutate_cm_dunder(child):
+                if isinstance(child.func, ast.Name) or (
+                    isinstance(child.func, ast.Attribute)
+                    and child.func.attr in {"__setattr__", "__delattr__"}
+                ) or (
+                    isinstance(child.func, ast.Attribute)
+                    and (
+                        (isinstance(child.func.value, ast.Attribute) and child.func.value.attr == "__dict__")
+                        or (
+                            isinstance(child.func.value, ast.Call)
+                            and isinstance(child.func.value.func, ast.Name)
+                            and child.func.value.func.id == "vars"
+                        )
+                    )
+                ):
+                    return True
+            if _node_has_own_scope_cm_mutation(child):
+                return True
+        return False
 
     def _scan_cls_stmts(stmts: list[ast.stmt], *, top_level: bool) -> bool:
         for item in stmts:
@@ -3890,6 +3970,7 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
                     return False
                 if item.name == "__init__" and (not top_level or item.decorator_list):
                     return False
+                own_methods.setdefault(item.name, []).append(item)
                 if item.name == "__enter__":
                     if not top_level or item.decorator_list:
                         return False
@@ -3912,6 +3993,8 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
                     if bound in (forbidden_cls_names | {"__init__"}) or alias.name == "*":
                         return False
             else:
+                if _node_has_own_scope_cm_mutation(item):
+                    return False
                 for child in ast.iter_child_nodes(item):
                     if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                         continue
@@ -3938,6 +4021,26 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
         return False
     if len(enter_fns) != 1 or len(exit_fns) != 1:
         return False
+    reachable_names: set[str] = {"__init__", "__enter__", "__exit__"}
+    queue = [m for m in ("__init__", "__enter__", "__exit__") if m in own_methods]
+    while queue:
+        cur_m = queue.pop()
+        for fn_node in own_methods.get(cur_m, ()):
+            if _node_has_own_scope_cm_mutation(fn_node):
+                return False
+            fn_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+            recv_name = fn_args[0].arg if fn_args else None
+            for sub in ast.walk(fn_node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id in ({recv_name, stmt.name} - {None})
+                    and sub.func.attr in own_methods
+                    and sub.func.attr not in reachable_names
+                ):
+                    reachable_names.add(sub.func.attr)
+                    queue.append(sub.func.attr)
     return not _node_has_truthy_return_or_yield(exit_fns[0])
 
 
@@ -4237,14 +4340,19 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                 nonsuppressing_raw_gen_fn_ids=cur.nonsuppressing_raw_gen_fn_ids | frozenset({id(stmt)}),
             )
         cur = _reapply_pins(cur, ctx)
-        if method_attrs or m_tm or m_wm or m_mt or m_ti or m_mcm:
+        eff_m_mcm = (
+            (m_mcm - frozenset({ctx.enclosing_cls_id}))
+            if (ctx.enclosing_cls_id is not None and stmt.name not in _CM_PROTOCOL_MEMBER_NAMES)
+            else m_mcm
+        )
+        if method_attrs or m_tm or m_wm or m_mt or m_ti or eff_m_mcm:
             cur = _prune_class_members(
                 replace(
                     cur,
                     mutated_tainted_allocs=cur.mutated_tainted_allocs | m_mt,
                     tainted_member_allocs=cur.tainted_member_allocs | m_tm,
                     wiped_member_allocs=cur.wiped_member_allocs | m_wm,
-                    mutated_cm_allocs=cur.mutated_cm_allocs | m_mcm,
+                    mutated_cm_allocs=cur.mutated_cm_allocs | eff_m_mcm,
                     tainted_init_cls_ids=cur.tainted_init_cls_ids | m_ti,
                     class_members=cur.class_members | frozenset((stmt.name, attr) for attr in method_attrs),
                 )
