@@ -27,11 +27,13 @@ logger = get_logger(__name__)
 
 _S1_DEPRECATION_SUNSET = "2026-Q4"  # operator-set placeholder; see s1 doc §11
 _PIN_TTL = 1800  # 30 minutes — refresh on use
-# Tight budget — anyio task group can block awaited Redis calls; degrade to
-# cold-miss instead of hanging the MCP request pipeline. See CLAUDE.md
-# "anyio-asyncio Conflict" and _load_binding_from_redis for the canonical pattern.
+# Tight dispatch-path read budget — anyio task group or saturated DB pool must
+# degrade to cold-miss rather than stalling the MCP request pipeline. See
+# CLAUDE.md "anyio-asyncio Conflict" and _load_binding_from_redis.
 _PIN_REDIS_TIMEOUT = 0.5
-_PIN_PG_TIMEOUT = 2.0
+_ONBOARD_PIN_PG_READ_TIMEOUT = 0.5
+_ONBOARD_PIN_PG_WRITE_TIMEOUT = 2.0
+_PIN_PG_TIMEOUT = _ONBOARD_PIN_PG_WRITE_TIMEOUT
 
 
 def _session_redis_enabled() -> bool:
@@ -1060,12 +1062,15 @@ async def _shadow_pin_observe(
         return
     from ..context import set_shadow_pin_observation
 
+    loop = asyncio.get_running_loop()
+    budget_deadline = loop.time() + _ONBOARD_PIN_PG_READ_TIMEOUT
+
     if _session_pg_apply_enabled():
         pg_ok = True
         try:
             pg_obs = await asyncio.wait_for(
                 _shadow_pin_observe_pg(candidates, resolved_key),
-                timeout=_PIN_PG_TIMEOUT,
+                timeout=max(0.05, budget_deadline - loop.time()),
             )
             if pg_obs is not None:
                 present, match, age = pg_obs
@@ -1087,10 +1092,14 @@ async def _shadow_pin_observe(
 
     if not _session_redis_enabled():
         return
+    remaining = budget_deadline - loop.time()
+    if remaining <= 0.02:
+        logger.debug("[SHADOW_PIN] observation wall budget exhausted before Redis fallback")
+        return
     try:
         redis_obs = await asyncio.wait_for(
             _shadow_pin_observe_inner(candidates, resolved_key),
-            timeout=_PIN_REDIS_TIMEOUT,
+            timeout=min(_PIN_REDIS_TIMEOUT, remaining),
         )
         if redis_obs is not None:
             present, match, age = redis_obs
@@ -1605,14 +1614,14 @@ async def lookup_onboard_pin_record(
         try:
             pg_rec = await asyncio.wait_for(
                 _lookup_onboard_pin_record_pg(base_fingerprint, refresh_ttl=refresh_ttl),
-                timeout=_PIN_PG_TIMEOUT,
+                timeout=_ONBOARD_PIN_PG_READ_TIMEOUT,
             )
             if pg_rec:
                 return pg_rec
         except asyncio.TimeoutError:
             pg_ok = False
             logger.warning(
-                f"[ONBOARD_PIN] PG lookup timed out after {_PIN_PG_TIMEOUT}s"
+                f"[ONBOARD_PIN] PG lookup timed out after {_ONBOARD_PIN_PG_READ_TIMEOUT}s"
             )
         except Exception as e:
             pg_ok = False
@@ -1831,14 +1840,14 @@ async def lookup_identity_anchor(base_fingerprint: str) -> Optional[Dict[str, An
         try:
             pg_rec = await asyncio.wait_for(
                 _lookup_identity_anchor_pg(base_fingerprint),
-                timeout=_PIN_PG_TIMEOUT,
+                timeout=_ONBOARD_PIN_PG_READ_TIMEOUT,
             )
             if pg_rec:
                 return pg_rec
         except asyncio.TimeoutError:
             pg_ok = False
             logger.warning(
-                f"[IDENTITY_ANCHOR] PG lookup timed out after {_PIN_PG_TIMEOUT}s"
+                f"[IDENTITY_ANCHOR] PG lookup timed out after {_ONBOARD_PIN_PG_READ_TIMEOUT}s"
             )
         except Exception as e:
             pg_ok = False

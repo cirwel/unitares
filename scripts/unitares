@@ -2129,7 +2129,7 @@ _migrate_legacy_redis_state() {
         fi
     fi
 
-    _compose run --rm --no-deps --no-build -T \
+    _compose run --rm --no-deps -T \
         -v "$script:/tmp/migrate_redis_to_postgres.py:ro" \
         governance-mcp python /tmp/migrate_redis_to_postgres.py \
         --redis-url redis://redis:6379/0 --json >"$raw_out" 2>"$err_file" || rc=$?

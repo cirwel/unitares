@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 
@@ -209,6 +210,7 @@ def bind_in_memory_fallback(
         "agent_id": agent_id,
         "bound_at": now_iso,
         "written_at": now_iso,
+        "written_monotonic": time.monotonic(),
         "expires_at": (now + timedelta(seconds=max(1, int(ttl)))).isoformat(),
         "api_key_hash": "",
         "bind_count": bind_count,
@@ -254,6 +256,16 @@ def _merge_pg_write_failed_meta(
             or merged.get("bound_at")
             or datetime.now(timezone.utc).isoformat()
         )
+        prior_mono = prior.get("written_monotonic") if same_prior else None
+        merged["written_monotonic"] = (
+            prior_mono
+            if isinstance(prior_mono, (int, float))
+            else (
+                merged["written_monotonic"]
+                if isinstance(merged.get("written_monotonic"), (int, float))
+                else time.monotonic()
+            )
+        )
         if "expires_at" not in merged and same_prior and prior.get("expires_at"):
             merged["expires_at"] = prior["expires_at"]
     elif same_prior and prior.get("pg_write_failed"):
@@ -263,6 +275,10 @@ def _merge_pg_write_failed_meta(
             or prior.get("bound_at")
             or merged.get("bound_at")
             or datetime.now(timezone.utc).isoformat()
+        )
+        prior_mono = prior.get("written_monotonic")
+        merged["written_monotonic"] = (
+            prior_mono if isinstance(prior_mono, (int, float)) else time.monotonic()
         )
         if "expires_at" not in merged and prior.get("expires_at"):
             merged["expires_at"] = prior["expires_at"]
@@ -314,17 +330,20 @@ async def _pg_heal_session_binding(
     session_id: str,
     mem: Dict[str, Any],
     *,
-    if_bound_before: Optional[datetime] = None,
+    if_bound_before_age_seconds: Optional[float] = None,
     timeout: float = _PG_SESSION_OP_TIMEOUT,
 ) -> str:
     """Atomically heal PostgreSQL ``core.session_bindings`` from a fresher
     in-process failed-rebind fallback entry (``mint_guard=False``).
 
+    Uses monotonic elapsed age (``if_bound_before_age_seconds``) evaluated on
+    PostgreSQL's single clock (``now() - make_interval(secs => $N)``) to avoid
+    cross-host wall-clock skew between application and database hosts.
+
     Returns:
       - ``"healed"``: PG atomically accepted the conditional update.
       - ``"rejected"``: PG was reachable and atomically rejected the update
-        because an intervening writer committed a newer binding
-        (``bound_at >= if_bound_before``).
+        because an intervening writer committed a newer binding.
       - ``"error"``: PG write errored or timed out (fallback stays armed).
     """
     try:
@@ -357,7 +376,7 @@ async def _pg_heal_session_binding(
             expires_at=expires_at,
             mint_guard=False,
             agent_label=mem.get("label") or mem.get("agent_label"),
-            if_bound_before=if_bound_before,
+            if_bound_before_age_seconds=if_bound_before_age_seconds,
         )
         outcome = (
             await asyncio.wait_for(res, timeout=timeout)
@@ -409,22 +428,21 @@ async def reconcile_pg_binding_with_fallback(
 
     When a non-mint_guard rebind failed to write PostgreSQL in this process,
     ``_fallback_cache`` holds the fresher owner with ``pg_write_failed=True``
-    and UTC ``written_at``. If PostgreSQL still returns a different owner whose
-    ``bound_at`` is strictly earlier than ``written_at``:
-      1. Attempt an atomic conditional heal via
-         ``upsert_session_binding(mint_guard=False, if_bound_before=written_at)``.
-      2. On ``"healed"``, clear the fallback entry and return ``(binding, "postgres")``.
-      3. On ``"rejected"`` (an intervening writer committed a newer binding C
-         with ``bound_at >= written_at``), re-read PG:
+    and ``written_monotonic``. When PostgreSQL returns a different owner,
+    PostgreSQL itself is the single atomic clock arbiter via
+    ``upsert_session_binding(mint_guard=False, if_bound_before_age_seconds=elapsed)``
+    (comparing ``core.session_bindings.bound_at < now() - make_interval(secs => elapsed)``
+    entirely on PostgreSQL's clock — zero cross-host wall-clock skew):
+      1. On ``"healed"``, clear the fallback entry and return ``(binding, "postgres")``.
+      2. On ``"rejected"`` (PostgreSQL's row was bound more recently than our
+         failed rebind), re-read PG:
          - Live row confirmed -> clear fallback and return ``(fresh_pg, "postgres")``.
          - Clean miss confirmed (concurrently expired/unbound) -> clear fallback
            and return ``(None, "miss")`` (never return superseded ``pg_binding``).
          - Reread error/timeout -> fail closed with ``(None, "pg_lookup_exception")``
            leaving fallback intact (never return superseded ``pg_binding``).
-      4. On ``"error"``, keep the fallback entry armed and honor the fresher
+      3. On ``"error"``, keep the fallback entry armed and honor the fresher
          in-process owner as ``(binding, "memory_fallback")``.
-    If PostgreSQL's ``bound_at`` is ``>= written_at`` or already matches the
-    fallback owner, clear the stale fallback entry and return ``(pg_binding, "postgres")``.
     """
     if session_id.startswith("oauth:"):
         return pg_binding, "postgres"
@@ -438,14 +456,17 @@ async def reconcile_pg_binding_with_fallback(
         _fallback_cache.pop(session_id, None)
         return pg_binding, "postgres"
 
-    fb_written_at = _parse_utc_timestamp(mem.get("written_at") or mem.get("bound_at"))
-    pg_bound_at = _parse_utc_timestamp(pg_binding.get("bound_at"))
-    if fb_written_at is None or (pg_bound_at is not None and pg_bound_at >= fb_written_at):
+    fb_mono = mem.get("written_monotonic")
+    if not isinstance(fb_mono, (int, float)):
         _fallback_cache.pop(session_id, None)
         return pg_binding, "postgres"
 
+    elapsed_seconds = max(0.0, time.monotonic() - float(fb_mono))
     heal_status = await _pg_heal_session_binding(
-        session_id, mem, if_bound_before=fb_written_at, timeout=timeout,
+        session_id,
+        mem,
+        if_bound_before_age_seconds=elapsed_seconds,
+        timeout=timeout,
     )
     if heal_status == "healed":
         _fallback_cache.pop(session_id, None)
@@ -606,7 +627,12 @@ class SessionCache:
 
         Returns:
             Binding data dict if found, None otherwise.
-            Keys: agent_id, bound_at, api_key_hash, bind_count
+            PostgreSQL-primary path keys: ``agent_id``, ``bound_at``, and
+            optional ``display_agent_id``, ``public_agent_id``, ``bind_ip_ua``,
+            ``spawn_reason``, ``label``, ``agent_label``.
+            Legacy Redis / in-memory fallback-only keys: ``api_key_hash``,
+            ``bind_count``, ``trajectory_required`` (present only when served
+            from legacy Redis or in-memory fallback).
         """
         if _pg_session_read_enabled():
             # Keep total PG read + conditional heal inside _PG_SESSION_CACHE_GET_TIMEOUT
@@ -670,6 +696,11 @@ class SessionCache:
         """
         Remove session binding.
 
+        Schedules the shielded authoritative PostgreSQL deletion FIRST (before
+        awaiting optional Redis) so an outer timeout (e.g. handlers.py's 1.0s
+        _REDIS_WRITE_TIMEOUT) during a slow Redis call cannot prevent PG
+        deletion from starting or completing inside its own 2.0s timeout.
+
         Args:
             session_id: Session identifier
 
@@ -678,26 +709,13 @@ class SessionCache:
         """
         removed = False
 
-        # Try Redis first
-        redis = await get_redis()
-        if redis is not None:
-            try:
-                key = f"{SESSION_PREFIX}{session_id}"
-                result = await redis.delete(key)
-                removed = result > 0
-            except Exception as e:
-                logger.warning(f"Redis unbind failed: {e}")
-
-        # Also remove from fallback
+        # Evict process-local fallback immediately (zero I/O)
         if session_id in _fallback_cache:
             del _fallback_cache[session_id]
             removed = True
 
-        # Remove durable PostgreSQL binding when PG session mirror/primary is active.
-        # Shield the PG delete task so an outer timeout (e.g. handlers.py's 1.0s
-        # _REDIS_WRITE_TIMEOUT) cannot cancel an in-flight PG delete mid-way and
-        # strand a declined identity's binding in core.session_bindings; the inner
-        # coroutine stays bounded by _PG_SESSION_OP_TIMEOUT (2.0s).
+        # Start shielded authoritative PG deletion BEFORE awaiting optional Redis
+        pg_delete_task: Optional[asyncio.Task] = None
         if _pg_session_write_enabled():
             pg_delete_task = asyncio.create_task(_pg_delete_session_binding(session_id))
 
@@ -709,8 +727,20 @@ class SessionCache:
                     logger.debug(f"Shielded PostgreSQL session binding delete failed: {exc}")
 
             pg_delete_task.add_done_callback(_consume_pg_delete_result)
-            if await asyncio.shield(pg_delete_task):
-                removed = True
+
+        # Best-effort remove from optional Redis cache
+        redis = await get_redis()
+        if redis is not None:
+            try:
+                key = f"{SESSION_PREFIX}{session_id}"
+                result = await redis.delete(key)
+                if result > 0:
+                    removed = True
+            except Exception as e:
+                logger.warning(f"Redis unbind failed: {e}")
+
+        if pg_delete_task is not None and await asyncio.shield(pg_delete_task):
+            removed = True
 
         return removed
 

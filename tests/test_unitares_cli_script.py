@@ -3392,7 +3392,8 @@ fi
     assert "GIT_CALLED:-C" in calls_fail
     assert not list(state_dir.glob("*"))
 
-    # Happy path confirms Phase-1 _compose run passes --no-build after build governance-mcp.
+    # Happy path confirms build governance-mcp runs BEFORE Phase-1 _compose run
+    # and does NOT pass invalid --no-build to 'docker compose run' (only 'up' accepts --no-build).
     state_ok = tmp_path / "state_p1_build_ok"
     s_ok = f'''
 export UNITARES_STATE_DIR="{state_ok}"
@@ -3420,7 +3421,7 @@ _migrate_legacy_redis_state
     build_idx = next(i for i, line in enumerate(calls_ok) if line == "build governance-mcp")
     run_idx = next(i for i, line in enumerate(calls_ok) if "migrate_redis_to_postgres.py" in line)
     assert build_idx < run_idx
-    assert "--no-build" in calls_ok[run_idx]
+    assert "--no-build" not in calls_ok[run_idx]
 
 
 def test_same_target_failed_legacy_redis_migration_refuses_to_restart_detached_writers(tmp_path):

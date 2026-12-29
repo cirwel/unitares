@@ -639,7 +639,10 @@ async def _cache_session_redis_write(
             # Raw Redis unavailable but degraded-local cache is still usable.
             if mint_guard and await _session_cache_blocks_overwrite(session_cache, session_key, agent_uuid):
                 return
-            await session_cache.bind(session_key, agent_uuid, pg_write_failed=pg_write_failed)
+            if pg_write_failed:
+                await session_cache.bind(session_key, agent_uuid, pg_write_failed=True)
+            else:
+                await session_cache.bind(session_key, agent_uuid)
             try:
                 from src.cache import session_cache as _session_cache_mod
                 existing = _session_cache_mod._fallback_cache.get(session_key, {})
@@ -668,7 +671,10 @@ async def _cache_session_redis_write(
     else:
         if mint_guard and await _session_cache_blocks_overwrite(session_cache, session_key, agent_uuid):
             return
-        await session_cache.bind(session_key, agent_uuid, pg_write_failed=pg_write_failed)
+        if pg_write_failed:
+            await session_cache.bind(session_key, agent_uuid, pg_write_failed=True)
+        else:
+            await session_cache.bind(session_key, agent_uuid)
 
 
 async def _check_redis_mint_guard(

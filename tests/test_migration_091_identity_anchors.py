@@ -1517,6 +1517,12 @@ async def test_failed_pg_rebind_heals_on_next_read_or_honors_fallback_and_yields
         upsert_calls.append({"session_key": session_key, "agent_uuid": agent_uuid, **kwargs})
         if fail_upsert["on"]:
             raise RuntimeError("transient PG blip")
+        age_sec = kwargs.get("if_bound_before_age_seconds")
+        existing = pg_store.get(session_key)
+        if age_sec is not None and existing is not None:
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0.0, float(age_sec)))
+            if existing["bound_at"] >= cutoff:
+                return None  # PostgreSQL atomic clock rejected stale overwrite
         pg_store[session_key] = {
             "session_key": session_key,
             "agent_uuid": agent_uuid,
@@ -1570,12 +1576,13 @@ async def test_failed_pg_rebind_heals_on_next_read_or_honors_fallback_and_yields
             assert sk not in _fallback_cache
             assert upsert_calls[-1]["mint_guard"] is False
 
-            # Step 4: Another failed rebind to A, then external writer updates PG with newer bound_at -> PG wins!
+            # Step 4: Another failed rebind to A, then external writer updates PG with newer bound_at -> PG rejects & wins!
             fail_upsert["on"] = True
             await persistence._cache_session(
                 sk, au_a, display_agent_id="StaleRetryA", mint_guard=False,
             )
             assert _fallback_cache[sk]["pg_write_failed"] is True
+            fail_upsert["on"] = False
             pg_store[sk] = {
                 "session_key": sk,
                 "agent_uuid": au_b,
@@ -1584,12 +1591,12 @@ async def test_failed_pg_rebind_heals_on_next_read_or_honors_fallback_and_yields
                 "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
                 "agent_label": "ExternalNewerB",
             }
-            calls_before = len(upsert_calls)
             res_ext = await resolution.resolve_session_identity(sk, resume=True, persist=False)
             assert res_ext["agent_uuid"] == au_b
             assert res_ext["source"] == "postgres"
+            assert pg_store[sk]["agent_uuid"] == au_b
             assert sk not in _fallback_cache
-            assert len(upsert_calls) == calls_before  # did NOT overwrite newer PG row!
+            assert upsert_calls[-1]["if_bound_before_age_seconds"] is not None
     finally:
         _fallback_cache.clear()
 
@@ -1790,7 +1797,7 @@ async def test_atomic_conditional_heal_does_not_overwrite_concurrent_owner_c(mon
             "agent_label": "OldA",
         }
     }
-    seen_if_bound_before: list = []
+    seen_age_seconds: list = []
 
     fake_db = MagicMock()
 
@@ -1799,8 +1806,8 @@ async def test_atomic_conditional_heal_does_not_overwrite_concurrent_owner_c(mon
         return dict(row) if row else None
 
     async def _upsert_binding(session_key, agent_uuid, **kwargs):
-        if_bound_before = kwargs.get("if_bound_before")
-        seen_if_bound_before.append(if_bound_before)
+        age_sec = kwargs.get("if_bound_before_age_seconds")
+        seen_age_seconds.append(age_sec)
         # Simulate concurrent writer committing owner C right before our heal lands!
         pg_store[session_key] = {
             "session_key": session_key,
@@ -1810,8 +1817,10 @@ async def test_atomic_conditional_heal_does_not_overwrite_concurrent_owner_c(mon
             "expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
             "agent_label": "ConcurrentC",
         }
-        if if_bound_before is not None and pg_store[session_key]["bound_at"] >= if_bound_before:
-            return None  # atomic SQL WHERE guard rejected stale overwrite!
+        if age_sec is not None:
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0.0, float(age_sec)))
+            if pg_store[session_key]["bound_at"] >= cutoff:
+                return None  # atomic SQL WHERE guard rejected stale overwrite!
         pg_store[session_key]["agent_uuid"] = agent_uuid
         return "updated"
 
@@ -1835,7 +1844,7 @@ async def test_atomic_conditional_heal_does_not_overwrite_concurrent_owner_c(mon
             assert res["source"] == "postgres"
             assert pg_store[sk]["agent_uuid"] == au_c
             assert sk not in _fallback_cache
-            assert len(seen_if_bound_before) == 1 and seen_if_bound_before[0] is not None
+            assert len(seen_age_seconds) == 1 and isinstance(seen_age_seconds[0], float) and seen_age_seconds[0] >= 0.0
 
             # Verify SessionCache.get() also honors concurrent owner C when heal rejects.
             pg_store[sk]["agent_uuid"] = au_a
@@ -1851,9 +1860,12 @@ async def test_atomic_conditional_heal_does_not_overwrite_concurrent_owner_c(mon
 
 @pytest.mark.asyncio
 async def test_live_pg_upsert_session_binding_if_bound_before_atomic_guard():
-    """Codex [P1] #2 (live PostgreSQL): if_bound_before atomically rejects
-    overwriting a live row with bound_at >= if_bound_before (returning None),
-    accepts when bound_at < if_bound_before, and reclaims expired rows."""
+    """Codex [P1] #2 + Round-27 Claude [P3] #3 (live PostgreSQL):
+    if_bound_before_age_seconds evaluates `bound_at < now() - make_interval(secs => $N)`
+    entirely on PostgreSQL's own clock (zero cross-host wall-clock skew):
+    rejects overwriting a live row newer than the elapsed age (returns None),
+    accepts an older row, and reclaims expired rows; also verifies migration
+    091 drops the temporary DEFAULT '' on core.identity_anchors.session_key."""
     au_a = str(uuid.uuid4())
     au_b = str(uuid.uuid4())
     au_c = str(uuid.uuid4())
@@ -1861,33 +1873,47 @@ async def test_live_pg_upsert_session_binding_if_bound_before_atomic_guard():
     future = datetime.now(timezone.utc) + timedelta(hours=1)
 
     async with _live_test_db_conn() as conn:
+        await conn.execute(MIGRATION.read_text(encoding="utf-8"))
+        # Round-27 Claude [P3] #5: session_key must have NO default after migration 091.
+        col_default = await conn.fetchval(
+            """
+            SELECT column_default FROM information_schema.columns
+            WHERE table_schema = 'core'
+              AND table_name = 'identity_anchors'
+              AND column_name = 'session_key'
+            """
+        )
+        assert col_default is None
+
         backend = _DirectSessionBackend(conn)
         try:
             assert await backend.upsert_session_binding(
                 sk, au_a, expires_at=future,
             ) == "inserted"
-            row_a = await backend.get_session_binding(sk)
-            t_a = row_a["bound_at"]
 
-            # Stale if_bound_before <= t_a -> atomically rejected (returns None), au_a preserved!
+            # Freshly bound row (bound_at ~= now()) is newer than now() - 60s -> rejected!
             rejected = await backend.upsert_session_binding(
-                sk, au_b, expires_at=future, mint_guard=False, if_bound_before=t_a,
+                sk, au_b, expires_at=future, mint_guard=False, if_bound_before_age_seconds=60.0,
             )
             assert rejected is None
             assert (await backend.get_session_binding(sk))["agent_uuid"] == au_a
 
-            # Strictly newer if_bound_before > t_a -> atomically updated to au_b!
+            # Age bound_at back 10s on PG clock -> older than now() - 5s -> accepted!
+            await conn.execute(
+                "UPDATE core.session_bindings SET bound_at = now() - INTERVAL '10 seconds' WHERE session_key = $1",
+                sk,
+            )
             accepted = await backend.upsert_session_binding(
                 sk,
                 au_b,
                 expires_at=future,
                 mint_guard=False,
-                if_bound_before=t_a + timedelta(seconds=5),
+                if_bound_before_age_seconds=5.0,
             )
             assert accepted == "updated"
             assert (await backend.get_session_binding(sk))["agent_uuid"] == au_b
 
-            # Expired row is reclaimable even when if_bound_before <= bound_at!
+            # Expired row is reclaimable even when bound_at is newer than the threshold!
             await conn.execute(
                 "UPDATE core.session_bindings SET expires_at = now() - INTERVAL '5 minutes' WHERE session_key = $1",
                 sk,
@@ -1897,12 +1923,49 @@ async def test_live_pg_upsert_session_binding_if_bound_before_atomic_guard():
                 au_c,
                 expires_at=future,
                 mint_guard=False,
-                if_bound_before=t_a - timedelta(hours=1),
+                if_bound_before_age_seconds=3600.0,
             )
             assert reclaimed == "updated"
             assert (await backend.get_session_binding(sk))["agent_uuid"] == au_c
         finally:
             await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_onboard_pin_read_and_shadow_observe_honor_half_second_budget(monkeypatch):
+    """Round-27 Claude [P2] #3: onboard-pin PG read timeout is 0.5s (separate
+    from 2.0s write timeout) and _shadow_pin_observe caps total wall budget at 0.5s."""
+    import asyncio
+    import time
+    from src.mcp_handlers.context import SessionSignals
+    from src.mcp_handlers.identity import session as session_mod
+
+    assert session_mod._ONBOARD_PIN_PG_READ_TIMEOUT == 0.5
+    assert session_mod._ONBOARD_PIN_PG_WRITE_TIMEOUT == 2.0
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.setattr(session_mod, "_ONBOARD_PIN_PG_READ_TIMEOUT", 0.1)
+
+    async def _stalled_lookup(_fp, **_kw):
+        await asyncio.sleep(2.0)
+        return None
+
+    fake_db = MagicMock()
+    fake_db.lookup_onboard_pin_record_pg = AsyncMock(side_effect=_stalled_lookup)
+
+    with patch("src.db.get_db", return_value=fake_db):
+        t0 = time.monotonic()
+        rec = await session_mod.lookup_onboard_pin_record("ua:stalled")
+        elapsed_lookup = time.monotonic() - t0
+        assert rec is None
+        assert elapsed_lookup < 0.5
+
+        t1 = time.monotonic()
+        sig = SessionSignals(ip_ua_fingerprint="127.0.0.1:stalled", user_agent="test/1")
+        await session_mod._shadow_pin_observe(sig, {}, "agent-123456789012")
+        elapsed_obs = time.monotonic() - t1
+        assert elapsed_obs < 0.5
 
 
 @pytest.mark.asyncio

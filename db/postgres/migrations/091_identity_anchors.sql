@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS core.identity_anchors (
 ALTER TABLE core.identity_anchors
     ADD COLUMN IF NOT EXISTS session_key TEXT NOT NULL DEFAULT '';
 ALTER TABLE core.identity_anchors
+    ALTER COLUMN session_key DROP DEFAULT;
+ALTER TABLE core.identity_anchors
     ALTER COLUMN client_session_id DROP NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_identity_anchors_expires

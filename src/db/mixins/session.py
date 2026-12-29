@@ -249,7 +249,7 @@ class SessionMixin:
         expires_at=None,
         mint_guard: bool = False,
         agent_label: Optional[str] = None,
-        if_bound_before: Optional[datetime] = None,
+        if_bound_before_age_seconds: Optional[float] = None,
     ) -> Optional[str]:
         """Upsert a session_key -> agent_uuid binding into core.session_bindings.
 
@@ -258,9 +258,10 @@ class SessionMixin:
           - ``"updated"``:  an existing row was updated
           - ``"blocked"``:  ``mint_guard=True`` and an existing live row binds a
                             *different* ``agent_uuid`` (S21-a collision)
-          - ``None``:       ``if_bound_before`` rejected the conditional update
-                            atomically because a live row already has
-                            ``bound_at >= if_bound_before`` (0 rows returned)
+          - ``None``:       ``if_bound_before_age_seconds`` rejected the
+                            conditional update atomically on PostgreSQL's own
+                            clock (``bound_at >= now() - make_interval(secs => $N)``;
+                            0 rows returned, immune to cross-host clock skew)
 
         Falls back to pre-091 SQL (omitting ``agent_label``) with a once-per-process
         warning if migration ``091_identity_anchors.sql`` has not been applied yet.
@@ -280,12 +281,12 @@ class SessionMixin:
                     "OR (core.session_bindings.expires_at IS NOT NULL "
                     "AND core.session_bindings.expires_at <= now()))"
                 )
-            if if_bound_before is not None:
-                params.append(if_bound_before)
-                bound_param = f"${len(params)}"
+            if if_bound_before_age_seconds is not None:
+                params.append(max(0.0, float(if_bound_before_age_seconds)))
+                age_param = f"${len(params)}"
                 guard_conditions.append(
                     f"(core.session_bindings.bound_at IS NULL "
-                    f"OR core.session_bindings.bound_at < {bound_param} "
+                    f"OR core.session_bindings.bound_at < (now() - make_interval(secs => {age_param}::double precision)) "
                     f"OR (core.session_bindings.expires_at IS NOT NULL "
                     f"AND core.session_bindings.expires_at <= now()))"
                 )

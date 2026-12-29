@@ -460,3 +460,41 @@ async def test_session_cache_get_stays_within_outer_1s_budget(monkeypatch):
 
     assert res is None
     assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+async def test_unbind_schedules_pg_delete_before_stalled_redis_under_outer_timeout(monkeypatch):
+    """Round-27 Codex [P2]: SessionCache.unbind() schedules the shielded
+    authoritative PG delete task BEFORE awaiting optional Redis, so even if
+    Redis stalls for 2.0s and an outer 0.1s wait_for cancels unbind(), the
+    PostgreSQL delete still executes and completes cleanly."""
+    import asyncio
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    pg_done = asyncio.Event()
+    state = {"pg_deleted": False}
+
+    class _StalledRedis:
+        async def delete(self, _key):
+            await asyncio.sleep(2.0)
+            return 1
+
+    async def _fast_pg_delete(_session_id):
+        await asyncio.sleep(0.05)
+        state["pg_deleted"] = True
+        pg_done.set()
+        return True
+
+    fake_db = type("FastPGDB", (), {"delete_session_binding": staticmethod(_fast_pg_delete)})()
+    cache = SessionCache()
+
+    with patch("src.cache.session_cache.get_redis", return_value=_StalledRedis()), \
+         patch("src.db.get_db", return_value=fake_db):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(cache.unbind("sess-redis-stall"), timeout=0.1)
+
+        await asyncio.wait_for(pg_done.wait(), timeout=1.0)
+
+    assert state["pg_deleted"] is True

@@ -1,6 +1,6 @@
 """Opt-in storage acknowledgements for handler tests that perform real check-ins."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -42,7 +42,7 @@ def durable_checkpoint_backend(_isolate_db_backend):
         expires_at=None,
         mint_guard=False,
         agent_label=None,
-        if_bound_before=None,
+        if_bound_before_age_seconds=None,
     ):
         now = datetime.now(timezone.utc)
         existing = session_bindings.get(session_key)
@@ -51,10 +51,11 @@ def durable_checkpoint_backend(_isolate_db_backend):
             if mint_guard and live and existing["agent_uuid"] != agent_uuid:
                 return "blocked"
             if (
-                if_bound_before is not None
+                if_bound_before_age_seconds is not None
                 and live
                 and existing.get("bound_at") is not None
-                and existing["bound_at"] >= if_bound_before
+                and existing["bound_at"]
+                >= (now - timedelta(seconds=max(0.0, float(if_bound_before_age_seconds))))
             ):
                 return "blocked" if mint_guard else None
             same_live = live and existing["agent_uuid"] == agent_uuid
