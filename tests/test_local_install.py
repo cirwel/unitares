@@ -385,6 +385,46 @@ def test_a_changed_setting_counts_and_the_file_stays_the_persons(tmp_path):
     assert path.read_text(encoding="utf-8") == "# mine\ncheck_in_scores = true\nfile_claims = false\n"
 
 
+def test_missing_check_in_scores_key_uses_opt_in_default_without_rewriting(tmp_path):
+    path = local_install.settings_file(tmp_path)
+    original = "# legacy file without check_in_scores\nfile_claims = false\n"
+    path.write_text(original, encoding="utf-8")
+    chosen = local_install.read_settings(tmp_path)
+    assert chosen["UNITARES_CHECKIN_ASSESSOR"] == "none"
+    assert chosen["UNITARES_FILE_LEASES_ENABLED"] == "0"
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_hermes_plugin_compat_warning_flags_pre_0_4_0_when_scores_off(tmp_path, monkeypatch):
+    home = tmp_path / "server"
+    home.mkdir()
+    local_install.read_settings(home)  # writes default check_in_scores = false
+    hermes_home = tmp_path / "hermes"
+    manifest = hermes_home / "plugins" / "unitares" / "plugin.yaml"
+    manifest.parent.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+
+    manifest.write_text("name: unitares\nversion: 0.3.3\n", encoding="utf-8")
+    warning = local_install._hermes_plugin_compat_warning(home)
+    assert warning is not None
+    assert "0.3.3" in warning and "3 turns" in warning and "check_in_scores = true" in warning
+
+    # Env override enabling scores silences the warning.
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "eisv")
+    assert local_install._hermes_plugin_compat_warning(home) is None
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+
+    # Enabling check_in_scores in settings.toml silences the warning.
+    local_install.settings_file(home).write_text("check_in_scores = true\n", encoding="utf-8")
+    assert local_install._hermes_plugin_compat_warning(home) is None
+
+    # Upgrading Hermes plugin to 0.4.0 silences the warning even with scores off.
+    local_install.settings_file(home).write_text("check_in_scores = false\n", encoding="utf-8")
+    manifest.write_text("name: unitares\nversion: 0.4.0\n", encoding="utf-8")
+    assert local_install._hermes_plugin_compat_warning(home) is None
+
+
 @pytest.mark.parametrize(("text", "says"), [
     ("file_claim = false", "no setting 'file_claim'; the settings are file_claims, other_models"),
     ("file_claims = 0", "file_claims must be true or false"),

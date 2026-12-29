@@ -816,6 +816,48 @@ async def _join(port: int) -> None:
 # --- the command --------------------------------------------------------------
 
 
+_HERMES_VERSION_RE = re.compile(
+    r"^\s*version\s*:\s*['\"]?(\d+)\.(\d+)\.(\d+)([A-Za-z0-9._-]*)['\"]?\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+
+
+def _hermes_plugin_compat_warning(home: Path) -> str | None:
+    """Warn if an installed Hermes plugin < 0.4.0 runs against check_in_scores = false."""
+    override = os.environ.get("UNITARES_CHECKIN_ASSESSOR", "").strip().lower()
+    if override:
+        if override != "none":
+            return None
+    else:
+        path = settings_file(home)
+        if not path.exists():
+            return None
+        try:
+            chosen = read_settings(home)
+        except LocalInstallError:
+            return None
+        if chosen.get("UNITARES_CHECKIN_ASSESSOR") != "none":
+            return None
+    hermes_home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+    manifest = hermes_home / "plugins" / "unitares" / "plugin.yaml"
+    try:
+        text = manifest.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = _HERMES_VERSION_RE.search(text)
+    if not match:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if (major, minor, patch) >= (0, 4, 0):
+        return None
+    version = f"{major}.{minor}.{patch}{match.group(4)}"
+    return (
+        f"  Warning: Hermes plugin unitares {version} stops reporting after 3 turns while check_in_scores = false.\n"
+        f"           Update the Hermes plugin to 0.4.0+, or set "
+        f"`check_in_scores = true` in {settings_file(home)} and run `unitares stop`."
+    )
+
+
 def _show_status(home: Path) -> int:
     port = running_port(home)
     if port is None:
@@ -824,6 +866,9 @@ def _show_status(home: Path) -> int:
     print(f"UNITARES is running.\n  Dashboard: http://127.0.0.1:{port}/dashboard")
     if _own_port(home) == port:
         print(f"  Your data: {home}\n  Settings:  {settings_file(home)}")
+        warning = _hermes_plugin_compat_warning(home)
+        if warning:
+            print(warning)
     else:
         print("  Installed another way (Docker, Homebrew or source).")
     return 0

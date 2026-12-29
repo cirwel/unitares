@@ -39,6 +39,27 @@ would remove them.
 
 ## Compatibility policy
 
+- Next release (after v5.2.0): a fresh `uvx unitares` install starts with
+  `check_in_scores = false` (`UNITARES_CHECKIN_ASSESSOR=none`) so check-ins
+  record durable checkpoints (`assessor: "none"`, no policy verdict or EISV
+  fields) and EISV scoring is opt-in. Existing `settings.toml` files are never
+  rewritten (a saved `check_in_scores = true` stays scored; a legacy file that
+  omits the key inherits the `false` default). The full Docker Compose stack is
+  unchanged (`eisv` on, `observe` posture). Minimum client versions for a
+  no-assessor server:
+  - `unitares-host-adapter >= 0.4.0` (tagged `v0.4.0` at `7f04dcca944f`; direct
+    install `hermes plugins install cirwel/unitares-host-adapter` tracks
+    `master`). The Hermes catalog pin (`0.3.3`) stops reporting after three
+    turns while `check_in_scores = false` until upstream catalog bump PR
+    `NousResearch/hermes-agent#178573` merges (and existing `0.3.3` installs
+    must still run `hermes plugins update unitares` or switch to the direct
+    install, or set `check_in_scores = true` in `settings.toml` and restart).
+    `uvx unitares` / `uvx unitares status` warns when it detects an installed
+    Hermes plugin `< 0.4.0` alongside `check_in_scores = false`.
+  - `unitares-governance-plugin >= 0.4.104` (Claude Code, Codex, and
+    Antigravity hooks accept `assessor: "none"` receipts and replays).
+  - `unitares-sdk` parses `assessor: "none"` as `CheckinRecorded` and accepted
+    replays as `CheckinReplay` without fabricating `proceed`.
 - Interface contract 3.7.0 makes a security exception for diagnostic reads.
   As with the REST credential changes shipped with 2.5.0, a minor release
   tightens access while preserving negotiation for existing clients.
