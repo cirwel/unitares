@@ -48,6 +48,7 @@ from agents.github_observer.events import (
     claim_checked_events,
     claim_fingerprint,
     claim_key,
+    execution_start_times,
     head_start_times,
     is_agent_authored_checkin,
     is_claim_correction,
@@ -759,6 +760,9 @@ def collect_pr_events(
         slot_starts = slot_start_times_by_head(
             pr, runs, all_checks, pr_commit_shas=shas, skipped_checks=skipped_checks
         )
+        exec_starts = execution_start_times(
+            pr, runs, all_checks, pr_commit_shas=shas, skipped_checks=skipped_checks
+        )
         claim_ev, claim_records = claim_checked_events(
             repo,
             pr,
@@ -774,6 +778,7 @@ def collect_pr_events(
             run_events_by_id=run_events_by_id,
             head_first_seen=starts,
             slot_started_by_head=slot_starts,
+            execution_started_at=exec_starts,
             settled_claim=lambda ckey: settled_claim(ckey) or seen(f"{ckey}:open"),
             settled_claim_keys=settled_out,
             now=now,

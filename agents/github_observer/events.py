@@ -1398,6 +1398,58 @@ def head_start_times(
     return first_seen
 
 
+def execution_start_times(
+    pr: Mapping[str, Any],
+    workflow_runs: Iterable[Mapping[str, Any]],
+    check_runs: Iterable[Mapping[str, Any]],
+    *,
+    pr_commit_shas: Iterable[str],
+    skipped_checks: Iterable[str] = DEFAULT_SKIPPED_CHECKS,
+) -> dict[tuple[str, int, int], datetime]:
+    """Start/registration timestamp per concrete CI execution ``(source, id, attempt)``.
+
+    For attempt 1 of a workflow run, prefers the earlier of ``created_at`` and
+    ``run_started_at`` so runs that were already queued at a historical step are
+    treated as outstanding identically to ``pending_ci_runs_by_head``. For
+    reruns (``attempt > 1``), uses ``run_started_at`` because ``created_at``
+    reflects attempt 1.
+    """
+    shas = set(pr_commit_shas)
+    head_sha = (pr.get("head") or {}).get("sha")
+    if head_sha:
+        shas.add(head_sha)
+    skipped = set(skipped_checks)
+    out: dict[tuple[str, int, int], datetime] = {}
+    for run in workflow_runs:
+        if not run_belongs_to_pr(run, pr, shas) or run.get("name") in skipped:
+            continue
+        if run.get("id") is None:
+            continue
+        attempt = int(run.get("run_attempt") or 1)
+        if attempt == 1:
+            candidates = [
+                ts
+                for key in ("created_at", "run_started_at")
+                if (ts := parse_iso_utc(run.get(key))) is not None
+            ]
+            start_dt = min(candidates) if candidates else None
+        else:
+            start_dt = parse_iso_utc(run.get("run_started_at"))
+        if start_dt is not None:
+            out[("actions", int(run["id"]), attempt)] = start_dt
+    for check in check_runs:
+        app = (check.get("app") or {}).get("slug")
+        if app == ACTIONS_APP_SLUG or check.get("name") in skipped:
+            continue
+        c_sha = check.get("head_sha")
+        if not isinstance(c_sha, str) or c_sha not in shas or check.get("id") is None:
+            continue
+        start_dt = parse_iso_utc(check.get("started_at"))
+        if start_dt is not None:
+            out[("check", int(check["id"]), 1)] = start_dt
+    return out
+
+
 def slot_start_times_by_head(
     pr: Mapping[str, Any],
     workflow_runs: Iterable[Mapping[str, Any]],
@@ -1500,6 +1552,7 @@ def claim_checked_events(
     run_events_by_id: Mapping[int, str] | None = None,
     head_first_seen: Mapping[str, datetime] | None = None,
     slot_started_by_head: Mapping[str, Mapping[tuple[str, str, str], datetime]] | None = None,
+    execution_started_at: Mapping[tuple[str, int, int], datetime] | None = None,
     settled_claim: Callable[[str], bool] = lambda ckey: False,
     settled_claim_keys: set[str] | None = None,
     defer_new_claims: bool = False,
@@ -2017,6 +2070,48 @@ def claim_checked_events(
                     blocked_by_pending = True
                     break
                 if blocked_by_pending:
+                    continue
+                blocked_by_in_flight = False
+                for later_ci in all_head_ci:
+                    if later_ci["_ts"] <= step_ts:
+                        continue
+                    later_src = str(later_ci.get("source") or "")
+                    later_id = int(later_ci.get("run_id") or later_ci.get("check_run_id") or 0)
+                    later_attempt = int(later_ci.get("attempt") or 1)
+                    later_start = (
+                        (execution_started_at or {}).get((later_src, later_id, later_attempt))
+                        if later_id > 0
+                        else None
+                    )
+                    if later_start is None:
+                        if later_attempt == 1:
+                            cands = [
+                                ts
+                                for k in ("created_at", "run_started_at", "started_at")
+                                if (ts := parse_iso_utc(later_ci.get(k))) is not None
+                            ]
+                            later_start = min(cands) if cands else None
+                        else:
+                            later_start = parse_iso_utc(
+                                later_ci.get("run_started_at") or later_ci.get("started_at")
+                            )
+                    if later_start is None or later_start >= step_ts:
+                        continue
+                    later_slot = _closure_slot(later_ci, run_events_by_id)
+                    done = state_by_slot.get(later_slot)
+                    if done is not None:
+                        done_src = str(done.get("source") or "")
+                        done_id = int(done.get("run_id") or done.get("check_run_id") or 0)
+                        if (
+                            done_src == later_src
+                            and done_id > 0
+                            and later_id == done_id
+                            and later_attempt > int(done.get("attempt") or 1)
+                        ):
+                            continue
+                    blocked_by_in_flight = True
+                    break
+                if blocked_by_in_flight:
                     continue
                 matched_open_ci: dict[str, Any] | None = None
                 if open_slot is not None:

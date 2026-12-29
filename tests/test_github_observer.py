@@ -6186,3 +6186,126 @@ def test_github_pr_url_preserves_repo_and_mixed_ref_formats_reach_clause_scoping
         (1222, "open", None),
         (1222, "closed", "agent_checkin"),
     ]
+
+
+def test_completed_sibling_run_in_flight_at_rerun_pass_blocks_retroactive_closure(pr_open):
+    """Codex P1: Run A fails at 00:10 and its rerun passes at 00:20 while sibling Run B
+    (same head, workflow, event) starts at 00:15 and fails at 00:25. Polling after Run B
+    finishes must NOT backdate a ci_passed closure to 00:20."""
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+    pr1 = dict(pr_open, number=3259, head={"sha": head_a, "ref": "feat/sibling"})
+
+    class SiblingRunsReader(FakeReader):
+        def __init__(self, run_b_conclusion: str):
+            super().__init__(pulls=[pr1])
+            self._run_b_conclusion = run_b_conclusion
+
+        def timeline(self, repo, number):
+            return []
+
+        def commit_shas(self, repo, number):
+            return [head_a]
+
+        def workflow_runs(self, repo, branch):
+            base_run = next(r for r in super().workflow_runs(repo, branch) if r["name"] == "Tests")
+            return [
+                dict(
+                    base_run,
+                    id=9201,
+                    name="Tests",
+                    event="pull_request",
+                    head_sha=head_a,
+                    head_branch="feat/sibling",
+                    status="completed",
+                    conclusion="success",
+                    run_attempt=2,
+                    created_at="2026-11-14T00:06:00Z",
+                    run_started_at="2026-11-14T00:12:00Z",
+                    updated_at="2026-11-14T00:20:00Z",
+                    pull_requests=[{"number": 3259}],
+                ),
+                dict(
+                    base_run,
+                    id=9202,
+                    name="Tests",
+                    event="pull_request",
+                    head_sha=head_a,
+                    head_branch="feat/sibling",
+                    status="completed",
+                    conclusion=self._run_b_conclusion,
+                    run_attempt=1,
+                    created_at="2026-11-14T00:15:00Z",
+                    run_started_at="2026-11-14T00:15:00Z",
+                    updated_at="2026-11-14T00:25:00Z",
+                    pull_requests=[{"number": 3259}],
+                ),
+            ]
+
+        def run_attempt(self, repo, run_id, attempt):
+            assert (run_id, attempt) == (9201, 1)
+            base_run = next(r for r in super().workflow_runs(repo, "feat/sibling") if r["name"] == "Tests")
+            return dict(
+                base_run,
+                id=9201,
+                name="Tests",
+                event="pull_request",
+                head_sha=head_a,
+                head_branch="feat/sibling",
+                status="completed",
+                conclusion="failure",
+                run_attempt=1,
+                created_at="2026-11-14T00:06:00Z",
+                run_started_at="2026-11-14T00:07:00Z",
+                updated_at="2026-11-14T00:10:00Z",
+                pull_requests=[{"number": 3259}],
+            )
+
+        def check_runs(self, repo, sha):
+            return []
+
+    # 1. Sibling Run B fails at 00:25 -> claim stays OPEN (no backdated closure at 00:20).
+    out_fail = io.StringIO()
+    obs.run_cycle(
+        SiblingRunsReader("failure"),
+        [REPO],
+        obs.DryRunWriter(out_fail),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1230, "2026-11-14T00:05:00Z", "All tests pass.")]}
+        ),
+    )
+    claims_fail = [
+        json.loads(line)
+        for line in out_fail.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims_fail] == [
+        (1230, "open", None),
+    ]
+
+    # 2. Sibling Run B succeeds at 00:25 -> claim closes at 00:25 (not prematurely at 00:20).
+    out_pass = io.StringIO()
+    obs.run_cycle(
+        SiblingRunsReader("success"),
+        [REPO],
+        obs.DryRunWriter(out_pass),
+        seen=lambda fp: False,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1231, "2026-11-14T00:05:00Z", "All tests pass.")]}
+        ),
+    )
+    claims_pass = [
+        json.loads(line)
+        for line in out_pass.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"], c["observed_at"]) for c in claims_pass] == [
+        (1231, "open", None, "2026-11-14T00:10:00Z"),
+        (1231, "closed", "ci_passed", "2026-11-14T00:25:00Z"),
+    ]
