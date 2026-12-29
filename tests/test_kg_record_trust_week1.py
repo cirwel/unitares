@@ -465,6 +465,30 @@ async def test_synthesis_excludes_invalid_rows_and_export_includes_corrected_by_
     assert findings[1]["closure_standard"] == "undeclared"
     assert findings[2]["replacement_state"] == "unlinked"
 
+    # _read_agent_record preserves provenance through _attach_replacements (detecting server_notes_tail="") then strips provenance from exported items
+    orig_hash = compute_claim_content_sha256("orig", "orig body")
+    fake_export_db = MagicMock()
+    fake_export_db.get_identity = AsyncMock(return_value=None)
+    fake_export_db.kg_query = AsyncMock(
+        return_value=[
+            {
+                "id": "f-spoof-iso",
+                "type": "bug_found",
+                "summary": "orig",
+                "details": "orig body\n\nResolution notes (2026-12-28T00:00:00+00:00):\ninjected claim",
+                "status": "resolved",
+                "closure_class": "fix_verified",
+                "closure_evidence": {"deployed": "d", "observed": "o", "verified_claim_sha256": orig_hash},
+                "provenance": '{"server_notes_tail": ""}',
+            }
+        ]
+    )
+    fake_export_db.list_agent_outcomes = AsyncMock(return_value=[])
+    record_pkg = await export_mod._read_agent_record(fake_export_db, "a1", limit=10, graph=graph)
+    exported_item = record_pkg["findings"]["items"][0]
+    assert exported_item["verification_stale"] is True
+    assert "provenance" not in exported_item
+
 
 def test_trial_mcp_resolves_transitive_supersession_and_preserves_lossless_bundles(tmp_path: Path):
     store = TrialStore(tmp_path / "trial.sqlite")
@@ -759,6 +783,34 @@ def test_github_observer_keeps_pre_merge_tested_head_distinct_from_post_merge_pu
     ext_merged = next(e for e in ext_events if e["type"] == "github.pr_merged")
     assert "head_sha" not in ext_merged
     assert ext_merged["head_sha_at_observation"] == orphan_post_merge_sha
+
+    # Review retry CLEAN on the same diff key does NOT erase undisposed FINDINGS; only disposition settles them
+    assert (
+        gh_events.tested_merge_head_sha(
+            reader._pr,
+            [],
+            [
+                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 1, "verdict": "FINDINGS", "findings": 2, "disposed": False, "observed_at": "2026-12-28T01:30:00Z"},
+                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 2, "verdict": "CLEAN", "findings": 0, "disposed": False, "observed_at": "2026-12-28T01:40:00Z"},
+            ],
+            pr_commit_shas=[tested_sha],
+            merged_at="2026-12-28T02:00:00Z",
+        )
+        is None
+    )
+    assert (
+        gh_events.tested_merge_head_sha(
+            reader._pr,
+            [],
+            [
+                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 1, "verdict": "FINDINGS", "findings": 2, "disposed": False, "observed_at": "2026-12-28T01:30:00Z"},
+                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 3, "verdict": "FINDINGS", "findings": 2, "disposed": True, "observed_at": "2026-12-28T01:45:00Z"},
+            ],
+            pr_commit_shas=[tested_sha],
+            merged_at="2026-12-28T02:00:00Z",
+        )
+        == tested_sha
+    )
 
 
 @pytest.mark.asyncio

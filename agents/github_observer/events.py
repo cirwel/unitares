@@ -360,7 +360,7 @@ def tested_merge_head_sha(
         if any(c == "success" for c in latest_conclusions):
             return target_sha
 
-    latest_review_by_actor: dict[str, tuple[tuple[str, int], str]] = {}
+    pre_merge_reviews: list[tuple[tuple[str, int], str, str, str, int, bool]] = []
     for idx, ev in enumerate(review_record_events):
         if ev.get("head_sha") != target_sha:
             continue
@@ -371,17 +371,31 @@ def tested_merge_head_sha(
         if not verdict:
             continue
         reviewer = str(ev.get("reviewer") or f"reviewer-{idx}")
+        r_key = str(ev.get("key") or "")
+        findings_n = int(ev.get("findings") or 0)
+        disposed = bool(ev.get("disposed"))
         comment_id = int(ev.get("comment_id") or idx)
-        order_key = (obs, comment_id)
-        prev = latest_review_by_actor.get(reviewer)
-        if prev is None or order_key >= prev[0]:
-            latest_review_by_actor[reviewer] = (order_key, verdict)
+        pre_merge_reviews.append(((obs, comment_id), r_key, reviewer, verdict, findings_n, disposed))
 
-    if latest_review_by_actor:
-        latest_verdicts = [v for _ord, v in latest_review_by_actor.values()]
-        if any(v == "FINDINGS" for v in latest_verdicts):
-            return None
-        if any(v == "CLEAN" for v in latest_verdicts):
+    if pre_merge_reviews:
+        pre_merge_reviews.sort(key=lambda item: item[0])
+        open_findings: set[tuple[str, str, int]] = set()
+        has_passing_review = False
+        for _ord, r_key, reviewer, verdict, findings_n, disposed in pre_merge_reviews:
+            if verdict == "FINDINGS":
+                ftuple = (r_key, reviewer, findings_n)
+                if disposed:
+                    if ftuple in open_findings:
+                        open_findings.discard(ftuple)
+                        has_passing_review = True
+                else:
+                    open_findings.add(ftuple)
+            elif verdict == "CLEAN":
+                # Matches review_gate anti-reroll semantics: a later CLEAN retry
+                # on the same diff key never erases undisposed FINDINGS.
+                if not any(fk == r_key and fr == reviewer for fk, fr, _fn in open_findings):
+                    has_passing_review = True
+        if not open_findings and has_passing_review:
             return target_sha
     return None
 

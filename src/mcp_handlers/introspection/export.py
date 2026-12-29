@@ -349,8 +349,15 @@ async def _read_agent_record(db: Any, agent_id: str, limit: int, graph: Any = No
         await db.list_identity_checkpoints(identity.identity_id, limit=fetch)
         if identity is not None else []
     )
-    findings = _family(await db.kg_query(agent_id=agent_id, limit=fetch), limit, _FINDING_FIELDS)
-    await _attach_replacements(findings["items"], graph)
+    unfiltered_findings = _family(await db.kg_query(agent_id=agent_id, limit=fetch), limit)
+    await _attach_replacements(unfiltered_findings["items"], graph)
+    findings = {
+        **unfiltered_findings,
+        "items": [
+            {k: v for k, v in item.items() if k in _FINDING_FIELDS}
+            for item in unfiltered_findings["items"]
+        ],
+    }
     outcomes = _family(await db.list_agent_outcomes(agent_id, limit=fetch), limit)
     for item in outcomes["items"]:
         snapshot = {k[len("eisv_"):]: item.pop(k, None) for k in _EISV_OUTCOME_KEYS}
