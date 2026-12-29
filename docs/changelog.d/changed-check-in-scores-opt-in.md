@@ -1,0 +1,1 @@
+- **One-command install (`uvx unitares`):** `check_in_scores` (EISV) is now opt-in (`false` by default) on fresh installs now that `unitares-host-adapter` 0.4.0 handles score-optional check-in receipts (`assessor: "none"`). Existing `settings.toml` files are never rewritten and keep their saved value; set `check_in_scores = true` to enable EISV check-in scoring.

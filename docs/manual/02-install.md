@@ -29,8 +29,9 @@ entry; otherwise they start a second server with its own data.
 | `uvx unitares stop` | stop it and keep your data |
 
 The settings file, `settings.toml`, turns four parts on or off: `file_claims`,
-`other_models`, `check_in_scores` (EISV) and `search_by_meaning`. All four start on. A change
-counts from the next start.
+`other_models` and `search_by_meaning` start on; `check_in_scores` (EISV) starts off as opt-in
+instrumentation (an existing `settings.toml` keeps its saved value; Hermes plugin versions
+earlier than 0.4.0 require `check_in_scores = true`). A change counts from the next start.
 
 Search by meaning can find a finding when you ask for it in other words. Its model,
 all-MiniLM-L6-v2 (about 91 MB), is downloaded once, in the background, from huggingface.co and

@@ -431,7 +431,7 @@ _SWITCHES = {
         "UNITARES_HOST_ADAPTER_ENABLED", "1", "0",
     ),
     "check_in_scores": _Switch(
-        True, "Score each agent's check-ins over time (EISV).",
+        False, "Score each agent's check-ins over time (EISV).",
         "UNITARES_CHECKIN_ASSESSOR", "eisv", "none",
     ),
     "search_by_meaning": _Switch(
