@@ -1791,8 +1791,8 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert any("https://other.example:9443" in i and "https://expected.example:443" in i for i in agy_remote["issues"])
 
     # Remote-only deployment: doctor queries UNITARES_SERVER_URL instead of reporting
-    # stopped, skips the local stdio probe, and validates remote auth headers accurately
-    # (unrelated headers like X-Client MUST NOT satisfy mcp_bearer_required=True).
+    # stopped, skips the local stdio probe, and validates MCP Bearer auth headers
+    # (non-Bearer headers like X-Client or X-API-Key MUST NOT satisfy mcp_bearer_required=True).
     remote_only_dir = tmp_path / "remote_only"
     remote_only_dir.mkdir()
     _fake_tools(remote_only_dir, monkeypatch, {
@@ -1802,7 +1802,7 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
             "transport": {
                 "type": "streamable_http",
                 "url": "https://expected.example/mcp/",
-                "http_headers": {"X-Client": "unitares"},
+                "http_headers": {"X-Client": "unitares", "X-API-Key": "ignored-by-mcp"},
             },
             "auth_status": "unknown",
         }]),
@@ -1830,10 +1830,20 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert remote_only["server"]["running"] is True
     assert remote_only["server"]["mode"] == "remote"
     assert remote_only["probe"]["status"] == "skipped"
-    assert "remote server" in remote_only["probe"]["reason"]
+    assert "UNITARES_SERVER_URL" in remote_only["probe"]["reason"]
     assert "uvx unitares" not in remote_only["next_actions"]
     assert remote_only["clients"][0]["auth"] == "missing"
     assert remote_only["ok"] is False
+
+    # Explicit loopback UNITARES_SERVER_URL MUST ALSO skip the stdio launcher probe so
+    # doctor never starts a separate default-port server.
+    monkeypatch.setenv("UNITARES_SERVER_URL", "http://localhost:9876")
+    probe_called = []
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: probe_called.append(entry) or None)
+    loopback_env = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+    assert loopback_env["probe"]["status"] == "skipped"
+    assert not probe_called
+    monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
 
     # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
     monkeypatch.setattr(local_install, "DEFAULT_PORT", port)

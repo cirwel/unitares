@@ -914,19 +914,22 @@ def _is_plugin_entry(entry: _ServerEntry) -> bool:
     return low == "unitares-governance" or low.startswith("plugin:unitares-governance:")
 
 
-_AUTH_HEADER_NAMES = (
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "api-key",
-    "x-auth-token",
-    "x-unitares-token",
-)
+def _has_bearer_header(headers: Any) -> bool:
+    """True when a static HTTP header map supplies an Authorization: Bearer value."""
+    if not isinstance(headers, dict):
+        return False
+    for k, v in headers.items():
+        if str(k).strip().lower() == "authorization" and isinstance(v, str):
+            val = v.strip()
+            if val.lower().startswith("bearer ") and len(val) > 7:
+                return True
+    return False
 
 
-def _has_auth_header_map(headers: Any) -> bool:
+def _has_auth_env_header(headers: Any) -> bool:
+    """True when an env-backed header map binds Authorization to an env var."""
     return isinstance(headers, dict) and any(
-        str(k).strip().lower() in _AUTH_HEADER_NAMES and isinstance(v, str) and bool(v.strip())
+        str(k).strip().lower() == "authorization" and isinstance(v, str) and bool(v.strip())
         for k, v in headers.items()
     )
 
@@ -947,7 +950,7 @@ def _opencode_entry(name: str, cfg: dict[str, Any], enabled: bool) -> _ServerEnt
         transport = "stdio"
     else:
         transport = None
-    auth_configured = _has_auth_header_map(cfg.get("headers")) if transport == "http" else None
+    auth_configured = _has_bearer_header(cfg.get("headers")) if transport == "http" else None
     return _ServerEntry(
         name=name,
         enabled=enabled,
@@ -986,12 +989,16 @@ def _servers(tool: _Tool, output: str) -> list[_ServerEntry] | None:
             if transport == "http":
                 bearer_env = tr.get("bearer_token_env_var")
                 helper = tr.get("http_headers_helper")
-                auth_configured = bool(
+                if (
                     (isinstance(bearer_env, str) and bearer_env.strip())
-                    or (isinstance(helper, str) and helper.strip())
-                    or _has_auth_header_map(tr.get("http_headers"))
-                    or _has_auth_header_map(tr.get("env_http_headers"))
-                )
+                    or _has_bearer_header(tr.get("http_headers"))
+                    or _has_auth_env_header(tr.get("env_http_headers"))
+                ):
+                    auth_configured = True
+                elif isinstance(helper, str) and helper.strip():
+                    auth_configured = None  # Helper output cannot be inspected statically.
+                else:
+                    auth_configured = False
             auth_status = str(entry.get("auth_status") or "").lower()
             result.append(_ServerEntry(
                 name=str(entry.get("name", "")),
@@ -1766,7 +1773,7 @@ def _inspect_client_report(
             codex_cfg = None
         plugins = codex_cfg.get("plugins") if isinstance(codex_cfg, dict) else None
         hooks_installed = isinstance(plugins, dict) and any(
-            _exact_governance_plugin_id(k) and (not isinstance(v, dict) or v.get("enabled") is not False)
+            _exact_governance_plugin_id(k) and (v is True or (isinstance(v, dict) and v.get("enabled") is not False))
             for k, v in plugins.items()
         )
         if hooks_installed:
@@ -2013,8 +2020,13 @@ def doctor(
 
     if not running:
         probe: dict[str, Any] = {"status": "skipped", "reason": "server not running"}
-    elif is_remote_target:
-        probe = {"status": "skipped", "reason": "remote server (stdio launcher probe applies to local servers)"}
+    elif server_url_env:
+        # Never spawn the local stdio launcher against an explicit UNITARES_SERVER_URL
+        # (remote or custom loopback port), which could start a separate default server.
+        probe = {
+            "status": "skipped",
+            "reason": "explicit UNITARES_SERVER_URL (stdio launcher probe applies to the default local server)",
+        }
     elif not run_probe:
         probe = {"status": "skipped", "reason": "disabled via --no-probe"}
     elif entry is None:
