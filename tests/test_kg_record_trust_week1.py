@@ -1056,6 +1056,40 @@ async def test_mixed_active_and_disputed_replacements_and_verification_bounds():
     assert sup_corr_res["p-edit"]["active"] == ["c2-fresh"]
     assert sup_corr_res["p-edit"]["target_state"] == "unchanged"
 
+    # When replacement C2 threads response_to=C1 (so C2's target_claim_sha256 hashes C1 rather than parent P),
+    # resolver ignores C2's C1-scoped digest and preserves C1's P-scoped digest so unchanged P stays "unchanged".
+    h_parent = compute_claim_content_sha256("Unchanged parent", "body")
+    h_c1 = compute_claim_content_sha256("Correction v1", "c1 body")
+    threaded_corr_db = _FakeSQLDB(
+        {
+            "p-unch": {"agent_id": "a-1", "status": "open", "summary": "Unchanged parent", "details": "body"},
+            "c1": {
+                "agent_id": "a-2",
+                "status": "superseded",
+                "response_to_id": "p-unch",
+                "response_type": "correction",
+                "created_at": "2026-12-28T01:00:00+00:00",
+                "summary": "Correction v1",
+                "details": "c1 body",
+                "provenance": {"target_claim_sha256": h_parent},
+            },
+            "c2-on-c1": {
+                "agent_id": "a-2",
+                "status": "open",
+                "response_to_id": "c1",
+                "response_type": "supersedes",
+                "created_at": "2026-12-28T02:00:00+00:00",
+                "summary": "Correction v2",
+                "details": "c2 body",
+                "provenance": {"target_claim_sha256": h_c1},
+            },
+        }
+    )
+    await threaded_corr_db.kg_add_supersedes_edge("c2-on-c1", "c1")
+    threaded_res = await threaded_corr_db.kg_resolve_corrections(["p-unch"])
+    assert threaded_res["p-unch"]["active"] == ["c2-on-c1"]
+    assert threaded_res["p-unch"]["target_state"] == "unchanged"
+
     # Supersede resolution_notes append preserves/updates server_notes_tail in provenance so primary_claim_details stays unchanged
     from src.mcp_handlers.knowledge.mutation_helpers import (
         _locked_row_to_discovery_node,

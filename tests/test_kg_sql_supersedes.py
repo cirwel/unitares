@@ -145,10 +145,14 @@ class _FakeSQLConn:
             if "ORDER BY created_at DESC, id DESC" in sql:
                 rows.sort(key=lambda row: (row["at"], row["id"]), reverse=True)
             return rows
-        if "SELECT id, provenance" in sql and "FROM knowledge.discoveries" in sql:
+        if "SELECT id, response_to_id, provenance" in sql and "FROM knowledge.discoveries" in sql:
             ids = set(args[0])
             return [
-                {"id": did, "provenance": row.get("provenance")}
+                {
+                    "id": did,
+                    "response_to_id": row.get("response_to_id"),
+                    "provenance": row.get("provenance"),
+                }
                 for did, row in self.discoveries.items()
                 if did in ids
             ]

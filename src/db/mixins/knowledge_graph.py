@@ -1601,25 +1601,31 @@ class KnowledgeGraphMixin:
                     return val
             return None
 
-        direct_target_sha_by_id: Dict[str, Optional[str]] = {}
+        direct_target_sha_by_pair: Dict[tuple[str, str], Optional[str]] = {}
+        seen_row_ids: set[str] = set()
         for row in rows:
             rid = str(row["id"]) if row.get("id") else ""
+            r_target = str(row["response_to_id"]) if row.get("response_to_id") else ""
             if rid:
-                direct_target_sha_by_id[rid] = _extract_target_sha(row.get("provenance"))
+                seen_row_ids.add(rid)
+                if r_target:
+                    direct_target_sha_by_pair[(rid, r_target)] = _extract_target_sha(
+                        row.get("provenance")
+                    )
 
         missing_rep_ids = list(
             dict.fromkeys(
                 str(rep_id)
                 for info in sup_map.values()
                 for rep_id in (info.get("active") or [])
-                if rep_id and str(rep_id) not in direct_target_sha_by_id
+                if rep_id and str(rep_id) not in seen_row_ids
             )
         )
         if missing_rep_ids:
             async with self.acquire() as conn:
                 rep_rows = await conn.fetch(
                     """
-                    SELECT id, provenance
+                    SELECT id, response_to_id, provenance
                     FROM knowledge.discoveries
                     WHERE id = ANY($1::text[])
                     """,
@@ -1627,8 +1633,11 @@ class KnowledgeGraphMixin:
                 )
             for rr in rep_rows:
                 rid = str(rr["id"]) if rr.get("id") else ""
-                if rid:
-                    direct_target_sha_by_id[rid] = _extract_target_sha(rr.get("provenance"))
+                r_target = str(rr["response_to_id"]) if rr.get("response_to_id") else ""
+                if rid and r_target:
+                    direct_target_sha_by_pair[(rid, r_target)] = _extract_target_sha(
+                        rr.get("provenance")
+                    )
 
         parent_hashes: Dict[str, Optional[str]] = {}
         out: Dict[str, Dict[str, Any]] = {}
@@ -1666,7 +1675,7 @@ class KnowledgeGraphMixin:
                     else None
                 )
 
-            recorded_target_sha = direct_target_sha_by_id.get(corr_id)
+            recorded_target_sha = direct_target_sha_by_pair.get((corr_id, str(parent_id)))
 
             status = str(row.get("status") or "open")
             closure_class = str(row.get("closure_class") or "")
@@ -1691,7 +1700,7 @@ class KnowledgeGraphMixin:
                         prev = bucket["active_scores"].get(rep_str)
                         if prev is None or score > prev:
                             bucket["active_scores"][rep_str] = score
-                        rep_own_sha = direct_target_sha_by_id.get(rep_str)
+                        rep_own_sha = direct_target_sha_by_pair.get((rep_str, str(parent_id)))
                         eff_sha = rep_own_sha if rep_own_sha else recorded_target_sha
                         if eff_sha and (rep_own_sha or rep_str not in bucket["active_target_shas"]):
                             bucket["active_target_shas"][rep_str] = eff_sha
