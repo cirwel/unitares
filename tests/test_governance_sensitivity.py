@@ -186,6 +186,9 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "    from src.owner import FLOOR as SUPPRESSED_ALIAS\n"
         "    raise RuntimeError()\n"
         "    SUPPRESSED_ALIAS = 1\n"
+        "with contextlib.suppress(ZeroDivisionError):\n"
+        "    _ = 1 / 0\n"
+        "    SUPPRESSED_SKIPPED_DEF = 0.65\n"
         "\n"
         "# 5. match pattern binding, starred RHS unpacking, walrus, and global function taint.\n"
         "from src.owner import FLOOR as _RAW\n"
@@ -229,6 +232,7 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "CONT_CARRIED",
         "BREAK_ALIAS",
         "SUPPRESSED_ALIAS",
+        "SUPPRESSED_SKIPPED_DEF",
         "MATCH_BOUND",
         "STAR_TAINTED",
         "COMP_WALRUS",
@@ -601,7 +605,44 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "class HolderClsLocalsFallback:\n"
         "    _F = 0.65\n"
         "    locals().pop('_F')\n"
-        "    FLOOR_CLS_FALLBACK_ALIAS = _F\n",
+        "    FLOOR_CLS_FALLBACK_ALIAS = _F\n"
+        "\n"
+        "# 7. Method imported-default provenance and cross-method / external instance-field deletions.\n"
+        "class HolderDefaultParam:\n"
+        "    def __init__(self, x: float = _F) -> None:\n"
+        "        self.FLOOR_PARAM_DEFAULT = x\n"
+        "\n"
+        "class HolderKwDefaultParam:\n"
+        "    def __init__(self, *, x: float = _F) -> None:\n"
+        "        self.FLOOR_KW_PARAM_DEFAULT = x\n"
+        "\n"
+        "class HolderCallerArgParam:\n"
+        "    def __init__(self, x: float = 0.65) -> None:\n"
+        "        self.FLOOR_CALLER_TAINTED = x\n"
+        "_inst_caller = HolderCallerArgParam(_F)\n"
+        "\n"
+        "class HolderCrossMethodDel:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.FLOOR_CROSS_METHOD_DEL = 0.65\n"
+        "    def drop(self) -> None:\n"
+        "        del self.FLOOR_CROSS_METHOD_DEL\n"
+        "\n"
+        "class HolderCrossMethodDictDel:\n"
+        "    def drop(self) -> None:\n"
+        "        self.__dict__.pop('FLOOR_SELF_DICT_DEL')\n"
+        "    def __init__(self) -> None:\n"
+        "        self.FLOOR_SELF_DICT_DEL = 0.65\n"
+        "\n"
+        "class HolderExternalInstDel:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.FLOOR_EXT_INST_DEL = 0.65\n"
+        "_ext_inst = HolderExternalInstDel()\n"
+        "del _ext_inst.FLOOR_EXT_INST_DEL\n"
+        "\n"
+        "class HolderPropertyAlias:\n"
+        "    @property\n"
+        "    def FLOOR_PROP_ALIAS(self) -> float:\n"
+        "        return _F\n",
         encoding="utf-8",
     )
     (src_dir / "exec_alias_shim.py").write_text(
@@ -668,6 +709,13 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "LAMBDA_NS_POP",
         "FLOOR_CLS_LOCALS_POP",
         "FLOOR_CLS_FALLBACK_ALIAS",
+        "FLOOR_PARAM_DEFAULT",
+        "FLOOR_KW_PARAM_DEFAULT",
+        "FLOOR_CALLER_TAINTED",
+        "FLOOR_CROSS_METHOD_DEL",
+        "FLOOR_SELF_DICT_DEL",
+        "FLOOR_EXT_INST_DEL",
+        "FLOOR_PROP_ALIAS",
     ):
         manifest = tmp_path / f"manifest_{sym}.tsv"
         manifest.write_text(f"src/class_and_exc_shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
