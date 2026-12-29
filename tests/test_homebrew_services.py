@@ -439,7 +439,7 @@ def test_setup_creates_private_roundtrippable_shared_config(manager, monkeypatch
     config = native.read_config(brew.config)
     assert config['DB_POSTGRES_URL'] == config['UNITARES_LEASE_PLANE_DATABASE_URL'] == url
     assert config['REDIS_URL'] == ''
-    assert config['REDIS_ENABLED'] == '0'
+    assert config['REDIS_ENABLED'] == ''
     assert len(config['LEASE_PLANE_BEARER_TOKEN']) >= 40
     assert config['UNITARES_MODEL_BASE_URL'] == config['UNITARES_MODEL_ID'] == config['UNITARES_RESIDENTS'] == ''
     assert brew.config.stat().st_mode & 0o777 == 0o600
@@ -606,3 +606,35 @@ def test_configure_honors_explicit_redis_enabled_without_redis_url(manager):
     assert brew.redis_configured is False
     assert brew.active_services == native.REQUIRED_SERVICES
     assert 'redis' not in brew.ports
+
+
+def test_freshly_provisioned_native_env_enables_redis_when_redis_url_added(manager, monkeypatch):
+    """Round-28 Claude [P2] #3: freshly provisioned native.env writes empty
+    REDIS_ENABLED='' (not '0') so setting REDIS_URL=redis://127.0.0.1:6379/0
+    actually enables optional Redis and starts the Homebrew redis service."""
+    brew, _, calls = manager
+    brew.config.unlink()
+    monkeypatch.setenv('DB_POSTGRES_URL', 'postgresql://probe:secret@localhost:5432/selected')
+    brew.setup(apply=True, non_interactive=True)
+
+    # Default fresh config keeps Redis off.
+    brew.configure()
+    assert brew.redis_configured is False
+    assert brew.active_services == native.REQUIRED_SERVICES
+
+    # Operator edits only REDIS_URL in the generated native.env (leaving REDIS_ENABLED='' intact).
+    raw = brew.config.read_text(encoding='utf-8')
+    assert "REDIS_ENABLED=''" in raw
+    updated = raw.replace("REDIS_URL=''", "REDIS_URL='redis://127.0.0.1:6379/0'")
+    assert updated != raw
+    brew.config.write_text(updated, encoding='utf-8')
+    brew.config.chmod(0o600)
+
+    brew.configure()
+    assert brew.redis_configured is True
+    assert brew.active_services == native.SERVICES
+    assert brew.ports['redis'] == 6379
+
+    brew.start()
+    assert ('services', 'start', 'redis') in calls
+    assert ('ready', 'redis') in calls

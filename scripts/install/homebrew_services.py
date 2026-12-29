@@ -230,7 +230,7 @@ class Homebrew:
             'DB_BACKEND': 'postgres',
             'DB_AGE_GRAPH': 'governance_graph',
             'REDIS_URL': '',
-            'REDIS_ENABLED': '0',
+            'REDIS_ENABLED': '',
             'UNITARES_KNOWLEDGE_BACKEND': 'postgres',
             'UNITARES_DIALECTIC_BACKEND': 'postgres',
             'UNITARES_LEASE_PLANE_DATABASE_URL': db_url,

@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 
@@ -122,6 +121,13 @@ SESSION_PREFIX = "session:"
 # In-memory fallback cache
 _fallback_cache: Dict[str, Dict[str, Any]] = {}
 
+# Process-local last-observed PostgreSQL row coordinates per session_key:
+# (agent_uuid, bound_at_utc). Used exclusively for zero-clock exact-row CAS
+# (expected_agent_uuid, expected_bound_at) when healing a failed non-mint_guard
+# rebind after a transient PostgreSQL write error.
+_observed_pg_rows: Dict[str, tuple[str, datetime]] = {}
+_MAX_OBSERVED_PG_ROWS = 4096
+
 # Prune fallback cache every N operations to prevent unbounded growth
 _FALLBACK_PRUNE_INTERVAL = 50
 _FALLBACK_MAX_AGE_SECONDS = 86400  # 24 hours
@@ -182,6 +188,55 @@ def _parse_utc_timestamp(value: Any) -> Optional[datetime]:
     return None
 
 
+def record_observed_pg_binding(
+    session_id: str,
+    agent_uuid: Optional[str],
+    bound_at: Any,
+) -> None:
+    """Record the exact PostgreSQL (agent_uuid, bound_at) last observed in this process."""
+    if not session_id or not agent_uuid:
+        return
+    parsed_bound_at = _parse_utc_timestamp(bound_at)
+    if parsed_bound_at is None:
+        return
+    _observed_pg_rows[session_id] = (str(agent_uuid), parsed_bound_at)
+    while len(_observed_pg_rows) > _MAX_OBSERVED_PG_ROWS:
+        _observed_pg_rows.pop(next(iter(_observed_pg_rows)), None)
+
+
+def get_observed_pg_binding(session_id: str) -> Optional[tuple[str, datetime]]:
+    """Return the last observed PostgreSQL (agent_uuid, bound_at) for session_id."""
+    return _observed_pg_rows.get(session_id)
+
+
+def clear_observed_pg_binding(session_id: str) -> None:
+    """Forget any observed PostgreSQL row coordinates for session_id."""
+    _observed_pg_rows.pop(session_id, None)
+
+
+def _resolve_prior_pg_coords(
+    session_id: str,
+    *,
+    prior_pg_agent_uuid: Optional[str] = None,
+    prior_pg_bound_at: Optional[Any] = None,
+    existing_fallback: Optional[Dict[str, Any]] = None,
+) -> tuple[Optional[str], Optional[datetime]]:
+    """Resolve prior PostgreSQL row coordinates for exact-row CAS heal."""
+    if prior_pg_agent_uuid and prior_pg_bound_at is not None:
+        parsed = _parse_utc_timestamp(prior_pg_bound_at)
+        if parsed is not None:
+            return str(prior_pg_agent_uuid), parsed
+    if isinstance(existing_fallback, dict) and existing_fallback.get("pg_write_failed"):
+        fb_prior_uuid = existing_fallback.get("prior_pg_agent_uuid")
+        fb_prior_bound_at = _parse_utc_timestamp(existing_fallback.get("prior_pg_bound_at"))
+        if fb_prior_uuid and fb_prior_bound_at is not None:
+            return str(fb_prior_uuid), fb_prior_bound_at
+    obs = _observed_pg_rows.get(session_id)
+    if obs is not None:
+        return obs
+    return None, None
+
+
 def bind_in_memory_fallback(
     session_id: str,
     agent_id: str,
@@ -193,6 +248,8 @@ def bind_in_memory_fallback(
     trajectory_required: bool = False,
     ttl: Optional[int] = None,
     pg_write_failed: bool = False,
+    prior_pg_agent_uuid: Optional[str] = None,
+    prior_pg_bound_at: Optional[Any] = None,
 ) -> None:
     """Pure in-memory fallback bind (zero Redis/PG I/O) for transient PG write failures."""
     _prune_fallback_cache()
@@ -210,12 +267,21 @@ def bind_in_memory_fallback(
         "agent_id": agent_id,
         "bound_at": now_iso,
         "written_at": now_iso,
-        "written_monotonic": time.monotonic(),
         "expires_at": (now + timedelta(seconds=max(1, int(ttl)))).isoformat(),
         "api_key_hash": "",
         "bind_count": bind_count,
         "pg_write_failed": bool(pg_write_failed),
     }
+    if pg_write_failed:
+        resolved_uuid, resolved_bound_at = _resolve_prior_pg_coords(
+            session_id,
+            prior_pg_agent_uuid=prior_pg_agent_uuid,
+            prior_pg_bound_at=prior_pg_bound_at,
+            existing_fallback=existing if isinstance(existing, dict) else None,
+        )
+        if resolved_uuid and resolved_bound_at is not None:
+            data["prior_pg_agent_uuid"] = resolved_uuid
+            data["prior_pg_bound_at"] = resolved_bound_at.isoformat()
     if display_agent_id:
         data["display_agent_id"] = display_agent_id
     if label:
@@ -236,7 +302,8 @@ def _merge_pg_write_failed_meta(
     pg_write_failed: bool = False,
 ) -> Dict[str, Any]:
     """Copy ``data`` for ``_fallback_cache`` while preserving failed-PG-rebind
-    recovery metadata (``pg_write_failed``, ``written_at``, ``expires_at``).
+    recovery metadata (``pg_write_failed``, ``written_at``, ``expires_at``,
+    ``prior_pg_agent_uuid``, ``prior_pg_bound_at``).
 
     Never mutates ``data`` (which may be serialized to Redis), and never lets
     an optional Redis mirror write erase an armed ``pg_write_failed`` marker
@@ -248,39 +315,25 @@ def _merge_pg_write_failed_meta(
         isinstance(prior, dict)
         and prior.get("agent_id") == merged.get("agent_id")
     )
-    if pg_write_failed:
+    if pg_write_failed or (same_prior and prior.get("pg_write_failed")):
         merged["pg_write_failed"] = True
         merged["written_at"] = (
             (prior.get("written_at") if same_prior else None)
+            or (prior.get("bound_at") if same_prior else None)
             or merged.get("written_at")
             or merged.get("bound_at")
             or datetime.now(timezone.utc).isoformat()
         )
-        prior_mono = prior.get("written_monotonic") if same_prior else None
-        merged["written_monotonic"] = (
-            prior_mono
-            if isinstance(prior_mono, (int, float))
-            else (
-                merged["written_monotonic"]
-                if isinstance(merged.get("written_monotonic"), (int, float))
-                else time.monotonic()
-            )
+        resolved_uuid, resolved_bound_at = _resolve_prior_pg_coords(
+            session_id,
+            prior_pg_agent_uuid=merged.get("prior_pg_agent_uuid"),
+            prior_pg_bound_at=merged.get("prior_pg_bound_at"),
+            existing_fallback=prior if isinstance(prior, dict) else None,
         )
+        if resolved_uuid and resolved_bound_at is not None:
+            merged["prior_pg_agent_uuid"] = resolved_uuid
+            merged["prior_pg_bound_at"] = resolved_bound_at.isoformat()
         if "expires_at" not in merged and same_prior and prior.get("expires_at"):
-            merged["expires_at"] = prior["expires_at"]
-    elif same_prior and prior.get("pg_write_failed"):
-        merged["pg_write_failed"] = True
-        merged["written_at"] = (
-            prior.get("written_at")
-            or prior.get("bound_at")
-            or merged.get("bound_at")
-            or datetime.now(timezone.utc).isoformat()
-        )
-        prior_mono = prior.get("written_monotonic")
-        merged["written_monotonic"] = (
-            prior_mono if isinstance(prior_mono, (int, float)) else time.monotonic()
-        )
-        if "expires_at" not in merged and prior.get("expires_at"):
             merged["expires_at"] = prior["expires_at"]
     return merged
 
@@ -330,20 +383,18 @@ async def _pg_heal_session_binding(
     session_id: str,
     mem: Dict[str, Any],
     *,
-    if_bound_before_age_seconds: Optional[float] = None,
+    expected_agent_uuid: str,
+    expected_bound_at: datetime,
     timeout: float = _PG_SESSION_OP_TIMEOUT,
 ) -> str:
-    """Atomically heal PostgreSQL ``core.session_bindings`` from a fresher
-    in-process failed-rebind fallback entry (``mint_guard=False``).
-
-    Uses monotonic elapsed age (``if_bound_before_age_seconds``) evaluated on
-    PostgreSQL's single clock (``now() - make_interval(secs => $N)``) to avoid
-    cross-host wall-clock skew between application and database hosts.
+    """Atomically heal PostgreSQL ``core.session_bindings`` from an in-process
+    failed-rebind fallback entry (``mint_guard=False``) using zero-clock exact
+    row-state CAS (``expected_agent_uuid``, ``expected_bound_at``).
 
     Returns:
-      - ``"healed"``: PG atomically accepted the conditional update.
+      - ``"written"``: PG atomically accepted the exact-row CAS update.
       - ``"rejected"``: PG was reachable and atomically rejected the update
-        because an intervening writer committed a newer binding.
+        because an intervening writer already changed the row.
       - ``"error"``: PG write errored or timed out (fallback stays armed).
     """
     try:
@@ -376,7 +427,8 @@ async def _pg_heal_session_binding(
             expires_at=expires_at,
             mint_guard=False,
             agent_label=mem.get("label") or mem.get("agent_label"),
-            if_bound_before_age_seconds=if_bound_before_age_seconds,
+            expected_agent_uuid=expected_agent_uuid,
+            expected_bound_at=expected_bound_at,
         )
         outcome = (
             await asyncio.wait_for(res, timeout=timeout)
@@ -384,7 +436,7 @@ async def _pg_heal_session_binding(
             else res
         )
         if outcome in ("inserted", "updated"):
-            return "healed"
+            return "written"
         if outcome is None or outcome in ("blocked", "stale", False):
             return "rejected"
         return "error"
@@ -426,50 +478,72 @@ async def reconcile_pg_binding_with_fallback(
 ) -> tuple[Optional[Dict[str, Any]], str]:
     """Reconcile a live PostgreSQL binding against a failed in-process rebind.
 
-    When a non-mint_guard rebind failed to write PostgreSQL in this process,
-    ``_fallback_cache`` holds the fresher owner with ``pg_write_failed=True``
-    and ``written_monotonic``. When PostgreSQL returns a different owner,
-    PostgreSQL itself is the single atomic clock arbiter via
-    ``upsert_session_binding(mint_guard=False, if_bound_before_age_seconds=elapsed)``
-    (comparing ``core.session_bindings.bound_at < now() - make_interval(secs => elapsed)``
-    entirely on PostgreSQL's clock — zero cross-host wall-clock skew):
-      1. On ``"healed"``, clear the fallback entry and return ``(binding, "postgres")``.
-      2. On ``"rejected"`` (PostgreSQL's row was bound more recently than our
-         failed rebind), re-read PG:
-         - Live row confirmed -> clear fallback and return ``(fresh_pg, "postgres")``.
-         - Clean miss confirmed (concurrently expired/unbound) -> clear fallback
-           and return ``(None, "miss")`` (never return superseded ``pg_binding``).
-         - Reread error/timeout -> fail closed with ``(None, "pg_lookup_exception")``
-           leaving fallback intact (never return superseded ``pg_binding``).
-      3. On ``"error"``, keep the fallback entry armed and honor the fresher
-         in-process owner as ``(binding, "memory_fallback")``.
+    Uses zero-clock exact row-state CAS (``prior_pg_agent_uuid``,
+    ``prior_pg_bound_at``) captured from this process's last observed PG row
+    before the failed non-mint_guard rebind — invariant to arbitrary await
+    delays and cross-host clock skew:
+      1. If no armed ``pg_write_failed`` fallback exists (or PG already matches
+         the fallback owner), record the observed PG row coordinates and return
+         ``(pg_binding, "postgres")``.
+      2. If ``pg_write_failed`` is armed for a different owner:
+         - If prior PG row coordinates are unknown (cold process failed rebind
+           without ever observing the prior PG row), fail closed with
+           ``(None, "pg_lookup_exception")`` — never overwriting PG and never
+           silently resuming an unknown owner.
+         - If PG already differs from ``(prior_pg_agent_uuid, prior_pg_bound_at)``,
+           another writer already committed a newer owner C -> clear stale
+           fallback, record C, and return ``(pg_binding, "postgres")``.
+         - If PG still matches ``(prior_pg_agent_uuid, prior_pg_bound_at)``,
+           run exact CAS ``_pg_heal_session_binding``:
+           * ``"written"`` -> clear fallback, return ``(binding, "postgres")``.
+           * ``"rejected"`` -> concurrent writer committed C between read and
+             heal -> reread PG: live row returns ``(fresh_pg, "postgres")``;
+             clean miss returns ``(None, "miss")``; reread error/timeout fails
+             closed with ``(None, "pg_lookup_exception")``.
+           * ``"error"`` -> PG still unavailable -> honor local fallback
+             ``(binding, "memory_fallback")``.
     """
     if session_id.startswith("oauth:"):
         return pg_binding, "postgres"
-    mem = get_in_memory_fallback(session_id)
-    if not mem or not mem.get("pg_write_failed"):
-        return pg_binding, "postgres"
 
     pg_uuid = str(pg_binding.get("agent_uuid") or pg_binding.get("agent_id") or "")
+    pg_bound_at = _parse_utc_timestamp(pg_binding.get("bound_at"))
+
+    mem = get_in_memory_fallback(session_id)
+    if not mem or not mem.get("pg_write_failed"):
+        record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
+        return pg_binding, "postgres"
+
     fb_uuid = str(mem.get("agent_id") or "")
     if not fb_uuid or pg_uuid == fb_uuid:
         _fallback_cache.pop(session_id, None)
+        record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
         return pg_binding, "postgres"
 
-    fb_mono = mem.get("written_monotonic")
-    if not isinstance(fb_mono, (int, float)):
+    prior_uuid = mem.get("prior_pg_agent_uuid")
+    prior_bound_at = _parse_utc_timestamp(mem.get("prior_pg_bound_at"))
+    if not prior_uuid or prior_bound_at is None:
+        # Cold process had a failed rebind without prior PG row coordinates and
+        # PG now holds a different live owner — fail closed.
+        return None, "pg_lookup_exception"
+
+    if pg_uuid != str(prior_uuid) or pg_bound_at != prior_bound_at:
+        # Intervening writer already committed a newer binding (C) in PG.
         _fallback_cache.pop(session_id, None)
+        record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
         return pg_binding, "postgres"
 
-    elapsed_seconds = max(0.0, time.monotonic() - float(fb_mono))
     heal_status = await _pg_heal_session_binding(
         session_id,
         mem,
-        if_bound_before_age_seconds=elapsed_seconds,
+        expected_agent_uuid=str(prior_uuid),
+        expected_bound_at=prior_bound_at,
         timeout=timeout,
     )
-    if heal_status == "healed":
+    if heal_status == "written":
         _fallback_cache.pop(session_id, None)
+        if _observed_pg_rows.get(session_id) == (str(prior_uuid), prior_bound_at):
+            _observed_pg_rows.pop(session_id, None)
         return _fallback_to_binding_dict(session_id, mem), "postgres"
     if heal_status == "rejected":
         fresh_pg, reread_ok = await _pg_get_session_binding_raw(
@@ -479,7 +553,13 @@ async def reconcile_pg_binding_with_fallback(
             return None, "pg_lookup_exception"
         _fallback_cache.pop(session_id, None)
         if fresh_pg is not None:
+            record_observed_pg_binding(
+                session_id,
+                str(fresh_pg.get("agent_uuid") or fresh_pg.get("agent_id") or ""),
+                fresh_pg.get("bound_at"),
+            )
             return fresh_pg, "postgres"
+        clear_observed_pg_binding(session_id)
         return None, "miss"
     return _fallback_to_binding_dict(session_id, mem), "memory_fallback"
 
@@ -594,6 +674,8 @@ class SessionCache:
         trajectory_required: bool = False,
         ttl: Optional[int] = None,
         pg_write_failed: bool = False,
+        prior_pg_agent_uuid: Optional[str] = None,
+        prior_pg_bound_at: Optional[Any] = None,
     ) -> None:
         """Pure in-memory fallback bind (zero Redis/PG I/O) for transient PG write failures."""
         bind_in_memory_fallback(
@@ -606,6 +688,8 @@ class SessionCache:
             trajectory_required=trajectory_required,
             ttl=ttl,
             pg_write_failed=pg_write_failed,
+            prior_pg_agent_uuid=prior_pg_agent_uuid,
+            prior_pg_bound_at=prior_pg_bound_at,
         )
 
     def get_in_memory_fallback(self, session_id: str) -> Optional[Dict[str, Any]]:
@@ -667,11 +751,24 @@ class SessionCache:
                 data = await redis.get(key)
                 if data:
                     result = json.loads(data)
+                    existing_fb = _fallback_cache.get(session_id)
+                    if (
+                        isinstance(existing_fb, dict)
+                        and existing_fb.get("pg_write_failed")
+                        and result.get("agent_id") != existing_fb.get("agent_id")
+                    ):
+                        # Armed failed-PG-rebind fallback must not be clobbered
+                        # by a stale Redis mirror entry while PG is unreachable.
+                        return get_in_memory_fallback(session_id)
                     # Sync in-memory cache with Redis without erasing armed PG recovery metadata
                     _fallback_cache[session_id] = _merge_pg_write_failed_meta(session_id, result)
                     return result
                 else:
-                    # Key expired or deleted in Redis — evict stale fallback
+                    # Key expired or deleted in Redis — evict stale fallback ONLY
+                    # when it does not hold an armed failed-PG-rebind recovery marker.
+                    existing_fb = _fallback_cache.get(session_id)
+                    if isinstance(existing_fb, dict) and existing_fb.get("pg_write_failed"):
+                        return get_in_memory_fallback(session_id)
                     _fallback_cache.pop(session_id, None)
                     return None
             except Exception as e:
@@ -709,7 +806,8 @@ class SessionCache:
         """
         removed = False
 
-        # Evict process-local fallback immediately (zero I/O)
+        # Evict process-local fallback and observed PG coordinates immediately (zero I/O)
+        clear_observed_pg_binding(session_id)
         if session_id in _fallback_cache:
             del _fallback_cache[session_id]
             removed = True

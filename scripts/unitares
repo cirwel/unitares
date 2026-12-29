@@ -1397,7 +1397,10 @@ _recover_same_target_migration_failure() {
         echo "       REFUSING to restart application services on $target with optional Redis detached." >&2
         echo "       Keeping governance-mcp and lease-plane stopped so unmigrated Redis state is not bypassed." >&2
         _compose stop governance-mcp lease-plane >/dev/null 2>&1 || :
-        echo "       Resolve the Redis migration error (or owner conflict) and re-run 'unitares update --to $target'," >&2
+        echo "       Resolve the Redis migration error (or owner conflict) and re-run 'unitares update --to $target'." >&2
+        echo "       For pre-cutover UNITARES_SESSION_MIRROR_SHADOW=1 owner conflicts where Redis was authoritative," >&2
+        echo "       keep writers stopped and run: docker compose run --rm --no-deps -T -v \"\$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro\" governance-mcp python /tmp/migrate_redis_to_postgres.py --redis-url redis://redis:6379/0 --prefer-redis --delete-migrated" >&2
+        echo "       (or natively: python3 scripts/migration/migrate_redis_to_postgres.py --prefer-redis --delete-migrated), then re-run 'unitares update --to $target'," >&2
         echo "       or explicitly keep Redis attached (REDIS_URL=redis://redis:6379/0 with 'docker compose --profile redis up -d')." >&2
         _backup_hint
         return 1
@@ -2147,6 +2150,9 @@ _migrate_legacy_redis_state() {
             fi
             rm -f "$raw_out" "$err_file" "$tmp_journal"
             echo "error: legacy Redis-to-PostgreSQL migration failed before commit (rolled back cleanly); refusing to orphan existing Redis state." >&2
+            echo "       If this aborted due to pre-cutover UNITARES_SESSION_MIRROR_SHADOW=1 owner conflicts where Redis was authoritative," >&2
+            echo "       keep writers stopped and resolve with: docker compose run --rm --no-deps -T -v \"\$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro\" governance-mcp python /tmp/migrate_redis_to_postgres.py --redis-url redis://redis:6379/0 --prefer-redis --delete-migrated" >&2
+            echo "       (or natively: python3 scripts/migration/migrate_redis_to_postgres.py --prefer-redis --delete-migrated), then re-run 'unitares update'." >&2
             return 1
         fi
         # Default-closed for ANY other non-zero exit (1, 4, 137/SIGKILL, post-commit

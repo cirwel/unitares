@@ -132,6 +132,33 @@ OAuth state, and provider cooldowns are PostgreSQL-primary; Redis is an optional
 opt-in cache (`REDIS_URL` / `REDIS_SENTINEL_HOSTS` / `REDIS_ENABLED=1`) with
 transitional read-through on clean PostgreSQL miss during rolling upgrades.
 
+### Upgrading from pre-cutover `UNITARES_SESSION_MIRROR_SHADOW=1`
+
+Deployments that ran best-effort `UNITARES_SESSION_MIRROR_SHADOW=1` (with
+`UNITARES_SESSION_MIRROR_APPLY=0`) prior to this cutover can have stale
+PostgreSQL shadow rows in `core.session_bindings`, `core.onboard_pins`, or
+`core.identity_anchors` that diverged from authoritative Redis (for example via
+historical `unbind`, sliding-TTL, or `mint_guard` differences). By default,
+`scripts/migration/migrate_redis_to_postgres.py` fails closed with exit code `3`
+(rolling back PostgreSQL cleanly and pruning nothing from Redis) when an
+unexpired PostgreSQL shadow row disagrees on owner with Redis.
+
+To cut over cleanly from a `SHADOW=1` deployment where Redis was authoritative:
+
+1. Stop all UNITARES writers (`governance-mcp` and `lease-plane` / LaunchAgent /
+   `brew services stop unitares`, plus `unitares-lease-plane` if running) while
+   keeping PostgreSQL and Redis running.
+2. Run the migration with `--prefer-redis --delete-migrated` so conflicting
+   pre-cutover PostgreSQL shadow rows are explicitly overwritten from Redis
+   (alternatively, truncate/clear stale pre-cutover shadow rows in
+   `core.session_bindings`, `core.onboard_pins`, and `core.identity_anchors`
+   before running the standard migration):
+   - Compose:
+     `docker compose run --rm --no-deps -T -v "$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro" governance-mcp python /tmp/migrate_redis_to_postgres.py --redis-url redis://redis:6379/0 --prefer-redis --delete-migrated`
+   - Native / Homebrew:
+     `python3 scripts/migration/migrate_redis_to_postgres.py --prefer-redis --delete-migrated`
+3. Start the upgraded PostgreSQL-primary server (or re-run `unitares update`).
+
 ## Rollback
 
 Emergency rollback off PostgreSQL-primary sessions requires setting **both**

@@ -249,7 +249,8 @@ class SessionMixin:
         expires_at=None,
         mint_guard: bool = False,
         agent_label: Optional[str] = None,
-        if_bound_before_age_seconds: Optional[float] = None,
+        expected_agent_uuid: Optional[str] = None,
+        expected_bound_at: Optional[Any] = None,
     ) -> Optional[str]:
         """Upsert a session_key -> agent_uuid binding into core.session_bindings.
 
@@ -258,14 +259,27 @@ class SessionMixin:
           - ``"updated"``:  an existing row was updated
           - ``"blocked"``:  ``mint_guard=True`` and an existing live row binds a
                             *different* ``agent_uuid`` (S21-a collision)
-          - ``None``:       ``if_bound_before_age_seconds`` rejected the
-                            conditional update atomically on PostgreSQL's own
-                            clock (``bound_at >= now() - make_interval(secs => $N)``;
-                            0 rows returned, immune to cross-host clock skew)
+          - ``None``:       exact row-state CAS (``expected_agent_uuid``,
+                            ``expected_bound_at``) rejected the conditional
+                            update atomically (0 rows returned; zero clocks,
+                            invariant to await delays and cross-host skew)
 
         Falls back to pre-091 SQL (omitting ``agent_label``) with a once-per-process
         warning if migration ``091_identity_anchors.sql`` has not been applied yet.
         """
+        if (expected_agent_uuid is None) != (expected_bound_at is None):
+            raise ValueError(
+                "expected_agent_uuid and expected_bound_at must both be set"
+            )
+        parsed_expected_bound_at = expected_bound_at
+        if isinstance(parsed_expected_bound_at, str):
+            from datetime import datetime, timezone
+
+            dt = datetime.fromisoformat(parsed_expected_bound_at.replace("Z", "+00:00"))
+            parsed_expected_bound_at = (
+                dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+            )
+
         async def _execute_upsert(*, include_agent_label: bool):
             params: list[Any] = [
                 session_key, agent_uuid, public_agent_id, display_agent_id,
@@ -281,12 +295,14 @@ class SessionMixin:
                     "OR (core.session_bindings.expires_at IS NOT NULL "
                     "AND core.session_bindings.expires_at <= now()))"
                 )
-            if if_bound_before_age_seconds is not None:
-                params.append(max(0.0, float(if_bound_before_age_seconds)))
-                age_param = f"${len(params)}"
+            if expected_agent_uuid is not None and parsed_expected_bound_at is not None:
+                params.append(expected_agent_uuid)
+                uuid_param = f"${len(params)}"
+                params.append(parsed_expected_bound_at)
+                bound_param = f"${len(params)}"
                 guard_conditions.append(
-                    f"(core.session_bindings.bound_at IS NULL "
-                    f"OR core.session_bindings.bound_at < (now() - make_interval(secs => {age_param}::double precision)) "
+                    f"((core.session_bindings.agent_uuid = {uuid_param} "
+                    f"AND core.session_bindings.bound_at = {bound_param}) "
                     f"OR (core.session_bindings.expires_at IS NOT NULL "
                     f"AND core.session_bindings.expires_at <= now()))"
                 )
@@ -341,7 +357,7 @@ class SessionMixin:
                     bind_count          = core.session_bindings.bind_count + 1,
                     expires_at          = EXCLUDED.expires_at{label_update_sql}
                 {guard_clause}
-                RETURNING (xmax = 0) AS inserted
+                RETURNING (xmax = 0) AS inserted, bound_at
             """
             async with self.acquire() as conn:
                 return await conn.fetchrow(sql, *params)
@@ -363,6 +379,13 @@ class SessionMixin:
 
         if row is None:
             return "blocked" if mint_guard else None
+        bound_at = row.get("bound_at") if hasattr(row, "get") else None
+        if bound_at is not None:
+            try:
+                from src.cache.session_cache import record_observed_pg_binding
+                record_observed_pg_binding(session_key, agent_uuid, bound_at)
+            except Exception:
+                pass
         return "inserted" if row["inserted"] else "updated"
 
     async def get_session_binding(self, session_key: str) -> Optional[Dict[str, Any]]:
@@ -429,7 +452,14 @@ class SessionMixin:
                 """,
                 session_key, agent_uuid, bind_ip_ua,
             )
-            return result == "UPDATE 1"
+            if result == "UPDATE 1":
+                try:
+                    from src.cache.session_cache import clear_observed_pg_binding
+                    clear_observed_pg_binding(session_key)
+                except Exception:
+                    pass
+                return True
+            return False
 
     async def delete_session_binding(self, session_key: str) -> bool:
         """Remove a session binding (e.g. on force_new). True if a row was removed."""
@@ -438,7 +468,14 @@ class SessionMixin:
                 "DELETE FROM core.session_bindings WHERE session_key = $1",
                 session_key,
             )
-            return "DELETE 1" in result
+            deleted = "DELETE 1" in result
+            if deleted:
+                try:
+                    from src.cache.session_cache import clear_observed_pg_binding
+                    clear_observed_pg_binding(session_key)
+                except Exception:
+                    pass
+            return deleted
 
     async def refresh_session_binding_ttl(
         self,

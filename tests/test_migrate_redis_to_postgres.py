@@ -124,7 +124,7 @@ class _FakePGConn:
             return "INSERT 0 1"
         if "INSERT INTO core.session_bindings" in sql:
             session_key = args[0]
-            if self._is_live(self.sessions, session_key):
+            if "WHERE " in sql and self._is_live(self.sessions, session_key):
                 return "INSERT 0 0"
             self.sessions[session_key] = {
                 "agent_uuid": args[1],
@@ -144,7 +144,7 @@ class _FakePGConn:
             return "INSERT 0 1"
         if "INSERT INTO core.onboard_pins" in sql:
             fp, agent_uuid, csid, ttl_ms = args
-            if self._is_live(self.pins, fp):
+            if "WHERE " in sql and self._is_live(self.pins, fp):
                 return "INSERT 0 0"
             self.pins[fp] = {
                 "agent_uuid": agent_uuid,
@@ -155,7 +155,7 @@ class _FakePGConn:
             return "INSERT 0 1"
         if "INSERT INTO core.identity_anchors" in sql:
             fp, agent_uuid, sk, csid, ttl_ms = args
-            if self._is_live(self.anchors, fp):
+            if "WHERE " in sql and self._is_live(self.anchors, fp):
                 return "INSERT 0 0"
             self.anchors[fp] = {
                 "agent_uuid": agent_uuid,
@@ -1127,6 +1127,7 @@ def test_owner_conflict_aborts_rolls_back_pg_exits_3_and_prunes_nothing(
     assert pg_conn.tx.rolled_back is True
     assert pg_conn.tx.committed is False
     assert "owner conflict" in err
+    assert "--prefer-redis --delete-migrated" in err
 
     import asyncio
 
@@ -1233,3 +1234,238 @@ async def test_live_pg_owner_conflict_rolls_back_all_writes_while_matching_owner
             await conn.execute("DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])", [sk_match, sk_conflict])
             await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = $1", fp_match)
             await conn.execute("DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp_match)
+
+
+@pytest.mark.parametrize(
+    "conflict_family",
+    ["session_bindings", "onboard_pins_uuid", "onboard_pins_csid", "identity_anchors"],
+)
+def test_prefer_redis_overwrites_conflicting_shadow_rows_and_supports_dry_run(
+    monkeypatch, capsys, conflict_family
+):
+    """Round-28 Claude [P2] #1: --prefer-redis explicitly resolves pre-cutover
+    UNITARES_SESSION_MIRROR_SHADOW=1 owner conflicts by overwriting conflicting
+    live PG shadow rows from Redis (recording overwritten_conflicts and
+    overwritten_pg_keys, logging a clear notice, and supporting --dry-run)."""
+    import asyncio
+    import asyncpg
+    import redis.asyncio as aioredis
+
+    u_pg = str(uuid.uuid4())
+    u_redis = str(uuid.uuid4())
+
+    class _Tx:
+        def __init__(self):
+            self.committed = False
+            self.rolled_back = False
+
+        async def start(self):
+            pass
+
+        async def commit(self):
+            self.committed = True
+
+        async def rollback(self):
+            self.rolled_back = True
+
+    class _TxPG(_FakePGConn):
+        def __init__(self):
+            super().__init__()
+            self.tx = _Tx()
+
+        def transaction(self):
+            return self.tx
+
+        async def close(self):
+            pass
+
+    pg_conn = _TxPG()
+    fake_r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    async def _seed():
+        if conflict_family == "session_bindings":
+            pg_conn.sessions["s-pref"] = {"agent_uuid": u_pg, "expired": False, "permanent": False}
+            await fake_r.set("session:s-pref", json.dumps({"agent_id": u_redis}), ex=600)
+        elif conflict_family == "onboard_pins_uuid":
+            pg_conn.pins["ua:pin-pref"] = {"agent_uuid": u_pg, "client_session_id": "agent-same", "expired": False}
+            await fake_r.set(
+                "recent_onboard:ua:pin-pref",
+                json.dumps({"agent_uuid": u_redis, "client_session_id": "agent-same"}),
+                ex=600,
+            )
+        elif conflict_family == "onboard_pins_csid":
+            pg_conn.pins["ua:pin-csid-pref"] = {"agent_uuid": u_pg, "client_session_id": "agent-pg", "expired": False}
+            await fake_r.set(
+                "recent_onboard:ua:pin-csid-pref",
+                json.dumps({"agent_uuid": u_pg, "client_session_id": "agent-redis"}),
+                ex=600,
+            )
+        elif conflict_family == "identity_anchors":
+            pg_conn.anchors["ua:anc-pref"] = {"agent_uuid": u_pg, "expired": False}
+            await fake_r.set(
+                "identity_anchor:ua:anc-pref",
+                json.dumps({"agent_uuid": u_redis, "session_key": "agent-redis"}),
+                ex=600,
+            )
+
+    asyncio.run(_seed())
+    monkeypatch.setattr(aioredis, "from_url", lambda *a, **kw: fake_r)
+
+    async def _connect(*_a, **_kw):
+        return pg_conn
+
+    monkeypatch.setattr(asyncpg, "connect", _connect)
+
+    # 1. Dry-run reports overwritten_conflicts without mutating PG or Redis.
+    rc_dry = mig.main([
+        "--redis-url", "redis://fake:6379/0",
+        "--database-url", "postgresql://fake/db",
+        "--prefer-redis",
+        "--dry-run",
+        "--json",
+    ])
+    cap_dry = capsys.readouterr()
+    assert rc_dry == 0
+    dry_report = json.loads(cap_dry.out)
+    assert dry_report["prefer_redis"] is True
+    assert dry_report["total_overwritten_conflicts"] == 1
+    assert dry_report["conflicts"] == []
+    assert "notice: --prefer-redis overwriting conflicting live PostgreSQL row" in cap_dry.err
+
+    # 2. Apply with --prefer-redis --delete-migrated overwrites PG and prunes Redis.
+    rc_apply = mig.main([
+        "--redis-url", "redis://fake:6379/0",
+        "--database-url", "postgresql://fake/db",
+        "--prefer-redis",
+        "--delete-migrated",
+        "--json",
+    ])
+    cap_apply = capsys.readouterr()
+    assert rc_apply == 0
+    assert pg_conn.tx.committed is True
+    apply_report = json.loads(cap_apply.out)
+    assert apply_report["prefer_redis"] is True
+    assert apply_report["total_overwritten_conflicts"] == 1
+    assert apply_report["total_deleted_from_redis"] == 1
+    assert apply_report["conflicts"] == []
+
+    if conflict_family == "session_bindings":
+        assert pg_conn.sessions["s-pref"]["agent_uuid"] == u_redis
+        assert apply_report["overwritten_pg_keys"]["session_bindings"] == ["s-pref"]
+        assert apply_report["written_pg_keys"]["session_bindings"] == []
+    elif conflict_family == "onboard_pins_uuid":
+        assert pg_conn.pins["ua:pin-pref"]["agent_uuid"] == u_redis
+        assert apply_report["overwritten_pg_keys"]["onboard_pins"] == ["ua:pin-pref"]
+    elif conflict_family == "onboard_pins_csid":
+        assert pg_conn.pins["ua:pin-csid-pref"]["client_session_id"] == "agent-redis"
+        assert apply_report["overwritten_pg_keys"]["onboard_pins"] == ["ua:pin-csid-pref"]
+    elif conflict_family == "identity_anchors":
+        assert pg_conn.anchors["ua:anc-pref"]["agent_uuid"] == u_redis
+        assert apply_report["overwritten_pg_keys"]["identity_anchors"] == ["ua:anc-pref"]
+
+    asyncio.run(fake_r.aclose())
+
+
+@pytest.mark.asyncio
+async def test_live_pg_prefer_redis_overwrites_conflicting_shadow_rows_across_all_three_families():
+    """Round-28 Claude [P2] #1 (live PostgreSQL): strict mode aborts with
+    MigrationConflictError and rolls back; prefer_redis=True explicitly
+    overwrites conflicting live PG shadow rows across session_bindings,
+    onboard_pins, and identity_anchors while keeping matching live rows as
+    skipped_existing."""
+    tag = uuid.uuid4().hex[:10]
+    u_pg = str(uuid.uuid4())
+    u_redis = str(uuid.uuid4())
+    sk_c = f"mig-pref-sb-{tag}"
+    sk_m = f"mig-pref-match-{tag}"
+    fp_c = f"ua:mig-pref-{tag}"
+
+    async with _live_test_db_conn() as conn:
+        try:
+            # Seed conflicting live PG shadow rows + one matching live row.
+            await conn.execute(
+                "INSERT INTO core.session_bindings (session_key, agent_uuid, expires_at) "
+                "VALUES ($1, $2, now() + INTERVAL '10 minutes')",
+                sk_c, u_pg,
+            )
+            await conn.execute(
+                "INSERT INTO core.session_bindings (session_key, agent_uuid, expires_at) "
+                "VALUES ($1, $2, now() + INTERVAL '10 minutes')",
+                sk_m, u_redis,
+            )
+            await conn.execute(
+                "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) "
+                "VALUES ($1, $2, 'agent-pg-stale', now() + INTERVAL '10 minutes')",
+                fp_c, u_pg,
+            )
+            await conn.execute(
+                "INSERT INTO core.identity_anchors (fingerprint, agent_uuid, session_key, client_session_id, expires_at) "
+                "VALUES ($1, $2, 'agent-pg-stale', 'agent-pg-stale', now() + INTERVAL '10 minutes')",
+                fp_c, u_pg,
+            )
+
+            r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+            await r.set(f"session:{sk_c}", json.dumps({"agent_id": u_redis, "label": "RedisWins"}), ex=600)
+            await r.set(f"session:{sk_m}", json.dumps({"agent_id": u_redis}), ex=600)
+            await r.set(
+                f"recent_onboard:{fp_c}",
+                json.dumps({"agent_uuid": u_redis, "client_session_id": sk_c}),
+                ex=600,
+            )
+            await r.set(
+                f"identity_anchor:{fp_c}",
+                json.dumps({"agent_uuid": u_redis, "session_key": sk_c, "client_session_id": sk_c}),
+                ex=600,
+            )
+
+            # 1. Default strict mode fails closed on all 3 conflicts.
+            with pytest.raises(mig.MigrationConflictError) as exc_info:
+                await mig.migrate_redis_to_postgres(r, conn, dry_run=False, delete_migrated=True)
+            assert len(exc_info.value.conflicts) == 3
+            assert "--prefer-redis --delete-migrated" in str(exc_info.value)
+
+            # 2. Explicit prefer_redis=True overwrites all 3 conflicting shadow rows cleanly!
+            rep = await mig.migrate_redis_to_postgres(
+                r, conn, dry_run=False, delete_migrated=True, prefer_redis=True,
+            )
+            assert rep.conflicts == []
+            assert rep.total_overwritten_conflicts == 3
+            assert rep.families["session_bindings"].overwritten_conflicts == 1
+            assert rep.families["session_bindings"].skipped_existing == 1
+            assert rep.families["onboard_pins"].overwritten_conflicts == 1
+            assert rep.families["identity_anchors"].overwritten_conflicts == 1
+            assert rep.overwritten_pg_keys == {
+                "session_bindings": [sk_c],
+                "onboard_pins": [fp_c],
+                "identity_anchors": [fp_c],
+            }
+
+            sb_row = await conn.fetchrow(
+                "SELECT agent_uuid, agent_label FROM core.session_bindings WHERE session_key = $1",
+                sk_c,
+            )
+            assert sb_row["agent_uuid"] == u_redis
+            assert sb_row["agent_label"] == "RedisWins"
+            pin_row = await conn.fetchrow(
+                "SELECT agent_uuid, client_session_id FROM core.onboard_pins WHERE fingerprint = $1",
+                fp_c,
+            )
+            assert pin_row["agent_uuid"] == u_redis
+            assert pin_row["client_session_id"] == sk_c
+            anc_row = await conn.fetchrow(
+                "SELECT agent_uuid, session_key FROM core.identity_anchors WHERE fingerprint = $1",
+                fp_c,
+            )
+            assert anc_row["agent_uuid"] == u_redis
+            assert anc_row["session_key"] == sk_c
+
+            # All 4 Redis keys pruned cleanly!
+            assert await r.exists(f"session:{sk_c}") == 0
+            assert await r.exists(f"session:{sk_m}") == 0
+            assert await r.exists(f"recent_onboard:{fp_c}") == 0
+            assert await r.exists(f"identity_anchor:{fp_c}") == 0
+            await r.aclose()
+        finally:
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])", [sk_c, sk_m])
+            await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = $1", fp_c)
+            await conn.execute("DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp_c)

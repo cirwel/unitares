@@ -42,8 +42,19 @@ def durable_checkpoint_backend(_isolate_db_backend):
         expires_at=None,
         mint_guard=False,
         agent_label=None,
-        if_bound_before_age_seconds=None,
+        expected_agent_uuid=None,
+        expected_bound_at=None,
     ):
+        if (expected_agent_uuid is None) != (expected_bound_at is None):
+            raise ValueError(
+                "expected_agent_uuid and expected_bound_at must both be set"
+            )
+        parsed_expected_bound_at = expected_bound_at
+        if isinstance(parsed_expected_bound_at, str):
+            dt = datetime.fromisoformat(parsed_expected_bound_at.replace("Z", "+00:00"))
+            parsed_expected_bound_at = (
+                dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+            )
         now = datetime.now(timezone.utc)
         existing = session_bindings.get(session_key)
         if existing is not None:
@@ -51,11 +62,12 @@ def durable_checkpoint_backend(_isolate_db_backend):
             if mint_guard and live and existing["agent_uuid"] != agent_uuid:
                 return "blocked"
             if (
-                if_bound_before_age_seconds is not None
+                expected_agent_uuid is not None
                 and live
-                and existing.get("bound_at") is not None
-                and existing["bound_at"]
-                >= (now - timedelta(seconds=max(0.0, float(if_bound_before_age_seconds))))
+                and (
+                    existing["agent_uuid"] != expected_agent_uuid
+                    or existing.get("bound_at") != parsed_expected_bound_at
+                )
             ):
                 return "blocked" if mint_guard else None
             same_live = live and existing["agent_uuid"] == agent_uuid
@@ -79,6 +91,13 @@ def durable_checkpoint_backend(_isolate_db_backend):
                     agent_label if agent_label is not None else existing["agent_label"]
                 ) if same_live else agent_label,
             }
+            try:
+                from src.cache.session_cache import record_observed_pg_binding
+                record_observed_pg_binding(
+                    session_key, agent_uuid, session_bindings[session_key]["bound_at"],
+                )
+            except Exception:
+                pass
             return "updated"
         session_bindings[session_key] = {
             "session_key": session_key,
@@ -94,6 +113,13 @@ def durable_checkpoint_backend(_isolate_db_backend):
             "expires_at": expires_at,
             "agent_label": agent_label,
         }
+        try:
+            from src.cache.session_cache import record_observed_pg_binding
+            record_observed_pg_binding(
+                session_key, agent_uuid, session_bindings[session_key]["bound_at"],
+            )
+        except Exception:
+            pass
         return "inserted"
 
     async def get_session_binding(session_key):
@@ -103,7 +129,14 @@ def durable_checkpoint_backend(_isolate_db_backend):
         return dict(row)
 
     async def delete_session_binding(session_key):
-        return session_bindings.pop(session_key, None) is not None
+        removed = session_bindings.pop(session_key, None) is not None
+        if removed:
+            try:
+                from src.cache.session_cache import clear_observed_pg_binding
+                clear_observed_pg_binding(session_key)
+            except Exception:
+                pass
+        return removed
 
     async def get_session_bindings_by_agent(agent_uuid):
         now = datetime.now(timezone.utc)

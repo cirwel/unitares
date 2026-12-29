@@ -315,11 +315,14 @@ async def _cache_session(
 
     # When a primary PG binding write fails or times out (non-blocked), record
     # the binding in SessionCache's in-memory fallback (never OAuth).
-    # - For non-mint_guard rebinds (pg_write_failed=True), the next read in THIS
-    #   process compares PG's bound_at against fallback.written_at: if PG still
-    #   holds an older owner, it heals PG with upsert_session_binding(mint_guard=False)
-    #   (or honors the fresher fallback owner if PG is still failing); if another
-    #   writer updated PG more recently, PG wins and clears the fallback entry.
+    # - For non-mint_guard rebinds (pg_write_failed=True), bind_in_memory_fallback
+    #   captures the last observed PG row coordinates (prior_pg_agent_uuid,
+    #   prior_pg_bound_at). The next read in THIS process reconciles via
+    #   zero-clock exact-row CAS: if PG still holds that exact prior row, it
+    #   heals PG with upsert_session_binding(mint_guard=False, expected_agent_uuid=...,
+    #   expected_bound_at=...); if another writer changed the row, PG wins and
+    #   clears the fallback; if prior PG coordinates were unknown (cold process),
+    #   reconciliation fails closed rather than overwriting PG or resuming stale state.
     #   Cross-process limit: other server processes still read PG's last
     #   committed row until this process heals PG or the client rebinds there.
     # - For mint_guard=True writes when Redis is disabled, record fallback with

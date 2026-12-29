@@ -3469,6 +3469,7 @@ fi
     assert out.returncode == 0, out.stderr
     assert "MIG_FAILED=1 ROLLBACK_BLOCKED=0" in out.stdout
     assert "REFUSING to restart application services on v5.3.0 with optional Redis detached" in out.stderr
+    assert "--prefer-redis --delete-migrated" in out.stderr
     assert "docker compose --profile redis up -d" in out.stderr
     calls = log.read_text(encoding="utf-8")
     assert "stop governance-mcp lease-plane" in calls

@@ -376,6 +376,39 @@ class TestCacheCoherency:
             assert "sess-exp" not in _fallback_cache, "Stale fallback entry not evicted"
 
     @pytest.mark.asyncio
+    async def test_redis_miss_preserves_pg_write_failed_fallback(self, cache, fake_redis):
+        """Round-28 Claude [P3]: on a Redis key miss (or stale Redis owner),
+        SessionCache.get() must NOT evict an armed pg_write_failed=True fallback
+        entry — it must behave identically whether optional Redis is enabled or off."""
+        from src.cache.session_cache import bind_in_memory_fallback
+
+        bind_in_memory_fallback(
+            "sess-pg-fail",
+            "agent-rebound-b",
+            pg_write_failed=True,
+            prior_pg_agent_uuid="agent-old-a",
+            prior_pg_bound_at="2026-04-07T00:00:00+00:00",
+        )
+        with patch("src.cache.session_cache.get_redis", return_value=fake_redis):
+            # Redis has no key for sess-pg-fail (miss): fallback must stay armed and be returned!
+            result = await cache.get("sess-pg-fail")
+            assert result is not None
+            assert result["agent_id"] == "agent-rebound-b"
+            assert _fallback_cache["sess-pg-fail"]["pg_write_failed"] is True
+            assert _fallback_cache["sess-pg-fail"]["prior_pg_agent_uuid"] == "agent-old-a"
+
+            # Even if Redis holds stale old owner A while PG is unreachable,
+            # armed pg_write_failed=True for B must not be clobbered!
+            await fake_redis.set(
+                f"{SESSION_PREFIX}sess-pg-fail",
+                json.dumps({"agent_id": "agent-old-a", "bound_at": "2026-04-07T00:00:00+00:00"}),
+            )
+            result_stale = await cache.get("sess-pg-fail")
+            assert result_stale is not None
+            assert result_stale["agent_id"] == "agent-rebound-b"
+            assert _fallback_cache["sess-pg-fail"]["pg_write_failed"] is True
+
+    @pytest.mark.asyncio
     async def test_redis_update_syncs_to_fallback(self, cache, fake_redis):
         """When Redis has newer data, fallback should be updated on read."""
         with patch("src.cache.session_cache.get_redis", return_value=fake_redis):
