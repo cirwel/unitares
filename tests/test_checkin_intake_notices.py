@@ -312,7 +312,7 @@ def test_the_rest_route_reports_a_check_in(sent, monkeypatch):
     monkeypatch.setattr(tools, "_execute_http_tool_in_context", in_context)
     monkeypatch.setattr(tools.access, "_check_http_auth", lambda *a, **k: True)
 
-    async def session(*_args):
+    async def session(*_args, **_kwargs):
         return None
 
     monkeypatch.setattr(tools, "_inject_http_client_session", session)
