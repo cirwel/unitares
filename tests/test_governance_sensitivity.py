@@ -353,6 +353,144 @@ def test_check_rejects_container_provenance_and_trystar_handler_chains(tmp_path:
         assert "not operatively defined in src/carrier_and_trystar.py" in res.stderr
 
 
+def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_calls(tmp_path: Path) -> None:
+    """Rejects post-class member overwrites/deletes, caught exception bindings, and indirect call/decorator shims."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "owner.py").write_text(
+        "FLOOR = 0.65\n"
+        "def get_floor() -> float:\n"
+        "    return FLOOR\n"
+        "def dec(x):\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    (src_dir / "class_and_exc_shim.py").write_text(
+        "import os\n"
+        "import src.owner as _mod\n"
+        "from src.owner import FLOOR as _F, get_floor\n"
+        "\n"
+        "# 1. Post-definition class-member overwrites, aliases, setattr, del, and helper clobbers.\n"
+        "class Holder:\n"
+        "    FLOOR_DIRECT = 0.65\n"
+        "    FLOOR_CLEAN = 0.65\n"
+        "Holder.FLOOR_DIRECT = _F\n"
+        "\n"
+        "class HolderAlias:\n"
+        "    FLOOR_ALIAS = 0.65\n"
+        "_Alias = HolderAlias\n"
+        "setattr(_Alias, 'FLOOR_ALIAS', _F)\n"
+        "\n"
+        "class HolderDyn:\n"
+        "    FLOOR_DYN = 0.65\n"
+        "_dyn_attr = 'FLOOR_DYN'\n"
+        "setattr(HolderDyn, _dyn_attr, _F)\n"
+        "\n"
+        "class HolderDel:\n"
+        "    FLOOR_DEL = 0.65\n"
+        "del HolderDel.FLOOR_DEL\n"
+        "\n"
+        "class HolderFn:\n"
+        "    FLOOR_FN_MUT = 0.65\n"
+        "def _clobber_cls() -> None:\n"
+        "    HolderFn.FLOOR_FN_MUT = _F\n"
+        "\n"
+        "if os.getenv('COND'):\n"
+        "    class HolderBranch:\n"
+        "        FLOOR_BRANCH = _F\n"
+        "else:\n"
+        "    class HolderBranch:\n"
+        "        FLOOR_BRANCH = 0.65\n"
+        "\n"
+        "class HolderItems:\n"
+        "    CLS_ITEMS: list[float] = []\n"
+        "HolderItems.CLS_ITEMS.append(_F)\n"
+        "\n"
+        "# 2. Caught exception / ExceptionGroup bindings carry raised payloads.\n"
+        "try:\n"
+        "    raise BaseException(_F)\n"
+        "except BaseException as error:\n"
+        "    EXC_BOUND = error\n"
+        "\n"
+        "try:\n"
+        "    raise ExceptionGroup('eg', [ValueError(_F)])\n"
+        "except* ValueError as eg:\n"
+        "    EXCG_BOUND = eg\n"
+        "\n"
+        "# 3. Zero-arg imported calls, reflective helpers, wrapped containers, decorators, metaclasses, stubs, nonlocals.\n"
+        "DIRECT_IMPORT_CALL = get_floor()\n"
+        "MODULE_CALL = _mod.get_floor()\n"
+        "def _globals_sneak() -> float:\n"
+        "    return globals()['_F']\n"
+        "GLOBALS_HELPER = _globals_sneak()\n"
+        "WRAPPED_CONTAINER = [_F]\n"
+        "MUTATED_SET: set[float] = set()\n"
+        "MUTATED_SET.add(_F)\n"
+        "LITERAL_MUTATED_SET: set[float] = {1.0}\n"
+        "LITERAL_MUTATED_SET.add(_F)\n"
+        "ALIASED_MUTATED_SET: set[float] = {1.0}\n"
+        "_alias_set = ALIASED_MUTATED_SET\n"
+        "_alias_set.add(_F)\n"
+        "\n"
+        "@_mod.dec\n"
+        "class DecoratedCls:\n"
+        "    DEC_CLS_MEMBER = 0.65\n"
+        "\n"
+        "class _Meta(type):\n"
+        "    pass\n"
+        "class MetaCls(metaclass=_Meta):\n"
+        "    META_MEMBER = 0.65\n"
+        "\n"
+        "def _hollow_stub(*args, **kwargs):\n"
+        "    return get_floor(*args, **kwargs)\n"
+        "\n"
+        "NONLOCAL_GLOBAL = 0.65\n"
+        "def _outer_nl() -> None:\n"
+        "    x = 1.0\n"
+        "    def _inner_nl() -> None:\n"
+        "        nonlocal x\n"
+        "        x = _F\n"
+        "    _inner_nl()\n"
+        "    global NONLOCAL_GLOBAL\n"
+        "    NONLOCAL_GLOBAL = x\n",
+        encoding="utf-8",
+    )
+
+    for sym in (
+        "FLOOR_DIRECT",
+        "FLOOR_ALIAS",
+        "FLOOR_DYN",
+        "FLOOR_DEL",
+        "FLOOR_FN_MUT",
+        "FLOOR_BRANCH",
+        "CLS_ITEMS",
+        "EXC_BOUND",
+        "EXCG_BOUND",
+        "DIRECT_IMPORT_CALL",
+        "MODULE_CALL",
+        "GLOBALS_HELPER",
+        "WRAPPED_CONTAINER",
+        "MUTATED_SET",
+        "LITERAL_MUTATED_SET",
+        "ALIASED_MUTATED_SET",
+        "DEC_CLS_MEMBER",
+        "META_MEMBER",
+        "_hollow_stub",
+        "NONLOCAL_GLOBAL",
+    ):
+        manifest = tmp_path / f"manifest_{sym}.tsv"
+        manifest.write_text(f"src/class_and_exc_shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
+        res = _run_checker("--check", root=tmp_path, manifest=manifest)
+        assert res.returncode == 1, f"expected {sym} in class_and_exc_shim.py to be rejected"
+        assert "not operatively defined in src/class_and_exc_shim.py" in res.stderr
+
+    # Untainted sibling member on Holder remains operatively defined.
+    manifest_clean = tmp_path / "manifest_clean.tsv"
+    manifest_clean.write_text("src/class_and_exc_shim.py\tFLOOR_CLEAN\tclean sibling member\n", encoding="utf-8")
+    res_clean = _run_checker("--check", root=tmp_path, manifest=manifest_clean)
+    assert res_clean.returncode == 0, res_clean.stderr
+
+
 def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
