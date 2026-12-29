@@ -860,8 +860,9 @@ def test_help_lists_the_commands_a_user_can_type(capsys):
 
     assert exit_info.value.code == 0
     text = capsys.readouterr().out
-    assert "{status,stop}" in text
+    assert "{status,stop,connect}" in text
     assert "stop the server and keep your data" in " ".join(text.split())
+    assert "detect installed agents" in " ".join(text.split())
     assert "serve" not in text.replace(",", " ").replace("{", " ").replace("}", " ").split()
 
 
@@ -972,11 +973,21 @@ def _fake_tools(tmp_path, monkeypatch, listings: dict[str, str]) -> Path:
     for program, listing in listings.items():
         (tmp_path / f"{program}.list").write_text(listing)
         script = bin_dir / program
-        script.write_text(
-            "#!/bin/sh\n"
-            f'echo "{program} $*" >> "{calls}"\n'
-            f'if [ "$2" = list ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
-        )
+        if program == "opencode":
+            script.write_text(
+                "#!/bin/sh\n"
+                f'echo "{program} $*" >> "{calls}"\n'
+                f'if [ "$2" = config ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
+                f'if [ "$2" = add ]; then\n'
+                f'  printf \'%s\\n\' \'[{{"type":"document","info":{{"mcp":{{"servers":{{"unitares":{{"type":"local","command":["uvx","unitares"]}}}}}}}}}}]\' > "{tmp_path / (program + ".list")}"\n'
+                'fi\n'
+            )
+        else:
+            script.write_text(
+                "#!/bin/sh\n"
+                f'echo "{program} $*" >> "{calls}"\n'
+                f'if [ "$2" = list ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
+            )
         script.chmod(0o755)
     uvx = bin_dir / "uvx"
     uvx.write_text("#!/bin/sh\nexit 0\n")
@@ -1362,3 +1373,194 @@ def test_an_entry_that_was_there_before_is_not_called_checked(tmp_path, monkeypa
     assert "to see why: claude mcp get unitares" in out
     assert "Checked: `uvx unitares` reaches this server, as an agent starts it." in out
     assert "Entries already in Claude Code and Codex were not checked here;" in out
+
+
+def test_opencode_is_detected_and_added_on_first_terminal_start(tmp_path, monkeypatch, capsys):
+    # OpenCode v2 debug config with no unitares server yet
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {"mcp": {"servers": {"browse": {"type": "local"}}}}},
+        ]),
+    })
+    monkeypatch.setenv("UNITARES_LOCAL_PORT", "18767")
+    asked = _answers(monkeypatch, True)
+
+    local_install._welcome(_home(tmp_path), 18767)
+
+    uvx = str(tmp_path / "bin" / "uvx")
+    assert asked == ["Set up OpenCode now?"]
+    assert _calls(calls)[0] == "opencode debug config --standalone"
+    assert _added(calls) == [
+        f"opencode mcp add --global --env UNITARES_LOCAL_PORT=18767 unitares -- {uvx} unitares",
+    ]
+    out = capsys.readouterr().out
+    assert "OpenCode  not set up" in out
+    assert "remove unitares from your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out
+    assert "OpenCode: set up." in out
+
+
+def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_path, monkeypatch, capsys):
+    # v2 shape with unitares connected -> left alone
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/"}}},
+            }},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(tmp_path), 8767)
+    assert not _added(calls)
+    assert "OpenCode  set up\n" in capsys.readouterr().out
+
+    # v2 shape with disabled=true reports turned off with hint.
+    v2_off = tmp_path / "v2_off"
+    v2_off.mkdir()
+    calls_v2_off = _fake_tools(v2_off, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/", "disabled": True}}},
+            }},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(v2_off), 8767)
+    assert not _added(calls_v2_off)
+    out_v2_off = capsys.readouterr().out
+    assert "OpenCode  set up, but turned off in its settings" in out_v2_off
+    assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out_v2_off
+
+    # v2 higher-priority document supplying a complete server object without disabled
+    # replaces the earlier disabled entry and reports set up.
+    v2_override = tmp_path / "v2_override"
+    v2_override.mkdir()
+    calls_v2_override = _fake_tools(v2_override, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/", "disabled": True}}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/"}}},
+            }},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(v2_override), 8767)
+    assert not _added(calls_v2_override)
+    assert "OpenCode  set up\n" in capsys.readouterr().out
+
+    # v1 fallback: deep-merge preserves enabled=false across docs in either order
+    # (flag after definition, or flag before definition, or definition without flag).
+    for sub, docs in (
+        ("v1_flag_after", [
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"unitares": {"enabled": False}},
+            }},
+        ]),
+        ("v1_flag_before", [
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"enabled": False}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+            }},
+        ]),
+        ("v1_redefined_without_flag", [
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "enabled": False}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+            }},
+        ]),
+    ):
+        v1_dir = tmp_path / sub
+        v1_dir.mkdir()
+        calls2 = _fake_tools(v1_dir, monkeypatch, {"opencode": json.dumps(docs)})
+        _never_asked(monkeypatch)
+        local_install._welcome(_home(v1_dir), 8767)
+        assert not _added(calls2)
+        out2 = capsys.readouterr().out
+        assert "OpenCode  set up, but turned off in its settings" in out2
+        assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out2
+
+    # Non-server dict under `unitares` (no type/command/url) is ignored -> not set up.
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir()
+    _fake_tools(meta_dir, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"timeout": 30}},
+            }},
+        ]),
+    })
+    _answers(monkeypatch, False)
+    local_install._welcome(_home(meta_dir), 8767)
+    assert "OpenCode  not set up" in capsys.readouterr().out
+
+    # Interactive/no-op opencode `add` that exits 0 without writing config is caught
+    # without repeating the failing command.
+    noop_dir = tmp_path / "noop"
+    noop_dir.mkdir()
+    noop_calls = _fake_tools(noop_dir, monkeypatch, {"opencode": json.dumps([])})
+    (noop_dir / "bin" / "opencode").write_text(
+        f'#!/bin/sh\necho "opencode $*" >> "{noop_calls}"\n'
+        'if [ "$2" = config ]; then echo "[]"; fi\nexit 0\n'
+    )
+    (noop_dir / "bin" / "opencode").chmod(0o755)
+    _answers(monkeypatch, True)
+    local_install._welcome(_home(noop_dir), 8767)
+    noop_out = capsys.readouterr().out
+    assert "OpenCode: not set up (entry did not appear in opencode config; add unitares in opencode.json)." in noop_out
+    assert "By hand:" not in noop_out
+
+
+def test_connect_subcommand_offers_newly_installed_agent_after_welcome(tmp_path, monkeypatch, capsys):
+    home = _home(tmp_path)
+    (home / "welcomed").write_text("already welcomed\n")
+    calls = _fake_tools(tmp_path, monkeypatch, {
+        "codex": json.dumps([{"name": "unitares"}]),
+        "opencode": json.dumps([]),
+    })
+    asked = _answers(monkeypatch, True)
+    monkeypatch.setattr(local_install, "server_home", lambda: home)
+    monkeypatch.setattr(local_install, "ensure_running", lambda announce=False: 7)
+    monkeypatch.setattr(local_install, "_show_status", lambda h: 0)
+    monkeypatch.setattr(local_install.sys.stdin, "isatty", lambda: True)
+
+    assert local_install.cli_main(["connect"]) == 0
+
+    uvx = str(tmp_path / "bin" / "uvx")
+    assert asked == ["Set up OpenCode now?"]
+    assert _added(calls) == [f"opencode mcp add --global unitares -- {uvx} unitares"]
+    out = capsys.readouterr().out
+    assert "Codex     set up" in out and "OpenCode  not set up" in out
+    assert "Checked: `uvx unitares` reaches this server, as an agent starts it." in out
+    assert "Try it:" not in out  # Not repeated after first welcome.
+
+
+def test_connect_non_tty_and_unhealthy_status_never_consume_first_welcome(tmp_path, monkeypatch, capsys):
+    home = _home(tmp_path)
+    calls = _fake_tools(tmp_path, monkeypatch, {"opencode": json.dumps([])})
+    _never_asked(monkeypatch)
+    monkeypatch.setattr(local_install, "server_home", lambda: home)
+    monkeypatch.setattr(local_install, "ensure_running", lambda announce=False: 7)
+    monkeypatch.setattr(local_install.sys.stdin, "isatty", lambda: False)
+
+    # Unhealthy server: _welcome is skipped entirely.
+    monkeypatch.setattr(local_install, "_show_status", lambda h: 1)
+    assert local_install.cli_main(["connect"]) == 1
+    assert not _calls(calls)
+    assert not (home / "welcomed").exists()
+
+    # Non-TTY connect prints by-hand commands, never prompts, and leaves `welcomed` unwritten.
+    monkeypatch.setattr(local_install, "_show_status", lambda h: 0)
+    assert local_install.cli_main(["connect"]) == 0
+    assert not _added(calls)
+    assert not (home / "welcomed").exists()
+    out = capsys.readouterr().out
+    assert "To set up by hand:" in out
+    assert "opencode mcp add --global unitares --" in out
