@@ -489,12 +489,22 @@ _CORRECTION_TRIAGE_VERBS = (
     r"investigat(?:e|ed|ing)|debug(?:ged|ging)?)"
 )
 _TRIAGE_START_RE = re.compile(rf"^{_CORRECTION_TRIAGE_VERBS}\b", re.IGNORECASE)
+_LOCATION_FAILURE_PHRASE = (
+    rf"(?:(?<!\bfor\s)(?<!\bof\s)(?<!\babout\s)(?<!\bthat\s)(?<!\bwhich\s)"
+    rf"\b(?:{_FINITE_FAILURE_VERBS}"
+    rf"|(?:(?:{_COPULA_WORDS}|still|remain(?:s|ed)?)\s+)?{_PREDICATE_FAILURE_ADJS})"
+    rf"\s+(?:in|on|under|during)\s+(?:the\s+)?(?:{_CORRECTION_SUBJECT_WORDS}|github\s+actions)\b)"
+)
 _NEGATED_PASS_RETRACTION = (
     rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;!\n.]{{0,25}}?"
     r"(?:\b(?:did|do|does|has|have|had|could|would|will|can)\s+not|\bcannot"
     r"|(?:\bdid|\bdo|\bdoes|\bhas|\bhave|\bhad|\bcould|\bwould|\bwo|\bca)n['\u2019]t"
     r"|\bnever)\s+(?:yet\s+)?(?:pass(?:ed)?|succeed(?:ed)?|turn(?:ed)?\s+green)"
     rf"{_INTRANSITIVE_FAILURE_TAIL}"
+    r"|(?:\b(?:did|do|does|has|have|had|could|would|will|can)\s+not|\bcannot"
+    r"|(?:\bdid|\bdo|\bdoes|\bhas|\bhave|\bhad|\bcould|\bwould|\bwo|\bca)n['\u2019]t"
+    r"|\bnever)\s+(?:yet\s+)?(?:pass(?:ed)?|succeed(?:ed)?|turn(?:ed)?\s+green)"
+    rf"\s+(?:in|on|under|during)\s+(?:the\s+)?(?:{_CORRECTION_SUBJECT_WORDS}|github\s+actions)\b"
     rf"|\bnone\s+of\s+(?:the\s+)?{_CORRECTION_SUBJECT_WORDS}\s+(?:pass(?:ed)?|succeed(?:ed)?)"
     rf"{_INTRANSITIVE_FAILURE_TAIL})"
 )
@@ -539,6 +549,7 @@ DEFAULT_CORRECTION_PATTERN = re.compile(
     rf"|{_CORRECTION_SUBJECT_WORDS}\s+{_CORRECTION_FAILURE_NOUNS}"
     rf"|{_CORRECTION_FAILURE_NOUNS}\s+(?:in|on|under|from|during)\s+(?:the\s+)?{_CORRECTION_SUBJECT_WORDS}"
     rf")\b"
+    rf"|{_LOCATION_FAILURE_PHRASE}"
     rf"|{_NONZERO_FAILURE_COUNT_RE}"
     rf"|{_EXPLICIT_RETRACTION_PATTERN.pattern})",
     re.IGNORECASE,
@@ -604,6 +615,7 @@ _ACTIVE_FAILURE_RE = re.compile(
     rf"(?:\b{_CORRECTION_SUBJECT_WORDS}\b[^,;.\n]{{0,35}}?(?<!\bfor\s)(?<!\bof\s)(?<!\babout\s)\b{_FINITE_FAILURE_VERBS}{_INTRANSITIVE_FAILURE_TAIL}"
     rf"|\b{_CORRECTION_SUBJECT_WORDS}\b(?:\s+{_CLAIM_ADVERBS}|[^,;.\n]{{0,35}}?\b{_COPULA_WORDS}(?:\s+{_CLAIM_ADVERBS})?)?\s+{_PREDICATE_FAILURE_ADJS}{_INTRANSITIVE_FAILURE_TAIL}"
     rf"|\b{_CORRECTION_STATE_BEFORE}\s+(?:unit\s+|integration\s+|smoke\s+|ci\s+|e2e\s+)?{_CORRECTION_SUBJECT_WORDS}\b"
+    rf"|{_LOCATION_FAILURE_PHRASE}"
     rf"|{_NONZERO_FAILURE_COUNT_RE})",
     re.IGNORECASE,
 )
@@ -2496,8 +2508,30 @@ def claim_checked_events(
                             break
                         if later_start is None or obs_dt < later_start:
                             later_start = obs_dt
-                    if later_start is None or later_start > step_ts:
+                    if later_start is not None and later_start > step_ts:
                         continue
+                    if later_start is None:
+                        later_slot = _closure_slot(
+                            later_ci, run_events_by_id, run_workflow_ids_by_id
+                        )
+                        done_same = state_by_slot.get(later_slot)
+                        done_same_id = (
+                            int(done_same.get("run_id") or done_same.get("check_run_id") or 0)
+                            if done_same is not None
+                            else 0
+                        )
+                        done_same_att = (
+                            int(done_same.get("attempt") or 1) if done_same is not None else 0
+                        )
+                        if (
+                            later_src == "actions"
+                            and later_id > 0
+                            and done_same is not None
+                            and later_id == done_same_id
+                            and later_att > done_same_att
+                            and done_same["_ts"] == step_ts
+                        ):
+                            continue
                     blocked_by_in_flight = True
                     break
                 if blocked_by_in_flight:

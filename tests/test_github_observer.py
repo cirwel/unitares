@@ -7933,3 +7933,76 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
     )
     store_q.close()
     assert not [e for e in posted_q2 if e["type"] == "github.claim_checked"]
+
+    # 4. Codex P1: missing start timestamp on a later external check in the same
+    # slot (fail 00:10, pass 00:20, fail 00:25 with no started_at/created_at) must
+    # block premature ci_passed closure at 00:20.
+    ext_slot_checks = [
+        {
+            "id": 201,
+            "name": "ExtGate",
+            "app": {"slug": "external-ci"},
+            "head_sha": head_a,
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-11-14T00:01:00Z",
+            "completed_at": "2026-11-14T00:10:00Z",
+        },
+        {
+            "id": 202,
+            "name": "ExtGate",
+            "app": {"slug": "external-ci"},
+            "head_sha": head_a,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-11-14T00:12:00Z",
+            "completed_at": "2026-11-14T00:20:00Z",
+        },
+        {
+            "id": 203,
+            "name": "ExtGate",
+            "app": {"slug": "external-ci"},
+            "head_sha": head_a,
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": None,
+            "completed_at": "2026-11-14T00:25:00Z",
+        },
+    ]
+    ci_ext_missing_start = ev.ci_events(
+        REPO, pr_a, [], ext_slot_checks, AGENT, pr_commit_shas=[head_a]
+    )
+    evs_missing_start, _ = ev.claim_checked_events(
+        REPO,
+        pr_a,
+        ci_ext_missing_start,
+        [_checkin(1290, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+        slot_started_by_head=ev.slot_start_times_by_head(
+            pr_a, [], ext_slot_checks, pr_commit_shas=[head_a]
+        ),
+        execution_started_at=ev.execution_start_times(
+            pr_a, [], ext_slot_checks, pr_commit_shas=[head_a]
+        ),
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_missing_start] == [
+        (1290, "open", None),
+    ]
+
+    # 5. Codex P2: qualified contrastive failure reports where the shared subject
+    # precedes "but" ("Tests pass locally but fail in CI.") must be corrections,
+    # never success claims.
+    for qual_fail in (
+        "Tests pass locally but fail in CI.",
+        "Tests pass locally, but failed in CI.",
+        "Tests pass locally but are failing on CI.",
+        "All checks passed locally, however broke in CI.",
+        "Build succeeded locally but timed out on GitHub Actions.",
+        "Tests pass locally but didn't pass in CI.",
+        "Tests pass locally but still red in CI.",
+    ):
+        assert ev.is_success_claim(qual_fail) is False
+        assert ev.is_claim_correction(qual_fail) is True
+    assert ev.is_success_claim("Added a helper for cases that fail in CI. All tests pass.") is True
