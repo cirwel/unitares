@@ -1301,9 +1301,9 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
             r"|\b[Oo]ptional:?\s+(?:Apache\s+)?AGE\b"
             r"|\bAGE\s*\(optional\)"
         ),
-        "corrected: the AGE extension is required (lineage and graph reads run "
-        "Cypher via graph_query); only the knowledge-graph *store* is opt-in "
-        "via UNITARES_KNOWLEDGE_BACKEND=age",
+        "corrected: REQUIRED_EXTENSIONS in src/db/postgres_backend.py still "
+        "requires `age` and startup runs `LOAD 'age'` (used by the opt-in "
+        "UNITARES_KNOWLEDGE_BACKEND=age backend until PR #3759 retires AGE)",
     ),
     (
         re.compile(r"schema auto.?creates|schema is auto.?created", re.IGNORECASE),
