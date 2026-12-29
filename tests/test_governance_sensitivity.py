@@ -277,6 +277,34 @@ def test_check_rejects_container_provenance_and_trystar_handler_chains(tmp_path:
         "    closure_box.append(_F)\n"
         "_fill_closure_box()\n"
         "CLOSURE_MUTATED = closure_box[0]\n"
+        "def _identity(x: float) -> float:\n"
+        "    return x\n"
+        "FORWARDED_ARG = _identity(_F)\n"
+        "shared_a: list[float] = []\n"
+        "shared_b = shared_a\n"
+        "shared_b.append(_F)\n"
+        "ALIASED_CONTAINER_ITEM = shared_a[0]\n"
+        "inner_list: list[float] = []\n"
+        "outer_holder: list[list[float]] = []\n"
+        "outer_alias = outer_holder\n"
+        "outer_alias.append(inner_list)\n"
+        "outer_holder[0].append(_F)\n"
+        "LINKED_CONTAINER_ITEM = inner_list[0]\n"
+        "def _stash(x: float | None = None, buf: list[float] = []) -> float:\n"
+        "    if x is not None:\n"
+        "        buf.append(x)\n"
+        "    return buf[0]\n"
+        "_stash(_F)\n"
+        "MUTABLE_DEFAULT_STASH = _stash()\n"
+        "unbound_a: list[float] = []\n"
+        "unbound_b = unbound_a\n"
+        "list.append(unbound_b, _F)\n"
+        "UNBOUND_APPEND_ITEM = unbound_a[0]\n"
+        "cls_shared: list[float] = []\n"
+        "class _SharedCarrier:\n"
+        "    items = cls_shared\n"
+        "_SharedCarrier.items.append(_F)\n"
+        "CLASS_ATTR_SHARED_ITEM = cls_shared[0]\n"
         "\n"
         "# 2. PEP 654 except* handlers execute sequentially across matching sub-exceptions.\n"
         "try:\n"
@@ -307,6 +335,12 @@ def test_check_rejects_container_provenance_and_trystar_handler_chains(tmp_path:
         "FETCHED_FROM_DICT",
         "CALLED_FROM_HELPER",
         "CLOSURE_MUTATED",
+        "FORWARDED_ARG",
+        "ALIASED_CONTAINER_ITEM",
+        "LINKED_CONTAINER_ITEM",
+        "MUTABLE_DEFAULT_STASH",
+        "UNBOUND_APPEND_ITEM",
+        "CLASS_ATTR_SHARED_ITEM",
         "EG_IMPORTED",
         "EG_CHAINED",
         "EG_RAISE_IMP",
