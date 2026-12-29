@@ -80,6 +80,9 @@ def test_check_rejects_hollow_reexport_after_modular_extraction(tmp_path: Path) 
 def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path) -> None:
     mod = tmp_path / "monitor.py"
     mod.write_text(
+        "from contextlib import nullcontext\n"
+        "with nullcontext():\n"
+        "    NULLCTX_DEFINED = 0.65\n"
         "class Monitor:\n"
         "    def __init__(self) -> None:\n"
         "        self._window_remaining: int = 0\n"
@@ -89,7 +92,7 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
     )
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
-        "monitor.py\t_window_remaining|_gate_effect\tinstance attr + async method\n",
+        "monitor.py\t_window_remaining|_gate_effect|NULLCTX_DEFINED\tinstance attr + async method + nullcontext\n",
         encoding="utf-8",
     )
     res = _run_checker("--check", root=tmp_path, manifest=manifest)
@@ -642,7 +645,14 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "class HolderPropertyAlias:\n"
         "    @property\n"
         "    def FLOOR_PROP_ALIAS(self) -> float:\n"
-        "        return _F\n",
+        "        return _F\n"
+        "\n"
+        "class HolderAliasedSelfDel:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.FLOOR_ALIASED_SELF_DEL = 0.65\n"
+        "    def drop(self) -> None:\n"
+        "        other = self\n"
+        "        del other.FLOOR_ALIASED_SELF_DEL\n",
         encoding="utf-8",
     )
     (src_dir / "exec_alias_shim.py").write_text(
@@ -716,6 +726,7 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "FLOOR_SELF_DICT_DEL",
         "FLOOR_EXT_INST_DEL",
         "FLOOR_PROP_ALIAS",
+        "FLOOR_ALIASED_SELF_DEL",
     ):
         manifest = tmp_path / f"manifest_{sym}.tsv"
         manifest.write_text(f"src/class_and_exc_shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")

@@ -80,6 +80,9 @@ _BOUND_CLS_METHOD_MARKER_ID = -9
 _UNBOUND_MUTATOR_FN_ID = -10
 _BUILTIN_LOCALS_FN_ID = -11
 _SELF_DICT_ALLOC_ID = -12
+_NONSUPPRESSING_CM_FN_ID = -13
+_CONTEXTLIB_MOD_ID = -14
+_NONSUPPRESSING_CM_OBJ_ID = -15
 _ALL_REFLECTIVE_SENTINELS = frozenset(
     {
         _BUILTIN_EXEC_EVAL_ID,
@@ -359,7 +362,10 @@ def _attr_alloc_ids(state: State, attr: str) -> frozenset[int]:
 
 
 def _taint_allocs(state: State, allocs: Iterable[int]) -> State:
-    next_tainted = _propagate_tainted_allocs(allocs, state.linked_allocs, state.tainted_allocs)
+    pos_allocs = [aid for aid in allocs if aid > 0]
+    if not pos_allocs:
+        return state
+    next_tainted = _propagate_tainted_allocs(pos_allocs, state.linked_allocs, state.tainted_allocs)
     if next_tainted == state.tainted_allocs:
         return state
     return replace(state, tainted_allocs=next_tainted)
@@ -386,8 +392,8 @@ def _wipe_member_allocs(state: State, allocs: Iterable[int]) -> State:
 
 
 def _link_allocs(state: State, parents: Iterable[int], children: Iterable[int]) -> State:
-    p_set = set(parents)
-    c_set = set(children)
+    p_set = {p for p in parents if p > 0}
+    c_set = {c for c in children if c > 0}
     if not p_set or not c_set:
         return state
     pairs = {(p, c) for p in p_set for c in c_set if p != c} | {(c, p) for p in p_set for c in c_set if p != c}
@@ -686,6 +692,13 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
             and expr.attr in _CONTAINER_MUTATOR_METHODS
         ):
             sent = sent | frozenset({_UNBOUND_MUTATOR_FN_ID})
+        if (
+            isinstance(expr.value, ast.Name)
+            and _CONTEXTLIB_MOD_ID in _var_alloc_ids(state, expr.value.id)
+            and expr.value.id not in state.tainted_containers
+            and expr.attr in {"nullcontext", "closing", "redirect_stdout", "redirect_stderr"}
+        ):
+            return frozenset({_NONSUPPRESSING_CM_FN_ID})
         if expr.attr in _CONTAINER_MUTATOR_METHODS:
             val_aids = _propagate_tainted_allocs(_expr_allocs(expr.value, state, receiver), state.linked_allocs)
             if _GLOBALS_DICT_ALLOC_ID in val_aids or _is_globals_dict_expr(expr.value):
@@ -805,6 +818,20 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
             and expr.args[0].id == receiver
         ):
             return _attr_alloc_ids(state, "__class__")
+        if (
+            isinstance(expr.func, ast.Name)
+            and expr.func.id == "open"
+            and "open" not in state.imported
+            and "open" not in state.defined
+            and "open" not in state.tainted_containers
+            and not state.wildcard_imported
+        ):
+            return frozenset({_NONSUPPRESSING_CM_OBJ_ID})
+        raw_fn_only = _expr_allocs(expr.func, state, receiver)
+        if _NONSUPPRESSING_CM_FN_ID in raw_fn_only and not (
+            isinstance(expr.func, ast.Name) and expr.func.id in state.tainted_containers
+        ):
+            return frozenset({_NONSUPPRESSING_CM_OBJ_ID})
         if isinstance(expr.func, ast.Name) and expr.func.id in {
             "frozenset",
             "int",
@@ -3089,6 +3116,11 @@ def _scan_method_self_attrs(
             if (is_classmethod and all_args and ctx.enclosing_cls_id is not None)
             else frozenset()
         )
+        | (
+            frozenset({(receiver, -ctx.enclosing_cls_id)})
+            if (receiver is not None and ctx.enclosing_cls_id is not None)
+            else frozenset()
+        )
         | frozenset(param_alloc_pairs)
     )
     extra_a_allocs = (
@@ -3228,6 +3260,93 @@ def _reapply_pins(state: State, ctx: _ScopeCtx) -> State:
     return cur
 
 
+def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
+    if any(not (isinstance(b, ast.Name) and b.id == "object") for b in stmt.bases):
+        return False
+    if stmt.keywords:
+        return False
+    has_enter = False
+    exit_fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for item in stmt.body:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if item.name == "__enter__":
+                has_enter = True
+            elif item.name == "__exit__":
+                if item.decorator_list:
+                    return False
+                exit_fns.append(item)
+        elif isinstance(item, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+            names: set[str] = set()
+            for t in targets:
+                _collect_target_var_names(t, names)
+            if "__exit__" in names or "__enter__" in names:
+                return False
+    if not has_enter or len(exit_fns) != 1:
+        return False
+    exit_fn = exit_fns[0]
+
+    def _returns_all_falsy(stmts: list[ast.stmt]) -> bool:
+        for s in stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(s, ast.Return):
+                if s.value is not None and not (
+                    isinstance(s.value, ast.Constant) and not bool(s.value.value)
+                ):
+                    return False
+            else:
+                for child in ast.iter_child_nodes(s):
+                    if isinstance(child, ast.stmt) and not _returns_all_falsy([child]):
+                        return False
+        return True
+
+    return _returns_all_falsy(exit_fn.body)
+
+
+def _infallible_const_expr(expr: ast.AST) -> bool:
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, (ast.Tuple, ast.List)):
+        return all(_infallible_const_expr(e) for e in expr.elts)
+    if isinstance(expr, ast.Set):
+        return all(
+            isinstance(e, ast.Constant) and isinstance(e.value, (int, float, str, bytes, bool, type(None)))
+            for e in expr.elts
+        )
+    if isinstance(expr, ast.Dict):
+        return all(
+            k is not None
+            and isinstance(k, ast.Constant)
+            and isinstance(k.value, (int, float, str, bytes, bool, type(None)))
+            and _infallible_const_expr(v)
+            for k, v in zip(expr.keys, expr.values)
+        )
+    return False
+
+
+def _stmt_is_infallible(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Pass):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+        return True
+    if (
+        isinstance(stmt, ast.Assign)
+        and all(isinstance(t, ast.Name) for t in stmt.targets)
+        and _infallible_const_expr(stmt.value)
+    ):
+        return True
+    if (
+        isinstance(stmt, ast.AnnAssign)
+        and isinstance(stmt.target, ast.Name)
+        and isinstance(stmt.annotation, ast.Constant)
+        and stmt.value is not None
+        and _infallible_const_expr(stmt.value)
+    ):
+        return True
+    return False
+
+
 def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
     global _CUR_SCOPE_KIND, _CUR_ENCLOSING_CLS_ID, _TREE_FN_WIPED_MODULE
     obs: list[State] = [state]
@@ -3248,7 +3367,12 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                 )
                 else frozenset()
             )
-            cur = _bind_var(cur, bound, tainted=True, allocs=self_mod_allocs)
+            ctxlib_allocs = (
+                frozenset({_CONTEXTLIB_MOD_ID})
+                if (alias.name == "contextlib")
+                else frozenset()
+            )
+            cur = _bind_var(cur, bound, tainted=True, allocs=self_mod_allocs | ctxlib_allocs)
             obs.append(cur)
         return ExecResult(normal=cur, observed=tuple(obs))
 
@@ -3283,11 +3407,28 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                     f"{stmt.module}.{alias.name}" in cur_mod_names if stmt.module else (alias.name in cur_mod_names)
                 )
                 self_sent = frozenset({_GLOBALS_DICT_ALLOC_ID}) if is_self_submod else frozenset()
+                cm_sent = (
+                    frozenset({_NONSUPPRESSING_CM_FN_ID})
+                    if (
+                        stmt.level == 0
+                        and (
+                            (
+                                stmt.module == "contextlib"
+                                and alias.name in {"nullcontext", "closing", "redirect_stdout", "redirect_stderr"}
+                            )
+                            or (
+                                stmt.module == "tempfile"
+                                and alias.name in {"TemporaryDirectory", "NamedTemporaryFile"}
+                            )
+                        )
+                    )
+                    else frozenset()
+                )
                 cur = _bind_var(
                     cur,
                     bound,
                     tainted=True,
-                    allocs=builtin_sent | self_sent,
+                    allocs=builtin_sent | self_sent | cm_sent,
                     raw_import=True,
                     import_origin=((resolved_rel, alias.name) if resolved_rel is not None else None),
                     trusted_decorator=is_trusted_dec,
@@ -3333,16 +3474,31 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
         fn_tainted = dec_tainted or _is_hollow_delegation_stub(stmt, cur, ctx) or (is_prop_dec and touches)
         method_attrs, m_tm, m_wm, m_mt, m_ti = (
             _scan_method_self_attrs(stmt, cur, ctx)
-            if (ctx.in_class and receiver is None and not fn_tainted)
+            if (ctx.in_class and receiver is None)
             else (set(), frozenset(), frozenset(), frozenset(), frozenset())
         )
+        if fn_tainted:
+            method_attrs = set()
+        is_nonsuppressing_gen_cm = (
+            not fn_tainted
+            and len(stmt.decorator_list) == 1
+            and isinstance(stmt.decorator_list[0], ast.Name)
+            and stmt.decorator_list[0].id in cur.trusted_decorators
+            and any(isinstance(sub, ast.Yield) for sub in ast.walk(stmt))
+            and not any(
+                isinstance(sub, (ast.Try, ast.With, ast.AsyncWith))
+                or (hasattr(ast, "TryStar") and isinstance(sub, ast.TryStar))
+                for sub in ast.walk(stmt)
+            )
+        )
+        cm_fn_sent = frozenset({_NONSUPPRESSING_CM_FN_ID}) if is_nonsuppressing_gen_cm else frozenset()
         fn_carrier = fn_tainted or touches
         cur = _bind_var(
             cur,
             stmt.name,
             tainted=fn_tainted,
             carrier=fn_carrier,
-            allocs=frozenset({id(stmt)}) | default_allocs,
+            allocs=frozenset({id(stmt)}) | default_allocs | cm_fn_sent,
         )
         cur = _reapply_pins(cur, ctx)
         if method_attrs or m_tm or m_wm or m_mt or m_ti:
@@ -3484,12 +3640,17 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             else frozenset()
         )
         base_allocs = frozenset().union(*(_expr_allocs(b, cur, receiver) for b in stmt.bases))
+        cls_cm_sent = (
+            frozenset({_NONSUPPRESSING_CM_FN_ID})
+            if (not cls_tainted and _class_is_nonsuppressing_cm(stmt))
+            else frozenset()
+        )
         cur = _bind_var(
             cur,
             stmt.name,
             tainted=cls_tainted,
             carrier=cls_carrier,
-            allocs=frozenset({id(stmt)}) | cls_body_allocs | base_allocs,
+            allocs=frozenset({id(stmt)}) | cls_body_allocs | base_allocs | cls_cm_sent,
         )
         cur = _reapply_pins(cur, ctx)
         had_cls_wildcard = cls_mod_wiped or any(
@@ -3820,17 +3981,23 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
 
     if isinstance(stmt, (ast.With, ast.AsyncWith)):
         pre_bind_states: list[State] = []
+        all_nonsuppressing = True
+        opt_vars_can_raise = False
         for item in stmt.items:
             cur, c_obs = _eval_expr(item.context_expr, cur, receiver, {}, {}, d_ids, lit_ids)
             obs.extend(c_obs)
+            cm_allocs = _expr_allocs(item.context_expr, cur, receiver)
+            if cm_allocs != frozenset({_NONSUPPRESSING_CM_OBJ_ID}):
+                all_nonsuppressing = False
             pre_bind_states.append(cur)
             if item.optional_vars is not None:
-                cm_allocs = _expr_allocs(item.context_expr, cur, receiver)
+                if not isinstance(item.optional_vars, ast.Name):
+                    opt_vars_can_raise = True
                 cur, b_obs = _bind_arbitrary_target(
                     item.optional_vars,
                     tainted=True,
                     carrier=True,
-                    allocs=cm_allocs,
+                    allocs=cm_allocs - frozenset({_NONSUPPRESSING_CM_OBJ_ID}),
                     state=cur,
                     receiver=receiver,
                     def_node_ids=d_ids,
@@ -3838,20 +4005,62 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                 )
                 cur = _reapply_pins(cur, ctx)
                 obs.extend(b_obs)
-        body_res = _exec_stmts(stmt.body, cur, ctx)
-        # Context managers (e.g. contextlib.suppress) may suppress exceptions raised
-        # while binding optional_vars or anywhere in stmt.body, skipping later definitions.
-        merged_with = _join(
-            pre_bind_states
-            + ([body_res.normal] if body_res.normal is not None else [])
-            + list(body_res.observed)
+        if all_nonsuppressing:
+            body_res = _exec_stmts(stmt.body, cur, ctx)
+            return ExecResult(
+                normal=body_res.normal,
+                breaks=body_res.breaks,
+                continues=body_res.continues,
+                returns=body_res.returns,
+                observed=tuple(obs) + body_res.observed,
+            )
+        # Context managers that may suppress exceptions (e.g. contextlib.suppress) can
+        # exit early at the first potentially-raising operation while keeping infallible prefix binds.
+        run_cur: State | None = cur
+        prefix_breaks: list[State] = []
+        prefix_continues: list[State] = []
+        prefix_returns: list[State] = []
+        prefix_obs: list[State] = [cur]
+        split_idx = 0
+        if not opt_vars_can_raise:
+            while split_idx < len(stmt.body) and run_cur is not None and _stmt_is_infallible(stmt.body[split_idx]):
+                s_res = _exec_stmt(stmt.body[split_idx], run_cur, ctx)
+                prefix_breaks.extend(s_res.breaks)
+                prefix_continues.extend(s_res.continues)
+                prefix_returns.extend(s_res.returns)
+                prefix_obs.extend(s_res.observed)
+                run_cur = s_res.normal
+                if run_cur is not None:
+                    prefix_obs.append(run_cur)
+                split_idx += 1
+        if split_idx >= len(stmt.body) and not opt_vars_can_raise:
+            return ExecResult(
+                normal=run_cur,
+                breaks=tuple(prefix_breaks),
+                continues=tuple(prefix_continues),
+                returns=tuple(prefix_returns),
+                observed=tuple(obs) + tuple(prefix_obs),
+            )
+        rest_res = (
+            _exec_stmts(stmt.body[split_idx:], run_cur, ctx)
+            if run_cur is not None
+            else ExecResult(normal=None)
         )
+        suppressed_candidates: list[State] = []
+        if opt_vars_can_raise:
+            suppressed_candidates.extend(pre_bind_states)
+        if run_cur is not None:
+            suppressed_candidates.append(run_cur)
+        if rest_res.normal is not None:
+            suppressed_candidates.append(rest_res.normal)
+        suppressed_candidates.extend(rest_res.observed)
+        merged_with = _join(suppressed_candidates)
         return ExecResult(
             normal=merged_with,
-            breaks=body_res.breaks,
-            continues=body_res.continues,
-            returns=body_res.returns,
-            observed=tuple(obs) + body_res.observed,
+            breaks=tuple(prefix_breaks) + rest_res.breaks,
+            continues=tuple(prefix_continues) + rest_res.continues,
+            returns=tuple(prefix_returns) + rest_res.returns,
+            observed=tuple(obs) + tuple(prefix_obs) + rest_res.observed,
         )
 
     is_trystar = hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
