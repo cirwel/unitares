@@ -74,11 +74,18 @@ HOST_COOLDOWN_PREFIX = "unitares:host_cooldown:"
 DEFAULT_OAUTH_TTL_MS = 30 * 86400 * 1000
 _REDIS_OP_TIMEOUT = 10.0
 
-# Dedicated exit code emitted ONLY when migration failed BEFORE attempting
+# Dedicated exit codes emitted ONLY when migration failed BEFORE attempting
 # PostgreSQL COMMIT and any open transaction was confirmed rolled back cleanly
-# (zero PG rows written). Any other non-zero exit (1, 4, 137/SIGKILL, etc.)
-# must be treated by callers as ambiguous/post-commit (rollback blocked).
+# (zero PG rows written):
+# - EXIT_PRE_COMMIT_ROLLBACK (3): generic pre-commit failure (connectivity, DSN,
+#   schema, or query error before commit).
+# - EXIT_CONFLICT_ROLLBACK (4): live Redis vs PostgreSQL owner disagreement or
+#   unmatched PG-only shadow conflict (safe to resolve with --prefer-redis or
+#   --prefer-postgres once the authoritative store is confirmed).
+# Any other non-zero exit (1, 2, 137/SIGKILL, etc.) must be treated by callers
+# as ambiguous/post-commit (rollback blocked).
 EXIT_PRE_COMMIT_ROLLBACK = 3
+EXIT_CONFLICT_ROLLBACK = 4
 
 
 class PreCommitMigrationError(RuntimeError):
@@ -86,10 +93,15 @@ class PreCommitMigrationError(RuntimeError):
     and any open PostgreSQL transaction was confirmed rolled back cleanly."""
 
 
-class MigrationConflictError(PreCommitMigrationError):
+class ConflictMigrationError(PreCommitMigrationError):
+    """Raised ONLY for live Redis vs PostgreSQL owner or PG-only shadow conflicts
+    rolled back before commit (EXIT_CONFLICT_ROLLBACK = 4)."""
+
+
+class MigrationConflictError(ConflictMigrationError):
     """Raised when live Redis identity/routing keys disagree on owner with
     unexpired PostgreSQL shadow rows. Always triggers clean pre-commit rollback
-    (EXIT_PRE_COMMIT_ROLLBACK = 3) so Redis keys are never silently pruned."""
+    (EXIT_CONFLICT_ROLLBACK = 4) so Redis keys are never silently pruned."""
 
     def __init__(self, conflicts: list[dict[str, Any]]):
         self.conflicts = list(conflicts)
@@ -1460,7 +1472,7 @@ async def migrate_redis_to_postgres(
     Redis session binding, onboard pin, or identity anchor disagrees on owner
     with an unexpired PostgreSQL row (or an unmatched live PostgreSQL-only
     shadow row exists), rolls back the PostgreSQL transaction cleanly without
-    pruning any Redis key and raises ``MigrationConflictError`` (exit ``3``).
+    pruning any Redis key and raises ``MigrationConflictError`` (exit ``4``).
 
     When ``prefer_redis=True`` (explicit operator resolution for pre-cutover
     ``UNITARES_SESSION_MIRROR_SHADOW=1`` divergence where Redis was
@@ -2035,6 +2047,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return asyncio.run(_run_cli(args))
+    except ConflictMigrationError as exc:
+        print(
+            f"error: Redis-to-PostgreSQL migration rolled back before commit due to conflict: {exc}",
+            file=sys.stderr,
+        )
+        return EXIT_CONFLICT_ROLLBACK
     except PreCommitMigrationError as exc:
         print(
             f"error: Redis-to-PostgreSQL migration rolled back before commit: {exc}",

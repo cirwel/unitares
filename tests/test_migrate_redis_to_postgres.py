@@ -1243,7 +1243,9 @@ def test_owner_conflict_aborts_rolls_back_pg_exits_3_and_prunes_nothing(
         "--delete-migrated",
     ])
     err = capsys.readouterr().err
-    assert rc == mig.EXIT_PRE_COMMIT_ROLLBACK
+    assert rc == mig.EXIT_CONFLICT_ROLLBACK
+    assert mig.EXIT_CONFLICT_ROLLBACK == 4
+    assert mig.EXIT_PRE_COMMIT_ROLLBACK == 3
     assert pg_conn.tx.rolled_back is True
     assert pg_conn.tx.committed is False
     assert "owner conflict" in err
@@ -1989,7 +1991,7 @@ def test_unmatched_pg_only_shadow_rows_abort_strict_and_prune_under_prefer_redis
         "--delete-migrated",
     ])
     err_strict = capsys.readouterr().err
-    assert rc_strict == mig.EXIT_PRE_COMMIT_ROLLBACK
+    assert rc_strict == mig.EXIT_CONFLICT_ROLLBACK
     assert pg_conn.tx.rolled_back is True
     assert pg_conn.tx.committed is False
     assert "pg_only_shadow" in err_strict

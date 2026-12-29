@@ -141,8 +141,9 @@ PostgreSQL shadow rows in `core.session_bindings`, `core.onboard_pins`, or
 historical `unbind`, sliding-TTL, or `mint_guard` differences — including
 unmatched PostgreSQL-only shadow rows left behind when legacy `SessionCache.unbind()`
 deleted a Redis key without deleting its shadow row). By default,
-`scripts/migration/migrate_redis_to_postgres.py` fails closed with exit code `3`
-(rolling back PostgreSQL cleanly and pruning nothing from Redis) when an
+`scripts/migration/migrate_redis_to_postgres.py` fails closed with exit code `4`
+(rolling back PostgreSQL cleanly and pruning nothing from Redis; generic
+pre-commit connectivity/schema failures exit `3`) when an
 unexpired PostgreSQL shadow row disagrees on owner with Redis **or** exists only
 in PostgreSQL without a matching live Redis key.
 
@@ -153,7 +154,7 @@ To cut over cleanly from a `SHADOW=1` deployment where Redis was authoritative:
     `unitares update` performs a one-time PG-primary reconciliation from Redis
     (without pruning or stopping Redis) and writes
     `pg-primary-reconciled-<project>.stamp` once the upgraded stack starts. If
-    stale pre-cutover `SHADOW=1` rows trigger an exit-3 conflict on that first
+    stale pre-cutover `SHADOW=1` rows trigger an exit-4 conflict on that first
     upgrade, re-run `UNITARES_PREFER_REDIS_MIGRATION=1 unitares update`.
     Subsequent updates while Redis stays attached skip reconciliation cleanly.
   - *Later detaching optional Redis after running PG-primary:*
@@ -167,7 +168,7 @@ To cut over cleanly from a `SHADOW=1` deployment where Redis was authoritative:
     `UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update` (never
     `UNITARES_PREFER_REDIS_MIGRATION=1`, which treats Redis as authoritative).
   - *Direct one-shot upgrade straight to detached Redis from pre-cutover `SHADOW=1`:*
-    if exit-3 conflict triggers, run
+    if exit-4 conflict triggers, run
     `UNITARES_PREFER_REDIS_MIGRATION=1 unitares update`. The updater stops
     writers, passes `--prefer-redis` during Phase 1 (overwriting conflicting
     shadow rows and pruning unmatched PostgreSQL-only shadow rows in

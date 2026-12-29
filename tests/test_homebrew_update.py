@@ -736,12 +736,20 @@ def test_reconcile_redis_if_needed_runs_migration_skips_reconciled_and_handles_r
     updater.reconcile_redis_if_needed({"schema_before": 91, "schema_after": 91})
     assert run_calls == []
 
-    # 3. Exit 3 conflict -> Refusal naming PREFER_REDIS and PREFER_POSTGRES + --resume!
+    # 3a. Exit 4 conflict -> Refusal naming PREFER_REDIS and PREFER_POSTGRES + --resume!
     marker_val["v"] = "absent"
-    run_rc["val"] = 3
+    run_rc["val"] = 4
     run_rc["err"] = "owner conflict"
     with pytest.raises(update.Refusal, match="UNITARES_PREFER_REDIS_MIGRATION=1"):
         updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+
+    # 3b. Exit 3 generic pre-commit error (e.g. Redis unreachable) -> Refusal WITHOUT suggesting PREFER_REDIS!
+    run_rc["val"] = 3
+    run_rc["err"] = "Redis did not become ready"
+    with pytest.raises(update.Refusal) as exc_info:
+        updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert "unitares update --resume" in str(exc_info.value)
+    assert "UNITARES_PREFER_REDIS_MIGRATION" not in str(exc_info.value)
 
     # 4. APPLY=0 rollback -> clears core.runtime_state marker!
     sql_calls = []

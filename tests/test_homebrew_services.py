@@ -698,3 +698,34 @@ def test_start_refuses_unreconciled_redis_and_allows_reconciled_or_rollback(mana
     brew.start()
     assert ('services', 'start', 'unitares') in calls
     assert psql_calls == []
+
+
+def test_configure_refuses_redis_sentinel_hosts_unless_explicitly_disabled(manager):
+    """Round-38 Codex [P1]: Homebrew.configure() must treat REDIS_SENTINEL_HOSTS
+    as configuring Redis (matching runtime is_redis_enabled()) and refuse it
+    because Homebrew service control manages a local Redis endpoint only, while
+    explicit REDIS_ENABLED=0 disables Redis cleanly."""
+    brew, _, _ = manager
+    base_no_redis = "\n".join(
+        line for line in CONFIG.splitlines() if not line.startswith("REDIS_")
+    ) + "\n"
+
+    # 1. REDIS_SENTINEL_HOSTS alone (REDIS_URL/REDIS_ENABLED unset) -> Refusal!
+    brew.config.write_text(base_no_redis + "REDIS_SENTINEL_HOSTS=sentinel1:26379\n")
+    with pytest.raises(native.Refusal, match="REDIS_SENTINEL_HOSTS"):
+        brew.configure()
+
+    # 2. REDIS_SENTINEL_HOSTS + REDIS_ENABLED=1 -> Refusal!
+    brew.config.write_text(
+        base_no_redis + "REDIS_SENTINEL_HOSTS=sentinel1:26379\nREDIS_ENABLED=1\n"
+    )
+    with pytest.raises(native.Refusal, match="REDIS_SENTINEL_HOSTS"):
+        brew.configure()
+
+    # 3. REDIS_SENTINEL_HOSTS + REDIS_ENABLED=0 -> explicitly disabled, passes cleanly!
+    brew.config.write_text(
+        base_no_redis + "REDIS_SENTINEL_HOSTS=sentinel1:26379\nREDIS_ENABLED=0\n"
+    )
+    brew.configure()
+    assert brew.redis_configured is False
+    assert brew.active_services == native.REQUIRED_SERVICES

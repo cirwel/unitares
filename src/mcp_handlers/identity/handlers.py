@@ -740,7 +740,9 @@ async def _choose_fresh_persist_session_key(session_key: str, agent_uuid: str) -
                 if rc_owner and rc_owner != agent_uuid:
                     sk_redis_conflict = True
     except Exception:
-        pass
+        # Fail closed on SessionCache.get() PG/cache error or timeout so fresh
+        # persist falls back to own_session_key instead of overwriting a live lazy owner.
+        sk_redis_conflict = True
 
     sk_pg_conflict = False
     pg_owner = None

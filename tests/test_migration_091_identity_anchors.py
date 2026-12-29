@@ -3142,3 +3142,30 @@ async def test_session_cache_get_default_raises_on_pg_error_for_declined_drop_ca
         except Exception:
             warned = True
     assert warned is True
+
+
+@pytest.mark.asyncio
+async def test_choose_fresh_persist_session_key_fails_closed_on_session_cache_error(monkeypatch):
+    """Round-38 Claude [P3] #2: when rc.get(session_key) raises (e.g. PG outage
+    or timeout in SessionCache.get()) and db.get_session(session_key) returns
+    None, _choose_fresh_persist_session_key MUST fail closed (sk_redis_conflict=True)
+    and return own_session_key instead of overwriting a potentially live lazy owner."""
+    from src.mcp_handlers.identity import handlers as id_handlers, persistence, shared
+
+    au_new = str(uuid.uuid4())
+    foreign_sk = f"mcp-lazy-holder-{uuid.uuid4().hex[:8]}"
+    own_sk = shared.make_client_session_id(au_new)
+
+    failing_cache = MagicMock()
+    failing_cache.get = AsyncMock(side_effect=RuntimeError("PostgreSQL session binding lookup failed"))
+
+    fake_db = MagicMock()
+    fake_db.get_session = AsyncMock(return_value=None)
+
+    with patch.object(persistence, "_get_redis", return_value=failing_cache), \
+         patch.object(id_handlers, "get_db", return_value=fake_db), \
+         patch.object(shared, "_session_identities", {}):
+        chosen = await id_handlers._choose_fresh_persist_session_key(foreign_sk, au_new)
+
+    assert chosen == own_sk
+    assert chosen != foreign_sk

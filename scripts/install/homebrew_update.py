@@ -1131,7 +1131,7 @@ class NativeUpdater:
                 diagnostics = (result.stderr or result.stdout).strip()
                 if diagnostics:
                     print(diagnostics, file=sys.stderr)
-                if result.returncode == 3:
+                if result.returncode == 4:
                     raise Refusal(
                         "Legacy Redis-to-PostgreSQL reconciliation rolled back before commit due to "
                         "live owner/shadow conflicts. Writers remain stopped.\n"
@@ -1139,6 +1139,13 @@ class NativeUpdater:
                         "UNITARES_PREFER_REDIS_MIGRATION=1 unitares update --resume\n"
                         "  - Already running PostgreSQL as primary: "
                         "UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update --resume"
+                    )
+                if result.returncode == 3:
+                    raise Refusal(
+                        "Legacy Redis-to-PostgreSQL reconciliation failed before commit "
+                        "(PostgreSQL rolled back cleanly). Writers remain stopped; inspect the "
+                        "diagnostics above, verify Redis and PostgreSQL availability, then run "
+                        "`unitares update --resume`."
                     )
                 raise Refusal(
                     "Legacy Redis-to-PostgreSQL reconciliation failed. Writers remain stopped; "

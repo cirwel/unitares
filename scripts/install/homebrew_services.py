@@ -142,11 +142,18 @@ class Homebrew:
         if config is None:
             config = read_config(self.config)
         redis_url = (config.get('REDIS_URL') or '').strip()
+        redis_sentinel_hosts = (config.get('REDIS_SENTINEL_HOSTS') or '').strip()
         redis_enabled_raw = (config.get('REDIS_ENABLED') or '').strip().lower()
         if redis_enabled_raw:
             self.redis_configured = redis_enabled_raw not in ('0', 'false', 'no', 'off')
         else:
-            self.redis_configured = bool(redis_url)
+            self.redis_configured = bool(redis_url or redis_sentinel_hosts)
+        if self.redis_configured and redis_sentinel_hosts:
+            raise Refusal(
+                'Homebrew service control manages a local Redis endpoint only; '
+                'remove REDIS_SENTINEL_HOSTS (or set REDIS_ENABLED=0) or manage '
+                'this installation directly.'
+            )
         self.check_installation()
         required = ('DB_POSTGRES_URL', 'UNITARES_LEASE_PLANE_DATABASE_URL', 'LEASE_PLANE_BEARER_TOKEN')
         if any(not config.get(key) for key in required):

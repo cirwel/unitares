@@ -2805,7 +2805,11 @@ def test_migrate_legacy_redis_state_fails_closed_and_honors_redis_enabled_preced
     (repo / ".env").write_text("POSTGRES_DB=governance\n")
     log = tmp_path / "compose_fail.log"
 
-    # (a) Confirmed pre-commit rollback (exit 3) leaves rollback enabled and cleans staging.
+    # (a) Confirmed pre-commit rollback:
+    #     - exit 3 (generic pre-commit error, e.g. connectivity): allows rollback
+    #       WITHOUT steering operator into UNITARES_PREFER_REDIS_MIGRATION=1.
+    #     - exit 4 (live owner/shadow conflict): allows rollback AND emits
+    #       UNITARES_PREFER_POSTGRES_MIGRATION=1 / UNITARES_PREFER_REDIS_MIGRATION=1 guidance.
     fail_script = f'''
 export UNITARES_STATE_DIR="{state_dir}"
 eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
@@ -2817,7 +2821,7 @@ _compose() {{
         "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
-        run*migrate_redis_to_postgres.py*) echo "boom pre-commit" >&2; return 3 ;;
+        run*migrate_redis_to_postgres.py*) echo "boom pre-commit connectivity" >&2; return 3 ;;
     esac
     return 0
 }}
@@ -2829,7 +2833,19 @@ echo "RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
     fail = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True, timeout=30)
     assert "RC=1 BLOCKED=0" in fail.stdout
     assert "refusing to orphan existing Redis state" in fail.stderr
+    assert "UNITARES_PREFER_REDIS_MIGRATION" not in fail.stderr
+    assert "UNITARES_PREFER_POSTGRES_MIGRATION" not in fail.stderr
     assert "--profile redis stop redis" not in log.read_text()
+
+    conflict_script = fail_script.replace(
+        'echo "boom pre-commit connectivity" >&2; return 3',
+        'echo "owner conflict" >&2; return 4',
+    )
+    conflict = subprocess.run(["bash", "-c", conflict_script], capture_output=True, text=True, timeout=30)
+    assert "RC=1 BLOCKED=0" in conflict.stdout
+    assert "live owner/shadow conflict" in conflict.stderr
+    assert "UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update" in conflict.stderr
+    assert "UNITARES_PREFER_REDIS_MIGRATION=1 unitares update" in conflict.stderr
 
     # (b) Round-20 Codex #1: ANY non-3 non-zero exit (e.g. 1, 137/SIGKILL)
     # cannot confirm pre-commit rollback -> MUST block automatic rollback,
@@ -3524,12 +3540,13 @@ _compose() {{
     printf '%s\\n' "$*" >> "{log}"
     case "$*" in
         "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "exec -T postgres-age psql "*"core.runtime_state"*) printf 'absent\\n'; return 0 ;;
         "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
         "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
         "build governance-mcp") return 0 ;;
         run*migrate_redis_to_postgres.py*)
             echo "warning: owner conflict in session_bindings" >&2
-            return 3 ;;
+            return 4 ;;
     esac
     return 0
 }}
@@ -4549,6 +4566,92 @@ echo "REVERT_RC=$?"
     assert "PRE_START_BLOCKED=0" in r3.stdout
     assert "REVERT_RC=0" in r3.stdout
     assert "--revert-pg-keys-file -" in log_rev.read_text(encoding="utf-8")
+
+
+def test_cmd_start_gates_unretired_legacy_redis_when_detached_and_allows_retired_stamp(tmp_path):
+    """Round-38 Claude [P2]: on a pre-existing Compose stack with NO REDIS_URL
+    in .env (default detached optional Redis) and APPLY=1:
+    1. If an unretired legacy `redis` container or `redis-data` volume exists,
+       `cmd_start()` MUST refuse BEFORE running `compose up` / starting
+       `governance-mcp` so live sessions/OAuth tokens are not stranded.
+    2. Once retired (`redis` stopped + matching `redis-retired-<project>.stamp`),
+       `cmd_start()` succeeds cleanly without friction."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state_dir = tmp_path / "state_detached_gate"
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_det_gate\n")
+    vol_cfg = json.dumps(
+        {
+            "name": "unitares_det_gate",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_det_gate_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+    cmd_start_sed = f"/^cmd_start()/,/^}}/p;{_REDIS_HELPER_SED}"
+    log_refused = tmp_path / "det_refused.log"
+    log_allowed = tmp_path / "det_allowed.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{cmd_start_sed}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_has_homebrew_option() {{ return 1; }}
+_is_homebrew_package() {{ return 1; }}
+_require_compose_install() {{ return 0; }}
+_guard_postgres_age_before_up() {{ return 0; }}
+_db_has_age_extension() {{ echo "f"; }}
+_db_has_age_preload() {{ echo "f"; }}
+_container_postgres_mounts_match_config() {{ return 0; }}
+_mark_age_free() {{ :; }}
+_clear_age_free_marker() {{ :; }}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_det_gate_redis-data" ]; then
+        printf '[{{"Name":"unitares_det_gate_redis-data","CreatedAt":"2026-12-28T05:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+
+# 1. Pre-cutover Compose stack: detached Redis + legacy redis container/volume, NO retired stamp -> REFUSES!
+CUR_LOG="{log_refused}"
+REDIS_RUNNING=1
+_compose() {{
+    printf '%s\\n' "$*" >> "$CUR_LOG"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'governance-mcp\\nredis\\n'; return 0 ;;
+        "--profile redis ps --status running --services")
+            if [ "$REDIS_RUNNING" = "1" ]; then printf 'redis\\n'; fi
+            return 0 ;;
+        "up -d --wait"*) return 0 ;;
+    esac
+    return 0
+}}
+cmd_start
+echo "UNRETIRED_RC=$?"
+
+# 2. Retired stack: stopped redis + matching redis-retired-<project>.stamp -> SUCCEEDS!
+mkdir -p "{state_dir}"
+printf 'vol|unitares_det_gate_redis-data|2026-12-28T05:00:00Z\\n' > "{state_dir}/redis-retired-unitares_det_gate.stamp"
+REDIS_RUNNING=0
+CUR_LOG="{log_allowed}"
+cmd_start
+echo "RETIRED_RC=$?"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "UNRETIRED_RC=1" in out.stdout
+    assert "RETIRED_RC=0" in out.stdout
+    assert "unretired legacy Redis container or storage detected" in out.stderr
+    assert "up -d --wait" not in log_refused.read_text(encoding="utf-8")
+    assert "up -d --wait" in log_allowed.read_text(encoding="utf-8")
 
 
 def test_migrate_quiesced_runs_migrations_before_image_swap_and_blocks_while_age_installed(tmp_path):

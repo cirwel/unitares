@@ -1136,32 +1136,71 @@ cmd_start() {
     fi
     _require_compose_install || return 1
     _guard_postgres_age_before_up start || return 1
-    local is_fresh_stack=0 pre_ps="" pre_storage_fp=""
-    if pre_ps=$(_compose --profile redis ps -a --services 2>/dev/null) \
+    local is_fresh_stack=0 pre_ps="" pre_ps_ok=0 pre_storage_fp="" pre_storage_ok=0
+    if pre_ps=$(_compose --profile redis ps -a --services 2>/dev/null); then
+        pre_ps_ok=1
+    fi
+    if pre_storage_fp=$(_redis_storage_fingerprint 2>/dev/null); then
+        pre_storage_ok=1
+    fi
+    if [ "$pre_ps_ok" -eq 1 ] \
         && ! printf '%s\n' "$pre_ps" | grep -qx "governance-mcp" \
         && ! printf '%s\n' "$pre_ps" | grep -qx "redis" \
-        && pre_storage_fp=$(_redis_storage_fingerprint 2>/dev/null) \
+        && [ "$pre_storage_ok" -eq 1 ] \
         && [ -z "$pre_storage_fp" ]; then
         is_fresh_stack=1
     fi
     local pre_redis_opt_rc=0 pre_apply_dis_rc=0 pre_db_rec_rc=0
     _redis_is_opted_in || pre_redis_opt_rc=$?
     _session_mirror_apply_disabled || pre_apply_dis_rc=$?
-    if [ "$pre_apply_dis_rc" -eq 1 ] && [ "$pre_redis_opt_rc" -eq 0 ] && [ "$is_fresh_stack" -eq 0 ]; then
-        # Pre-existing stack starting in PG-primary mode WITH optional Redis
-        # attached: verify PostgreSQL core.runtime_state has already recorded
-        # session_primary_mode = 'postgres_reconciled' BEFORE launching writers
-        # so an unreconciled SHADOW=1 upgrade cannot silently serve stale PG
-        # shadow rows ahead of Redis.
-        _compose up -d --wait postgres-age || return $?
-        _db_pg_primary_reconciled || pre_db_rec_rc=$?
-        if [ "$pre_db_rec_rc" -ne 0 ]; then
-            echo "error: PostgreSQL has not been reconciled from Redis for PG-primary sessions (core.runtime_state session_primary_mode != 'postgres_reconciled')." >&2
-            echo "       Refusing to start governance-mcp with Redis attached before reconciliation." >&2
-            echo "       Run './scripts/unitares update' (recommended), or quiesce writers and run" >&2
-            echo "       scripts/migration/migrate_redis_to_postgres.py, or set UNITARES_SESSION_MIRROR_APPLY=0" >&2
-            echo "       for Redis-primary rollback." >&2
+    local has_unretired_legacy_redis=0
+    if [ "$pre_redis_opt_rc" -eq 1 ]; then
+        if [ "$pre_ps_ok" -ne 1 ] || [ "$pre_storage_ok" -ne 1 ] \
+            || printf '%s\n' "$pre_ps" | grep -qx "redis" \
+            || [ -n "$pre_storage_fp" ]; then
+            local pre_retired_stamp pre_stamped_fp pre_running_services="" pre_redis_running=1
+            pre_retired_stamp="$(_legacy_redis_retired_stamp_file)"
+            if pre_running_services=$(_compose --profile redis ps --status running --services 2>/dev/null) \
+                && ! printf '%s\n' "$pre_running_services" | grep -qx "redis"; then
+                pre_redis_running=0
+            fi
+            if [ -f "$pre_retired_stamp" ] \
+                && [ "$pre_storage_ok" -eq 1 ] \
+                && [ -n "$pre_storage_fp" ] \
+                && [ "$pre_redis_running" -eq 0 ]; then
+                pre_stamped_fp="$(cat "$pre_retired_stamp" 2>/dev/null || true)"
+                if [ -z "$pre_stamped_fp" ] || [ "$pre_stamped_fp" != "$pre_storage_fp" ]; then
+                    has_unretired_legacy_redis=1
+                fi
+            else
+                has_unretired_legacy_redis=1
+            fi
+        fi
+    fi
+    if [ "$pre_apply_dis_rc" -eq 1 ] && [ "$is_fresh_stack" -eq 0 ]; then
+        if [ "$has_unretired_legacy_redis" -eq 1 ]; then
+            echo "error: unretired legacy Redis container or storage detected while optional Redis is detached." >&2
+            echo "       Refusing to start governance-mcp in PostgreSQL-primary mode before migrating/retiring legacy Redis state." >&2
+            echo "       Run './scripts/unitares update' (recommended) to migrate and cleanly retire Redis," >&2
+            echo "       or manually quiesce writers, run scripts/migration/migrate_redis_to_postgres.py --delete-migrated" >&2
+            echo "       and remove the legacy redis container/volume, or opt back in with REDIS_URL / UNITARES_SESSION_MIRROR_APPLY=0." >&2
             return 1
+        elif [ "$pre_redis_opt_rc" -eq 0 ]; then
+            # Pre-existing stack starting in PG-primary mode WITH optional Redis
+            # attached: verify PostgreSQL core.runtime_state has already recorded
+            # session_primary_mode = 'postgres_reconciled' BEFORE launching writers
+            # so an unreconciled SHADOW=1 upgrade cannot silently serve stale PG
+            # shadow rows ahead of Redis.
+            _compose up -d --wait postgres-age || return $?
+            _db_pg_primary_reconciled || pre_db_rec_rc=$?
+            if [ "$pre_db_rec_rc" -ne 0 ]; then
+                echo "error: PostgreSQL has not been reconciled from Redis for PG-primary sessions (core.runtime_state session_primary_mode != 'postgres_reconciled')." >&2
+                echo "       Refusing to start governance-mcp with Redis attached before reconciliation." >&2
+                echo "       Run './scripts/unitares update' (recommended), or quiesce writers and run" >&2
+                echo "       scripts/migration/migrate_redis_to_postgres.py, or set UNITARES_SESSION_MIRROR_APPLY=0" >&2
+                echo "       for Redis-primary rollback." >&2
+                return 1
+            fi
         fi
     fi
     _compose up -d --wait "$@" || return $?
@@ -3765,15 +3804,15 @@ _migrate_legacy_redis_state() {
         if [ -s "$err_file" ]; then
             cat "$err_file" >&2
         fi
-        if [ "$rc" -eq 3 ]; then
-            # Exit 3 = migrate_redis_to_postgres.py explicitly confirmed pre-commit
-            # rollback (zero PG rows committed); safe to clean up staging and allow
-            # automatic rollback.
+        if [ "$rc" -eq 4 ]; then
+            # Exit 4 = migrate_redis_to_postgres.py explicitly confirmed pre-commit
+            # rollback due to live owner/shadow conflict (zero PG rows committed);
+            # safe to clean up staging and allow automatic rollback.
             if [ -s "$raw_out" ]; then
                 cat "$raw_out" >&2
             fi
             rm -f "$raw_out" "$err_file" "$tmp_journal"
-            echo "error: legacy Redis-to-PostgreSQL migration failed before commit (rolled back cleanly); refusing to orphan existing Redis state." >&2
+            echo "error: legacy Redis-to-PostgreSQL migration rolled back before commit due to live owner/shadow conflict; refusing to orphan existing Redis state." >&2
             echo "       Choose how to resolve the conflict based on which store was authoritative:" >&2
             echo "       - Already running PostgreSQL as primary (detaching optional Redis without losing live PG state):" >&2
             echo "         UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update" >&2
@@ -3781,8 +3820,20 @@ _migrate_legacy_redis_state() {
             echo "         (WARNING: do NOT run UNITARES_PREFER_REDIS_MIGRATION=1 if PostgreSQL was already primary — it overwrites/prunes PG rows):" >&2
             echo "         UNITARES_PREFER_REDIS_MIGRATION=1 unitares update" >&2
             return 1
+        elif [ "$rc" -eq 3 ]; then
+            # Exit 3 = migrate_redis_to_postgres.py explicitly confirmed pre-commit
+            # rollback on a non-conflict error (e.g. Redis/PostgreSQL connectivity
+            # or schema error; PostgreSQL untouched); safe to clean up staging and
+            # allow automatic rollback WITHOUT steering into PREFER_*.
+            if [ -s "$raw_out" ]; then
+                cat "$raw_out" >&2
+            fi
+            rm -f "$raw_out" "$err_file" "$tmp_journal"
+            echo "error: legacy Redis-to-PostgreSQL migration failed before commit (rolled back cleanly; PostgreSQL untouched); refusing to orphan existing Redis state." >&2
+            echo "       Inspect the Redis/PostgreSQL connectivity or schema error above, resolve it, and re-run 'unitares update'." >&2
+            return 1
         fi
-        # Default-closed for ANY other non-zero exit (1, 4, 137/SIGKILL, post-commit
+        # Default-closed for ANY other non-zero exit (1, 2, 137/SIGKILL, post-commit
         # report write failure, container crash): PG commit status cannot be confirmed
         # rolled back, so block automatic rollback to the old Redis-backed release and
         # retain any staging output for forward recovery.
