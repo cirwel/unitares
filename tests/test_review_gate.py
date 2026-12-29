@@ -1043,12 +1043,12 @@ def test_a_valid_attestation_with_a_unicode_verifier_is_reviewed_not_carried(car
 
 def test_the_held_check_names_the_waiver_route_when_no_family_is_left():
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
-                                     {"anthropic"}, {"google", "openai", "zhipu"})
+                                     {"anthropic"}, {"deepseek", "google", "openai", "xai", "zhipu"})
     assert "no family outside the authors is left" in desc
     assert "waiver with a line allowance" in desc and "none of the gate's own files" in desc
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
                                      {"anthropic"}, {"openai"})
-    assert "eligible to review: google, zhipu" in desc and "waiver" not in desc
+    assert "eligible to review: deepseek, google, xai, zhipu" in desc and "waiver" not in desc
 
 
 def test_the_carry_walks_through_several_base_merges(carry_repo):
@@ -4471,7 +4471,7 @@ def test_claude_and_codex_reviewers_get_no_secret_from_the_parent(
 
 def test_reviewer_allowlist_extends_the_agy_list_with_cli_locations_only():
     extra = set(rg.REVIEWER_ENV_ALLOWLIST) - set(rg.AGY_ENV_ALLOWLIST)
-    assert extra == {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "NODE_EXTRA_CA_CERTS"}
+    assert extra == {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "NODE_EXTRA_CA_CERTS"}
     assert not any(re.search(r"KEY|TOKEN|SECRET", name) for name in rg.REVIEWER_ENV_ALLOWLIST)
 
 
@@ -7663,15 +7663,15 @@ def test_a_waiver_is_bound_to_the_authorship_it_was_granted_against():
 
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
     held = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"anthropic"},
-                                  {"google", "openai", "zhipu"})
+                                  {"deepseek", "google", "openai", "xai", "zhipu"})
     assert held[0] == "action_required"
-    assert "authors: google, openai, zhipu" in held[1] and "needs an operator decision" in held[1]
+    assert "authors: deepseek, google, openai, xai, zhipu" in held[1] and "needs an operator decision" in held[1]
     # It says which decision (operator ruling 2026-11-20: two successors on
     # #3222 read "operator decision" as "no route exists"), in words only:
     # nothing here can be pasted and run.
     assert "review.sh" not in held[1] and "--" not in held[1] and "waive " not in held[1]
     open_ = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"google"}, {"anthropic"})
-    assert "eligible to review: openai" in open_[1]
+    assert "eligible to review: deepseek, openai, xai, zhipu" in open_[1]
 
 
 def test_waive_records_the_allowance_and_authors_and_refuses_an_allowance_below_the_change(monkeypatch):
@@ -7768,7 +7768,7 @@ def test_independent_and_eligible_families_exclude_authors_and_fail_closed_when_
     assert rg.independent_families({"anthropic", "openai", "google"}, {"anthropic", "openai"}) == {"google"}
     assert rg.independent_families({"openai", "google"}, set()) == set()
     assert rg.eligible_families(set(), set()) == []
-    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["google", "zhipu"]
+    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["deepseek", "google", "xai", "zhipu"]
 
 
 def test_second_family_check_excludes_author_families_and_fails_closed_on_unknown_authors():
@@ -7776,7 +7776,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert held[0] == "action_required"
     assert "have: openai" in held[1]
     assert "excluded author family: anthropic" in held[1]
-    assert "eligible to review: google, zhipu" in held[1]
+    assert "eligible to review: deepseek, google, xai, zhipu" in held[1]
 
     assert rg.second_family_check(
         "success", "clean", _PATHS, {"anthropic", "openai", "google"}, {"anthropic"}
@@ -7792,7 +7792,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert handover[0] == "action_required"
     assert "have: google" in handover[1]
     assert "excluded author family: anthropic" in handover[1]
-    assert "eligible to review: zhipu" in handover[1]
+    assert "eligible to review: deepseek, xai, zhipu" in handover[1]
 
 
 def test_apply_waiver_reports_only_independent_reviewed_families():
@@ -7837,7 +7837,7 @@ def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monke
     res_self = run_ci(_SIGNED_BODY, both)
     assert res_self[3] == "action_required"
     assert "excluded author family: anthropic" in res_self[4]
-    assert "eligible to review: google" in res_self[4]
+    assert "eligible to review: deepseek, google, xai, zhipu" in res_self[4]
 
     gemini = _signed("gemini-4-carbon-high")
     assert run_ci(gemini, both)[3] == "success"
@@ -9354,3 +9354,352 @@ def test_sweep_sends_a_proven_dependabot_change_for_its_second_family(monkeypatc
         assert len(calls) == 1 and calls[0][-4:] == ["--reviewer", "claude", "--fresh", "--respect-provider-cooldown"]
     else:
         assert calls == []
+
+
+def test_xai_and_deepseek_families_supply_independent_credit_and_exclude_local_models():
+    assert rg.reviewer_family("grok-4") == rg.reviewer_family("x-ai/grok-4.7") == "xai"
+    assert rg.reviewer_family("xai/grok-3") == rg.reviewer_family("xai-reviewer") == "xai"
+    assert rg.reviewer_family("deepseek/deepseek-v3.2") == rg.reviewer_family("deepseek-r1") == "deepseek"
+    # Whole-token safety, mixed-family rejection, and tight non-core lab list.
+    assert rg.reviewer_family("grokking-review") is None
+    assert rg.reviewer_family("deepseekr") is None
+    assert rg.reviewer_family("grok-deepseek") is None
+    assert rg.reviewer_family("x-ai/other") is None
+    assert rg.reviewer_family("qwen/qwen3-coder") is None
+    # Local/Ollama models remain supplemental for review credit, while still identifying authors.
+    for local_name in ("ollama:deepseek-r1", "local-deepseek-v3", "local-grok-4", "ollama:grok"):
+        assert rg._review_credit(local_name, "") is None
+    assert rg.signature_author_families(
+        "Model: ollama:deepseek-r1\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"deepseek"}
+    assert rg.signature_author_families(
+        "Model: x-ai/grok-4\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+
+    key = "b" * 64
+    grok_rec = full_record(key, "CLEAN", 0, False, "grok-4")
+    ds_rec = full_record(key, "CLEAN", 0, False, "deepseek-v3.2")
+    assert rg.record_family(grok_rec) == "xai"
+    assert rg.record_family(ds_rec) == "deepseek"
+    assert rg.passing_families([_comment(grok_rec), _comment(ds_rec)], key) == {"xai", "deepseek"}
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  {"google"}) == ("success", "clean")
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  {"xai"})[0] == "action_required"
+
+
+def test_nous_derives_family_from_model_and_never_maps_default_to_google(monkeypatch):
+    assert rg._review_credit("nous", "z-ai/glm-5.3") == "zhipu"
+    assert rg._review_credit("nous", "x-ai/grok-4") == "xai"
+    assert rg._review_credit("nous", "deepseek/deepseek-v3.2") == "deepseek"
+    assert rg._review_credit("nous", "openai/gpt-5") == "openai"
+    assert rg._review_credit("nous", "") is None
+    assert rg._review_credit("nous", "default") is None
+    assert rg._review_lineage("nous", "default") is None
+    assert rg._review_credit("nous", "hermes-4-70b") is None
+    assert rg._review_credit("nous", "qwen/qwen3-coder") is None
+    assert rg._review_credit("nous", "ollama:deepseek-r1") is None
+    assert rg._review_credit("nous", "local-grok-4") is None
+    assert rg._review_credit("nous", "gpt-oss-120b") is None
+    assert rg._review_credit("nous", "google/gemma-4") is None
+
+    monkeypatch.delenv("REVIEW_NOUS_MODEL", raising=False)
+    assert rg.nous_model_name() == rg.NOUS_DEFAULT_MODEL
+    assert rg.provider_family("nous") == "zhipu"
+    assert rg._provider_credit("nous") == "zhipu"
+    with rg._nous_model("x-ai/grok-4"):
+        assert rg.provider_family("nous") == "xai"
+        assert rg._provider_credit("nous") == "xai"
+
+    key = "d" * 64
+    rec = full_record(key, "CLEAN", 0, False, "nous", model="z-ai/glm-5.3")
+    roundtrip = rg.parse_record(rg.render_marker(rec))
+    assert roundtrip is not None and roundtrip.reviewer == "nous" and roundtrip.model == "z-ai/glm-5.3"
+    assert rg.record_family(roundtrip) == "zhipu"
+
+
+def test_nous_is_opt_in_and_refused_by_sweep(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    monkeypatch.setattr(rg, "disabled_providers", lambda: {})
+    assert "nous" not in rg.reviewer_candidates("gemini/change")
+    assert "nous" in rg.reviewer_candidates("gemini/change", include_opt_in=True)
+    assert "nous" not in rg.second_family_candidates("gemini/change", {"google"}, [], "k")
+
+    monkeypatch.setenv("UNITARES_REVIEWER", "nous")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: pytest.fail("sweep should reject opt-in provider before listing PRs"))
+    rc = rg.cmd_sweep(SimpleNamespace(reviewer=None, quiet_minutes=0, dry_run=True,
+                                      worktree=str(tmp_path / "wt")))
+    assert rc == rg.UNREVIEWED
+    assert "opt-in provider(s) cannot run in unattended sweep: nous" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc:
+        rg.main(["sweep", "--worktree", str(tmp_path / "wt"), "--reviewer", "nous"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc2:
+        rg.main(["review", "--reviewer", "nous", "--nous-model", "-bad"])
+    assert exc2.value.code == 2
+
+
+@pytest.mark.parametrize("meta, expected_ok", [
+    ({"private": False, "visibility": "public"}, True),
+    ({"private": False}, True),
+    ({"private": True, "visibility": "private"}, False),
+    ({"private": False, "visibility": "internal"}, False),
+    ({"private": False, "visibility": 123}, False),
+    ({}, False),
+    (["not", "a", "dict"], False),
+])
+def test_repo_is_public_fails_closed(monkeypatch, meta, expected_ok):
+    monkeypatch.setattr(rg, "gh_json", lambda *a: meta)
+    ok, _ = rg._repo_is_public("o/r")
+    assert ok is expected_ok
+
+
+def test_nous_refuses_private_and_unreadable_repos_before_launch(repo, monkeypatch, capsys):
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/private-repo", "k", "gemini/x"))
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"private": True, "visibility": "private"})
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("must not run nous on private repo"))
+    rc = rg.cmd_review(SimpleNamespace(reviewer="nous", nous_model="z-ai/glm-5.3", fresh=False, budget=30))
+    assert rc == rg.UNREVIEWED
+    assert "restricted to public repositories" in capsys.readouterr().out
+    # Preflight also refuses synchronously.
+    assert rg.cmd_review(SimpleNamespace(reviewer="nous", nous_model=None, fresh=False,
+                                         budget=30, preflight=True)) == rg.UNREVIEWED
+
+    # Defense in depth: _review_locked refuses when visibility lookup fails.
+    def _boom(*a):
+        raise SystemExit("network error")
+    monkeypatch.setattr(rg, "gh_json", _boom)
+    monkeypatch.setattr(rg, "require_open", lambda pr: None)
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a, **k: pytest.fail("must not launch hermes"))
+    rc2 = rg._review_locked(SimpleNamespace(base="origin/master", budget=30, _repo="o/r"), 1, "k", "nous")
+    assert rc2 == rg.UNREVIEWED
+
+
+def test_run_reviewer_nous_invokes_hermes_stream_json_with_clean_env(tmp_path, monkeypatch):
+    captured = tmp_path / "captured.json"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_hermes = fake_bin / "hermes"
+    fake_hermes.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, stat, sys
+args = sys.argv[1:]
+qpath = args[args.index("--query-file") + 1]
+with open(qpath, encoding="utf-8") as fh:
+    prompt_text = fh.read()
+with open({str(captured)!r}, "w", encoding="utf-8") as fh:
+    json.dump({{
+        "argv": args,
+        "prompt": prompt_text,
+        "qmode": stat.S_IMODE(os.stat(qpath).st_mode),
+        "env": dict(os.environ),
+        "cwd": os.getcwd(),
+    }}, fh)
+print(json.dumps({{"type": "system", "subtype": "init", "model": "z-ai/glm-5.3"}}))
+print(json.dumps({{
+    "type": "result",
+    "exit_code": 0,
+    "text": "Examined diff and verified all paths thoroughly across the change.\\n\\nVERDICT: CLEAN",
+}}))
+""",
+        encoding="utf-8",
+    )
+    fake_hermes.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("GH_TOKEN", "ghs_secret")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret2")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with rg._nous_model("z-ai/glm-5.3"):
+        text, note = rg.run_reviewer("nous", "review prompt text", out_dir, 30)
+    assert note == "exit 0"
+    assert text.endswith("VERDICT: CLEAN")
+    assert (out_dir / "nous-model.txt").read_text().strip() == "z-ai/glm-5.3"
+    assert (out_dir / "last-message.txt").read_text().strip() == text
+
+    seen = json.loads(captured.read_text(encoding="utf-8"))
+    assert seen["argv"][:1] == ["chat"]
+    assert "--oneshot" in seen["argv"]
+    assert "--safe-mode" in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--format") + 1] == "stream-json"
+    assert seen["argv"][seen["argv"].index("--max-turns") + 1] == "1"
+    assert seen["argv"][seen["argv"].index("--toolsets") + 1] == ""
+    assert seen["argv"][seen["argv"].index("--source") + 1] == "tool"
+    assert seen["argv"][seen["argv"].index("--provider") + 1] == "nous"
+    assert seen["argv"][seen["argv"].index("-m") + 1] == "z-ai/glm-5.3"
+    assert seen["prompt"] == "review prompt text"
+    assert seen["qmode"] == 0o600
+    assert "GH_TOKEN" not in seen["env"]
+    assert "GITHUB_TOKEN" not in seen["env"]
+    assert "ANTHROPIC_API_KEY" not in seen["env"]
+    assert seen["env"]["HERMES_HOME"] == str(tmp_path / "hermes-home")
+    assert not os.path.exists(seen["cwd"])
+
+
+def test_run_reviewer_nous_rejects_disallowed_tool_use_and_missing_result(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_hermes = fake_bin / "hermes"
+    fake_hermes.write_text(
+        """#!/bin/sh
+echo '{"type":"system","subtype":"init","model":"z-ai/glm-5.3"}'
+echo '{"type":"tool_use","name":"terminal"}'
+echo '{"type":"result","exit_code":0,"text":"Examined everything carefully.\\nVERDICT: CLEAN"}'
+""",
+        encoding="utf-8",
+    )
+    fake_hermes.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    text, note = rg.run_reviewer("nous", "prompt", out_dir, 30)
+    assert note == "disallowed tool call"
+    assert "disallowed tool" in text
+    assert not (out_dir / "last-message.txt").exists()
+
+    # Missing terminal result frame also fails closed.
+    fake_hermes.write_text(
+        '#!/bin/sh\necho \'{"type":"system","subtype":"init","model":"z-ai/glm-5.3"}\'\n',
+        encoding="utf-8",
+    )
+    text2, note2 = rg.run_reviewer("nous", "prompt", out_dir, 30)
+    assert note2 != "exit 0" and "no terminal result" in text2
+
+
+def test_nous_per_model_cooldown_out_dir_and_retry_isolation(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    with rg._nous_model("z-ai/glm-5.3"):
+        d_glm = rg.review_out_dir("k", "nous")
+    with rg._nous_model("x-ai/grok-4"):
+        d_grok = rg.review_out_dir("k", "nous")
+    assert d_glm != d_grok and "glm-5.3" in d_glm.name and "grok-4" in d_grok.name
+
+    # Rate limit (429) cools down only the affected model.
+    with rg._nous_model("z-ai/glm-5.3"):
+        assert rg.remember_unavailable(
+            "nous", "NOUS_ERROR: Error code: 429 - Rate limit exceeded (resets in 45m)", "exit 1"
+        )
+        assert rg.provider_cooldown("nous") == "quota"
+    with rg._nous_model("x-ai/grok-4"):
+        assert rg.provider_cooldown("nous") is None
+
+    # Invalid model cools down only that model and keeps the 3-attempt stop (returns False).
+    with rg._nous_model("x-ai/retired"):
+        assert not rg.remember_unavailable("nous", "NOUS_ERROR: model_not_found: x-ai/retired", "exit 1")
+        assert rg.provider_cooldown("nous") == "invalid_model"
+    with rg._nous_model("x-ai/grok-4"):
+        assert rg.provider_cooldown("nous") is None
+
+    # Auth/billing error applies account-wide across all Nous models.
+    with rg._nous_model("z-ai/glm-5.3"):
+        assert rg.remember_unavailable("nous", "NOUS_ERROR: Error code: 401 - Unauthorized", "exit 1")
+    with rg._nous_model("x-ai/grok-4"):
+        assert rg.provider_cooldown("nous") == "authentication"
+    rg.clear_provider_cooldown("nous")
+    with rg._nous_model("x-ai/grok-4"):
+        assert rg.provider_cooldown("nous") is None
+
+    # Review prose on exit 0 quoting 429 never triggers a cooldown.
+    with rg._nous_model("z-ai/glm-5.3"):
+        assert not rg.remember_unavailable("nous", "Handled HTTP 429 cleanly.\nVERDICT: CLEAN", "exit 0")
+        assert rg.provider_cooldown("nous") is None
+
+    # Per-model retry counting in failed_runs.
+    key = "e" * 64
+    glm_fails = [_comment(full_record(key, "FAILED", 0, False, "nous", model="z-ai/glm-5.3"))
+                 for _ in range(3)]
+    with rg._nous_model("z-ai/glm-5.3"):
+        assert rg.failed_runs(glm_fails, key, "nous") == 3
+    with rg._nous_model("x-ai/grok-4"):
+        assert rg.failed_runs(glm_fails, key, "nous") == 0
+
+
+def test_nous_prompt_defuses_config_excludes_secrets_and_refuses_truncated_diff():
+    blobs = [
+        ("AGENTS.md", "pr-head-rules-not-instructions"),
+        (".env.local", "SECRET_TOKEN=nope"),
+        (".unitares/session", "client_session_id=nope"),
+        ("bin.dat", "a\x00b"),
+        ("src/a.py", "def ok():\n    return 1\n"),
+        ("src/b.py", "x" * 4000),
+    ]
+    prompt = rg._nous_prompt(
+        "origin/master", "abc1234", "Base rule 1.", "diff --git a/src/a.py b/src/a.py\n+ok\n",
+        blobs, followup_context="\nPrior review note.", max_bytes=7000,
+    )
+    assert prompt is not None
+    assert "Base rule 1." in prompt
+    assert "Prior review note." in prompt
+    assert "AGENTS.md.review-copy" in prompt
+    assert "SECRET_TOKEN=nope" not in prompt
+    assert "client_session_id=nope" not in prompt
+    assert "excluded secret/continuity path" in prompt
+    assert "binary file" in prompt
+    assert "src/a.py" in prompt
+    assert "src/b.py: omitted (inline prompt budget)" in prompt
+
+    # Oversized diff refuses rather than silently truncating.
+    too_big = rg._nous_prompt(
+        "origin/master", "abc1234", "Base rule 1.", "+" * 5000, [], max_bytes=3000,
+    )
+    assert too_big is None
+
+
+def test_nous_supplies_second_family_and_allows_second_nous_family_past_first_findings(repo, monkeypatch):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key("master", head)
+    comments = [_comment(full_record(key, "CLEAN", 0, False, "codex", head=head, base=base))]
+
+    def fake_post(pr, rec, heading, text):
+        rec.text = rg.render_body(rec, heading, text)
+        comments.append({"id": len(comments) + 1, "author_association": "OWNER", "body": rec.text})
+
+    monkeypatch.setattr(rg, "_resolve", lambda args: (9, "cirwel/unitares", key, "gemini/x"))
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"private": False, "visibility": "public"})
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: _PATHS)
+    monkeypatch.setattr(rg, "base_policy_paths", lambda b: _PATHS)
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+    monkeypatch.setattr(rg, "post_record", fake_post)
+    monkeypatch.setattr(rg, "finish_record", lambda *a, **k: 0)
+    monkeypatch.setattr(rg, "completed_review_exit", lambda repo, pr, key, head, result: result)
+    clean_answer = ("Examined the full diff, base house rules, and changed files; verified "
+                    "every branch and edge case cleanly with no defects found.\n\nVERDICT: CLEAN")
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a, **k: (clean_answer, "exit 0"))
+
+    rc = rg.cmd_review(SimpleNamespace(
+        base="master", reviewer="nous", nous_model="z-ai/glm-5.3", fresh=False, budget=60,
+    ))
+    assert rc == 0
+    posted_rec = rg.comment_record(comments[-1])
+    assert posted_rec is not None and posted_rec.reviewer == "nous" and posted_rec.model == "z-ai/glm-5.3"
+    assert rg.record_family(posted_rec) == "zhipu"
+
+    # Multi-family behavior: open zhipu findings via `nous` block re-running zhipu,
+    # while allowing a distinct `nous` model family (`xai`) to run.
+    comments[:] = [_comment(full_record(key, "FINDINGS", 1, False, "nous", model="z-ai/glm-5.3",
+                                        head=head, base=base))]
+    runs = []
+
+    def track_run(reviewer, prompt, out_dir, budget, *rest, **kw):
+        runs.append((reviewer, rg.nous_model_name()))
+        return (clean_answer, "exit 0")
+
+    monkeypatch.setattr(rg, "run_reviewer", track_run)
+    # Same family (zhipu) must NOT re-run over open findings.
+    rg.cmd_review(SimpleNamespace(base="master", reviewer="nous", nous_model="z-ai/glm-5.3", fresh=False, budget=60))
+    assert runs == []
+    # Distinct family (xai) on `nous` IS allowed to run over zhipu's open findings.
+    rg.cmd_review(SimpleNamespace(base="master", reviewer="nous", nous_model="x-ai/grok-4", fresh=False, budget=60))
+    assert runs == [("nous", "x-ai/grok-4")]
