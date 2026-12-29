@@ -3276,19 +3276,168 @@ def _call_may_mutate_cm_dunder(sub: ast.Call) -> bool:
     return False
 
 
-def _callable_mutates_cm_dunders(node: ast.AST) -> bool:
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-            if _is_cm_dunder_or_stdlib_attr(sub.attr):
-                return True
-        if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
-            if not (isinstance(sub.slice, ast.Constant) and isinstance(sub.slice.value, str)) or (
-                _is_cm_dunder_or_stdlib_attr(sub.slice.value)
+def _iter_fn_own_executed_nodes(fn_node: ast.AST) -> Iterable[ast.AST]:
+    def _walk(n: ast.AST) -> Iterable[ast.AST]:
+        for child in ast.iter_child_nodes(n):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in child.decorator_list:
+                    yield dec
+                    yield from _walk(dec)
+                for d in list(child.args.defaults) + [x for x in child.args.kw_defaults if x is not None]:
+                    yield d
+                    yield from _walk(d)
+                continue
+            if isinstance(child, ast.Lambda):
+                for d in list(child.args.defaults) + [x for x in child.args.kw_defaults if x is not None]:
+                    yield d
+                    yield from _walk(d)
+                continue
+            if isinstance(child, ast.ClassDef):
+                for dec in child.decorator_list:
+                    yield dec
+                    yield from _walk(dec)
+                for b in list(child.bases) + [kw.value for kw in child.keywords]:
+                    yield b
+                    yield from _walk(b)
+                for c_stmt in child.body:
+                    if not isinstance(c_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        yield c_stmt
+                        yield from _walk(c_stmt)
+                continue
+            yield child
+            yield from _walk(child)
+
+    body_items = fn_node.body if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)) else [fn_node.body]
+    for item in body_items:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in item.decorator_list:
+                yield dec
+                yield from _walk(dec)
+            for d in list(item.args.defaults) + [x for x in item.args.kw_defaults if x is not None]:
+                yield d
+                yield from _walk(d)
+            continue
+        if isinstance(item, ast.Lambda):
+            for d in list(item.args.defaults) + [x for x in item.args.kw_defaults if x is not None]:
+                yield d
+                yield from _walk(d)
+            continue
+        if isinstance(item, ast.ClassDef):
+            for dec in item.decorator_list:
+                yield dec
+                yield from _walk(dec)
+            for b in list(item.bases) + [kw.value for kw in item.keywords]:
+                yield b
+                yield from _walk(b)
+            for c_stmt in item.body:
+                if not isinstance(c_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    yield c_stmt
+                    yield from _walk(c_stmt)
+            continue
+        yield item
+        yield from _walk(item)
+
+
+def _collect_direct_nested_fns(fn_node: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    out: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+
+    def _scan(n: ast.AST) -> None:
+        for child in ast.iter_child_nodes(n):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out.append(child)
+                for dec in child.decorator_list:
+                    _scan(dec)
+                for d in list(child.args.defaults) + [x for x in child.args.kw_defaults if x is not None]:
+                    _scan(d)
+                continue
+            if isinstance(child, (ast.Lambda, ast.ClassDef)):
+                continue
+            _scan(child)
+
+    if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for item in fn_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out.append(item)
+                for dec in item.decorator_list:
+                    _scan(dec)
+                for d in list(item.args.defaults) + [x for x in item.args.kw_defaults if x is not None]:
+                    _scan(d)
+            elif not isinstance(item, (ast.Lambda, ast.ClassDef)):
+                _scan(item)
+    return out
+
+
+def _compute_dead_nested_fn_ids(tree: ast.AST) -> frozenset[int]:
+    dead: set[int] = set()
+    for enc in ast.walk(tree):
+        if not isinstance(enc, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if id(enc) in dead:
+            continue
+        direct_nested = _collect_direct_nested_fns(enc)
+        if not direct_nested:
+            continue
+        own_nodes = list(_iter_fn_own_executed_nodes(enc))
+        if any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id in {"locals", "vars", "eval", "exec"}
+            for n in own_nodes
+        ):
+            continue
+        own_loads = {n.id for n in own_nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        live_work: list[ast.FunctionDef | ast.AsyncFunctionDef] = [
+            nf for nf in direct_nested if nf.decorator_list or nf.name in own_loads
+        ]
+        live_ids = {id(nf) for nf in live_work}
+        all_live = False
+        while live_work:
+            cur_nf = live_work.pop()
+            if any(
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id in {"locals", "vars", "eval", "exec"}
+                for n in ast.walk(cur_nf)
             ):
+                all_live = True
+                break
+            sub_loads = {
+                n.id for n in ast.walk(cur_nf) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+            }
+            for cand in direct_nested:
+                if id(cand) not in live_ids and cand.name in sub_loads:
+                    live_ids.add(id(cand))
+                    live_work.append(cand)
+        if all_live:
+            continue
+        for nf in direct_nested:
+            if id(nf) not in live_ids:
+                for sub in ast.walk(nf):
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                        dead.add(id(sub))
+    return frozenset(dead)
+
+
+def _callable_mutates_cm_dunders(node: ast.AST, dead_fn_ids: frozenset[int] = frozenset()) -> bool:
+    def _walk(cur_n: ast.AST) -> bool:
+        for sub in ast.iter_child_nodes(cur_n):
+            if id(sub) in dead_fn_ids:
+                continue
+            if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                if _is_cm_dunder_or_stdlib_attr(sub.attr):
+                    return True
+            if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                if not (isinstance(sub.slice, ast.Constant) and isinstance(sub.slice.value, str)) or (
+                    _is_cm_dunder_or_stdlib_attr(sub.slice.value)
+                ):
+                    return True
+            if isinstance(sub, ast.Call) and _call_may_mutate_cm_dunder(sub):
                 return True
-        if isinstance(sub, ast.Call) and _call_may_mutate_cm_dunder(sub):
-            return True
-    return False
+            if _walk(sub):
+                return True
+        return False
+
+    return _walk(node)
 
 
 def _callable_deletes_param_attrs(node: ast.AST) -> bool:
@@ -4026,51 +4175,146 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
         return False
     reachable_names: set[str] = {"__init__", "__enter__", "__exit__"}
     queue = [m for m in ("__init__", "__enter__", "__exit__") if m in own_methods]
+    visited_callables: set[int] = set()
+
+    def _single_node_is_cm_mutation(n: ast.AST) -> bool:
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            return _is_cm_dunder_or_stdlib_attr(n.attr)
+        if isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            if (
+                (isinstance(n.value, ast.Attribute) and n.value.attr == "__dict__")
+                or (
+                    isinstance(n.value, ast.Call)
+                    and isinstance(n.value.func, ast.Name)
+                    and n.value.func.id == "vars"
+                )
+            ) and (
+                not (isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str))
+                or _is_cm_dunder_or_stdlib_attr(n.slice.value)
+            ):
+                return True
+        if isinstance(n, ast.Call) and _call_may_mutate_cm_dunder(n):
+            if (
+                isinstance(n.func, ast.Name)
+                or (isinstance(n.func, ast.Attribute) and n.func.attr in {"__setattr__", "__delattr__"})
+                or (
+                    isinstance(n.func, ast.Attribute)
+                    and (
+                        (isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "__dict__")
+                        or (
+                            isinstance(n.func.value, ast.Call)
+                            and isinstance(n.func.value.func, ast.Name)
+                            and n.func.value.func.id == "vars"
+                        )
+                    )
+                )
+            ):
+                return True
+        return False
+
+    def _check_reachable_fn(
+        fn_obj: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+        visible_fns: dict[str, tuple[ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda, ...]],
+        recv_name: str | None,
+    ) -> bool:
+        if id(fn_obj) in visited_callables:
+            return True
+        visited_callables.add(id(fn_obj))
+        direct_nested = _collect_direct_nested_fns(fn_obj)
+        local_map: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda]] = {}
+        for nf in direct_nested:
+            local_map.setdefault(nf.name, []).append(nf)
+        named_lambda_ids: set[int] = set()
+        own_exec = list(_iter_fn_own_executed_nodes(fn_obj))
+        for n in own_exec:
+            if (
+                isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and isinstance(n.value, ast.Lambda)
+            ):
+                local_map.setdefault(n.targets[0].id, []).append(n.value)
+                named_lambda_ids.add(id(n.value))
+            elif (
+                isinstance(n, ast.AnnAssign)
+                and isinstance(n.target, ast.Name)
+                and isinstance(n.value, ast.Lambda)
+            ):
+                local_map.setdefault(n.target.id, []).append(n.value)
+                named_lambda_ids.add(id(n.value))
+            elif (
+                isinstance(n, ast.NamedExpr)
+                and isinstance(n.target, ast.Name)
+                and isinstance(n.value, ast.Lambda)
+            ):
+                local_map.setdefault(n.target.id, []).append(n.value)
+                named_lambda_ids.add(id(n.value))
+        inner_visible = {**visible_fns, **{k: tuple(v) for k, v in local_map.items()}}
+        for nf in direct_nested:
+            if nf.decorator_list and not _check_reachable_fn(nf, inner_visible, recv_name):
+                return False
+        recv_or_cls = {recv_name, stmt.name} - {None}
+        for sub in own_exec:
+            if _single_node_is_cm_mutation(sub):
+                return False
+            if isinstance(sub, ast.Lambda) and id(sub) not in named_lambda_ids:
+                if not _check_reachable_fn(sub, inner_visible, recv_name):
+                    return False
+            if (
+                isinstance(sub, ast.Attribute)
+                and isinstance(sub.ctx, ast.Load)
+                and isinstance(sub.value, ast.Name)
+                and sub.value.id in recv_or_cls
+                and sub.attr in own_methods
+            ):
+                if sub.attr not in reachable_names:
+                    reachable_names.add(sub.attr)
+                    queue.append(sub.attr)
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in inner_visible:
+                for target_fn in inner_visible[sub.id]:
+                    if not _check_reachable_fn(target_fn, inner_visible, recv_name):
+                        return False
+            if isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Name) and sub.func.id in {"locals", "vars"} and not sub.args:
+                    for fn_group in inner_visible.values():
+                        for target_fn in fn_group:
+                            if not _check_reachable_fn(target_fn, inner_visible, recv_name):
+                                return False
+                elif (
+                    isinstance(sub.func, ast.Name)
+                    and sub.func.id == "getattr"
+                    and len(sub.args) >= 2
+                    and isinstance(sub.args[0], ast.Name)
+                    and sub.args[0].id in recv_or_cls
+                ):
+                    if isinstance(sub.args[1], ast.Constant) and isinstance(sub.args[1].value, str):
+                        if sub.args[1].value in own_methods and sub.args[1].value not in reachable_names:
+                            reachable_names.add(sub.args[1].value)
+                            queue.append(sub.args[1].value)
+                    else:
+                        for om in own_methods:
+                            if om not in reachable_names:
+                                reachable_names.add(om)
+                                queue.append(om)
+                elif (
+                    isinstance(sub.func, ast.Name)
+                    and sub.func.id in _TREE_CM_DUNDER_MUTATOR_NAMES
+                    and any(
+                        isinstance(n, ast.Name) and n.id in recv_or_cls
+                        for a in list(sub.args) + [kw.value for kw in sub.keywords]
+                        for n in ast.walk(a)
+                    )
+                ):
+                    return False
+        return True
+
     while queue:
         cur_m = queue.pop()
         for fn_node in own_methods.get(cur_m, ()):
-            if _node_has_own_scope_cm_mutation(fn_node, include_nested_defs=True):
-                return False
             fn_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
             recv_name = fn_args[0].arg if fn_args else None
-            recv_or_cls = {recv_name, stmt.name} - {None}
-            for sub in ast.walk(fn_node):
-                if isinstance(sub, ast.Call):
-                    if (
-                        isinstance(sub.func, ast.Attribute)
-                        and isinstance(sub.func.value, ast.Name)
-                        and sub.func.value.id in recv_or_cls
-                        and sub.func.attr in own_methods
-                    ):
-                        if sub.func.attr not in reachable_names:
-                            reachable_names.add(sub.func.attr)
-                            queue.append(sub.func.attr)
-                    elif (
-                        isinstance(sub.func, ast.Name)
-                        and sub.func.id == "getattr"
-                        and len(sub.args) >= 2
-                        and isinstance(sub.args[0], ast.Name)
-                        and sub.args[0].id in recv_or_cls
-                    ):
-                        if isinstance(sub.args[1], ast.Constant) and isinstance(sub.args[1].value, str):
-                            if sub.args[1].value in own_methods and sub.args[1].value not in reachable_names:
-                                reachable_names.add(sub.args[1].value)
-                                queue.append(sub.args[1].value)
-                        else:
-                            for om in own_methods:
-                                if om not in reachable_names:
-                                    reachable_names.add(om)
-                                    queue.append(om)
-                    elif (
-                        isinstance(sub.func, ast.Name)
-                        and sub.func.id in _TREE_CM_DUNDER_MUTATOR_NAMES
-                        and any(
-                            isinstance(n, ast.Name) and n.id in recv_or_cls
-                            for a in list(sub.args) + [kw.value for kw in sub.keywords]
-                            for n in ast.walk(a)
-                        )
-                    ):
-                        return False
+            if not _check_reachable_fn(fn_node, {}, recv_name):
+                return False
     return not _node_has_truthy_return_or_yield(exit_fns[0])
 
 
@@ -5358,17 +5602,20 @@ def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[st
     _TREE_TOUCHES_BUILTINS = touches_builtins
     cls_node_ids = frozenset(id(n) for n in ast.walk(tree) if isinstance(n, ast.ClassDef))
     _TREE_CLS_IDS = cls_node_ids
+    dead_nested_fn_ids = _compute_dead_nested_fn_ids(tree)
     _TREE_PARAM_MUTATOR_IDS = frozenset(
         id(n)
         for n in ast.walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+        and id(n) not in dead_nested_fn_ids
         and _callable_mutates_params(n)
     )
     _TREE_CM_DUNDER_MUTATOR_IDS = frozenset(
         id(n)
         for n in ast.walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
-        and _callable_mutates_cm_dunders(n)
+        and id(n) not in dead_nested_fn_ids
+        and _callable_mutates_cm_dunders(n, dead_nested_fn_ids)
     )
     _TREE_CM_DUNDER_MUTATOR_NAMES = frozenset(
         n.name
@@ -5436,6 +5683,7 @@ def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[st
         node
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and id(node) not in dead_nested_fn_ids
         and (
             any(isinstance(sub, ast.Global) for sub in ast.walk(node))
             or any(

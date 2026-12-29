@@ -86,6 +86,8 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
         "class _LabeledCM:\n"
         "    def __init__(self) -> None:\n"
         "        setattr(self, 'init_label', 1)\n"
+        "        def _unused_nested() -> None:\n"
+        "            type(self).__exit__ = lambda *args: True\n"
         "    def __enter__(self):\n"
         "        return self\n"
         "    def __exit__(self, *args):\n"
