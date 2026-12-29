@@ -523,9 +523,11 @@ jobs:
           POSTGRES_DIGEST: ${{ needs.verify.outputs.postgres_digest }}
         run: |
           scripts/ci/release_promotion_freshness.sh pin
-          draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
-          if [ "$draft" != "false" ]; then
-            echo "$RELEASE_TAG no longer has a published release page." >&2
+          release_meta=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)
+          draft=$(jq -r .isDraft <<< "$release_meta")
+          prerelease=$(jq -r .isPrerelease <<< "$release_meta")
+          if [ "$draft" != "false" ] || [ "$prerelease" != "false" ]; then
+            echo "$RELEASE_TAG no longer has a published non-prerelease GitHub release (isDraft=$draft, isPrerelease=$prerelease)." >&2
             exit 1
           fi
           gh attestation verify "oci://$REGISTRY/$IMAGE_NAME@$DIGEST" \

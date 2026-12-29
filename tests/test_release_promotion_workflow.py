@@ -686,6 +686,7 @@ def _run_pin_evidence_check(
     tmp_path: Path,
     *,
     draft: str = "false",
+    prerelease: str = "false",
     attestation: str = '[{"verificationResult":{"verified":true}}]',
     attestation_exit_code: int = 0,
 ) -> subprocess.CompletedProcess[str]:
@@ -697,7 +698,7 @@ def _run_pin_evidence_check(
 set -euo pipefail
 case "${1:-} ${2:-}" in
   "release view")
-    printf '%s\n' "$FAKE_RELEASE_DRAFT"
+    printf '{"isDraft":%s,"isPrerelease":%s}\n' "$FAKE_RELEASE_DRAFT" "$FAKE_RELEASE_PRERELEASE"
     ;;
   "attestation verify")
     printf '%s\n' "$FAKE_ATTESTATION"
@@ -726,6 +727,7 @@ esac
         "LEASE_PLANE_DIGEST": DIGEST_L,
         "GITHUB_REPOSITORY": "cirwel/unitares",
         "FAKE_RELEASE_DRAFT": draft,
+        "FAKE_RELEASE_PRERELEASE": prerelease,
         "FAKE_ATTESTATION": attestation,
         "FAKE_ATTESTATION_EXIT_CODE": str(attestation_exit_code),
     }
@@ -747,7 +749,13 @@ def test_pin_evidence_recheck_accepts_a_published_attested_release(tmp_path: Pat
 def test_pin_evidence_recheck_refuses_a_draft_release(tmp_path: Path):
     result = _run_pin_evidence_check(tmp_path, draft="true")
     assert result.returncode != 0
-    assert "no longer has a published release page" in result.stderr
+    assert "no longer has a published non-prerelease GitHub release" in result.stderr
+
+
+def test_pin_evidence_recheck_refuses_a_prerelease(tmp_path: Path):
+    result = _run_pin_evidence_check(tmp_path, prerelease="true")
+    assert result.returncode != 0
+    assert "no longer has a published non-prerelease GitHub release" in result.stderr
 
 
 def test_pin_evidence_recheck_refuses_missing_or_invalid_attestation(tmp_path: Path):
@@ -989,9 +997,37 @@ def test_pin_regenerates_the_published_row_after_the_version_update():
 def test_promotion_verifies_master_first_parent_ancestry_version_and_non_prerelease(tmp_path: Path):
     step = _step("verify", "Require the newest release, ahead of PUBLISHED_VERSION")
     release_page_step = _step("verify", "Require a published release page")
-    assert "isPrerelease" in release_page_step["run"]
     promote_recheck_step = _step("promote", "Revalidate release evidence after approval")
-    assert "isPrerelease" in promote_recheck_step["run"]
+    pin_recheck_step = _step("pin", "Refuse a stale pin re-run")
+    for s in (release_page_step, promote_recheck_step, pin_recheck_step):
+        assert "isPrerelease" in s["run"]
+
+    # Behavioral check on Require a published release page with fake gh
+    gh_bin = tmp_path / "gh-bin"
+    gh_bin.mkdir()
+    fake_gh = gh_bin / "gh"
+    fake_gh.write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_RELEASE_JSON"\n')
+    fake_gh.chmod(0o755)
+    for payload, want_rc in (
+        ('{"isDraft":false,"isPrerelease":false}', 0),
+        ('{"isDraft":false,"isPrerelease":true}', 1),
+        ('{"isDraft":true,"isPrerelease":false}', 1),
+    ):
+        res = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", release_page_step["run"]],
+            env={
+                **os.environ,
+                "PATH": f"{gh_bin}:{os.environ['PATH']}",
+                "GH_TOKEN": "tok",
+                "GITHUB_REPOSITORY": "cirwel/unitares",
+                "RELEASE_TAG": "v2.22.3",
+                "FAKE_RELEASE_JSON": payload,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == want_rc, (payload, res.stderr)
 
     remote = tmp_path / "remote.git"
     repo = tmp_path / "repo"

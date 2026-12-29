@@ -127,7 +127,7 @@ jobs:
             # OCI manifest/repository-absence responses mean the tag is unpublished.
             # Never match generic HTTP 404 or bare "not found", which an auth-token
             # endpoint failure can emit.
-            if printf '%s\n' "$err_text" | grep -Eiq 'manifest unknown|name unknown' \
+            if printf '%s\n' "$err_text" | grep -Eiq 'manifest[ _]unknown|name[ _]unknown|repository name not known to registry|/v2/[^[:space:]]*/manifests/[^[:space:]]*:? 404' \
               || printf '%s\n' "$err_text" | grep -Fiq "$image: not found"; then
               echo "skip=false" >> "$GITHUB_OUTPUT"
               exit 0
