@@ -1566,6 +1566,20 @@ def test_connect_non_tty_and_unhealthy_status_never_consume_first_welcome(tmp_pa
     assert "To set up by hand:" in out
     assert "opencode mcp add --global unitares --" in out
 
+    # Interactive connect that attempts `mcp add` and fails (or OpenCode no-ops) MUST exit 1.
+    fail_dir = tmp_path / "connect_fail"
+    fail_dir.mkdir()
+    fail_calls = _fake_tools(fail_dir, monkeypatch, {"opencode": json.dumps([])})
+    (fail_dir / "bin" / "opencode").write_text(
+        f'#!/bin/sh\necho "opencode $*" >> "{fail_calls}"\n'
+        'if [ "$2" = config ]; then echo "[]"; fi\nexit 0\n'
+    )
+    (fail_dir / "bin" / "opencode").chmod(0o755)
+    _answers(monkeypatch, True)
+    monkeypatch.setattr(local_install.sys.stdin, "isatty", lambda: True)
+    assert local_install.cli_main(["connect"]) == 1
+    assert "entry did not appear in opencode config" in capsys.readouterr().out
+
 
 def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_plugin_healthy(
     tmp_path, monkeypatch, capsys
@@ -1931,6 +1945,29 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert not any("mcp remove" in a for a in mismatch_report["next_actions"])
     by_m = {c["host"]: c for c in mismatch_report["clients"]}
     assert any("UNITARES_LOCAL_PORT=18767" in i for i in by_m["codex"]["issues"])
+
+    # Plain `uvx unitares` without env overrides MUST be flagged when diagnosing a
+    # custom local home on a non-default port.
+    default_fallback_dir = tmp_path / "default_fallback"
+    default_fallback_dir.mkdir()
+    _fake_tools(default_fallback_dir, monkeypatch, {
+        "codex": json.dumps([{
+            "name": "unitares",
+            "enabled": True,
+            "transport": {"type": "stdio", "command": "uvx", "args": ["unitares"]},
+            "auth_status": "unsupported",
+        }]),
+    })
+    custom_home = tmp_path / "custom-local-home"
+    custom_home.mkdir()
+    (custom_home / "server.json").write_text(json.dumps({"port": port}))
+    with local_install._only_server(custom_home):
+        monkeypatch.setattr(local_install, "DEFAULT_PORT", 8767)
+        fb_report = local_install.doctor(custom_home, user_home=user_home, run_probe=False)
+    assert fb_report["ok"] is False
+    codex_fb_issues = fb_report["clients"][0]["issues"]
+    assert any("differs from diagnosed server home" in i for i in codex_fb_issues)
+    assert any("omits UNITARES_LOCAL_PORT" in i for i in codex_fb_issues)
 
     # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
     monkeypatch.setattr(local_install, "DEFAULT_PORT", port)

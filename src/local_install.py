@@ -1397,13 +1397,14 @@ def _welcome(
     offer_missing: bool = False,
     interactive: bool = True,
     record_welcome: bool = True,
-) -> None:
+) -> bool:
     """Set up this computer's agents, check the connection, say what to try.
 
     The first time in full. With `offer_missing=True` (`unitares connect`),
     re-checks installed agents and offers to connect any missing ones without
     repeating or consuming the first-run walkthrough when `record_welcome=False`.
     After the first run, bare `unitares` shows only what still needs doing.
+    Returns True unless an attempted add/remove operation failed.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1416,7 +1417,7 @@ def _welcome(
     env = _entry_environment(home)
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
     print()
-    plugin = waiting_for_uv = False
+    plugin = waiting_for_uv = had_failure = False
     already: list[str] = []  # Tools whose entry was there before; the check does not run it.
     if not found:
         print("No Claude Code, Codex, Antigravity or OpenCode on this computer. In another MCP client,")
@@ -1534,6 +1535,7 @@ def _welcome(
                         failure = str(exc)
                     restore = _shown(restore_cmd, tool)
                     if failure is not None:
+                        had_failure = True
                         print(f"  {tool.name}: could not remove duplicate ({failure}). By hand: {_shown(remove_cmd, tool)}")
                         continue
                     recheck = _listing(path, tool, home)
@@ -1541,8 +1543,10 @@ def _welcome(
                         print(f"  {tool.name}: removed duplicate manual entry. After a reboot, run `uvx unitares` to start the server.")
                         print(f"  To restore it: {restore}")
                     elif recheck.state == "duplicate":
+                        had_failure = True
                         print(f"  {tool.name}: duplicate entry still present. By hand: {_shown(remove_cmd, tool)}")
                     else:
+                        had_failure = True
                         print(f"  {tool.name}: warning — UNITARES is no longer verified connected after removal.")
                         print(f"  To restore it: {restore}")
             else:
@@ -1580,8 +1584,10 @@ def _welcome(
                     if failure is None:
                         print(f"  {tool.name}: set up. Its next new session can use UNITARES.")
                     elif tool.program == "opencode" and failure.startswith("entry did not appear"):
+                        had_failure = True
                         print(f"  {tool.name}: not set up ({failure}).")
                     else:
+                        had_failure = True
                         print(f"  {tool.name}: not set up ({failure}). By hand: {_shown(command, tool)}")
                 offered = []
             later = [(tool, path) for tool, path, unknown in missing if unknown or not should_offer] + offered
@@ -1603,7 +1609,7 @@ def _welcome(
                 print(f"Entries already in {_listed(already)} were not checked here;"
                       " their tool's `mcp list` shows how each is set.")
     if not first or not record_welcome:
-        return
+        return not had_failure
     if not waiting_for_uv:  # Otherwise the next start, after uv is installed, offers it again.
         (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
     print()
@@ -1620,6 +1626,7 @@ def _welcome(
         print("entry set up here (`claude mcp remove unitares -s user`, `codex mcp remove unitares`),")
         print("or every tool shows twice. The plugin does not start the server: after that, type")
         print("`uvx unitares` after each restart. Antigravity keeps its entry. OpenCode does too.")
+    return not had_failure
 
 
 def _installed_version() -> str:
@@ -1933,6 +1940,24 @@ def _inspect_client_report(
                             f"which connects only to loopback, not remote UNITARES_SERVER_URL ({exp_host})"
                         )
                     else:
+                        env_exposed = tool.program in ("codex", "opencode")
+                        default_home = (user_home / ".local" / "share").resolve() / "unitares" / "server"
+                        home_raw = stdio_env.get("UNITARES_LOCAL_HOME", "").strip()
+                        effective_home = (
+                            Path(home_raw).expanduser().resolve()
+                            if home_raw
+                            else (default_home if env_exposed else None)
+                        )
+                        same_local_home = (
+                            server_mode == "local"
+                            and effective_home is not None
+                            and effective_home == server_home_path.resolve()
+                        )
+                        if server_mode == "local" and effective_home is not None and not same_local_home:
+                            issues.append(
+                                f"{tool.name}: entry {entry.name!r} uses server home {effective_home}, "
+                                f"which differs from diagnosed server home {server_home_path}"
+                            )
                         port_raw = stdio_env.get("UNITARES_LOCAL_PORT", "").strip()
                         if port_raw:
                             if not port_raw.isdigit() or not 0 < int(port_raw) < 65536:
@@ -1944,13 +1969,11 @@ def _inspect_client_report(
                                     f"{tool.name}: entry {entry.name!r} sets UNITARES_LOCAL_PORT={port_raw}, "
                                     f"but diagnosed UNITARES is on port {exp_port}"
                                 )
-                        home_raw = stdio_env.get("UNITARES_LOCAL_HOME", "").strip()
-                        if home_raw and server_mode == "local":
-                            if Path(home_raw).expanduser().resolve() != server_home_path.resolve():
-                                issues.append(
-                                    f"{tool.name}: entry {entry.name!r} sets UNITARES_LOCAL_HOME={home_raw}, "
-                                    f"which differs from diagnosed server home {server_home_path}"
-                                )
+                        elif env_exposed and not same_local_home and exp_port != DEFAULT_PORT:
+                            issues.append(
+                                f"{tool.name}: entry {entry.name!r} omits UNITARES_LOCAL_PORT "
+                                f"(defaults to port {DEFAULT_PORT}), but diagnosed UNITARES is on port {exp_port}"
+                            )
                 continue
             c_scheme, c_host, c_port = ep
             c_loopback = _is_loopback_host(c_host)
@@ -2339,13 +2362,15 @@ def cli_main(argv: list[str] | None = None) -> int:
             port = ensure_running(announce=interactive)
             code = _show_status(server_home())
             if code == 0:
-                _welcome(
+                ok = _welcome(
                     server_home(),
                     port,
                     offer_missing=True,
                     interactive=interactive,
                     record_welcome=False,
                 )
+                if not ok:
+                    code = 1
             return code
         interactive = sys.stdin.isatty()
         port = ensure_running(announce=True) if interactive else ensure_running()
