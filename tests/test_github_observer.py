@@ -5877,3 +5877,144 @@ def test_round11_temporal_slot_closure_rerun_claims_wh_failures_and_truncated_ex
             checked_head_shas={discarded_h2},
         )
         assert now_evs == []
+
+
+def test_questions_do_not_open_or_close_claims_and_multi_pr_excerpts_scope_per_pr(pr_open):
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+
+    # 1. Questions must neither open claims nor close them as corrections.
+    for q in (
+        "PR #1: Are all tests passing?",
+        "Are all tests passing?",
+        "Is CI green?",
+        "PR #1: Did CI fail?",
+        "Did smoke fail?",
+        "Why did tests fail?",
+    ):
+        assert ev.is_success_claim(q) is False
+        assert ev.is_claim_correction(q) is False
+
+    # A declarative sentence following a question is still evaluated normally.
+    assert ev.is_claim_correction("PR #1: Did CI fail? Smoke failed on 3.14.") is True
+    assert ev.is_success_claim("PR #1: Did CI fail? All tests pass now.") is True
+
+    ci_fail = [
+        {
+            "type": "github.ci_result",
+            "source_fingerprint": f"{RID}:run:8001",
+            "pr": 1,
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "workflow": "Tests",
+            "check_name": "Tests",
+            "run_started_at": "2026-11-14T00:08:00Z",
+            "observed_at": "2026-11-14T00:10:00Z",
+        }
+    ]
+    pr1 = dict(pr_open, number=1, head={"sha": head_a, "ref": "feat/pr-1"})
+    pr2 = dict(pr_open, number=2, head={"sha": head_a, "ref": "feat/pr-2"})
+    peers = [
+        {"repo": REPO, "pr": 1, "head_ref": "feat/pr-1", "created_at": "2026-11-14T00:00:00Z", "end_at": None},
+        {"repo": REPO, "pr": 2, "head_ref": "feat/pr-2", "created_at": "2026-11-14T00:00:00Z", "end_at": None},
+    ]
+
+    # Question cannot open a claim; later question cannot close an open claim.
+    evs_q_open, _ = ev.claim_checked_events(
+        REPO,
+        pr1,
+        ci_fail,
+        [_checkin(1201, "2026-11-14T00:05:00Z", "PR #1: Are all tests passing?")],
+        AGENT,
+        agent_prs=peers,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_q_open == []
+
+    evs_q_close, _ = ev.claim_checked_events(
+        REPO,
+        pr1,
+        ci_fail,
+        [
+            _checkin(1202, "2026-11-14T00:05:00Z", "PR #1: All tests pass."),
+            _checkin(1203, "2026-11-14T00:15:00Z", "PR #1: Did CI fail?"),
+        ],
+        AGENT,
+        agent_prs=peers,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_q_close] == [
+        (1202, "open", None),
+    ]
+
+    # 2. Multi-PR excerpt: claim on PR #1 must NOT open a claim on PR #2.
+    multi_checkin = [_checkin(1204, "2026-11-14T00:05:00Z", "PR #1: tests pass. PR #2: updated docs.")]
+    evs_pr1, _ = ev.claim_checked_events(
+        REPO,
+        pr1,
+        ci_fail,
+        multi_checkin,
+        AGENT,
+        agent_prs=peers,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert [(e["checkin_state_id"], e["status"]) for e in evs_pr1] == [(1204, "open")]
+
+    ci_fail_pr2 = [dict(ci_fail[0], pr=2, source_fingerprint=f"{RID}:run:8002")]
+    evs_pr2, _ = ev.claim_checked_events(
+        REPO,
+        pr2,
+        ci_fail_pr2,
+        multi_checkin,
+        AGENT,
+        agent_prs=peers,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_pr2 == []
+
+    # Ambiguous single-clause multi-PR excerpt is withheld for both PRs.
+    ambig_checkin = [_checkin(1205, "2026-11-14T00:05:00Z", "PR #1: tests pass, PR #2: updated docs")]
+    for pr_obj, ci_list in ((pr1, ci_fail), (pr2, ci_fail_pr2)):
+        evs_ambig, _ = ev.claim_checked_events(
+            REPO,
+            pr_obj,
+            ci_list,
+            ambig_checkin,
+            AGENT,
+            agent_prs=peers,
+            pr_commit_shas=[head_a],
+            checked_head_shas={head_a},
+        )
+        assert evs_ambig == []
+
+    # Joint multi-PR subject ("PRs #1 and #2: all tests pass.") still applies to both.
+    joint_checkin = [_checkin(1206, "2026-11-14T00:05:00Z", "PRs #1 and #2: all tests pass.")]
+    for pr_obj, ci_list in ((pr1, ci_fail), (pr2, ci_fail_pr2)):
+        evs_joint, _ = ev.claim_checked_events(
+            REPO,
+            pr_obj,
+            ci_list,
+            joint_checkin,
+            AGENT,
+            agent_prs=peers,
+            pr_commit_shas=[head_a],
+            checked_head_shas={head_a},
+        )
+        assert [(e["checkin_state_id"], e["status"]) for e in evs_joint] == [(1206, "open")]
+
+    # Truncation safety is preserved after scoping a multi-PR excerpt.
+    trunc_multi = [_checkin(1207, "2026-11-14T00:05:00Z", "PR #1: tests pass. PR #2: updated docs\u2026")]
+    evs_trunc, _ = ev.claim_checked_events(
+        REPO,
+        pr1,
+        ci_fail,
+        trunc_multi,
+        AGENT,
+        agent_prs=peers,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_trunc == []

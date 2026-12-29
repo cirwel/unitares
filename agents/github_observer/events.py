@@ -545,7 +545,7 @@ DEFAULT_CORRECTION_PATTERN = re.compile(
 )
 
 _CLAUSE_SPLIT_RE = re.compile(
-    r"((?:\.(?=\s|$))+|\u2026+(?=\s)|\.{2,}(?=\s)|[;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
+    r"((?:\.(?=\s|$))+|\u2026+(?=\s)|\.{2,}(?=\s)|(?<=\?)(?!\?)\s+|[;!\n]+|\s+[—–-]\s+|\b(?:but|however|although|though|whereas)\b)",
     re.IGNORECASE,
 )
 _CONTRASTIVE_SEP_RE = re.compile(r"\b(?:but|however|although|though|whereas)\b", re.IGNORECASE)
@@ -789,7 +789,14 @@ def _find_partial_pass_ratios(cleaned: str) -> list[re.Match[str]]:
     return hits
 
 
+def _is_interrogative_clause(clause: str) -> bool:
+    """True when a clause is a question rather than an assertion."""
+    return clause.rstrip(" \t\r\n\"'\u201d\u2019)]").endswith("?")
+
+
 def _clause_has_active_failure(clause: str) -> bool:
+    if _is_interrogative_clause(clause):
+        return False
     cleaned = _BENIGN_ZERO_RE.sub(" ", clause)
     for p_match in _find_partial_pass_ratios(cleaned):
         p_prefix = cleaned[: p_match.start()]
@@ -829,6 +836,8 @@ def _clause_has_active_failure(clause: str) -> bool:
 
 
 def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool:
+    if _is_interrogative_clause(clause):
+        return False
     if _CONDITIONAL_CLAUSE_RE.search(clause) or _TO_PASS_RE.search(clause):
         return False
     for match in claim_pattern.finditer(clause):
@@ -914,6 +923,8 @@ def is_success_claim(
 
 
 def _clause_has_valid_correction(clause: str, correction_pattern: re.Pattern[str]) -> bool:
+    if _is_interrogative_clause(clause):
+        return False
     cleaned = _BENIGN_ZERO_RE.sub(" ", clause)
     for p_match in _find_partial_pass_ratios(cleaned):
         p_prefix = cleaned[: p_match.start()]
@@ -1008,6 +1019,141 @@ def _branch_mentioned_in_excerpt(ref: str, excerpt: str) -> bool:
             re.IGNORECASE,
         )
     )
+
+
+_JOINT_LIST_SEP_RE = re.compile(r"^(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*|\s*/\s*)+$", re.IGNORECASE)
+
+
+def _clause_pr_targets(
+    clause: str,
+    peer_nums: set[int],
+    peers: Sequence[Mapping[str, Any]],
+) -> tuple[set[tuple[str | None, int]], bool]:
+    """Return ``(referenced_targets, ambiguous)`` for a single clause.
+
+    ``ambiguous=True`` means the clause names multiple distinct PRs outside a
+    single joint subject list (e.g. ``PR #1 tests pass, PR #2 updated docs``),
+    so its assertions cannot be safely attributed to a specific PR.
+    """
+    repo_matches = list(_REPO_PR_RE.finditer(clause))
+    if repo_matches:
+        distinct = {(m.group(1).lower(), int(m.group(2))) for m in repo_matches}
+        if len(distinct) == 1:
+            return distinct, False
+        joint = all(
+            _JOINT_LIST_SEP_RE.match(clause[repo_matches[i].end() : repo_matches[i + 1].start()])
+            for i in range(len(repo_matches) - 1)
+        )
+        return (distinct, False) if joint else (set(), True)
+
+    explicit_spans = list(_EXPLICIT_PR_SPAN_RE.finditer(clause))
+    if explicit_spans:
+        all_nums = {
+            int(num)
+            for m in explicit_spans
+            for num in _DIGITS_RE.findall(m.group(0))
+        }
+        if len(all_nums) == 1 or len(explicit_spans) == 1:
+            return {(None, n) for n in all_nums}, False
+        joint = all(
+            _JOINT_LIST_SEP_RE.match(clause[explicit_spans[i].end() : explicit_spans[i + 1].start()])
+            for i in range(len(explicit_spans) - 1)
+        )
+        return ({(None, n) for n in all_nums}, False) if joint else (set(), True)
+
+    bare_matches = [m for m in _HASH_NUM_RE.finditer(clause) if int(m.group(1)) in peer_nums]
+    if bare_matches:
+        distinct_nums = {int(m.group(1)) for m in bare_matches}
+        if len(distinct_nums) == 1:
+            return {(None, next(iter(distinct_nums)))}, False
+        joint = all(
+            _JOINT_LIST_SEP_RE.match(clause[bare_matches[i].end() : bare_matches[i + 1].start()])
+            for i in range(len(bare_matches) - 1)
+        )
+        return ({(None, n) for n in distinct_nums}, False) if joint else (set(), True)
+
+    branch_hits: set[tuple[str | None, int]] = set()
+    for p in peers:
+        ref = p.get("head_ref")
+        if isinstance(ref, str) and _branch_mentioned_in_excerpt(ref, clause):
+            branch_hits.add((str(p.get("repo") or "").lower(), int(p["pr"])))
+    if branch_hits:
+        return (branch_hits, False) if len(branch_hits) == 1 else (set(), True)
+    return set(), False
+
+
+def scoped_excerpt_for_pr(
+    excerpt: str,
+    repo: str,
+    pr_number: int,
+    head_ref: str | None,
+    *,
+    agent_prs: Collection[Mapping[str, Any]],
+    other_agent_prs: Collection[int],
+) -> str:
+    """Return the portion of ``excerpt`` scoped to ``(repo, pr_number)``.
+
+    When an excerpt names only one PR (or none), returns ``excerpt`` unchanged.
+    When an excerpt names multiple distinct PRs, keeps only clauses whose active
+    PR reference includes ``(repo, pr_number)`` and withholds clauses that
+    ambiguously mix multiple PRs outside a single joint subject list.
+    """
+    repo_lower = repo.lower()
+    peers: list[dict[str, Any]] = [dict(p) for p in agent_prs]
+    if not peers:
+        peers = [{"repo": repo, "pr": pr_number, "head_ref": head_ref}]
+        for num in other_agent_prs:
+            if int(num) != pr_number:
+                peers.append({"repo": repo, "pr": int(num), "head_ref": None})
+    elif not any(
+        str(p.get("repo") or "").lower() == repo_lower and int(p["pr"]) == pr_number
+        for p in peers
+    ):
+        peers.append({"repo": repo, "pr": pr_number, "head_ref": head_ref})
+    peer_nums = {int(p["pr"]) for p in peers}
+
+    # Fast path: single-PR or unqualified excerpts need no clause filtering.
+    repo_refs = {(r.lower(), int(n)) for r, n in _REPO_PR_RE.findall(excerpt)}
+    explicit_nums = {
+        int(num)
+        for span in _EXPLICIT_PR_SPAN_RE.findall(excerpt)
+        for num in _DIGITS_RE.findall(span)
+    }
+    bare_nums = {int(n) for n in _HASH_NUM_RE.findall(excerpt)} & peer_nums
+    branch_targets = {
+        (str(p.get("repo") or "").lower(), int(p["pr"]))
+        for p in peers
+        if isinstance(p.get("head_ref"), str) and _branch_mentioned_in_excerpt(p["head_ref"], excerpt)
+    }
+    all_nums = {n for _, n in repo_refs} | explicit_nums | bare_nums | {n for _, n in branch_targets}
+    distinct_repos = {r for r, _ in repo_refs} | {r for r, _ in branch_targets}
+    if len(all_nums) <= 1 and len(distinct_repos) <= 1:
+        return excerpt
+
+    truncated = is_truncated_excerpt(excerpt)
+    clause_pairs = _split_clauses_with_seps(excerpt)
+    active_targets: set[tuple[str | None, int]] | None = None
+    kept: list[tuple[str, str]] = []
+    for sep, clause in clause_pairs:
+        refs, ambiguous = _clause_pr_targets(clause, peer_nums, peers)
+        if ambiguous:
+            active_targets = None
+            continue
+        if refs:
+            active_targets = refs
+        if active_targets and (
+            (repo_lower, pr_number) in active_targets or (None, pr_number) in active_targets
+        ):
+            kept.append((sep, clause))
+    if not kept:
+        return ""
+    parts: list[str] = [kept[0][1]]
+    for sep, clause in kept[1:]:
+        parts.append(f"{sep} {clause}" if sep and not sep[-1].isspace() else f"{sep}{clause}")
+    scoped = "".join(parts).strip()
+    if truncated and not is_truncated_excerpt(scoped):
+        scoped += "\u2026"
+    return scoped
 
 
 def checkin_applies_to_pr(
@@ -1435,7 +1581,17 @@ def claim_checked_events(
                 pr_end_at=current_pr_summary.get("end_at"),
             ):
                 continue
-            filtered.append({**item, "_ts": dt, "_excerpt": clean_excerpt})
+            scoped_excerpt = scoped_excerpt_for_pr(
+                clean_excerpt,
+                repo,
+                pr_number,
+                current_head_ref,
+                agent_prs=subject_prs,
+                other_agent_prs=subject_other_nums,
+            )
+            if not scoped_excerpt:
+                continue
+            filtered.append({**item, "_ts": dt, "_excerpt": scoped_excerpt})
         filtered.sort(key=lambda c: (c["_ts"], int(c["state_id"])))
         return filtered
 
