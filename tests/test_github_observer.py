@@ -6628,6 +6628,62 @@ def test_unrelated_body_typo_edit_and_pending_sibling_attempt2_do_not_falsely_cl
     )
     assert evs_queued == []
 
+    # 7. Codex P2: same-second sibling run (registered at 00:20:00 == rerun pass 00:20:00)
+    # must block closure both while pending and after failing at 00:25:00.
+    pending_same_sec = {
+        head_a: [
+            {
+                "slot": ("actions", "Tests", "pull_request"),
+                "registered_at": datetime(2026, 11, 14, 0, 20, tzinfo=timezone.utc),
+                "started_at": datetime(2026, 11, 14, 0, 20, tzinfo=timezone.utc),
+                "attempt": 1,
+                "id": 9307,
+            }
+        ]
+    }
+    evs_same_sec_pending, _ = ev.claim_checked_events(
+        REPO,
+        pr_base,
+        ci_with_pass,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1240: saved_1240},
+        pr_commit_shas=[head_a],
+        pending_head_shas=frozenset({head_a}),
+        pending_runs_by_head=pending_same_sec,
+        checked_head_shas={head_a},
+    )
+    assert evs_same_sec_pending == []
+
+    ci_same_sec_failed = [
+        *ci_with_pass,
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9307,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "created_at": "2026-11-14T00:20:00Z",
+            "run_started_at": "2026-11-14T00:20:00Z",
+            "observed_at": "2026-11-14T00:25:00Z",
+            "fingerprint": f"{RID}#3259:ci:9307:1",
+        },
+    ]
+    evs_same_sec_failed, _ = ev.claim_checked_events(
+        REPO,
+        pr_base,
+        ci_same_sec_failed,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1240: saved_1240},
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_same_sec_failed == []
+
 
 def test_same_name_different_workflow_ids_and_stale_external_check_block_closure(pr_open):
     """Codex P1 & P2:

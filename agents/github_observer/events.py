@@ -2164,7 +2164,7 @@ def claim_checked_events(
                             if isinstance(p_run.get("started_at"), datetime)
                             else None
                         )
-                    if isinstance(p_eff_start, datetime) and p_eff_start >= step_ts:
+                    if isinstance(p_eff_start, datetime) and p_eff_start > step_ts:
                         continue
                     done_attempt = int(done.get("attempt") or 1)
                     done_id = int(done.get("run_id") or done.get("check_run_id") or 0)
@@ -2188,7 +2188,7 @@ def claim_checked_events(
                     if later_ci["_ts"] <= step_ts:
                         continue
                     later_start = _ci_exec_start(later_ci)
-                    if later_start is None or later_start >= step_ts:
+                    if later_start is None or later_start > step_ts:
                         continue
                     blocked_by_in_flight = True
                     break
