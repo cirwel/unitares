@@ -117,6 +117,7 @@ The dashboard's **Activity** tab shows counts by default. Operators can see path
 |---|---|
 | Claude Code, Codex, Antigravity, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds per-edit leases for supported tools in Claude Code, Codex, and Antigravity |
 | Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) (`hermes plugins install cirwel/unitares-host-adapter`) |
+| T3 Code | [Connect UNITARES and check an earlier decision across threads](docs/integration/T3_CODE.md) |
 | Any other MCP client | [MCP setup](docs/integration/MCP_CLIENTS.md) |
 | Your own Python agent | [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) |
 
