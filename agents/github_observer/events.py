@@ -2115,6 +2115,8 @@ def claim_checked_events(
             idx_ci = 0
             while idx_ci < len(on_head):
                 step_ts = on_head[idx_ci]["_ts"]
+                if _head_superseded_at(cand_head, step_ts):
+                    break
                 while idx_ci < len(on_head) and on_head[idx_ci]["_ts"] == step_ts:
                     ci = on_head[idx_ci]
                     slot = _closure_slot(ci, run_events_by_id, run_workflow_ids_by_id)

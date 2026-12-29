@@ -6792,3 +6792,59 @@ def test_same_name_different_workflow_ids_and_stale_external_check_block_closure
         (1252, "open", None),
         (1252, "closed", "ci_passed"),
     ]
+
+    # Codex P1: a stale head A's rerun passing at 00:30 AFTER newer head B started/failed
+    # at 00:20 must NOT close the claim while head B remains red.
+    head_b = HEAD
+    pr_ab = dict(pr_open, number=3259, head={"sha": head_b, "ref": "feat/stale-head-rerun"})
+    ci_ab = [
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9701,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "observed_at": "2026-11-14T00:10:00Z",
+            "fingerprint": f"{RID}#3259:ci:9701:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9702,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_b,
+            "conclusion": "failure",
+            "observed_at": "2026-11-14T00:20:00Z",
+            "fingerprint": f"{RID}#3259:ci:9702:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9701,
+            "attempt": 2,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "run_started_at": "2026-11-14T00:22:00Z",
+            "observed_at": "2026-11-14T00:30:00Z",
+            "fingerprint": f"{RID}#3259:ci:9701:2",
+        },
+    ]
+    evs_stale_head, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_ab,
+        [_checkin(1253, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a, head_b],
+        checked_head_shas={head_a, head_b},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_stale_head] == [
+        (1253, "open", None),
+    ]
