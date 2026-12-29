@@ -7068,6 +7068,48 @@ def test_same_name_different_workflow_ids_and_stale_external_check_block_closure
         (1256, "open", None),
     ]
 
+    # Codex P1: two-poll variant — Poll 1 sees Unit fail while Integration is still
+    # pending (persisting only Unit); Poll 2 sees Integration finish failing on head A
+    # and head B pass Unit while Integration is skipped -> must NOT close!
+    evs_poll1, recs_poll1 = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        [ci_two_fails_one_skipped[0]],
+        [_checkin(1257, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a],
+        pending_head_shas=frozenset({head_a}),
+        pending_runs_by_head={
+            head_a: [
+                {
+                    "slot": ("actions", "id:302", "pull_request"),
+                    "registered_at": datetime(2026, 11, 14, 0, 6, tzinfo=timezone.utc),
+                    "started_at": datetime(2026, 11, 14, 0, 6, tzinfo=timezone.utc),
+                    "attempt": 1,
+                    "id": 9912,
+                }
+            ]
+        },
+        checked_head_shas={head_a},
+    )
+    assert [(e["checkin_state_id"], e["status"]) for e in evs_poll1] == [(1257, "open")]
+    saved_1257 = next(iter(recs_poll1.values()))
+    assert saved_1257["failing_slots"] == [["actions", "id:301", "pull_request"]]
+
+    evs_poll2, recs_poll2 = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_two_fails_one_skipped,
+        [_checkin(1257, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1257: saved_1257},
+        pr_commit_shas=[head_a, head_b],
+        checked_head_shas={head_a, head_b},
+    )
+    assert evs_poll2 == []
+    refreshed_1257 = next(iter(recs_poll2.values()))
+    assert ["actions", "id:302", "pull_request"] in refreshed_1257["failing_slots"]
+
     # Codex P2: quoted/backticked examples in check-in excerpts must neither open nor close claims.
     for quoted_example in (
         "Added a fixture containing `CI failed.`.",

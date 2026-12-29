@@ -1216,6 +1216,24 @@ def run_cycle(
                             claims_state.drop_open_claim(fingerprint.rsplit(":", 1)[0])
                     else:
                         counts["writes_failed"] += 1
+                if prior_claims:
+                    for prior_sid, prior_rec in prior_claims.items():
+                        ckey = claim_key(pr, int(prior_sid))
+                        updated_rec = claim_records.get(ckey)
+                        if (
+                            updated_rec is not None
+                            and not seen(f"{ckey}:closed")
+                            and ckey not in settled_this_pr
+                            and not claims_state.has_settled_claim(ckey)
+                            and updated_rec.get("failing_slots") != prior_rec.get("failing_slots")
+                        ):
+                            claims_state.put_open_claim(
+                                ckey,
+                                str(updated_rec["repo_id"]),
+                                int(pr["number"]),
+                                int(prior_sid),
+                                updated_rec,
+                            )
     finally:
         # Also after a read error ends the poll early: released outcomes do
         # not wait on GitHub.

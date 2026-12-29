@@ -1773,6 +1773,35 @@ def claim_checked_events(
             return min(cands) if cands else None
         return parse_iso_utc(ci_item.get("run_started_at") or ci_item.get("started_at"))
 
+    def _opening_wave_failures(
+        paired_head: str | None,
+        eligible_head_ci: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not eligible_head_ci:
+            return []
+        first_item = eligible_head_ci[0]
+        wave_end = first_item["_ts"]
+        wave: list[dict[str, Any]] = [first_item]
+        for ci_item in eligible_head_ci[1:]:
+            ci_start = _ci_exec_start(ci_item)
+            if ci_start is not None and ci_start > wave_end:
+                continue
+            wave.append(ci_item)
+            if ci_item["_ts"] > wave_end:
+                wave_end = ci_item["_ts"]
+        initial_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
+        for ci_item in wave:
+            slot = _opening_slot(ci_item)
+            if slot not in initial_by_slot:
+                initial_by_slot[slot] = ci_item
+        fails = [
+            ci_item
+            for ci_item in initial_by_slot.values()
+            if ci_item.get("conclusion") in CI_FAILURE_CONCLUSIONS
+        ]
+        fails.sort(key=lambda r: (r["_ts"], str(r.get("fingerprint") or "")))
+        return fails
+
     def _head_can_close(
         open_head: str | None,
         cand_head: str,
@@ -1879,27 +1908,7 @@ def claim_checked_events(
             for ci in eligible_ci
             if (ci.get("head_sha") == paired_head if paired_head is not None else ci is first_ci)
         ]
-        # Bound the initial wave by execution overlap: a separate run registered
-        # strictly after the initial wave finished belongs to a later execution,
-        # not the wave that already answered this claim.
-        wave_end = first_ci["_ts"]
-        same_wave: list[dict[str, Any]] = [first_ci]
-        for ci in head_ci[1:]:
-            ci_start = _ci_exec_start(ci)
-            if ci_start is not None and ci_start > wave_end:
-                continue
-            same_wave.append(ci)
-            if ci["_ts"] > wave_end:
-                wave_end = ci["_ts"]
-        initial_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
-        for ci in same_wave:
-            slot = _opening_slot(ci)
-            if slot not in initial_by_slot:
-                initial_by_slot[slot] = ci
-
-        failing = [
-            ci for ci in initial_by_slot.values() if ci.get("conclusion") in CI_FAILURE_CONCLUSIONS
-        ]
+        failing = _opening_wave_failures(paired_head, head_ci)
         if not failing:
             if (
                 settled_claim_keys is not None
@@ -1911,7 +1920,6 @@ def claim_checked_events(
             ):
                 settled_claim_keys.add(ckey_candidate)
             continue
-        failing.sort(key=lambda r: (r["_ts"], str(r.get("fingerprint") or "")))
         fail_ci = failing[0]
         if supersede_ts is not None and fail_ci["_ts"] >= supersede_ts:
             # The agent corrected or superseded this claim before the failing
@@ -1961,7 +1969,9 @@ def claim_checked_events(
             **ci_meta,
         }
         if fail_ci.get("source") == "actions" and fail_ci.get("run_id") is not None:
-            record["ci_event"] = str((run_events_by_id or {}).get(int(fail_ci["run_id"])) or "")
+            record["ci_event"] = str(
+                fail_ci.get("ci_event") or (run_events_by_id or {}).get(int(fail_ci["run_id"])) or ""
+            )
             wf_id = (
                 fail_ci.get("workflow_id")
                 if fail_ci.get("workflow_id") is not None
@@ -2079,6 +2089,30 @@ def claim_checked_events(
                     required_open_slots.append(slot_t)
         if open_slot is not None and open_slot not in required_open_slots:
             required_open_slots.append(open_slot)
+        # Refresh failing slots from the opening wave on ``open_head`` so a sibling
+        # workflow that was still running on the first poll and failed later is
+        # still required to pass before emitting ``ci_passed``.
+        if isinstance(open_head, str) and open_head:
+            claim_checkin_dt = parse_iso_utc(claim.get("checkin_ts"))
+            wave_floor = claim_checkin_dt if claim_checkin_dt is not None else open_ts
+            wave_ceil = (
+                claim_checkin_dt + claim_window
+                if claim_checkin_dt is not None
+                else open_ts + claim_window
+            )
+            open_head_verdicts = [
+                ci
+                for ci in verdict_ci
+                if ci.get("head_sha") == open_head
+                and wave_floor <= ci["_ts"] <= wave_ceil
+                and (pr_merged_dt is None or ci["_ts"] <= pr_merged_dt)
+            ]
+            for f_ci in _opening_wave_failures(open_head, open_head_verdicts):
+                f_slot = _closure_slot(f_ci, run_events_by_id, run_workflow_ids_by_id)
+                if f_slot not in required_open_slots:
+                    required_open_slots.append(f_slot)
+        if required_open_slots:
+            stored_record["failing_slots"] = [list(s) for s in required_open_slots]
         candidate_heads: list[str] = []
         for ci in verdict_ci:
             c_sha = ci.get("head_sha")
