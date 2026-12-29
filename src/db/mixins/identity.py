@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from ..base import IdentityRecord
 from src.logging_utils import get_logger
@@ -296,10 +296,11 @@ class IdentityMixin:
                 )
             return "UPDATE 1" in result
 
-    async def set_response_waiting(
-        self, agent_id: str, *, waiting: bool, lifecycle_event: dict[str, Any],
+    async def transition_response_state(
+        self, agent_id: str, *, transition: Literal["complete", "resume", "unstick"],
+        lifecycle_event: dict[str, Any],
     ) -> bool:
-        """Complete a response or resume a wait under the checkpoint row locks.
+        """Complete, resume or clear an active loop under the checkpoint locks.
 
         The caller has checked ownership. Recheck lifecycle here so a stale
         cache cannot overwrite a concurrent pause or archival. A refused
@@ -307,7 +308,11 @@ class IdentityMixin:
         """
         from src.agent_metadata_model import AgentMetadata
 
-        target = "waiting_input" if waiting else "active"
+        allowed = {
+            "complete": ("active", "waiting_input"),
+            "resume": ("waiting_input",),
+            "unstick": ("active",),
+        }[transition]
         async with self.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
@@ -319,24 +324,32 @@ class IdentityMixin:
                      FOR UPDATE OF a, i
                     """, agent_id,
                 )
-                if not row or row["status"] not in ("active", "waiting_input"):
-                    return False
-                if not waiting and row["status"] != "waiting_input":
+                if not row or row["status"] not in allowed:
                     return False
 
                 events = row["events"]
                 if isinstance(events, str):
                     events = json.loads(events)
                 history = [*(events or []), lifecycle_event]
-                patch = {
-                    "response_completed": waiting,
-                    "lifecycle_events": history[-AgentMetadata.MAX_LIFECYCLE_EVENTS:],
-                }
-                if waiting:
+                patch = {"lifecycle_events": history[-AgentMetadata.MAX_LIFECYCLE_EVENTS:]}
+                if transition == "complete":
                     patch["last_response_at"] = lifecycle_event["timestamp"]
                 else:
                     patch.update(loop_detected_at=None, loop_cooldown_until=None)
 
+                if transition == "unstick":
+                    # A loop reset is not a lifecycle transition. Preserve
+                    # both statuses and all response and pause evidence.
+                    result = await conn.execute(
+                        """UPDATE core.identities
+                              SET metadata = metadata || ($2::text)::jsonb, updated_at = now()
+                            WHERE agent_id = $1""",
+                        agent_id, json.dumps(patch),
+                    )
+                    return result == "UPDATE 1"
+
+                target = "waiting_input" if transition == "complete" else "active"
+                patch["response_completed"] = transition == "complete"
                 agent = await conn.execute(
                     "UPDATE core.agents SET status = $2, updated_at = now() WHERE id = $1",
                     agent_id, target,

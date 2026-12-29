@@ -156,12 +156,17 @@ async def _resume_with_persistence(
     }
     was_waiting = resume_wait or meta.status == "waiting_input"
     try:
-        if was_waiting:
-            if not await storage_module.set_response_waiting(
-                agent_uuid, waiting=False, lifecycle_event=event_entry,
-            ):
+        if was_waiting or meta.status == "active":
+            # A cached active status grants no authority to lift a newer hold.
+            if was_waiting:
+                applied = await storage_module.set_response_waiting(
+                    agent_uuid, waiting=False, lifecycle_event=event_entry,
+                )
+            else:
+                applied = await storage_module.clear_active_loop(agent_uuid, lifecycle_event=event_entry)
+            if not applied:
                 return [error_response(
-                    "Cannot resume this wait. Check the current lifecycle state.",
+                    "Cannot resume this agent. Check the current lifecycle state.",
                     error_code="AGENT_NOT_RESUMABLE", error_category="state_error",
                 )]
         else:
