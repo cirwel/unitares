@@ -679,13 +679,16 @@ def serve() -> int:
         import pixeltable_pgserver
 
         home.chmod(0o700)
-        settings = read_settings(home)  # Before anything is started for a file that cannot be read.
-        program = install_program(home)
-        if stopping:
-            return 0
+        # Check/prepare the socket root before read_settings or install_program
+        # so callers that must refuse (root or no short parent) fail fast
+        # without writing settings.toml or copying the program tree.
         pgdata, private_socket_root = _prepare_pg_socket_root(home)
         database = None
         try:
+            settings = read_settings(home)  # Before anything is started for a file that cannot be read.
+            program = install_program(home)
+            if stopping:
+                return 0
             if private_socket_root is not None:
                 pixeltable_pgserver.PostgresServer.runtime_path = private_socket_root
             database = pixeltable_pgserver.get_server(pgdata)
