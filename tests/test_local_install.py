@@ -960,6 +960,64 @@ def test_long_pgdata_path_error_names_the_byte_limit(monkeypatch, tmp_path):
     assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)
 
 
+def test_long_pgdata_path_uses_private_0700_socket_root_for_non_root(monkeypatch, tmp_path):
+    short_home = Path("/tmp/u-short")
+    pgdata, sock_root = local_install._prepare_pg_socket_root(short_home)
+    assert pgdata == short_home / "database"
+    assert sock_root is None
+
+    long_home = tmp_path / ("a" * 90)
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
+
+    # Non-root with long path gets a short owner-only 0700 socket root.
+    pgdata, sock_root = local_install._prepare_pg_socket_root(long_home)
+    try:
+        assert pgdata == long_home / "database"
+        assert sock_root is not None and sock_root.is_dir()
+        assert (sock_root.stat().st_mode & 0o777) == 0o700
+        assert len(os.fsencode(sock_root)) + local_install._PGSERVER_HASH_SUFFIX_BYTES <= local_install._MAX_PGDATA_BYTES
+    finally:
+        if sock_root is not None:
+            sock_root.rmdir()
+
+    # Prefers an existing short 0700 XDG_RUNTIME_DIR owned by the caller.
+    short_xdg = Path(local_install.tempfile.mkdtemp(prefix="ux-", dir="/tmp"))
+    try:
+        short_xdg.chmod(0o700)
+        monkeypatch.setattr(local_install.os, "geteuid", lambda: short_xdg.stat().st_uid)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_xdg))
+        _, xdg_sock = local_install._prepare_pg_socket_root(long_home)
+        try:
+            assert xdg_sock is not None and xdg_sock.parent == short_xdg
+            assert (xdg_sock.stat().st_mode & 0o777) == 0o700
+        finally:
+            if xdg_sock is not None:
+                xdg_sock.rmdir()
+
+        # Ignores a group/world-accessible XDG_RUNTIME_DIR.
+        short_xdg.chmod(0o755)
+        _, fallback_sock = local_install._prepare_pg_socket_root(long_home)
+        try:
+            assert fallback_sock is not None and fallback_sock.parent != short_xdg
+            assert (fallback_sock.stat().st_mode & 0o777) == 0o700
+        finally:
+            if fallback_sock is not None:
+                fallback_sock.rmdir()
+    finally:
+        short_xdg.rmdir()
+
+    # Root still refuses long pgdata paths (pixeltable_pgserver chmods fallback to 0777 for pgserver).
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 0)
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(long_home)
+
+    # No short candidate parent falls back to the same clear byte-limit error.
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(local_install, "_private_socket_parent_candidates", lambda: [])
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(long_home)
+
+
 # --- after a start typed in a terminal ----------------------------------------
 
 

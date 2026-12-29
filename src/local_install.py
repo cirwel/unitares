@@ -32,8 +32,10 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from typing import Any, Iterator, NamedTuple
@@ -585,6 +587,71 @@ def _check_pgdata_path(home: Path) -> Path:
     return pgdata
 
 
+# pixeltable_pgserver falls back to runtime_path / <10-char sha256> when pgdata
+# cannot hold a PostgreSQL Unix socket. Leaving 11 bytes for "/<10-char-hash>"
+# keeps the resulting socket directory at or below _MAX_PGDATA_BYTES.
+_PGSERVER_HASH_SUFFIX_BYTES = 11
+
+
+def _private_socket_parent_candidates() -> list[Path]:
+    """Short parent directories where a private 0700 socket dir can be created."""
+    candidates: list[Path] = []
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        runtime_path = Path(xdg_runtime)
+        try:
+            st = runtime_path.lstat()
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and not stat.S_ISLNK(st.st_mode)
+                and st.st_uid == os.geteuid()
+                and (st.st_mode & 0o077) == 0
+            ):
+                candidates.append(runtime_path)
+        except OSError:
+            pass
+    for raw in (Path(tempfile.gettempdir()), Path("/tmp")):
+        if raw not in candidates:
+            candidates.append(raw)
+    return candidates
+
+
+def _prepare_pg_socket_root(home: Path) -> tuple[Path, Path | None]:
+    """Return ``(pgdata, private_socket_root)`` for embedded PostgreSQL.
+
+    When ``home / "database"`` fits within ``_MAX_PGDATA_BYTES``, the socket
+    lives directly inside it and ``private_socket_root`` is ``None``.
+
+    When it is longer (for example under macOS ``/private/var/folders/...`` or
+    a deep ``XDG_DATA_HOME``), create an atomic owner-only (``0700``) short
+    runtime directory for ``pixeltable_pgserver`` so the socket never lands in
+    a shared world-writable temporary directory. Root refuses long paths rather
+    than letting ``pixeltable_pgserver`` chmod a fallback socket directory to
+    ``0777`` for its ``pgserver`` user.
+    """
+    pgdata = home / "database"
+    if len(os.fsencode(pgdata)) <= _MAX_PGDATA_BYTES:
+        return pgdata, None
+    if os.geteuid() == 0:
+        _check_pgdata_path(home)
+    # mkdtemp(prefix="u-") adds "/u-" + 8 random chars = 11 bytes; pgserver
+    # appends "/<10-char-hash>" = 11 bytes.
+    max_parent_bytes = _MAX_PGDATA_BYTES - _PGSERVER_HASH_SUFFIX_BYTES - 11
+    for parent in _private_socket_parent_candidates():
+        if len(os.fsencode(parent)) > max_parent_bytes or not parent.is_dir():
+            continue
+        try:
+            created = Path(tempfile.mkdtemp(prefix="u-", dir=str(parent)))
+        except OSError:
+            continue
+        if len(os.fsencode(created)) + _PGSERVER_HASH_SUFFIX_BYTES <= _MAX_PGDATA_BYTES:
+            return pgdata, created
+        with contextlib.suppress(OSError):
+            created.rmdir()
+    _check_pgdata_path(home)
+    return pgdata, None  # pragma: no cover - _check_pgdata_path always raises above
+
+
 def serve() -> int:
     """Run the database and the server until told to stop."""
     _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
@@ -612,13 +679,16 @@ def serve() -> int:
         import pixeltable_pgserver
 
         home.chmod(0o700)
-        pgdata = _check_pgdata_path(home)
         settings = read_settings(home)  # Before anything is started for a file that cannot be read.
         program = install_program(home)
         if stopping:
             return 0
-        database = pixeltable_pgserver.get_server(pgdata)
+        pgdata, private_socket_root = _prepare_pg_socket_root(home)
+        database = None
         try:
+            if private_socket_root is not None:
+                pixeltable_pgserver.PostgresServer.runtime_path = private_socket_root
+            database = pixeltable_pgserver.get_server(pgdata)
             if not stopping:
                 # A stop that arrives during this waits for it: half a migration
                 # is worse than a slow stop.
@@ -656,7 +726,10 @@ def serve() -> int:
                     child.kill()
                     child.wait()
             (home / "server.json").unlink(missing_ok=True)
-            database.cleanup()
+            if database is not None:
+                database.cleanup()
+            if private_socket_root is not None:
+                shutil.rmtree(private_socket_root, ignore_errors=True)
 
 
 def _log_tail(home: Path, lines: int = 6) -> str:
