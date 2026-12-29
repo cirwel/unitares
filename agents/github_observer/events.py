@@ -1781,14 +1781,47 @@ def claim_checked_events(
             return []
         first_item = eligible_head_ci[0]
         wave_end = first_item["_ts"]
-        wave: list[dict[str, Any]] = [first_item]
-        for ci_item in eligible_head_ci[1:]:
-            ci_start = _ci_exec_start(ci_item)
+        included = [False] * len(eligible_head_ci)
+        included[0] = True
+        slot_min_end: dict[tuple[str, Any], datetime] = {
+            _opening_slot(first_item): first_item["_ts"]
+        }
+        min_dt = datetime.min.replace(tzinfo=timezone.utc)
+        by_start = sorted(
+            (
+                (
+                    ci_start if ci_start is not None else min_dt,
+                    ci_item["_ts"],
+                    idx_ci,
+                    ci_start,
+                    ci_item,
+                )
+                for idx_ci, ci_item in enumerate(eligible_head_ci)
+                if idx_ci != 0
+                for ci_start in (_ci_exec_start(ci_item),)
+            ),
+            key=lambda row: (row[0], row[1], row[2]),
+        )
+        for _start_key, ci_end, idx_ci, ci_start, ci_item in by_start:
             if ci_start is not None and ci_start > wave_end:
+                break
+            slot = _opening_slot(ci_item)
+            prev_slot_end = slot_min_end.get(slot)
+            if prev_slot_end is not None and (
+                int(ci_item.get("attempt") or 1) > 1
+                or (ci_start is not None and ci_start >= prev_slot_end)
+            ):
                 continue
-            wave.append(ci_item)
-            if ci_item["_ts"] > wave_end:
-                wave_end = ci_item["_ts"]
+            included[idx_ci] = True
+            if prev_slot_end is None or ci_end < prev_slot_end:
+                slot_min_end[slot] = ci_end
+            if ci_end > wave_end:
+                wave_end = ci_end
+        wave = [
+            ci_item
+            for idx_ci, ci_item in enumerate(eligible_head_ci)
+            if included[idx_ci]
+        ]
         initial_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
         for ci_item in wave:
             slot = _opening_slot(ci_item)

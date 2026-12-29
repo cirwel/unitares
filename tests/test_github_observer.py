@@ -7119,3 +7119,115 @@ def test_same_name_different_workflow_ids_and_stale_external_check_block_closure
     ):
         assert ev.is_claim_correction(quoted_example) is False
         assert ev.is_success_claim(quoted_example) is False
+
+    # Codex P1: overlapping downstream failure completing before a slower initial
+    # sibling extends wave_end must still be included in the opening wave, while a
+    # later independent failure (even overlapping a sequential rerun of an earlier
+    # slot) remains outside the opening wave.
+    ci_overlapping_wave = [
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9921,
+            "workflow_id": 401,
+            "attempt": 1,
+            "workflow": "FastCheck",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "created_at": "2026-11-14T00:01:00Z",
+            "observed_at": "2026-11-14T00:10:00Z",
+            "fingerprint": f"{RID}#3259:ci:9921:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9922,
+            "workflow_id": 402,
+            "attempt": 1,
+            "workflow": "DownstreamFail",
+            "ci_event": "workflow_run",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "created_at": "2026-11-14T00:11:00Z",
+            "observed_at": "2026-11-14T00:12:00Z",
+            "fingerprint": f"{RID}#3259:ci:9922:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9923,
+            "workflow_id": 403,
+            "attempt": 1,
+            "workflow": "SlowCheck",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "created_at": "2026-11-14T00:01:00Z",
+            "observed_at": "2026-11-14T00:20:00Z",
+            "fingerprint": f"{RID}#3259:ci:9923:1",
+        },
+    ]
+    settled_wave: set[str] = set()
+    evs_wave, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_overlapping_wave,
+        [_checkin(1258, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+        now=datetime(2026, 11, 14, 1, 0, tzinfo=timezone.utc),
+        settled_claim_keys=settled_wave,
+    )
+    assert [(e["checkin_state_id"], e["status"], e["workflow"]) for e in evs_wave] == [
+        (1258, "open", "DownstreamFail"),
+    ]
+    assert not settled_wave
+
+    # Sequential rerun of FastCheck (attempt 2, 00:15..00:30) must NOT bridge a
+    # later independent failure (00:25..00:26) into the opening wave when the
+    # opening wave itself passed cleanly.
+    ci_rerun_no_bridge = [
+        ci_overlapping_wave[0],
+        ci_overlapping_wave[2],
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9921,
+            "workflow_id": 401,
+            "attempt": 2,
+            "workflow": "FastCheck",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "created_at": "2026-11-14T00:01:00Z",
+            "run_started_at": "2026-11-14T00:15:00Z",
+            "observed_at": "2026-11-14T00:30:00Z",
+            "fingerprint": f"{RID}#3259:ci:9921:2",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9924,
+            "workflow_id": 404,
+            "attempt": 1,
+            "workflow": "LateIndependent",
+            "ci_event": "workflow_dispatch",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "created_at": "2026-11-14T00:25:00Z",
+            "observed_at": "2026-11-14T00:26:00Z",
+            "fingerprint": f"{RID}#3259:ci:9924:1",
+        },
+    ]
+    evs_no_bridge, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_rerun_no_bridge,
+        [_checkin(1259, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_no_bridge == []
