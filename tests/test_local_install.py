@@ -508,14 +508,13 @@ def test_a_refused_agent_is_told_and_leaves_no_process_behind(tmp_path):
         server.server_close()
 
 
-def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
+def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(tmp_path):
     pytest.importorskip("pixeltable_pgserver")
-    # Few enough characters, too many bytes for the database's socket.
-    home = Path(tempfile.gettempdir()) / f"uni{os.getpid()}" / ("\u6587" * 25)
-    assert len(str(home)) < 90
-    home.mkdir(parents=True)
-    request.addfinalizer(lambda: shutil.rmtree(home.parent, ignore_errors=True))
-    command, env = _command(home, 1)
+    server_dir = tmp_path / "s"
+    server_dir.mkdir(parents=True)
+    # Invalid settings fail inside serve() before PostgreSQL starts.
+    local_install.settings_file(server_dir).write_text("file_claims = 0\n", encoding="utf-8")
+    command, env = _command(tmp_path, 1)
     begin = time.monotonic()
     agents = [
         subprocess.Popen(command, env=env, cwd=REPO, text=True, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -523,7 +522,7 @@ def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
     ]
     for agent in agents:
         _, errors = agent.communicate(timeout=60)
-        assert agent.returncode == 1 and "is too long; set UNITARES_LOCAL_HOME" in errors
+        assert agent.returncode == 1 and "file_claims must be true or false" in errors
     assert time.monotonic() - begin < 45
 
 
@@ -984,7 +983,8 @@ def test_long_pgdata_path_uses_private_0700_socket_root_for_non_root(monkeypatch
     short_xdg = Path(local_install.tempfile.mkdtemp(prefix="ux-", dir="/tmp"))
     try:
         short_xdg.chmod(0o700)
-        monkeypatch.setattr(local_install.os, "geteuid", lambda: short_xdg.stat().st_uid)
+        owner_uid = short_xdg.stat().st_uid
+        monkeypatch.setattr(local_install.os, "geteuid", lambda: owner_uid)
         monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_xdg))
         _, xdg_sock = local_install._prepare_pg_socket_root(long_home)
         try:
@@ -1006,10 +1006,25 @@ def test_long_pgdata_path_uses_private_0700_socket_root_for_non_root(monkeypatch
     finally:
         short_xdg.rmdir()
 
+    # Multibyte path: few characters (< 90), but > 80 UTF-8 bytes.
+    multibyte_home = Path("/tmp") / f"u{os.getpid()}" / ("\u6587" * 25)
+    assert len(str(multibyte_home)) < 90
+    assert len(os.fsencode(multibyte_home / "database")) > local_install._MAX_PGDATA_BYTES
+    _, mb_sock = local_install._prepare_pg_socket_root(multibyte_home)
+    try:
+        assert mb_sock is not None and mb_sock.is_dir()
+        assert (mb_sock.stat().st_mode & 0o777) == 0o700
+        assert len(os.fsencode(mb_sock)) + local_install._PGSERVER_HASH_SUFFIX_BYTES <= local_install._MAX_PGDATA_BYTES
+    finally:
+        if mb_sock is not None:
+            mb_sock.rmdir()
+
     # Root still refuses long pgdata paths (pixeltable_pgserver chmods fallback to 0777 for pgserver).
     monkeypatch.setattr(local_install.os, "geteuid", lambda: 0)
     with pytest.raises(local_install.LocalInstallError, match="is too long"):
         local_install._prepare_pg_socket_root(long_home)
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(multibyte_home)
 
     # No short candidate parent falls back to the same clear byte-limit error.
     monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
