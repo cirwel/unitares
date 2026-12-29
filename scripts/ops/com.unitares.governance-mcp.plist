@@ -61,7 +61,7 @@
              default below) is the user-agnostic install with no named
              residents. If you run named residents, list them here and match
              the UNITARES_RESIDENTS set in each resident's plist.
-             Example (the maintainer's fleet): Lumen,Vigil,Sentinel,Watcher,Chronicler -->
+             Example: examplemonitor,examplewriter -->
         <key>UNITARES_RESIDENTS</key>
         <string></string>
         <!-- ORDER MATTERS: /v1/residents presents residents in the order
@@ -71,8 +71,7 @@
              to 30 min unless it carries a cadence.* tag, which is the generic
              path and the one to prefer — tag the agent instead of adding an
              entry here.
-             Example (the maintainer's fleet, for residents not yet tagged):
-             vigil=2400,sentinel=900,lumen=600,watcher=86400,chronicler=108000 -->
+             Example: examplemonitor=900,examplewriter=3600 -->
         <key>UNITARES_RESIDENT_SILENCE_SECONDS</key>
         <string></string>
         <!-- Resident-progress probe manifest (JSON). Empty (the default)
@@ -86,9 +85,9 @@
              deployment-specific scraper writes, on top of the product
              catalog, so POST /v1/metrics accepts them and
              /v1/metrics/catalog lists them. Empty (the default) registers
-             none. Set it only if you run the reference Chronicler; see
+             none. Set it only if you run a custom metrics producer; see
              docs/operations/resident-roster.md.
-             Example: /PATH/TO/DEPLOYMENT/config/chronicler-metrics.json -->
+             Example: /PATH/TO/DEPLOYMENT/config/extra-metrics.json -->
         <key>UNITARES_METRICS_CATALOG_EXTRA</key>
         <string></string>
         <!-- 0 (default) binds to loopback only. Set to 1 only when clients on

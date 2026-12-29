@@ -16,8 +16,6 @@ Common options:
 - `--test-policy auto|skip|always|staged|fresh` controls `test-cache.sh`
   execution. `auto` skips docs-only changes and runs the cache for code-like
   changes.
-- `--watcher-mode print|surface|skip` prints unresolved Watcher output by
-  default; `surface` mutates Watcher state from pending to surfaced.
 - `--branch-hygiene` includes the dry-run branch/worktree hygiene sweep.
 - `--ship-plan "type(scope): message"` previews the `ship.sh` route without
   mutating git state.
@@ -29,8 +27,8 @@ Policy reading:
 
 - `policy: proceed` means diagnostics completed and no attention item remains.
 - `policy: needs_human` means automation did the bounded work, but judgment or
-  explicit delivery remains. Typical causes are local-only changes, unresolved
-  Watcher lines, repo-rooted processes, or branch hygiene holds.
+  explicit delivery remains. Typical causes are local-only changes,
+  repo-rooted processes, or branch hygiene holds.
 - `policy: blocked` means a command failed or closeout produced an error.
 
 Rules:
