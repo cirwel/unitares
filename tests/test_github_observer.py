@@ -6187,6 +6187,37 @@ def test_github_pr_url_preserves_repo_and_mixed_ref_formats_reach_clause_scoping
         (1222, "closed", "agent_checkin"),
     ]
 
+    # Codex P1: same PR number in another repo mixed with local unqualified PR #42
+    # must NOT skip clause filtering and leak the foreign repo's claim/correction.
+    evs_foreign_same_num, _ = ev.claim_checked_events(
+        target_repo,
+        pr42,
+        ci_fail_42,
+        [_checkin(1224, "2026-11-14T00:05:00Z", "other/project#42: All tests pass. PR #42: updated docs.")],
+        AGENT,
+        agent_prs=peers_single,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_foreign_same_num == []
+
+    evs_foreign_correction, _ = ev.claim_checked_events(
+        target_repo,
+        pr42,
+        ci_fail_42,
+        [
+            _checkin(1225, "2026-11-14T00:05:00Z", "PR #42: All tests pass."),
+            _checkin(1226, "2026-11-14T00:15:00Z", "other/project#42: CI failed. PR #42: updated docs."),
+        ],
+        AGENT,
+        agent_prs=peers_single,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_foreign_correction] == [
+        (1225, "open", None),
+    ]
+
 
 def test_completed_sibling_run_in_flight_at_rerun_pass_blocks_retroactive_closure(pr_open):
     """Codex P1: Run A fails at 00:10 and its rerun passes at 00:20 while sibling Run B
