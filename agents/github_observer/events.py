@@ -635,8 +635,12 @@ _FUTURE_INTENT_PREFIX_RE = re.compile(
 )
 _TO_PASS_RE = re.compile(r"\bto\s+(?:pass|succeed|be\s+green)\b", re.IGNORECASE)
 _REPO_PR_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
+_REPO_URL_PR_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)\b",
+    re.IGNORECASE,
+)
 _EXPLICIT_PR_SPAN_RE = re.compile(
-    r"(?:(?:\bprs?|\bpull\s+requests?)\s*#?\d+(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)\s*#?\d+)*|/pull/\d+\b)",
+    r"(?:(?:\bprs?|\bpull\s+requests?)\s*#?\d+(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)\s*#?\d+)*|(?<![A-Za-z0-9_.-])/pull/\d+\b)",
     re.IGNORECASE,
 )
 _DIGITS_RE = re.compile(r"\d+")
@@ -1024,6 +1028,24 @@ def _branch_mentioned_in_excerpt(ref: str, excerpt: str) -> bool:
 _JOINT_LIST_SEP_RE = re.compile(r"^(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*|\s*/\s*)+$", re.IGNORECASE)
 
 
+def _find_repo_pr_matches(text: str) -> list[tuple[int, int, str, int]]:
+    """Return sorted ``(start, end, repo_lower, pr_num)`` for ``owner/repo#N`` and ``owner/repo/pull/N``."""
+    out: list[tuple[int, int, str, int]] = []
+    for rx in (_REPO_PR_RE, _REPO_URL_PR_RE):
+        for m in rx.finditer(text):
+            out.append((m.start(), m.end(), m.group(1).lower(), int(m.group(2))))
+    out.sort(key=lambda item: (item[0], item[1]))
+    return out
+
+
+def _repo_pr_refs(text: str) -> set[tuple[str, int]]:
+    return {(r, n) for _, _, r, n in _find_repo_pr_matches(text)}
+
+
+def _spans_overlap(start: int, end: int, spans: Sequence[tuple[int, int, Any]]) -> bool:
+    return any(not (end <= s or start >= e) for s, e, _ in spans)
+
+
 def _clause_pr_targets(
     clause: str,
     peer_nums: set[int],
@@ -1035,42 +1057,33 @@ def _clause_pr_targets(
     single joint subject list (e.g. ``PR #1 tests pass, PR #2 updated docs``),
     so its assertions cannot be safely attributed to a specific PR.
     """
-    repo_matches = list(_REPO_PR_RE.finditer(clause))
-    if repo_matches:
-        distinct = {(m.group(1).lower(), int(m.group(2))) for m in repo_matches}
-        if len(distinct) == 1:
-            return distinct, False
-        joint = all(
-            _JOINT_LIST_SEP_RE.match(clause[repo_matches[i].end() : repo_matches[i + 1].start()])
-            for i in range(len(repo_matches) - 1)
-        )
-        return (distinct, False) if joint else (set(), True)
+    ref_spans: list[tuple[int, int, set[tuple[str | None, int]]]] = []
+    for start, end, r_low, num in _find_repo_pr_matches(clause):
+        ref_spans.append((start, end, {(r_low, num)}))
+    for m in _EXPLICIT_PR_SPAN_RE.finditer(clause):
+        if _spans_overlap(m.start(), m.end(), ref_spans):
+            continue
+        nums = {(None, int(num)) for num in _DIGITS_RE.findall(m.group(0))}
+        if nums:
+            ref_spans.append((m.start(), m.end(), nums))
+    for m in _HASH_NUM_RE.finditer(clause):
+        num = int(m.group(1))
+        if num not in peer_nums or _spans_overlap(m.start(), m.end(), ref_spans):
+            continue
+        ref_spans.append((m.start(), m.end(), {(None, num)}))
 
-    explicit_spans = list(_EXPLICIT_PR_SPAN_RE.finditer(clause))
-    if explicit_spans:
-        all_nums = {
-            int(num)
-            for m in explicit_spans
-            for num in _DIGITS_RE.findall(m.group(0))
-        }
-        if len(all_nums) == 1 or len(explicit_spans) == 1:
-            return {(None, n) for n in all_nums}, False
+    if ref_spans:
+        ref_spans.sort(key=lambda item: (item[0], item[1]))
+        all_targets: set[tuple[str | None, int]] = set()
+        for _, _, targets in ref_spans:
+            all_targets.update(targets)
+        if len(all_targets) <= 1 or len(ref_spans) == 1:
+            return all_targets, False
         joint = all(
-            _JOINT_LIST_SEP_RE.match(clause[explicit_spans[i].end() : explicit_spans[i + 1].start()])
-            for i in range(len(explicit_spans) - 1)
+            _JOINT_LIST_SEP_RE.match(clause[ref_spans[i][1] : ref_spans[i + 1][0]])
+            for i in range(len(ref_spans) - 1)
         )
-        return ({(None, n) for n in all_nums}, False) if joint else (set(), True)
-
-    bare_matches = [m for m in _HASH_NUM_RE.finditer(clause) if int(m.group(1)) in peer_nums]
-    if bare_matches:
-        distinct_nums = {int(m.group(1)) for m in bare_matches}
-        if len(distinct_nums) == 1:
-            return {(None, next(iter(distinct_nums)))}, False
-        joint = all(
-            _JOINT_LIST_SEP_RE.match(clause[bare_matches[i].end() : bare_matches[i + 1].start()])
-            for i in range(len(bare_matches) - 1)
-        )
-        return ({(None, n) for n in distinct_nums}, False) if joint else (set(), True)
+        return (all_targets, False) if joint else (set(), True)
 
     branch_hits: set[tuple[str | None, int]] = set()
     for p in peers:
@@ -1113,7 +1126,7 @@ def scoped_excerpt_for_pr(
     peer_nums = {int(p["pr"]) for p in peers}
 
     # Fast path: single-PR or unqualified excerpts need no clause filtering.
-    repo_refs = {(r.lower(), int(n)) for r, n in _REPO_PR_RE.findall(excerpt)}
+    repo_refs = _repo_pr_refs(excerpt)
     explicit_nums = {
         int(num)
         for span in _EXPLICIT_PR_SPAN_RE.findall(excerpt)
@@ -1197,11 +1210,6 @@ def checkin_applies_to_pr(
         if not found_current:
             peers.append(current_peer)
 
-    # 1. Explicit owner/repo#N qualification.
-    repo_pr_refs = {(r.lower(), int(n)) for r, n in _REPO_PR_RE.findall(excerpt)}
-    if repo_pr_refs:
-        return (repo_lower, pr_number) in repo_pr_refs
-
     num_complete = peer_prs_complete if pr_number_unique is None else pr_number_unique
 
     def _unique_or_single_active(matching_peers: list[Mapping[str, Any]]) -> bool:
@@ -1225,35 +1233,38 @@ def checkin_applies_to_pr(
             and str(active_matches[0].get("repo") or "").lower() == repo_lower
         )
 
-    # 2. Explicit ``PR #N`` / ``PRs #A and #B`` / ``pull request #N`` / ``/pull/N``.
+    # 1–4. Explicit references (owner/repo#N, owner/repo/pull/N, PR #N, bare #N,
+    # and branch tokens). Evaluate all formats before rejecting so mixed-format
+    # multi-PR excerpts (e.g. ``owner/repo#1: docs. PR #42: tests pass.``) reach
+    # clause scoping for PR #42 rather than short-circuiting on owner/repo#1.
+    repo_pr_refs = _repo_pr_refs(excerpt)
     explicit_nums = {
         int(num)
         for span in _EXPLICIT_PR_SPAN_RE.findall(excerpt)
         for num in _DIGITS_RE.findall(span)
     }
-    if explicit_nums:
-        if pr_number not in explicit_nums:
-            return False
-        same_num = [p for p in peers if int(p["pr"]) == pr_number]
-        return _unique_or_single_active(same_num or [current_peer])
-
-    # 3. Bare ``#N`` matching any known PR number of this agent.
     peer_nums = {int(p["pr"]) for p in peers}
     bare_peer_hits = {int(n) for n in _HASH_NUM_RE.findall(excerpt)} & peer_nums
-    if bare_peer_hits:
-        if pr_number not in bare_peer_hits:
-            return False
-        same_num = [p for p in peers if int(p["pr"]) == pr_number]
-        return _unique_or_single_active(same_num)
-
-    # 4. Exact non-default branch ``head.ref`` token mention in the excerpt.
     branch_hits: list[tuple[str, int]] = []
     for p in peers:
         ref = p.get("head_ref")
         if isinstance(ref, str) and _branch_mentioned_in_excerpt(ref, excerpt):
             branch_hits.append((str(p.get("repo") or "").lower(), int(p["pr"])))
-    if branch_hits:
-        return branch_hits == [(repo_lower, pr_number)]
+
+    if repo_pr_refs or explicit_nums or bare_peer_hits or branch_hits:
+        if (repo_lower, pr_number) in repo_pr_refs:
+            return True
+        if pr_number in explicit_nums:
+            same_num = [p for p in peers if int(p["pr"]) == pr_number]
+            if _unique_or_single_active(same_num or [current_peer]):
+                return True
+        if pr_number in bare_peer_hits:
+            same_num = [p for p in peers if int(p["pr"]) == pr_number]
+            if _unique_or_single_active(same_num):
+                return True
+        if (repo_lower, pr_number) in branch_hits:
+            return True
+        return False
 
     # 5. Unqualified check-in: withhold when peer discovery is incomplete,
     # when the PR's current footer no longer names this agent, or when two or

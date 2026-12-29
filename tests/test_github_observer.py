@@ -6111,3 +6111,78 @@ def test_collector_scopes_multi_pr_excerpt_before_planning_historical_attempt_re
         (1, 1210, "open", None),
         (1, 1210, "closed", "ci_passed"),
     ]
+
+
+def test_github_pr_url_preserves_repo_and_mixed_ref_formats_reach_clause_scoping(pr_open):
+    """Codex P1 & P2: full GitHub PR URLs keep their owner/repo qualification, and
+    mixed owner/repo#N + PR #M excerpts do not drop PR #M before clause scoping."""
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+    target_repo = "example/target"
+    pr42 = dict(pr_open, number=42, head={"sha": head_a, "ref": "feat/pr-42"})
+    pr42["base"] = dict(pr_open["base"], repo={"id": 2220001, "full_name": target_repo})
+    peers_single = [
+        {"repo": target_repo, "pr": 42, "head_ref": "feat/pr-42", "created_at": "2026-11-14T00:00:00Z", "end_at": None},
+    ]
+    ci_fail_42 = [
+        {
+            "type": "github.ci_result",
+            "source_fingerprint": "2220001:run:8101",
+            "pr": 42,
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "workflow": "Tests",
+            "check_name": "Tests",
+            "run_started_at": "2026-11-14T00:08:00Z",
+            "observed_at": "2026-11-14T00:10:00Z",
+        }
+    ]
+
+    # P1: URL naming another repository must NOT apply to example/target#42.
+    evs_other_repo, _ = ev.claim_checked_events(
+        target_repo,
+        pr42,
+        ci_fail_42,
+        [_checkin(1220, "2026-11-14T00:05:00Z", "https://github.com/other/project/pull/42: All tests pass.")],
+        AGENT,
+        agent_prs=peers_single,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_other_repo == []
+
+    # Same-repo GitHub PR URL DOES apply to example/target#42.
+    evs_same_repo, _ = ev.claim_checked_events(
+        target_repo,
+        pr42,
+        ci_fail_42,
+        [_checkin(1221, "2026-11-14T00:05:00Z", "https://github.com/example/target/pull/42: All tests pass.")],
+        AGENT,
+        agent_prs=peers_single,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert [(e["checkin_state_id"], e["status"]) for e in evs_same_repo] == [(1221, "open")]
+
+    # P2: Mixed reference formats ("example/target#1: docs updated. PR #42: All tests pass.")
+    # must reach clause scoping for PR #42 (both for opening claims and for corrections).
+    peers_two = [
+        {"repo": target_repo, "pr": 1, "head_ref": "feat/pr-1", "created_at": "2026-11-14T00:00:00Z", "end_at": None},
+        {"repo": target_repo, "pr": 42, "head_ref": "feat/pr-42", "created_at": "2026-11-14T00:00:00Z", "end_at": None},
+    ]
+    evs_mixed, _ = ev.claim_checked_events(
+        target_repo,
+        pr42,
+        ci_fail_42,
+        [
+            _checkin(1222, "2026-11-14T00:05:00Z", "example/target#1: docs updated. PR #42: All tests pass."),
+            _checkin(1223, "2026-11-14T00:15:00Z", "example/target#1: merged. PR #42: CI failed on 3.14."),
+        ],
+        AGENT,
+        agent_prs=peers_two,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_mixed] == [
+        (1222, "open", None),
+        (1222, "closed", "agent_checkin"),
+    ]
