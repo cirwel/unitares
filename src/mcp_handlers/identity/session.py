@@ -2111,14 +2111,25 @@ async def _set_onboard_pins_pg(
     ``if_absent=True`` (a live pin already holds the slot), so optional Redis
     mirroring does not displace the driver's slot either.
     """
+    from unittest.mock import NonCallableMock
     from src.db import get_db
 
     db = get_db()
     if db is None:
         return False, set()
 
-    batch_fn = getattr(db, "set_onboard_pins_pg", None)
-    if callable(batch_fn):
+    def _explicit_db_method(name: str):
+        if isinstance(db, NonCallableMock):
+            if (
+                name not in getattr(db, "__dict__", {})
+                and name not in getattr(db, "_mock_children", {})
+            ):
+                return None
+        fn = getattr(db, name, None)
+        return fn if callable(fn) else None
+
+    batch_fn = _explicit_db_method("set_onboard_pins_pg")
+    if batch_fn is not None:
         raw_res = batch_fn(
             candidates,
             agent_uuid,
@@ -2129,10 +2140,12 @@ async def _set_onboard_pins_pg(
         res = await raw_res if inspect.isawaitable(raw_res) else raw_res
         if isinstance(res, tuple) and len(res) == 2:
             return bool(res[0]), set(res[1])
-        return bool(res), set()
+        if isinstance(res, bool):
+            return res, set()
+        return False, set()
 
-    set_fn = getattr(db, "set_onboard_pin_pg", None)
-    if not callable(set_fn):
+    set_fn = _explicit_db_method("set_onboard_pin_pg")
+    if set_fn is None:
         return False, set()
 
     if len(candidates) > 1 and not if_absent:

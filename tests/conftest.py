@@ -823,6 +823,20 @@ def _isolate_identity_state():
         import warnings
         warnings.warn(f"test cleanup failed: {exc}", stacklevel=2)
 
+    # --- session_cache in-memory fallback & observed PG row coordinates ---
+    try:
+        if 'src.cache.session_cache' in sys.modules:
+            sc_mod = sys.modules['src.cache.session_cache']
+            if hasattr(sc_mod, '_fallback_cache'):
+                sc_mod._fallback_cache.clear()
+            if hasattr(sc_mod, '_observed_pg_rows'):
+                sc_mod._observed_pg_rows.clear()
+            if hasattr(sc_mod, '_fallback_op_counter'):
+                sc_mod._fallback_op_counter = 0
+    except Exception as exc:
+        import warnings
+        warnings.warn(f"test cleanup failed: {exc}", stacklevel=2)
+
     # --- agent_state (canonical) + mcp_server_std (re-exports) agent_metadata & monitors ---
     try:
         if 'src.agent_state' in sys.modules:
