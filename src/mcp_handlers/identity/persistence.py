@@ -98,6 +98,7 @@ async def _cache_session(
     spawn_reason: Optional[str] = None,
     *,
     mint_guard: bool = False,
+    respect_tombstone: bool = False,
 ) -> Optional[str]:
     """Cache session->UUID mapping in Redis, with optional display agent_id.
 
@@ -270,6 +271,7 @@ async def _cache_session(
                 bind_ip_ua=bind_ip_ua,
                 trajectory_required=trajectory_required,
                 mint_guard=mint_guard,
+                respect_tombstone=respect_tombstone,
                 agent_label=label,
             ),
             timeout=_PG_WRITE_TIMEOUT,
@@ -422,6 +424,7 @@ async def _shadow_mirror_session_binding(
     bind_ip_ua: Optional[str] = None,
     trajectory_required: bool = False,
     mint_guard: bool = False,
+    respect_tombstone: bool = False,
     agent_label: Optional[str] = None,
 ) -> Optional[str]:
     """Write a durable session binding to PostgreSQL core.session_bindings.
@@ -452,17 +455,25 @@ async def _shadow_mirror_session_binding(
         upsert_fn = getattr(db, "upsert_session_binding", None)
         if not callable(upsert_fn):
             return None
+        upsert_kwargs: dict[str, Any] = {
+            "public_agent_id": display_agent_id,
+            "display_agent_id": display_agent_id,
+            "spawn_reason": spawn_reason,
+            "bind_ip_ua": bind_ip_ua,
+            "trajectory_required": trajectory_required,
+            "expires_at": expires_at,
+            "mint_guard": mint_guard,
+            "agent_label": agent_label,
+        }
+        if respect_tombstone:
+            from src.cache.session_cache import fn_accepts_kwarg
+
+            if fn_accepts_kwarg(upsert_fn, "respect_tombstone"):
+                upsert_kwargs["respect_tombstone"] = True
         outcome_res = upsert_fn(
             session_key,
             agent_uuid,
-            public_agent_id=display_agent_id,
-            display_agent_id=display_agent_id,
-            spawn_reason=spawn_reason,
-            bind_ip_ua=bind_ip_ua,
-            trajectory_required=trajectory_required,
-            expires_at=expires_at,
-            mint_guard=mint_guard,
-            agent_label=agent_label,
+            **upsert_kwargs,
         )
         outcome = await outcome_res if inspect.isawaitable(outcome_res) else outcome_res
         if outcome == "blocked":

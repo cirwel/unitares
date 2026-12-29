@@ -170,9 +170,9 @@ def _apply_unreconciled_warning(status: Dict[str, Any]) -> None:
     msg = (
         "PostgreSQL core.runtime_state has not recorded "
         "session_primary_mode='postgres_reconciled'. If this deployment upgraded "
-        "from Redis-primary outside './scripts/unitares update', quiesce writers "
-        "and run scripts/migration/migrate_redis_to_postgres.py (or "
-        "'./scripts/unitares update') to reconcile legacy Redis state."
+        "from Redis-primary without reconciling, quiesce writers and run "
+        "scripts/migration/migrate_redis_to_postgres.py (or "
+        "'./scripts/unitares update' on Docker Compose) to reconcile legacy Redis state."
     )
     status["status"] = "warning"
     status["pg_primary_reconciled"] = False

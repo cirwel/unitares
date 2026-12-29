@@ -46,6 +46,7 @@ def durable_checkpoint_backend(_isolate_db_backend):
         trajectory_required=False,
         expires_at=None,
         mint_guard=False,
+        respect_tombstone=False,
         agent_label=None,
         expected_agent_uuid=None,
         expected_bound_at=None,
@@ -75,8 +76,9 @@ def durable_checkpoint_backend(_isolate_db_backend):
         if existing is not None:
             live = _binding_is_live(existing, now)
             is_tomb = _binding_is_tombstone(existing)
-            if mint_guard and live and not is_tomb and existing["agent_uuid"] != agent_uuid:
-                return "blocked"
+            if mint_guard and live and existing["agent_uuid"] != agent_uuid:
+                if respect_tombstone or not is_tomb:
+                    return "blocked"
             same_live = live and not is_tomb and existing["agent_uuid"] == agent_uuid
             session_bindings[session_key] = {
                 "session_key": session_key,

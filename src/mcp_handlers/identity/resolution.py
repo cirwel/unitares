@@ -1312,7 +1312,9 @@ def _armed_rebind_conflict_response(
 
     Prevents a missing ``core.session_bindings`` row from letting a stale
     ``core.sessions`` / Redis / keyed fallback silently revert to old owner A
-    and overwrite/clear owner B's pending rebind recovery state. When the
+    and overwrite/clear owner B's pending rebind recovery state. Fails closed
+    once (evicting the un-healable fallback so a retry can resolve cleanly
+    instead of locking out the session for ``SESSION_TTL_SECONDS``). When the
     candidate UUID matches the armed fallback (or an explicit continuity token
     proves the candidate owner), returns ``None`` so resolution and PG heal
     proceed normally.
@@ -1322,7 +1324,10 @@ def _armed_rebind_conflict_response(
     if token_agent_uuid and token_agent_uuid == candidate_agent_uuid:
         return None
     try:
-        from src.cache.session_cache import get_in_memory_fallback
+        from src.cache.session_cache import (
+            clear_in_memory_fallback,
+            get_in_memory_fallback,
+        )
         mem = get_in_memory_fallback(session_key)
     except Exception:
         return None
@@ -1333,13 +1338,13 @@ def _armed_rebind_conflict_response(
         return None
     logger.warning(
         "[REBIND_RECOVERY_CONFLICT] %s proposed agent=%s... while armed "
-        "pg_write_failed fallback holds %s... for session_key=%s... — refusing "
-        "fallback resume to preserve pending rebind",
+        "pg_write_failed fallback holds %s... — refusing fallback resume and "
+        "evicting un-healable fallback",
         path_label,
         candidate_agent_uuid[:8],
         fb_uuid[:8],
-        session_key[:20],
     )
+    clear_in_memory_fallback(session_key)
     _audit_session_resolve_miss(
         session_key=session_key,
         reason="pg_lookup_exception",
@@ -2061,6 +2066,7 @@ async def resolve_session_identity(
                                                 bind_ip_ua=cached.get("bind_ip_ua"),
                                                 trajectory_required=bool(cached.get("trajectory_required", False)),
                                                 mint_guard=True,
+                                                respect_tombstone=True,
                                                 agent_label=label or cached.get("label") or cached.get("agent_label"),
                                             ),
                                             timeout=_PG_READ_TIMEOUT,
@@ -2214,6 +2220,7 @@ async def resolve_session_identity(
                             label=label,
                             trajectory_required=traj_result.get("checked", False),
                             mint_guard=_use_p2_mint_guard,
+                            respect_tombstone=_use_p2_mint_guard,
                         )
                         if _use_p2_mint_guard and _p2_outcome == "blocked":
                             return _promotion_blocked_response(
@@ -2274,8 +2281,9 @@ async def resolve_session_identity(
                             ),
                         }
 
-                elif resume and not pg_tombstone and not _redis_enabled() and not session_key.startswith("oauth:"):
-                    # Clean PG miss with Redis disabled: consult pure in-memory
+                elif resume and not pg_tombstone and not session_key.startswith("oauth:"):
+                    # Clean PG miss (with Redis disabled OR optional Redis
+                    # configured-but-unavailable): consult pure in-memory
                     # fallback (populated only when a prior primary PG write
                     # timed out/errored in this process), enforcing all #802
                     # fingerprint and token-mismatch guards verbatim.
@@ -2318,7 +2326,8 @@ async def resolve_session_identity(
                                     )
                             except Exception as _be:
                                 logger.warning(
-                                    f"[PATH1_TOKEN_MISMATCH] broadcast failed: {_be}"
+                                    "[PATH1_TOKEN_MISMATCH] broadcast failed (%s)",
+                                    type(_be).__name__,
                                 )
                             resume = False
                             resume_rejected_reason = "token_mismatch"
@@ -2351,6 +2360,7 @@ async def resolve_session_identity(
                                         bind_ip_ua=mem_cached.get("bind_ip_ua"),
                                         trajectory_required=bool(mem_cached.get("trajectory_required", False)),
                                         mint_guard=True,
+                                        respect_tombstone=True,
                                         agent_label=label or mem_cached.get("label") or mem_cached.get("agent_label"),
                                     ),
                                     timeout=_PG_READ_TIMEOUT,

@@ -1554,8 +1554,8 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
     elif isinstance(continuity_status, dict) and continuity_status.get("reason") == "pg_primary_unreconciled":
         first_action = (
             "Quiesce UNITARES writers and run scripts/migration/migrate_redis_to_postgres.py "
-            "(or './scripts/unitares update') to reconcile legacy Redis state and record "
-            "session_primary_mode='postgres_reconciled' in core.runtime_state."
+            "(or './scripts/unitares update' on Docker Compose) to reconcile legacy Redis "
+            "state and record session_primary_mode='postgres_reconciled' in core.runtime_state."
         )
     elif "redis_cache" in degraded_checks and continuity_mode == "postgres":
         first_action = (

@@ -2586,8 +2586,12 @@ async def test_armed_failed_rebind_blocks_fallback_resolution_paths_and_allows_m
     _fallback_cache.clear()
     _observed_pg_rows.clear()
     try:
-        # 1. Exact Codex scenario: Redis disabled, missing core.session_bindings,
-        #    core.sessions has A, armed pg_write_failed=True fallback has B.
+        # 1. Exact Codex + Round-43 Claude [P2] #1 scenario: Redis disabled,
+        #    missing core.session_bindings, core.sessions has A, armed
+        #    pg_write_failed=True fallback has B.
+        #    Call 1 fails closed (pg_lookup_exception) AND evicts un-healable
+        #    fallback; Call 2 (retry) resolves core.sessions A cleanly without
+        #    locking out for 24h!
         bind_in_memory_fallback(sk, au_b, display_agent_id="ReboundB", pg_write_failed=True)
         with patch.object(resolution, "get_db", return_value=fake_db), \
              patch.object(persistence, "get_db", return_value=fake_db), \
@@ -2605,10 +2609,18 @@ async def test_armed_failed_rebind_blocks_fallback_resolution_paths_and_allows_m
             assert res_p2.get("reason") == "pg_lookup_exception"
             assert res_p2.get("agent_uuid") != au_a
             fake_db.upsert_session_binding.assert_not_awaited()
-            assert _fallback_cache[sk]["agent_id"] == au_b
-            assert _fallback_cache[sk]["pg_write_failed"] is True
+            assert sk not in _fallback_cache
+
+            # Retry after eviction cleanly resolves core.sessions A (no 24h lockout)!
+            res_p2_retry = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_p2_retry["agent_uuid"] == au_a
+            assert res_p2_retry["source"] == "postgres"
+            fake_db.upsert_session_binding.assert_awaited_once()
 
             # 2. Matching owner B in core.sessions resumes B and heals PG cleanly!
+            shared._session_identities.clear()
+            fake_db.upsert_session_binding.reset_mock()
+            bind_in_memory_fallback(sk, au_b, display_agent_id="ReboundB", pg_write_failed=True)
             fake_db.get_session = AsyncMock(return_value=session_b)
             res_p2_b = await resolution.resolve_session_identity(sk, resume=True, persist=False)
             assert res_p2_b["agent_uuid"] == au_b
@@ -2616,7 +2628,7 @@ async def test_armed_failed_rebind_blocks_fallback_resolution_paths_and_allows_m
             fake_db.upsert_session_binding.assert_awaited_once()
             assert sk not in _fallback_cache
 
-            # 3. Optional Redis read-through (PATH 1.5) holding stale A fails closed!
+            # 3. Optional Redis read-through (PATH 1.5) holding stale A fails closed and evicts!
             monkeypatch.setenv("REDIS_ENABLED", "1")
             fake_db.get_session = AsyncMock(return_value=None)
             fake_db.upsert_session_binding.reset_mock()
@@ -2630,10 +2642,9 @@ async def test_armed_failed_rebind_blocks_fallback_resolution_paths_and_allows_m
             assert res_redis.get("reason") == "pg_lookup_exception"
             assert res_redis.get("agent_uuid") != au_a
             fake_db.upsert_session_binding.assert_not_awaited()
-            assert _fallback_cache[sk]["agent_id"] == au_b
-            assert _fallback_cache[sk]["pg_write_failed"] is True
+            assert sk not in _fallback_cache
 
-            # 4. Keyed session (PATH 3) resolving A while armed fallback holds B fails closed!
+            # 4. Keyed session (PATH 3) resolving A while armed fallback holds B fails closed and evicts!
             monkeypatch.setenv("REDIS_ENABLED", "0")
             keyed_sk = f"agent-{au_a[:12]}-{'a' * 20}"
             bind_in_memory_fallback(keyed_sk, au_b, display_agent_id="ReboundB", pg_write_failed=True)
@@ -2646,8 +2657,7 @@ async def test_armed_failed_rebind_blocks_fallback_resolution_paths_and_allows_m
             assert res_keyed.get("error") == "session_resolve_miss"
             assert res_keyed.get("reason") == "pg_lookup_exception"
             assert res_keyed.get("agent_uuid") != au_a
-            assert _fallback_cache[keyed_sk]["agent_id"] == au_b
-            assert _fallback_cache[keyed_sk]["pg_write_failed"] is True
+            assert keyed_sk not in _fallback_cache
     finally:
         _fallback_cache.clear()
         _observed_pg_rows.clear()
@@ -3648,3 +3658,167 @@ async def test_pg_primary_redis_readthrough_outranks_stale_core_sessions_and_use
     # Stale core.sessions K->A was never even queried because live Redis K->B won!
     fake_db.get_session.assert_not_awaited()
     raw_redis.get.assert_awaited_once_with(f"{SESSION_PREFIX}{sk}")
+
+
+@pytest.mark.asyncio
+async def test_live_pg_fallback_promotion_respects_tombstone_while_fresh_mint_reclaims(monkeypatch):
+    """Round-43 Codex [P1] (live PostgreSQL):
+    1. When a live unbind tombstone occupies core.session_bindings, fallback
+       promotion (upsert_session_binding with mint_guard=True,
+       respect_tombstone=True) returns 'blocked' and does NOT overwrite the
+       tombstone.
+    2. End-to-end: if another worker commits a tombstone between initial PG
+       miss and Redis read-through / core.sessions PATH 2 promotion,
+       resolve_session_identity returns resume_failed=True + pg_lookup_exception
+       without resurrecting the stale binding.
+    3. Fresh mint (respect_tombstone=False) still reclaims the tombstoned slot."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from src.cache.session_cache import SessionCache, _fallback_cache, _observed_pg_rows
+    from src.db.mixins.session import SESSION_UNBOUND_TOMBSTONE_UUID
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    sk = f"mcp-promo-tomb-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_fresh = str(uuid.uuid4())
+    exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            # 1. Write live tombstone directly.
+            assert await backend.delete_session_binding(sk, tombstone_ttl_seconds=3600) is True
+            tomb = await backend.get_session_binding(sk, include_tombstone=True)
+            assert tomb is not None and tomb["tombstone"] is True
+
+            # Fallback promotion (respect_tombstone=True) MUST be blocked!
+            assert await backend.upsert_session_binding(
+                sk, au_a, expires_at=exp, mint_guard=True, respect_tombstone=True,
+            ) == "blocked"
+            assert await backend.get_session_binding(sk) is None
+
+            # 2a. End-to-end Redis read-through race: initial PG read misses,
+            #     then live tombstone is in PG when promotion runs -> blocked!
+            monkeypatch.setenv("REDIS_ENABLED", "1")
+            raw_redis = MagicMock()
+            raw_redis.get = AsyncMock(
+                return_value=json.dumps({"agent_id": au_a, "display_agent_id": "StaleA"})
+            )
+            race_db = MagicMock()
+            race_db.init = AsyncMock(return_value=None)
+            race_db.get_session_binding = AsyncMock(return_value=None)
+            race_db.get_session = AsyncMock(return_value=None)
+            race_db.upsert_session_binding = backend.upsert_session_binding
+
+            with patch.object(resolution, "get_db", return_value=race_db), \
+                 patch.object(persistence, "get_db", return_value=race_db), \
+                 patch("src.db.get_db", return_value=race_db), \
+                 patch("src.cache.session_cache.get_redis", AsyncMock(return_value=raw_redis)), \
+                 patch.object(resolution, "_get_redis", return_value=SessionCache()), \
+                 patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                res_rt = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_rt.get("resume_failed") is True
+            assert res_rt.get("reason") == "pg_lookup_exception"
+            assert await backend.get_session_binding(sk) is None
+
+            # 2b. End-to-end core.sessions PATH 2 race -> also blocked by tombstone!
+            monkeypatch.setenv("REDIS_ENABLED", "0")
+            stale_sess = SimpleNamespace(
+                session_id=sk, agent_id=au_a, is_active=True, expires_at=exp, client_info={},
+            )
+            race_db.get_session = AsyncMock(return_value=stale_sess)
+            with patch.object(resolution, "get_db", return_value=race_db), \
+                 patch.object(persistence, "get_db", return_value=race_db), \
+                 patch("src.db.get_db", return_value=race_db), \
+                 patch.object(resolution, "_get_agent_label", AsyncMock(return_value="StaleA")), \
+                 patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")), \
+                 patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+                 patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+                 patch.object(shared, "_session_identities", {}):
+                res_p2 = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_p2.get("resume_failed") is True
+            assert res_p2.get("reason") == "pg_lookup_exception"
+            assert await backend.get_session_binding(sk) is None
+            tomb_still = await backend.get_session_binding(sk, include_tombstone=True)
+            assert tomb_still is not None and tomb_still["agent_uuid"] == SESSION_UNBOUND_TOMBSTONE_UUID
+
+            # 3. Fresh mint (default respect_tombstone=False) cleanly reclaims slot!
+            assert await backend.upsert_session_binding(
+                sk, au_fresh, expires_at=exp, mint_guard=True,
+            ) == "updated"
+            fresh_row = await backend.get_session_binding(sk)
+            assert fresh_row is not None and fresh_row["agent_uuid"] == au_fresh
+        finally:
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_memory_fallback_recovers_when_optional_redis_configured_but_unavailable(monkeypatch):
+    """Round-43 Codex [P2]: when optional Redis is configured (REDIS_ENABLED=1)
+    but currently unavailable (get_redis() returns None -> get_redis_only()
+    returns None), a saved in-memory fallback binding recovers cleanly after a
+    clean PG miss and self-heals into core.session_bindings."""
+    from src.cache.session_cache import (
+        SessionCache,
+        _fallback_cache,
+        _observed_pg_rows,
+        bind_in_memory_fallback,
+    )
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    sk = f"mcp-mem-redis-down-{uuid.uuid4().hex[:8]}"
+    au_b = str(uuid.uuid4())
+    promoted = []
+
+    async def _fake_upsert(session_key, agent_uuid, **kwargs):
+        promoted.append((session_key, agent_uuid, kwargs.get("respect_tombstone")))
+        return "inserted"
+
+    fake_db = MagicMock()
+    fake_db.init = AsyncMock(return_value=None)
+    fake_db.get_session_binding = AsyncMock(return_value=None)
+    fake_db.get_session = AsyncMock(return_value=None)
+    fake_db.upsert_session_binding = _fake_upsert
+
+    monkeypatch.setenv("REDIS_ENABLED", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "1")
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    _fallback_cache.clear()
+    _observed_pg_rows.clear()
+    try:
+        bind_in_memory_fallback(sk, au_b, display_agent_id="FallbackB", pg_write_failed=True)
+        with patch.object(resolution, "get_db", return_value=fake_db), \
+             patch.object(persistence, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)), \
+             patch.object(resolution, "_get_redis", return_value=SessionCache()), \
+             patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=False)), \
+             patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+             patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+             patch.object(resolution, "_refresh_session_ttl", AsyncMock(return_value=None)), \
+             patch.object(shared, "_session_identities", {}):
+            res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+
+        assert res["agent_uuid"] == au_b
+        assert res["source"] == "memory_fallback"
+        assert promoted == [(sk, au_b, True)]
+        assert sk not in _fallback_cache
+    finally:
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()

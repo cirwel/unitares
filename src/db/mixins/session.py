@@ -256,6 +256,7 @@ class SessionMixin:
         trajectory_required: bool = False,
         expires_at=None,
         mint_guard: bool = False,
+        respect_tombstone: bool = False,
         agent_label: Optional[str] = None,
         expected_agent_uuid: Optional[str] = None,
         expected_bound_at: Optional[Any] = None,
@@ -266,7 +267,9 @@ class SessionMixin:
           - ``"inserted"``: a new row was created
           - ``"updated"``:  an existing row was updated
           - ``"blocked"``:  ``mint_guard=True`` and an existing live row binds a
-                            *different* ``agent_uuid`` (S21-a collision)
+                            *different* ``agent_uuid`` (S21-a collision), or
+                            ``respect_tombstone=True`` and a live unbind
+                            tombstone occupies the slot (fallback promotion guard)
           - ``None``:       exact row-state CAS (``expected_agent_uuid``,
                             ``expected_bound_at``) rejected the conditional
                             update atomically (0 rows returned; zero clocks,
@@ -358,14 +361,20 @@ class SessionMixin:
                 async with self.acquire() as conn:
                     return await conn.fetchrow(sql, *params)
 
-            guard_clause = (
-                "WHERE (core.session_bindings.agent_uuid = EXCLUDED.agent_uuid "
-                f"OR core.session_bindings.agent_uuid = '{SESSION_UNBOUND_TOMBSTONE_UUID}' "
-                "OR (core.session_bindings.expires_at IS NOT NULL "
-                "AND core.session_bindings.expires_at <= now()))"
-                if mint_guard
-                else ""
-            )
+            if mint_guard:
+                tombstone_clause = (
+                    ""
+                    if respect_tombstone
+                    else f"OR core.session_bindings.agent_uuid = '{SESSION_UNBOUND_TOMBSTONE_UUID}' "
+                )
+                guard_clause = (
+                    "WHERE (core.session_bindings.agent_uuid = EXCLUDED.agent_uuid "
+                    f"{tombstone_clause}"
+                    "OR (core.session_bindings.expires_at IS NOT NULL "
+                    "AND core.session_bindings.expires_at <= now()))"
+                )
+            else:
+                guard_clause = ""
             if include_agent_label:
                 cols_sql = "bound_at, expires_at, agent_label"
                 vals_sql = "$1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10"

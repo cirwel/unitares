@@ -68,3 +68,42 @@ def test_schema_mismatch_refuses_start_before_any_child(supervisor, monkeypatch,
     with pytest.raises(RuntimeError, match='schema fingerprint mismatch'):
         supervisor.main()
     start.assert_not_called()
+
+
+def test_pg_primary_reconciliation_gate_enforces_runtime_state(supervisor, monkeypatch):
+    """Round-43 Claude [P3]: Glama supervisor verifies core.runtime_state
+    session_primary_mode='postgres_reconciled' before starting services,
+    failing closed when unreconciled and skipping only under explicit APPLY=0."""
+    from types import SimpleNamespace
+
+    monkeypatch.delenv('UNITARES_SESSION_MIRROR_APPLY', raising=False)
+
+    # 1. Reconciled -> passes cleanly.
+    monkeypatch.setattr(
+        supervisor.subprocess,
+        'run',
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout='postgres_reconciled\n', stderr=''),
+    )
+    supervisor.check_pg_primary_reconciled()
+
+    # 2. Absent marker -> raises RuntimeError naming migrate_redis_to_postgres.py.
+    monkeypatch.setattr(
+        supervisor.subprocess,
+        'run',
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout='absent\n', stderr=''),
+    )
+    with pytest.raises(RuntimeError, match='PostgreSQL-primary session state is unreconciled'):
+        supervisor.check_pg_primary_reconciled()
+
+    # 3. psql failure -> fails closed too.
+    monkeypatch.setattr(
+        supervisor.subprocess,
+        'run',
+        lambda *a, **kw: SimpleNamespace(returncode=2, stdout='', stderr='connection refused'),
+    )
+    with pytest.raises(RuntimeError, match='migrate_redis_to_postgres.py'):
+        supervisor.check_pg_primary_reconciled()
+
+    # 4. Explicit APPLY=0 rollback -> skips gate.
+    monkeypatch.setenv('UNITARES_SESSION_MIRROR_APPLY', '0')
+    supervisor.check_pg_primary_reconciled()
