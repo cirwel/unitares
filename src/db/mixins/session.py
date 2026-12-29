@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from typing import Any, Dict, List, Optional
 
@@ -461,18 +462,58 @@ class SessionMixin:
                 return True
             return False
 
-    async def delete_session_binding(self, session_key: str) -> bool:
-        """Remove a session binding (e.g. on force_new). True if a row was removed."""
+    async def delete_session_binding(
+        self,
+        session_key: str,
+        *,
+        expected_agent_uuid: Optional[str] = None,
+        expected_bound_at: Optional[datetime] = None,
+    ) -> bool:
+        """Remove a session binding (e.g. on force_new). True if a row was removed.
+
+        When both ``expected_agent_uuid`` and ``expected_bound_at`` are supplied,
+        executes an exact-row CAS delete so a delayed delete cannot erase a newer
+        replacement binding committed for the same ``session_key``.
+        """
         async with self.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM core.session_bindings WHERE session_key = $1",
-                session_key,
-            )
+            if expected_agent_uuid is not None and expected_bound_at is not None:
+                expected_dt = (
+                    expected_bound_at.replace(tzinfo=timezone.utc)
+                    if expected_bound_at.tzinfo is None
+                    else expected_bound_at.astimezone(timezone.utc)
+                )
+                result = await conn.execute(
+                    """
+                    DELETE FROM core.session_bindings
+                    WHERE session_key = $1
+                      AND agent_uuid = $2
+                      AND bound_at = $3
+                    """,
+                    session_key,
+                    expected_agent_uuid,
+                    expected_dt,
+                )
+            else:
+                expected_dt = None
+                result = await conn.execute(
+                    "DELETE FROM core.session_bindings WHERE session_key = $1",
+                    session_key,
+                )
             deleted = "DELETE 1" in result
             if deleted:
                 try:
-                    from src.cache.session_cache import clear_observed_pg_binding
-                    clear_observed_pg_binding(session_key)
+                    from src.cache.session_cache import (
+                        clear_observed_pg_binding,
+                        get_observed_pg_binding,
+                    )
+                    if expected_agent_uuid is not None and expected_dt is not None:
+                        if get_observed_pg_binding(session_key) == (
+                            str(expected_agent_uuid),
+                            expected_dt,
+                        ):
+                            clear_observed_pg_binding(session_key)
+                    else:
+                        clear_observed_pg_binding(session_key)
                 except Exception:
                     pass
             return deleted

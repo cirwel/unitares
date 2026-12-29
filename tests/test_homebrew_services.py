@@ -104,6 +104,7 @@ def manager(tmp_path, monkeypatch):
     monkeypatch.setattr(brew, 'check_ports', lambda records: None)
     monkeypatch.setattr(brew, 'wait_port', lambda name, timeout: calls.append(('ready', name)))
     monkeypatch.setattr(brew, 'check_schema', lambda: calls.append(('schema',)))
+    monkeypatch.setattr(brew, 'check_redis_reconciled', lambda: None)
     monkeypatch.setattr(native.urllib.request, 'build_opener', lambda *args: SimpleNamespace(open=lambda *a, **k: io.StringIO('{"status":"healthy"}')))
     return brew, records, calls
 
@@ -638,3 +639,62 @@ def test_freshly_provisioned_native_env_enables_redis_when_redis_url_added(manag
     brew.start()
     assert ('services', 'start', 'redis') in calls
     assert ('ready', 'redis') in calls
+
+
+def test_start_refuses_unreconciled_redis_and_allows_reconciled_or_rollback(manager, monkeypatch):
+    """Round-37 Claude [P2] #1: when Redis is configured and APPLY=1, Homebrew.start()
+    requires core.runtime_state session_primary_mode='postgres_reconciled' before
+    starting writers; skips psql check when APPLY=0 or Redis is unconfigured."""
+    brew, records, calls = manager
+    psql_calls = []
+
+    def _reset_records():
+        for rec in records.values():
+            rec["running"] = False
+
+    def _fake_run(args, **kwargs):
+        psql_calls.append(args)
+        return SimpleNamespace(returncode=0, stdout=state["marker"] + "\n", stderr="")
+
+    state = {"marker": "absent"}
+    monkeypatch.setattr(native, "run", _fake_run)
+    monkeypatch.setattr(
+        brew,
+        "check_redis_reconciled",
+        native.Homebrew.check_redis_reconciled.__get__(brew, native.Homebrew),
+    )
+
+    # 1. Unreconciled PG with Redis configured -> refuses BEFORE starting writers!
+    with pytest.raises(native.Refusal, match="not been reconciled"):
+        brew.start()
+    assert not any(c[0] == "services" and c[2] in native.WRITERS for c in calls)
+    assert len(psql_calls) == 1
+
+    # 2. Reconciled PG with Redis configured -> starts writers cleanly!
+    _reset_records()
+    calls.clear()
+    psql_calls.clear()
+    state["marker"] = "postgres_reconciled"
+    brew.start()
+    assert ('services', 'start', 'unitares') in calls
+    assert len(psql_calls) == 1
+
+    # 3. APPLY=0 rollback -> skips psql reconciliation check completely!
+    _reset_records()
+    calls.clear()
+    psql_calls.clear()
+    state["marker"] = "absent"
+    brew.config.write_text(CONFIG + "UNITARES_SESSION_MIRROR_APPLY=0\n")
+    brew.start()
+    assert ('services', 'start', 'unitares') in calls
+    assert psql_calls == []
+
+    # 4. No Redis configured -> skips psql reconciliation check completely!
+    _reset_records()
+    calls.clear()
+    psql_calls.clear()
+    no_redis_cfg = "\n".join(line for line in CONFIG.splitlines() if not line.startswith("REDIS_")) + "\n"
+    brew.config.write_text(no_redis_cfg)
+    brew.start()
+    assert ('services', 'start', 'unitares') in calls
+    assert psql_calls == []

@@ -214,11 +214,11 @@ class TestGet:
     async def test_get_fails_closed_on_pg_error_never_serving_stale_redis(
         self, cache, fake_redis, monkeypatch
     ):
-        """Round-35 Claude [P2]: with APPLY=1 and optional Redis enabled holding
-        stale owner A, a PG read error/timeout MUST fail closed (return None or
-        raise RuntimeError when raise_on_pg_error=True) instead of falling
-        through to stale Redis A, while a confirmed clean PG miss DOES read
-        through to Redis A."""
+        """Round-35/37 Claude [P2]/[P3]: with APPLY=1 and optional Redis enabled
+        holding stale owner A, a PG read error/timeout MUST fail closed — raising
+        RuntimeError by default (raise_on_pg_error=True) or returning None with
+        raise_on_pg_error=False — instead of falling through to stale Redis A,
+        while a confirmed clean PG miss DOES read through to Redis A."""
         monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
         stale_redis_data = json.dumps({
             "agent_id": "stale-redis-owner-A",
@@ -227,14 +227,14 @@ class TestGet:
         })
         await fake_redis.set(f"{SESSION_PREFIX}sess-pg-err", stale_redis_data)
 
-        # 1. PG read error -> fail closed (None), NEVER fall through to stale Redis A.
+        # 1. PG read error -> raises RuntimeError by default; returns None with raise_on_pg_error=False.
         with patch(
             "src.cache.session_cache._pg_get_session_binding_raw",
             AsyncMock(return_value=(None, False)),
         ):
-            assert await cache.get("sess-pg-err") is None
             with pytest.raises(RuntimeError, match="PostgreSQL session binding lookup failed"):
-                await cache.get("sess-pg-err", raise_on_pg_error=True)
+                await cache.get("sess-pg-err")
+            assert await cache.get("sess-pg-err", raise_on_pg_error=False) is None
 
         # 2. Confirmed clean PG miss -> rolling-upgrade read-through to Redis A works.
         with patch(
@@ -516,10 +516,16 @@ class TestCacheCoherency:
 
 @pytest.mark.asyncio
 async def test_unbind_shields_pg_delete_against_outer_timeout(monkeypatch):
-    """Claude [P3] #2: an outer wait_for timeout (like handlers.py's 1.0s
-    _REDIS_WRITE_TIMEOUT) cancelling SessionCache.unbind() must NOT cancel an
-    in-flight PostgreSQL delete_session_binding() before it completes."""
+    """Claude [P3] #2 + Round-37 Codex [P1]: an outer wait_for timeout (like
+    handlers.py's 1.0s _REDIS_WRITE_TIMEOUT) cancelling SessionCache.unbind()
+    must NOT cancel an in-flight exact-row CAS PostgreSQL delete_session_binding()
+    before it completes."""
     import asyncio
+    from datetime import datetime, timezone
+    from src.cache.session_cache import (
+        clear_observed_pg_binding,
+        record_observed_pg_binding,
+    )
 
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
     monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
@@ -527,7 +533,12 @@ async def test_unbind_shields_pg_delete_against_outer_timeout(monkeypatch):
     completed = {"deleted": False, "cancelled": False}
     finished_evt = asyncio.Event()
 
-    async def _slow_pg_delete(_session_id):
+    async def _slow_pg_delete(
+        _session_id,
+        *,
+        expected_agent_uuid=None,
+        expected_bound_at=None,
+    ):
         try:
             await asyncio.sleep(0.15)
             completed["deleted"] = True
@@ -540,13 +551,16 @@ async def test_unbind_shields_pg_delete_against_outer_timeout(monkeypatch):
 
     fake_db = type("FakeDB", (), {"delete_session_binding": staticmethod(_slow_pg_delete)})()
     cache = SessionCache()
+    record_observed_pg_binding("sess-shield", "agent-A", datetime.now(timezone.utc))
+    try:
+        with patch("src.cache.session_cache.get_redis", return_value=None), \
+             patch("src.db.get_db", return_value=fake_db):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(cache.unbind("sess-shield"), timeout=0.05)
 
-    with patch("src.cache.session_cache.get_redis", return_value=None), \
-         patch("src.db.get_db", return_value=fake_db):
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(cache.unbind("sess-shield"), timeout=0.05)
-
-        await asyncio.wait_for(finished_evt.wait(), timeout=1.0)
+            await asyncio.wait_for(finished_evt.wait(), timeout=1.0)
+    finally:
+        clear_observed_pg_binding("sess-shield")
 
     assert completed["deleted"] is True
     assert completed["cancelled"] is False
@@ -577,11 +591,15 @@ async def test_session_cache_get_stays_within_outer_1s_budget(monkeypatch):
     started = time.monotonic()
     with patch("src.cache.session_cache.get_redis", return_value=None), \
          patch("src.db.get_db", return_value=fake_db):
-        res = await asyncio.wait_for(cache.get("sess-slow-pg"), timeout=1.0)
-    elapsed = time.monotonic() - started
+        with pytest.raises(RuntimeError, match="PostgreSQL session binding lookup failed"):
+            await asyncio.wait_for(cache.get("sess-slow-pg"), timeout=1.0)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
 
+        res = await asyncio.wait_for(
+            cache.get("sess-slow-pg", raise_on_pg_error=False), timeout=1.0
+        )
     assert res is None
-    assert elapsed < 1.0
 
 
 @pytest.mark.asyncio
@@ -677,7 +695,9 @@ async def test_get_enforces_shared_deadline_across_rejected_heal_and_reread(monk
          patch("src.cache.session_cache._pg_get_session_binding_raw", side_effect=_slow_raw_read), \
          patch("src.cache.session_cache.get_redis", return_value=None):
         try:
-            res = await asyncio.wait_for(cache.get(sid), timeout=1.0)
+            res = await asyncio.wait_for(
+                cache.get(sid, raise_on_pg_error=False), timeout=1.0
+            )
         except asyncio.TimeoutError:
             pytest.fail("SessionCache.get() exceeded 1.0s caller timeout across heal + reread")
     elapsed = time.monotonic() - t0
@@ -688,3 +708,103 @@ async def test_get_enforces_shared_deadline_across_rejected_heal_and_reread(monk
     assert elapsed < 0.90
     if reread_timeouts:
         assert reread_timeouts[0] < 0.15
+
+
+@pytest.mark.asyncio
+async def test_unbind_observed_row_cas_preserves_replacement_binding_after_timeout(monkeypatch):
+    """Round-37 Codex [P1] Case A: when observed PG coordinates for owner A are
+    known and DB supports exact-row CAS delete, a shielded background delete
+    that stalls past caller's timeout uses CAS (agent_uuid=A, bound_at=t_A)
+    and CANNOT erase a newer replacement binding B committed before delete completes."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from src.cache.session_cache import (
+        clear_observed_pg_binding,
+        record_observed_pg_binding,
+    )
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    sid = "sess-cas-unbind"
+    t_a = datetime.now(timezone.utc) - timedelta(seconds=30)
+    t_b = datetime.now(timezone.utc)
+    pg_rows = {sid: {"agent_uuid": "agent-A", "bound_at": t_a}}
+    release_delete = asyncio.Event()
+    delete_finished = asyncio.Event()
+    seen_cas = []
+
+    async def _slow_cas_delete(session_key, *, expected_agent_uuid=None, expected_bound_at=None):
+        seen_cas.append((session_key, expected_agent_uuid, expected_bound_at))
+        await release_delete.wait()
+        row = pg_rows.get(session_key)
+        try:
+            if row is None:
+                return False
+            if expected_agent_uuid is not None and expected_bound_at is not None:
+                if row["agent_uuid"] != expected_agent_uuid or row["bound_at"] != expected_bound_at:
+                    return False
+            pg_rows.pop(session_key, None)
+            return True
+        finally:
+            delete_finished.set()
+
+    fake_db = type("CasDB", (), {"delete_session_binding": staticmethod(_slow_cas_delete)})()
+    cache = SessionCache()
+    clear_observed_pg_binding(sid)
+    record_observed_pg_binding(sid, "agent-A", t_a)
+    try:
+        with patch("src.cache.session_cache.get_redis", return_value=None), \
+             patch("src.db.get_db", return_value=fake_db):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(cache.unbind(sid), timeout=0.05)
+
+            # Replacement owner B commits before the stalled CAS delete finishes!
+            pg_rows[sid] = {"agent_uuid": "agent-B", "bound_at": t_b}
+            release_delete.set()
+            await asyncio.wait_for(delete_finished.wait(), timeout=1.0)
+
+        assert seen_cas == [(sid, "agent-A", t_a)]
+        assert pg_rows[sid]["agent_uuid"] == "agent-B"
+    finally:
+        clear_observed_pg_binding(sid)
+
+
+@pytest.mark.asyncio
+async def test_unbind_unknown_coords_runs_inline_and_cancels_without_erasing_replacement(monkeypatch):
+    """Round-37 Codex [P1] Case B: when prior PG coordinates are UNKNOWN (cold
+    caller), SessionCache.unbind() MUST NOT spawn a shielded background
+    unfenced delete that survives caller timeout — the inline delete cancels
+    with the caller and can never linger to erase replacement binding B."""
+    import asyncio
+    from src.cache.session_cache import clear_observed_pg_binding
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+
+    sid = "sess-cold-unbind"
+    pg_rows = {sid: {"agent_uuid": "agent-A"}}
+    delete_cancelled = asyncio.Event()
+
+    async def _slow_unfenced_delete(session_key, *, expected_agent_uuid=None, expected_bound_at=None):
+        try:
+            await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            delete_cancelled.set()
+            raise
+        pg_rows.pop(session_key, None)
+        return True
+
+    fake_db = type("ColdDB", (), {"delete_session_binding": staticmethod(_slow_unfenced_delete)})()
+    cache = SessionCache()
+    clear_observed_pg_binding(sid)
+    with patch("src.cache.session_cache.get_redis", return_value=None), \
+         patch("src.db.get_db", return_value=fake_db):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(cache.unbind(sid), timeout=0.05)
+
+    # The inline unfenced delete MUST have been cancelled cleanly with the caller!
+    assert delete_cancelled.is_set()
+    pg_rows[sid] = {"agent_uuid": "agent-B"}
+    await asyncio.sleep(0.1)
+    assert pg_rows[sid]["agent_uuid"] == "agent-B"

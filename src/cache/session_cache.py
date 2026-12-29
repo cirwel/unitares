@@ -50,7 +50,30 @@ def _pg_session_write_enabled() -> bool:
         return True
 
 
-async def _pg_delete_session_binding(session_id: str) -> bool:
+def _db_supports_cas_delete() -> bool:
+    """Return True iff the active DB's delete_session_binding accepts CAS kwargs."""
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        del_fn = getattr(db, "delete_session_binding", None)
+        if not callable(del_fn):
+            return False
+        params = inspect.signature(del_fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return has_var_kw or (
+            "expected_agent_uuid" in params and "expected_bound_at" in params
+        )
+    except Exception:
+        return False
+
+
+async def _pg_delete_session_binding(
+    session_id: str,
+    *,
+    expected_agent_uuid: Optional[str] = None,
+    expected_bound_at: Optional[datetime] = None,
+) -> bool:
     """Delete a session binding from PostgreSQL core.session_bindings."""
     try:
         from src.db import get_db
@@ -59,7 +82,14 @@ async def _pg_delete_session_binding(session_id: str) -> bool:
         del_fn = getattr(db, "delete_session_binding", None)
         if not callable(del_fn):
             return False
-        res = del_fn(session_id)
+        if expected_agent_uuid is not None and expected_bound_at is not None:
+            res = del_fn(
+                session_id,
+                expected_agent_uuid=expected_agent_uuid,
+                expected_bound_at=expected_bound_at,
+            )
+        else:
+            res = del_fn(session_id)
         deleted = (
             await asyncio.wait_for(res, timeout=_PG_SESSION_OP_TIMEOUT)
             if inspect.isawaitable(res)
@@ -67,7 +97,7 @@ async def _pg_delete_session_binding(session_id: str) -> bool:
         )
         return bool(deleted)
     except Exception as e:
-        logger.debug(f"PostgreSQL session binding delete skipped: {e}")
+        logger.debug(f"PostgreSQL session binding delete skipped ({type(e).__name__})")
         return False
 
 # Key prefix for session bindings
@@ -734,7 +764,7 @@ class SessionCache:
         self,
         session_id: str,
         *,
-        raise_on_pg_error: bool = False,
+        raise_on_pg_error: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Get session binding.
@@ -743,16 +773,19 @@ class SessionCache:
         queries authoritative PostgreSQL first so a stale Redis mirror entry
         never shadows a live PostgreSQL rebind. On a PostgreSQL lookup error,
         timeout, or reconciliation failure, fails closed (never falls through
-        to stale Redis; raises ``RuntimeError`` when ``raise_on_pg_error=True``,
-        else returns ``None``). Only a confirmed clean PostgreSQL miss falls
-        through to optional Redis (preserving pre-cutover Redis-only keys) and
-        then to the TTL-checked in-memory fallback.
+        to stale Redis; raises ``RuntimeError`` by default when
+        ``raise_on_pg_error=True`` so callers such as declined-identity cleanup
+        and S21-a overwrite guards log/honor fail-closed rather than treating an
+        outage as a clean miss, or returns ``None`` when
+        ``raise_on_pg_error=False``). Only a confirmed clean PostgreSQL miss
+        falls through to optional Redis (preserving pre-cutover Redis-only keys)
+        and then to the TTL-checked in-memory fallback.
 
         Args:
             session_id: Session identifier
-            raise_on_pg_error: When True and PostgreSQL is primary, raise
-                ``RuntimeError`` on PostgreSQL lookup/reconciliation failure so
-                overwrite guards can honor ``UNITARES_NX_FAIL_CLOSED``.
+            raise_on_pg_error: When True (default) and PostgreSQL is primary,
+                raise ``RuntimeError`` on PostgreSQL lookup/reconciliation
+                failure instead of returning ``None``.
 
         Returns:
             Binding data dict if found, None otherwise.
@@ -866,22 +899,50 @@ class SessionCache:
         data = await self.get(session_id)
         return data.get("agent_id") if data else None
 
-    async def unbind(self, session_id: str) -> bool:
+    async def unbind(
+        self,
+        session_id: str,
+        *,
+        expected_agent_uuid: Optional[str] = None,
+        expected_bound_at: Optional[Any] = None,
+    ) -> bool:
         """
         Remove session binding.
 
-        Schedules the shielded authoritative PostgreSQL deletion FIRST (before
-        awaiting optional Redis) so an outer timeout (e.g. handlers.py's 1.0s
-        _REDIS_WRITE_TIMEOUT) during a slow Redis call cannot prevent PG
-        deletion from starting or completing inside its own 2.0s timeout.
+        Performs authoritative PostgreSQL deletion BEFORE awaiting optional
+        Redis so a slow Redis call cannot starve PG deletion:
+
+        - When exact-row CAS coordinates ``(agent_uuid, bound_at)`` are known
+          (supplied explicitly or snapshotted from ``_observed_pg_rows`` before
+          eviction) and the active DB supports CAS delete, runs the CAS delete
+          in a shielded background task so an outer caller timeout cannot cancel
+          it while CAS guarantees it can never erase a replacement binding.
+        - When CAS coordinates are unknown (or the DB double lacks CAS kwargs),
+          awaits the unfenced PG delete inline before optional Redis so caller
+          cancellation cancels it cleanly rather than letting an unfenced delete
+          linger and erase a later replacement binding.
 
         Args:
             session_id: Session identifier
+            expected_agent_uuid: Optional expected owner UUID for exact-row CAS
+            expected_bound_at: Optional expected ``bound_at`` timestamp for CAS
 
         Returns:
             True if binding was removed
         """
         removed = False
+
+        # Snapshot observed PG row coordinates BEFORE clearing process-local state
+        observed = get_observed_pg_binding(session_id)
+        cas_uuid: Optional[str] = None
+        cas_bound_at: Optional[datetime] = None
+        if expected_agent_uuid is not None and expected_bound_at is not None:
+            parsed_bt = _parse_utc_timestamp(expected_bound_at)
+            if parsed_bt is not None:
+                cas_uuid = str(expected_agent_uuid)
+                cas_bound_at = parsed_bt
+        elif observed is not None:
+            cas_uuid, cas_bound_at = observed
 
         # Evict process-local fallback and observed PG coordinates immediately (zero I/O)
         clear_observed_pg_binding(session_id)
@@ -889,19 +950,31 @@ class SessionCache:
             del _fallback_cache[session_id]
             removed = True
 
-        # Start shielded authoritative PG deletion BEFORE awaiting optional Redis
+        # Authoritative PG deletion BEFORE awaiting optional Redis
         pg_delete_task: Optional[asyncio.Task] = None
         if _pg_session_write_enabled():
-            pg_delete_task = asyncio.create_task(_pg_delete_session_binding(session_id))
+            if cas_uuid is not None and cas_bound_at is not None and _db_supports_cas_delete():
+                pg_delete_task = asyncio.create_task(
+                    _pg_delete_session_binding(
+                        session_id,
+                        expected_agent_uuid=cas_uuid,
+                        expected_bound_at=cas_bound_at,
+                    )
+                )
 
-            def _consume_pg_delete_result(task: asyncio.Task) -> None:
-                if task.cancelled():
-                    return
-                exc = task.exception()
-                if exc is not None:
-                    logger.debug(f"Shielded PostgreSQL session binding delete failed: {exc}")
+                def _consume_pg_delete_result(task: asyncio.Task) -> None:
+                    if task.cancelled():
+                        return
+                    exc = task.exception()
+                    if exc is not None:
+                        logger.debug(
+                            f"Shielded PostgreSQL session binding delete failed ({type(exc).__name__})"
+                        )
 
-            pg_delete_task.add_done_callback(_consume_pg_delete_result)
+                pg_delete_task.add_done_callback(_consume_pg_delete_result)
+            else:
+                if await _pg_delete_session_binding(session_id):
+                    removed = True
 
         # Best-effort remove from optional Redis cache
         redis = await get_redis()
@@ -912,7 +985,7 @@ class SessionCache:
                 if result > 0:
                     removed = True
             except Exception as e:
-                logger.warning(f"Redis unbind failed: {e}")
+                logger.warning(f"Redis unbind failed ({type(e).__name__})")
 
         if pg_delete_task is not None and await asyncio.shield(pg_delete_task):
             removed = True

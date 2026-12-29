@@ -390,6 +390,34 @@ class Homebrew:
         if result.returncode:
             raise Refusal('The installed schema check failed. Bootstrap a fresh database or use the documented backed-up native upgrade procedure before starting writers.')
 
+    def _session_mirror_apply_disabled(self):
+        raw = str(self.runtime_env.get('UNITARES_SESSION_MIRROR_APPLY', '')).strip().lower()
+        return raw in ('0', 'false', 'no', 'off')
+
+    def check_redis_reconciled(self):
+        """Require PG-primary reconciliation before starting writers when Redis is configured."""
+        if not self.redis_configured or self._session_mirror_apply_disabled():
+            return
+        psql = self.prefix / 'opt/postgresql@17/bin/psql'
+        public_url, env = self.database_environment()
+        query = (
+            "SELECT CASE WHEN to_regclass('core.runtime_state') IS NULL THEN 'absent' "
+            "ELSE COALESCE((SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'), 'absent') END"
+        )
+        result = run(
+            [str(psql), '-X', '-Atq', '-v', 'ON_ERROR_STOP=1', public_url, '-c', query],
+            env=env,
+            timeout=30,
+        )
+        if result.returncode or result.stdout.strip() != 'postgres_reconciled':
+            raise Refusal(
+                'PostgreSQL has not been reconciled from Redis for PG-primary sessions yet '
+                "(core.runtime_state session_primary_mode != 'postgres_reconciled'). "
+                'Keep writers stopped and run `unitares update --homebrew` (or quiesced '
+                '`scripts/migration/migrate_redis_to_postgres.py`), or set '
+                'UNITARES_SESSION_MIRROR_APPLY=0 for Redis-primary rollback before starting writers.'
+            )
+
     def start(self, check=False, timeout=60, allow_update_stage=False):
         self.check_setup_barrier()
         if not allow_update_stage:
@@ -408,6 +436,8 @@ class Homebrew:
             for name in self.active_services:
                 if name == 'unitares-lease-plane':
                     self.check_schema()
+                    if self.redis_configured and not self._session_mirror_apply_disabled():
+                        self.check_redis_reconciled()
                 if not records[name].get('running'):
                     # Include a partially successful start in failure cleanup.
                     started.append(name)

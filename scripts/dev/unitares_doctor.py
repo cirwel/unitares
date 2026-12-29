@@ -562,7 +562,56 @@ def _configured_redis_env_file(repo_root: Path | None = None) -> tuple[Path, str
     return None
 
 
-def check_redis_continuity(redis_url: str = "", *, repo_root: Path | None = None) -> CheckResult:
+def _probe_pg_redis_reconciliation_warning(db_url: str) -> CheckResult | None:
+    """When Redis is configured and PG-primary sessions are enabled, warn if
+    PostgreSQL's ``core.runtime_state`` exists without ``session_primary_mode = 'postgres_reconciled'``.
+
+    Best-effort and silent (returns ``None``) when ``db_url`` is empty,
+    ``UNITARES_SESSION_MIRROR_APPLY=0``, ``psql`` is missing, or PostgreSQL is
+    unreachable / lacks ``core.runtime_state``.
+    """
+    effective_db_url = (db_url or "").strip()
+    if not effective_db_url or shutil.which("psql") is None:
+        return None
+    raw_apply = os.environ.get("UNITARES_SESSION_MIRROR_APPLY", "").strip().lower()
+    if raw_apply in ("0", "false", "no", "off"):
+        return None
+    query = (
+        "SELECT CASE WHEN to_regclass('core.runtime_state') IS NULL THEN 'no_table' "
+        "ELSE COALESCE((SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'), 'absent') END"
+    )
+    try:
+        proc = subprocess.run(
+            ["psql", effective_db_url, "-Atqc", query],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    if proc.stdout.strip() == "absent":
+        return CheckResult(
+            "redis_continuity",
+            "local",
+            Status.WARN,
+            "optional Redis cache is reachable, but PostgreSQL session_primary_mode is not yet reconciled",
+            detail=(
+                "Stop all UNITARES writers and run scripts/migration/migrate_redis_to_postgres.py "
+                "(or `./scripts/unitares update` / `unitares update --homebrew`) before serving "
+                "PG-primary traffic, or set UNITARES_SESSION_MIRROR_APPLY=0 for Redis-primary rollback."
+            ),
+        )
+    return None
+
+
+def check_redis_continuity(
+    redis_url: str = "",
+    *,
+    repo_root: Path | None = None,
+    db_url: str = "",
+) -> CheckResult:
     """Report optional Redis cache status when configured.
 
     PostgreSQL is the primary durable store for identities, session bindings,
@@ -631,7 +680,12 @@ def check_redis_continuity(redis_url: str = "", *, repo_root: Path | None = None
         )
 
     if sentinel_hosts:
-        return _probe_redis_sentinel(name, mode, sentinel_hosts, effective_url)
+        sentinel_res = _probe_redis_sentinel(name, mode, sentinel_hosts, effective_url)
+        if sentinel_res.status == Status.PASS:
+            rec_warn = _probe_pg_redis_reconciliation_warning(db_url)
+            if rec_warn is not None:
+                return rec_warn
+        return sentinel_res
 
     probe_url = effective_url or DEFAULT_REDIS_URL
     if shutil.which("redis-cli") is None:
@@ -674,6 +728,9 @@ def check_redis_continuity(redis_url: str = "", *, repo_root: Path | None = None
             "optional Redis cache configured but ping timed out; PostgreSQL remains authoritative",
         )
     if proc.returncode == 0 and proc.stdout.strip().upper() == "PONG":
+        rec_warn = _probe_pg_redis_reconciliation_warning(db_url)
+        if rec_warn is not None:
+            return rec_warn
         return CheckResult(name, mode, Status.PASS, f"optional Redis cache reachable at {safe_url}")
     return CheckResult(
         name,
@@ -4697,7 +4754,7 @@ def build_checks(
     return [
         Check("python_version", "local", check_python_version),
         Check("postgres_running", "local", lambda: check_postgres_running(db_url)),
-        Check("redis_continuity", "local", lambda: check_redis_continuity(redis_url, repo_root=repo_root)),
+        Check("redis_continuity", "local", lambda: check_redis_continuity(redis_url, repo_root=repo_root, db_url=db_url)),
         Check("governance_database", "local", lambda: check_governance_database(db_url)),
         Check("pg_extensions", "local", lambda: check_pg_extensions(db_url)),
         Check("schema_migrations", "local", lambda: check_schema_migrations(db_url, repo_root)),

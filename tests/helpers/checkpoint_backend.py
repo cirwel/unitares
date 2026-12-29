@@ -128,7 +128,40 @@ def durable_checkpoint_backend(_isolate_db_backend):
             return None
         return dict(row)
 
-    async def delete_session_binding(session_key):
+    async def delete_session_binding(
+        session_key,
+        *,
+        expected_agent_uuid=None,
+        expected_bound_at=None,
+    ):
+        existing = session_bindings.get(session_key)
+        if existing is None:
+            return False
+        if expected_agent_uuid is not None and expected_bound_at is not None:
+            parsed_dt = (
+                expected_bound_at.replace(tzinfo=timezone.utc)
+                if getattr(expected_bound_at, "tzinfo", None) is None
+                else expected_bound_at.astimezone(timezone.utc)
+            )
+            if (
+                existing.get("agent_uuid") != expected_agent_uuid
+                or existing.get("bound_at") != parsed_dt
+            ):
+                return False
+            session_bindings.pop(session_key, None)
+            try:
+                from src.cache.session_cache import (
+                    clear_observed_pg_binding,
+                    get_observed_pg_binding,
+                )
+                if get_observed_pg_binding(session_key) == (
+                    str(expected_agent_uuid),
+                    parsed_dt,
+                ):
+                    clear_observed_pg_binding(session_key)
+            except Exception:
+                pass
+            return True
         removed = session_bindings.pop(session_key, None) is not None
         if removed:
             try:

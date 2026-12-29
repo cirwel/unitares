@@ -274,6 +274,50 @@ def test_redis_continuity_passes_without_exposing_credentials(doctor, monkeypatc
     assert "redis://cache.example:6380/2" in result.message
 
 
+def test_redis_continuity_warns_when_pg_runtime_state_unreconciled(doctor, monkeypatch):
+    """Round-37 Claude [P2]: when Redis is configured & reachable and APPLY=1,
+    unitares_doctor warns if PostgreSQL core.runtime_state exists without
+    session_primary_mode='postgres_reconciled' (silent when reconciled or APPLY=0)."""
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("REDIS_ENABLED", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    pg_out = {"stdout": "absent\n"}
+
+    def _fake_run(cmd, **kwargs):
+        if cmd[0] == "redis-cli":
+            return SimpleNamespace(returncode=0, stdout="PONG\n", stderr="")
+        if cmd[0] == "psql":
+            return SimpleNamespace(returncode=0, stdout=pg_out["stdout"], stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(doctor.subprocess, "run", _fake_run)
+
+    # 1. PG core.runtime_state has session_primary_mode absent -> WARN!
+    warn = doctor.check_redis_continuity(
+        "redis://localhost:6379/0", db_url="postgresql://localhost:5432/governance"
+    )
+    assert warn.status == doctor.Status.WARN
+    assert "not yet reconciled" in warn.message
+    assert "migrate_redis_to_postgres.py" in warn.detail
+
+    # 2. PG core.runtime_state has postgres_reconciled -> PASS!
+    pg_out["stdout"] = "postgres_reconciled\n"
+    ok = doctor.check_redis_continuity(
+        "redis://localhost:6379/0", db_url="postgresql://localhost:5432/governance"
+    )
+    assert ok.status == doctor.Status.PASS
+
+    # 3. APPLY=0 rollback -> PASS without warning even when absent!
+    pg_out["stdout"] = "absent\n"
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    rb = doctor.check_redis_continuity(
+        "redis://localhost:6379/0", db_url="postgresql://localhost:5432/governance"
+    )
+    assert rb.status == doctor.Status.PASS
+
+
 def test_redis_continuity_warns_when_ping_fails(doctor, monkeypatch):
     monkeypatch.delenv("REDIS_ENABLED", raising=False)
 

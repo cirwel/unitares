@@ -175,6 +175,7 @@ class MigrationReport:
             "onboard_pins": [],
         }
     )
+    reconciled_marker_written: bool = False
     conflicts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -222,6 +223,7 @@ class MigrationReport:
             "pruned_pg_only_keys": {
                 name: list(keys) for name, keys in self.pruned_pg_only_keys.items()
             },
+            "reconciled_marker_written": self.reconciled_marker_written,
             "conflicts": list(self.conflicts),
         }
 
@@ -346,11 +348,14 @@ async def revert_pg_keys(
     written_pg_keys: dict[str, list[str]],
     *,
     dry_run: bool = False,
+    revert_reconciled_marker: bool = False,
 ) -> dict[str, Any]:
     """Rollback helper: delete ONLY the exact PG keys written in Phase 1.
 
     Pre-existing live PG rows (which were skipped during Phase 1 and therefore
-    absent from ``written_pg_keys``) and all Redis keys remain untouched.
+    absent from ``written_pg_keys``) and all Redis keys remain untouched. When
+    ``revert_reconciled_marker`` is True, also clears ``session_primary_mode``
+    from ``core.runtime_state`` (if that table exists).
     """
     tables_out: dict[str, dict[str, int]] = {}
     total_requested = 0
@@ -379,10 +384,21 @@ async def revert_pg_keys(
         reverted = len(rows) if rows is not None else 0
         total_reverted += reverted
         tables_out[family] = {"requested": len(unique), "reverted": reverted}
+    reconciled_marker_reverted = False
+    if revert_reconciled_marker:
+        has_runtime_state = bool(
+            await pg_conn.fetchval("SELECT to_regclass('core.runtime_state') IS NOT NULL")
+        )
+        if has_runtime_state and not dry_run:
+            tag = await pg_conn.execute(
+                "DELETE FROM core.runtime_state WHERE key = 'session_primary_mode'"
+            )
+            reconciled_marker_reverted = bool(tag and "DELETE 1" in str(tag))
     return {
         "dry_run": dry_run,
         "total_requested": total_requested,
         "total_reverted": total_reverted,
+        "reconciled_marker_reverted": reconciled_marker_reverted,
         "tables": tables_out,
     }
 
@@ -392,6 +408,7 @@ def _write_keys_file(
     keys: list[str],
     *,
     written_pg_keys: dict[str, list[str]] | None = None,
+    reconciled_marker_written: bool = False,
 ) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -400,6 +417,8 @@ def _write_keys_file(
             "processed_redis_keys": list(keys),
             "written_pg_keys": {name: list(vals) for name, vals in written_pg_keys.items()},
         }
+        if reconciled_marker_written:
+            payload["reconciled_marker_written"] = True
     else:
         payload = list(keys)
     target.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -429,14 +448,14 @@ def _load_keys_file(path: str) -> list[str]:
     return [line.strip() for line in stripped.splitlines() if line.strip()]
 
 
-def _load_written_pg_keys_file(path: str) -> dict[str, list[str]]:
+def _load_revert_payload_file(path: str) -> tuple[dict[str, list[str]], bool]:
     if path == "-":
         raw = sys.stdin.read()
     else:
         raw = Path(path).read_text(encoding="utf-8")
     stripped = raw.strip()
     if not stripped:
-        return {name: [] for name in _PG_REVERT_TABLES}
+        return {name: [] for name in _PG_REVERT_TABLES}, False
     parsed = json.loads(stripped)
     if not isinstance(parsed, dict):
         raise ValueError("revert keys file must be a JSON object")
@@ -452,7 +471,15 @@ def _load_written_pg_keys_file(path: str) -> dict[str, list[str]]:
         if not isinstance(vals, list) or not all(isinstance(item, str) for item in vals):
             raise ValueError(f"written_pg_keys['{family}'] must be a list of strings")
         result[family] = [item for item in vals if item]
-    return result
+    raw_marker = parsed.get("reconciled_marker_written", False)
+    if not isinstance(raw_marker, bool):
+        raise ValueError("'reconciled_marker_written' must be a boolean")
+    return result, raw_marker
+
+
+def _load_written_pg_keys_file(path: str) -> dict[str, list[str]]:
+    written, _ = _load_revert_payload_file(path)
+    return written
 
 
 async def _migrate_oauth_state(
@@ -1557,8 +1584,32 @@ async def migrate_redis_to_postgres(
                         report.families[fam].deleted_from_redis += 1
                         break
 
+    async def _record_pg_reconciled_marker() -> bool:
+        if dry_run:
+            return False
+        has_runtime_state = bool(
+            await pg_conn.fetchval("SELECT to_regclass('core.runtime_state') IS NOT NULL")
+        )
+        if not has_runtime_state:
+            return False
+        existing = await pg_conn.fetchval(
+            "SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'"
+        )
+        already_reconciled = existing == "postgres_reconciled"
+        await pg_conn.execute(
+            """
+            INSERT INTO core.runtime_state (key, value, updated_at)
+            VALUES ('session_primary_mode', 'postgres_reconciled', clock_timestamp())
+            ON CONFLICT (key) DO UPDATE
+            SET value = EXCLUDED.value,
+                updated_at = EXCLUDED.updated_at
+            """
+        )
+        return not already_reconciled
+
     if not dry_run and hasattr(pg_conn, "transaction"):
-        # Wrap all PG writes in a single explicit transaction so a pre-commit
+        # Wrap all PG writes (including the durable core.runtime_state
+        # reconciliation marker) in a single explicit transaction so a pre-commit
         # failure or owner conflict rolls back cleanly and raises
         # PreCommitMigrationError (exit 3). Errors during/after commit (or if
         # rollback itself fails) raise a normal exception (non-3 exit) so
@@ -1571,6 +1622,7 @@ async def migrate_redis_to_postgres(
             if report.conflicts:
                 _emit_conflict_warnings()
                 raise MigrationConflictError(report.conflicts)
+            report.reconciled_marker_written = await _record_pg_reconciled_marker()
             commit_attempted = True
             await tr.commit()
         except BaseException as exc:
@@ -1591,6 +1643,8 @@ async def migrate_redis_to_postgres(
         if report.conflicts:
             _emit_conflict_warnings()
             raise MigrationConflictError(report.conflicts)
+        if not dry_run:
+            report.reconciled_marker_written = await _record_pg_reconciled_marker()
         await _delete_processed_keys()
     return report
 
@@ -1662,12 +1716,15 @@ async def _run_cli(args: argparse.Namespace) -> int:
         return 2
 
     if args.revert_pg_keys_file:
-        written_pg_keys = _load_written_pg_keys_file(args.revert_pg_keys_file)
-        if not any(written_pg_keys.values()):
+        written_pg_keys, revert_reconciled_marker = _load_revert_payload_file(
+            args.revert_pg_keys_file
+        )
+        if not any(written_pg_keys.values()) and not revert_reconciled_marker:
             result: dict[str, Any] = {
                 "dry_run": args.dry_run,
                 "total_requested": 0,
                 "total_reverted": 0,
+                "reconciled_marker_reverted": False,
                 "tables": {name: {"requested": 0, "reverted": 0} for name in _PG_REVERT_TABLES},
             }
             if args.json:
@@ -1687,7 +1744,12 @@ async def _run_cli(args: argparse.Namespace) -> int:
         pg_conn = await asyncpg.connect(database_url, timeout=10.0)
         try:
             async with pg_conn.transaction():
-                result = await revert_pg_keys(pg_conn, written_pg_keys, dry_run=args.dry_run)
+                result = await revert_pg_keys(
+                    pg_conn,
+                    written_pg_keys,
+                    dry_run=args.dry_run,
+                    revert_reconciled_marker=revert_reconciled_marker,
+                )
         finally:
             await pg_conn.close()
         if args.json:
@@ -1801,6 +1863,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             args.write_migrated_keys_file,
             report.processed_redis_keys,
             written_pg_keys=report.written_pg_keys,
+            reconciled_marker_written=report.reconciled_marker_written,
         )
 
     invalid_notes = [

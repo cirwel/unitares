@@ -28,6 +28,19 @@ CREATE INDEX IF NOT EXISTS idx_identity_anchors_expires
 COMMENT ON TABLE core.identity_anchors IS
     'Durable fingerprint -> last resumed identity anchors for pre-mint recovery without requiring Redis.';
 
+-- Durable deployment-wide runtime state markers (e.g. session_primary_mode =
+-- 'postgres_reconciled'). Intentionally left unseeded by migration 091 so
+-- pre-cutover databases upgraded via 091 remain visibly unreconciled until
+-- migrate_redis_to_postgres.py (or fresh schema.sql bootstrap) records it.
+CREATE TABLE IF NOT EXISTS core.runtime_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE core.runtime_state IS
+    'Durable deployment-wide runtime state markers (e.g. session_primary_mode reconciliation state).';
+
 -- Preserve labels for lazy (persist=False) session bindings across restarts
 -- without requiring Redis. Guarded for fresh/minimal databases.
 DO $$

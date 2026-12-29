@@ -1999,7 +1999,9 @@ async def test_cold_process_failed_rebind_conflict_fails_closed(monkeypatch):
             fake_db.upsert_session_binding.assert_not_awaited()
             assert _fallback_cache[sk]["pg_write_failed"] is True
 
-            sc_res = await SessionCache().get(sk)
+            with pytest.raises(RuntimeError, match="PostgreSQL session binding lookup failed"):
+                await SessionCache().get(sk)
+            sc_res = await SessionCache().get(sk, raise_on_pg_error=False)
             assert sc_res is None
             fake_db.upsert_session_binding.assert_not_awaited()
     finally:
@@ -2486,11 +2488,16 @@ async def test_rejected_conditional_heal_reread_failure_never_returns_stale_owne
                 prior_pg_agent_uuid=au_a,
                 prior_pg_bound_at=t_old,
             )
-            sc_val = await SessionCache().get(sk)
-            assert sc_val is None
             if reread_mode in ("error", "timeout"):
+                with pytest.raises(RuntimeError, match="PostgreSQL session binding lookup failed"):
+                    await SessionCache().get(sk)
+                calls["reads"] = 0
+                sc_val = await SessionCache().get(sk, raise_on_pg_error=False)
+                assert sc_val is None
                 assert sk in _fallback_cache and _fallback_cache[sk]["pg_write_failed"] is True
             else:
+                sc_val = await SessionCache().get(sk)
+                assert sc_val is None
                 assert sk not in _fallback_cache
     finally:
         _fallback_cache.clear()
@@ -3056,3 +3063,82 @@ async def test_memory_fallback_promotion_clears_in_memory_fallback(monkeypatch, 
     finally:
         _fallback_cache.clear()
         _observed_pg_rows.clear()
+
+
+@pytest.mark.asyncio
+async def test_live_delete_session_binding_exact_row_cas_and_runtime_state_table():
+    """Round-37 Codex [P1] + Claude [P2]: verify live PostgreSQL
+    delete_session_binding() exact-row CAS preserves newer replacement bindings
+    and migration 091 creates core.runtime_state cleanly."""
+    from src.cache.session_cache import (
+        clear_observed_pg_binding,
+        get_observed_pg_binding,
+        record_observed_pg_binding,
+    )
+
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    sk = f"mcp-cas-del-{au_a[:12]}"
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        # Migration 091 creates core.runtime_state.
+        has_rt = await conn.fetchval("SELECT to_regclass('core.runtime_state') IS NOT NULL")
+        assert has_rt is True
+        try:
+            assert await backend.upsert_session_binding(sk, au_a, expires_at=future) == "inserted"
+            row_a = await backend.get_session_binding(sk)
+            assert row_a is not None
+            t_a = row_a["bound_at"]
+
+            # Replace A with B (different agent_uuid and newer bound_at).
+            assert await backend.upsert_session_binding(
+                sk, au_b, bind_ip_ua="10.0.0.2:b", expires_at=future,
+            ) == "updated"
+            row_b = await backend.get_session_binding(sk)
+            assert row_b is not None and row_b["agent_uuid"] == au_b
+            t_b = row_b["bound_at"]
+            record_observed_pg_binding(sk, au_b, t_b)
+
+            # Delayed CAS delete targeting superseded (au_a, t_a) MUST return False and preserve B!
+            assert await backend.delete_session_binding(
+                sk, expected_agent_uuid=au_a, expected_bound_at=t_a,
+            ) is False
+            still_b = await backend.get_session_binding(sk)
+            assert still_b is not None and still_b["agent_uuid"] == au_b
+            assert get_observed_pg_binding(sk) == (au_b, t_b)
+
+            # Matching CAS delete targeting (au_b, t_b) removes B cleanly.
+            assert await backend.delete_session_binding(
+                sk, expected_agent_uuid=au_b, expected_bound_at=t_b,
+            ) is True
+            assert await backend.get_session_binding(sk) is None
+            assert get_observed_pg_binding(sk) is None
+        finally:
+            clear_observed_pg_binding(sk)
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = $1", sk)
+
+
+@pytest.mark.asyncio
+async def test_session_cache_get_default_raises_on_pg_error_for_declined_drop_callers(monkeypatch):
+    """Round-37 Claude [P3] #1: SessionCache.get() defaults raise_on_pg_error=True
+    so callers like handlers.py:3924 (_drop_declined_identity_sessions) hit their
+    warning handler on PG outage instead of silently treating PG failure as a miss."""
+    from src.cache.session_cache import SessionCache
+
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+
+    fake_db = MagicMock()
+    fake_db.get_session_binding = AsyncMock(side_effect=RuntimeError("pg timeout"))
+    cache = SessionCache()
+
+    warned = False
+    with patch("src.db.get_db", return_value=fake_db), \
+         patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+        try:
+            await asyncio.wait_for(cache.get("mcp-declined-1"), timeout=1.0)
+        except Exception:
+            warned = True
+    assert warned is True

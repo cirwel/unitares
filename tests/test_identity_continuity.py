@@ -275,3 +275,46 @@ async def test_probe_identity_continuity_warns_when_migration_091_missing(monkey
     assert ok_status["mode"] == "postgres"
     assert ok_status["status"] == "healthy"
     assert "migration_091_missing" not in ok_status
+
+
+@pytest.mark.asyncio
+async def test_probe_identity_continuity_status_clears_reconciled_marker_on_apply0_rollback(monkeypatch):
+    """Round-37 Claude [P2]: startup probe_identity_continuity_status() clears
+    core.runtime_state session_primary_mode when UNITARES_SESSION_MIRROR_APPLY=0
+    (even when rolled back via direct `docker compose up`), and does NOT clear
+    it when APPLY=1."""
+    from contextlib import asynccontextmanager
+    from src.services.identity_continuity import probe_identity_continuity_status
+
+    executed: list[str] = []
+
+    class _Conn:
+        async def execute(self, sql):
+            executed.append(sql)
+
+        async def fetchrow(self, _sql):
+            return {
+                "has_session_bindings": True,
+                "has_agent_label": True,
+                "has_identity_anchors": True,
+            }
+
+    class _DB:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    # 1. APPLY=0 rollback -> clears session_primary_mode marker!
+    monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+    with patch("src.cache.is_redis_enabled", return_value=False), \
+         patch("src.db.get_db", return_value=_DB()):
+        await probe_identity_continuity_status()
+    assert any("DELETE FROM core.runtime_state" in sql for sql in executed)
+
+    # 2. APPLY=1 PG-primary -> does NOT clear marker!
+    executed.clear()
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    with patch("src.cache.is_redis_enabled", return_value=False), \
+         patch("src.db.get_db", return_value=_DB()):
+        await probe_identity_continuity_status()
+    assert executed == []

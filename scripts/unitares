@@ -1144,6 +1144,26 @@ cmd_start() {
         && [ -z "$pre_storage_fp" ]; then
         is_fresh_stack=1
     fi
+    local pre_redis_opt_rc=0 pre_apply_dis_rc=0 pre_db_rec_rc=0
+    _redis_is_opted_in || pre_redis_opt_rc=$?
+    _session_mirror_apply_disabled || pre_apply_dis_rc=$?
+    if [ "$pre_apply_dis_rc" -eq 1 ] && [ "$pre_redis_opt_rc" -eq 0 ] && [ "$is_fresh_stack" -eq 0 ]; then
+        # Pre-existing stack starting in PG-primary mode WITH optional Redis
+        # attached: verify PostgreSQL core.runtime_state has already recorded
+        # session_primary_mode = 'postgres_reconciled' BEFORE launching writers
+        # so an unreconciled SHADOW=1 upgrade cannot silently serve stale PG
+        # shadow rows ahead of Redis.
+        _compose up -d --wait postgres-age || return $?
+        _db_pg_primary_reconciled || pre_db_rec_rc=$?
+        if [ "$pre_db_rec_rc" -ne 0 ]; then
+            echo "error: PostgreSQL has not been reconciled from Redis for PG-primary sessions (core.runtime_state session_primary_mode != 'postgres_reconciled')." >&2
+            echo "       Refusing to start governance-mcp with Redis attached before reconciliation." >&2
+            echo "       Run './scripts/unitares update' (recommended), or quiesce writers and run" >&2
+            echo "       scripts/migration/migrate_redis_to_postgres.py, or set UNITARES_SESSION_MIRROR_APPLY=0" >&2
+            echo "       for Redis-primary rollback." >&2
+            return 1
+        fi
+    fi
     _compose up -d --wait "$@" || return $?
     local has_age="" has_age_preload=""
     if has_age=$(_db_has_age_extension) && [ "$has_age" = "f" ] \
@@ -1159,8 +1179,9 @@ cmd_start() {
     _session_mirror_apply_disabled || apply_dis_rc=$?
     if [ "$apply_dis_rc" -eq 0 ]; then
         # Redis-primary rollback mode (UNITARES_SESSION_MIRROR_APPLY=0):
-        # invalidate any stale pg-primary-reconciled stamp so returning to
-        # PG-primary later re-reconciles Redis -> PG.
+        # invalidate both PostgreSQL core.runtime_state marker and host stamp
+        # so returning to PG-primary later re-reconciles Redis -> PG.
+        _db_clear_pg_primary_reconciled || :
         rm -f "$(_pg_primary_reconciled_stamp_file)"
     elif [ "$apply_dis_rc" -eq 1 ]; then
         if [ "$redis_opt_rc" -eq 1 ]; then
@@ -1172,6 +1193,7 @@ cmd_start() {
                 && ! printf '%s\n' "$ps_redis" | grep -qx "redis" \
                 && storage_fp=$(_redis_storage_fingerprint 2>/dev/null) \
                 && [ -z "$storage_fp" ]; then
+                _db_set_pg_primary_reconciled || :
                 _write_pg_primary_reconciled_stamp || :
             fi
         elif [ "$redis_opt_rc" -eq 0 ] && [ "$is_fresh_stack" -eq 1 ]; then
@@ -1179,6 +1201,7 @@ cmd_start() {
             # neither governance-mcp nor redis existed beforehand, so stamp
             # pg-primary-reconciled to avoid false pg_only_shadow conflicts on
             # the first `unitares update` with Redis attached.
+            _db_set_pg_primary_reconciled || :
             _write_pg_primary_reconciled_stamp || :
         fi
     fi
@@ -2922,6 +2945,46 @@ _pg_primary_reconciled_stamp_file() {
     printf '%s/pg-primary-reconciled-%s.stamp' "$state_dir" "$project_slug"
 }
 
+_db_pg_primary_reconciled() {
+    # Authoritative DB-level check for core.runtime_state
+    # session_primary_mode = 'postgres_reconciled'.
+    # Exit codes:
+    #   0 -> reconciled in PostgreSQL
+    #   1 -> table or row absent (not yet reconciled)
+    #   2 -> query/connection error (callers MUST fail closed)
+    local db_url out
+    db_url=$(_migration_db_url) || return 2
+    [ -n "$db_url" ] || return 2
+    out=$(_compose exec -T postgres-age psql "$db_url" -Atqc \
+        "SELECT CASE WHEN to_regclass('core.runtime_state') IS NULL THEN 'absent' ELSE COALESCE((SELECT value FROM core.runtime_state WHERE key = 'session_primary_mode'), 'absent') END" 2>/dev/null) || return 2
+    out=$(printf '%s' "$out" | tr -d '[:space:]')
+    case "$out" in
+        postgres_reconciled) return 0 ;;
+        "") return 2 ;;
+        *) return 1 ;;
+    esac
+}
+
+_db_set_pg_primary_reconciled() {
+    # Record session_primary_mode = 'postgres_reconciled' in core.runtime_state
+    # when that table exists (idempotent).
+    local db_url
+    db_url=$(_migration_db_url) || return 1
+    [ -n "$db_url" ] || return 1
+    _compose exec -T postgres-age psql "$db_url" -v ON_ERROR_STOP=1 -Atqc \
+        "DO \$\$ BEGIN IF to_regclass('core.runtime_state') IS NOT NULL THEN INSERT INTO core.runtime_state (key, value, updated_at) VALUES ('session_primary_mode', 'postgres_reconciled', now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at; END IF; END \$\$;" >/dev/null 2>&1
+}
+
+_db_clear_pg_primary_reconciled() {
+    # Clear session_primary_mode from core.runtime_state (used on APPLY=0 rollback
+    # so restoring PG-primary later re-reconciles Redis -> PG).
+    local db_url
+    db_url=$(_migration_db_url) || return 1
+    [ -n "$db_url" ] || return 1
+    _compose exec -T postgres-age psql "$db_url" -v ON_ERROR_STOP=1 -Atqc \
+        "DO \$\$ BEGIN IF to_regclass('core.runtime_state') IS NOT NULL THEN DELETE FROM core.runtime_state WHERE key = 'session_primary_mode'; END IF; END \$\$;" >/dev/null 2>&1
+}
+
 _mark_legacy_redis_cutover_started() {
     # Point-of-no-return fence: called immediately BEFORE 'docker compose up'
     # starts the upgraded stack (AFTER 'docker compose build' has already
@@ -3336,12 +3399,12 @@ _revert_legacy_redis_migration() {
         return 0
     fi
 
-    local root script journal_file written_count=0 revert_out revert_rc=0
+    local root script journal_file written_count=0 marker_written=0 revert_meta revert_out revert_rc=0
     root="$(_repo_root)"
     script="$root/scripts/migration/migrate_redis_to_postgres.py"
     journal_file="${LEGACY_REDIS_KEYS_FILE:-}"
     if [ -n "$journal_file" ]; then
-        if ! written_count=$(python3 - "$journal_file" <<'PY'
+        if ! revert_meta=$(python3 - "$journal_file" <<'PY'
 import json, sys
 ALLOWED = {"oauth_state", "session_bindings", "onboard_pins", "identity_anchors", "provider_cooldowns"}
 with open(sys.argv[1], encoding="utf-8") as fh:
@@ -3363,7 +3426,11 @@ for family, vals in written.items():
         sys.stderr.write(f"error: written_pg_keys['{family}'] must be a list of non-empty strings\n")
         sys.exit(1)
     total += len(vals)
-print(total)
+marker = data.get("reconciled_marker_written", False)
+if not isinstance(marker, bool):
+    sys.stderr.write("error: cutover journal 'reconciled_marker_written' must be a boolean\n")
+    sys.exit(1)
+print(f"{total}|{1 if marker else 0}")
 PY
         ); then
             echo "error: could not parse or validate cutover journal ($journal_file) before PG revert; preserving file untouched and blocking rollback." >&2
@@ -3371,9 +3438,11 @@ PY
             _cleanup_legacy_redis_cutover_state
             return 1
         fi
+        written_count="${revert_meta%%|*}"
+        marker_written="${revert_meta#*|}"
     fi
 
-    if [ "$written_count" -gt 0 ]; then
+    if [ "$written_count" -gt 0 ] || [ "$marker_written" = "1" ]; then
         if [ ! -f "$script" ]; then
             echo "error: migration revert script missing ($script); preserving cutover journal ($journal_file) and blocking rollback." >&2
             LEGACY_REDIS_ROLLBACK_BLOCKED=1
@@ -3473,8 +3542,9 @@ _migrate_legacy_redis_state() {
         _session_mirror_apply_disabled || apply_dis_rc=$?
         if [ "$apply_dis_rc" -eq 0 ]; then
             # Staying Redis-primary (UNITARES_SESSION_MIRROR_APPLY=0): invalidate
-            # both retired-storage and pg-primary-reconciled stamps so restoring
+            # PostgreSQL reconciliation marker + host stamps so restoring
             # PostgreSQL-primary later re-reconciles Redis -> PG.
+            _db_clear_pg_primary_reconciled || :
             rm -f "$(_legacy_redis_retired_stamp_file)" "$pg_reconciled_stamp"
             return 0
         elif [ "$apply_dis_rc" -ne 1 ]; then
@@ -3484,10 +3554,19 @@ _migrate_legacy_redis_state() {
         fi
         # Invalidate any prior retired-storage stamp since Redis is active.
         rm -f "$(_legacy_redis_retired_stamp_file)"
-        # If PG-primary reconciliation already completed on an earlier update,
-        # skip cleanly so subsequent updates with Redis attached are no-ops.
-        if [ -f "$pg_reconciled_stamp" ]; then
+        # Check authoritative PostgreSQL core.runtime_state reconciliation
+        # marker so stacks started via `docker compose --profile redis up -d`,
+        # migrated manually, or using a different UNITARES_STATE_DIR skip
+        # cleanly once reconciled (failing closed on DB query error).
+        local db_rec_rc=0
+        _db_pg_primary_reconciled || db_rec_rc=$?
+        if [ "$db_rec_rc" -eq 0 ]; then
+            _write_pg_primary_reconciled_stamp || :
             return 0
+        elif [ "$db_rec_rc" -eq 2 ]; then
+            LEGACY_REDIS_MIGRATION_FAILED=1
+            echo "error: could not query PostgreSQL core.runtime_state reconciliation marker; refusing to skip legacy Redis reconciliation." >&2
+            return 1
         fi
         keep_attached=1
     elif [ "$opt_rc" -ne 1 ]; then
@@ -3527,6 +3606,7 @@ _migrate_legacy_redis_state() {
                 local fresh_apply_dis_rc=0
                 _session_mirror_apply_disabled || fresh_apply_dis_rc=$?
                 if [ "$fresh_apply_dis_rc" -eq 1 ]; then
+                    _db_set_pg_primary_reconciled || :
                     _write_pg_primary_reconciled_stamp || :
                 fi
                 return 0
@@ -3565,14 +3645,22 @@ _migrate_legacy_redis_state() {
             fi
         fi
 
-        # Case 2 (detaching Redis): if PG-primary reconciliation ALREADY ran on
-        # an earlier rolling update (pg-primary-reconciled stamp exists) and the
-        # operator did not explicitly request --prefer-redis, PostgreSQL is
-        # already authoritative -> default to --prefer-postgres so live PG rows
-        # are preserved while any remaining Redis-only keys migrate and prune.
-        if [ -f "$pg_reconciled_stamp" ] && [ "$prefer_redis_set" = "0" ] && [ "$prefer_postgres_set" = "0" ]; then
-            prefer_postgres_set=1
-            echo "  … Detected prior PG-primary reconciliation; preserving authoritative PostgreSQL rows (--prefer-postgres) while migrating any remaining Redis-only keys"
+        # Case 2 (detaching Redis): check authoritative PostgreSQL
+        # core.runtime_state reconciliation marker. When PostgreSQL is already
+        # reconciled as primary and the operator did not explicitly request
+        # --prefer-redis, default to --prefer-postgres so live PG rows are
+        # preserved while any remaining Redis-only keys migrate and prune.
+        if [ "$prefer_redis_set" = "0" ] && [ "$prefer_postgres_set" = "0" ]; then
+            local detach_rec_rc=0
+            _db_pg_primary_reconciled || detach_rec_rc=$?
+            if [ "$detach_rec_rc" -eq 0 ]; then
+                prefer_postgres_set=1
+                echo "  … Detected prior PG-primary reconciliation in PostgreSQL; preserving authoritative PostgreSQL rows (--prefer-postgres) while migrating any remaining Redis-only keys"
+            elif [ "$detach_rec_rc" -eq 2 ]; then
+                LEGACY_REDIS_MIGRATION_FAILED=1
+                echo "error: could not query PostgreSQL core.runtime_state reconciliation marker before detaching Redis; refusing to proceed." >&2
+                return 1
+            fi
         fi
     fi
 
@@ -3739,12 +3827,15 @@ total_mig = int(data.get("total_migrated", 0))
 total_scan = int(data.get("total_scanned", 0))
 overwritten_count = int(data.get("total_overwritten_conflicts", 0))
 pruned_shadow_count = int(data.get("total_pruned_pg_only_shadow", 0))
+reconciled_marker_written = bool(data.get("reconciled_marker_written", False))
 written_count = sum(len(v) for v in written.values() if isinstance(v, list))
 staged_keys = [] if keep_attached_flag else keys
-if staged_keys or written_count > 0:
+if staged_keys or written_count > 0 or reconciled_marker_written:
     payload = {"processed_redis_keys": staged_keys, "written_pg_keys": written}
     if keep_attached_flag:
         payload["keep_redis_attached"] = True
+    if reconciled_marker_written:
+        payload["reconciled_marker_written"] = True
     with open(tmp_path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, separators=(",", ":"))
         fh.flush()
@@ -3759,10 +3850,11 @@ if staged_keys or written_count > 0:
 extra = ""
 if overwritten_count > 0 or pruned_shadow_count > 0:
     extra = f", {overwritten_count} conflict(s) overwritten, {pruned_shadow_count} PG-only shadow row(s) pruned"
+marker_flag = 1 if reconciled_marker_written else 0
 if keep_attached_flag:
-    print(f"0|{written_count}|{overwritten_count}|{pruned_shadow_count}|Legacy Redis -> PostgreSQL (PG-primary reconciliation, Redis kept attached): {total_mig}/{total_scan} key(s) migrated{extra}")
+    print(f"0|{written_count}|{overwritten_count}|{pruned_shadow_count}|{marker_flag}|Legacy Redis -> PostgreSQL (PG-primary reconciliation, Redis kept attached): {total_mig}/{total_scan} key(s) migrated{extra}")
 else:
-    print(f"{len(staged_keys)}|{written_count}|{overwritten_count}|{pruned_shadow_count}|Legacy Redis -> PostgreSQL (staged copy): {total_mig}/{total_scan} key(s) migrated, {len(staged_keys)} key(s) staged for post-cutover prune{extra}")
+    print(f"{len(staged_keys)}|{written_count}|{overwritten_count}|{pruned_shadow_count}|{marker_flag}|Legacy Redis -> PostgreSQL (staged copy): {total_mig}/{total_scan} key(s) migrated, {len(staged_keys)} key(s) staged for post-cutover prune{extra}")
 PY
     ) || parse_rc=$?
     if [ "$parse_rc" -ne 0 ]; then
@@ -3773,7 +3865,7 @@ PY
     fi
     rm -f "$raw_out"
 
-    local overwritten_count pruned_shadow_count
+    local overwritten_count pruned_shadow_count marker_written
     key_count="${parse_out%%|*}"
     parse_out="${parse_out#*|}"
     written_count="${parse_out%%|*}"
@@ -3781,17 +3873,13 @@ PY
     overwritten_count="${parse_out%%|*}"
     parse_out="${parse_out#*|}"
     pruned_shadow_count="${parse_out%%|*}"
+    parse_out="${parse_out#*|}"
+    marker_written="${parse_out%%|*}"
     summary="${parse_out#*|}"
     if [ -n "$summary" ]; then
         printf '  %s\n' "$summary"
     fi
-    if [ "${overwritten_count:-0}" -gt 0 ] || [ "${pruned_shadow_count:-0}" -gt 0 ]; then
-        # Pre-existing PostgreSQL shadow rows were overwritten or pruned under
-        # UNITARES_PREFER_REDIS_MIGRATION=1: automatic PG revert cannot restore
-        # prior shadow values, so fence cutover forward-only immediately.
-        LEGACY_REDIS_ROLLBACK_BLOCKED=1
-    fi
-    if [ "${key_count:-0}" -gt 0 ] || [ "${written_count:-0}" -gt 0 ]; then
+    if [ "${key_count:-0}" -gt 0 ] || [ "${written_count:-0}" -gt 0 ] || [ "${marker_written:-0}" = "1" ]; then
         rm -f "$(_legacy_redis_retired_stamp_file)"
         LEGACY_REDIS_KEYS_FILE="$pending_file"
     else

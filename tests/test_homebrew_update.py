@@ -685,6 +685,79 @@ def test_check_is_read_only_and_does_not_refresh_tap(updater, monkeypatch, capsy
     assert not updater.state_dir.exists()
 
 
+def test_reconcile_redis_if_needed_runs_migration_skips_reconciled_and_handles_rollback(
+    updater, monkeypatch
+):
+    """Round-37 Claude [P2] #1: NativeUpdater.reconcile_redis_if_needed() runs
+    migrate_redis_to_postgres.py (no --delete-migrated, DB_POSTGRES_URL in env)
+    when Redis is configured and PG is unreconciled, skips when reconciled,
+    fails closed on exit 3 leaving stage='migration_failed', clears marker on
+    APPLY=0, and records marker when crossing migration 091 without Redis."""
+    py = updater.brew.prefix / "opt/unitares/libexec/venv/bin/python"
+    script = updater.brew.app / "scripts/migration/migrate_redis_to_postgres.py"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text("#!/bin/sh\n")
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("# stub\n")
+
+    updater.brew.redis_configured = True
+    updater.brew.runtime_env = {
+        "DB_POSTGRES_URL": "postgresql://u:secret@127.0.0.1:5432/governance",
+        "REDIS_URL": "redis://127.0.0.1:6379/0",
+    }
+
+    run_calls = []
+
+    def _fake_run(cmd, env=None, timeout=None):
+        run_calls.append((cmd, env))
+        return SimpleNamespace(returncode=run_rc["val"], stdout="{}", stderr=run_rc["err"])
+
+    run_rc = {"val": 0, "err": ""}
+    marker_val = {"v": "absent"}
+    monkeypatch.setattr(update, "run", _fake_run)
+    monkeypatch.setattr(updater, "_database_value", lambda _sql: marker_val["v"])
+    monkeypatch.delenv("UNITARES_PREFER_REDIS_MIGRATION", raising=False)
+    monkeypatch.delenv("UNITARES_PREFER_POSTGRES_MIGRATION", raising=False)
+
+    # 1. Unreconciled + Redis configured -> runs no-delete migrate_redis_to_postgres.py with secret in env only!
+    updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert len(run_calls) == 1
+    cmd, env = run_calls[0]
+    assert str(script) in cmd
+    assert "--delete-migrated" not in cmd
+    assert "--json" in cmd
+    assert "secret" not in " ".join(cmd)
+    assert env["DB_POSTGRES_URL"] == "postgresql://u:secret@127.0.0.1:5432/governance"
+    assert env["REDIS_URL"] == "redis://127.0.0.1:6379/0"
+
+    # 2. Already reconciled -> skips migration completely!
+    run_calls.clear()
+    marker_val["v"] = "postgres_reconciled"
+    updater.reconcile_redis_if_needed({"schema_before": 91, "schema_after": 91})
+    assert run_calls == []
+
+    # 3. Exit 3 conflict -> Refusal naming PREFER_REDIS and PREFER_POSTGRES + --resume!
+    marker_val["v"] = "absent"
+    run_rc["val"] = 3
+    run_rc["err"] = "owner conflict"
+    with pytest.raises(update.Refusal, match="UNITARES_PREFER_REDIS_MIGRATION=1"):
+        updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+
+    # 4. APPLY=0 rollback -> clears core.runtime_state marker!
+    sql_calls = []
+    monkeypatch.setattr(updater, "_run_runtime_state_sql", lambda sql: sql_calls.append(sql))
+    updater.brew.runtime_env["UNITARES_SESSION_MIRROR_APPLY"] = "0"
+    updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert any("DELETE FROM core.runtime_state" in s for s in sql_calls)
+
+    # 5. No Redis configured + crossing schema 91 -> seeds postgres_reconciled marker!
+    sql_calls.clear()
+    updater.brew.redis_configured = False
+    updater.brew.runtime_env.pop("UNITARES_SESSION_MIRROR_APPLY", None)
+    updater.reconcile_redis_if_needed({"schema_before": 90, "schema_after": 91})
+    assert any("INSERT INTO core.runtime_state" in s for s in sql_calls)
+
+
 def test_failed_migration_records_resume_stage_and_never_starts(updater, monkeypatch):
     state = {
         "journal_version": update.JOURNAL_VERSION,

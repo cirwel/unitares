@@ -19,7 +19,13 @@ class _FakePGConn:
     """In-memory stand-in for asyncpg.Connection enforcing live-row preservation
     while reclaiming expired shadow rows (``expires_at <= now()``)."""
 
-    def __init__(self, *, has_provider_cooldowns: bool = True, has_core_sessions: bool = True):
+    def __init__(
+        self,
+        *,
+        has_provider_cooldowns: bool = True,
+        has_core_sessions: bool = True,
+        has_runtime_state: bool = True,
+    ):
         # Each entry stores {"expired": bool, ...}
         self.oauth: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
@@ -27,8 +33,10 @@ class _FakePGConn:
         self.pins: dict[str, dict] = {}
         self.anchors: dict[str, dict] = {}
         self.cooldowns: dict[str, dict] = {}
+        self.runtime_state: dict[str, str] = {}
         self.has_provider_cooldowns = has_provider_cooldowns
         self.has_core_sessions = has_core_sessions
+        self.has_runtime_state = has_runtime_state
         self.executed: list[tuple[str, tuple]] = []
 
     def _is_live(self, store: dict[str, dict], key: str) -> bool:
@@ -40,6 +48,10 @@ class _FakePGConn:
         return not entry.get("expired", False)
 
     async def fetchval(self, sql: str, *args):
+        if "to_regclass('core.runtime_state')" in sql:
+            return self.has_runtime_state
+        if "FROM core.runtime_state" in sql:
+            return self.runtime_state.get("session_primary_mode")
         if "to_regclass('core.provider_cooldowns')" in sql:
             return "core.provider_cooldowns" if self.has_provider_cooldowns else None
         if "to_regclass('core.sessions')" in sql:
@@ -148,6 +160,12 @@ class _FakePGConn:
 
     async def execute(self, sql: str, *args):
         self.executed.append((sql, args))
+        if "INSERT INTO core.runtime_state" in sql:
+            self.runtime_state["session_primary_mode"] = "postgres_reconciled"
+            return "INSERT 0 1"
+        if "DELETE FROM core.runtime_state" in sql:
+            existed = self.runtime_state.pop("session_primary_mode", None) is not None
+            return "DELETE 1" if existed else "DELETE 0"
         if "INSERT INTO core.oauth_state" in sql:
             key, val, ttl_ms = args
             if self._is_live(self.oauth, key):
@@ -446,11 +464,12 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     assert "orphan-nottl" not in pg.cooldowns
     assert "bad-source" not in pg.cooldowns
 
-    # Round-10 Codex #1 + Round-11 Codex #2 + Round-29 Codex #1: all 5 family
-    # SQL statements (13 inserts + 1 same-owner live reconciliation UPDATE for
-    # agent-perm-pg) must use clock_timestamp() (never transaction-fixed now())
-    # so PTTL expiry does not drift inside the migration transaction.
-    assert len(pg.executed) == 14
+    # Round-10 Codex #1 + Round-11 Codex #2 + Round-29 Codex #1 + Round-37 Claude [P2]:
+    # all 5 family SQL statements (13 inserts + 1 same-owner live reconciliation
+    # UPDATE for agent-perm-pg) plus 1 durable core.runtime_state reconciliation
+    # marker upsert must use clock_timestamp() (never transaction-fixed now()).
+    assert len(pg.executed) == 15
+    assert pg.runtime_state.get("session_primary_mode") == "postgres_reconciled"
     seen_tables = set()
     for sql, _args in pg.executed:
         assert "clock_timestamp()" in sql, f"expected clock_timestamp() in SQL: {sql}"
@@ -702,7 +721,10 @@ async def test_empty_redis_exits_cleanly_with_zero_counts():
     report = await mig.migrate_redis_to_postgres(r, pg, dry_run=False)
     assert report.total_scanned == 0
     assert report.total_migrated == 0
-    assert pg.executed == []
+    assert report.reconciled_marker_written is True
+    assert len(pg.executed) == 1
+    assert "core.runtime_state" in pg.executed[0][0]
+    assert pg.runtime_state.get("session_primary_mode") == "postgres_reconciled"
     await r.aclose()
 
 
@@ -2327,3 +2349,45 @@ def test_open_redis_client_supports_explicit_url_sentinel_and_env(monkeypatch):
     monkeypatch.delenv("REDIS_SENTINEL_MASTER", raising=False)
     c3 = mig._open_redis_client(_FakeAioredis, None)
     assert c3 == ("url-client", "redis://env-redis:6379/0")
+
+
+@pytest.mark.asyncio
+async def test_reconciled_marker_written_atomically_and_reverted_on_rollback(tmp_path):
+    """Round-37 Claude [P2]: migration records session_primary_mode='postgres_reconciled'
+    in core.runtime_state atomically (reconciled_marker_written=True on first run,
+    False when already reconciled), leaves it absent on dry-run/conflict, and
+    --revert-pg-keys-file deletes it cleanly when reconciled_marker_written=True."""
+    r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    pg = _FakePGConn()
+
+    # 1. Dry-run never writes marker.
+    rep_dry = await mig.migrate_redis_to_postgres(r, pg, dry_run=True)
+    assert rep_dry.reconciled_marker_written is False
+    assert "session_primary_mode" not in pg.runtime_state
+
+    # 2. Live migration writes marker and reports reconciled_marker_written=True.
+    rep1 = await mig.migrate_redis_to_postgres(r, pg, dry_run=False)
+    assert rep1.reconciled_marker_written is True
+    assert rep1.to_dict()["reconciled_marker_written"] is True
+    assert pg.runtime_state.get("session_primary_mode") == "postgres_reconciled"
+
+    # 3. Second migration sees existing marker -> reconciled_marker_written=False.
+    rep2 = await mig.migrate_redis_to_postgres(r, pg, dry_run=False)
+    assert rep2.reconciled_marker_written is False
+
+    # 4. Keys file persists reconciled_marker_written and revert_pg_keys clears it!
+    keys_file = tmp_path / "staged.json"
+    mig._write_keys_file(
+        str(keys_file),
+        rep1.processed_redis_keys,
+        written_pg_keys=rep1.written_pg_keys,
+        reconciled_marker_written=rep1.reconciled_marker_written,
+    )
+    loaded_keys, loaded_marker = mig._load_revert_payload_file(str(keys_file))
+    assert loaded_marker is True
+    rev = await mig.revert_pg_keys(
+        pg, loaded_keys, dry_run=False, revert_reconciled_marker=loaded_marker
+    )
+    assert rev["reconciled_marker_reverted"] is True
+    assert "session_primary_mode" not in pg.runtime_state
+    await r.aclose()

@@ -184,6 +184,21 @@ CREATE INDEX IF NOT EXISTS idx_identity_anchors_expires
     ON core.identity_anchors (expires_at);
 
 -- -----------------------------------------------------------------------------
+-- Durable deployment runtime-state markers (migration 091)
+-- Fresh databases bootstrapped from schema.sql start directly on PG-primary
+-- sessions with no legacy Redis state to reconcile.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS core.runtime_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO core.runtime_state (key, value, updated_at)
+VALUES ('session_primary_mode', 'postgres_reconciled', now())
+ON CONFLICT (key) DO NOTHING;
+
+-- -----------------------------------------------------------------------------
 -- Agent State (EISV metrics, regime, coherence)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS core.agent_state (
