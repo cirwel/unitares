@@ -123,7 +123,23 @@ jobs:
             echo "PUBLISHED_VERSION is already $published; $RELEASE_TAG is not ahead of it." >&2
             exit 1
           fi
-          echo "source_sha=$(git rev-list -n 1 "$RELEASE_TAG")" >> "$GITHUB_OUTPUT"
+          source_sha=$(git rev-list -n 1 "$RELEASE_TAG")
+          first_parents=$(git rev-list --first-parent HEAD)
+          if ! grep -qxF -- "$source_sha" <<< "$first_parents"; then
+            echo "$RELEASE_TAG ($source_sha) is not on master's first-parent history." >&2
+            exit 1
+          fi
+          if git rev-parse --verify --quiet "refs/tags/v$published" >/dev/null \
+            && ! git merge-base --is-ancestor "refs/tags/v$published" "$source_sha"; then
+            echo "$RELEASE_TAG ($source_sha) does not descend from published release v$published." >&2
+            exit 1
+          fi
+          tagged_version=$(git show "$RELEASE_TAG:VERSION" | tr -d '[:space:]')
+          if [ "$tagged_version" != "$VERSION" ]; then
+            echo "$RELEASE_TAG declares VERSION=$tagged_version, expected $VERSION." >&2
+            exit 1
+          fi
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
 
       - name: Select the native-bootstrap Python interpreter from the release tag
         id: native_bootstrap_python
@@ -160,9 +176,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
-          if [ "$draft" != "false" ]; then
-            echo "$RELEASE_TAG has no published release page." >&2
+          release_meta=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)
+          draft=$(jq -r .isDraft <<< "$release_meta")
+          prerelease=$(jq -r .isPrerelease <<< "$release_meta")
+          if [ "$draft" != "false" ] || [ "$prerelease" != "false" ]; then
+            echo "$RELEASE_TAG must be a published non-prerelease GitHub release (isDraft=$draft, isPrerelease=$prerelease)." >&2
             exit 1
           fi
 

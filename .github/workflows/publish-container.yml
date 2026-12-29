@@ -77,7 +77,16 @@ jobs:
 
       - name: Record the source commit
         id: source
-        run: echo "sha=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          declared=$(tr -d '[:space:]' < VERSION)
+          expected="${RELEASE_TAG#v}"
+          if [ "$declared" != "$expected" ]; then
+            echo "$RELEASE_TAG checks out VERSION=$declared, expected $expected." >&2
+            exit 1
+          fi
+          echo "sha=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
@@ -110,10 +119,25 @@ jobs:
           REPOSITORY: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.image_suffix }}
         run: |
           image="$REPOSITORY:$RELEASE_TAG"
-          if ! digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' 2>/dev/null | jq -r .digest) \
-            || [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          inspect_err=$(mktemp)
+          if ! inspect_out=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' 2>"$inspect_err"); then
+            err_text=$(cat "$inspect_err")
+            rm -f "$inspect_err"
+            # Fail closed on auth, network, or 5xx registry failures; only explicit
+            # not-found responses mean the tag has not been published yet.
+            if printf '%s\n' "$err_text" | grep -Eiq 'not found|manifest unknown|name unknown|does not exist|404'; then
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            printf '%s\n' "$err_text" >&2
+            echo "::error::Could not inspect $image to verify immutability; failing closed instead of rebuilding."
+            exit 1
+          fi
+          rm -f "$inspect_err"
+          digest=$(printf '%s\n' "$inspect_out" | jq -r .digest)
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not parse index digest for $image; failing closed."
+            exit 1
           fi
           # The same binding Promote Release verifies: this workflow, this tag,
           # this tag's source commit.
