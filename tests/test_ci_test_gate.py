@@ -113,6 +113,8 @@ def test_github_full_test_jobs_cover_every_test_file() -> None:
         (" agents/ tests/*/", " agents/"),  # drop nested tests
         (" agents/ tests/*/", " tests/*/"),  # drop agents
         (" tests/smoke_test.py", ""),
+        (" tests/test_pr_babysitter_queue.py)", ")"),  # drop moved file
+        ('[[ "$file" == tests/test_pr_babysitter_queue.py ]] || ', ""),  # duplicate
     ],
 )
 def test_shard_partition_rejects_omissions_and_overlap(tmp_path, old, new):
@@ -120,7 +122,7 @@ def test_shard_partition_rejects_omissions_and_overlap(tmp_path, old, new):
     # files happen to exist today. The same executable selector checks both.
     files = [f"tests/test_{letter}.py" for letter in "abcdefghijklmnopqrstuvwxyz"]
     files += ["tests/nested/test_example.py", "agents/example/example_test.py",
-              "tests/smoke_test.py"]
+              "tests/smoke_test.py", "tests/test_pr_babysitter_queue.py"]
     for relative in files:
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)

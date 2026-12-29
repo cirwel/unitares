@@ -7,7 +7,7 @@ One command does everything a person needs:
   machine, however it was installed, the agent joins that one instead.
 - Typed in a terminal, it starts the server and prints the dashboard address.
 
-``unitares status`` and ``unitares stop`` are the only other commands.
+``unitares status``, ``unitares stop`` and ``unitares connect`` are the only other commands.
 
 Everything lives in one directory (``$XDG_DATA_HOME/unitares/server``): the
 database, the settings, the server's own data and its log. The database is a private
@@ -865,18 +865,21 @@ _TOOLS = (
     _Tool("Claude Code", "claude", ("mcp", "list")),
     _Tool("Codex", "codex", ("mcp", "list", "--json")),
     _Tool("Antigravity", "agy", ("mcp", "list")),
+    _Tool("OpenCode", "opencode", ("debug", "config", "--standalone")),
 )
 _PLUGIN_URL = "https://github.com/cirwel/unitares-governance-plugin"
 _REMOVE = {
     "claude": "claude mcp remove unitares -s user",
     "codex": "codex mcp remove unitares",
     "agy": "agy mcp remove unitares",
+    "opencode": "remove unitares from your OpenCode config (e.g. ~/.config/opencode/opencode.json)",
 }
 # Ways to reach a server that asks for a token. The entries do not carry them.
 _TOKENS = ("UNITARES_MCP_BEARER_TOKEN", "UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN")
 _TURN_ON = {
     "codex": "to turn it on: set enabled = true under [mcp_servers.{name}] in ~/.codex/config.toml",
     "agy": "to turn it on: agy mcp enable {name}",
+    "opencode": "to turn it on: enable {name} in your OpenCode config (e.g. ~/.config/opencode/opencode.json)",
 }
 
 
@@ -910,11 +913,59 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
         # A table: NAME TYPE STATUS COMMAND/URL, after a header row.
         rows = [line.split() for line in output.splitlines() if line.strip()]
         return [(row[0], len(row) < 3 or row[2].lower() != "disabled", False) for row in rows if row[0] != "NAME"]
-    # Claude Code: one "name: command - status" line per server.
-    return [
-        (match.group(1), True, "failed" in line.rsplit(" - ", 1)[-1].lower())
-        for line in output.splitlines() if (match := re.match(r"(\S+): ", line))
-    ]
+    if tool.program == "opencode":
+        # OpenCode v2.6+: `opencode debug config --standalone` emits JSON config
+        # source documents without starting MCP servers or requiring a running
+        # background service. V2 `mcp.servers.<name>` replaces the server object
+        # per document (with optional `disabled: true`), while v1 `mcp.<name>`
+        # deep-merges `enabled: false`.
+        try:
+            parsed = json.loads(output)
+        except ValueError:
+            return None
+        docs = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else None)
+        if docs is None:
+            return None
+        by_name: dict[str, bool] = {}
+        v1_flags: dict[str, bool] = {}
+
+        for doc in docs:
+            if not isinstance(doc, dict):
+                continue
+            info = doc.get("info") if isinstance(doc.get("info"), dict) else doc
+            mcp = info.get("mcp") if isinstance(info, dict) else None
+            if not isinstance(mcp, dict):
+                continue
+            servers = mcp.get("servers")
+            if isinstance(servers, dict):
+                for name, cfg in servers.items():
+                    if isinstance(cfg, dict):
+                        by_name[str(name)] = (
+                            cfg.get("disabled") is not True and cfg.get("enabled") is not False
+                        )
+            # v1 fallback shape: `mcp.<name>` directly under `mcp`. Track flag-only
+            # entries across docs so deep-merge works in either order, while still
+            # requiring a server-shaped key before reporting a server as present.
+            for name, cfg in mcp.items():
+                key = str(name)
+                if name == "servers" or not isinstance(cfg, dict):
+                    continue
+                has_flag = "disabled" in cfg or "enabled" in cfg
+                is_server = any(k in cfg for k in ("type", "command", "url"))
+                if has_flag:
+                    v1_flags[key] = cfg.get("disabled") is not True and cfg.get("enabled") is not False
+                    if key in by_name or is_server:
+                        by_name[key] = v1_flags[key]
+                elif is_server:
+                    by_name[key] = v1_flags.get(key, by_name.get(key, True))
+        return [(name, on, False) for name, on in by_name.items()]
+    if tool.program == "claude":
+        # Claude Code: one "name: command - status" line per server.
+        return [
+            (match.group(1), True, "failed" in line.rsplit(" - ", 1)[-1].lower())
+            for line in output.splitlines() if (match := re.match(r"(\S+): ", line))
+        ]
+    return None
 
 
 def _listing(path: str, tool: _Tool, home: Path) -> _Listing:
@@ -977,8 +1028,15 @@ def _add_command(tool: _Tool, path: str, entry: list[str], env: dict[str, str]) 
     if tool.program == "codex":
         return [path, "mcp", "add", "unitares",
                 *[part for setting in settings for part in ("--env", setting)], "--", *entry]
-    # Antigravity reads its options only before the name.
-    return [path, "mcp", "add", *[part for setting in settings for part in ("--env", setting)], "unitares", *entry]
+    if tool.program == "opencode":
+        # OpenCode v2.6+: non-interactive `mcp add --global` writes to global
+        # opencode.json with `stdin=DEVNULL` and reads local stdio args after `--`.
+        return [path, "mcp", "add", "--global",
+                *[part for setting in settings for part in ("--env", setting)], "unitares", "--", *entry]
+    if tool.program == "agy":
+        # Antigravity reads its options only before the name.
+        return [path, "mcp", "add", *[part for setting in settings for part in ("--env", setting)], "unitares", *entry]
+    raise LocalInstallError(f"unsupported tool: {tool.program}")
 
 
 def _shown(command: list[str], tool: _Tool) -> str:
@@ -1079,11 +1137,20 @@ def _ask(question: str, wait: float = 120.0) -> bool:
     return typed.split(b"\n", 1)[0].decode(errors="replace").strip().lower() in ("", "y", "yes")
 
 
-def _welcome(home: Path, port: int) -> None:
+def _welcome(
+    home: Path,
+    port: int,
+    *,
+    offer_missing: bool = False,
+    interactive: bool = True,
+    record_welcome: bool = True,
+) -> None:
     """Set up this computer's agents, check the connection, say what to try.
 
-    The first time in full. After that, plugin users among others type
-    `unitares` after each restart, so only what still needs doing is shown.
+    The first time in full. With `offer_missing=True` (`unitares connect`),
+    re-checks installed agents and offers to connect any missing ones without
+    repeating or consuming the first-run walkthrough when `record_welcome=False`.
+    After the first run, bare `unitares` shows only what still needs doing.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1091,6 +1158,7 @@ def _welcome(home: Path, port: int) -> None:
     # the tools are run from it.
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     first = not (home / "welcomed").exists()
+    should_offer = interactive and (first or offer_missing)
     entry = _agent_entry()
     env = _entry_environment(home)
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
@@ -1098,7 +1166,7 @@ def _welcome(home: Path, port: int) -> None:
     plugin = waiting_for_uv = False
     already: list[str] = []  # Tools whose entry was there before; the check does not run it.
     if not found:
-        print("No Claude Code, Codex or Antigravity on this computer. In another MCP client,")
+        print("No Claude Code, Codex, Antigravity or OpenCode on this computer. In another MCP client,")
         print(f"add this as a local (stdio) server command: {' '.join(entry or ['uvx', 'unitares'])}")
         if env:
             print(f"with these environment settings: {' '.join(f'{name}={value}' for name, value in env.items())}")
@@ -1130,7 +1198,7 @@ def _welcome(home: Path, port: int) -> None:
             waiting_for_uv = True
             print("To set them up, install uv (https://docs.astral.sh/uv/) and run this again.")
         elif missing:
-            offered = [(tool, path) for tool, path, unknown in missing if not unknown] if first else []
+            offered = [(tool, path) for tool, path, unknown in missing if not unknown] if should_offer else []
             if offered:
                 print("This adds a server named unitares to each, for every folder. To take it out again:")
                 print("  " + "; ".join(_REMOVE[tool.program] for tool, _ in offered))
@@ -1146,12 +1214,22 @@ def _welcome(home: Path, port: int) -> None:
                         )[-1]
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         failure = str(exc)
+                    if failure is None and tool.program == "opencode":
+                        # Guard against older interactive OpenCode releases that
+                        # cancel on closed stdin with exit 0 without writing config.
+                        recheck = _listing(path, tool, home)
+                        if recheck.state is None:
+                            failure = "could not verify opencode config after add"
+                        elif recheck.state != "connected":
+                            failure = "entry did not appear in opencode config; add unitares in opencode.json"
                     if failure is None:
                         print(f"  {tool.name}: set up. Its next new session can use UNITARES.")
+                    elif tool.program == "opencode" and failure.startswith("entry did not appear"):
+                        print(f"  {tool.name}: not set up ({failure}).")
                     else:
                         print(f"  {tool.name}: not set up ({failure}). By hand: {_shown(command, tool)}")
                 offered = []
-            later = [(tool, path) for tool, path, unknown in missing if unknown or not first] + offered
+            later = [(tool, path) for tool, path, unknown in missing if unknown or not should_offer] + offered
             if later:
                 print("To set up by hand:")
                 for tool, path in later:
@@ -1164,12 +1242,12 @@ def _welcome(home: Path, port: int) -> None:
             print(f"Check failed: `{command}` got no answer ({problem})." + (f" See {log}." if log.exists() else ""))
             if any(os.environ.get(name, "").strip() for name in _TOKENS):
                 print("The entries do not carry this terminal's token; add it to each with its tool's env option.")
-        elif first:
+        elif should_offer or offer_missing:
             print(f"Checked: `{command}` reaches this server, as an agent starts it.")
             if already:
                 print(f"Entries already in {_listed(already)} were not checked here;"
                       " their tool's `mcp list` shows how each is set.")
-    if not first:
+    if not first or not record_welcome:
         return
     if not waiting_for_uv:  # Otherwise the next start, after uv is installed, offers it again.
         (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
@@ -1191,7 +1269,7 @@ def _welcome(home: Path, port: int) -> None:
         print("In Claude Code and Codex it brings its own connection, so once it is in, remove the")
         print("entry set up here (`claude mcp remove unitares -s user`, `codex mcp remove unitares`),")
         print("or every tool shows twice. The plugin does not start the server: after that, type")
-        print("`uvx unitares` after each restart. Antigravity keeps its entry.")
+        print("`uvx unitares` after each restart. Antigravity keeps its entry. OpenCode does too.")
 
 
 def _installed_version() -> str:
@@ -1210,10 +1288,11 @@ def cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("status", "stop", "serve"),
-        metavar="{status,stop}",
+        choices=("status", "stop", "connect", "serve"),
+        metavar="{status,stop,connect}",
         help="status: show whether it is running and where your data and settings are. "
-        "stop: stop the server and keep your data.",
+        "stop: stop the server and keep your data. "
+        "connect: start the server if needed, detect installed agents, and offer to connect any missing ones.",
     )
     parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
     args = parser.parse_args(argv)
@@ -1226,6 +1305,19 @@ def cli_main(argv: list[str] | None = None) -> int:
             return _show_status(server_home())
         if args.command == "stop":
             return _stop(server_home())
+        if args.command == "connect":
+            interactive = sys.stdin.isatty()
+            port = ensure_running(announce=interactive)
+            code = _show_status(server_home())
+            if code == 0:
+                _welcome(
+                    server_home(),
+                    port,
+                    offer_missing=True,
+                    interactive=interactive,
+                    record_welcome=False,
+                )
+            return code
         interactive = sys.stdin.isatty()
         port = ensure_running(announce=True) if interactive else ensure_running()
         if interactive:
