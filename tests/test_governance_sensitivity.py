@@ -359,6 +359,8 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
     src_dir.mkdir()
     (src_dir / "owner.py").write_text(
         "FLOOR = 0.65\n"
+        "VALUES = {'k': FLOOR, 'other': 0.9}\n"
+        "INDEX = 'k'\n"
         "def get_floor() -> float:\n"
         "    return FLOOR\n"
         "def dec(x):\n"
@@ -368,7 +370,7 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
     (src_dir / "class_and_exc_shim.py").write_text(
         "import os\n"
         "import src.owner as _mod\n"
-        "from src.owner import FLOOR as _F, get_floor\n"
+        "from src.owner import FLOOR as _F, VALUES, INDEX, get_floor\n"
         "\n"
         "# 1. Post-definition class-member overwrites, aliases, setattr, del, and helper clobbers.\n"
         "class Holder:\n"
@@ -544,7 +546,44 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "    return 0\n"
         "\n"
         "if os.getenv('NEVER_SET_BRANCH'):\n"
-        "    CONDITIONAL_ONLY_SYM = 0.65\n",
+        "    CONDITIONAL_ONLY_SYM = 0.65\n"
+        "\n"
+        "# 5. Untracked imported-table lookups and aliased reflective / bound mutator calls.\n"
+        "UNTRACKED_TABLE_LOOKUP = VALUES[INDEX]\n"
+        "\n"
+        "GLOBALS_FN_ALIAS_DEL = 0.65\n"
+        "_g_fn = globals\n"
+        "_g_fn().pop('GLOBALS_FN_ALIAS_DEL')\n"
+        "\n"
+        "BOUND_POP_ALIAS_DEL = 0.65\n"
+        "_g_pop = globals().pop\n"
+        "_g_pop('BOUND_POP_ALIAS_DEL')\n"
+        "\n"
+        "DICT_POP_ALIAS_DEL = 0.65\n"
+        "_d_pop = dict.pop\n"
+        "_d_pop(globals(), 'DICT_POP_ALIAS_DEL')\n"
+        "\n"
+        "class HolderDelattrAlias:\n"
+        "    FLOOR_DELATTR_ALIAS = 0.65\n"
+        "_da_fn = delattr\n"
+        "_da_fn(HolderDelattrAlias, 'FLOOR_DELATTR_ALIAS')\n"
+        "\n"
+        "class HolderSetattrAlias:\n"
+        "    FLOOR_SETATTR_ALIAS = 0.65\n"
+        "_sa_fn = setattr\n"
+        "_sa_fn(HolderSetattrAlias, 'FLOOR_SETATTR_ALIAS', _F)\n",
+        encoding="utf-8",
+    )
+    (src_dir / "exec_alias_shim.py").write_text(
+        "EXEC_ALIAS_DEL = 0.65\n"
+        "_run = exec\n"
+        "_run('del EXEC_ALIAS_DEL')\n",
+        encoding="utf-8",
+    )
+    (src_dir / "eval_alias_shim.py").write_text(
+        "EVAL_ALIAS_DEL = 0.65\n"
+        "_ev = eval\n"
+        "_ev(\"globals().pop('EVAL_ALIAS_DEL')\")\n",
         encoding="utf-8",
     )
 
@@ -586,6 +625,12 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "FLOOR_LOCAL_DEC",
         "_neutered_gate",
         "CONDITIONAL_ONLY_SYM",
+        "UNTRACKED_TABLE_LOOKUP",
+        "GLOBALS_FN_ALIAS_DEL",
+        "BOUND_POP_ALIAS_DEL",
+        "DICT_POP_ALIAS_DEL",
+        "FLOOR_DELATTR_ALIAS",
+        "FLOOR_SETATTR_ALIAS",
     ):
         manifest = tmp_path / f"manifest_{sym}.tsv"
         manifest.write_text(f"src/class_and_exc_shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
@@ -593,11 +638,50 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         assert res.returncode == 1, f"expected {sym} in class_and_exc_shim.py to be rejected"
         assert "not operatively defined in src/class_and_exc_shim.py" in res.stderr
 
+    for rel_mod, sym in (
+        ("src/exec_alias_shim.py", "EXEC_ALIAS_DEL"),
+        ("src/eval_alias_shim.py", "EVAL_ALIAS_DEL"),
+    ):
+        manifest_ev = tmp_path / f"manifest_{sym}.tsv"
+        manifest_ev.write_text(f"{rel_mod}\t{sym}\tprobe {sym}\n", encoding="utf-8")
+        res_ev = _run_checker("--check", root=tmp_path, manifest=manifest_ev)
+        assert res_ev.returncode == 1, f"expected {sym} in {rel_mod} to be rejected"
+        assert f"not operatively defined in {rel_mod}" in res_ev.stderr
+
     # Untainted sibling member on Holder remains operatively defined.
     manifest_clean = tmp_path / "manifest_clean.tsv"
     manifest_clean.write_text("src/class_and_exc_shim.py\tFLOOR_CLEAN\tclean sibling member\n", encoding="utf-8")
     res_clean = _run_checker("--check", root=tmp_path, manifest=manifest_clean)
     assert res_clean.returncode == 0, res_clean.stderr
+
+    # Manifest-anchored multi-entry scalar policy table selection passes; unanchored fails.
+    (src_dir / "policy_table.py").write_text(
+        "LOW = 'low'\n"
+        "HIGH = 'high'\n"
+        "WEIGHTS = {LOW: 0.2, HIGH: 0.8}\n",
+        encoding="utf-8",
+    )
+    (src_dir / "policy_consumer.py").write_text(
+        "from src.policy_table import WEIGHTS, HIGH\n"
+        "ADMISSION_FLOOR = WEIGHTS[HIGH]\n",
+        encoding="utf-8",
+    )
+    manifest_unanchored = tmp_path / "manifest_unanchored_policy.tsv"
+    manifest_unanchored.write_text(
+        "src/policy_consumer.py\tADMISSION_FLOOR\tunanchored table lookup\n",
+        encoding="utf-8",
+    )
+    res_unanchored = _run_checker("--check", root=tmp_path, manifest=manifest_unanchored)
+    assert res_unanchored.returncode == 1
+
+    manifest_anchored = tmp_path / "manifest_anchored_policy.tsv"
+    manifest_anchored.write_text(
+        "src/policy_table.py\tWEIGHTS\tanchored policy table\n"
+        "src/policy_consumer.py\tADMISSION_FLOOR\tanchored table selector\n",
+        encoding="utf-8",
+    )
+    res_anchored = _run_checker("--check", root=tmp_path, manifest=manifest_anchored)
+    assert res_anchored.returncode == 0, res_anchored.stderr
 
 
 def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:

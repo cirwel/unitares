@@ -69,9 +69,33 @@ _CONTAINER_MUTATOR_METHODS = frozenset(
     }
 )
 _GLOBALS_DICT_ALLOC_ID = -1
+_BUILTIN_EXEC_EVAL_ID = -2
+_BUILTIN_GLOBALS_FN_ID = -3
+_BUILTIN_VARS_FN_ID = -4
+_BUILTIN_SETATTR_FN_ID = -5
+_BUILTIN_DELATTR_FN_ID = -6
+_BUILTIN_GETATTR_FN_ID = -7
+_BOUND_GLOBALS_MUTATOR_ID = -8
+_BOUND_CLS_METHOD_MARKER_ID = -9
+_UNBOUND_MUTATOR_FN_ID = -10
+_ALL_REFLECTIVE_SENTINELS = frozenset(
+    {
+        _BUILTIN_EXEC_EVAL_ID,
+        _BUILTIN_GLOBALS_FN_ID,
+        _BUILTIN_VARS_FN_ID,
+        _BUILTIN_SETATTR_FN_ID,
+        _BUILTIN_DELATTR_FN_ID,
+        _BUILTIN_GETATTR_FN_ID,
+    }
+)
+_TREE_FILE_PATH: Path | None = None
 _TREE_CLS_IDS: frozenset[int] = frozenset()
 _TREE_PARAM_MUTATOR_IDS: frozenset[int] = frozenset()
 _TREE_INST_CLS_MUTATOR_IDS: frozenset[int] = frozenset()
+_MANIFEST_DECLARED_PY_SYMBOLS: dict[Path, set[str]] = {}
+_POLICY_TABLE_KEYS_CACHE: dict[tuple[Path, str], frozenset[str] | None] = {}
+_ACTIVE_SYMBOL_FILES: set[Path] = set()
+py_cache: dict[Path, set[str]] = {}
 _SAFE_BUILTIN_DECORATORS = frozenset({"staticmethod", "classmethod", "property"})
 _SAFE_BUILTIN_BASES = frozenset(
     {
@@ -108,6 +132,7 @@ _TRUSTED_STDLIB_DECORATORS = frozenset(
 class State:
     imported: frozenset[str] = frozenset()
     raw_imports: frozenset[str] = frozenset()
+    import_origins: frozenset[tuple[str, str, str]] = frozenset()
     trusted_decorators: frozenset[str] = frozenset()
     tainted_containers: frozenset[str] = frozenset()
     defined: frozenset[str] = frozenset()
@@ -212,9 +237,11 @@ def _join(states: Iterable[State]) -> State:
     if len(items) == 1:
         s = items[0]
         dfn_single = s.defined - s.imported - s.deleted_vars
+        raw_single = s.raw_imports - s.tainted_containers - dfn_single
         return replace(
             s,
-            raw_imports=s.raw_imports - s.tainted_containers - dfn_single,
+            raw_imports=raw_single,
+            import_origins=frozenset(t for t in s.import_origins if t[0] in raw_single),
             trusted_decorators=s.trusted_decorators - s.tainted_containers - dfn_single,
             defined=dfn_single,
             defined_attrs=s.defined_attrs - s.tainted_attrs - s.deleted_attrs,
@@ -232,6 +259,9 @@ def _join(states: Iterable[State]) -> State:
     del_v = frozenset().union(*(s.deleted_vars for s in items))
     dfn = frozenset.intersection(*(s.defined for s in items)) - imp - del_v
     raw_imp = frozenset.intersection(*(s.raw_imports for s in items)) - t_cont - dfn - del_v
+    imp_orig = frozenset(
+        t for t in frozenset.intersection(*(s.import_origins for s in items)) if t[0] in raw_imp
+    )
     t_decs = frozenset.intersection(*(s.trusted_decorators for s in items)) - t_cont - dfn - del_v
     t_attr = frozenset().union(*(s.tainted_attrs for s in items))
     tc_attr = frozenset().union(*(s.tainted_container_attrs for s in items))
@@ -251,6 +281,7 @@ def _join(states: Iterable[State]) -> State:
     return State(
         imported=imp,
         raw_imports=raw_imp,
+        import_origins=imp_orig,
         trusted_decorators=t_decs,
         tainted_containers=t_cont,
         defined=dfn,
@@ -334,6 +365,7 @@ def _bind_var(
     carrier: bool = False,
     allocs: frozenset[int] = frozenset(),
     raw_import: bool = False,
+    import_origin: tuple[str, str] | None = None,
     trusted_decorator: bool = False,
 ) -> State:
     cleaned_members = _strip_class_owner(state.class_members, name)
@@ -342,6 +374,12 @@ def _bind_var(
         (state.raw_imports | {name})
         if (tainted and raw_import and not carrier)
         else (state.raw_imports - {name})
+    )
+    stripped_origins = frozenset(t for t in state.import_origins if t[0] != name)
+    next_origins = (
+        (stripped_origins | {(name, import_origin[0], import_origin[1])})
+        if (tainted and raw_import and not carrier and import_origin is not None)
+        else stripped_origins
     )
     next_trusted_dec = (
         (state.trusted_decorators | {name})
@@ -356,6 +394,7 @@ def _bind_var(
             state,
             imported=state.imported | {name},
             raw_imports=next_raw,
+            import_origins=next_origins,
             trusted_decorators=next_trusted_dec,
             tainted_containers=next_containers,
             defined=state.defined - {name},
@@ -368,6 +407,7 @@ def _bind_var(
             state,
             imported=state.imported - {name},
             raw_imports=next_raw,
+            import_origins=next_origins,
             trusted_decorators=next_trusted_dec,
             tainted_containers=next_containers,
             defined=state.defined | {name},
@@ -390,6 +430,7 @@ def _taint_carrier_var(
     return replace(
         s,
         raw_imports=s.raw_imports - {name},
+        import_origins=frozenset(t for t in s.import_origins if t[0] != name),
         trusted_decorators=s.trusted_decorators - {name},
         tainted_containers=s.tainted_containers | {name},
     )
@@ -440,6 +481,7 @@ def _delete_var(state: State, name: str) -> State:
         state,
         imported=state.imported - {name},
         raw_imports=state.raw_imports - {name},
+        import_origins=frozenset(t for t in state.import_origins if t[0] != name),
         trusted_decorators=state.trusted_decorators - {name},
         tainted_containers=state.tainted_containers - {name},
         defined=state.defined - {name},
@@ -464,6 +506,7 @@ def _wipe_module_scope(state: State) -> State:
     return replace(
         state,
         raw_imports=frozenset(),
+        import_origins=frozenset(),
         trusted_decorators=frozenset(),
         defined=frozenset(),
         class_members=frozenset(),
@@ -471,21 +514,82 @@ def _wipe_module_scope(state: State) -> State:
     )
 
 
+def _builtin_name_sentinel(name: str) -> frozenset[int]:
+    if name in {"exec", "eval"}:
+        return frozenset({_BUILTIN_EXEC_EVAL_ID})
+    if name in {"globals", "locals"}:
+        return frozenset({_BUILTIN_GLOBALS_FN_ID})
+    if name == "vars":
+        return frozenset({_BUILTIN_VARS_FN_ID})
+    if name == "setattr":
+        return frozenset({_BUILTIN_SETATTR_FN_ID})
+    if name == "delattr":
+        return frozenset({_BUILTIN_DELATTR_FN_ID})
+    if name in {"getattr", "__import__"}:
+        return frozenset({_BUILTIN_GETATTR_FN_ID})
+    return frozenset()
+
+
 def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None) -> frozenset[int]:
     """Over-approximate AST allocation IDs that expr may alias or contain."""
     if expr is None or isinstance(expr, ast.Constant):
         return frozenset()
     if isinstance(expr, ast.Name):
-        return _var_alloc_ids(state, expr.id)
+        v_aids = _var_alloc_ids(state, expr.id)
+        if expr.id not in state.defined and expr.id not in state.imported and not state.wildcard_imported:
+            return v_aids | _builtin_name_sentinel(expr.id)
+        return v_aids
     if isinstance(expr, ast.Attribute):
         if expr.attr == "__globals__":
             return frozenset({_GLOBALS_DICT_ALLOC_ID})
         if expr.attr == "__dict__":
             return _expr_allocs(expr.value, state, receiver)
+        sent = (
+            _builtin_name_sentinel(expr.attr)
+            if (
+                not isinstance(expr.value, ast.Name)
+                or expr.value.id in {"builtins", "__builtins__"}
+                or expr.value.id in state.imported
+            )
+            else frozenset()
+        )
+        if (
+            isinstance(expr.value, ast.Name)
+            and expr.value.id in {"object", "type", "builtins", "__builtins__"}
+            and expr.attr == "__setattr__"
+        ):
+            sent = sent | frozenset({_BUILTIN_SETATTR_FN_ID})
+        elif (
+            isinstance(expr.value, ast.Name)
+            and expr.value.id in {"object", "type", "builtins", "__builtins__"}
+            and expr.attr == "__delattr__"
+        ):
+            sent = sent | frozenset({_BUILTIN_DELATTR_FN_ID})
+        elif (
+            isinstance(expr.value, ast.Name)
+            and expr.value.id in {"dict", "list", "set"}
+            and expr.attr in _CONTAINER_MUTATOR_METHODS
+        ):
+            sent = sent | frozenset({_UNBOUND_MUTATOR_FN_ID})
+        if expr.attr in _CONTAINER_MUTATOR_METHODS:
+            val_aids = _propagate_tainted_allocs(_expr_allocs(expr.value, state, receiver), state.linked_allocs)
+            if _GLOBALS_DICT_ALLOC_ID in val_aids or _is_globals_dict_expr(expr.value):
+                sent = sent | frozenset({_BOUND_GLOBALS_MUTATOR_ID})
+            cls_owner_aids = val_aids & _TREE_CLS_IDS
+            if cls_owner_aids:
+                sent = sent | frozenset({_BOUND_CLS_METHOD_MARKER_ID}) | cls_owner_aids
         if receiver is not None and isinstance(expr.value, ast.Name) and expr.value.id == receiver:
-            return _attr_alloc_ids(state, expr.attr)
-        return _expr_allocs(expr.value, state, receiver) - _TREE_CLS_IDS
-    if isinstance(expr, (ast.Subscript, ast.Starred, ast.Await)):
+            return _attr_alloc_ids(state, expr.attr) | sent
+        return (_expr_allocs(expr.value, state, receiver) - _TREE_CLS_IDS) | sent
+    if isinstance(expr, ast.Subscript):
+        sub_sent = frozenset()
+        if isinstance(expr.value, ast.Name) and expr.value.id == "__builtins__":
+            if isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str):
+                sub_sent = _builtin_name_sentinel(expr.slice.value)
+            else:
+                sub_sent = _ALL_REFLECTIVE_SENTINELS
+        return _expr_allocs(expr.value, state, receiver) | sub_sent
+    if isinstance(expr, (ast.Starred, ast.Await)):
         return _expr_allocs(expr.value, state, receiver)
     if isinstance(expr, ast.NamedExpr):
         return _expr_allocs(expr.value, state, receiver)
@@ -498,12 +602,20 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
         return frozenset({id(expr)}).union(*(_expr_allocs(p, state, receiver) for p in parts))
     if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp, ast.Lambda)):
         sub_allocs = [
-            _var_alloc_ids(state, sub.id)
+            _expr_allocs(sub, state, receiver)
             for sub in ast.walk(expr)
             if isinstance(sub, ast.Name)
         ]
         return frozenset({id(expr)}).union(*sub_allocs)
     if isinstance(expr, ast.Call):
+        fn_raw_allocs = _propagate_tainted_allocs(_expr_allocs(expr.func, state, receiver), state.linked_allocs)
+        if _BUILTIN_GLOBALS_FN_ID in fn_raw_allocs:
+            return frozenset({_GLOBALS_DICT_ALLOC_ID})
+        if _BUILTIN_VARS_FN_ID in fn_raw_allocs:
+            if not expr.args and not expr.keywords:
+                return frozenset({_GLOBALS_DICT_ALLOC_ID})
+            if len(expr.args) == 1 and not expr.keywords:
+                return _expr_allocs(expr.args[0], state, receiver)
         if isinstance(expr.func, ast.Name):
             if expr.func.id in {"globals", "locals"}:
                 return frozenset({_GLOBALS_DICT_ALLOC_ID})
@@ -595,6 +707,112 @@ def _is_globals_dict_expr(
 
 def _dict_owner_cls_allocs(expr: ast.AST, state: State, receiver: str | None) -> frozenset[int]:
     return _propagate_tainted_allocs(_expr_allocs(expr, state, receiver), state.linked_allocs) & _TREE_CLS_IDS
+def _resolve_import_from_path(cur_file: Path | None, module: str | None, level: int) -> str | None:
+    if level == 0:
+        if not module:
+            return None
+        base = root / Path(*module.split("."))
+    else:
+        if cur_file is None:
+            return None
+        anchor = cur_file.parent
+        for _ in range(level - 1):
+            anchor = anchor.parent
+        base = (anchor / Path(*module.split("."))) if module else anchor
+    for cand in (base.with_suffix(".py"), base / "__init__.py"):
+        if cand.is_file():
+            try:
+                return str(cand.resolve().relative_to(root.resolve()))
+            except ValueError:
+                return None
+    return None
+
+
+def _verified_policy_table_key_names(mod_path: Path, table_sym: str) -> frozenset[str] | None:
+    cache_key = (mod_path, table_sym)
+    if cache_key in _POLICY_TABLE_KEYS_CACHE:
+        return _POLICY_TABLE_KEYS_CACHE[cache_key]
+    if mod_path in _ACTIVE_SYMBOL_FILES:
+        return None
+    if table_sym not in _MANIFEST_DECLARED_PY_SYMBOLS.get(mod_path, set()):
+        _POLICY_TABLE_KEYS_CACHE[cache_key] = None
+        return None
+    if mod_path not in py_cache:
+        py_cache[mod_path] = defined_python_symbols(mod_path)
+    defined_syms = py_cache[mod_path]
+    if table_sym not in defined_syms:
+        _POLICY_TABLE_KEYS_CACHE[cache_key] = None
+        return None
+    mod_tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+    scalar_consts: dict[str, int | float | str] = {}
+    table_dicts: list[ast.Dict] = []
+    for s in mod_tree.body:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+            t_name, val = s.targets[0].id, s.value
+        elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.value is not None:
+            t_name, val = s.target.id, s.value
+        else:
+            continue
+        if (
+            t_name in defined_syms
+            and isinstance(val, ast.Constant)
+            and isinstance(val.value, (int, float, str))
+            and not isinstance(val.value, bool)
+        ):
+            scalar_consts[t_name] = val.value
+        if t_name == table_sym:
+            if not isinstance(val, ast.Dict):
+                _POLICY_TABLE_KEYS_CACHE[cache_key] = None
+                return None
+            table_dicts.append(val)
+    if len(table_dicts) != 1:
+        _POLICY_TABLE_KEYS_CACHE[cache_key] = None
+        return None
+    d_node = table_dicts[0]
+    if len(d_node.keys) < 2 or any(k is None for k in d_node.keys):
+        _POLICY_TABLE_KEYS_CACHE[cache_key] = None
+        return None
+    resolved_keys: set[int | float | str] = set()
+    for k_node, v_node in zip(d_node.keys, d_node.values):
+        if (
+            not isinstance(v_node, ast.Constant)
+            or not isinstance(v_node.value, (int, float, str, bool))
+        ):
+            _POLICY_TABLE_KEYS_CACHE[cache_key] = None
+            return None
+        if (
+            isinstance(k_node, ast.Constant)
+            and isinstance(k_node.value, (int, float, str))
+            and not isinstance(k_node.value, bool)
+        ):
+            resolved_keys.add(k_node.value)
+        elif isinstance(k_node, ast.Name) and k_node.id in scalar_consts:
+            resolved_keys.add(scalar_consts[k_node.id])
+        else:
+            _POLICY_TABLE_KEYS_CACHE[cache_key] = None
+            return None
+    valid_key_syms = frozenset(name for name, val in scalar_consts.items() if val in resolved_keys)
+    _POLICY_TABLE_KEYS_CACHE[cache_key] = valid_key_syms
+    return valid_key_syms
+
+
+def _resolve_manifest_policy_lookup(
+    table_var: str,
+    key_var: str,
+    state: State,
+) -> tuple[str, str] | None:
+    t_matches = [(rel, orig) for (loc, rel, orig) in state.import_origins if loc == table_var]
+    k_matches = [(rel, orig) for (loc, rel, orig) in state.import_origins if loc == key_var]
+    if len(t_matches) != 1 or len(k_matches) != 1:
+        return None
+    (t_rel, t_orig), (k_rel, k_orig) = t_matches[0], k_matches[0]
+    if t_rel != k_rel or t_orig == k_orig:
+        return None
+    mod_path = (root / t_rel).resolve()
+    valid_keys = _verified_policy_table_key_names(mod_path, t_orig)
+    if valid_keys is None or k_orig not in valid_keys:
+        return None
+    return t_orig, k_orig
 def _root_base_target(expr: ast.AST, receiver: str | None) -> tuple[str | None, str | None]:
     """Return (var_name, self_attr_name) at the base of an Attribute/Subscript chain."""
     cur = expr
@@ -756,12 +974,16 @@ def _is_imported_alias_expr(
             and expr.value.id != expr.slice.id
             and not _is_tainted_carrier_expr(expr.value, state, receiver, alias_memo, seq_memo)
             and not _is_tainted_carrier_expr(expr.slice, state, receiver, alias_memo, seq_memo)
+            and _resolve_manifest_policy_lookup(expr.value.id, expr.slice.id, state) is not None
         )
         if is_symbolic_grade_lookup:
             return False
-        return _is_imported_alias_expr(
-            expr.value, state, receiver, alias_memo, seq_memo
-        ) or _is_imported_alias_expr(expr.slice, state, receiver, alias_memo, seq_memo)
+        return (
+            _is_imported_alias_expr(expr.value, state, receiver, alias_memo, seq_memo)
+            or _is_tainted_carrier_expr(expr.value, state, receiver, alias_memo, seq_memo)
+            or _is_imported_alias_expr(expr.slice, state, receiver, alias_memo, seq_memo)
+            or _is_tainted_carrier_expr(expr.slice, state, receiver, alias_memo, seq_memo)
+        )
     if isinstance(expr, ast.UnaryOp):
         return _is_imported_alias_expr(expr.operand, state, receiver, alias_memo, seq_memo)
     if isinstance(expr, ast.BinOp):
@@ -835,6 +1057,9 @@ def _collect_target_var_names(target: ast.AST, out: set[str]) -> None:
 def _restore_comp_locals(inner: State, outer: State, comp_locals: set[str], *, is_genexp: bool) -> State:
     imp = (inner.imported - comp_locals) | (outer.imported & comp_locals)
     raw_imp = (inner.raw_imports - comp_locals) | (outer.raw_imports & comp_locals)
+    imp_orig = frozenset(t for t in inner.import_origins if t[0] not in comp_locals) | frozenset(
+        t for t in outer.import_origins if t[0] in comp_locals
+    )
     t_decs = (inner.trusted_decorators - comp_locals) | (outer.trusted_decorators & comp_locals)
     t_cont = (inner.tainted_containers - comp_locals) | (outer.tainted_containers & comp_locals)
     del_v = (inner.deleted_vars - comp_locals) | (outer.deleted_vars & comp_locals)
@@ -843,11 +1068,13 @@ def _restore_comp_locals(inner: State, outer: State, comp_locals: set[str], *, i
     )
     dfn_base = outer.defined if is_genexp else inner.defined
     dfn = ((dfn_base - comp_locals) | (outer.defined & comp_locals)) - imp - del_v
+    kept_raw = raw_imp - t_cont - dfn - del_v
     return _prune_class_members(
         replace(
             inner,
             imported=imp,
-            raw_imports=raw_imp - t_cont - dfn - del_v,
+            raw_imports=kept_raw,
+            import_origins=frozenset(t for t in imp_orig if t[0] in kept_raw),
             trusted_decorators=t_decs - t_cont - dfn - del_v,
             tainted_containers=t_cont,
             defined=dfn,
@@ -1005,14 +1232,31 @@ def _eval_expr(
             or bool(_expr_allocs(expr.func, cur, receiver))
             or (fn_var is not None and fn_var in cur.defined and not isinstance(expr.func, ast.Attribute))
         )
-        is_unbound_mutator = isinstance(expr.func, ast.Attribute) and (
-            is_local_callable
+        fn_allocs = _propagate_tainted_allocs(_expr_allocs(expr.func, cur, receiver), cur.linked_allocs)
+        is_unbound_mutator = (
+            (_UNBOUND_MUTATOR_FN_ID in fn_allocs)
             or (
-                isinstance(expr.func.value, ast.Name)
-                and expr.func.value.id in {"list", "dict", "set", "object", "type"}
+                isinstance(expr.func, ast.Attribute)
+                and (
+                    is_local_callable
+                    or (
+                        isinstance(expr.func.value, ast.Name)
+                        and expr.func.value.id in {"list", "dict", "set", "object", "type"}
+                    )
+                    or expr.func.attr
+                    in {
+                        "append",
+                        "extend",
+                        "insert",
+                        "add",
+                        "update",
+                        "setdefault",
+                        "setitem",
+                        "__setitem__",
+                        "__setattr__",
+                    }
+                )
             )
-            or expr.func.attr
-            in {"append", "extend", "insert", "add", "update", "setdefault", "setitem", "__setitem__", "__setattr__"}
         )
         is_readonly_literal_method = False
         if isinstance(expr.func, ast.Attribute) and expr.func.attr in {
@@ -1044,9 +1288,13 @@ def _eval_expr(
                 cur = _link_allocs(cur, recv_allocs, all_arg_allocs)
                 obs.append(cur)
 
-        # Handle setattr / __setattr__ and delattr / __delattr__ explicitly.
+        # Handle setattr / __setattr__ and delattr / __delattr__ explicitly (including aliases).
         setattr_spec: tuple[ast.AST, ast.AST, ast.AST] | None = None
-        if isinstance(expr.func, ast.Name) and expr.func.id == "setattr" and len(expr.args) >= 3:
+        if (
+            isinstance(expr.func, ast.Name)
+            and expr.func.id == "setattr"
+            or _BUILTIN_SETATTR_FN_ID in fn_allocs
+        ) and len(expr.args) >= 3:
             setattr_spec = (expr.args[0], expr.args[1], expr.args[2])
         elif isinstance(expr.func, ast.Attribute) and expr.func.attr == "__setattr__":
             if len(expr.args) >= 3:
@@ -1099,7 +1347,11 @@ def _eval_expr(
                 obs.append(cur)
 
         delattr_spec: tuple[ast.AST, ast.AST] | None = None
-        if isinstance(expr.func, ast.Name) and expr.func.id == "delattr" and len(expr.args) >= 2:
+        if (
+            isinstance(expr.func, ast.Name)
+            and expr.func.id == "delattr"
+            or _BUILTIN_DELATTR_FN_ID in fn_allocs
+        ) and len(expr.args) >= 2:
             delattr_spec = (expr.args[0], expr.args[1])
         elif isinstance(expr.func, ast.Attribute) and expr.func.attr == "__delattr__":
             if len(expr.args) >= 2:
@@ -1174,9 +1426,10 @@ def _eval_expr(
                         cur = _wipe_member_allocs(cur, owner_aids)
                     obs.append(cur)
 
-        fn_allocs = _expr_allocs(expr.func, cur, receiver)
-        is_param_mutator = bool(fn_allocs & _TREE_PARAM_MUTATOR_IDS) or (
-            isinstance(expr.func, ast.Lambda) and id(expr.func) in _TREE_PARAM_MUTATOR_IDS
+        is_param_mutator = (
+            bool(fn_allocs & _TREE_PARAM_MUTATOR_IDS)
+            or (_UNBOUND_MUTATOR_FN_ID in fn_allocs)
+            or (isinstance(expr.func, ast.Lambda) and id(expr.func) in _TREE_PARAM_MUTATOR_IDS)
         )
         is_inst_cls_mutator = bool(fn_allocs & _TREE_INST_CLS_MUTATOR_IDS) or (
             isinstance(expr.func, ast.Lambda) and id(expr.func) in _TREE_INST_CLS_MUTATOR_IDS
@@ -1189,6 +1442,23 @@ def _eval_expr(
             or _is_tainted_carrier_expr(a, cur, receiver, alias_memo, seq_memo)
             for a in call_args
         )
+        if _BOUND_CLS_METHOD_MARKER_ID in fn_allocs:
+            bound_cls_aids = fn_allocs & _TREE_CLS_IDS
+            if bound_cls_aids:
+                cur = _wipe_member_allocs(cur, bound_cls_aids)
+                obs.append(cur)
+        if _BOUND_GLOBALS_MUTATOR_ID in fn_allocs and not isinstance(expr.func, ast.Attribute):
+            if (
+                len(expr.args) == 1
+                and not expr.keywords
+                and isinstance(expr.args[0], ast.Constant)
+                and isinstance(expr.args[0].value, str)
+                and not any_arg_tainted
+            ):
+                cur = _delete_var(cur, expr.args[0].value)
+            else:
+                cur = _wipe_module_scope(cur)
+            obs.append(cur)
         can_mutate_args = (
             is_local_callable
             or is_unbound_mutator
@@ -1208,10 +1478,22 @@ def _eval_expr(
                 obs.append(cur)
         if all_arg_allocs and not is_readonly_literal_method:
             reachable_arg_allocs = _propagate_tainted_allocs(all_arg_allocs, cur.linked_allocs)
+            if _BUILTIN_EXEC_EVAL_ID in reachable_arg_allocs:
+                cur = _wipe_module_scope(cur)
+                obs.append(cur)
             if _GLOBALS_DICT_ALLOC_ID in reachable_arg_allocs and (
                 is_param_mutator or is_unbound_mutator or (any_arg_tainted and can_mutate_args) or fn_is_tainted
             ):
-                cur = _wipe_module_scope(cur)
+                if (
+                    (_UNBOUND_MUTATOR_FN_ID in fn_allocs)
+                    and len(expr.args) == 2
+                    and not expr.keywords
+                    and isinstance(expr.args[1], ast.Constant)
+                    and isinstance(expr.args[1].value, str)
+                ):
+                    cur = _delete_var(cur, expr.args[1].value)
+                else:
+                    cur = _wipe_module_scope(cur)
                 obs.append(cur)
             arg_cls_allocs = reachable_arg_allocs & _TREE_CLS_IDS
             if arg_cls_allocs and (
@@ -1302,11 +1584,11 @@ def _eval_expr(
                     cur = _taint_carrier_attr(cur, r_attr)
                 obs.append(cur)
         if (
-            isinstance(expr.func, ast.Name)
-            and expr.func.id == "exec"
+            (_BUILTIN_EXEC_EVAL_ID in fn_allocs)
+            or (isinstance(expr.func, ast.Name) and expr.func.id in {"exec", "eval"})
             or (
                 isinstance(expr.func, ast.Attribute)
-                and expr.func.attr == "exec"
+                and expr.func.attr in {"exec", "eval"}
                 and _expr_touches_imported(expr.func.value, cur, receiver)
             )
         ):
@@ -1514,6 +1796,16 @@ def _bind_target_expr(
 
     rhs_tainted = _is_imported_alias_expr(value, rhs_state, receiver, alias_memo, seq_memo)
     rhs_carrier = _is_tainted_carrier_expr(value, rhs_state, receiver, alias_memo, seq_memo)
+    if (
+        not rhs_tainted
+        and isinstance(target, ast.Name)
+        and isinstance(value, ast.Subscript)
+        and isinstance(value.value, ast.Name)
+        and isinstance(value.slice, ast.Name)
+    ):
+        pol = _resolve_manifest_policy_lookup(value.value.id, value.slice.id, rhs_state)
+        if pol is not None and target.id in {value.value.id, value.slice.id, pol[0], pol[1]}:
+            rhs_tainted = True
     return _bind_arbitrary_target(
         target,
         tainted=(rhs_tainted or rhs_carrier),
@@ -1778,6 +2070,12 @@ def _body_touches_taint(node: ast.AST, state: State, ctx: _ScopeCtx) -> bool:
             return True
         if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in _REFLECTIVE_CALLS:
             return True
+        if (
+            isinstance(sub, ast.Name)
+            and isinstance(sub.ctx, ast.Load)
+            and sub.id in (_MUTATING_REFLECTIVE_CALLS | {"__builtins__", "__import__"})
+        ):
+            return True
         if isinstance(sub, ast.Attribute) and sub.attr.startswith("__"):
             return True
         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
@@ -1940,6 +2238,7 @@ def _scan_function_global_taints(
     fn_entry = State(
         imported=(outer_state.imported | late_module_imports | pinned_nl),
         raw_imports=outer_state.raw_imports - local_assigned,
+        import_origins=frozenset(t for t in outer_state.import_origins if t[0] not in local_assigned),
         trusted_decorators=outer_state.trusted_decorators - local_assigned,
         tainted_containers=(outer_state.tainted_containers | late_module_containers | pinned_nl),
         defined=(outer_state.defined - local_assigned) - (outer_state.imported | late_module_imports | pinned_nl),
@@ -2033,6 +2332,7 @@ def _scan_method_self_attrs(
     method_entry = State(
         imported=eff_imp,
         raw_imports=outer_state.raw_imports - arg_names,
+        import_origins=frozenset(t for t in outer_state.import_origins if t[0] not in arg_names),
         trusted_decorators=outer_state.trusted_decorators - arg_names,
         tainted_containers=(outer_state.tainted_containers | ctx.late_module_containers) - arg_names,
         defined=((outer_state.defined - eff_imp) | frozenset(arg_names)),
@@ -2150,6 +2450,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
         return ExecResult(normal=cur, observed=tuple(obs))
 
     if isinstance(stmt, ast.ImportFrom):
+        resolved_rel = _resolve_import_from_path(_TREE_FILE_PATH, stmt.module, stmt.level)
         for alias in stmt.names:
             if alias.name == "*":
                 cur = _wipe_module_scope(cur)
@@ -2160,11 +2461,18 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                     and stmt.module is not None
                     and (stmt.module, alias.name) in _TRUSTED_STDLIB_DECORATORS
                 )
+                builtin_sent = (
+                    _builtin_name_sentinel(alias.name)
+                    if (stmt.level == 0 and stmt.module == "builtins")
+                    else frozenset()
+                )
                 cur = _bind_var(
                     cur,
                     bound,
                     tainted=True,
+                    allocs=builtin_sent,
                     raw_import=True,
+                    import_origin=((resolved_rel, alias.name) if resolved_rel is not None else None),
                     trusted_decorator=is_trusted_dec,
                 )
             obs.append(cur)
@@ -2241,6 +2549,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
         class_entry = State(
             imported=cur.imported,
             raw_imports=cur.raw_imports,
+            import_origins=cur.import_origins,
             trusted_decorators=cur.trusted_decorators,
             tainted_containers=cur.tainted_containers,
             defined=cur.defined,
@@ -2920,7 +3229,30 @@ def _exec_stmts(stmts: list[ast.stmt], entry: State, ctx: _ScopeCtx) -> ExecResu
 
 def defined_python_symbols(file_path: Path) -> set[str]:
     """Names operatively defined in module/class scope or self/cls attrs, excluding imports and alias pass-throughs."""
-    global _TREE_CLS_IDS, _TREE_PARAM_MUTATOR_IDS, _TREE_INST_CLS_MUTATOR_IDS
+    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_PARAM_MUTATOR_IDS, _TREE_INST_CLS_MUTATOR_IDS
+    resolved_file = file_path.resolve()
+    prev_globals = (
+        _TREE_FILE_PATH,
+        _TREE_CLS_IDS,
+        _TREE_PARAM_MUTATOR_IDS,
+        _TREE_INST_CLS_MUTATOR_IDS,
+    )
+    _ACTIVE_SYMBOL_FILES.add(resolved_file)
+    try:
+        return _defined_python_symbols_impl(file_path, resolved_file)
+    finally:
+        _ACTIVE_SYMBOL_FILES.discard(resolved_file)
+        (
+            _TREE_FILE_PATH,
+            _TREE_CLS_IDS,
+            _TREE_PARAM_MUTATOR_IDS,
+            _TREE_INST_CLS_MUTATOR_IDS,
+        ) = prev_globals
+
+
+def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[str]:
+    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_PARAM_MUTATOR_IDS, _TREE_INST_CLS_MUTATOR_IDS
+    _TREE_FILE_PATH = resolved_file
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
     def_node_ids = frozenset(
         id(n)
@@ -2985,9 +3317,8 @@ def defined_python_symbols(file_path: Path) -> set[str]:
         and (
             any(isinstance(sub, ast.Global) for sub in ast.walk(node))
             or any(
-                isinstance(sub, ast.Call)
-                and isinstance(sub.func, ast.Name)
-                and sub.func.id in _MUTATING_REFLECTIVE_CALLS
+                isinstance(sub, ast.Name)
+                and sub.id in (_MUTATING_REFLECTIVE_CALLS | {"__builtins__"})
                 for sub in ast.walk(node)
             )
             or any(
@@ -3202,9 +3533,24 @@ def defined_python_symbols(file_path: Path) -> set[str]:
 
 
 missing = 0
-py_cache: dict[Path, set[str]] = {}
+manifest_lines = manifest.read_text(encoding="utf-8").splitlines()
+for raw in manifest_lines:
+    if not raw.strip() or raw.lstrip().startswith("#"):
+        continue
+    cols = raw.split("\t")
+    if len(cols) < 3:
+        continue
+    rel_p, sym_rx = cols[0].strip(), cols[1].strip()
+    if not rel_p or not sym_rx or sym_rx == "-" or not rel_p.endswith(".py"):
+        continue
+    tgt = (root / rel_p).resolve()
+    if tgt.exists():
+        for part in sym_rx.split("|"):
+            p_clean = part.strip()
+            if ident_re.match(p_clean):
+                _MANIFEST_DECLARED_PY_SYMBOLS.setdefault(tgt, set()).add(p_clean)
 
-for lineno, raw in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
+for lineno, raw in enumerate(manifest_lines, 1):
     if not raw.strip() or raw.lstrip().startswith("#"):
         continue
     cols = raw.split("\t")
