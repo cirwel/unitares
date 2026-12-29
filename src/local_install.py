@@ -7,7 +7,7 @@ One command does everything a person needs:
   machine, however it was installed, the agent joins that one instead.
 - Typed in a terminal, it starts the server and prints the dashboard address.
 
-``unitares status`` and ``unitares stop`` are the only other commands.
+``unitares status``, ``unitares stop`` and ``unitares connect`` are the only other commands.
 
 Everything lives in one directory (``$XDG_DATA_HOME/unitares/server``): the
 database, the settings, the server's own data and its log. The database is a private
@@ -871,14 +871,14 @@ _REMOVE = {
     "claude": "claude mcp remove unitares -s user",
     "codex": "codex mcp remove unitares",
     "agy": "agy mcp remove unitares",
-    "opencode": "remove unitares from ~/.config/opencode/opencode.json",
+    "opencode": "remove unitares from your OpenCode config (e.g. ~/.config/opencode/opencode.json)",
 }
 # Ways to reach a server that asks for a token. The entries do not carry them.
 _TOKENS = ("UNITARES_MCP_BEARER_TOKEN", "UNITARES_STDIO_PROXY_HTTP_BEARER_TOKEN")
 _TURN_ON = {
     "codex": "to turn it on: set enabled = true under [mcp_servers.{name}] in ~/.codex/config.toml",
     "agy": "to turn it on: agy mcp enable {name}",
-    "opencode": "to turn it on: set enabled = true under mcp.servers.{name} in ~/.config/opencode/opencode.json",
+    "opencode": "to turn it on: enable {name} in your OpenCode config (e.g. ~/.config/opencode/opencode.json)",
 }
 
 
@@ -913,8 +913,10 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
         rows = [line.split() for line in output.splitlines() if line.strip()]
         return [(row[0], len(row) < 3 or row[2].lower() != "disabled", False) for row in rows if row[0] != "NAME"]
     if tool.program == "opencode":
-        # `opencode debug config --standalone` emits JSON config source documents
-        # without starting MCP servers or requiring a running background service.
+        # OpenCode v2.6+: `opencode debug config --standalone` emits JSON config
+        # source documents without starting MCP servers or requiring a running
+        # background service. Deep-merge semantics: preserve an earlier
+        # document's `enabled: false` if a later document omits `enabled`.
         try:
             parsed = json.loads(output)
         except ValueError:
@@ -923,6 +925,13 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
         if docs is None:
             return None
         by_name: dict[str, bool] = {}
+
+        def _record(name: str, cfg: dict[str, Any]) -> None:
+            if "enabled" in cfg:
+                by_name[name] = cfg["enabled"] is not False
+            else:
+                by_name.setdefault(name, True)
+
         for doc in docs:
             if not isinstance(doc, dict):
                 continue
@@ -934,11 +943,12 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
             if isinstance(servers, dict):
                 for name, cfg in servers.items():
                     if isinstance(cfg, dict):
-                        by_name[str(name)] = cfg.get("enabled") is not False
-            # v1 fallback shape: `mcp.<name>` directly under `mcp`.
+                        _record(str(name), cfg)
+            # v1 fallback shape: `mcp.<name>` directly under `mcp`. Require a
+            # server-shaped key so non-server metadata dicts are ignored.
             for name, cfg in mcp.items():
-                if name != "servers" and isinstance(cfg, dict):
-                    by_name[str(name)] = cfg.get("enabled") is not False
+                if name != "servers" and isinstance(cfg, dict) and any(k in cfg for k in ("type", "command", "url")):
+                    _record(str(name), cfg)
         return [(name, on, False) for name, on in by_name.items()]
     if tool.program == "claude":
         # Claude Code: one "name: command - status" line per server.
@@ -1010,8 +1020,8 @@ def _add_command(tool: _Tool, path: str, entry: list[str], env: dict[str, str]) 
         return [path, "mcp", "add", "unitares",
                 *[part for setting in settings for part in ("--env", setting)], "--", *entry]
     if tool.program == "opencode":
-        # OpenCode writes to ~/.config/opencode/opencode.json with --global and
-        # reads the local stdio command after `--`.
+        # OpenCode v2.6+: non-interactive `mcp add --global` writes to global
+        # opencode.json with `stdin=DEVNULL` and reads local stdio args after `--`.
         return [path, "mcp", "add", "--global",
                 *[part for setting in settings for part in ("--env", setting)], "unitares", "--", *entry]
     if tool.program == "agy":
@@ -1118,7 +1128,14 @@ def _ask(question: str, wait: float = 120.0) -> bool:
     return typed.split(b"\n", 1)[0].decode(errors="replace").strip().lower() in ("", "y", "yes")
 
 
-def _welcome(home: Path, port: int, *, offer_missing: bool = False) -> None:
+def _welcome(
+    home: Path,
+    port: int,
+    *,
+    offer_missing: bool = False,
+    interactive: bool = True,
+    record_welcome: bool = True,
+) -> None:
     """Set up this computer's agents, check the connection, say what to try.
 
     The first time in full (or whenever `unitares connect` is run). After that,
@@ -1131,7 +1148,7 @@ def _welcome(home: Path, port: int, *, offer_missing: bool = False) -> None:
     # the tools are run from it.
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     first = not (home / "welcomed").exists()
-    should_offer = first or offer_missing
+    should_offer = interactive and (first or offer_missing)
     entry = _agent_entry()
     env = _entry_environment(home)
     found = [(tool, path) for tool in _TOOLS if (path := shutil.which(tool.program))]
@@ -1205,12 +1222,12 @@ def _welcome(home: Path, port: int, *, offer_missing: bool = False) -> None:
             print(f"Check failed: `{command}` got no answer ({problem})." + (f" See {log}." if log.exists() else ""))
             if any(os.environ.get(name, "").strip() for name in _TOKENS):
                 print("The entries do not carry this terminal's token; add it to each with its tool's env option.")
-        elif should_offer:
+        elif should_offer or offer_missing:
             print(f"Checked: `{command}` reaches this server, as an agent starts it.")
             if already:
                 print(f"Entries already in {_listed(already)} were not checked here;"
                       " their tool's `mcp list` shows how each is set.")
-    if not first:
+    if not first or not record_welcome:
         return
     if not waiting_for_uv:  # Otherwise the next start, after uv is installed, offers it again.
         (home / "welcomed").write_text("The first terminal start showed its welcome.\n", encoding="utf-8")
@@ -1264,10 +1281,17 @@ def cli_main(argv: list[str] | None = None) -> int:
         if args.command == "stop":
             return _stop(server_home())
         if args.command == "connect":
-            port = ensure_running(announce=True)
+            interactive = sys.stdin.isatty()
+            port = ensure_running(announce=interactive)
             code = _show_status(server_home())
             if code == 0:
-                _welcome(server_home(), port, offer_missing=True)
+                _welcome(
+                    server_home(),
+                    port,
+                    offer_missing=True,
+                    interactive=interactive,
+                    record_welcome=False,
+                )
             return code
         interactive = sys.stdin.isatty()
         port = ensure_running(announce=True) if interactive else ensure_running()
