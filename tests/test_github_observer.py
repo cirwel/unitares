@@ -6443,3 +6443,90 @@ def test_unrelated_body_typo_edit_and_pending_sibling_attempt2_do_not_falsely_cl
         checked_head_shas={head_a},
     )
     assert pending_evs == []
+
+    # 3. Codex P1: Tests fails at 00:10 (attempt 1), passes at 00:20 (attempt 2),
+    # attempt 3 starts at 00:21, while already-running Lint passes at 00:25.
+    # Neither pending attempt 3 nor completed failing attempt 3 (at 00:30) may
+    # allow a ci_passed closure at 00:25.
+    ci_rerun_wave = [
+        *ci_fail_only,
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9301,
+            "attempt": 2,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "run_started_at": "2026-11-14T00:12:00Z",
+            "observed_at": "2026-11-14T00:20:00Z",
+            "fingerprint": f"{RID}#3259:ci:9301:2",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9304,
+            "attempt": 1,
+            "workflow": "Lint",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "created_at": "2026-11-14T00:06:00Z",
+            "run_started_at": "2026-11-14T00:06:00Z",
+            "observed_at": "2026-11-14T00:25:00Z",
+            "fingerprint": f"{RID}#3259:ci:9304:1",
+        },
+    ]
+    pending_att3 = {
+        head_a: [
+            {
+                "slot": ("actions", "Tests", "pull_request"),
+                "registered_at": datetime(2026, 11, 14, 0, 6, tzinfo=timezone.utc),
+                "started_at": datetime(2026, 11, 14, 0, 21, tzinfo=timezone.utc),
+                "attempt": 3,
+                "id": 9301,
+            }
+        ]
+    }
+    evs_att3_pending, _ = ev.claim_checked_events(
+        REPO,
+        pr_base,
+        ci_rerun_wave,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1240: saved_1240},
+        pr_commit_shas=[head_a],
+        pending_head_shas=frozenset({head_a}),
+        pending_runs_by_head=pending_att3,
+        checked_head_shas={head_a},
+    )
+    assert evs_att3_pending == []
+
+    ci_with_att3_fail = [
+        *ci_rerun_wave,
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9301,
+            "attempt": 3,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "run_started_at": "2026-11-14T00:21:00Z",
+            "observed_at": "2026-11-14T00:30:00Z",
+            "fingerprint": f"{RID}#3259:ci:9301:3",
+        },
+    ]
+    evs_att3_failed, _ = ev.claim_checked_events(
+        REPO,
+        pr_base,
+        ci_with_att3_fail,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1240: saved_1240},
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_att3_failed == []

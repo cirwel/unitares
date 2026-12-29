@@ -1320,6 +1320,7 @@ def pending_ci_runs_by_head(
         if not isinstance(r_sha, str) or not r_sha:
             continue
         if run.get("status") != "completed" or run.get("conclusion") in _ACTIONS_NOT_A_RESULT:
+            attempt = int(run.get("run_attempt") or 1)
             by_head.setdefault(r_sha, []).append(
                 {
                     "slot": ("actions", str(run.get("name") or ""), str(run.get("event") or "")),
@@ -1327,9 +1328,11 @@ def pending_ci_runs_by_head(
                         run.get("created_at") or run.get("run_started_at")
                     ),
                     "started_at": parse_iso_utc(
-                        run.get("run_started_at") or run.get("created_at")
+                        (run.get("run_started_at") or run.get("created_at"))
+                        if attempt == 1
+                        else run.get("run_started_at")
                     ),
-                    "attempt": int(run.get("run_attempt") or 1),
+                    "attempt": attempt,
                     "id": int(run["id"]) if type(run.get("id")) is int else 0,
                 }
             )
@@ -2081,9 +2084,11 @@ def claim_checked_events(
                     done_id = int(done.get("run_id") or done.get("check_run_id") or 0)
                     p_id = int(p_run.get("id") or 0)
                     if (
-                        done_id > 0
+                        p_start is None
+                        and done_id > 0
                         and p_id == done_id
                         and int(p_run.get("attempt") or 1) > done_attempt
+                        and done["_ts"] == step_ts
                     ):
                         continue
                     if done_id > 0 and p_id > done_id and p_start is None:
@@ -2118,18 +2123,6 @@ def claim_checked_events(
                             )
                     if later_start is None or later_start >= step_ts:
                         continue
-                    later_slot = _closure_slot(later_ci, run_events_by_id)
-                    done = state_by_slot.get(later_slot)
-                    if done is not None:
-                        done_src = str(done.get("source") or "")
-                        done_id = int(done.get("run_id") or done.get("check_run_id") or 0)
-                        if (
-                            done_src == later_src
-                            and done_id > 0
-                            and later_id == done_id
-                            and later_attempt > int(done.get("attempt") or 1)
-                        ):
-                            continue
                     blocked_by_in_flight = True
                     break
                 if blocked_by_in_flight:
