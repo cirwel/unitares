@@ -164,7 +164,7 @@ each discovery:
 
 - **relational** `knowledge.discoveries` — the canonical record (+ FTS).
 - **pgvector** `core.discovery_embeddings_bge_m3` — semantic search.
-- **AGE property graph** `governance_graph` — `Agent`/`Discovery`/`Tag` vertices; `AUTHORED`/`RELATED_TO`/`SUPERSEDES`/`TAGGED` edges (advisory projection; agent lineage is canonical in relational `core.identities`, and new `SPAWNED` edges are no longer written — existing historical edges remain frozen until AGE is removed).
+- **AGE property graph** `governance_graph` — `Agent`/`Discovery`/`Tag` vertices; `AUTHORED`/`RELATED_TO`/`SUPERSEDES`/`TAGGED` edges (relationship projection used by the AGE backend's connectivity blend; agent lineage is canonical in relational `core.identities`, and new `SPAWNED` edges are no longer written — existing historical edges remain frozen until AGE is removed).
 
 Hybrid retrieval, where enabled, is RRF-fused (vector + FTS) and **honestly
 self-reports low confidence** when a query matches only semantically. Write
