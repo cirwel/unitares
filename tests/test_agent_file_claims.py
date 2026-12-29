@@ -273,14 +273,33 @@ async def test_dispatch_holder_is_the_proven_agent(send):
     assert ended["released"] == [FILE]
 
 
+def _assert_centralized_identity_refusal(reply: dict) -> None:
+    """Assert the canonical #425 strict refusal emitted by the centralized gate."""
+    from src.mcp_handlers.identity_bootstrap import identity_refusal_status
+
+    assert reply.get("refused") is True, reply
+    assert identity_refusal_status(reply) == "identity_required", reply
+    assert "claimed" not in reply and "released" not in reply and "claims" not in reply
+
+
 @pytest.mark.asyncio
-async def test_dispatch_without_proof(send):
+async def test_dispatch_without_proof(database, send):
     await send({"action": "claim", "paths": [FILE], "reason": "private words", **SESSION})
-    for arguments in ({"action": "claim", "paths": [OTHER], "reason": "r"}, {"action": "release", "all": True}, {}):
+    for arguments in ({"action": "claim", "paths": [OTHER], "reason": "r"}, {"action": "release", "all": True}):
         reply = await send(arguments)
-        assert reply.get("success") is not True and "private words" not in json.dumps(reply)
+        _assert_centralized_identity_refusal(reply)
+        assert "private words" not in json.dumps(reply)
+    unfiltered = await send({})
+    assert unfiltered.get("success") is False and unfiltered.get("error_code") == "IDENTITY_REQUIRED", unfiltered
+    assert "private words" not in json.dumps(unfiltered)
+    async with database.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM core.file_claims WHERE path = $1", OTHER) == 0
+        assert await conn.fetchval(
+            "SELECT count(*) FROM core.file_claims WHERE path = $1 AND released_at IS NULL", FILE
+        ) == 1
     named = await send({"paths": [FILE]})
     assert named["success"] is True and set(named["claims"][0]) == {"path", "expires_at"}
+    assert "private words" not in json.dumps(named)
 
 
 @pytest.mark.asyncio
@@ -465,9 +484,24 @@ async def test_a_shared_connection_is_not_proof_over_mcp(database, send, header)
     """Agents on one connection share it: each must send its own session."""
     await _bo_claims(database)
     shared = {header: "shared"}
-    assert (await send({"action": "claim", "paths": [OTHER], "reason": "r"}, **shared))["success"] is False
-    assert (await send({"action": "release", "paths": [FILE]}, **shared))["success"] is False
-    assert BO not in json.dumps(await send({"action": "check", "paths": [FILE]}, **shared))
+    claim_reply = await send({"action": "claim", "paths": [OTHER], "reason": "r"}, **shared)
+    release_reply = await send({"action": "release", "paths": [FILE]}, **shared)
+    if header == "mcp_session_id":
+        _assert_centralized_identity_refusal(claim_reply)
+        _assert_centralized_identity_refusal(release_reply)
+        assert (claim_reply.get("surface_context") or {}).get("proof_origin") == "connection_scoped"
+        assert (release_reply.get("surface_context") or {}).get("proof_origin") == "connection_scoped"
+    else:
+        assert claim_reply["success"] is False and claim_reply["error_code"] == "IDENTITY_REQUIRED", claim_reply
+        assert release_reply["success"] is False and release_reply["error_code"] == "IDENTITY_REQUIRED", release_reply
+    async with database.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM core.file_claims WHERE path = $1", OTHER) == 0
+        assert await conn.fetchval(
+            "SELECT count(*) FROM core.file_claims WHERE path = $1 AND released_at IS NULL", FILE
+        ) == 1
+    checked = await send({"action": "check", "paths": [FILE]}, **shared)
+    assert BO not in json.dumps(checked) and "fixing login" not in json.dumps(checked)
+    assert [set(claim) for claim in checked["claims"]] == [{"path", "expires_at"}]
     own = await send({"action": "claim", "paths": [OTHER], "reason": "r", **SESSION}, **shared)
     assert own["claimed"] is True
 

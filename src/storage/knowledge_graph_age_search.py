@@ -2491,6 +2491,26 @@ class KnowledgeGraphAGESearchMixin:
         return sql_res
 
 
+    async def resolve_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve corrections with conflict/target-hash metadata, raising on DB failure."""
+        if not discovery_ids:
+            return {}
+        db = await self._get_db()
+        return await db.kg_resolve_corrections(discovery_ids)
+
+    async def resolve_superseded_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve supersession chains with conflict/dead-end metadata, raising on DB failure."""
+        if not discovery_ids:
+            return {}
+        db = await self._get_db()
+        return await db.kg_resolve_supersession(discovery_ids)
+
     async def get_corrected_by(
         self,
         discovery_ids: List[str],
