@@ -59,11 +59,12 @@ as it exits. Otherwise UNITARES may still see it as active and reject the parent
 
 ## Coordinate the change
 
-1. If two agents work in parallel and [`file_claim` is available](../manual/02-install.md#file-claims-and-edit-leases),
-   ask both to [check active claims](../guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work).
-   One can claim the upload module and the other its tests. Use absolute paths and
-   give a reason. If `claimed=false`, agree on who edits first. Claims are advisory.
-   Each agent releases its own paths when done.
+1. If two agents work in parallel and [`file_claim` is available](../INTERFACE_CONTRACT.md#390-2026-12-26),
+   ask each to call [`file_claim(action="check")`](../dev/TOOL_REFERENCE.md#file_claim)
+   with its own `client_session_id`. Omit `paths` to see claims across checkouts.
+   One agent can claim the upload module and the other its tests. Use absolute
+   paths and give a reason. Claims are advisory and match exact paths. If
+   `claimed=false`, agree on who edits first. Each agent releases its own paths when done.
 2. Once `test_upload_retry` finishes, ask the agent that ran it to call
    [`record_result`](../guides/AGENT_SESSION_WALKTHROUGH.md#6-grade-the-check-in-against-what-happened)
    with `outcome_type="test_passed"` or `"test_failed"` and `detail={"test_name":"test_upload_retry"}`.
