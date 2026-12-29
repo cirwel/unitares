@@ -20,9 +20,85 @@ def durable_checkpoint_backend(_isolate_db_backend):
     """
     db = _isolate_db_backend
     identities = {}
+    session_bindings = {}
     streams = {}
     receipts = {}
     claims = {}
+
+    def _binding_is_live(row, now):
+        exp = row.get("expires_at")
+        return exp is None or exp > now
+
+    async def upsert_session_binding(
+        session_key,
+        agent_uuid,
+        *,
+        public_agent_id=None,
+        display_agent_id=None,
+        api_key_hash=None,
+        spawn_reason=None,
+        bind_ip_ua=None,
+        trajectory_required=False,
+        expires_at=None,
+        mint_guard=False,
+        agent_label=None,
+    ):
+        now = datetime.now(timezone.utc)
+        existing = session_bindings.get(session_key)
+        if existing is not None:
+            live = _binding_is_live(existing, now)
+            if mint_guard and live and existing["agent_uuid"] != agent_uuid:
+                return "blocked"
+            same_live = live and existing["agent_uuid"] == agent_uuid
+            session_bindings[session_key] = {
+                "session_key": session_key,
+                "agent_uuid": agent_uuid,
+                "public_agent_id": public_agent_id,
+                "display_agent_id": display_agent_id,
+                "api_key_hash": api_key_hash,
+                "spawn_reason": spawn_reason if spawn_reason is not None else existing["spawn_reason"],
+                "bind_ip_ua": bind_ip_ua if bind_ip_ua is not None else existing["bind_ip_ua"],
+                "trajectory_required": trajectory_required,
+                "bind_count": existing["bind_count"] + 1,
+                "bound_at": now if bind_ip_ua is not None else existing["bound_at"],
+                "expires_at": expires_at,
+                "agent_label": (
+                    agent_label if agent_label is not None else existing["agent_label"]
+                ) if same_live else agent_label,
+            }
+            return "updated"
+        session_bindings[session_key] = {
+            "session_key": session_key,
+            "agent_uuid": agent_uuid,
+            "public_agent_id": public_agent_id,
+            "display_agent_id": display_agent_id,
+            "api_key_hash": api_key_hash,
+            "spawn_reason": spawn_reason,
+            "bind_ip_ua": bind_ip_ua,
+            "trajectory_required": trajectory_required,
+            "bind_count": 1,
+            "bound_at": now,
+            "expires_at": expires_at,
+            "agent_label": agent_label,
+        }
+        return "inserted"
+
+    async def get_session_binding(session_key):
+        row = session_bindings.get(session_key)
+        if row is None or not _binding_is_live(row, datetime.now(timezone.utc)):
+            return None
+        return dict(row)
+
+    async def delete_session_binding(session_key):
+        return session_bindings.pop(session_key, None) is not None
+
+    async def get_session_bindings_by_agent(agent_uuid):
+        now = datetime.now(timezone.utc)
+        return [
+            dict(row)
+            for row in session_bindings.values()
+            if row["agent_uuid"] == agent_uuid and _binding_is_live(row, now)
+        ]
 
     async def upsert_identity(
         agent_id, api_key_hash, parent_agent_id=None, spawn_reason=None,
@@ -94,6 +170,10 @@ def durable_checkpoint_backend(_isolate_db_backend):
     db.get_identity_by_id.side_effect = lambda identity_id: next(
         (row for row in identities.values() if row.identity_id == identity_id), None,
     )
+    db.upsert_session_binding.side_effect = upsert_session_binding
+    db.get_session_binding.side_effect = get_session_binding
+    db.delete_session_binding.side_effect = delete_session_binding
+    db.get_session_bindings_by_agent.side_effect = get_session_bindings_by_agent
     db.accept_checkpoint.side_effect = accept_checkpoint
     db.claim_checkpoint_assessment.side_effect = claim_assessment
     db.finish_checkpoint_assessment.side_effect = finish_assessment

@@ -1986,6 +1986,7 @@ _REDIS_HELPER_SED = (
     "/^_legacy_redis_pending_prune_file()/,/^}/p;"
     "/^_legacy_redis_retired_stamp_file()/,/^}/p;"
     "/^_mark_legacy_redis_cutover_started()/,/^}/p;"
+    "/^_build_and_start_updated_stack()/,/^}/p;"
     "/^_refuse_legacy_redis_rollback()/,/^}/p;"
     "/^_cleanup_legacy_redis_cutover_state()/,/^}/p;"
     "/^_redis_storage_fingerprint()/,/^}/p;"
@@ -3168,3 +3169,173 @@ echo "RC=$rc BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
         bad = _run(fail_kind, bad_state)
         assert "RC=1 BLOCKED=1" in bad.stdout, bad.stderr
         assert "blocking automatic rollback" in bad.stderr
+
+
+def test_build_failure_reverts_pg_and_rolls_back_while_post_build_up_failure_fences(tmp_path):
+    """Claude #2: separating 'compose build' before _mark_legacy_redis_cutover_started
+    lets pre-start image-build failures revert Phase-1 PG copies and roll back
+    cleanly (leaving Redis intact), while post-build 'compose up -d --no-build --wait'
+    failures trip the point-of-no-return fence and require forward recovery."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_build_split\n")
+
+    def _run_scenario(fail_step: str, state_dir: Path, log: Path):
+        script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_dialectic_frontier_advanced() {{ return 1; }}
+_backup_hint() {{ :; }}
+git() {{ printf 'GIT_CALLED:%s\\n' "$*" >> "{log}"; return 0; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf 'redis\\n'; return 0 ;;
+        *--revert-pg-keys-file*) echo "Legacy Redis PG revert (applied): 1/1 row(s) deleted"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["unitares:oauth:rt:1"],"written_pg_keys":{{"oauth_state":["rt:1"],"session_bindings":[],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+        "build")
+            [ "{fail_step}" = "build" ] && return 1 || return 0 ;;
+        "up -d --no-build --wait")
+            [ "{fail_step}" = "up" ] && return 1 || return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+if ! _build_and_start_updated_stack; then
+    echo "FAILED_BLOCKED=$LEGACY_REDIS_ROLLBACK_BLOCKED"
+    if [ "${{LEGACY_REDIS_ROLLBACK_BLOCKED:-0}}" = "1" ]; then
+        _refuse_legacy_redis_rollback "v5.3.0" || true
+    else
+        _revert_legacy_redis_migration
+        _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
+    fi
+fi
+'''
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    # Case A: compose build fails BEFORE new containers launch -> reverts PG, removes journal, rolls back!
+    state_build = tmp_path / "state_build_fail"
+    log_build = tmp_path / "build_fail.log"
+    out_build = _run_scenario("build", state_build, log_build)
+    assert out_build.returncode == 0, out_build.stderr
+    assert "FAILED_BLOCKED=0" in out_build.stdout
+    assert "Rolling the code back to v5.2.0" in out_build.stderr
+    assert not (state_build / "pending-redis-prune-unitares_build_split.json").exists()
+    build_calls = log_build.read_text(encoding="utf-8")
+    assert "\nbuild\n" in f"\n{build_calls}"
+    assert "up -d --no-build --wait" not in build_calls
+    assert "--revert-pg-keys-file -" in build_calls
+    assert "GIT_CALLED:-C" in build_calls
+
+    # Case B: compose build succeeds, then compose up -d --no-build --wait fails -> fenced!
+    state_up = tmp_path / "state_up_fail"
+    log_up = tmp_path / "up_fail.log"
+    out_up = _run_scenario("up", state_up, log_up)
+    assert out_up.returncode == 0, out_up.stderr
+    assert "FAILED_BLOCKED=1" in out_up.stdout
+    assert "REFUSING automatic code rollback" in out_up.stderr
+    assert (state_up / "pending-redis-prune-unitares_build_split.json").is_file()
+    up_calls = log_up.read_text(encoding="utf-8")
+    assert "\nbuild\n" in f"\n{up_calls}"
+    assert "\nup -d --no-build --wait\n" in f"\n{up_calls}"
+    assert "--revert-pg-keys-file" not in up_calls
+    assert "GIT_CALLED:" not in up_calls
+    assert "stop governance-mcp lease-plane" in up_calls
+
+
+def test_stopped_retired_redis_container_honors_stamp_and_skips_restart(tmp_path):
+    """Claude #5: after a clean cutover stops redis (leaving the stopped
+    container in 'compose ps -a') and writes redis-retired-<project>.stamp,
+    a subsequent update with that stopped container present MUST skip starting
+    redis and skip running migrate_redis_to_postgres.py; if redis IS running or
+    the volume fingerprint changes, migration still runs."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_stopped_stamp"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_stopped\n")
+
+    compose_cfg = json.dumps(
+        {
+            "name": "unitares_stopped",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_stopped_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+
+    def _run_update(*, running_redis: bool, vol_created: str, finalize: bool, log: Path):
+        running_out = "postgres-age\\nredis\\n" if running_redis else "postgres-age\\n"
+        fin_line = "_finalize_legacy_redis_cutover" if finalize else ""
+        script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+_compose() {{
+    printf '%s\\n' "$*" >> "{log}"
+    case "$*" in
+        "config --format json") printf '%s\\n' '{_DEFAULT_MCP_ENV_CFG}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'postgres-age\\nredis\\n'; return 0 ;;
+        "--profile redis ps --status running --services") printf '{running_out}'; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_cfg}'; return 0 ;;
+        "--profile redis start redis") return 0 ;;
+        "--profile redis stop redis") return 0 ;;
+        *--delete-keys-file*) echo "Legacy Redis prune (applied): 1/1 key(s) removed"; return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_stopped_redis-data" ]; then
+        printf '[{{"Name":"unitares_stopped_redis-data","CreatedAt":"{vol_created}"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+_migrate_legacy_redis_state
+{fin_line}
+'''
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    # 1. First cutover migrates, prunes, stops redis, and writes redis-retired stamp.
+    log1 = tmp_path / "run1.log"
+    r1 = _run_update(running_redis=True, vol_created="2026-12-27T01:00:00Z", finalize=True, log=log1)
+    assert r1.returncode == 0, r1.stderr
+    assert (state_dir / "redis-retired-unitares_stopped.stamp").is_file()
+
+    # 2. Next update with STOPPED redis container & matching volume -> skips start & migration!
+    log2 = tmp_path / "run2.log"
+    r2 = _run_update(running_redis=False, vol_created="2026-12-27T01:00:00Z", finalize=False, log=log2)
+    assert r2.returncode == 0, r2.stderr
+    calls2 = log2.read_text(encoding="utf-8")
+    assert "--profile redis start redis" not in calls2
+    assert "migrate_redis_to_postgres.py" not in calls2
+
+    # 3. If the stopped container's volume was recreated (new CreatedAt) -> runs migration!
+    log3 = tmp_path / "run3.log"
+    r3 = _run_update(running_redis=False, vol_created="2026-12-28T11:00:00Z", finalize=True, log=log3)
+    assert r3.returncode == 0, r3.stderr
+    calls3 = log3.read_text(encoding="utf-8")
+    assert "--profile redis start redis" in calls3
+    assert "migrate_redis_to_postgres.py" in calls3
+
+    # 4. If redis IS running even with a matching stamp -> still runs migration!
+    log4 = tmp_path / "run4.log"
+    r4 = _run_update(running_redis=True, vol_created="2026-12-28T11:00:00Z", finalize=True, log=log4)
+    assert r4.returncode == 0, r4.stderr
+    calls4 = log4.read_text(encoding="utf-8")
+    assert "migrate_redis_to_postgres.py" in calls4

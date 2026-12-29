@@ -19,14 +19,16 @@ class _FakePGConn:
     """In-memory stand-in for asyncpg.Connection enforcing live-row preservation
     while reclaiming expired shadow rows (``expires_at <= now()``)."""
 
-    def __init__(self, *, has_provider_cooldowns: bool = True):
+    def __init__(self, *, has_provider_cooldowns: bool = True, has_core_sessions: bool = True):
         # Each entry stores {"expired": bool, ...}
         self.oauth: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
+        self.core_sessions: dict[str, dict] = {}
         self.pins: dict[str, dict] = {}
         self.anchors: dict[str, dict] = {}
         self.cooldowns: dict[str, dict] = {}
         self.has_provider_cooldowns = has_provider_cooldowns
+        self.has_core_sessions = has_core_sessions
         self.executed: list[tuple[str, tuple]] = []
 
     def _is_live(self, store: dict[str, dict], key: str) -> bool:
@@ -40,6 +42,13 @@ class _FakePGConn:
     async def fetchval(self, sql: str, *args):
         if "to_regclass('core.provider_cooldowns')" in sql:
             return "core.provider_cooldowns" if self.has_provider_cooldowns else None
+        if "to_regclass('core.sessions')" in sql:
+            return "core.sessions" if self.has_core_sessions else None
+        if "FROM core.sessions" in sql:
+            row = self.core_sessions.get(args[0])
+            if row and (row.get("expired") or row.get("inactive_stale")):
+                return 1
+            return None
         if "SELECT count(*)" in sql:
             keys = set(args[0])
             if "core.oauth_state" in sql:
@@ -109,7 +118,7 @@ class _FakePGConn:
                 "ttl_ms": args[10],
                 "agent_label": args[11],
                 "expired": False,
-                "permanent": False,
+                "permanent": args[10] is None,
             }
             return "INSERT 0 1"
         if "INSERT INTO core.onboard_pins" in sql:
@@ -169,7 +178,8 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     pg.oauth["client:dcr-expired"] = {"value": '{"stale":"pg"}', "ttl_ms": 0, "expired": True}
     await r.set("unitares:oauth:client:dcr-expired", '{"live":"redis"}', ex=3600)
 
-    # 2. Session bindings: TTL-bearing + expired shadow reclaim + permanent PG preserved + TTL-less orphan skipped
+    # 2. Session bindings: TTL-bearing + expired shadow reclaim + permanent PG preserved +
+    #    permanent TTL-less Redis key preserved (expires_at=NULL) + expired core.sessions orphan skipped
     await r.set(
         "session:agent-111111111111",
         json.dumps({
@@ -193,7 +203,9 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     )
     pg.sessions["agent-perm-pg"] = {"agent_uuid": u2, "expired": False, "permanent": True}
     await r.set("session:agent-perm-pg", json.dumps({"agent_id": u1}), ex=1200)
-    await r.set("session:orphan-no-ttl", json.dumps({"agent_id": u2}))  # PTTL=-1 orphan -> skipped!
+    await r.set("session:perm-no-ttl", json.dumps({"agent_id": u1, "label": "PermanentAgent"}))  # PTTL=-1, no expired core.sessions -> migrated as permanent!
+    pg.core_sessions["orphan-no-ttl"] = {"expired": True}
+    await r.set("session:orphan-no-ttl", json.dumps({"agent_id": u2}))  # PTTL=-1 with expired core.sessions row -> skipped!
     await r.set("session:bad-non-uuid", json.dumps({"agent_id": "not-a-uuid"}), ex=600)
     await r.set("session:bad-json", "{broken", ex=600)
 
@@ -293,9 +305,9 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     assert await r.exists("session:agent-111111111111") == 1
     assert dry.families["oauth_state"].migrated == 3  # dcr-1, dcr-nottl, dcr-expired
     assert dry.families["oauth_state"].skipped_existing == 1  # dcr-live
-    assert dry.families["session_bindings"].migrated == 2  # agent-1111..., agent-expired-shadow
+    assert dry.families["session_bindings"].migrated == 3  # agent-1111..., agent-expired-shadow, perm-no-ttl
     assert dry.families["session_bindings"].skipped_existing == 1  # agent-perm-pg
-    assert dry.families["session_bindings"].skipped_no_ttl == 1  # orphan-no-ttl
+    assert dry.families["session_bindings"].skipped_no_ttl == 1  # orphan-no-ttl (expired core.sessions)
     assert dry.families["session_bindings"].skipped_invalid == 2
     assert dry.families["onboard_pins"].migrated == 2
     assert dry.families["onboard_pins"].skipped_no_ttl == 1
@@ -308,7 +320,7 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
 
     # Apply without --delete-migrated: Redis keys stay intact, expired PG rows replaced.
     applied = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=False)
-    assert applied.total_migrated == 10
+    assert applied.total_migrated == 11
     assert applied.total_deleted_from_redis == 0
     assert pg.oauth["client:dcr-live"]["value"] == '{"newer":"pg"}'  # live PG preserved
     assert pg.oauth["client:dcr-expired"]["value"] == '{"live":"redis"}'  # expired PG reclaimed
@@ -316,7 +328,11 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     assert pg.sessions["agent-expired-shadow"]["agent_uuid"] == u1  # expired PG reclaimed
     assert pg.sessions["agent-111111111111"]["agent_label"] == "LazyMigrated"
     assert pg.sessions["agent-perm-pg"]["agent_uuid"] == u2  # permanent PG preserved
-    assert "orphan-no-ttl" not in pg.sessions  # TTL-less orphan NOT migrated
+    assert pg.sessions["perm-no-ttl"]["agent_uuid"] == u1  # permanent TTL-less Redis key preserved
+    assert pg.sessions["perm-no-ttl"]["ttl_ms"] is None
+    assert pg.sessions["perm-no-ttl"]["permanent"] is True
+    assert pg.sessions["perm-no-ttl"]["agent_label"] == "PermanentAgent"
+    assert "orphan-no-ttl" not in pg.sessions  # expired core.sessions orphan NOT migrated
     assert pg.pins["ua:expired-pin"]["client_session_id"] == "fresh-from-redis"
     assert "ua:orphan-nottl" not in pg.pins
     assert "ua:orphan-nottl" not in pg.anchors
@@ -331,7 +347,7 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     # Round-10 Codex #1 + Round-11 Codex #2: all 5 family SQL statements must
     # use clock_timestamp() (never transaction-fixed now()) so PTTL expiry does
     # not drift inside the migration transaction.
-    assert len(pg.executed) == 13
+    assert len(pg.executed) == 14
     seen_tables = set()
     for sql, _args in pg.executed:
         assert "clock_timestamp()" in sql, f"expected clock_timestamp() in SQL: {sql}"
@@ -394,7 +410,8 @@ async def test_delete_migrated_prevents_second_update_from_resurrecting_consumed
 
     await r.set("unitares:oauth:rt:refresh-1", '{"token":"live"}', ex=3600)
     await r.set("session:active-1", json.dumps({"agent_id": u1}), ex=1800)
-    await r.set("session:orphan-nottl", json.dumps({"agent_id": u1}))  # PTTL=-1 orphan
+    pg.core_sessions["orphan-nottl"] = {"expired": True}
+    await r.set("session:orphan-nottl", json.dumps({"agent_id": u1}))  # PTTL=-1 orphan (expired core.sessions)
 
     # First cutover with --delete-migrated: migrates live keys & deletes processed keys from Redis.
     first = await mig.migrate_redis_to_postgres(r, pg, delete_migrated=True)
@@ -431,7 +448,8 @@ async def test_two_phase_copy_then_prune_preserves_redis_until_phase2(tmp_path):
 
     await r.set("unitares:oauth:rt:refresh-2p", '{"token":"live"}', ex=3600)
     await r.set("session:active-2p", json.dumps({"agent_id": u1}), ex=1800)
-    await r.set("session:orphan-2p", json.dumps({"agent_id": u1}))  # PTTL=-1 orphan
+    pg.core_sessions["orphan-2p"] = {"expired": True}
+    await r.set("session:orphan-2p", json.dumps({"agent_id": u1}))  # PTTL=-1 expired orphan
     await r.set("session:invalid-2p", json.dumps({"agent_id": "non-uuid"}), ex=600)
     await r.set("unrelated:keep-me", "untouched", ex=600)
 
@@ -614,6 +632,7 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
     oauth_exp_key = f"client:mig-exp-{tag}"
     sk = f"mig-sess-{tag}"
     sk_exp = f"mig-sess-exp-{tag}"
+    perm_sk = f"mig-perm-{tag}"
     orphan_sk = f"mig-orphan-{tag}"
     fp = f"ua:mig-{tag}"
     fp_exp = f"ua:mig-exp-{tag}"
@@ -630,7 +649,8 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
         ex=600,
     )
     await r.set(f"session:{sk_exp}", json.dumps({"agent_id": u1, "display_agent_id": "Fresh"}), ex=600)
-    await r.set(f"session:{orphan_sk}", json.dumps({"agent_id": u2}))  # PTTL=-1 orphan
+    await r.set(f"session:{perm_sk}", json.dumps({"agent_id": u1, "label": "PermanentLive"}))  # PTTL=-1 permanent!
+    await r.set(f"session:{orphan_sk}", json.dumps({"agent_id": u2}))  # PTTL=-1 with expired core.sessions row!
     await r.set(f"recent_onboard:{fp}", json.dumps({"agent_uuid": u1, "client_session_id": sk}), ex=600)
     await r.set(f"recent_onboard:{fp_exp}", json.dumps({"agent_uuid": u1, "client_session_id": "reclaimed-pin"}), ex=600)
     await r.set(f"identity_anchor:{fp}", json.dumps({"agent_uuid": u1, "session_key": sk, "client_session_id": sk}), ex=3600)
@@ -672,13 +692,32 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
                 "VALUES ($1, 'old', 100.0, 'backoff', 1, 'expired-cd', 0.0, now() - INTERVAL '5 minutes')",
                 cd_exp_host,
             )
+            # Pre-seed an expired core.sessions row for orphan_sk so its PTTL=-1
+            # Redis key is treated as an expired orphan (matching _session_cleanup_pass),
+            # while perm_sk (no expired core.sessions row) is preserved with expires_at IS NULL.
+            await conn.execute(
+                "INSERT INTO core.agents (id, api_key) VALUES ($1, 'test-key') ON CONFLICT (id) DO NOTHING",
+                u2,
+            )
+            ident_id = await conn.fetchval(
+                "INSERT INTO core.identities (agent_id, api_key_hash) VALUES ($1, 'test-hash') "
+                "ON CONFLICT (agent_id) DO UPDATE SET api_key_hash = EXCLUDED.api_key_hash "
+                "RETURNING identity_id",
+                u2,
+            )
+            await conn.execute(
+                "INSERT INTO core.sessions (session_id, identity_id, expires_at) "
+                "VALUES ($1, $2, now() - INTERVAL '5 minutes')",
+                orphan_sk, ident_id,
+            )
 
             first = await mig.migrate_redis_to_postgres(r, conn, dry_run=False, delete_migrated=True)
-            assert first.total_migrated == 9
-            assert first.families["session_bindings"].skipped_no_ttl == 1
+            assert first.total_migrated == 10
+            assert first.families["session_bindings"].migrated == 3  # sk, sk_exp, perm_sk
+            assert first.families["session_bindings"].skipped_no_ttl == 1  # orphan_sk
             assert first.families["provider_cooldowns"].migrated == 2
             assert first.families["provider_cooldowns"].skipped_no_ttl == 1
-            assert first.total_deleted_from_redis == 11  # 9 migrated + 2 orphans pruned
+            assert first.total_deleted_from_redis == 12  # 10 migrated + 2 orphans pruned
 
             # Verify live rows AND reclaimed expired shadow rows landed in PG.
             oauth_row = await conn.fetchrow(
@@ -708,7 +747,17 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
             assert migrated_sb["agent_uuid"] == u1
             assert migrated_sb["agent_label"] == "LazyLiveMigrated"
 
-            # Orphan TTL-less session was NOT inserted into PG and WAS deleted from Redis.
+            # Permanent TTL-less session (no expired core.sessions row) landed with expires_at IS NULL!
+            perm_sb = await conn.fetchrow(
+                "SELECT agent_uuid, agent_label, expires_at FROM core.session_bindings WHERE session_key = $1",
+                perm_sk,
+            )
+            assert perm_sb["agent_uuid"] == u1
+            assert perm_sb["agent_label"] == "PermanentLive"
+            assert perm_sb["expires_at"] is None
+            assert await r.exists(f"session:{perm_sk}") == 0
+
+            # Orphan TTL-less session with expired core.sessions row was NOT inserted into PG and WAS deleted from Redis.
             assert await conn.fetchval(
                 "SELECT count(*) FROM core.session_bindings WHERE session_key = $1", orphan_sk
             ) == 0
@@ -758,16 +807,19 @@ async def test_live_pg_migration_roundtrip_expired_reclaim_and_delete_migrated()
 
             # Live-PG rollback revert: removes ONLY first.written_pg_keys cleanly.
             rev = await mig.revert_pg_keys(conn, first.written_pg_keys, dry_run=False)
-            assert rev["total_reverted"] == 9
+            assert rev["total_reverted"] == 10
             assert await conn.fetchval("SELECT count(*) FROM core.oauth_state WHERE key = $1", oauth_key) == 0
             assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", sk) == 0
+            assert await conn.fetchval("SELECT count(*) FROM core.session_bindings WHERE session_key = $1", perm_sk) == 0
             assert await conn.fetchval("SELECT count(*) FROM core.onboard_pins WHERE fingerprint = $1", fp) == 0
             assert await conn.fetchval("SELECT count(*) FROM core.identity_anchors WHERE fingerprint = $1", fp) == 0
             assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cd_host) == 0
             assert await conn.fetchval("SELECT count(*) FROM core.provider_cooldowns WHERE host_id = $1", cd_exp_host) == 0
         finally:
             await conn.execute("DELETE FROM core.oauth_state WHERE key = ANY($1::text[])", [oauth_key, oauth_exp_key])
-            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])", [sk, sk_exp, orphan_sk])
+            await conn.execute("DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])", [sk, sk_exp, perm_sk, orphan_sk])
+            await conn.execute("DELETE FROM core.sessions WHERE session_id = $1", orphan_sk)
+            await conn.execute("DELETE FROM core.agents WHERE id = $1", u2)
             await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = ANY($1::text[])", [fp, fp_exp])
             await conn.execute("DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp)
             await conn.execute("DELETE FROM core.provider_cooldowns WHERE host_id = ANY($1::text[])", [cd_host, cd_exp_host, cd_orphan_host])

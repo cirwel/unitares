@@ -241,8 +241,12 @@ tool runs:
      quiesces writers and runs a two-phase migration
      (`scripts/migration/migrate_redis_to_postgres.py`) against any pre-existing
      `redis` container — copying live keys into PostgreSQL before cutover so
-     rollback leaves Redis intact, then pruning migrated keys and stopping
-     Redis once the upgraded stack is healthy. Operators upgrading manually
+     pre-start and image-build failures revert those PostgreSQL copies and roll
+     back cleanly leaving Redis intact (while post-start failures after the
+     upgraded server launches fence automatic rollback to avoid resurrecting
+     consumed OAuth tokens and require forward recovery), then pruning migrated
+     keys and stopping Redis once the upgraded stack is healthy. Operators
+     upgrading manually
      (`git pull && docker compose up -d`) must **stop `governance-mcp` first**
      (while keeping PostgreSQL and Redis up, so OAuth refresh rotations cannot
      race the scan), apply migrations, run

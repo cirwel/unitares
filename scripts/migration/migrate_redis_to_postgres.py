@@ -9,7 +9,7 @@ are never overwritten, while expired PostgreSQL shadow rows
 (`expires_at <= clock_timestamp()`) are reclaimed by live Redis records:
 
 - ``unitares:oauth:*``         -> ``core.oauth_state``
-- ``session:*``                -> ``core.session_bindings`` (TTL-less orphans skipped)
+- ``session:*``                -> ``core.session_bindings`` (TTL-less keys preserved as permanent ``expires_at=NULL`` unless their ``core.sessions`` row is expired)
 - ``recent_onboard:*``         -> ``core.onboard_pins`` (TTL-less orphans skipped)
 - ``identity_anchor:*``        -> ``core.identity_anchors`` (TTL-less orphans skipped)
 - ``unitares:host_cooldown:*`` -> ``core.provider_cooldowns`` (TTL-less orphans skipped)
@@ -457,6 +457,7 @@ async def _migrate_session_bindings(
     delete_migrated: bool,
     scan_count: int,
 ) -> None:
+    has_sessions_table = bool(await pg_conn.fetchval("SELECT to_regclass('core.sessions')"))
     for full_key in await _scan_keys(redis_client, f"{SESSION_PREFIX}*", scan_count=scan_count):
         stats.scanned += 1
         session_key = full_key[len(SESSION_PREFIX):]
@@ -468,18 +469,30 @@ async def _migrate_session_bindings(
             stats.skipped_expired += 1
             continue
         if pttl == -1:
-            # Matches background_maintenance_tasks._session_cleanup_pass:
-            # TTL-less session:* keys in Redis are orphans, never permanent bindings.
-            stats.skipped_no_ttl += 1
-            await _record_and_maybe_delete_redis_key(
-                redis_client,
-                full_key,
-                stats,
-                processed_keys,
-                dry_run=dry_run,
-                delete_migrated=delete_migrated,
-            )
-            continue
+            # Matches background_maintenance_tasks._session_cleanup_pass and
+            # 051_session_mirror_tables.sql (expires_at NULL = permanent):
+            # skip a TTL-less session:* key as an expired orphan ONLY when its
+            # core.sessions row exists and is expired; otherwise preserve it as
+            # a permanent binding (expires_at = NULL).
+            if has_sessions_table:
+                expired_session = await pg_conn.fetchval(
+                    "SELECT 1 FROM core.sessions "
+                    "WHERE session_id = $1 "
+                    "AND (expires_at <= clock_timestamp() "
+                    "OR (is_active = FALSE AND last_active < clock_timestamp() - INTERVAL '1 hour'))",
+                    session_key,
+                )
+                if expired_session:
+                    stats.skipped_no_ttl += 1
+                    await _record_and_maybe_delete_redis_key(
+                        redis_client,
+                        full_key,
+                        stats,
+                        processed_keys,
+                        dry_run=dry_run,
+                        delete_migrated=delete_migrated,
+                    )
+                    continue
         try:
             data = json.loads(val)
         except (json.JSONDecodeError, TypeError):
@@ -514,6 +527,7 @@ async def _migrate_session_bindings(
         trajectory_required = bool(data.get("trajectory_required", False))
         bind_count = _parse_bind_count(data.get("bind_count", 1))
         bound_at = _parse_bound_at(data.get("bound_at"))
+        ttl_ms: int | None = None if pttl == -1 else pttl
 
         tag = await pg_conn.execute(
             "INSERT INTO core.session_bindings "
@@ -521,7 +535,8 @@ async def _migrate_session_bindings(
             "api_key_hash, spawn_reason, bind_ip_ua, trajectory_required, "
             "bind_count, bound_at, expires_at, agent_label) "
             "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, clock_timestamp()), "
-            "clock_timestamp() + ($11 * INTERVAL '1 millisecond'), $12) "
+            "CASE WHEN $11::bigint IS NULL THEN NULL "
+            "ELSE clock_timestamp() + ($11::bigint * INTERVAL '1 millisecond') END, $12) "
             "ON CONFLICT (session_key) DO UPDATE SET "
             "agent_uuid = EXCLUDED.agent_uuid, "
             "public_agent_id = EXCLUDED.public_agent_id, "
@@ -546,7 +561,7 @@ async def _migrate_session_bindings(
             trajectory_required,
             bind_count,
             bound_at,
-            pttl,
+            ttl_ms,
             agent_label,
         )
         if tag == "INSERT 0 1":

@@ -104,36 +104,33 @@ Reads a JSON summary. What the fields mean:
 
 Why birth-cohort and not a full snapshot: comparing all keys conflates real dropped writes with expiry-race noise (independent Redis/PG TTL clocks) and never converges to 1.0. The cohort window excludes the mid-flight and freshly-reaped tails. Run it a few times across the soak; look for a stable high ratio, not one reading.
 
-## Phase 1B keep/drop resolution (2026-12-27 convergence)
+## Phase 1B keep/drop resolution (2026-12-29 operator decision)
 
 **What was measured vs. what changed:** The shadow soak in Steps 2–4 and a
 standalone Phase 1B pins-only design review were **not** run to completion.
-Instead, following the operator's 2026-12-27 request to converge the reference
-deployment onto plain PostgreSQL with Redis optional opt-in (KG
-`2026-12-28T07:39:22.587940+00:00`: *"whats the solution, either i give or they
-give and sounds like i should give because how can i propogate something i dont
-use or not know how sgnostic users come across unitares?"* → *"so redis is
-necessary? and age is redundant and wont be needed? as AX and google, you
-should know how it ought to work best"* → *"proceed all"*), this change retains
-`core.session_bindings` as the durable PostgreSQL session-binding store
-alongside `core.onboard_pins`, `core.identity_anchors`, `core.oauth_state`, and
-`core.provider_cooldowns`, so Redis can be optional without losing non-keyed
-session continuity or binding-time fingerprint checks (`#802`).
+Under the operator's explicit decision (KG `2026-12-28T07:39:22.587940+00:00`,
+updated `2026-12-29T00:13:07Z`, `operator-decision`: *"(Recommended) Make Redis
+optional opt-in by default and flip UNITARES_SESSION_MIRROR_SHADOW/APPLY
+default-ON without a 24h soak, keeping Redis modules and --profile redis
+available for multi-process opt-in (approve PR #3760)"*), durable runtime state
+moves to PostgreSQL (`core.session_bindings`, `core.onboard_pins`,
+`core.identity_anchors`, `core.oauth_state`, and `core.provider_cooldowns`)
+while retaining the Redis multi-process modules (`redis_client.py`,
+`metadata_cache.py`, `distributed_lock.py`, `rate_limiter.py`) and Compose
+`--profile redis` rather than deleting Redis, so Redis defaults to optional
+opt-in without losing non-keyed session continuity or binding-time fingerprint
+checks (`#802`).
 
-**Authority and revisit trigger:** Per repository governance (`AGENTS.md`),
-terse delegated go-aheads (*"proceed all"*) carry `agent-advisory` authority
-with explicit revisit triggers, and superseding the 2026-06-28 permanent-Redis
-topology posture remains subject to operator sign-off on the convergence PR.
 **Revisit trigger:** re-evaluate default-on Redis if multi-process shared-cache
 or cross-worker rate-limit/lock scaling becomes the default deployment shape.
 
 ## Step 5 — the read flip (completed)
 
-`UNITARES_SESSION_MIRROR_SHADOW` and `UNITARES_SESSION_MIRROR_APPLY` now default
+`UNITARES_SESSION_MIRROR_SHADOW` and `UNITARES_SESSION_MIRROR_APPLY` default
 to ON (`"1"` when unset). Session resolution, onboard pins, identity anchors,
 OAuth state, and provider cooldowns are PostgreSQL-primary; Redis is an optional
-opt-in cache (`REDIS_URL` / `REDIS_ENABLED=1`) with transitional read-through on
-clean PostgreSQL miss during rolling upgrades.
+opt-in cache (`REDIS_URL` / `REDIS_SENTINEL_HOSTS` / `REDIS_ENABLED=1`) with
+transitional read-through on clean PostgreSQL miss during rolling upgrades.
 
 ## Rollback
 

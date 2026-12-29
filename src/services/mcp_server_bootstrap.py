@@ -218,7 +218,10 @@ async def _initialize_database() -> Any:
 async def _report_identity_continuity() -> None:
     continuity_status = await probe_identity_continuity_status()
     continuity_message = format_identity_continuity_startup_message(continuity_status)
-    if continuity_status.get("mode") == "redis":
+    if (
+        continuity_status.get("mode") in ("postgres", "redis")
+        and continuity_status.get("status") == "healthy"
+    ):
         logger.info(continuity_message)
     else:
         logger.warning(continuity_message)

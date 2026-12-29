@@ -1540,16 +1540,35 @@ _legacy_redis_retired_stamp_file() {
 
 _mark_legacy_redis_cutover_started() {
     # Point-of-no-return fence: called immediately BEFORE 'docker compose up'
-    # starts the upgraded stack. Once the new governance-mcp container can
-    # launch with Redis disabled, it may accept OAuth revocations/rotations or
-    # session writes in PostgreSQL before '--wait' finishes or fails. From here
-    # on, automatic rollback to the old Redis-backed release (or reverting PG
-    # writes) is forbidden because untouched Redis would resurrect revoked
-    # tokens. Recovery is strictly forward-only using the durable pending-prune
-    # journal on disk.
+    # starts the upgraded stack (AFTER 'docker compose build' has already
+    # succeeded). Once the new governance-mcp container can launch with Redis
+    # disabled, it may accept OAuth revocations/rotations or session writes in
+    # PostgreSQL before '--wait' finishes or fails. From here on, automatic
+    # rollback to the old Redis-backed release (or reverting PG writes) is
+    # forbidden because untouched Redis would resurrect revoked tokens.
+    # Recovery is strictly forward-only using the durable pending-prune journal
+    # on disk.
     if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" = "1" ] && [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
         LEGACY_REDIS_ROLLBACK_BLOCKED=1
     fi
+}
+
+_build_and_start_updated_stack() {
+    # When Phase-1 legacy Redis migration staged rows into PostgreSQL, run
+    # 'compose build' BEFORE tripping _mark_legacy_redis_cutover_started so
+    # image-build failures (before any upgraded container launches) can cleanly
+    # revert Phase-1 PG copies and roll back to the prior Redis-backed release.
+    # Only after the build succeeds do we trip the point-of-no-return fence and
+    # launch containers with '--no-build --wait'.
+    if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" = "1" ] && [ -n "${LEGACY_REDIS_KEYS_FILE:-}" ]; then
+        if ! _compose build; then
+            return 1
+        fi
+        _mark_legacy_redis_cutover_started
+        _compose up -d --no-build --wait
+        return $?
+    fi
+    _compose up -d --build --wait
 }
 
 _refuse_legacy_redis_rollback() {
@@ -1962,11 +1981,17 @@ _migrate_legacy_redis_state() {
     #      WITHOUT deleting from Redis yet.
     #   2. Persist the durable cutover journal (mode 0600) IMMEDIATELY before
     #      returning so even a crash mid-'compose up' cannot lose the prune list.
-    #   3. If 'compose up' fails, _revert_legacy_redis_migration deletes ONLY
-    #      written_pg_keys from PG and removes the journal while leaving Redis
-    #      100% intact. After 'compose up' succeeds, _finalize_legacy_redis_cutover
-    #      prunes ONLY processed_redis_keys from Redis, removes the journal on
-    #      success (keeping it on failure), and stops redis.
+    #   3. Before launching upgraded containers, 'compose build' runs first:
+    #      if build fails (pre-start), _revert_legacy_redis_migration deletes
+    #      ONLY written_pg_keys from PG and removes the journal so code
+    #      rollback leaves Redis 100% intact. Once build succeeds and
+    #      'compose up -d --no-build --wait' is about to launch writers,
+    #      _mark_legacy_redis_cutover_started fences automatic rollback
+    #      (forward recovery only, preserving any post-start OAuth revocations
+    #      or rotations). After the stack is healthy,
+    #      _finalize_legacy_redis_cutover prunes ONLY processed_redis_keys
+    #      from Redis, removes the journal on success (keeping it on failure),
+    #      and stops redis.
     local root script pending_file state_dir ps_services running_services raw_out err_file tmp_journal parse_out summary key_count written_count rc=0 parse_rc=0
     _cleanup_legacy_redis_cutover_state
     LEGACY_REDIS_PG_COMMITTED=0
@@ -2022,6 +2047,24 @@ _migrate_legacy_redis_state() {
         return 1
     fi
 
+    if ! running_services=$(_compose --profile redis ps --status running --services 2>/dev/null); then
+        echo "error: could not query running Docker Compose services before legacy Redis migration." >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$running_services" | grep -qx "redis"; then
+        local stopped_stamp_file stopped_stamped_fp stopped_storage_fp
+        stopped_stamp_file="$(_legacy_redis_retired_stamp_file)"
+        if [ -f "$stopped_stamp_file" ]; then
+            stopped_stamped_fp="$(cat "$stopped_stamp_file" 2>/dev/null || true)"
+            if [ -n "$stopped_stamped_fp" ] \
+                && stopped_storage_fp=$(_redis_storage_fingerprint 2>/dev/null) \
+                && [ -n "$stopped_storage_fp" ] \
+                && [ "$stopped_stamped_fp" = "$stopped_storage_fp" ]; then
+                return 0
+            fi
+        fi
+    fi
+
     # Pre-create and verify the durable state directory + staging files BEFORE
     # running migrate_redis_to_postgres.py so an unwritable/full UNITARES_STATE_DIR
     # fails before PostgreSQL is touched (keeping rollback 100% safe).
@@ -2047,11 +2090,6 @@ _migrate_legacy_redis_state() {
     chmod 600 "$raw_out" "$err_file" "$tmp_journal" 2>/dev/null || :
 
     echo "… Migrating legacy Redis state into PostgreSQL"
-    if ! running_services=$(_compose --profile redis ps --status running --services 2>/dev/null); then
-        rm -f "$raw_out" "$err_file" "$tmp_journal"
-        echo "error: could not query running Docker Compose services before legacy Redis migration." >&2
-        return 1
-    fi
     if ! printf '%s\n' "$running_services" | grep -qx "redis"; then
         if ! _compose --profile redis start redis >/dev/null 2>&1; then
             rm -f "$raw_out" "$err_file" "$tmp_journal"
@@ -2167,10 +2205,10 @@ PY
 
 _finalize_legacy_redis_cutover() {
     # Two-phase cutover (Phase 2 — durable prune + stop): called ONLY after
-    # 'docker compose up -d --build --wait' succeeds (past every rollback
-    # point). The durable pending-prune file is already persisted on disk from
-    # Phase 1; prune ONLY those keys from Redis, removing the file only on
-    # success (retaining it on failure for the next update), then stop redis.
+    # _build_and_start_updated_stack succeeds (past every rollback point). The
+    # durable pending-prune file is already persisted on disk from Phase 1;
+    # prune ONLY those keys from Redis, removing the file only on success
+    # (retaining it on failure for the next update), then stop redis.
     if [ "${LEGACY_REDIS_PENDING_CUTOVER:-0}" != "1" ]; then
         _cleanup_legacy_redis_cutover_state
         return 0
@@ -2314,8 +2352,7 @@ cmd_update() {
                 return 1
             fi
             echo "… Rebuilding and starting the stack"
-            _mark_legacy_redis_cutover_started
-            if ! _compose up -d --build --wait; then
+            if ! _build_and_start_updated_stack; then
                 if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
                     echo "error: the stack did not come up on $target after legacy Redis cutover started." >&2
                     _refuse_legacy_redis_rollback "$target"
@@ -2348,8 +2385,7 @@ cmd_update() {
             return 1
         fi
         echo "… Rebuilding and starting the stack"
-        _mark_legacy_redis_cutover_started
-        if ! _compose up -d --build --wait; then
+        if ! _build_and_start_updated_stack; then
             if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
                 echo "error: the stack did not come up on $target after legacy Redis cutover started." >&2
                 _refuse_legacy_redis_rollback "$target"
@@ -2430,8 +2466,7 @@ cmd_update() {
     fi
 
     echo "… Rebuilding and starting the stack"
-    _mark_legacy_redis_cutover_started
-    if ! _compose up -d --build --wait; then
+    if ! _build_and_start_updated_stack; then
         if [ "${LEGACY_REDIS_ROLLBACK_BLOCKED:-0}" = "1" ]; then
             echo "error: the stack did not come up on $target after legacy Redis cutover started." >&2
             _refuse_legacy_redis_rollback "$target"

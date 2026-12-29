@@ -183,3 +183,36 @@ async def test_probe_identity_continuity_bounds_stalled_redis_ping_with_timeout(
     assert status["configured_but_unavailable"] is True
     assert "unreachable" in status["warning"].lower()
     assert "configured but unavailable" in status["capabilities"]["metadata_cache"].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_payload", "expect_info"),
+    [
+        ({"mode": "postgres", "status": "healthy", "redis_present": False, "session_binding_source_of_truth": "postgres"}, True),
+        ({"mode": "postgres", "status": "healthy", "redis_present": True, "session_binding_source_of_truth": "postgres"}, True),
+        ({"mode": "redis", "status": "healthy", "redis_present": True, "session_binding_source_of_truth": "redis"}, True),
+        ({"mode": "postgres", "status": "warning", "redis_present": False, "configured_but_unavailable": True, "session_binding_source_of_truth": "postgres"}, False),
+        ({"mode": "degraded-postgres", "status": "warning", "redis_present": False, "session_binding_source_of_truth": "in-memory"}, False),
+        ({"mode": "degraded-local", "status": "healthy", "redis_present": False, "session_binding_source_of_truth": "in-memory"}, False),
+    ],
+)
+async def test_report_identity_continuity_logs_healthy_postgres_and_redis_at_info(
+    status_payload, expect_info
+):
+    """Claude #3: healthy postgres/redis startup continuity logs at INFO;
+    degraded modes or warning status (e.g. configured_but_unavailable) log at WARNING."""
+    from unittest.mock import AsyncMock
+    import src.services.mcp_server_bootstrap as bootstrap
+
+    with patch.object(bootstrap, "probe_identity_continuity_status", AsyncMock(return_value=status_payload)), \
+         patch.object(bootstrap.logger, "info") as mock_info, \
+         patch.object(bootstrap.logger, "warning") as mock_warn:
+        await bootstrap._report_identity_continuity()
+
+    if expect_info:
+        mock_info.assert_called_once()
+        mock_warn.assert_not_called()
+    else:
+        mock_warn.assert_called_once()
+        mock_info.assert_not_called()
