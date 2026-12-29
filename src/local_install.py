@@ -926,6 +926,7 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
         if docs is None:
             return None
         by_name: dict[str, bool] = {}
+        v1_flags: dict[str, bool] = {}
 
         for doc in docs:
             if not isinstance(doc, dict):
@@ -941,20 +942,21 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
                         by_name[str(name)] = (
                             cfg.get("disabled") is not True and cfg.get("enabled") is not False
                         )
-            # v1 fallback shape: `mcp.<name>` directly under `mcp`. Require a
-            # server-shaped key on first definition, while allowing later docs
-            # to toggle `enabled`/`disabled` on an already-defined server.
+            # v1 fallback shape: `mcp.<name>` directly under `mcp`. Track flag-only
+            # entries across docs so deep-merge works in either order, while still
+            # requiring a server-shaped key before reporting a server as present.
             for name, cfg in mcp.items():
                 key = str(name)
-                if name != "servers" and isinstance(cfg, dict) and (
-                    key in by_name or any(k in cfg for k in ("type", "command", "url"))
-                ):
-                    if "disabled" in cfg or "enabled" in cfg:
-                        by_name[key] = (
-                            cfg.get("disabled") is not True and cfg.get("enabled") is not False
-                        )
-                    else:
-                        by_name.setdefault(key, True)
+                if name == "servers" or not isinstance(cfg, dict):
+                    continue
+                has_flag = "disabled" in cfg or "enabled" in cfg
+                is_server = any(k in cfg for k in ("type", "command", "url"))
+                if has_flag:
+                    v1_flags[key] = cfg.get("disabled") is not True and cfg.get("enabled") is not False
+                    if key in by_name or is_server:
+                        by_name[key] = v1_flags[key]
+                elif is_server:
+                    by_name[key] = v1_flags.get(key, by_name.get(key, True))
         return [(name, on, False) for name, on in by_name.items()]
     if tool.program == "claude":
         # Claude Code: one "name: command - status" line per server.
@@ -1214,10 +1216,15 @@ def _welcome(
                     if failure is None and tool.program == "opencode":
                         # Guard against older interactive OpenCode releases that
                         # cancel on closed stdin with exit 0 without writing config.
-                        if _listing(path, tool, home).state != "connected":
-                            failure = "entry did not appear in opencode config"
+                        recheck = _listing(path, tool, home)
+                        if recheck.state is None:
+                            failure = "could not verify opencode config after add"
+                        elif recheck.state != "connected":
+                            failure = "entry did not appear in opencode config; add unitares in opencode.json"
                     if failure is None:
                         print(f"  {tool.name}: set up. Its next new session can use UNITARES.")
+                    elif tool.program == "opencode" and failure.startswith("entry did not appear"):
+                        print(f"  {tool.name}: not set up ({failure}).")
                     else:
                         print(f"  {tool.name}: not set up ({failure}). By hand: {_shown(command, tool)}")
                 offered = []

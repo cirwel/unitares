@@ -1449,12 +1449,10 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
     assert not _added(calls_v2_override)
     assert "OpenCode  set up\n" in capsys.readouterr().out
 
-    # v1 fallback: flag-only override in a later doc disables an earlier entry,
-    # and a non-server metadata dict under an `_ours` name is ignored.
-    v1_dir = tmp_path / "v1"
-    v1_dir.mkdir()
-    calls2 = _fake_tools(v1_dir, monkeypatch, {
-        "opencode": json.dumps([
+    # v1 fallback: deep-merge preserves enabled=false across docs in either order
+    # (flag after definition, or flag before definition, or definition without flag).
+    for sub, docs in (
+        ("v1_flag_after", [
             {"type": "document", "path": "/global/opencode.json", "info": {
                 "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
             }},
@@ -1462,13 +1460,32 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
                 "mcp": {"unitares": {"enabled": False}},
             }},
         ]),
-    })
-    _never_asked(monkeypatch)
-    local_install._welcome(_home(v1_dir), 8767)
-    assert not _added(calls2)
-    out2 = capsys.readouterr().out
-    assert "OpenCode  set up, but turned off in its settings" in out2
-    assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out2
+        ("v1_flag_before", [
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"enabled": False}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+            }},
+        ]),
+        ("v1_redefined_without_flag", [
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "enabled": False}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+            }},
+        ]),
+    ):
+        v1_dir = tmp_path / sub
+        v1_dir.mkdir()
+        calls2 = _fake_tools(v1_dir, monkeypatch, {"opencode": json.dumps(docs)})
+        _never_asked(monkeypatch)
+        local_install._welcome(_home(v1_dir), 8767)
+        assert not _added(calls2)
+        out2 = capsys.readouterr().out
+        assert "OpenCode  set up, but turned off in its settings" in out2
+        assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out2
 
     # Non-server dict under `unitares` (no type/command/url) is ignored -> not set up.
     meta_dir = tmp_path / "meta"
@@ -1484,7 +1501,8 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
     local_install._welcome(_home(meta_dir), 8767)
     assert "OpenCode  not set up" in capsys.readouterr().out
 
-    # Interactive/no-op opencode `add` that exits 0 without writing config is caught.
+    # Interactive/no-op opencode `add` that exits 0 without writing config is caught
+    # without repeating the failing command.
     noop_dir = tmp_path / "noop"
     noop_dir.mkdir()
     noop_calls = _fake_tools(noop_dir, monkeypatch, {"opencode": json.dumps([])})
@@ -1495,7 +1513,9 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
     (noop_dir / "bin" / "opencode").chmod(0o755)
     _answers(monkeypatch, True)
     local_install._welcome(_home(noop_dir), 8767)
-    assert "OpenCode: not set up (entry did not appear in opencode config)." in capsys.readouterr().out
+    noop_out = capsys.readouterr().out
+    assert "OpenCode: not set up (entry did not appear in opencode config; add unitares in opencode.json)." in noop_out
+    assert "By hand:" not in noop_out
 
 
 def test_connect_subcommand_offers_newly_installed_agent_after_welcome(tmp_path, monkeypatch, capsys):
