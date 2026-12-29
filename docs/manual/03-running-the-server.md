@@ -23,7 +23,7 @@ A full UNITARES deployment is several bound services. All bind loopback by defau
 | Governance MCP | `8767` | `/mcp/` (Streamable HTTP), `/v1/tools/call` (REST), `/dashboard`, `/health` | Primary agent surface — check-ins, queries, verdicts |
 | Gateway MCP | `8768` | `/mcp/` | Reduced surface for weak external clients (optional; not started by Compose) |
 | Lease plane | `8788` | `/v1/lease/*`, `/v1/effects`, `/v1/dialectic/*`, `/v1/msg/*` (bearer-auth, fail-closed); open `GET /health` | Elixir/OTP coordination for single-writer surfaces and governed effects |
-| PostgreSQL + AGE | `5432` | `postgresql://…/governance` | Canonical durable store — source of truth for governance data (live sessions/identity bindings are the exception: de-facto Redis-primary today, see `docs/proposals/archive/redis-retirement-v0.md`) |
+| PostgreSQL | `5432` | `postgresql://…/governance` | Canonical durable store — source of truth for governance data (live sessions/identity bindings are the exception: de-facto Redis-primary today, see `docs/proposals/archive/redis-retirement-v0.md`) |
 | Redis | `6379` | `redis://…/0` | Session/identity store — degrades to local-only without it, but de-facto primary for most live sessions (not optional) |
 
 Full port map: [`../operations/DEFINITIVE_PORTS.md`](../operations/DEFINITIVE_PORTS.md).
@@ -146,7 +146,7 @@ expansion are opt-in.
 | `UNITARES_EMBEDDING_MODEL` | Picks the `sentence-transformers` embedding model when `UNITARES_EMBEDDING_RUNTIME` is unset (for example `bge-m3`). Unset means `minilm` (all-MiniLM-L6-v2); it does not turn semantic search off. |
 | `UNITARES_ENABLE_HYBRID` | `1` fuses semantic and full-text results with reciprocal rank fusion. Off by default; needs semantic search. |
 | `UNITARES_ENABLE_RERANKER` | `1` re-scores the top candidates with a cross-encoder (`UNITARES_RERANKER_MODEL`). Off by default; needs `sentence-transformers`. |
-| `UNITARES_ENABLE_RELATED_EXPANSION` | Off by default; leave it off. When on, it adds the findings each top result lists in its stored `related_to` column (its tag-overlap links), not the AGE edges, and it lets a finding's retrievability grow with its own link count. The docstring of `related_expansion_enabled` in `src/retrieval.py` explains the feedback loop. The old name, `UNITARES_ENABLE_GRAPH_EXPANSION`, is still read, with a deprecation warning, when this one is unset. |
+| `UNITARES_ENABLE_RELATED_EXPANSION` | Off by default; leave it off. When on, it adds the findings each top result lists in its stored `related_to` column (its tag-overlap links), and it lets a finding's retrievability grow with its own link count. The docstring of `related_expansion_enabled` in `src/retrieval.py` explains the feedback loop. The old name, `UNITARES_ENABLE_GRAPH_EXPANSION`, is still read, with a deprecation warning, when this one is unset. |
 
 The graph records who wrote what and what replaced it. It is not an entity or
 fact graph, and search does not traverse its edges.
@@ -314,10 +314,10 @@ an agent using the governance plugin against it sets
 no lease plane, and needs none of the dev-fleet hooks; the plugin needs no
 code change.
 
-Not yet available: the same choice under Homebrew (the formula depends on Redis
-and the lease plane, and its service script starts all four services), and a
-setup without the AGE extension (the stock database init and the server's
-required extensions both expect it).
+Not yet available: the same single-process, PostgreSQL-only choice under
+Homebrew (the formula depends on Redis and the lease plane, and its service
+script starts all four services). Plain PostgreSQL without Apache AGE is the
+standard database setup across Compose, Homebrew, and source installs.
 
 ## 3.9 Model settings
 
