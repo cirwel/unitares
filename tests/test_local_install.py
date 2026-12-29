@@ -1832,7 +1832,10 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     remote_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
     agy_remote = remote_report["clients"][0]
     assert agy_remote["enforcement"] == "none"
-    assert any("https://other.example:9443" in i and "https://expected.example:443" in i for i in agy_remote["issues"])
+    assert (
+        "Antigravity: entry 'unitares' targets https://other.example:9443, "
+        "but UNITARES_SERVER_URL points to https://expected.example:443"
+    ) in agy_remote["issues"]
 
     # Remote-only deployment: doctor queries UNITARES_SERVER_URL instead of reporting
     # stopped, skips the local stdio probe, and validates MCP Bearer auth headers
