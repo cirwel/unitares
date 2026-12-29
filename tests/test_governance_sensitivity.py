@@ -143,6 +143,110 @@ def test_check_rejects_alias_passthroughs_annotation_only_and_local_shadows(tmp_
         assert res_real.returncode == 0, res_real.stderr
 
 
+def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_flow(tmp_path: Path) -> None:
+    """Rejects imports carried across mid-try raises, multi-iteration loops, with-suppress, match, walrus, and globals."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "owner.py").write_text("FLOOR = 0.65\n", encoding="utf-8")
+    (src_dir / "control_flow_shim.py").write_text(
+        "import contextlib\n"
+        "\n"
+        "# 1. Exception raised after import inside try propagates taint into handler.\n"
+        "try:\n"
+        "    from src.owner import FLOOR as TRY_IMPORTED\n"
+        "    raise ValueError()\n"
+        "except ValueError:\n"
+        "    TRY_HANDLER_ALIAS = TRY_IMPORTED\n"
+        "\n"
+        "# 2. Multi-iteration loop carries import taint from iteration 1 into iteration 2.\n"
+        "LOOP_SRC = 1\n"
+        "LOOP_CARRIED = 1\n"
+        "for _i in range(2):\n"
+        "    LOOP_CARRIED = LOOP_SRC\n"
+        "    from src.owner import FLOOR as LOOP_SRC\n"
+        "\n"
+        "# 3. continue/break skip a trailing local reset.\n"
+        "CONT_SRC = 1\n"
+        "CONT_CARRIED = 1\n"
+        "for _j in range(2):\n"
+        "    CONT_CARRIED = CONT_SRC\n"
+        "    from src.owner import FLOOR as CONT_SRC\n"
+        "    if _j == 0:\n"
+        "        continue\n"
+        "    CONT_SRC = 1\n"
+        "\n"
+        "for _k in range(2):\n"
+        "    from src.owner import FLOOR as BREAK_ALIAS\n"
+        "    if _k == 0:\n"
+        "        break\n"
+        "    BREAK_ALIAS = 1\n"
+        "\n"
+        "# 4. contextlib.suppress may catch mid-with raise before trailing local overwrite.\n"
+        "with contextlib.suppress(RuntimeError):\n"
+        "    from src.owner import FLOOR as SUPPRESSED_ALIAS\n"
+        "    raise RuntimeError()\n"
+        "    SUPPRESSED_ALIAS = 1\n"
+        "\n"
+        "# 5. match pattern binding, starred RHS unpacking, walrus, and global function taint.\n"
+        "from src.owner import FLOOR as _RAW\n"
+        "match _RAW:\n"
+        "    case MATCH_BOUND if False:\n"
+        "        MATCH_BOUND = 1\n"
+        "STAR_LOCAL, STAR_TAINTED = *(1, _RAW),\n"
+        "_ = [COMP_WALRUS := x for x in [_RAW]]\n"
+        "_ = True or (_RAW := 1)\n"
+        "SHORT_CIRCUIT_ALIAS = _RAW\n"
+        "GLOBAL_CLOBBERED = 0.65\n"
+        "def _clobber() -> None:\n"
+        "    global GLOBAL_CLOBBERED\n"
+        "    from src.owner import FLOOR as GLOBAL_CLOBBERED\n"
+        "\n"
+        "# 6. Class method self-attr cannot clear module/class lexical import taint,\n"
+        "#    including forward-referenced late module imports.\n"
+        "from src.owner import FLOOR as CLASS_SHADOW\n"
+        "LATE_GLOBAL_CLOBBERED = 0.65\n"
+        "def _late_clobber() -> None:\n"
+        "    global LATE_GLOBAL_CLOBBERED\n"
+        "    LATE_GLOBAL_CLOBBERED = _LATE_IMPORT\n"
+        "class Holder:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.CLASS_SHADOW = 1\n"
+        "        from src.owner import FLOOR as _M_IMP\n"
+        "        tmp = _M_IMP\n"
+        "        self._tainted_self_attr = tmp\n"
+        "        self._late_tainted_self_attr = _LATE_IMPORT\n"
+        "from src.owner import FLOOR as _LATE_IMPORT\n"
+        "_late_clobber()\n",
+        encoding="utf-8",
+    )
+
+    rejected = (
+        "TRY_IMPORTED",
+        "TRY_HANDLER_ALIAS",
+        "LOOP_SRC",
+        "LOOP_CARRIED",
+        "CONT_SRC",
+        "CONT_CARRIED",
+        "BREAK_ALIAS",
+        "SUPPRESSED_ALIAS",
+        "MATCH_BOUND",
+        "STAR_TAINTED",
+        "COMP_WALRUS",
+        "SHORT_CIRCUIT_ALIAS",
+        "GLOBAL_CLOBBERED",
+        "LATE_GLOBAL_CLOBBERED",
+        "CLASS_SHADOW",
+        "_tainted_self_attr",
+        "_late_tainted_self_attr",
+    )
+    for sym in rejected:
+        manifest = tmp_path / f"manifest_{sym}.tsv"
+        manifest.write_text(f"src/control_flow_shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
+        res = _run_checker("--check", root=tmp_path, manifest=manifest)
+        assert res.returncode == 1, f"expected {sym} in control_flow_shim.py to be rejected"
+        assert "not operatively defined in src/control_flow_shim.py" in res.stderr
+
+
 def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
