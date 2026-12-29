@@ -448,6 +448,13 @@ def test_hermes_plugin_compat_warning_reads_running_server_assessor_over_setting
     (home / "server.json").write_text(json.dumps({"port": 8767, "assessor": "eisv"}), encoding="utf-8")
     assert local_install._hermes_plugin_compat_warning(home) is None
 
+    # Explicit blank assessor normalizes to eisv (matching checkin_assessor()), never none.
+    (home / "server.json").write_text(json.dumps({"port": 8767, "assessor": ""}), encoding="utf-8")
+    assert local_install._hermes_plugin_compat_warning(home) is None
+    (home / "server.json").unlink()
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "   ")
+    assert local_install._hermes_plugin_compat_warning(home) is None
+
 
 @pytest.mark.parametrize(("text", "says"), [
     ("file_claim = false", "no setting 'file_claim'; the settings are file_claims, other_models"),

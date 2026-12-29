@@ -642,8 +642,9 @@ def serve() -> int:
                 child.terminate()
             record = home / "server.json"
             partial = record.with_suffix(".tmp")
+            effective_assessor = (env.get("UNITARES_CHECKIN_ASSESSOR") or "").strip().lower() or "eisv"
             partial.write_text(
-                json.dumps({"port": port, "assessor": env.get("UNITARES_CHECKIN_ASSESSOR")}),
+                json.dumps({"port": port, "assessor": effective_assessor}),
                 encoding="utf-8",
             )
             partial.replace(record)
@@ -827,16 +828,21 @@ _HERMES_VERSION_RE = re.compile(
 
 
 def _running_assessor(home: Path) -> str | None:
-    """Return the assessor recorded for the running server, or fall back to settings/env."""
+    """Return the effective assessor for the running server, or fall back to settings/env.
+
+    Matches ``src.checkin_assessor.checkin_assessor()``: an explicit blank or
+    whitespace ``UNITARES_CHECKIN_ASSESSOR`` value normalizes to ``eisv``.
+    """
     try:
-        recorded = json.loads((home / "server.json").read_text(encoding="utf-8")).get("assessor")
-    except (OSError, ValueError, AttributeError):
-        recorded = None
-    if isinstance(recorded, str) and recorded.strip():
-        return recorded.strip().lower()
-    override = os.environ.get("UNITARES_CHECKIN_ASSESSOR", "").strip().lower()
-    if override:
-        return override
+        server_info = json.loads((home / "server.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        server_info = None
+    if isinstance(server_info, dict) and "assessor" in server_info:
+        recorded = server_info["assessor"]
+        if isinstance(recorded, str):
+            return recorded.strip().lower() or "eisv"
+    if "UNITARES_CHECKIN_ASSESSOR" in os.environ:
+        return os.environ["UNITARES_CHECKIN_ASSESSOR"].strip().lower() or "eisv"
     path = settings_file(home)
     if not path.exists():
         return None
@@ -845,7 +851,7 @@ def _running_assessor(home: Path) -> str | None:
     except LocalInstallError:
         return None
     val = chosen.get("UNITARES_CHECKIN_ASSESSOR")
-    return val.strip().lower() if isinstance(val, str) and val.strip() else None
+    return val.strip().lower() or "eisv" if isinstance(val, str) else None
 
 
 def _hermes_plugin_compat_warning(home: Path) -> str | None:
