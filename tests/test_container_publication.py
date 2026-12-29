@@ -126,6 +126,7 @@ case "$FAKE_IMAGE" in
   present) echo '{{"digest":"{_DIGEST}"}}'; exit 0 ;;
   absent) echo "ERROR: ghcr.io/cirwel/unitares:v9.9.9: manifest unknown" >&2; exit 1 ;;
   registry_error) echo "ERROR: unexpected status from HEAD request: 502 Bad Gateway" >&2; exit 1 ;;
+  auth_404) echo "ERROR: failed to fetch token from https://ghcr.io/token: 404 Not Found" >&2; exit 1 ;;
   *) echo "unknown FAKE_IMAGE=$FAKE_IMAGE" >&2; exit 2 ;;
 esac
 """
@@ -178,6 +179,7 @@ DELETE_ADVICE = "Delete that package version in GHCR"
 @pytest.mark.parametrize("case, kwargs, code, says, skip", [
     ("new release", {"image": "absent"}, 0, None, "skip=false"),
     ("registry inspection outage fails closed", {"image": "registry_error"}, 1, "failing closed", None),
+    ("auth endpoint 404 fails closed", {"image": "auth_404"}, 1, "failing closed", None),
     ("attested release", {"verify": "ok"}, 0, "already published", "skip=true"),
     ("no attestation (empty list)", {"verify": "none", "api": "0"}, 1, DELETE_ADVICE, None),
     ("no attestation (404)", {"verify": "none", "api": "404"}, 1, DELETE_ADVICE, None),
@@ -200,7 +202,7 @@ def test_the_guard_names_its_remedy_only_for_the_case_it_found(
         assert skip in github_output, (case, github_output)
     else:
         assert "skip=" not in github_output, (case, github_output)
-    if kwargs.get("verify", "ok") != "ok" and kwargs.get("image") not in ("absent", "registry_error"):
+    if kwargs.get("verify", "ok") != "ok" and kwargs.get("image") not in ("absent", "registry_error", "auth_404"):
         assert "verification failed" in out, (case, out)
 
 

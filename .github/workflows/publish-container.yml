@@ -124,8 +124,11 @@ jobs:
             err_text=$(cat "$inspect_err")
             rm -f "$inspect_err"
             # Fail closed on auth, network, or 5xx registry failures; only explicit
-            # not-found responses mean the tag has not been published yet.
-            if printf '%s\n' "$err_text" | grep -Eiq 'not found|manifest unknown|name unknown|does not exist|404'; then
+            # OCI manifest/repository-absence responses mean the tag is unpublished.
+            # Never match generic HTTP 404 or bare "not found", which an auth-token
+            # endpoint failure can emit.
+            if printf '%s\n' "$err_text" | grep -Eiq 'manifest unknown|name unknown' \
+              || printf '%s\n' "$err_text" | grep -Fiq "$image: not found"; then
               echo "skip=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi

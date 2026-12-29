@@ -990,6 +990,8 @@ def test_promotion_verifies_master_first_parent_ancestry_version_and_non_prerele
     step = _step("verify", "Require the newest release, ahead of PUBLISHED_VERSION")
     release_page_step = _step("verify", "Require a published release page")
     assert "isPrerelease" in release_page_step["run"]
+    promote_recheck_step = _step("promote", "Revalidate release evidence after approval")
+    assert "isPrerelease" in promote_recheck_step["run"]
 
     remote = tmp_path / "remote.git"
     repo = tmp_path / "repo"
