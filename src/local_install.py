@@ -1198,6 +1198,71 @@ def _remove_command(tool: _Tool, path: str, name: str = "unitares") -> list[str]
     return None
 
 
+def _inspect_claude_manual_entry(path: str, home: Path, name: str = "unitares") -> tuple[list[str], dict[str, str]] | None:
+    """Inspect a user-scoped Claude Code stdio MCP entry before removing it so
+    restoration reproduces the exact deleted command and non-secret env vars.
+    Returns None if the entry cannot be read, is not user-scoped stdio, or
+    carries custom/secret environment settings."""
+    try:
+        done = subprocess.run(
+            [path, "mcp", "get", name], cwd=home, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    scope = entry_type = command = None
+    args: list[str] = []
+    captured_env: dict[str, str] = {}
+    in_env = False
+    for raw_line in done.stdout.splitlines():
+        line = raw_line.replace("\r", "")
+        stripped = line.strip()
+        if not stripped:
+            in_env = False
+            continue
+        if in_env:
+            if line.startswith("    ") and "=" in stripped:
+                k, _, v = stripped.partition("=")
+                key = k.strip()
+                if key not in ("UNITARES_LOCAL_PORT", "UNITARES_LOCAL_HOME"):
+                    return None
+                captured_env[key] = v.strip()
+                continue
+            in_env = False
+        if stripped.startswith("Scope:"):
+            scope = stripped.partition(":")[2].strip()
+        elif stripped.startswith("Type:"):
+            entry_type = stripped.partition(":")[2].strip().lower()
+        elif stripped.startswith("Command:"):
+            command = stripped.partition(":")[2].strip()
+        elif stripped.startswith("Args:"):
+            raw_args = stripped.partition(":")[2].strip()
+            if raw_args:
+                import shlex
+                try:
+                    args = shlex.split(raw_args)
+                except ValueError:
+                    return None
+        elif stripped.startswith("Environment:"):
+            rest = stripped.partition(":")[2].strip()
+            if rest:
+                return None
+            in_env = True
+        elif stripped.startswith(("URL:", "Headers:")):
+            return None
+    if not scope or "user config" not in scope.lower():
+        return None
+    if entry_type != "stdio" or not command:
+        return None
+    argv = [command, *args]
+    base_cmd = Path(argv[0]).name
+    if not ((base_cmd == "uvx" and argv[1:] == ["unitares"]) or (base_cmd == "unitares" and not argv[1:])):
+        return None
+    return argv, captured_env
+
+
 def _shown(command: list[str], tool: _Tool) -> str:
     """A command as the person would type it."""
     import shlex
@@ -1336,7 +1401,7 @@ def _welcome(
         plugin = any(listing.plugin for listing in listings)
         width = max(len(tool.name) for tool, _ in found)
         missing = []
-        dedupe_candidates: list[tuple[_Tool, str, list[str]]] = []
+        dedupe_candidates: list[tuple[_Tool, str, list[str], list[str]]] = []
         for (tool, path), listing in zip(found, listings):
             enabled_ours = [e for e in listing.entries if e.enabled]
             if listing.state == "duplicate":
@@ -1354,20 +1419,36 @@ def _welcome(
             if listing.state == "duplicate":
                 plugin_entries = [e for e in enabled_ours if _is_plugin_entry(e)]
                 manual_entries = [e for e in enabled_ours if not _is_plugin_entry(e)]
-                plugin_healthy = any(
-                    not e.failed and not e.needs_auth and (tool.program != "claude" or e.connected)
-                    for e in plugin_entries
+                plugin_verified = any(
+                    e.connected and not e.failed and not e.needs_auth for e in plugin_entries
                 )
                 has_manual_unitares = any(e.name == "unitares" for e in manual_entries)
                 remove_cmd = _remove_command(tool, path, "unitares") if tool.program in ("claude", "codex") else None
-                if plugin_entries and not plugin_healthy:
-                    print(f"  {'':<{width}}  keep the working manual entry until the plugin entry is healthy")
-                elif plugin_entries and plugin_healthy and has_manual_unitares and remove_cmd is not None:
+                if plugin_entries and not plugin_verified:
                     print(
-                        f"  {'':<{width}}  the plugin's HTTP entry does not start UNITARES after a reboot; "
-                        "the manual entry does"
+                        f"  {'':<{width}}  keep the working manual entry until the plugin entry is verified reachable"
                     )
-                    dedupe_candidates.append((tool, path, remove_cmd))
+                    if remove_cmd is not None and has_manual_unitares and not any(e.failed for e in plugin_entries):
+                        print(f"  {'':<{width}}  once verified, remove the duplicate by hand: {_shown(remove_cmd, tool)}")
+                elif plugin_entries and plugin_verified and has_manual_unitares and remove_cmd is not None:
+                    snapshot = (
+                        _inspect_claude_manual_entry(path, home, "unitares")
+                        if tool.program == "claude"
+                        else None
+                    )
+                    if snapshot is None:
+                        print(
+                            f"  {'':<{width}}  manual `unitares` entry has custom or unreadable settings; "
+                            f"inspect `{tool.program} mcp get unitares` before removing by hand"
+                        )
+                    else:
+                        orig_argv, orig_env = snapshot
+                        restore_cmd = _add_command(tool, path, orig_argv, orig_env)
+                        print(
+                            f"  {'':<{width}}  the plugin's HTTP entry does not start UNITARES after a reboot; "
+                            "the manual entry does"
+                        )
+                        dedupe_candidates.append((tool, path, remove_cmd, restore_cmd))
                 else:
                     print(f"  {'':<{width}}  remove one entry in {tool.name}'s settings so tools do not appear twice")
             if listing.state in ("connected", "duplicate", "failing", "off"):
@@ -1381,9 +1462,9 @@ def _welcome(
         if dedupe_candidates:
             if should_offer and _ask(
                 f"Remove the duplicate manual `unitares` entry from "
-                f"{_listed([tool.name for tool, _, _ in dedupe_candidates])}?"
+                f"{_listed([tool.name for tool, _, _, _ in dedupe_candidates])}?"
             ):
-                for tool, path, remove_cmd in dedupe_candidates:
+                for tool, path, remove_cmd, restore_cmd in dedupe_candidates:
                     try:
                         done = subprocess.run(
                             remove_cmd, cwd=home, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
@@ -1393,24 +1474,22 @@ def _welcome(
                         )[-1]
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         failure = str(exc)
-                    restore = _shown(_add_command(tool, path, entry, env), tool) if entry is not None else None
+                    restore = _shown(restore_cmd, tool)
                     if failure is not None:
                         print(f"  {tool.name}: could not remove duplicate ({failure}). By hand: {_shown(remove_cmd, tool)}")
                         continue
                     recheck = _listing(path, tool, home)
-                    if recheck.state == "connected":
+                    if recheck.state == "connected" and any(e.connected for e in recheck.entries if e.enabled):
                         print(f"  {tool.name}: removed duplicate manual entry. After a reboot, run `uvx unitares` to start the server.")
-                        if restore:
-                            print(f"  To restore it: {restore}")
+                        print(f"  To restore it: {restore}")
                     elif recheck.state == "duplicate":
                         print(f"  {tool.name}: duplicate entry still present. By hand: {_shown(remove_cmd, tool)}")
                     else:
-                        print(f"  {tool.name}: warning — UNITARES is no longer connected after removal.")
-                        if restore:
-                            print(f"  To restore it: {restore}")
+                        print(f"  {tool.name}: warning — UNITARES is no longer verified connected after removal.")
+                        print(f"  To restore it: {restore}")
             else:
                 print("To remove duplicate entries by hand (after a reboot, run `uvx unitares` to start the server):")
-                for tool, _, remove_cmd in dedupe_candidates:
+                for tool, _, remove_cmd, _ in dedupe_candidates:
                     print(f"  {_shown(remove_cmd, tool)}")
         if missing and entry is None:
             waiting_for_uv = True
@@ -1524,7 +1603,7 @@ def _inspect_settings_readonly(home: Path) -> tuple[dict[str, bool] | None, str 
     return {name: parsed.get(name, switch.default) for name, switch in _SWITCHES.items()}, None
 
 
-def _extract_url_host_port(raw: str | None) -> tuple[str, int] | None:
+def _extract_url_endpoint(raw: str | None) -> tuple[str, str, int] | None:
     if not raw or not isinstance(raw, str):
         return None
     try:
@@ -1534,7 +1613,7 @@ def _extract_url_host_port(raw: str | None) -> tuple[str, int] | None:
         return None
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return None
-    return parsed.hostname.lower(), port or (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme.lower(), parsed.hostname.lower(), port or (443 if parsed.scheme == "https" else 80)
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -1545,7 +1624,7 @@ def _inspect_lease_plane() -> dict[str, Any]:
     raw = os.environ.get("LEASE_PLANE_BASE_URL", "").strip()
     if not raw:
         return {"configured": False, "url": None, "status": "not_configured"}
-    parsed = _extract_url_host_port(raw)
+    parsed = _extract_url_endpoint(raw)
     if parsed is None:
         return {"configured": True, "url": raw, "status": "invalid"}
     url = raw.rstrip("/")
@@ -1555,6 +1634,24 @@ def _inspect_lease_plane() -> dict[str, Any]:
     except (OSError, ValueError, http.client.HTTPException):
         ok = False
     return {"configured": True, "url": url, "status": "ok" if ok else "unreachable"}
+
+
+def _agy_event_has_command(entries: Any) -> bool:
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        cmd = entry.get("command")
+        if isinstance(cmd, str) and cmd.strip():
+            return True
+        nested = entry.get("hooks")
+        if isinstance(nested, list) and any(
+            isinstance(h, dict) and isinstance(h.get("command"), str) and h["command"].strip()
+            for h in nested
+        ):
+            return True
+    return False
 
 
 def _claude_entry_trusted(entry_name: str, allow_rules: list[Any]) -> bool:
@@ -1670,7 +1767,7 @@ def _inspect_client_report(
         hooks_cfg = _read_json_readonly(user_home / ".gemini" / "config" / "hooks.json")
         ug = hooks_cfg.get("unitares-governance") if isinstance(hooks_cfg, dict) else None
         hooks_installed = isinstance(ug, dict) and all(
-            isinstance(ug.get(ev), list) and bool(ug[ev]) for ev in ("SessionStart", "PreToolUse", "Stop")
+            _agy_event_has_command(ug.get(ev)) for ev in ("SessionStart", "PreToolUse", "Stop")
         )
         if hooks_installed:
             enforcement = "enforced" if hook_python_ok else "none"
@@ -1685,14 +1782,13 @@ def _inspect_client_report(
         names = ", ".join(e.name for e in enabled_ours)
         issues.append(f"{tool.name}: duplicate UNITARES entries ({names})")
         plugin_entries = [e for e in enabled_ours if _is_plugin_entry(e)]
-        plugin_healthy = any(
-            not e.failed and not e.needs_auth and (tool.program != "claude" or e.connected)
-            for e in plugin_entries
+        plugin_verified = any(
+            e.connected and not e.failed and not e.needs_auth for e in plugin_entries
         )
-        if tool.program in ("claude", "codex") and plugin_healthy and any(e.name == "unitares" for e in enabled_ours):
+        if tool.program in ("claude", "codex") and plugin_verified and any(e.name == "unitares" for e in enabled_ours):
             actions.append(_REMOVE[tool.program])
-        elif plugin_entries and not plugin_healthy:
-            issues.append(f"{tool.name}: keep the working manual entry until the plugin entry is healthy")
+        elif plugin_entries and not plugin_verified:
+            issues.append(f"{tool.name}: keep the working manual entry until the plugin entry is verified reachable")
     elif registration == "disabled":
         issues.append(f"{tool.name}: UNITARES entry {listing.off!r} is disabled")
         hint = _TURN_ON.get(tool.program)
@@ -1710,24 +1806,38 @@ def _inspect_client_report(
     if hooks_installed and not hook_python_ok:
         issues.append(f"{tool.name}: plugin hooks require {_HOOK_PYTHON} on the reset PATH")
 
-    expected_hp = _extract_url_host_port(server_url_env) if server_url_env else (
-        ("127.0.0.1", active_port) if active_port is not None else None
+    expected_ep = _extract_url_endpoint(server_url_env) if server_url_env else (
+        ("http", "127.0.0.1", active_port) if active_port is not None else None
     )
-    if expected_hp is not None:
-        exp_host, exp_port = expected_hp
+    if expected_ep is not None:
+        exp_scheme, exp_host, exp_port = expected_ep
         for entry in enabled_ours:
-            hp = _extract_url_host_port(entry.target)
-            if hp is None:
+            ep = _extract_url_endpoint(entry.target)
+            if ep is None:
                 continue
-            if _is_loopback_host(exp_host) and _is_loopback_host(hp[0]) and hp[1] != exp_port:
-                issues.append(
-                    f"{tool.name}: entry {entry.name!r} targets port {hp[1]}, "
-                    f"but expected UNITARES endpoint is port {exp_port}"
-                )
-            elif not _is_loopback_host(exp_host) and _is_loopback_host(hp[0]):
+            c_scheme, c_host, c_port = ep
+            exp_loopback = _is_loopback_host(exp_host)
+            c_loopback = _is_loopback_host(c_host)
+            if exp_loopback and c_loopback:
+                if c_port != exp_port or (server_url_env and c_scheme != exp_scheme):
+                    issues.append(
+                        f"{tool.name}: entry {entry.name!r} targets {c_scheme}://{c_host}:{c_port}, "
+                        f"but expected UNITARES endpoint is {exp_scheme}://localhost:{exp_port}"
+                    )
+            elif not exp_loopback and c_loopback:
                 issues.append(
                     f"{tool.name}: entry {entry.name!r} targets loopback ({entry.target}), "
                     f"but UNITARES_SERVER_URL points to remote host {exp_host}"
+                )
+            elif exp_loopback and not c_loopback:
+                issues.append(
+                    f"{tool.name}: entry {entry.name!r} targets remote host {c_host}:{c_port}, "
+                    f"but local UNITARES is running on port {exp_port}"
+                )
+            elif (c_scheme, c_host, c_port) != (exp_scheme, exp_host, exp_port):
+                issues.append(
+                    f"{tool.name}: entry {entry.name!r} targets {c_scheme}://{c_host}:{c_port}, "
+                    f"but UNITARES_SERVER_URL points to {exp_scheme}://{exp_host}:{exp_port}"
                 )
 
     report = {
@@ -1812,20 +1922,21 @@ def doctor(
     server_url_env = os.environ.get("UNITARES_SERVER_URL", "").strip()
     profile_issues: list[str] = []
     if server_url_env:
-        srv_hp = _extract_url_host_port(server_url_env)
-        if srv_hp is None:
+        srv_ep = _extract_url_endpoint(server_url_env)
+        if srv_ep is None:
             profile_issues.append(f"UNITARES_SERVER_URL ({server_url_env!r}) is not a valid HTTP(S) URL")
         else:
-            if running and _is_loopback_host(srv_hp[0]) and srv_hp[1] != port:
+            _, srv_host, srv_port = srv_ep
+            if running and _is_loopback_host(srv_host) and srv_port != port:
                 profile_issues.append(
-                    f"UNITARES_SERVER_URL ({server_url_env}) points to port {srv_hp[1]}, "
+                    f"UNITARES_SERVER_URL ({server_url_env}) points to port {srv_port}, "
                     f"but local server is on port {port}"
                 )
-            if not _is_loopback_host(srv_hp[0]):
-                lp_hp = _extract_url_host_port(lease_plane["url"])
-                if not lease_plane["configured"] or (lp_hp is not None and _is_loopback_host(lp_hp[0])):
+            if not _is_loopback_host(srv_host):
+                lp_ep = _extract_url_endpoint(lease_plane["url"])
+                if not lease_plane["configured"] or (lp_ep is not None and _is_loopback_host(lp_ep[1])):
                     profile_issues.append(
-                        f"UNITARES_SERVER_URL targets remote host {srv_hp[0]}, "
+                        f"UNITARES_SERVER_URL targets remote host {srv_host}, "
                         "but LEASE_PLANE_BASE_URL is unset or loopback (hooks would silently fall back to localhost)"
                     )
     issues.extend(profile_issues)

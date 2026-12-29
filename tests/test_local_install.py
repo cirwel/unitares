@@ -1570,16 +1570,28 @@ def test_connect_non_tty_and_unhealthy_status_never_consume_first_welcome(tmp_pa
 def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_plugin_healthy(
     tmp_path, monkeypatch, capsys
 ):
-    # Healthy plugin + manual `unitares` -> detects duplicate, explains startup
-    # ownership, removes manual entry on consent, re-checks, and prints restore cmd.
+    # Healthy verified Claude plugin + standard user-scoped manual `unitares` ->
+    # captures exact original command/env via `mcp get`, removes on consent,
+    # re-checks, and prints the exact restore command.
     state = tmp_path / "removed"
     calls = tmp_path / "calls"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    orig_uvx = str(bin_dir / "uvx")
     (bin_dir / "uvx").write_text("#!/bin/sh\nexit 0\n")
     (bin_dir / "uvx").chmod(0o755)
     (bin_dir / "claude").write_text(
         f'#!/bin/sh\necho "claude $*" >> "{calls}"\n'
+        'if [ "$2" = get ]; then\n'
+        '  printf "unitares:\\n"\n'
+        '  printf "  Scope: User config (available in all your projects)\\n"\n'
+        '  printf "  Type: stdio\\n"\n'
+        f'  printf "  Command: {orig_uvx}\\n"\n'
+        '  printf "  Args: unitares\\n"\n'
+        '  printf "  Environment:\\n"\n'
+        '  printf "    UNITARES_LOCAL_PORT=18767\\n"\n'
+        '  exit 0\n'
+        'fi\n'
         'if [ "$2" = remove ]; then\n'
         f'  : > "{state}"\n'
         '  exit 0\n'
@@ -1588,7 +1600,7 @@ def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_p
         '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
         'else\n'
         '  printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
-        '  printf "unitares: uvx unitares - - Not checked\\n"\n'
+        f'  printf "unitares: {orig_uvx} unitares - - Not checked\\n"\n'
         'fi\n'
     )
     (bin_dir / "claude").chmod(0o755)
@@ -1603,9 +1615,50 @@ def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_p
     assert "duplicate entries (plugin:unitares-governance:unitares, unitares)" in out
     assert "does not start UNITARES after a reboot" in out
     assert "removed duplicate manual entry" in out
-    assert "To restore it: claude mcp add unitares --scope user" in out
-    assert f"-- {bin_dir / 'uvx'} unitares" in out
+    # Restore command preserves the original entry's UNITARES_LOCAL_PORT=18767!
+    assert f"To restore it: claude mcp add unitares --scope user -e UNITARES_LOCAL_PORT=18767 -- {orig_uvx} unitares" in out
     assert any("claude mcp remove unitares -s user" in line for line in _calls(calls))
+
+    # Custom manual entry (e.g. HTTP URL or custom auth env) MUST NOT be auto-removed.
+    custom_dir = tmp_path / "custom_manual"
+    custom_dir.mkdir()
+    custom_calls = _fake_tools(custom_dir, monkeypatch, {
+        "claude": (
+            "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\n"
+            "unitares: https://custom.example/mcp/ (HTTP) - ✔ Connected\n"
+        ),
+    })
+    (custom_dir / "bin" / "claude").write_text(
+        f'#!/bin/sh\necho "claude $*" >> "{custom_calls}"\n'
+        'if [ "$2" = get ]; then\n'
+        '  printf "unitares:\\n  Scope: User config\\n  Type: http\\n  URL: https://custom.example/mcp/\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        'printf "unitares: https://custom.example/mcp/ (HTTP) - ✔ Connected\\n"\n'
+    )
+    (custom_dir / "bin" / "claude").chmod(0o755)
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(custom_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    assert "custom or unreadable settings" in capsys.readouterr().out
+    assert not any("remove" in line for line in _calls(custom_calls))
+
+    # Codex duplicate has no positive reachability proof from `codex mcp list --json` ->
+    # MUST NOT offer automatic removal (only advises verifying plugin first).
+    codex_dir = tmp_path / "codex_dup"
+    codex_dir.mkdir()
+    codex_calls = _fake_tools(codex_dir, monkeypatch, {
+        "codex": json.dumps([
+            {"name": "unitares-governance", "enabled": True, "transport": {"type": "streamable_http", "url": "http://localhost:8767/mcp/"}},
+            {"name": "unitares", "enabled": True, "transport": {"type": "stdio", "command": "uvx", "args": ["unitares"]}},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(codex_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    codex_out = capsys.readouterr().out
+    assert "keep the working manual entry until the plugin entry is verified reachable" in codex_out
+    assert "codex mcp remove unitares" in codex_out
+    assert not any("remove" in line for line in _calls(codex_calls))
 
     # Unchecked Claude plugin + working manual entry also MUST NOT offer removal.
     unchecked_dir = tmp_path / "unchecked_plugin"
@@ -1618,7 +1671,7 @@ def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_p
     })
     _never_asked(monkeypatch)
     local_install._welcome(_home(unchecked_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
-    assert "keep the working manual entry until the plugin entry is healthy" in capsys.readouterr().out
+    assert "keep the working manual entry until the plugin entry is verified reachable" in capsys.readouterr().out
     assert not any("remove" in line for line in _calls(unchecked_calls))
 
     # Failing plugin + working manual `unitares` -> MUST NOT offer removal.
@@ -1633,7 +1686,7 @@ def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_p
     _never_asked(monkeypatch)
     local_install._welcome(_home(bad_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
     bad_out = capsys.readouterr().out
-    assert "keep the working manual entry until the plugin entry is healthy" in bad_out
+    assert "keep the working manual entry until the plugin entry is verified reachable" in bad_out
     assert not any("remove" in line for line in _calls(bad_calls))
 
 
@@ -1712,16 +1765,40 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert by_host["agy"]["enforcement"] == "enforced"
     assert by_host["opencode"]["enforcement"] == "advisory"
 
-    # Profile mismatch: remote UNITARES_SERVER_URL with unset LEASE_PLANE_BASE_URL
-    # and loopback client entries MUST be flagged (no silent localhost fallback).
-    monkeypatch.setenv("UNITARES_SERVER_URL", "https://gov.example.invalid")
+    # Profile mismatch: remote UNITARES_SERVER_URL with unset LEASE_PLANE_BASE_URL,
+    # loopback client entries, OR differing remote host/port MUST be flagged.
+    monkeypatch.setenv("UNITARES_SERVER_URL", "https://expected.example")
     bad_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
     assert bad_report["ok"] is False
     assert bad_report["probe"]["status"] == "skipped"
     assert any("LEASE_PLANE_BASE_URL is unset or loopback" in i for i in bad_report["issues"])
     assert any("targets loopback" in i for i in bad_report["issues"])
 
+    # Different remote host/port vs UNITARES_SERVER_URL MUST also be flagged,
+    # and empty Antigravity hook dicts MUST NOT report `enforced`.
+    remote_dir = tmp_path / "remote_mismatch"
+    remote_dir.mkdir()
+    _fake_tools(remote_dir, monkeypatch, {
+        "agy": "NAME      TYPE  STATUS   COMMAND/URL\nunitares  http  enabled  https://other.example:9443/mcp/\n",
+    })
+    (user_home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({
+        "unitares-governance": {"SessionStart": [{}], "PreToolUse": [{"hooks": []}], "Stop": [{}]},
+    }))
+    remote_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+    agy_remote = remote_report["clients"][0]
+    assert agy_remote["enforcement"] == "none"
+    assert any("https://other.example:9443" in i and "https://expected.example:443" in i for i in agy_remote["issues"])
+
     # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
+    cli_dir = tmp_path / "cli_ok"
+    cli_dir.mkdir()
+    _fake_tools(cli_dir, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/x/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": f"http://localhost:{port}/mcp/"}}},
+            }},
+        ]),
+    })
     monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
     monkeypatch.setattr(local_install, "server_home", lambda: missing_home)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
