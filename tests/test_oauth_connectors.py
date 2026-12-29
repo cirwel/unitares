@@ -124,6 +124,19 @@ def test_supplied_pkce_is_preserved_and_wrong_verifier_rejected():
     assert exchange(client, auth_code, code_verifier=verifier).status_code == 200
 
 
+def test_authorize_rejects_implicit_head_without_changing_discovery_or_preflight():
+    client = client_app(provider(Registry()))
+    response = client.head("/authorize", follow_redirects=False)
+    assert response.status_code == 405
+    assert {method.strip() for method in response.headers["allow"].split(",")} == {"GET", "POST"}
+    assert client.head("/.well-known/oauth-authorization-server").status_code == 200
+    preflight = client.options("/token", headers={
+        "Origin": "https://client.example", "Access-Control-Request-Method": "POST",
+    })
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == "*"
+
+
 @pytest.mark.parametrize("method", ["GET", "POST"])
 def test_every_explicit_resource_must_match_the_configured_target(method):
     url = "https://server.example/mcp"

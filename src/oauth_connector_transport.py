@@ -159,6 +159,10 @@ def install_connector_transport(app, provider):
     token_app = _token_cors(request_response(handler.handle))
     found = False
     for index, route in enumerate(app.routes):
+        # Starlette adds HEAD to GET routes. The SDK would treat it as a
+        # form submission outside the GET/POST checks in ConnectorCompatibility.
+        if isinstance(route, Route) and route.path == "/authorize" and route.methods is not None:
+            route.methods.discard("HEAD")
         if getattr(route, "path", None) == "/token":
             app.routes[index] = Route("/token", token_app, methods=["POST", "OPTIONS"])
             found = True
