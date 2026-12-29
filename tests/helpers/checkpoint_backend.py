@@ -57,19 +57,20 @@ def durable_checkpoint_backend(_isolate_db_backend):
             )
         now = datetime.now(timezone.utc)
         existing = session_bindings.get(session_key)
+        if expected_agent_uuid is not None:
+            if (
+                existing is None
+                or not _binding_is_live(existing, now)
+                or existing["agent_uuid"] != expected_agent_uuid
+                or existing.get("bound_at") != parsed_expected_bound_at
+            ):
+                return "blocked" if mint_guard else None
+            if mint_guard and existing["agent_uuid"] != agent_uuid:
+                return "blocked"
         if existing is not None:
             live = _binding_is_live(existing, now)
             if mint_guard and live and existing["agent_uuid"] != agent_uuid:
                 return "blocked"
-            if (
-                expected_agent_uuid is not None
-                and live
-                and (
-                    existing["agent_uuid"] != expected_agent_uuid
-                    or existing.get("bound_at") != parsed_expected_bound_at
-                )
-            ):
-                return "blocked" if mint_guard else None
             same_live = live and existing["agent_uuid"] == agent_uuid
             session_bindings[session_key] = {
                 "session_key": session_key,

@@ -189,22 +189,31 @@ async def test_pg_mirror_refreshed_even_when_redis_fails():
 
 @pytest.mark.asyncio
 async def test_pg_update_is_scoped_to_the_same_agent():
+    from datetime import datetime, timezone
+    from src.cache.session_cache import _observed_pg_rows, get_observed_pg_binding
     from src.db.mixins.session import SessionMixin
 
-    conn = MagicMock(execute=AsyncMock(return_value="UPDATE 1"))
+    refreshed_at = datetime(2026, 12, 29, 6, 0, 0, tzinfo=timezone.utc)
+    conn = MagicMock(fetchrow=AsyncMock(return_value={"bound_at": refreshed_at}))
     acquire = MagicMock()
     acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
     acquire.return_value.__aexit__ = AsyncMock(return_value=False)
     backend = MagicMock(acquire=acquire)
 
-    updated = await SessionMixin.refresh_session_binding_fingerprint(
-        backend, _KEY, _UUID, _UDS_FP,
-    )
-    assert updated is True
-    sql, *params = conn.execute.await_args.args
-    assert "SET bind_ip_ua = $3" in sql
-    assert "agent_uuid = $2" in sql
-    assert params == [_KEY, _UUID, _UDS_FP]
+    _observed_pg_rows.pop(_KEY, None)
+    try:
+        updated = await SessionMixin.refresh_session_binding_fingerprint(
+            backend, _KEY, _UUID, _UDS_FP,
+        )
+        assert updated is True
+        sql, *params = conn.fetchrow.await_args.args
+        assert "SET bind_ip_ua = $3" in sql
+        assert "agent_uuid = $2" in sql
+        assert "RETURNING bound_at" in sql
+        assert params == [_KEY, _UUID, _UDS_FP]
+        assert get_observed_pg_binding(_KEY) == (_UUID, refreshed_at)
+    finally:
+        _observed_pg_rows.pop(_KEY, None)
 
 
 async def _resume(verification, signals):

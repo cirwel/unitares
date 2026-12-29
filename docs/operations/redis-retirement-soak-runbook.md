@@ -152,19 +152,26 @@ To cut over cleanly from a `SHADOW=1` deployment where Redis was authoritative:
 - **Compose (`unitares` CLI — recommended):**
   - *Rolling cutover keeping optional Redis attached (`REDIS_URL` / `REDIS_ENABLED=1`):*
     `unitares update` performs a one-time PG-primary reconciliation from Redis
-    (without pruning or stopping Redis) and writes
-    `pg-primary-reconciled-<project>.stamp` once the upgraded stack starts. If
-    stale pre-cutover `SHADOW=1` rows trigger an exit-4 conflict on that first
-    upgrade, re-run `UNITARES_PREFER_REDIS_MIGRATION=1 unitares update`.
-    Subsequent updates while Redis stays attached skip reconciliation cleanly.
+    (without pruning or stopping Redis) and records
+    `session_primary_mode = 'postgres_reconciled'` in `core.runtime_state`
+    (plus a local `pg-primary-reconciled-<project>.stamp` cache) once the
+    upgraded stack starts. If stale pre-cutover `SHADOW=1` rows trigger an
+    exit-4 conflict on that first upgrade, re-run
+    `UNITARES_PREFER_REDIS_MIGRATION=1 unitares update`. Subsequent updates
+    while Redis stays attached skip reconciliation cleanly.
   - *Later detaching optional Redis after running PG-primary:*
     remove `REDIS_URL` / `REDIS_ENABLED=1` and run `unitares update`. Because
-    `pg-primary-reconciled-<project>.stamp` is present, the updater
-    automatically passes `--prefer-postgres` (preserving every live PostgreSQL
-    binding/pin/anchor untouched while importing any remaining Redis-only keys),
-    prunes Redis in Phase 2, stops the retired `redis` container, and writes
-    `redis-retired-<project>.stamp`. If a host was already running PostgreSQL
-    as primary without that stamp, run
+    `scripts/unitares` reads the durable PostgreSQL marker (`core.runtime_state`,
+    `session_primary_mode = 'postgres_reconciled'`) rather than relying on a
+    host-local `pg-primary-reconciled-<project>.stamp` file, moving
+    `UNITARES_STATE_DIR` or starting via `docker compose --profile redis up -d`
+    works automatically: the updater passes `--prefer-postgres` (preserving
+    every live PostgreSQL binding/pin/anchor untouched while importing any
+    remaining Redis-only keys), prunes Redis in Phase 2, stops the retired
+    `redis` container, and writes `redis-retired-<project>.stamp`. An
+    `UNITARES_SESSION_MIRROR_APPLY=0` rollback clears the `core.runtime_state`
+    marker so returning to PG-primary re-reconciles. If a host was already
+    running PostgreSQL as primary without that database marker, run
     `UNITARES_PREFER_POSTGRES_MIGRATION=1 unitares update` (never
     `UNITARES_PREFER_REDIS_MIGRATION=1`, which treats Redis as authoritative).
   - *Direct one-shot upgrade straight to detached Redis from pre-cutover `SHADOW=1`:*
@@ -174,7 +181,8 @@ To cut over cleanly from a `SHADOW=1` deployment where Redis was authoritative:
     shadow rows and pruning unmatched PostgreSQL-only shadow rows in
     `core.session_bindings` / `core.onboard_pins`), starts the upgraded stack,
     prunes migrated Redis keys in Phase 2, stops the retired `redis` container,
-    and writes both `redis-retired` and `pg-primary-reconciled` stamps so future
+    and records `session_primary_mode = 'postgres_reconciled'` in
+    `core.runtime_state` alongside `redis-retired-<project>.stamp` so future
     `unitares update` runs skip legacy migration cleanly.
 - **Raw manual `docker compose` or native / Homebrew installs:**
   1. Stop all UNITARES writers (`governance-mcp` and `lease-plane` / LaunchAgent /
@@ -212,6 +220,20 @@ disables PG binding/pin/anchor writes). Do not set
 — that leaves session continuity misconfigured (`degraded-postgres`: PG reads
 without PG writes). Plan any flag change as an identity change with its
 existing review requirements.
+
+Rollback limitations to expect:
+- **No PostgreSQL-to-Redis backfill:** Rolling back to
+  `UNITARES_SESSION_MIRROR_APPLY=0` + Redis resolves Redis -> `core.sessions`,
+  so any `persist=False` lazy sessions, onboard pins, or identity anchors
+  created while Redis was disabled will not resolve after rollback. Persisted
+  `core.sessions` identities still resolve, and lazy clients re-onboard cleanly.
+- **Re-reconciliation on return to `APPLY=1`:** Running with
+  `UNITARES_SESSION_MIRROR_APPLY=0` automatically clears `core.runtime_state`
+  (`session_primary_mode`) and host stamps so returning to `APPLY=1` triggers
+  re-reconciliation. Any PostgreSQL-only rows left over from before rollback
+  surface as `pg_only_shadow` (exit `4`) and require explicit `--prefer-redis`
+  (`UNITARES_PREFER_REDIS_MIGRATION=1`) or `--prefer-postgres`
+  (`UNITARES_PREFER_POSTGRES_MIGRATION=1`) depending on which store should win.
 
 ## Invariant
 

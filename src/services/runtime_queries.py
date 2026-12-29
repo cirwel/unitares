@@ -1542,6 +1542,12 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
             f"Apply db/postgres/migrations/091_identity_anchors.sql "
             f"(missing {missing_csv})."
         )
+    elif isinstance(continuity_status, dict) and continuity_status.get("reason") == "pg_primary_unreconciled":
+        first_action = (
+            "Quiesce UNITARES writers and run scripts/migration/migrate_redis_to_postgres.py "
+            "(or './scripts/unitares update') to reconcile legacy Redis state and record "
+            "session_primary_mode='postgres_reconciled' in core.runtime_state."
+        )
     elif "redis_cache" in degraded_checks and continuity_mode == "postgres":
         first_action = (
             "Check optional Redis cache connectivity or unset REDIS_URL / set REDIS_ENABLED=0; "
@@ -1594,6 +1600,7 @@ async def get_health_check_data(arguments: Dict[str, Any], server=None) -> Dict[
         lite_keys = (
             "mode", "redis_present", "present", "source_of_truth",
             "session_binding_backend", "backend", "migration_091_missing",
+            "pg_primary_reconciled", "reason",
             "embedder_available", "semantic_backend_available",
             "semantic_search_reachable", "retrieval_config",
         )

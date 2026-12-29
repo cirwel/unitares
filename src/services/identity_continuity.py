@@ -29,15 +29,18 @@ def _pg_session_shadow_enabled() -> bool:
         return True
 
 
-async def _probe_pg_migration_091_missing() -> Optional[list[str]]:
-    """Probe PostgreSQL for migration 091 schema objects when a real DB is available.
+async def _probe_pg_migration_091_state() -> Optional[Dict[str, Any]]:
+    """Probe PostgreSQL for migration 091 schema objects and reconciliation state.
 
     Returns:
       - ``None`` if no real DB connection is available (e.g. mocked unit tests
         or unreachable DB, which primary_db health reports separately).
-      - ``[]`` when ``core.session_bindings``, ``core.session_bindings.agent_label``,
-        and ``core.identity_anchors`` all exist.
-      - Non-empty list of missing object names when migration 091 has not been applied.
+      - ``{"missing_091": [...], "pg_primary_reconciled": True|False|None}``:
+        * ``missing_091`` lists any missing migration-091 session/anchor objects.
+        * ``pg_primary_reconciled`` is ``True`` when ``core.runtime_state``
+          exists and records ``session_primary_mode = 'postgres_reconciled'``,
+          ``False`` when ``core.runtime_state`` exists without that marker, or
+          ``None`` when ``core.runtime_state`` is absent/unprobed.
     """
     try:
         from src.db import get_db
@@ -49,7 +52,7 @@ async def _probe_pg_migration_091_missing() -> Optional[list[str]]:
         if not callable(acquire_fn):
             return None
 
-        async def _check() -> Optional[list[str]]:
+        async def _check() -> Optional[Dict[str, Any]]:
             ctx = acquire_fn()
             if not hasattr(ctx, "__aenter__"):
                 if inspect.iscoroutine(ctx):
@@ -69,7 +72,8 @@ async def _probe_pg_migration_091_missing() -> Optional[list[str]]:
                               AND table_name = 'session_bindings'
                               AND column_name = 'agent_label'
                         ) AS has_agent_label,
-                        to_regclass('core.identity_anchors') IS NOT NULL AS has_identity_anchors
+                        to_regclass('core.identity_anchors') IS NOT NULL AS has_identity_anchors,
+                        to_regclass('core.runtime_state') IS NOT NULL AS has_runtime_state
                     """
                 )
                 if row is None:
@@ -93,11 +97,41 @@ async def _probe_pg_migration_091_missing() -> Optional[list[str]]:
                     missing.append("core.session_bindings.agent_label")
                 if not has_ia:
                     missing.append("core.identity_anchors")
-                return missing
+
+                pg_primary_reconciled: Optional[bool] = None
+                try:
+                    has_rs = row["has_runtime_state"]
+                except Exception:
+                    has_rs = None
+                if has_rs is True:
+                    mode_row = await fetchrow(
+                        "SELECT value AS session_primary_mode "
+                        "FROM core.runtime_state "
+                        "WHERE key = 'session_primary_mode'"
+                    )
+                    if mode_row is None:
+                        pg_primary_reconciled = False
+                    else:
+                        try:
+                            mode_val = mode_row["session_primary_mode"]
+                        except Exception:
+                            mode_val = None
+                        pg_primary_reconciled = mode_val == "postgres_reconciled"
+
+                return {
+                    "missing_091": missing,
+                    "pg_primary_reconciled": pg_primary_reconciled,
+                }
 
         return await asyncio.wait_for(_check(), timeout=_REDIS_PROBE_TIMEOUT_SECONDS)
     except Exception:
         return None
+
+
+async def _probe_pg_migration_091_missing() -> Optional[list[str]]:
+    """Backwards-compatible wrapper returning missing migration-091 schema objects."""
+    state = await _probe_pg_migration_091_state()
+    return state["missing_091"] if isinstance(state, dict) else None
 
 
 def _apply_migration_091_warning(status: Dict[str, Any], missing_091: list[str]) -> None:
@@ -110,6 +144,7 @@ def _apply_migration_091_warning(status: Dict[str, Any], missing_091: list[str])
         f"(missing {missing_csv}); apply db/postgres/migrations/091_identity_anchors.sql."
     )
     status["status"] = "warning"
+    status["reason"] = "migration_091_missing"
     status["migration_091_missing"] = list(missing_091)
     degraded = status.setdefault("degraded_capabilities", [])
     if isinstance(degraded, list):
@@ -130,12 +165,42 @@ def _apply_migration_091_warning(status: Dict[str, Any], missing_091: list[str])
         status["warning"] = msg
 
 
+def _apply_unreconciled_warning(status: Dict[str, Any]) -> None:
+    """Annotate a postgres-mode continuity status dict when core.runtime_state lacks postgres_reconciled."""
+    msg = (
+        "PostgreSQL core.runtime_state has not recorded "
+        "session_primary_mode='postgres_reconciled'. If this deployment upgraded "
+        "from Redis-primary outside './scripts/unitares update', quiesce writers "
+        "and run scripts/migration/migrate_redis_to_postgres.py (or "
+        "'./scripts/unitares update') to reconcile legacy Redis state."
+    )
+    status["status"] = "warning"
+    status["pg_primary_reconciled"] = False
+    status.setdefault("reason", "pg_primary_unreconciled")
+    degraded = status.setdefault("degraded_capabilities", [])
+    if isinstance(degraded, list):
+        degraded.append(
+            "pg_primary_reconciliation: core.runtime_state session_primary_mode != 'postgres_reconciled'"
+        )
+    if status.get("warning"):
+        status["warning"] = f"{status['warning']} {msg}"
+    else:
+        status["warning"] = msg
+
+
 async def apply_migration_091_probe(status: Dict[str, Any]) -> Dict[str, Any]:
-    """Probe PostgreSQL for migration 091 schema objects and annotate ``status`` in place."""
+    """Probe PostgreSQL for migration 091 schema objects and reconciliation marker."""
     if isinstance(status, dict) and status.get("mode") == "postgres":
-        missing_091 = await _probe_pg_migration_091_missing()
-        if missing_091:
-            _apply_migration_091_warning(status, missing_091)
+        probe_state = await _probe_pg_migration_091_state()
+        if isinstance(probe_state, dict):
+            missing_091 = probe_state.get("missing_091") or []
+            if missing_091:
+                _apply_migration_091_warning(status, missing_091)
+            reconciled = probe_state.get("pg_primary_reconciled")
+            if reconciled is False:
+                _apply_unreconciled_warning(status)
+            elif reconciled is True:
+                status["pg_primary_reconciled"] = True
     return status
 
 

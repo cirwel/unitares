@@ -531,9 +531,10 @@ async def reconcile_pg_binding_with_fallback(
          ``(pg_binding, "postgres")``.
       2. If ``pg_write_failed`` is armed for a different owner:
          - If prior PG row coordinates are unknown (cold process failed rebind
-           without ever observing the prior PG row), fail closed with
-           ``(None, "pg_lookup_exception")`` — never overwriting PG and never
-           silently resuming an unknown owner.
+           without ever observing the prior PG row), fail closed on this read
+           with ``(None, "pg_lookup_exception")``, evict the un-healable
+           fallback, and record PG's live ``(pg_uuid, pg_bound_at)`` so the
+           next retry cleanly resolves PostgreSQL without a 24h lockout.
          - If PG already differs from ``(prior_pg_agent_uuid, prior_pg_bound_at)``,
            another writer already committed a newer owner C -> clear stale
            fallback, record C, and return ``(pg_binding, "postgres")``.
@@ -568,7 +569,11 @@ async def reconcile_pg_binding_with_fallback(
     prior_bound_at = _parse_utc_timestamp(mem.get("prior_pg_bound_at"))
     if not prior_uuid or prior_bound_at is None:
         # Cold process had a failed rebind without prior PG row coordinates and
-        # PG now holds a different live owner — fail closed.
+        # PG now holds a different live owner — fail closed on this read, evict
+        # the un-healable fallback, and record PG's live coordinates so the
+        # next retry resolves PG cleanly instead of locking out for SESSION_TTL.
+        _fallback_cache.pop(session_id, None)
+        record_observed_pg_binding(session_id, pg_uuid, pg_bound_at)
         return None, "pg_lookup_exception"
 
     if pg_uuid != str(prior_uuid) or pg_bound_at != prior_bound_at:

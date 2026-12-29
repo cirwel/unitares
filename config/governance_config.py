@@ -1655,8 +1655,18 @@ def session_mirror_apply_enabled() -> bool:
     When ON, session resolution, onboard pin lookups, and identity anchor
     recovery read PostgreSQL first (with transitional read-through to Redis on
     clean PostgreSQL miss only when Redis is explicitly configured and enabled).
-    Set to "0"/"false"/"off"/"no" for emergency rollback to legacy Redis-first
-    resolution.
+    Set to "0"/"false"/"off"/"no" (with Redis enabled) for emergency rollback
+    to legacy Redis-first resolution. Rollback caveats: (1) rollback reads
+    Redis -> core.sessions with no PostgreSQL-to-Redis backfill, so
+    persist=False lazy sessions, onboard pins, and identity anchors created
+    while Redis was disabled will not resolve after rollback (persisted
+    core.sessions identities still resolve, and lazy clients re-onboard
+    cleanly); (2) running with APPLY=0 automatically clears
+    core.runtime_state (session_primary_mode) and host stamps so returning to
+    APPLY=1 triggers re-reconciliation, where any PG-only rows from before
+    rollback surface as pg_only_shadow (exit 4) requiring explicit
+    --prefer-redis (UNITARES_PREFER_REDIS_MIGRATION=1) or --prefer-postgres
+    (UNITARES_PREFER_POSTGRES_MIGRATION=1).
     """
     return os.getenv("UNITARES_SESSION_MIRROR_APPLY", "1").strip().lower() not in {"0", "false", "off", "no"}
 

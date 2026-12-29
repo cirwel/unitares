@@ -289,26 +289,74 @@ class SessionMixin:
             ]
             if include_agent_label:
                 params.append(agent_label)
-            guard_conditions: list[str] = []
-            if mint_guard:
-                guard_conditions.append(
-                    "(core.session_bindings.agent_uuid = EXCLUDED.agent_uuid "
-                    "OR (core.session_bindings.expires_at IS NOT NULL "
-                    "AND core.session_bindings.expires_at <= now()))"
-                )
+
+            # Exact-row CAS heal path: MUST execute a pure conditional UPDATE
+            # (never INSERT ... ON CONFLICT) so deleting row A between read and
+            # heal matches 0 rows instead of recreating the deleted binding!
             if expected_agent_uuid is not None and parsed_expected_bound_at is not None:
                 params.append(expected_agent_uuid)
                 uuid_param = f"${len(params)}"
                 params.append(parsed_expected_bound_at)
                 bound_param = f"${len(params)}"
-                guard_conditions.append(
-                    f"((core.session_bindings.agent_uuid = {uuid_param} "
-                    f"AND core.session_bindings.bound_at = {bound_param}) "
-                    f"OR (core.session_bindings.expires_at IS NOT NULL "
-                    f"AND core.session_bindings.expires_at <= now()))"
-                )
+                if include_agent_label:
+                    label_set_sql = """,
+                    agent_label         = CASE
+                        WHEN core.session_bindings.agent_uuid = $2
+                             AND (core.session_bindings.expires_at IS NULL OR core.session_bindings.expires_at > now())
+                        THEN COALESCE($10::text, core.session_bindings.agent_label)
+                        ELSE $10::text
+                    END"""
+                else:
+                    label_set_sql = ""
+                where_conditions = [
+                    "core.session_bindings.session_key = $1",
+                    f"core.session_bindings.agent_uuid = {uuid_param}",
+                    f"core.session_bindings.bound_at = {bound_param}",
+                    "(core.session_bindings.expires_at IS NULL OR core.session_bindings.expires_at > now())",
+                ]
+                if mint_guard:
+                    where_conditions.append("core.session_bindings.agent_uuid = $2")
+                where_sql = " AND ".join(where_conditions)
+                sql = f"""
+                    UPDATE core.session_bindings SET
+                        agent_uuid          = $2,
+                        public_agent_id     = $3,
+                        display_agent_id    = $4,
+                        api_key_hash        = $5,
+                        spawn_reason        = CASE
+                            WHEN core.session_bindings.agent_uuid = $2
+                                 AND (core.session_bindings.expires_at IS NULL OR core.session_bindings.expires_at > now())
+                            THEN COALESCE($6::text, core.session_bindings.spawn_reason)
+                            ELSE $6::text
+                        END,
+                        bind_ip_ua          = CASE
+                            WHEN core.session_bindings.agent_uuid = $2
+                                 AND (core.session_bindings.expires_at IS NULL OR core.session_bindings.expires_at > now())
+                            THEN COALESCE($7::text, core.session_bindings.bind_ip_ua)
+                            ELSE $7::text
+                        END,
+                        bound_at            = CASE
+                            WHEN $7::text IS NOT NULL
+                                 OR core.session_bindings.agent_uuid <> $2
+                                 OR (core.session_bindings.expires_at IS NOT NULL AND core.session_bindings.expires_at <= now())
+                            THEN now()
+                            ELSE core.session_bindings.bound_at
+                        END,
+                        trajectory_required = $8,
+                        bind_count          = core.session_bindings.bind_count + 1,
+                        expires_at          = $9{label_set_sql}
+                    WHERE {where_sql}
+                    RETURNING FALSE AS inserted, bound_at
+                """
+                async with self.acquire() as conn:
+                    return await conn.fetchrow(sql, *params)
+
             guard_clause = (
-                "WHERE " + " AND ".join(guard_conditions) if guard_conditions else ""
+                "WHERE (core.session_bindings.agent_uuid = EXCLUDED.agent_uuid "
+                "OR (core.session_bindings.expires_at IS NOT NULL "
+                "AND core.session_bindings.expires_at <= now()))"
+                if mint_guard
+                else ""
             )
             if include_agent_label:
                 cols_sql = "bound_at, expires_at, agent_label"
@@ -443,20 +491,28 @@ class SessionMixin:
         updated.
         """
         async with self.acquire() as conn:
-            result = await conn.execute(
+            row = await conn.fetchrow(
                 """
                 UPDATE core.session_bindings
                 SET bind_ip_ua = $3,
                     bound_at = now()
                 WHERE session_key = $1 AND agent_uuid = $2
                   AND bind_ip_ua IS DISTINCT FROM $3
+                RETURNING bound_at
                 """,
                 session_key, agent_uuid, bind_ip_ua,
             )
-            if result == "UPDATE 1":
+            if row is not None:
+                bound_at = row.get("bound_at") if hasattr(row, "get") else None
                 try:
-                    from src.cache.session_cache import clear_observed_pg_binding
-                    clear_observed_pg_binding(session_key)
+                    from src.cache.session_cache import (
+                        clear_observed_pg_binding,
+                        record_observed_pg_binding,
+                    )
+                    if bound_at is not None:
+                        record_observed_pg_binding(session_key, agent_uuid, bound_at)
+                    else:
+                        clear_observed_pg_binding(session_key)
                 except Exception:
                     pass
                 return True

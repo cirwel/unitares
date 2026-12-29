@@ -1991,19 +1991,33 @@ async def test_cold_process_failed_rebind_conflict_fails_closed(monkeypatch):
              patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
              patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
              patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+            # Read 1 fails closed without overwriting PG, evicts un-healable
+            # fallback, and records PG's live owner so retries do not lock out!
             res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
             assert res.get("resume_failed") is True
             assert res.get("error") == "session_resolve_miss"
             assert res.get("reason") == "pg_lookup_exception"
             assert res.get("agent_uuid") != au_a
             fake_db.upsert_session_binding.assert_not_awaited()
-            assert _fallback_cache[sk]["pg_write_failed"] is True
+            assert sk not in _fallback_cache
 
+            # Direct SessionCache.get() with an armed cold-process fallback also
+            # fails closed on Read 1 (raise_on_pg_error=True vs False).
+            bind_in_memory_fallback(sk, au_b, display_agent_id="ColdFailedB", pg_write_failed=True, prior_pg_snapshot=(None, None))
             with pytest.raises(RuntimeError, match="PostgreSQL session binding lookup failed"):
                 await SessionCache().get(sk)
+            assert sk not in _fallback_cache
+
+            bind_in_memory_fallback(sk, au_b, display_agent_id="ColdFailedB", pg_write_failed=True, prior_pg_snapshot=(None, None))
             sc_res = await SessionCache().get(sk, raise_on_pg_error=False)
             assert sc_res is None
+            assert sk not in _fallback_cache
             fake_db.upsert_session_binding.assert_not_awaited()
+
+            # Retry after eviction cleanly resolves PG's live owner A!
+            retry_res = await SessionCache().get(sk)
+            assert retry_res is not None
+            assert retry_res["agent_id"] == au_a
     finally:
         _fallback_cache.clear()
         _observed_pg_rows.clear()
@@ -2100,7 +2114,9 @@ async def test_live_pg_upsert_session_binding_exact_row_cas_atomic_guard():
             ) is None
             assert (await backend.get_session_binding(sk))["agent_uuid"] == au_b
 
-            # Expired row is reclaimable even when expected coords do not match!
+            # Expired row with stale CAS coords is rejected (consistent with a
+            # deleted/reaped row — CAS UPDATE never resurrects expired/deleted
+            # bindings), while a normal non-CAS upsert reclaims the expired row.
             await conn.execute(
                 "UPDATE core.session_bindings SET expires_at = now() - INTERVAL '5 minutes' WHERE session_key = $1",
                 sk,
@@ -2112,6 +2128,14 @@ async def test_live_pg_upsert_session_binding_exact_row_cas_atomic_guard():
                 mint_guard=False,
                 expected_agent_uuid=au_a,
                 expected_bound_at=row_a["bound_at"],
+            ) is None
+            assert await backend.get_session_binding(sk) is None
+
+            assert await backend.upsert_session_binding(
+                sk,
+                au_c,
+                expires_at=future,
+                mint_guard=True,
             ) == "updated"
             assert (await backend.get_session_binding(sk))["agent_uuid"] == au_c
         finally:
@@ -3282,3 +3306,142 @@ async def test_persisted_mint_blocked_cache_falls_back_to_own_session_key(monkey
     # First attempt on session_key_x was blocked; fallback bound own_key in both PG and cache!
     assert [sk for sk, _, _ in cached_calls] == [session_key_x, own_key]
     assert [c["session_id"] for c in created_sessions] == [session_key_x, own_key]
+
+
+@pytest.mark.asyncio
+async def test_live_pg_cas_heal_does_not_resurrect_deleted_binding():
+    """Round-40 Codex [P1]: upsert_session_binding() with CAS coordinates MUST
+    execute a conditional UPDATE (never INSERT ... ON CONFLICT) so deleting row
+    A between read and heal matches 0 rows, returns None without recreating the
+    binding, and reconcile_pg_binding_with_fallback returns (None, 'miss') while
+    clearing the fallback. Also verifies CAS UPDATE succeeds when row A still
+    exists."""
+    from datetime import datetime, timedelta, timezone
+    from src.cache.session_cache import (
+        _fallback_cache,
+        _observed_pg_rows,
+        bind_in_memory_fallback,
+        reconcile_pg_binding_with_fallback,
+    )
+
+    sk_del = f"mcp-cas-del-{uuid.uuid4().hex[:8]}"
+    sk_ok = f"mcp-cas-ok-{uuid.uuid4().hex[:8]}"
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    async with _live_test_db_conn() as conn:
+        backend = _DirectSessionBackend(conn)
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
+        try:
+            # 1. Row A inserted, then deleted before CAS heal -> MUST NOT resurrect!
+            assert await backend.upsert_session_binding(
+                sk_del, au_a, expires_at=exp,
+            ) == "inserted"
+            pg_row_a = await backend.get_session_binding(sk_del)
+            assert pg_row_a is not None
+            t_a = pg_row_a["bound_at"]
+
+            # Delete row A concurrently (e.g. another worker unbound sk_del).
+            assert await backend.delete_session_binding(sk_del) is True
+            assert await backend.get_session_binding(sk_del) is None
+
+            # Direct CAS upsert against deleted row -> None, row stays absent!
+            cas_res = await backend.upsert_session_binding(
+                sk_del,
+                au_b,
+                expires_at=exp,
+                expected_agent_uuid=au_a,
+                expected_bound_at=t_a,
+            )
+            assert cas_res is None
+            assert await backend.get_session_binding(sk_del) is None
+
+            # Full reconcile_pg_binding_with_fallback with stale read pg_row_a -> (None, "miss") + clears fallback!
+            bind_in_memory_fallback(
+                sk_del,
+                au_b,
+                pg_write_failed=True,
+                prior_pg_snapshot=(au_a, t_a),
+            )
+            with patch("src.db.get_db", return_value=backend):
+                effective, source = await reconcile_pg_binding_with_fallback(sk_del, pg_row_a)
+            assert effective is None
+            assert source == "miss"
+            assert sk_del not in _fallback_cache
+            assert await backend.get_session_binding(sk_del) is None
+
+            # 2. Row A still live with matching (au_a, t_a) -> CAS UPDATE succeeds (A -> B)!
+            assert await backend.upsert_session_binding(
+                sk_ok, au_a, expires_at=exp,
+            ) == "inserted"
+            pg_ok_a = await backend.get_session_binding(sk_ok)
+            assert pg_ok_a is not None
+            cas_ok = await backend.upsert_session_binding(
+                sk_ok,
+                au_b,
+                expires_at=exp,
+                expected_agent_uuid=au_a,
+                expected_bound_at=pg_ok_a["bound_at"],
+            )
+            assert cas_ok == "updated"
+            pg_ok_b = await backend.get_session_binding(sk_ok)
+            assert pg_ok_b is not None
+            assert pg_ok_b["agent_uuid"] == au_b
+        finally:
+            _fallback_cache.clear()
+            _observed_pg_rows.clear()
+            await conn.execute(
+                "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
+                [sk_del, sk_ok],
+            )
+
+
+@pytest.mark.asyncio
+async def test_unknown_prior_failed_rebind_fails_closed_once_then_resolves_pg():
+    """Round-40 Claude [P2] #1: on a cold process with pg_write_failed=True and
+    unknown prior PG coordinates, Read 1 fails closed ('pg_lookup_exception')
+    without overwriting PG AND evicts the un-healable fallback while recording
+    PG's live owner, so Read 2 cleanly resolves PG instead of locking out for 24h."""
+    from datetime import datetime, timezone
+    from src.cache.session_cache import (
+        _fallback_cache,
+        _observed_pg_rows,
+        bind_in_memory_fallback,
+        get_observed_pg_binding,
+        reconcile_pg_binding_with_fallback,
+    )
+
+    sk = f"mcp-cold-rebind-{uuid.uuid4().hex[:8]}"
+    au_b = str(uuid.uuid4())
+    au_c = str(uuid.uuid4())
+    t_c = datetime(2026, 12, 29, 6, 5, 0, tzinfo=timezone.utc)
+    pg_row_c = {"session_key": sk, "agent_uuid": au_c, "bound_at": t_c}
+
+    _fallback_cache.clear()
+    _observed_pg_rows.clear()
+    try:
+        bind_in_memory_fallback(
+            sk, au_b, pg_write_failed=True, prior_pg_snapshot=(None, None),
+        )
+        fake_db = MagicMock()
+        fake_db.upsert_session_binding = AsyncMock(return_value="updated")
+
+        with patch("src.db.get_db", return_value=fake_db):
+            # Read 1: fails closed without overwriting PG, clears fallback, records C!
+            eff1, src1 = await reconcile_pg_binding_with_fallback(sk, pg_row_c)
+            assert eff1 is None
+            assert src1 == "pg_lookup_exception"
+            fake_db.upsert_session_binding.assert_not_awaited()
+            assert sk not in _fallback_cache
+            assert get_observed_pg_binding(sk) == (au_c, t_c)
+
+            # Read 2 (retry): cleanly resolves PG's live owner C!
+            eff2, src2 = await reconcile_pg_binding_with_fallback(sk, pg_row_c)
+            assert eff2 == pg_row_c
+            assert src2 == "postgres"
+            fake_db.upsert_session_binding.assert_not_awaited()
+    finally:
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
