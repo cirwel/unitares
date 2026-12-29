@@ -62,12 +62,12 @@ source_files:
 
 # Agent Lifecycle
 
-**Last Updated:** 2026-12-28
+**Last Updated:** 2026-12-29
 
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.12.0` on 2026-12-28.
+contract `3.13.0` on 2026-12-29.
 
 The minor security exception in 3.7.0 follows 2.5.0 to preserve 3.x negotiation.
 Without proof (`client_session_id`), `health_check` and `admin(action="server_info")`
@@ -254,10 +254,9 @@ or `self_recovery(action="check")` reports blockers or `risk_authority`, read
 
 ## MCP Tools Overview
 
-MCP, REST, and stdio start with a progressive tool surface. Use
-`list_tools(lite=true)` for the full capability index, `describe_tool(tool_name=..., action=...)`
-for full parameter text, and `use_tool(tool_name=..., arguments={...})` for
-tools omitted from the initial listing.
+MCP, REST and stdio start with a subset. Use `list_tools(lite=true)` for
+the full index, `describe_tool(tool_name=..., action=...)` for parameters
+and `use_tool(tool_name=..., arguments={...})` for omitted tools.
 
 - **Essential**: `start_session`, `sync_state`, `check_working_state`,
   `identity`, `health_check`, `search_shared_memory`, `store_finding`,
@@ -266,9 +265,9 @@ tools omitted from the initial listing.
   `export`
 - **Specialized**: `observe`, `config`, `list_tools`, `describe_tool`,
   `use_tool` (and deprecated `call_model` — use `consult(effort="standard")`)
-- **File claims**: before several edits to a file others may touch,
-  `file_claim(action="claim", paths=[...], reason="...")`. Blocks no edit;
-  release with `all=true`.
+- **Advisory claims**. Before editing, `file_claim(action="check", client_session_id=...)`
+  without paths spans checkouts. Claim with `paths`, `reason` and optional
+  `work="org/repo#42"`. Inspect `claimed` and `related_claims`. Release when done.
 - **Active-call notices**: successful calls may carry `knowledge_changes`
   (up to 3 coalesced row pointers); read details before acting and acknowledge
   exact revision UUIDs via `knowledge(action="notices")`.

@@ -1,0 +1,1 @@
+- **Coordination** — The first-run guide shows how to find planned edits. Activity shows active file claims. With interface 3.13.0, `file_claim` reports other agents using the same work label across checkouts. Each agent can still claim its own files.

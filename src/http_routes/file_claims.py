@@ -1,4 +1,4 @@
-"""POST /v1/file-claims/check: who has declared these files, for an edit hook.
+"""Dashboard overview and POST /v1/file-claims/check for an edit hook.
 
 The answer is that of ``file_claim(action='check')``. A hook asks before every
 edit, so this calls that check directly: the read is recorded neither as tool
@@ -22,6 +22,42 @@ from src.services.http_request_parser import (
 )
 
 logger = get_logger(__name__)
+
+
+async def http_active_file_claims(request):
+    """Dashboard readers see totals. Only operators may enumerate private work."""
+    from src import agent_file_claims, dashboard_auth
+    from src.db import get_db
+
+    if not access._check_http_auth(request, http_api_token=os.getenv("UNITARES_HTTP_API_TOKEN")):
+        return access._http_unauthorized()
+    details = (
+        dashboard_auth.dashboard_session_authenticated(request)
+        or dashboard_auth._operator_token_authorized(request)
+    )
+    headers = {"Cache-Control": "no-store"}
+    try:
+        async with get_db().acquire() as conn:
+            if not details:
+                totals = await conn.fetchrow(
+                    """SELECT count(*) AS files, count(DISTINCT holder_id) AS holders
+                         FROM core.file_claims
+                        WHERE released_at IS NULL AND expires_at > clock_timestamp()"""
+                )
+                return JSONResponse({"totals": dict(totals)}, headers=headers)
+            rows, more = await agent_file_claims.active(conn)
+    except Exception as exc:
+        logger.warning("Dashboard file claims unavailable (%s)", type(exc).__name__)
+        return JSONResponse({"error": "File claims unavailable"}, status_code=503, headers=headers)
+    return JSONResponse({
+        "claims": [{
+            "path": row["path"], "work": row["work"], "reason": row["reason"],
+            "holder": (f"{row['holder_name']} ({row['holder_id'][:8]})"
+                       if row["holder_name"] else row["holder_id"]),
+            "expires_at": row["expires_at"].isoformat(),
+        } for row in rows],
+        "has_more": more,
+    }, headers=headers)
 
 
 async def _check(_tool_name: str, arguments: dict[str, Any]) -> Any:

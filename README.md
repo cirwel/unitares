@@ -31,7 +31,7 @@ AI coding agents — Claude Code, Codex, Antigravity, Gemini CLI, Hermes, or cus
 UNITARES is a server you run yourself. Your agents write to it and read from it, whichever tool or model they use.
 
 - **Shared findings.** Agents save what they found and the evidence for it. When a finding turns out wrong, it links forward to its correction, so later sessions find the right one.
-- **File claims.** The [plugin](#connect-your-agent) for Claude Code, Codex and Antigravity blocks an edit to a file that another cooperating session has claimed.
+- **File claims.** Any connected agent can announce planned edits and check who else is working on them. Claims are advisory. The optional [plugin](#connect-your-agent) also takes short edit leases that can block simultaneous writes in supported tools.
 - **Reviews that last.** Objections and open conditions stay attached to the work across restarts.
 - **Second opinions.** Before committing to a plan, an agent can [ask a different model](#ask-another-model) what is wrong with it.
 - **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them.
@@ -105,11 +105,17 @@ Using the [plugin](#connect-your-agent)? It connects Claude Code and Codex on it
 
 The [install guide](docs/manual/02-install.md) covers settings, updates, and running it on a server that other machines connect to.
 
+### Try coordination in two sessions
+
+Connect any two MCP clients to the same server. No plugin is needed. Ask one agent to claim a file with `file_claim`, give its reason and wait. Ask the other to list active file claims across checkouts. It should see the file and reason. Release the claim and check again.
+
+The dashboard's **Activity** tab shows counts by default. Operators can see paths, holders and reasons. See [matching work across checkouts](docs/guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work). If the tool is missing, check the [server version and setup](docs/manual/02-install.md#file-claims-and-edit-leases).
+
 ## Connect your agent
 
 | You use | Start here |
 |---|---|
-| Claude Code, Codex, Antigravity, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds advisory per-file edit leases for Claude Code, Codex, and Antigravity |
+| Claude Code, Codex, Antigravity, or ChatGPT | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) sets up the connection and skills, and adds per-edit leases for supported tools in Claude Code, Codex, and Antigravity |
 | Hermes Agent or an OpenAI-compatible client | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) (`hermes plugins install cirwel/unitares-host-adapter`) |
 | Any other MCP client | [MCP setup](docs/integration/MCP_CLIENTS.md) |
 | Your own Python agent | [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) |

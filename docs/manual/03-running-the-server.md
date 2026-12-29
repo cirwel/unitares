@@ -51,12 +51,13 @@ in one place: [Connecting a client](../integration/MCP_CLIENTS.md).
 
 ## 3.4 The dashboard
 
-Open `http://127.0.0.1:8767/dashboard` (or `/` ). It reads the server's REST endpoints (and `/v1/tools/call`) with the REST auth model (a passkey session or `UNITARES_HTTP_API_TOKEN`), shows a bundled snapshot when the server does not answer, and gives operators a human view of the fleet:
+Open `http://127.0.0.1:8767/dashboard` (or `/` ). It reads the server's REST endpoints (and `/v1/tools/call`) with the REST auth model (a passkey session or `UNITARES_HTTP_API_TOKEN`), and marks unavailable live data. Offline previews can show a bundled snapshot.
 
 - **Overview** — agent-first cards (Agents checked in within the hour, Check-ins by verdict, Dialectic, Discoveries, System Health), then the latest check-in with its risk and EISV readout and a feed over any agent. A resident strip appears only when the deployment configures residents.
 - **EISV** — fleet and per-agent time-series charts.
 - **Agents** — searchable table, filterable by lifecycle, with status, metrics, trust-tier and lineage/supersession badges. The governance views are read-only; archive, resume and review requests go through the MCP tools or CLI.
-- **Discoveries / Dialectic / Activity** — knowledge-graph entries, peer-review sessions, and a live timeline of check-ins, verdicts, and lifecycle events.
+- **Discoveries / Dialectic** — knowledge-graph entries and peer-review sessions.
+- **Activity** — active file claim counts and a live timeline of check-ins, verdicts and lifecycle events. To see files, holders, reasons and expiry times, sign in with a passkey or enter a configured operator token in Security. A fresh install sets up neither credential.
 - **Risk / Security** — the risk trend over time, and passkey and dashboard-session management.
 - **Extensions** — a deployment adds its own tabs (residents, automations and the like) from `UNITARES_DASHBOARD_EXT_DIR`; see [`dashboard/EXTENSIONS.md`](../../dashboard/EXTENSIONS.md).
 - **Phase space** at `/phase` — E/I particles, basin contours, flow field, live updates.
@@ -251,8 +252,8 @@ review requests are refused.
 
 You give up three things:
 
-- **Leases and agent messages.** Agents cannot claim a file or message each
-  other through the server.
+- **Leases and agent messages.** This profile omits the lease plane. Advisory
+  [file claims](02-install.md#file-claims-and-edit-leases) use PostgreSQL directly.
 - **EISV.** A check-in is recorded and returns a receipt, with no score, verdict
   or recommendation.
 - **Some continuity.** An agent that passes its `client_session_id` keeps its

@@ -57,8 +57,10 @@ it, and every tool appears twice.
 
 Claude Code and Codex plugin hooks also take per-file edit leases. Those go to a
 second port, `:8788`, not to `/mcp/`. With the one-command install the
-governance server answers file claims on that port itself; a server deployment
-runs the separate lease plane there.
+governance server handles edit leases on that port itself. A server deployment
+runs the separate lease plane there. Any MCP client can use the advisory
+[`file_claim` tool](../guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work)
+through the ordinary server connection.
 
 For Hermes, install the reviewed `unitares` plugin from the Hermes plugin
 catalog with `hermes plugins install unitares`
