@@ -13,8 +13,16 @@ and support expectations without guessing.
   as separate categories.
 - Decisions prefer reproducible evidence, compatibility, and a smaller public
   contract over feature count.
-- The maintainer makes the final merge and release decision and records
-  non-obvious rationale in the PR, issue, or proposal that carried the work.
+- Agents hold delegated authority to land validated pull requests — including
+  governance-sensitive changes — through the merge queue (or directly where the
+  queue does not arm one) once CI is green and required independent
+  model-family review passes (`AGENTS.md`,
+  [GitHub workflow conventions](operations/github-workflow-conventions.md)).
+- The maintainer holds release authority, merge-queue veto power (removing
+  `approved-to-merge`), and reserved operator decisions (stop rules, spending,
+  external commitments, dismissing security findings, reviewer-family waivers
+  on `second_family_paths`, and changing the delegation table). Non-obvious
+  rationale is recorded in the PR, issue, or proposal that carried the work.
 
 Technical disagreement and negative results are welcome. Participation is
 governed by [CODE_OF_CONDUCT.md](../.github/CODE_OF_CONDUCT.md), and security reports follow
@@ -28,8 +36,9 @@ or maintenance responsibility after demonstrating sound review judgment,
 respect for compatibility and security boundaries, and reliable follow-through.
 
 [`CODEOWNERS`](../.github/CODEOWNERS) records current ownership. A second maintainer would be added there
-before branch protection begins requiring an external approval; the project
-does not simulate independent review while only one maintainer exists.
+before branch protection requires an external human approval; automated
+non-author model-family diff review (`scripts/dev/review_gate.py`) serves as a
+structural check and does not substitute for human maintainership.
 
 ## Releases and project direction
 
