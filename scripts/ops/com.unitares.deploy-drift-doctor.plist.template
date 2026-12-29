@@ -13,15 +13,9 @@
                         bytes on disk but the old module still in memory
 
     THIS DOCTOR NEVER HEALS. Pulling a live checkout and restarting
-    governance-mcp is a production deploy on Lumen's check-in path, which is in
-    the never-automate category (see memory: self-healing-doctor-layer,
-    contract item 2). It diagnoses, escalates a fingerprinted finding, and
-    closes that finding when the drift clears.
-
-    Motivating incident (2026-07-28): unitares-pi-plugin #8 — Steward's missing
-    core.agent_state write — merged with green CI and then sat dark in
-    production for a day because the live checkout was never pulled. Found by a
-    human asking "merged?", not by any detector.
+    governance-mcp is a production deploy on the live check-in path, which is
+    kept manual rather than automated. It diagnoses, escalates a fingerprinted
+    finding, and closes that finding when the drift clears.
 
     Before installing, substitute the placeholders:
       __DEPLOY_DRIFT_SURFACES__ -> absolute path to reviewed surfaces JSON

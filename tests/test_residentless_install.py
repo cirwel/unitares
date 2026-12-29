@@ -449,3 +449,42 @@ def test_unitares_tui_renders_with_no_residents():
     app.data = data
     assert app.residents() == []
     assert app.handle(ord("j")) is True  # navigation on an empty roster must not crash
+
+
+def test_ops_plists_contain_no_personal_fleet_roster():
+    """Shipped LaunchAgent plists must keep UNITARES_RESIDENTS empty and avoid personal fleet rosters."""
+    import re
+    from pathlib import Path
+
+    ops_dir = Path(__file__).resolve().parents[1] / "scripts" / "ops"
+    all_identities = re.compile(
+        r"\b(?:Lumen|Vigil|Sentinel|Watcher|Steward|Chronicler)\b", re.IGNORECASE
+    )
+    non_sentinel_identities = re.compile(
+        r"\b(?:Lumen|Vigil|Watcher|Steward|Chronicler)\b", re.IGNORECASE
+    )
+    residents_key_re = re.compile(
+        r"<key>\s*UNITARES_RESIDENTS\s*</key>\s*<string>(.*?)</string>",
+        re.DOTALL,
+    )
+
+    plist_files = sorted(
+        list(ops_dir.glob("*.plist")) + list(ops_dir.glob("*.plist.template"))
+    )
+    assert plist_files
+
+    for path in plist_files:
+        text = path.read_text(encoding="utf-8")
+        # Every shipped plist/template must leave UNITARES_RESIDENTS empty or as an
+        # explicit placeholder — never a hardcoded personal fleet roster.
+        for match in residents_key_re.finditer(text):
+            val = match.group(1).strip()
+            assert val in ("", "__UNITARES_RESIDENTS__"), (
+                f"{path.name} ships hardcoded UNITARES_RESIDENTS={val!r}"
+            )
+        # governance-mcp.plist must not name any fleet identity (including Sentinel);
+        # sibling plists (which include the Sentinel subsystem templates) must not
+        # name any of the other personal fleet residents.
+        pattern = all_identities if path.name == "com.unitares.governance-mcp.plist" else non_sentinel_identities
+        matches = sorted(set(pattern.findall(text)))
+        assert not matches, f"Personal fleet resident name(s) found in {path.name}: {matches}"

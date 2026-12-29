@@ -8,9 +8,9 @@
 
     Why it exists: the doctor's live checks ran NOWHERE. No launchd job invoked
     it and CI imports it only for check_dockerfile_pinned_tags, a static check.
-    Detectors for silent failure were themselves silent — Sentinel was
-    governance-dark 24h from 2026-07-29 and Watcher was dead a month, and checks
-    that would have caught both already existed.
+    Detectors for silent failure were themselves silent — background services
+    could go dark for days even when checks that would have caught it already
+    existed.
 
     THIS DOCTOR NEVER HEALS. It diagnoses, escalates, and closes its own finding
     when the check returns to PASS.

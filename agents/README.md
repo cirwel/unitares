@@ -26,23 +26,24 @@ governance database directly, or receive a privileged measurement path.
 ## Residents that have moved out
 
 A deployment's residents belong in its deployment repository, built on the
-public SDK. Three that used to live here moved out on that basis: the
-code-watcher resident (Watcher, `agents/watcher/`), the daily metrics
-scraper (Chronicler, `agents/chronicler/`), and the janitorial health
-resident (Vigil, `agents/vigil/`). The residents still in this tree
-are slated to follow. Core keeps only what a deployment-owned resident reads
-through: the Watcher state-location contract (`src/watcher_state_reader.py`)
-and the extra-metrics-catalog mechanism (`UNITARES_METRICS_CATALOG_EXTRA`).
+public SDK. Earlier deployment-specific residents moved out on that basis; the
+reference residents still in this tree are slated to follow. Core keeps only
+generic deployment extension mechanisms such as the extra-metrics-catalog
+hook (`UNITARES_METRICS_CATALOG_EXTRA`) and deployment-owned route packs
+(`UNITARES_ROUTE_PACKS_FILE`).
 
-The branch-hygiene sweep that sat beside them (`agents/vigil_hygiene/`) is not
-a resident: it is a git tool the workspace closeout script uses, and now lives
-at `scripts/dev/branch_hygiene/`.
+The branch-hygiene sweep (`scripts/dev/branch_hygiene/`) is not a resident: it
+is a git tool the workspace closeout script uses.
 
 ## Running your own
 
 To deploy your own residents, depend on `unitares-sdk` and follow the `run_cycle` pattern shown in `sentinel/agent.py`.
 
-Lumen (the embodied agent) lives in a separate repo (`anima-mcp`) and shows that a resident can run **out-of-tree** — it is declared through `UNITARES_RESIDENTS` like any other. It is *not* an SDK consumer, though: it talks to governance directly and imports nothing from `unitares_sdk`. As of 2026-08, every SDK consumer is in this repo, so the `sdk-package` CI job is what stands in for an outside consumer.
+An embodied or edge resident can also run **out-of-tree** and declare itself
+through `UNITARES_RESIDENTS` like any other — it can talk to governance
+directly without importing `unitares_sdk`. As of 2026-08, every SDK consumer is
+in this repo, so the `sdk-package` CI job is what stands in for an outside
+consumer.
 
 Install it from PyPI (or `-e agents/sdk` from a checkout):
 

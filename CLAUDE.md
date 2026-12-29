@@ -5,7 +5,6 @@ Claude Code bootstrap (`unitares-governance-plugin` owns the adapter bundle and 
 ## Claude-specific wiring
 
 - **Identity:** the plugin `session-start` hook binds this process and the pre-call hook threads its `client_session_id`; do not mint a second identity with `start_session(force_new=true)`. Machine-local hooks are wired in `~/.claude/settings.json`; verify registrations there, since retired scripts stay on disk.
-- **Watcher:** external (`UNITARES_WATCHER_AGENT`). Close findings with `python3 "$UNITARES_WATCHER_AGENT" --resolve|--dismiss <fingerprint> --agent-id <your-uuid>` and cite fingerprints in commits.
 - **Subagents & memory:** definitions live in `agents/` (`scripts/dev/check-repo-scope.sh` rejects tracked `.claude/`); install by copying to `~/.claude/agents/`, and mirror to the plugin with `scripts/dev/sync-plugin-agents.sh`. Harness memory (`MEMORY.md`, `.claude/agent-memory/`) is a private cache, not identity or shared memory.
 - **Local overlay:** gitignored `.claude/CLAUDE.md` wins on local conflicts. `commands/*.md` and `.unitares/session.json` are Codex-only.
 

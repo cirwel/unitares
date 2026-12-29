@@ -1106,8 +1106,10 @@ def test_core_record_tools_are_never_refused(no_assessor):
     for tool, arguments in (
         ("process_agent_update", {}), ("sync_state", {}), ("get_governance_metrics", {}),
         ("check_working_state", {}), ("record_result", {}), ("outcome_event", {}),
-        ("knowledge", {"action": "search"}), ("store_finding", {}),
+        ("knowledge", {"action": "search"}), ("store_finding", {}), ("update_finding", {}),
         ("search_shared_memory", {}), ("request_review", {}), ("dialectic", {"action": "request"}),
+        ("file_claim", {"action": "claim"}), ("file_claim", {"action": "check"}),
+        ("file_claim", {"action": "release"}), ("consult", {}),
         ("export", {"action": "file", "complete_package": True}),
         ("onboard", {}), ("start_session", {}), ("identity", {}), ("agent", {"action": "get"}),
     ):
