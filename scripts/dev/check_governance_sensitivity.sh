@@ -226,6 +226,7 @@ _TREE_DEF_IDS: frozenset[int] = frozenset()
 _TREE_TOUCHES_BUILTINS: bool = False
 _TREE_PARAM_MUTATOR_IDS: frozenset[int] = frozenset()
 _TREE_CM_DUNDER_MUTATOR_IDS: frozenset[int] = frozenset()
+_TREE_CM_DUNDER_MUTATOR_NAMES: frozenset[str] = frozenset()
 _TREE_PARAM_ATTR_DELETER_IDS: frozenset[int] = frozenset()
 _TREE_INST_CLS_MUTATOR_IDS: frozenset[int] = frozenset()
 _CUR_SCOPE_KIND: str = "module"
@@ -3923,9 +3924,11 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
     own_methods: dict[str, list[ast.FunctionDef]] = {}
     forbidden_cls_names = {"__enter__", "__exit__", "__new__"}
 
-    def _node_has_own_scope_cm_mutation(node: ast.AST) -> bool:
+    def _node_has_own_scope_cm_mutation(node: ast.AST, *, include_nested_defs: bool = False) -> bool:
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not include_nested_defs and isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
                 continue
             if isinstance(child, ast.Attribute) and isinstance(child.ctx, (ast.Store, ast.Del)):
                 if _is_cm_dunder_or_stdlib_attr(child.attr):
@@ -3959,7 +3962,7 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
                     )
                 ):
                     return True
-            if _node_has_own_scope_cm_mutation(child):
+            if _node_has_own_scope_cm_mutation(child, include_nested_defs=include_nested_defs):
                 return True
         return False
 
@@ -4026,21 +4029,48 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
     while queue:
         cur_m = queue.pop()
         for fn_node in own_methods.get(cur_m, ()):
-            if _node_has_own_scope_cm_mutation(fn_node):
+            if _node_has_own_scope_cm_mutation(fn_node, include_nested_defs=True):
                 return False
             fn_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
             recv_name = fn_args[0].arg if fn_args else None
+            recv_or_cls = {recv_name, stmt.name} - {None}
             for sub in ast.walk(fn_node):
-                if (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Attribute)
-                    and isinstance(sub.func.value, ast.Name)
-                    and sub.func.value.id in ({recv_name, stmt.name} - {None})
-                    and sub.func.attr in own_methods
-                    and sub.func.attr not in reachable_names
-                ):
-                    reachable_names.add(sub.func.attr)
-                    queue.append(sub.func.attr)
+                if isinstance(sub, ast.Call):
+                    if (
+                        isinstance(sub.func, ast.Attribute)
+                        and isinstance(sub.func.value, ast.Name)
+                        and sub.func.value.id in recv_or_cls
+                        and sub.func.attr in own_methods
+                    ):
+                        if sub.func.attr not in reachable_names:
+                            reachable_names.add(sub.func.attr)
+                            queue.append(sub.func.attr)
+                    elif (
+                        isinstance(sub.func, ast.Name)
+                        and sub.func.id == "getattr"
+                        and len(sub.args) >= 2
+                        and isinstance(sub.args[0], ast.Name)
+                        and sub.args[0].id in recv_or_cls
+                    ):
+                        if isinstance(sub.args[1], ast.Constant) and isinstance(sub.args[1].value, str):
+                            if sub.args[1].value in own_methods and sub.args[1].value not in reachable_names:
+                                reachable_names.add(sub.args[1].value)
+                                queue.append(sub.args[1].value)
+                        else:
+                            for om in own_methods:
+                                if om not in reachable_names:
+                                    reachable_names.add(om)
+                                    queue.append(om)
+                    elif (
+                        isinstance(sub.func, ast.Name)
+                        and sub.func.id in _TREE_CM_DUNDER_MUTATOR_NAMES
+                        and any(
+                            isinstance(n, ast.Name) and n.id in recv_or_cls
+                            for a in list(sub.args) + [kw.value for kw in sub.keywords]
+                            for n in ast.walk(a)
+                        )
+                    ):
+                        return False
     return not _node_has_truthy_return_or_yield(exit_fns[0])
 
 
@@ -5260,7 +5290,7 @@ def _exec_stmts(stmts: list[ast.stmt], entry: State, ctx: _ScopeCtx) -> ExecResu
 def defined_python_symbols(file_path: Path) -> set[str]:
     """Names operatively defined in module/class scope or self/cls attrs, excluding imports and alias pass-throughs."""
     global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_DEF_IDS, _TREE_TOUCHES_BUILTINS
-    global _TREE_PARAM_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_IDS, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
+    global _TREE_PARAM_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_NAMES, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
     global _CUR_SCOPE_KIND, _CUR_ENCLOSING_CLS_ID, _TREE_FN_WIPED_MODULE, _TREE_READONLY_VARS
     resolved_file = file_path.resolve()
     prev_globals = (
@@ -5270,6 +5300,7 @@ def defined_python_symbols(file_path: Path) -> set[str]:
         _TREE_TOUCHES_BUILTINS,
         _TREE_PARAM_MUTATOR_IDS,
         _TREE_CM_DUNDER_MUTATOR_IDS,
+        _TREE_CM_DUNDER_MUTATOR_NAMES,
         _TREE_PARAM_ATTR_DELETER_IDS,
         _TREE_INST_CLS_MUTATOR_IDS,
         _CUR_SCOPE_KIND,
@@ -5293,6 +5324,7 @@ def defined_python_symbols(file_path: Path) -> set[str]:
             _TREE_TOUCHES_BUILTINS,
             _TREE_PARAM_MUTATOR_IDS,
             _TREE_CM_DUNDER_MUTATOR_IDS,
+            _TREE_CM_DUNDER_MUTATOR_NAMES,
             _TREE_PARAM_ATTR_DELETER_IDS,
             _TREE_INST_CLS_MUTATOR_IDS,
             _CUR_SCOPE_KIND,
@@ -5304,7 +5336,7 @@ def defined_python_symbols(file_path: Path) -> set[str]:
 
 def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[str]:
     global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_DEF_IDS, _TREE_TOUCHES_BUILTINS
-    global _TREE_PARAM_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_IDS, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
+    global _TREE_PARAM_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_IDS, _TREE_CM_DUNDER_MUTATOR_NAMES, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
     global _TREE_FN_WIPED_MODULE, _TREE_READONLY_VARS
     _TREE_FILE_PATH = resolved_file
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
@@ -5337,6 +5369,12 @@ def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[st
         for n in ast.walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
         and _callable_mutates_cm_dunders(n)
+    )
+    _TREE_CM_DUNDER_MUTATOR_NAMES = frozenset(
+        n.name
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and id(n) in _TREE_CM_DUNDER_MUTATOR_IDS
     )
     _TREE_PARAM_ATTR_DELETER_IDS = frozenset(
         id(n)

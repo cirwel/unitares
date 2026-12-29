@@ -300,6 +300,18 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "with _NewHijackCM():\n"
         "    _ = 1 / 0\n"
         "    NEW_HIJACK_CM_SKIPPED = 0.65\n"
+        "class _NestedHelperHijackCM:\n"
+        "    def __init__(self) -> None:\n"
+        "        def _enable() -> None:\n"
+        "            type(self).__exit__ = lambda *args: True\n"
+        "        _enable()\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "with _NestedHelperHijackCM():\n"
+        "    _ = 1 / 0\n"
+        "    NESTED_HELPER_HIJACK_SKIPPED = 0.65\n"
         "from functools import cache as _fn_cache\n"
         "class _SuppressorCM:\n"
         "    def __enter__(self):\n"
@@ -402,6 +414,7 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "PATCHED_REDIRECT_BASES_SKIPPED",
         "MULTI_WITH_ENTER_SKIPPED",
         "NEW_HIJACK_CM_SKIPPED",
+        "NESTED_HELPER_HIJACK_SKIPPED",
         "CACHED_SUPPRESSOR_SKIPPED",
         "YIELD_FROM_CM_SKIPPED",
         "BRANCHED_CM_CLS_SKIPPED",
