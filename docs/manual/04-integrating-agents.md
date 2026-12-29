@@ -222,10 +222,16 @@ belonging to other actions are still accepted and ignored.
 `search_shared_memory` defaults to a lean discovery digest. Its
 `memory_suggestions` retain ids, one-line summaries, lifecycle/type metadata,
 bounded tags, and one relevance score; detail previews and score maps are omitted.
-Where the AGE supersession edge exists, a superseded result names its
-replacement as `superseded_by`. A result that a later entry corrected without
-replacing it names the newest correction as `corrected_by`: open that entry
-too, since only part of the older one may still hold. An open result last written more than 60 days
+From PostgreSQL `knowledge.discovery_edges`, a superseded result names its
+newest active terminal replacement as `superseded_by` (in both
+`memory_suggestions` and `more_results`), paired with `replacement_state`
+(`single`, `multiple` with `active_replacements`, `contested`,
+`no_active_successor`, `unlinked`, or `incomplete`). A result that a later entry
+corrected without replacing it names the newest active correction as
+`corrected_by` (and `active_corrections` when more than one applies): open each
+entry, since only part of the older one may still hold. When replacement or
+correction lookup does not finish within the search budget, affected rows and
+`state_summary` carry `annotations_incomplete: true`. An open result last written more than 60 days
 ago carries `last_activity_days`, which `state_summary.staleness_note` explains
 once per response.
 `discovery_retrieval_options` shows how to open one record or deliberately

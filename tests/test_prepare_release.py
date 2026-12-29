@@ -353,3 +353,144 @@ def test_after_merge_takes_the_version_from_the_merged_commit_and_refuses_unknow
     rc = prepare_release.main(["--root", str(repo), "--after-merge", "--sha", missing, "--output-dir", str(out)])
     assert rc == 1
     assert "unitares-github -- git fetch origin master" in capsys.readouterr().err
+
+
+def test_quickstart_and_migration_checks_fail_closed_on_git_error(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "init")
+
+    with pytest.raises(RuntimeError, match="git log failed"):
+        prepare_release.check_quickstart_gate(repo, "v9.9.9-missing")
+    with pytest.raises(RuntimeError, match="git diff failed"):
+        prepare_release.detect_migrations_since(repo, "v9.9.9-missing")
+
+
+def test_prepare_release_refuses_dirty_tree_and_double_bump(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "v1.0.0")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+
+    # Dirty tree guard when --require-clean is set
+    (repo / "VERSION").write_text("1.0.1\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="uncommitted tracked changes"):
+        prepare_release.prepare_release(
+            repo_root=repo, part="patch", release_date="2026-12-29", require_clean=True
+        )
+
+    # Committed untagged VERSION bump guard prevents blind retry double-bump
+    _git(repo, "add", "VERSION")
+    _git(repo, "commit", "-q", "-m", "prep v1.0.1")
+    with pytest.raises(RuntimeError, match="refusing to double-bump"):
+        prepare_release.prepare_release(
+            repo_root=repo, part="patch", release_date="2026-12-29"
+        )
+
+
+def test_release_status_reports_cadence_breaking_and_prune_split(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    import json
+
+    repo = tmp_path / "repo"
+    (repo / "docs" / "changelog.d").mkdir(parents=True)
+    (repo / "skills" / ".attestations" / "demo").mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    (repo / "PUBLISHED_VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "v1.0.0")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+
+    (repo / "docs" / "changelog.d" / "breaking-foo.md").write_text("- breaking (#2)\n", encoding="utf-8")
+    for idx in range(10):
+        (repo / "skills" / ".attestations" / "demo" / f"20261201T00000{idx}Z.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "feat!: breaking change (#2)")
+
+    report = prepare_release.release_status(
+        repo, cadence_commits=50, prune_keep=3, prune_split_threshold=5, today="2026-12-29"
+    )
+    assert report["version"] == "1.0.0"
+    assert report["published_version"] == "1.0.0"
+    assert report["latest_tag"] == "v1.0.0"
+    assert report["in_flight_release"] is False
+    assert report["commits_since_tag"] == 1
+    assert report["changelog_fragments"] == 1
+    assert report["has_breaking_fragment"] is True
+    assert report["suggested_part"] == "major"
+    assert report["ready_for_cadence"] is True
+    assert report["attestation_prune_count"] == 7
+    assert report["needs_split_prune_pr"] is True
+
+    rc = prepare_release.main(["--root", str(repo), "--status", "--date", "2026-12-29"])
+    assert rc == 0
+    cli_report = json.loads(capsys.readouterr().out)
+    assert cli_report["suggested_part"] == "major"
+    assert cli_report["attestation_prune_count"] == 7
+
+
+def test_estimate_attestation_prune_respects_protected_vouchers(tmp_path: Path):
+    import json
+    from scripts.client._check_freshness import skill_text_digest
+
+    repo = tmp_path / "repo"
+    skill_dir = repo / "skills" / "demo"
+    att_dir = repo / "skills" / ".attestations" / "demo"
+    skill_dir.mkdir(parents=True)
+    att_dir.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: demo\n---\n# Demo\n", encoding="utf-8")
+    current_digest = skill_text_digest(skill_md)
+
+    # 6 records all certifying the current SKILL.md with distinct (source, digest) pairs:
+    # every record is protected and none may be pruned.
+    for idx in range(6):
+        (att_dir / f"20261201T00000{idx}Z.json").write_text(
+            json.dumps({
+                "skill_digest": current_digest,
+                "source_digests": {f"unitares/src/mod_{idx}.py": f"sha256:d{idx}"},
+            }),
+            encoding="utf-8",
+        )
+    assert prepare_release.estimate_attestation_prune_count(repo, keep=3, projects_root=tmp_path) == 0
+
+
+def test_prepare_release_git_range_failure_leaves_working_tree_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "v1.0.0")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+
+    monkeypatch.setattr(
+        prepare_release,
+        "check_quickstart_gate",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("git log failed")),
+    )
+    with pytest.raises(RuntimeError, match="git log failed"):
+        prepare_release.prepare_release(
+            repo_root=repo, part="patch", release_date="2026-12-29", dry_run=False
+        )
+    assert (repo / "VERSION").read_text(encoding="utf-8").strip() == "1.0.0"

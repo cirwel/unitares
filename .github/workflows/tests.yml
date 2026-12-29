@@ -1060,6 +1060,8 @@ jobs:
         macos_matches_allowlist() {
           case "$1" in
             src/__init__.py|\
+            src/http_routes/__init__.py|\
+            src/http_routes/dashboard_paths.py|\
             src/substrate/__init__.py|\
             src/substrate/peer_attestation.py|\
             src/uds_listener.py|\
@@ -1069,6 +1071,7 @@ jobs:
             scripts/unitares|\
             tests/__init__.py|\
             tests/test_db_utils.py|\
+            tests/test_dashboard_macos_paths.py|\
             tests/test_substrate_peer_attestation.py|\
             tests/test_uds_listener.py|\
             tests/test_unitares_cli_script.py|\
@@ -1213,9 +1216,11 @@ jobs:
     # the selected tests need neither Postgres nor Redis. `--noconftest` keeps
     # the 470-file tests/conftest.py out of this job's runtime closure while
     # env vars preserve the root conftest.py guards (EnvLeakGuard is omitted).
-    # Note: three pre-existing macOS/APFS-guarded tests in test_hub_handoff.py
-    # and test_dashboard_token_injection.py import dashboard_auth/server routes
-    # and remain tracked outside this lightweight slice (see test_macos_scope.py).
+    # Note: three pre-existing full-stack macOS/APFS integration tests in
+    # test_hub_handoff.py and test_dashboard_token_injection.py import
+    # dashboard_auth/server routes and run in macos-nightly.yml (while the
+    # pure-stdlib APFS inode-alias classifier they rely on runs here via
+    # tests/test_dashboard_macos_paths.py; see test_macos_scope.py).
     # Every selected test must run, so a skip fails the job rather than passing quietly.
     name: macos platform tests
     needs: macos-scope
@@ -1269,6 +1274,7 @@ jobs:
           tests/test_unitares_cli_script.py::test_install_commands_refuse_a_launchd_install \
           tests/test_lease_plane_canonicalize.py::test_canonicalize_resolves_var_to_private_var_on_macos \
           tests/test_lease_plane_canonicalize.py::test_file_canonicalization_case_insensitive_apfs \
+          tests/test_dashboard_macos_paths.py \
           --noconftest -q -rs -p no:cacheprovider | tee macos-tests.log
         if grep -q '^SKIPPED' macos-tests.log; then
           echo "::error::a macOS-only test skipped on macOS; see the summary above"

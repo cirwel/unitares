@@ -21,9 +21,11 @@ SHA_A = "a" * 40
 SHA_B = "b" * 40
 ZERO_SHA = "0" * 40
 
-# Pre-existing macOS-guarded tests outside the lightweight macos-platform slice.
-# Adding a new darwin/APFS skip anywhere under tests/ fails until it is either
-# selected in tests.yml or explicitly acknowledged here.
+# Full-stack macOS-guarded integration tests outside the lightweight PR
+# macos-platform slice because they import dashboard_auth/server routes.
+# They MUST still be covered by macos-nightly.yml; adding any new darwin/APFS
+# skip anywhere under tests/ fails until it is selected in tests.yml (or added
+# here AND to macos-nightly.yml).
 KNOWN_UNCOVERED_MACOS_TESTS = {
     "tests/test_hub_handoff.py::test_the_real_socket_listener_stamps_what_the_gate_reads",
     "tests/test_hub_handoff.py::test_a_case_alias_of_the_approval_page_is_refused_where_it_resolves",
@@ -37,6 +39,10 @@ def _scope_script() -> str:
 
 def _pytest_step(workflow_jobs: dict, job_id: str) -> dict:
     return next(s for s in workflow_jobs[job_id]["steps"] if "pytest" in s.get("run", ""))
+
+
+def _pytest_steps(workflow_jobs: dict, job_id: str) -> list[dict]:
+    return [s for s in workflow_jobs[job_id]["steps"] if "pytest" in s.get("run", "")]
 
 
 def _pytest_targets(step: dict) -> tuple[str, ...]:
@@ -555,6 +561,9 @@ def test_macos_allowlist_covers_selected_target_import_closure(tmp_path):
     assert "src/lease_plane/__init__.py" not in imported
     assert "src/services/mcp_transport_service.py" not in imported
     assert "agents/sdk/src/unitares_sdk/lease_plane/canonicalize.py" in imported
+    assert "src/http_routes/dashboard_paths.py" in imported
+    assert "src/http_routes/dashboard.py" not in imported
+    assert "src/dashboard_auth.py" not in imported
     assert "src/substrate/peer_attestation.py" in imported
     assert "src/uds_listener.py" in imported
     assert len(imported) < 40, f"macOS closure regressed: {len(imported)} files: {imported}"
@@ -584,13 +593,30 @@ def test_macos_nightly_matches_tests_yml():
     assert "workflow_dispatch" in NIGHTLY[True]
     assert NIGHTLY["permissions"] == {"contents": "read"}
     tests_step = _pytest_step(JOBS, "macos-platform")
-    nightly_step = _pytest_step(NIGHTLY["jobs"], "macos-platform")
+    nightly_steps = _pytest_steps(NIGHTLY["jobs"], "macos-platform")
+    assert len(nightly_steps) >= 2, "macos-nightly.yml must run both lightweight and full-stack macOS steps"
+    nightly_step = nightly_steps[0]
     assert _pytest_targets(nightly_step) == _pytest_targets(tests_step)
-    assert "--noconftest" in nightly_step["run"]
-    assert "unset REDIS_SENTINEL_HOSTS" in nightly_step["run"]
-    assert "grep -q '^SKIPPED'" in nightly_step["run"]
-    assert nightly_step["env"] == tests_step["env"]
+    for step in nightly_steps:
+        assert "--noconftest" in step["run"]
+        assert "unset REDIS_SENTINEL_HOSTS" in step["run"]
+        assert "grep -q '^SKIPPED'" in step["run"]
+        assert step["env"] == tests_step["env"]
     assert NIGHTLY["jobs"]["macos-platform"]["runs-on"] == JOBS["macos-platform"]["runs-on"]
+
+    nightly_targets: set[str] = set()
+    for step in nightly_steps:
+        nightly_targets.update(_pytest_targets(step))
+    nightly_files = {t for t in nightly_targets if "::" not in t}
+    for nodeid in sorted(_darwin_skip_nodeids()):
+        file_part = nodeid.split("::", 1)[0]
+        assert nodeid in nightly_targets or file_part in nightly_files, (
+            f"macOS-guarded test {nodeid} is missing from macos-nightly.yml"
+        )
+    for nodeid in sorted(KNOWN_UNCOVERED_MACOS_TESTS):
+        assert nodeid in nightly_targets, (
+            f"nightly-only integration test {nodeid} is missing from macos-nightly.yml"
+        )
 
 
 def test_the_gate_accepts_skips_only_on_the_scope_decision():
