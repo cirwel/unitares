@@ -2,6 +2,10 @@
 
 **Last verified:** 2026-12-28
 
+For cross-table consistency across every status and epoch, run the
+[read-only PostgreSQL integrity report](../dev/KNOWLEDGE_GRAPH_SEMANTICS.md#checking-graph-integrity).
+The audit below ranks discoveries for review by age and activity.
+
 `knowledge(action="audit", scope="open", top_n=100, use_model=false)` scores
 open discoveries and returns a bounded list for human or agent triage. It does
 not archive anything. `candidate_for_archive` means old with no recorded
