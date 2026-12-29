@@ -115,15 +115,26 @@ def test_check_rejects_alias_passthroughs_annotation_only_and_local_shadows(tmp_
         "other.F = 1\n"
         "def unrelated_helper() -> int:\n"
         "    LOCAL_ONLY = 42\n"
-        "    return LOCAL_ONLY\n",
+        "    return LOCAL_ONLY\n"
+        "try:\n"
+        "    from src.real_owner import E as FALLBACK_E\n"
+        "except ImportError:\n"
+        "    FALLBACK_E = 5\n"
+        "TUPLE_ALIAS, TUPLE_REAL = _B, 999\n",
         encoding="utf-8",
     )
-    for sym in ("A", "B", "C", "G", "D", "F", "LOCAL_ONLY"):
+    for sym in ("A", "B", "C", "G", "D", "F", "LOCAL_ONLY", "FALLBACK_E", "TUPLE_ALIAS"):
         manifest = tmp_path / f"manifest_{sym}.tsv"
         manifest.write_text(f"src/shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
         res = _run_checker("--check", root=tmp_path, manifest=manifest)
         assert res.returncode == 1, f"expected {sym} in shim.py to be rejected"
         assert f"not operatively defined in src/shim.py" in res.stderr
+
+    # Meanwhile the genuinely local half of a destructuring assignment still passes.
+    manifest_real = tmp_path / "manifest_TUPLE_REAL.tsv"
+    manifest_real.write_text("src/shim.py\tTUPLE_REAL\tgenuinely local tuple element\n", encoding="utf-8")
+    res_real = _run_checker("--check", root=tmp_path, manifest=manifest_real)
+    assert res_real.returncode == 0, res_real.stderr
 
 
 def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
