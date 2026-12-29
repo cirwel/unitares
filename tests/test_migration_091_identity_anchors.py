@@ -2468,3 +2468,129 @@ async def test_rejected_conditional_heal_reread_failure_never_returns_stale_owne
                 assert sk not in _fallback_cache
     finally:
         _fallback_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_armed_failed_rebind_blocks_fallback_resolution_paths_and_allows_matching_heal(
+    monkeypatch,
+):
+    """Round-29 Codex [P1] #2: when core.session_bindings has no row and an
+    in-process pg_write_failed=True fallback is armed for owner B:
+      1. PATH 2 (core.sessions) holding old owner A MUST fail closed
+         (pg_lookup_exception), NEVER resume A, NEVER call _cache_session(A),
+         and preserve B's armed fallback intact!
+      2. PATH 2 (core.sessions) holding matching owner B resumes B and heals PG
+         (clearing B's armed fallback).
+      3. Optional Redis read-through (PATH 1.5) holding old owner A MUST fail
+         closed and preserve B's armed fallback intact!
+      4. Keyed session resolution (PATH 3) resolving old owner A MUST fail
+         closed and preserve B's armed fallback intact!
+    """
+    from types import SimpleNamespace
+    from src.cache.session_cache import (
+        _fallback_cache,
+        _observed_pg_rows,
+        bind_in_memory_fallback,
+    )
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    au_a = str(uuid.uuid4())
+    au_b = str(uuid.uuid4())
+    sk = f"mcp-fallback-{au_a[:12]}"
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    session_a = SimpleNamespace(
+        session_id=sk,
+        agent_id=au_a,
+        is_active=True,
+        expires_at=future,
+        client_info={},
+    )
+    session_b = SimpleNamespace(
+        session_id=sk,
+        agent_id=au_b,
+        is_active=True,
+        expires_at=future,
+        client_info={},
+    )
+
+    fake_db = MagicMock()
+    fake_db.get_session_binding = AsyncMock(return_value=None)
+    fake_db.get_session = AsyncMock(return_value=session_a)
+    fake_db.upsert_session_binding = AsyncMock(return_value="inserted")
+    fake_db.update_session_activity = AsyncMock(return_value=True)
+
+    _fallback_cache.clear()
+    _observed_pg_rows.clear()
+    try:
+        # 1. Exact Codex scenario: Redis disabled, missing core.session_bindings,
+        #    core.sessions has A, armed pg_write_failed=True fallback has B.
+        bind_in_memory_fallback(sk, au_b, display_agent_id="ReboundB", pg_write_failed=True)
+        with patch.object(resolution, "get_db", return_value=fake_db), \
+             patch.object(persistence, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch.object(shared, "_session_identities", {}), \
+             patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=True)), \
+             patch.object(resolution, "_get_agent_label", AsyncMock(return_value="AgentA")), \
+             patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")), \
+             patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+             patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+            res_p2 = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_p2.get("resume_failed") is True
+            assert res_p2.get("error") == "session_resolve_miss"
+            assert res_p2.get("reason") == "pg_lookup_exception"
+            assert res_p2.get("agent_uuid") != au_a
+            fake_db.upsert_session_binding.assert_not_awaited()
+            assert _fallback_cache[sk]["agent_id"] == au_b
+            assert _fallback_cache[sk]["pg_write_failed"] is True
+
+            # 2. Matching owner B in core.sessions resumes B and heals PG cleanly!
+            fake_db.get_session = AsyncMock(return_value=session_b)
+            res_p2_b = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_p2_b["agent_uuid"] == au_b
+            assert res_p2_b["source"] == "postgres"
+            fake_db.upsert_session_binding.assert_awaited_once()
+            assert sk not in _fallback_cache
+
+            # 3. Optional Redis read-through (PATH 1.5) holding stale A fails closed!
+            monkeypatch.setenv("REDIS_ENABLED", "1")
+            fake_db.get_session = AsyncMock(return_value=None)
+            fake_db.upsert_session_binding.reset_mock()
+            bind_in_memory_fallback(sk, au_b, display_agent_id="ReboundB", pg_write_failed=True)
+            fake_redis_cache = MagicMock()
+            fake_redis_cache.get = AsyncMock(return_value={"agent_id": au_a, "display_agent_id": "OldA"})
+            with patch.object(resolution, "_get_redis", return_value=fake_redis_cache):
+                res_redis = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+            assert res_redis.get("resume_failed") is True
+            assert res_redis.get("error") == "session_resolve_miss"
+            assert res_redis.get("reason") == "pg_lookup_exception"
+            assert res_redis.get("agent_uuid") != au_a
+            fake_db.upsert_session_binding.assert_not_awaited()
+            assert _fallback_cache[sk]["agent_id"] == au_b
+            assert _fallback_cache[sk]["pg_write_failed"] is True
+
+            # 4. Keyed session (PATH 3) resolving A while armed fallback holds B fails closed!
+            monkeypatch.setenv("REDIS_ENABLED", "0")
+            keyed_sk = f"agent-{au_a[:12]}-{'a' * 20}"
+            bind_in_memory_fallback(keyed_sk, au_b, display_agent_id="ReboundB", pg_write_failed=True)
+            with patch(
+                "src.mcp_handlers.identity.stable_session.resolve_keyed",
+                AsyncMock(return_value=(au_a, None)),
+            ), patch.object(resolution, "_keyed_bind_fingerprint", AsyncMock(return_value=None)):
+                res_keyed = await resolution.resolve_session_identity(keyed_sk, resume=True, persist=False)
+            assert res_keyed.get("resume_failed") is True
+            assert res_keyed.get("error") == "session_resolve_miss"
+            assert res_keyed.get("reason") == "pg_lookup_exception"
+            assert res_keyed.get("agent_uuid") != au_a
+            assert _fallback_cache[keyed_sk]["agent_id"] == au_b
+            assert _fallback_cache[keyed_sk]["pg_write_failed"] is True
+    finally:
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()

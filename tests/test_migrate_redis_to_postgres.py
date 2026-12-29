@@ -165,6 +165,55 @@ class _FakePGConn:
                 "expired": False,
             }
             return "INSERT 0 1"
+        if "UPDATE core.session_bindings SET " in sql:
+            session_key, agent_uuid = args[0], args[1]
+            row = self.sessions.get(session_key)
+            if not self._is_live(self.sessions, session_key) or row["agent_uuid"] != agent_uuid:
+                return "UPDATE 0"
+            if args[2] is not None:
+                row["public_agent_id"] = args[2]
+            if args[3] is not None:
+                row["display_agent_id"] = args[3]
+            if args[4] is not None:
+                row["api_key_hash"] = args[4]
+            if args[5] is not None:
+                row["spawn_reason"] = args[5]
+            if args[6] is not None:
+                row["bind_ip_ua"] = args[6]
+            row["trajectory_required"] = bool(row.get("trajectory_required")) or bool(args[7])
+            row["bind_count"] = max(int(row.get("bind_count") or 1), int(args[8]))
+            if args[9] is not None and (row.get("bound_at") is None or args[9] > row["bound_at"]):
+                row["bound_at"] = args[9]
+            if row.get("permanent") or args[10] is None:
+                row["permanent"] = True
+                row["ttl_ms"] = None
+            else:
+                row["ttl_ms"] = max(int(row.get("ttl_ms") or 0), int(args[10]))
+            if args[11] is not None:
+                row["agent_label"] = args[11]
+            return "UPDATE 1"
+        if "UPDATE core.onboard_pins SET " in sql:
+            fp, agent_uuid, csid, ttl_ms = args
+            row = self.pins.get(fp)
+            if (
+                not self._is_live(self.pins, fp)
+                or row["agent_uuid"] != agent_uuid
+                or row["client_session_id"] != csid
+            ):
+                return "UPDATE 0"
+            row["ttl_ms"] = max(int(row.get("ttl_ms") or 0), int(ttl_ms))
+            return "UPDATE 1"
+        if "UPDATE core.identity_anchors SET " in sql:
+            fp, agent_uuid, sk, csid, ttl_ms = args
+            row = self.anchors.get(fp)
+            if not self._is_live(self.anchors, fp) or row["agent_uuid"] != agent_uuid:
+                return "UPDATE 0"
+            if sk:
+                row["session_key"] = sk
+            if csid:
+                row["client_session_id"] = csid
+            row["ttl_ms"] = max(int(row.get("ttl_ms") or 0), int(ttl_ms))
+            return "UPDATE 1"
         if "INSERT INTO core.provider_cooldowns" in sql:
             host_id, reason, retry_after, source, failures, detail, recorded_at, ttl_ms = args
             if self._is_live(self.cooldowns, host_id):
@@ -365,10 +414,11 @@ async def test_migrates_all_four_families_reclaims_expired_skips_no_ttl_orphans(
     assert "orphan-nottl" not in pg.cooldowns
     assert "bad-source" not in pg.cooldowns
 
-    # Round-10 Codex #1 + Round-11 Codex #2: all 5 family SQL statements must
-    # use clock_timestamp() (never transaction-fixed now()) so PTTL expiry does
-    # not drift inside the migration transaction.
-    assert len(pg.executed) == 13
+    # Round-10 Codex #1 + Round-11 Codex #2 + Round-29 Codex #1: all 5 family
+    # SQL statements (13 inserts + 1 same-owner live reconciliation UPDATE for
+    # agent-perm-pg) must use clock_timestamp() (never transaction-fixed now())
+    # so PTTL expiry does not drift inside the migration transaction.
+    assert len(pg.executed) == 14
     seen_tables = set()
     for sql, _args in pg.executed:
         assert "clock_timestamp()" in sql, f"expected clock_timestamp() in SQL: {sql}"
@@ -1469,3 +1519,233 @@ async def test_live_pg_prefer_redis_overwrites_conflicting_shadow_rows_across_al
             await conn.execute("DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])", [sk_c, sk_m])
             await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = $1", fp_c)
             await conn.execute("DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp_c)
+
+
+@pytest.mark.asyncio
+async def test_same_owner_live_pg_shadow_rows_reconciled_before_redis_prune():
+    """Round-29 Codex [P1] #1 (unit): when a live PG shadow row has the SAME
+    owner as Redis, migration MUST reconcile authoritative Redis fields
+    (bind_ip_ua, agent_label, spawn_reason, session_key, client_session_id) and
+    longer sliding TTLs BEFORE pruning Redis — without adding pre-existing rows
+    to written_pg_keys, and respecting --dry-run."""
+    r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    pg = _FakePGConn()
+    u1 = str(uuid.uuid4())
+
+    pg.sessions["s-same"] = {
+        "agent_uuid": u1,
+        "public_agent_id": "keep-pg-pub",
+        "bind_ip_ua": "old-fp",
+        "spawn_reason": "old-spawn",
+        "agent_label": None,
+        "ttl_ms": 60_000,
+        "expired": False,
+        "permanent": False,
+    }
+    pg.pins["ua:pin-same"] = {
+        "agent_uuid": u1,
+        "client_session_id": "s-same",
+        "ttl_ms": 60_000,
+        "expired": False,
+    }
+    pg.anchors["ua:anc-same"] = {
+        "agent_uuid": u1,
+        "session_key": "old-sk",
+        "client_session_id": None,
+        "ttl_ms": 60_000,
+        "expired": False,
+    }
+
+    await r.set(
+        "session:s-same",
+        json.dumps({
+            "agent_id": u1,
+            "bind_ip_ua": "fresh-redis-fp",
+            "label": "FreshRedisLabel",
+            "spawn_reason": "fresh-spawn",
+        }),
+        ex=3600,
+    )
+    await r.set(
+        "recent_onboard:ua:pin-same",
+        json.dumps({"agent_uuid": u1, "client_session_id": "s-same"}),
+        ex=3600,
+    )
+    await r.set(
+        "identity_anchor:ua:anc-same",
+        json.dumps({"agent_uuid": u1, "session_key": "s-same", "client_session_id": "s-same"}),
+        ex=3600,
+    )
+
+    # Dry-run counts reconciliation without mutating PG or pruning Redis.
+    dry = await mig.migrate_redis_to_postgres(r, pg, dry_run=True, delete_migrated=True)
+    assert dry.total_reconciled_existing == 3
+    assert pg.sessions["s-same"]["bind_ip_ua"] == "old-fp"
+    assert pg.sessions["s-same"]["agent_label"] is None
+    assert await r.exists("session:s-same") == 1
+
+    # Apply reconciles all 3 tables BEFORE pruning Redis, and never adds to written_pg_keys.
+    rep = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=True)
+    assert rep.conflicts == []
+    assert rep.total_reconciled_existing == 3
+    assert rep.families["session_bindings"].reconciled_existing == 1
+    assert rep.families["onboard_pins"].reconciled_existing == 1
+    assert rep.families["identity_anchors"].reconciled_existing == 1
+    assert rep.written_pg_keys["session_bindings"] == []
+    assert rep.written_pg_keys["onboard_pins"] == []
+    assert rep.written_pg_keys["identity_anchors"] == []
+
+    # Reconciled values landed in PG (while PG-only non-null public_agent_id survived!).
+    assert pg.sessions["s-same"]["bind_ip_ua"] == "fresh-redis-fp"
+    assert pg.sessions["s-same"]["agent_label"] == "FreshRedisLabel"
+    assert pg.sessions["s-same"]["spawn_reason"] == "fresh-spawn"
+    assert pg.sessions["s-same"]["public_agent_id"] == "keep-pg-pub"
+    assert pg.sessions["s-same"]["ttl_ms"] > 1_000_000
+    assert pg.pins["ua:pin-same"]["ttl_ms"] > 1_000_000
+    assert pg.anchors["ua:anc-same"]["session_key"] == "s-same"
+    assert pg.anchors["ua:anc-same"]["client_session_id"] == "s-same"
+    assert pg.anchors["ua:anc-same"]["ttl_ms"] > 1_000_000
+
+    # Redis keys pruned cleanly after reconciliation.
+    assert await r.exists("session:s-same") == 0
+    assert await r.exists("recent_onboard:ua:pin-same") == 0
+    assert await r.exists("identity_anchor:ua:anc-same") == 0
+    await r.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_pg_same_owner_shadow_row_reconciled_before_pruning_redis():
+    """Round-29 Codex [P1] #1 (live PostgreSQL): same-owner live PG shadow rows
+    with older bind_ip_ua, shorter expires_at, and missing agent_label are
+    reconciled with Redis's authoritative values (and longer TTL via GREATEST,
+    preserving permanent NULL expiry) across session_bindings, onboard_pins,
+    and identity_anchors BEFORE Redis keys are pruned — and are NOT added to
+    written_pg_keys so rollback revert never deletes pre-existing rows."""
+    tag = uuid.uuid4().hex[:10]
+    u1 = str(uuid.uuid4())
+    sk = f"mig-rec-sb-{tag}"
+    sk_perm = f"mig-rec-perm-{tag}"
+    fp = f"ua:mig-rec-{tag}"
+
+    async with _live_test_db_conn() as conn:
+        try:
+            # Seed stale same-owner PG shadow rows (short 60s TTL, old fp, no label).
+            await conn.execute(
+                "INSERT INTO core.session_bindings "
+                "(session_key, agent_uuid, public_agent_id, spawn_reason, bind_ip_ua, expires_at, agent_label) "
+                "VALUES ($1, $2, 'pg-public-keep', 'old-spawn', '10.0.0.1:oldfp', "
+                "now() + INTERVAL '60 seconds', NULL)",
+                sk, u1,
+            )
+            # Permanent PG row (expires_at IS NULL) must stay permanent even if Redis has finite TTL.
+            await conn.execute(
+                "INSERT INTO core.session_bindings "
+                "(session_key, agent_uuid, bind_ip_ua, expires_at, agent_label) "
+                "VALUES ($1, $2, '10.0.0.1:perm-old', NULL, NULL)",
+                sk_perm, u1,
+            )
+            await conn.execute(
+                "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) "
+                "VALUES ($1, $2, $3, now() + INTERVAL '60 seconds')",
+                fp, u1, sk,
+            )
+            await conn.execute(
+                "INSERT INTO core.identity_anchors "
+                "(fingerprint, agent_uuid, session_key, client_session_id, expires_at) "
+                "VALUES ($1, $2, 'stale-sk', NULL, now() + INTERVAL '60 seconds')",
+                fp, u1,
+            )
+
+            short_sb_exp = await conn.fetchval(
+                "SELECT expires_at FROM core.session_bindings WHERE session_key = $1", sk
+            )
+            short_pin_exp = await conn.fetchval(
+                "SELECT expires_at FROM core.onboard_pins WHERE fingerprint = $1", fp
+            )
+            short_anc_exp = await conn.fetchval(
+                "SELECT expires_at FROM core.identity_anchors WHERE fingerprint = $1", fp
+            )
+
+            r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+            await r.set(
+                f"session:{sk}",
+                json.dumps({
+                    "agent_id": u1,
+                    "bind_ip_ua": "10.0.0.2:newfp",
+                    "label": "ReconciledLabel",
+                    "spawn_reason": "reconciled-spawn",
+                }),
+                ex=3600,
+            )
+            await r.set(
+                f"session:{sk_perm}",
+                json.dumps({"agent_id": u1, "label": "PermLabel"}),
+                ex=600,
+            )
+            await r.set(
+                f"recent_onboard:{fp}",
+                json.dumps({"agent_uuid": u1, "client_session_id": sk}),
+                ex=3600,
+            )
+            await r.set(
+                f"identity_anchor:{fp}",
+                json.dumps({"agent_uuid": u1, "session_key": sk, "client_session_id": sk}),
+                ex=3600,
+            )
+
+            rep = await mig.migrate_redis_to_postgres(r, conn, dry_run=False, delete_migrated=True)
+            assert rep.conflicts == []
+            assert rep.families["session_bindings"].reconciled_existing == 2
+            assert rep.families["onboard_pins"].reconciled_existing == 1
+            assert rep.families["identity_anchors"].reconciled_existing == 1
+            # Pre-existing rows must NOT be queued for rollback deletion!
+            assert sk not in rep.written_pg_keys["session_bindings"]
+            assert sk_perm not in rep.written_pg_keys["session_bindings"]
+            assert fp not in rep.written_pg_keys["onboard_pins"]
+            assert fp not in rep.written_pg_keys["identity_anchors"]
+
+            sb_after = await conn.fetchrow(
+                "SELECT public_agent_id, spawn_reason, bind_ip_ua, agent_label, expires_at "
+                "FROM core.session_bindings WHERE session_key = $1",
+                sk,
+            )
+            assert sb_after["public_agent_id"] == "pg-public-keep"
+            assert sb_after["spawn_reason"] == "reconciled-spawn"
+            assert sb_after["bind_ip_ua"] == "10.0.0.2:newfp"
+            assert sb_after["agent_label"] == "ReconciledLabel"
+            assert sb_after["expires_at"] > short_sb_exp
+
+            perm_after = await conn.fetchrow(
+                "SELECT agent_label, expires_at FROM core.session_bindings WHERE session_key = $1",
+                sk_perm,
+            )
+            assert perm_after["agent_label"] == "PermLabel"
+            assert perm_after["expires_at"] is None
+
+            pin_after = await conn.fetchval(
+                "SELECT expires_at FROM core.onboard_pins WHERE fingerprint = $1", fp
+            )
+            assert pin_after > short_pin_exp
+
+            anc_after = await conn.fetchrow(
+                "SELECT session_key, client_session_id, expires_at "
+                "FROM core.identity_anchors WHERE fingerprint = $1",
+                fp,
+            )
+            assert anc_after["session_key"] == sk
+            assert anc_after["client_session_id"] == sk
+            assert anc_after["expires_at"] > short_anc_exp
+
+            # Redis pruned cleanly after reconciliation.
+            assert await r.exists(f"session:{sk}") == 0
+            assert await r.exists(f"session:{sk_perm}") == 0
+            assert await r.exists(f"recent_onboard:{fp}") == 0
+            assert await r.exists(f"identity_anchor:{fp}") == 0
+            await r.aclose()
+        finally:
+            await conn.execute(
+                "DELETE FROM core.session_bindings WHERE session_key = ANY($1::text[])",
+                [sk, sk_perm],
+            )
+            await conn.execute("DELETE FROM core.onboard_pins WHERE fingerprint = $1", fp)
+            await conn.execute("DELETE FROM core.identity_anchors WHERE fingerprint = $1", fp)

@@ -1283,6 +1283,73 @@ def _resumed_identity_result(
     }
 
 
+def _armed_rebind_conflict_response(
+    *,
+    session_key: str,
+    candidate_agent_uuid: str,
+    resume: bool,
+    force_new: bool,
+    token_agent_uuid: Optional[str],
+    client_hint: Optional[str],
+    model_type: Optional[str],
+    path_label: str,
+) -> Optional[Dict[str, Any]]:
+    """Fail closed if a fallback resolution path (keyed PATH 3, PATH 2
+    ``core.sessions``, or optional Redis read-through) proposes a different
+    UUID than an armed in-process ``pg_write_failed=True`` rebind.
+
+    Prevents a missing ``core.session_bindings`` row from letting a stale
+    ``core.sessions`` / Redis / keyed fallback silently revert to old owner A
+    and overwrite/clear owner B's pending rebind recovery state. When the
+    candidate UUID matches the armed fallback (or an explicit continuity token
+    proves the candidate owner), returns ``None`` so resolution and PG heal
+    proceed normally.
+    """
+    if not session_key or session_key.startswith("oauth:"):
+        return None
+    if token_agent_uuid and token_agent_uuid == candidate_agent_uuid:
+        return None
+    try:
+        from src.cache.session_cache import get_in_memory_fallback
+        mem = get_in_memory_fallback(session_key)
+    except Exception:
+        return None
+    if not isinstance(mem, dict) or not mem.get("pg_write_failed"):
+        return None
+    fb_uuid = str(mem.get("agent_id") or "")
+    if not fb_uuid or fb_uuid == candidate_agent_uuid:
+        return None
+    logger.warning(
+        "[REBIND_RECOVERY_CONFLICT] %s proposed agent=%s... while armed "
+        "pg_write_failed fallback holds %s... for session_key=%s... — refusing "
+        "fallback resume to preserve pending rebind",
+        path_label,
+        candidate_agent_uuid[:8],
+        fb_uuid[:8],
+        session_key[:20],
+    )
+    _audit_session_resolve_miss(
+        session_key=session_key,
+        reason="pg_lookup_exception",
+        resume=resume,
+        force_new=force_new,
+        token_agent_uuid=token_agent_uuid,
+        client_hint=client_hint,
+        model_type=model_type,
+    )
+    return {
+        "resume_failed": True,
+        "error": "session_resolve_miss",
+        "session_key": session_key,
+        "reason": "pg_lookup_exception",
+        "message": (
+            f"Session binding reconciliation failed for "
+            f"session_key={session_key[:20]}... due to an unresolved prior "
+            f"rebind write failure. Retry or re-present continuity_token."
+        ),
+    }
+
+
 async def resolve_session_identity(
 
     session_key: str,
@@ -1551,6 +1618,18 @@ async def resolve_session_identity(
                     resume_rejected_reason = "fingerprint_mismatch"
                     _keyed_uuid = None
         if _kind == "keyed" and resume and _keyed_uuid:
+            _rebind_conflict = _armed_rebind_conflict_response(
+                session_key=session_key,
+                candidate_agent_uuid=_keyed_uuid,
+                resume=resume,
+                force_new=force_new,
+                token_agent_uuid=token_agent_uuid,
+                client_hint=client_hint,
+                model_type=model_type,
+                path_label="keyed_session",
+            )
+            if _rebind_conflict is not None:
+                return _rebind_conflict
             # Sliding TTL, as on a PATH 1 hit: the binding keeps its recorded
             # fingerprint, which the strict check above compares against.
             await _refresh_session_ttl(session_key)
@@ -1844,6 +1923,18 @@ async def resolve_session_identity(
                             resume_rejected_reason = "fingerprint_mismatch"
 
                 if resume:
+                    _rebind_conflict = _armed_rebind_conflict_response(
+                        session_key=session_key,
+                        candidate_agent_uuid=agent_uuid,
+                        resume=resume,
+                        force_new=force_new,
+                        token_agent_uuid=token_agent_uuid,
+                        client_hint=client_hint,
+                        model_type=model_type,
+                        path_label="path2_pg_session",
+                    )
+                    if _rebind_conflict is not None:
+                        return _rebind_conflict
                     label = await _get_agent_label(agent_uuid)
                     agent_status = await _get_agent_status(agent_uuid)
                     is_archived = agent_status == "archived"
@@ -1961,6 +2052,18 @@ async def resolve_session_identity(
                                     resume_rejected_reason = "fingerprint_mismatch"
 
                                 if resume:
+                                    _rebind_conflict = _armed_rebind_conflict_response(
+                                        session_key=session_key,
+                                        candidate_agent_uuid=agent_uuid,
+                                        resume=resume,
+                                        force_new=force_new,
+                                        token_agent_uuid=token_agent_uuid,
+                                        client_hint=client_hint,
+                                        model_type=model_type,
+                                        path_label="path1_5_redis_readthrough",
+                                    )
+                                    if _rebind_conflict is not None:
+                                        return _rebind_conflict
                                     persisted = await _agent_exists_in_postgres(agent_uuid)
                                     label = await _get_agent_label(agent_uuid) if persisted else None
                                     if not label:
@@ -1973,7 +2076,7 @@ async def resolve_session_identity(
                                     # Best-effort promote transitional Redis hit
                                     # into PostgreSQL core.session_bindings.
                                     try:
-                                        await asyncio.wait_for(
+                                        _promoted = await asyncio.wait_for(
                                             _shadow_mirror_session_binding(
                                                 session_key,
                                                 agent_uuid,
@@ -1986,6 +2089,9 @@ async def resolve_session_identity(
                                             ),
                                             timeout=_PG_READ_TIMEOUT,
                                         )
+                                        if _promoted in ("inserted", "updated"):
+                                            from src.cache.session_cache import clear_in_memory_fallback
+                                            clear_in_memory_fallback(session_key)
                                     except Exception:
                                         pass
                                     await _refresh_session_ttl(session_key)
