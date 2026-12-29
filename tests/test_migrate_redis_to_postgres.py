@@ -2106,3 +2106,178 @@ async def test_live_pg_unmatched_pg_only_shadow_rows_abort_strict_and_prune_unde
         assert await r.exists(f"session:{sk_live}") == 0
         assert await r.exists(f"recent_onboard:{fp_live}") == 0
         await r.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prefer_postgres_preserves_pg_and_pg_only_rows_and_rejects_mutual_exclusion(capsys):
+    """Round-33 Codex [P1] #1 + Claude [P1] #1 (unit): --prefer-postgres treats
+    every live PG row and PG-only row as authoritative (untouched), migrates
+    remaining Redis-only keys, stages/prunes stale Redis keys, and is mutually
+    exclusive with --prefer-redis."""
+    r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    pg = _FakePGConn()
+    u_pg = str(uuid.uuid4())
+    u_redis = str(uuid.uuid4())
+
+    # Mutual exclusion in both Python API and CLI.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        await mig.migrate_redis_to_postgres(r, pg, prefer_redis=True, prefer_postgres=True)
+    rc_bad = await mig._run_cli(mig._build_parser().parse_args(["--prefer-redis", "--prefer-postgres"]))
+    assert rc_bad == 2
+    assert "mutually exclusive" in capsys.readouterr().err
+
+    # Seed authoritative live PG rows (conflicting owner, same owner with newer PG
+    # metadata, and PG-only rows absent from Redis).
+    pg.sessions["s-conflict"] = {"agent_uuid": u_pg, "bind_ip_ua": "pg-fp", "expired": False, "permanent": False}
+    pg.sessions["s-pg-only"] = {"agent_uuid": u_pg, "bind_ip_ua": "pg-only-fp", "expired": False, "permanent": False}
+    pg.pins["ua:pin-conflict"] = {"agent_uuid": u_pg, "client_session_id": "s-pg", "ttl_ms": 900_000, "expired": False}
+    pg.pins["ua:pin-pg-only"] = {"agent_uuid": u_pg, "client_session_id": "s-pg-only", "ttl_ms": 900_000, "expired": False}
+    pg.anchors["ua:anc-conflict"] = {"agent_uuid": u_pg, "session_key": "s-pg", "ttl_ms": 900_000, "expired": False}
+
+    # Seed conflicting Redis copies + Redis-only keys absent from PG.
+    await r.set("session:s-conflict", json.dumps({"agent_id": u_redis, "bind_ip_ua": "stale-redis-fp"}), ex=600)
+    await r.set("session:s-redis-only", json.dumps({"agent_id": u_redis, "label": "RedisOnly"}), ex=600)
+    await r.set("recent_onboard:ua:pin-conflict", json.dumps({"agent_uuid": u_redis, "client_session_id": "s-redis"}), ex=600)
+    await r.set("recent_onboard:ua:pin-redis-only", json.dumps({"agent_uuid": u_redis, "client_session_id": "s-redis-only"}), ex=600)
+    await r.set("identity_anchor:ua:anc-conflict", json.dumps({"agent_uuid": u_redis, "session_key": "s-redis"}), ex=600)
+    await r.set("identity_anchor:ua:anc-redis-only", json.dumps({"agent_uuid": u_redis, "session_key": "s-redis-only"}), ex=600)
+    await r.set("unitares:oauth:rt:legacy-only", '{"token":"keep"}', ex=600)
+
+    rep = await mig.migrate_redis_to_postgres(r, pg, dry_run=False, delete_migrated=True, prefer_postgres=True)
+    assert rep.prefer_postgres is True
+    assert rep.conflicts == []
+    assert rep.total_pruned_pg_only_shadow == 0
+    assert rep.total_overwritten_conflicts == 0
+
+    # Authoritative PG rows and PG-only rows untouched!
+    assert pg.sessions["s-conflict"]["agent_uuid"] == u_pg
+    assert pg.sessions["s-conflict"]["bind_ip_ua"] == "pg-fp"
+    assert pg.sessions["s-pg-only"]["agent_uuid"] == u_pg
+    assert pg.pins["ua:pin-conflict"]["agent_uuid"] == u_pg
+    assert pg.pins["ua:pin-pg-only"]["agent_uuid"] == u_pg
+    assert pg.anchors["ua:anc-conflict"]["agent_uuid"] == u_pg
+
+    # Redis-only keys migrated cleanly!
+    assert pg.sessions["s-redis-only"]["agent_uuid"] == u_redis
+    assert pg.pins["ua:pin-redis-only"]["agent_uuid"] == u_redis
+    assert pg.anchors["ua:anc-redis-only"]["agent_uuid"] == u_redis
+    assert "rt:legacy-only" in pg.oauth
+
+    # All processed Redis keys pruned cleanly!
+    for key in (
+        "session:s-conflict",
+        "session:s-redis-only",
+        "recent_onboard:ua:pin-conflict",
+        "recent_onboard:ua:pin-redis-only",
+        "identity_anchor:ua:anc-conflict",
+        "identity_anchor:ua:anc-redis-only",
+        "unitares:oauth:rt:legacy-only",
+    ):
+        assert await r.exists(key) == 0
+    await r.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_pg_prefer_postgres_keeps_authoritative_pg_rows_and_imports_redis_only():
+    """Round-33 Codex [P1] #1 + Claude [P1] #1 (live PostgreSQL): detaching
+    optional Redis from a PG-primary host with prefer_postgres=True keeps all
+    live PG and PG-only rows untouched, imports remaining Redis-only keys, and
+    prunes Redis cleanly."""
+    tag = uuid.uuid4().hex[:10]
+    u_pg = str(uuid.uuid4())
+    u_redis = str(uuid.uuid4())
+    sk_conflict = f"mig-pp-conf-{tag}"
+    sk_pg_only = f"mig-pp-pgonly-{tag}"
+    sk_redis_only = f"mig-pp-ronly-{tag}"
+    fp_conflict = f"ua:mig-pp-conf-{tag}"
+    fp_pg_only = f"ua:mig-pp-pgonly-{tag}"
+    fp_redis_only = f"ua:mig-pp-ronly-{tag}"
+    oauth_only = f"rt:mig-pp-{tag}"
+
+    async with _live_test_db_conn() as conn:
+        await conn.execute(
+            "INSERT INTO core.session_bindings (session_key, agent_uuid, bind_ip_ua, agent_label, expires_at) "
+            "VALUES ($1, $2, 'pg-auth-fp', 'PGAuth', now() + INTERVAL '10 minutes')",
+            sk_conflict, u_pg,
+        )
+        await conn.execute(
+            "INSERT INTO core.session_bindings (session_key, agent_uuid, expires_at) "
+            "VALUES ($1, $2, now() + INTERVAL '10 minutes')",
+            sk_pg_only, u_pg,
+        )
+        await conn.execute(
+            "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) "
+            "VALUES ($1, $2, $3, now() + INTERVAL '10 minutes')",
+            fp_conflict, u_pg, sk_conflict,
+        )
+        await conn.execute(
+            "INSERT INTO core.onboard_pins (fingerprint, agent_uuid, client_session_id, expires_at) "
+            "VALUES ($1, $2, $3, now() + INTERVAL '10 minutes')",
+            fp_pg_only, u_pg, sk_pg_only,
+        )
+        await conn.execute(
+            "INSERT INTO core.identity_anchors (fingerprint, agent_uuid, session_key, client_session_id, expires_at) "
+            "VALUES ($1, $2, $3, $3, now() + INTERVAL '10 minutes')",
+            fp_conflict, u_pg, sk_conflict,
+        )
+
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        await r.set(f"session:{sk_conflict}", json.dumps({"agent_id": u_redis, "bind_ip_ua": "stale-fp"}), ex=600)
+        await r.set(f"session:{sk_redis_only}", json.dumps({"agent_id": u_redis, "label": "ImportedFromRedis"}), ex=600)
+        await r.set(f"recent_onboard:{fp_conflict}", json.dumps({"agent_uuid": u_redis, "client_session_id": "stale"}), ex=600)
+        await r.set(f"recent_onboard:{fp_redis_only}", json.dumps({"agent_uuid": u_redis, "client_session_id": sk_redis_only}), ex=600)
+        await r.set(f"identity_anchor:{fp_conflict}", json.dumps({"agent_uuid": u_redis, "session_key": "stale"}), ex=600)
+        await r.set(f"identity_anchor:{fp_redis_only}", json.dumps({"agent_uuid": u_redis, "session_key": sk_redis_only}), ex=600)
+        await r.set(f"unitares:oauth:{oauth_only}", '{"token":"live"}', ex=600)
+
+        rep = await mig.migrate_redis_to_postgres(
+            r, conn, dry_run=False, delete_migrated=True, prefer_postgres=True,
+        )
+        assert rep.conflicts == []
+        assert rep.total_pruned_pg_only_shadow == 0
+        assert rep.total_overwritten_conflicts == 0
+        assert rep.families["session_bindings"].skipped_existing == 1
+        assert rep.families["session_bindings"].migrated == 1
+        assert rep.families["onboard_pins"].skipped_existing == 1
+        assert rep.families["onboard_pins"].migrated == 1
+        assert rep.families["identity_anchors"].skipped_existing == 1
+        assert rep.families["identity_anchors"].migrated == 1
+        assert rep.families["oauth_state"].migrated == 1
+
+        # Authoritative PG rows untouched!
+        row_conf = await conn.fetchrow(
+            "SELECT agent_uuid, bind_ip_ua, agent_label FROM core.session_bindings WHERE session_key = $1",
+            sk_conflict,
+        )
+        assert row_conf["agent_uuid"] == u_pg
+        assert row_conf["bind_ip_ua"] == "pg-auth-fp"
+        assert row_conf["agent_label"] == "PGAuth"
+        assert await conn.fetchval(
+            "SELECT agent_uuid FROM core.session_bindings WHERE session_key = $1", sk_pg_only
+        ) == u_pg
+        assert await conn.fetchval(
+            "SELECT agent_uuid FROM core.onboard_pins WHERE fingerprint = $1", fp_pg_only
+        ) == u_pg
+        assert await conn.fetchval(
+            "SELECT agent_uuid FROM core.identity_anchors WHERE fingerprint = $1", fp_conflict
+        ) == u_pg
+
+        # Redis-only rows imported!
+        assert await conn.fetchval(
+            "SELECT agent_uuid FROM core.session_bindings WHERE session_key = $1", sk_redis_only
+        ) == u_redis
+        assert await conn.fetchval(
+            "SELECT agent_uuid FROM core.onboard_pins WHERE fingerprint = $1", fp_redis_only
+        ) == u_redis
+        assert await conn.fetchval(
+            "SELECT agent_uuid FROM core.identity_anchors WHERE fingerprint = $1", fp_redis_only
+        ) == u_redis
+        assert await conn.fetchval(
+            "SELECT value FROM core.oauth_state WHERE key = $1", oauth_only
+        ) == '{"token":"live"}'
+
+        # All Redis keys pruned!
+        assert await r.exists(f"session:{sk_conflict}") == 0
+        assert await r.exists(f"session:{sk_redis_only}") == 0
+        assert await r.exists(f"unitares:oauth:{oauth_only}") == 0
+        await r.aclose()

@@ -101,10 +101,11 @@ class MigrationConflictError(PreCommitMigrationError):
             preview += f" (+{len(self.conflicts) - 5} more)"
         super().__init__(
             f"{len(self.conflicts)} live Redis vs PostgreSQL shadow conflict(s): {preview}. "
-            "If upgrading from pre-cutover UNITARES_SESSION_MIRROR_SHADOW=1 where Redis was "
-            "authoritative, stop all UNITARES writers and re-run with "
-            "--prefer-redis --delete-migrated to overwrite stale PostgreSQL shadow rows and "
-            "prune unmatched PostgreSQL-only shadow rows from Redis."
+            "Stop all UNITARES writers, then re-run with "
+            "--prefer-redis --delete-migrated ONLY if upgrading from pre-cutover "
+            "Redis-primary (UNITARES_SESSION_MIRROR_SHADOW=1) where Redis was authoritative, "
+            "or with --prefer-postgres --delete-migrated if PostgreSQL was already running "
+            "as primary and you are detaching optional Redis."
         )
 
 
@@ -141,6 +142,7 @@ class MigrationReport:
     dry_run: bool = False
     delete_migrated: bool = False
     prefer_redis: bool = False
+    prefer_postgres: bool = False
     families: dict[str, FamilyStats] = field(
         default_factory=lambda: {
             "oauth_state": FamilyStats(),
@@ -204,6 +206,7 @@ class MigrationReport:
             "dry_run": self.dry_run,
             "delete_migrated": self.delete_migrated,
             "prefer_redis": self.prefer_redis,
+            "prefer_postgres": self.prefer_postgres,
             "total_scanned": self.total_scanned,
             "total_migrated": self.total_migrated,
             "total_reconciled_existing": self.total_reconciled_existing,
@@ -525,6 +528,7 @@ async def _migrate_session_bindings(
     dry_run: bool,
     delete_migrated: bool,
     prefer_redis: bool = False,
+    prefer_postgres: bool = False,
     scan_count: int,
 ) -> None:
     has_sessions_table = bool(await pg_conn.fetchval("SELECT to_regclass('core.sessions')"))
@@ -652,6 +656,19 @@ async def _migrate_session_bindings(
         )
         conflict_overwrite = False
         if existing_row is not None:
+            if prefer_postgres:
+                # PostgreSQL is already authoritative: leave live PG row
+                # untouched and stage the stale Redis key for pruning.
+                stats.skipped_existing += 1
+                await _record_and_maybe_delete_redis_key(
+                    redis_client,
+                    full_key,
+                    stats,
+                    processed_keys,
+                    dry_run=dry_run,
+                    delete_migrated=delete_migrated,
+                )
+                continue
             pg_uuid = str(existing_row["agent_uuid"])
             if pg_uuid != agent_uuid:
                 if not prefer_redis:
@@ -741,27 +758,30 @@ async def _migrate_session_bindings(
             else:
                 written_keys.append(session_key)
         else:
-            raced = await pg_conn.fetchrow(
-                "SELECT agent_uuid FROM core.session_bindings "
-                "WHERE session_key = $1 "
-                "AND (expires_at IS NULL OR expires_at > clock_timestamp())",
-                session_key,
-            )
-            raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
-            if raced_uuid != agent_uuid:
-                conflicts.append({
-                    "family": "session_bindings",
-                    "key": session_key,
-                    "redis_key": full_key,
-                    "pg_owner": {"agent_uuid": raced_uuid},
-                    "redis_owner": {"agent_uuid": agent_uuid},
-                })
-                continue
-            if not await _reconcile_same_owner():
-                raise PreCommitMigrationError(
-                    f"session_bindings:{session_key} could not be reclaimed or reconciled in PostgreSQL"
+            if prefer_postgres:
+                stats.skipped_existing += 1
+            else:
+                raced = await pg_conn.fetchrow(
+                    "SELECT agent_uuid FROM core.session_bindings "
+                    "WHERE session_key = $1 "
+                    "AND (expires_at IS NULL OR expires_at > clock_timestamp())",
+                    session_key,
                 )
-            stats.skipped_existing += 1
+                raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
+                if raced_uuid != agent_uuid:
+                    conflicts.append({
+                        "family": "session_bindings",
+                        "key": session_key,
+                        "redis_key": full_key,
+                        "pg_owner": {"agent_uuid": raced_uuid},
+                        "redis_owner": {"agent_uuid": agent_uuid},
+                    })
+                    continue
+                if not await _reconcile_same_owner():
+                    raise PreCommitMigrationError(
+                        f"session_bindings:{session_key} could not be reclaimed or reconciled in PostgreSQL"
+                    )
+                stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
             full_key,
@@ -773,8 +793,9 @@ async def _migrate_session_bindings(
 
     # Detect (strict default -> conflict/exit 3) or prune (--prefer-redis) live
     # PostgreSQL-only shadow rows absent from authoritative Redis (e.g. legacy
-    # SessionCache.unbind() leftovers under pre-cutover SHADOW=1).
-    if await pg_conn.fetchval("SELECT to_regclass('core.session_bindings')"):
+    # SessionCache.unbind() leftovers under pre-cutover SHADOW=1). Skipped under
+    # --prefer-postgres because live PG-only rows are authoritative.
+    if not prefer_postgres and await pg_conn.fetchval("SELECT to_regclass('core.session_bindings')"):
         unmatched_rows = await pg_conn.fetch(
             "SELECT session_key, agent_uuid FROM core.session_bindings "
             "WHERE (expires_at IS NULL OR expires_at > clock_timestamp()) "
@@ -829,6 +850,7 @@ async def _migrate_onboard_pins(
     dry_run: bool,
     delete_migrated: bool,
     prefer_redis: bool = False,
+    prefer_postgres: bool = False,
     scan_count: int,
 ) -> None:
     seen_pin_fingerprints: set[str] = set()
@@ -904,6 +926,17 @@ async def _migrate_onboard_pins(
         )
         conflict_overwrite = False
         if existing_row is not None:
+            if prefer_postgres:
+                stats.skipped_existing += 1
+                await _record_and_maybe_delete_redis_key(
+                    redis_client,
+                    full_key,
+                    stats,
+                    processed_keys,
+                    dry_run=dry_run,
+                    delete_migrated=delete_migrated,
+                )
+                continue
             pg_uuid = str(existing_row["agent_uuid"])
             pg_csid = str(existing_row["client_session_id"])
             if pg_uuid != agent_uuid or pg_csid != client_session_id:
@@ -971,27 +1004,30 @@ async def _migrate_onboard_pins(
             else:
                 written_keys.append(fingerprint)
         else:
-            raced = await pg_conn.fetchrow(
-                "SELECT agent_uuid, client_session_id FROM core.onboard_pins "
-                "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
-                fingerprint,
-            )
-            raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
-            raced_csid = str(raced["client_session_id"]) if raced is not None else "<unknown>"
-            if raced_uuid != agent_uuid or raced_csid != client_session_id:
-                conflicts.append({
-                    "family": "onboard_pins",
-                    "key": fingerprint,
-                    "redis_key": full_key,
-                    "pg_owner": {"agent_uuid": raced_uuid, "client_session_id": raced_csid},
-                    "redis_owner": {"agent_uuid": agent_uuid, "client_session_id": client_session_id},
-                })
-                continue
-            if not await _reconcile_same_owner_pin():
-                raise PreCommitMigrationError(
-                    f"onboard_pins:{fingerprint} could not be reclaimed or reconciled in PostgreSQL"
+            if prefer_postgres:
+                stats.skipped_existing += 1
+            else:
+                raced = await pg_conn.fetchrow(
+                    "SELECT agent_uuid, client_session_id FROM core.onboard_pins "
+                    "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
+                    fingerprint,
                 )
-            stats.skipped_existing += 1
+                raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
+                raced_csid = str(raced["client_session_id"]) if raced is not None else "<unknown>"
+                if raced_uuid != agent_uuid or raced_csid != client_session_id:
+                    conflicts.append({
+                        "family": "onboard_pins",
+                        "key": fingerprint,
+                        "redis_key": full_key,
+                        "pg_owner": {"agent_uuid": raced_uuid, "client_session_id": raced_csid},
+                        "redis_owner": {"agent_uuid": agent_uuid, "client_session_id": client_session_id},
+                    })
+                    continue
+                if not await _reconcile_same_owner_pin():
+                    raise PreCommitMigrationError(
+                        f"onboard_pins:{fingerprint} could not be reclaimed or reconciled in PostgreSQL"
+                    )
+                stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
             full_key,
@@ -1003,7 +1039,8 @@ async def _migrate_onboard_pins(
 
     # Detect (strict default -> conflict/exit 3) or prune (--prefer-redis) live
     # PostgreSQL-only onboard_pins shadow rows absent from authoritative Redis.
-    if await pg_conn.fetchval("SELECT to_regclass('core.onboard_pins')"):
+    # Skipped under --prefer-postgres because live PG-only pins are authoritative.
+    if not prefer_postgres and await pg_conn.fetchval("SELECT to_regclass('core.onboard_pins')"):
         unmatched_pins = await pg_conn.fetch(
             "SELECT fingerprint, agent_uuid, client_session_id FROM core.onboard_pins "
             "WHERE expires_at > clock_timestamp() "
@@ -1061,6 +1098,7 @@ async def _migrate_identity_anchors(
     dry_run: bool,
     delete_migrated: bool,
     prefer_redis: bool = False,
+    prefer_postgres: bool = False,
     scan_count: int,
 ) -> None:
     for full_key in await _scan_keys(
@@ -1141,6 +1179,17 @@ async def _migrate_identity_anchors(
         )
         conflict_overwrite = False
         if existing_row is not None:
+            if prefer_postgres:
+                stats.skipped_existing += 1
+                await _record_and_maybe_delete_redis_key(
+                    redis_client,
+                    full_key,
+                    stats,
+                    processed_keys,
+                    dry_run=dry_run,
+                    delete_migrated=delete_migrated,
+                )
+                continue
             pg_uuid = str(existing_row["agent_uuid"])
             if pg_uuid != agent_uuid:
                 if not prefer_redis:
@@ -1211,26 +1260,29 @@ async def _migrate_identity_anchors(
             else:
                 written_keys.append(fingerprint)
         else:
-            raced = await pg_conn.fetchrow(
-                "SELECT agent_uuid FROM core.identity_anchors "
-                "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
-                fingerprint,
-            )
-            raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
-            if raced_uuid != agent_uuid:
-                conflicts.append({
-                    "family": "identity_anchors",
-                    "key": fingerprint,
-                    "redis_key": full_key,
-                    "pg_owner": {"agent_uuid": raced_uuid},
-                    "redis_owner": {"agent_uuid": agent_uuid},
-                })
-                continue
-            if not await _reconcile_same_owner_anchor():
-                raise PreCommitMigrationError(
-                    f"identity_anchors:{fingerprint} could not be reclaimed or reconciled in PostgreSQL"
+            if prefer_postgres:
+                stats.skipped_existing += 1
+            else:
+                raced = await pg_conn.fetchrow(
+                    "SELECT agent_uuid FROM core.identity_anchors "
+                    "WHERE fingerprint = $1 AND expires_at > clock_timestamp()",
+                    fingerprint,
                 )
-            stats.skipped_existing += 1
+                raced_uuid = str(raced["agent_uuid"]) if raced is not None else "<unknown>"
+                if raced_uuid != agent_uuid:
+                    conflicts.append({
+                        "family": "identity_anchors",
+                        "key": fingerprint,
+                        "redis_key": full_key,
+                        "pg_owner": {"agent_uuid": raced_uuid},
+                        "redis_owner": {"agent_uuid": agent_uuid},
+                    })
+                    continue
+                if not await _reconcile_same_owner_anchor():
+                    raise PreCommitMigrationError(
+                        f"identity_anchors:{fingerprint} could not be reclaimed or reconciled in PostgreSQL"
+                    )
+                stats.skipped_existing += 1
         await _record_and_maybe_delete_redis_key(
             redis_client,
             full_key,
@@ -1372,26 +1424,38 @@ async def migrate_redis_to_postgres(
     dry_run: bool = False,
     delete_migrated: bool = False,
     prefer_redis: bool = False,
+    prefer_postgres: bool = False,
     scan_count: int = 200,
 ) -> MigrationReport:
     """Copy live legacy Redis keys into PostgreSQL without silently overwriting live rows.
 
-    By default (``prefer_redis=False``), if any live Redis session binding,
-    onboard pin, or identity anchor disagrees on owner with an unexpired
-    PostgreSQL row, rolls back the PostgreSQL transaction cleanly without
-    pruning any Redis key and raises ``MigrationConflictError`` (subclass of
-    ``PreCommitMigrationError``, CLI exit code ``3``).
+    By default (``prefer_redis=False, prefer_postgres=False``), if any live
+    Redis session binding, onboard pin, or identity anchor disagrees on owner
+    with an unexpired PostgreSQL row (or an unmatched live PostgreSQL-only
+    shadow row exists), rolls back the PostgreSQL transaction cleanly without
+    pruning any Redis key and raises ``MigrationConflictError`` (exit ``3``).
 
     When ``prefer_redis=True`` (explicit operator resolution for pre-cutover
     ``UNITARES_SESSION_MIRROR_SHADOW=1`` divergence where Redis was
     authoritative), conflicting live PostgreSQL shadow rows are overwritten from
-    Redis inside the single PostgreSQL transaction, logged to stderr, and
-    recorded in ``overwritten_pg_keys`` / ``overwritten_conflicts``.
+    Redis and unmatched live PG-only shadow rows are pruned inside the single
+    PostgreSQL transaction.
+
+    When ``prefer_postgres=True`` (detaching optional Redis from a host already
+    running PostgreSQL as primary), every existing live PostgreSQL row and
+    unmatched live PG-only row is authoritative and left untouched while any
+    remaining Redis-only keys (e.g., OAuth tokens, unpromoted bindings/pins/
+    anchors/cooldowns) are migrated into PostgreSQL and stale Redis keys are
+    staged for pruning.
     """
+    if prefer_redis and prefer_postgres:
+        raise ValueError("prefer_redis and prefer_postgres are mutually exclusive")
+
     report = MigrationReport(
         dry_run=dry_run,
         delete_migrated=(delete_migrated and not dry_run),
         prefer_redis=prefer_redis,
+        prefer_postgres=prefer_postgres,
     )
 
     async def _run_all() -> None:
@@ -1419,6 +1483,7 @@ async def migrate_redis_to_postgres(
             dry_run=dry_run,
             delete_migrated=False,
             prefer_redis=prefer_redis,
+            prefer_postgres=prefer_postgres,
             scan_count=scan_count,
         )
         await _migrate_onboard_pins(
@@ -1433,6 +1498,7 @@ async def migrate_redis_to_postgres(
             dry_run=dry_run,
             delete_migrated=False,
             prefer_redis=prefer_redis,
+            prefer_postgres=prefer_postgres,
             scan_count=scan_count,
         )
         await _migrate_identity_anchors(
@@ -1446,6 +1512,7 @@ async def migrate_redis_to_postgres(
             dry_run=dry_run,
             delete_migrated=False,
             prefer_redis=prefer_redis,
+            prefer_postgres=prefer_postgres,
             scan_count=scan_count,
         )
         await _migrate_provider_cooldowns(
@@ -1630,6 +1697,13 @@ async def _run_cli(args: argparse.Namespace) -> int:
             )
         return 0
 
+    if args.prefer_redis and args.prefer_postgres:
+        print(
+            "error: --prefer-redis and --prefer-postgres are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.write_migrated_keys_file and args.dry_run:
         print(
             "error: --write-migrated-keys-file cannot be combined with --dry-run",
@@ -1661,6 +1735,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             delete_migrated=args.delete_migrated,
             prefer_redis=args.prefer_redis,
+            prefer_postgres=args.prefer_postgres,
             scan_count=args.scan_count,
         )
     finally:
@@ -1791,9 +1866,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Resolve live Redis vs PostgreSQL owner conflicts in session_bindings, "
             "onboard_pins, and identity_anchors by overwriting conflicting PostgreSQL "
-            "shadow rows from Redis (use when upgrading from pre-cutover "
-            "UNITARES_SESSION_MIRROR_SHADOW=1 where Redis was authoritative). "
+            "shadow rows from Redis and pruning unmatched PG-only shadow rows (use "
+            "ONLY when upgrading from pre-cutover UNITARES_SESSION_MIRROR_SHADOW=1 "
+            "where Redis was authoritative). Mutually exclusive with --prefer-postgres. "
             "Default is strict fail-closed abort (exit 3)."
+        ),
+    )
+    parser.add_argument(
+        "--prefer-postgres",
+        action="store_true",
+        help=(
+            "Treat every live PostgreSQL row and PG-only row in session_bindings, "
+            "onboard_pins, and identity_anchors as authoritative (leaving PG rows "
+            "untouched while migrating remaining Redis-only keys and staging stale "
+            "Redis keys for pruning). Use when detaching optional Redis from a host "
+            "already running PostgreSQL as primary. Mutually exclusive with --prefer-redis."
         ),
     )
     parser.add_argument(

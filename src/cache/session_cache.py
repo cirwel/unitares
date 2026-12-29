@@ -727,7 +727,8 @@ class SessionCache:
             ``bind_count``, ``trajectory_required`` (present only when served
             from legacy Redis or in-memory fallback).
         """
-        if _pg_session_read_enabled():
+        pg_primary = _pg_session_read_enabled()
+        if pg_primary:
             # Keep total PG read + conditional heal inside _PG_SESSION_CACHE_GET_TIMEOUT
             # (0.75s) so callers bounding SessionCache.get() at 1.0s (handlers.py:729)
             # receive a clean result rather than outer wait_for cancellation.
@@ -762,23 +763,28 @@ class SessionCache:
                 data = await redis.get(key)
                 if data:
                     result = json.loads(data)
-                    existing_fb = _fallback_cache.get(session_id)
-                    if (
-                        isinstance(existing_fb, dict)
-                        and existing_fb.get("pg_write_failed")
-                        and result.get("agent_id") != existing_fb.get("agent_id")
-                    ):
-                        # Armed failed-PG-rebind fallback must not be clobbered
-                        # by a stale Redis mirror entry while PG is unreachable.
-                        return get_in_memory_fallback(session_id)
-                    # Sync in-memory cache with Redis without erasing armed PG recovery metadata
-                    _fallback_cache[session_id] = _merge_pg_write_failed_meta(session_id, result)
+                    if pg_primary:
+                        existing_fb = _fallback_cache.get(session_id)
+                        if (
+                            isinstance(existing_fb, dict)
+                            and existing_fb.get("pg_write_failed")
+                            and result.get("agent_id") != existing_fb.get("agent_id")
+                        ):
+                            # Armed failed-PG-rebind fallback must not be clobbered
+                            # by a stale Redis mirror entry while PG is unreachable.
+                            return get_in_memory_fallback(session_id)
+                        # Sync in-memory cache with Redis without erasing armed PG recovery metadata
+                        _fallback_cache[session_id] = _merge_pg_write_failed_meta(session_id, result)
+                    else:
+                        # Rollback mode (APPLY=0): Redis is authoritative.
+                        _fallback_cache[session_id] = dict(result)
                     return result
                 else:
-                    # Key expired or deleted in Redis — evict stale fallback ONLY
-                    # when it does not hold an armed failed-PG-rebind recovery marker.
+                    # Key expired or deleted in Redis — evict stale fallback.
+                    # Only preserve an armed failed-PG-rebind recovery marker when
+                    # PostgreSQL is primary (never in APPLY=0 rollback mode).
                     existing_fb = _fallback_cache.get(session_id)
-                    if isinstance(existing_fb, dict) and existing_fb.get("pg_write_failed"):
+                    if pg_primary and isinstance(existing_fb, dict) and existing_fb.get("pg_write_failed"):
                         return get_in_memory_fallback(session_id)
                     _fallback_cache.pop(session_id, None)
                     return None

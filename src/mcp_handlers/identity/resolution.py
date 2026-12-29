@@ -1995,10 +1995,29 @@ async def resolve_session_identity(
                     traj_result = await _soft_verify_trajectory(
                         agent_uuid, trajectory_signature, "postgres"
                     )
-                    await _cache_session(
-                        session_key, agent_uuid, display_agent_id=agent_id,
+                    # Promote core.sessions fallback into core.session_bindings
+                    # with mint_guard=True unless an explicit continuity_token
+                    # proves this agent (prevents overwriting a concurrent
+                    # worker's newer live binding B).
+                    _use_p2_mint_guard = not (token_agent_uuid and token_agent_uuid == agent_uuid)
+                    _p2_outcome = await _cache_session(
+                        session_key,
+                        agent_uuid,
+                        display_agent_id=agent_id,
+                        label=label,
                         trajectory_required=traj_result.get("checked", False),
+                        mint_guard=_use_p2_mint_guard,
                     )
+                    if _use_p2_mint_guard and _p2_outcome == "blocked":
+                        return _promotion_blocked_response(
+                            session_key=session_key,
+                            resume=resume,
+                            force_new=force_new,
+                            token_agent_uuid=token_agent_uuid,
+                            client_hint=client_hint,
+                            model_type=model_type,
+                            path_label="path2_core_sessions",
+                        )
                     try:
                         await asyncio.wait_for(
                             db.update_session_activity(session_key),

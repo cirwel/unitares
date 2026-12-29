@@ -1984,14 +1984,17 @@ _REDIS_HELPER_SED = (
     "/^_recover_same_target_migration_failure()/,/^}/p;"
     "/^_rollback_code()/,/^}/p;"
     "/^_redis_is_opted_in()/,/^}/p;"
+    "/^_session_mirror_apply_disabled()/,/^}/p;"
     "/^_legacy_redis_pending_prune_file()/,/^}/p;"
     "/^_legacy_redis_retired_stamp_file()/,/^}/p;"
+    "/^_pg_primary_reconciled_stamp_file()/,/^}/p;"
     "/^_mark_legacy_redis_cutover_started()/,/^}/p;"
     "/^_build_and_start_updated_stack()/,/^}/p;"
     "/^_refuse_legacy_redis_rollback()/,/^}/p;"
     "/^_cleanup_legacy_redis_cutover_state()/,/^}/p;"
     "/^_redis_storage_fingerprint()/,/^}/p;"
     "/^_write_legacy_redis_retired_stamp()/,/^}/p;"
+    "/^_write_pg_primary_reconciled_stamp()/,/^}/p;"
     "/^_verify_no_lingering_redis_storage()/,/^}/p;"
     "/^_prune_pending_legacy_redis_file()/,/^}/p;"
     "/^_revert_legacy_redis_migration()/,/^}/p;"
@@ -2819,18 +2822,25 @@ _rollback_code "{repo}" "v5.2.0" "deadbeef" "v5.3.0" || true
         retained = list(amb_state.glob(".redis-mig-out.*"))
         assert len(retained) == 1 and "partial-post-commit-out" in retained[0].read_text()
 
-    # Resolved governance-mcp environment (dict OR list form): REDIS_URL,
-    # REDIS_SENTINEL_HOSTS, or UNITARES_SESSION_MIRROR_APPLY=0 opt in (skip migration).
+    # Resolved governance-mcp environment (dict OR list form):
+    # - UNITARES_SESSION_MIRROR_APPLY=0 stays Redis-primary and skips migration.
+    # - REDIS_URL / REDIS_SENTINEL_HOSTS with APPLY default ON skips once
+    #   pg-primary-reconciled-<project>.stamp is already present (first-time
+    #   rolling reconciliation is tested separately below).
     optin_cfgs = [
-        {"services": {"governance-mcp": {"environment": {"REDIS_URL": "redis://redis:6379/0", "REDIS_ENABLED": ""}}}},
-        {"services": {"governance-mcp": {"environment": ["REDIS_SENTINEL_HOSTS=s1:26379,s2:26379", "REDIS_ENABLED="]}}},
-        {"services": {"governance-mcp": {"environment": {"UNITARES_SESSION_MIRROR_APPLY": "0"}}}},
+        (True, {"services": {"governance-mcp": {"environment": {"REDIS_URL": "redis://redis:6379/0", "REDIS_ENABLED": ""}}}}),
+        (True, {"services": {"governance-mcp": {"environment": ["REDIS_SENTINEL_HOSTS=s1:26379,s2:26379", "REDIS_ENABLED="]}}}),
+        (False, {"services": {"governance-mcp": {"environment": {"UNITARES_SESSION_MIRROR_APPLY": "0"}}}}),
     ]
-    for idx, cfg in enumerate(optin_cfgs):
+    for idx, (needs_stamp, cfg) in enumerate(optin_cfgs):
         cfg_json = json.dumps(cfg, separators=(",", ":"))
+        opt_state = tmp_path / f"state_optin_{idx}"
+        opt_state.mkdir()
+        if needs_stamp:
+            (opt_state / "pg-primary-reconciled-repo.stamp").write_text("reconciled\n")
         opt_log = tmp_path / f"compose_optin_{idx}.log"
         opt_script = f'''
-export UNITARES_STATE_DIR="{state_dir}"
+export UNITARES_STATE_DIR="{opt_state}"
 eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
 _repo_root() {{ echo "{repo}"; }}
 _compose() {{
@@ -2844,7 +2854,7 @@ _migrate_legacy_redis_state
 '''
         opt = subprocess.run(["bash", "-c", opt_script], capture_output=True, text=True, timeout=30)
         assert opt.returncode == 0, opt.stderr
-        assert opt_log.read_text().splitlines() == ["config --format json"]
+        assert all(line == "config --format json" for line in opt_log.read_text().splitlines())
 
     # REDIS_URL set PLUS explicit REDIS_ENABLED=0 -> disabled (matches redis_client.py),
     # so migration MUST still run!
@@ -3569,3 +3579,135 @@ echo "RUN2_PENDING_CUTOVER=$LEGACY_REDIS_PENDING_CUTOVER"
     assert "--delete-migrated" not in phase1_runs[0]
     assert len(phase2_runs) == 1
     assert any(c == "--profile redis stop redis" for c in calls)
+
+
+def test_rolling_cutover_with_redis_attached_then_detach_uses_prefer_postgres_automatically(tmp_path):
+    """Round-33 Codex [P1] #1 + Claude [P1] #1:
+    1. First upgrade keeping REDIS_URL attached reconciles Redis -> PG once
+       (aborting cleanly on shadow conflict until resolved, without pruning or
+       stopping Redis), then writes pg-primary-reconciled-<project>.stamp.
+    2. Second update while REDIS_URL stays attached skips reconciliation cleanly.
+    3. Later update detaching Redis sees pg-primary-reconciled-<project>.stamp,
+       automatically passes --prefer-postgres (preserving authoritative PG rows),
+       prunes Redis in Phase 2, stops redis, and writes redis-retired stamp.
+    4. Setting both UNITARES_PREFER_REDIS_MIGRATION=1 and
+       UNITARES_PREFER_POSTGRES_MIGRATION=1 fails closed."""
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state_rolling"
+    (repo / "scripts" / "migration").mkdir(parents=True)
+    (repo / "scripts" / "migration" / "migrate_redis_to_postgres.py").write_text("# stub\n")
+    (repo / ".env").write_text("POSTGRES_DB=governance\nCOMPOSE_PROJECT_NAME=unitares_roll\n")
+
+    attached_env_cfg = json.dumps(
+        {"services": {"governance-mcp": {"environment": {"REDIS_URL": "redis://redis:6379/0", "REDIS_ENABLED": ""}}}},
+        separators=(",", ":"),
+    )
+    compose_vol_cfg = json.dumps(
+        {
+            "name": "unitares_roll",
+            "services": {
+                "redis": {
+                    "volumes": [{"type": "volume", "source": "redis-data", "target": "/data"}]
+                }
+            },
+            "volumes": {"redis-data": {"name": "unitares_roll_redis-data"}},
+        },
+        separators=(",", ":"),
+    )
+
+    log1 = tmp_path / "step1_attached.log"
+    log2 = tmp_path / "step2_attached_noop.log"
+    log3 = tmp_path / "step3_detach.log"
+
+    script = f'''
+export UNITARES_STATE_DIR="{state_dir}"
+unset REDIS_URL REDIS_ENABLED REDIS_SENTINEL_HOSTS UNITARES_PREFER_REDIS_MIGRATION UNITARES_PREFER_POSTGRES_MIGRATION
+eval "$(sed -n '{_REDIS_HELPER_SED}' "{CLI}")"
+_repo_root() {{ echo "{repo}"; }}
+docker() {{
+    if [ "$1" = "volume" ] && [ "$2" = "inspect" ] && [ "$3" = "unitares_roll_redis-data" ]; then
+        printf '[{{"Name":"unitares_roll_redis-data","CreatedAt":"2026-12-28T02:00:00Z"}}]\\n'
+        return 0
+    fi
+    return 1
+}}
+
+# 0. Mutual exclusion of env overrides fails closed.
+UNITARES_PREFER_REDIS_MIGRATION=1 UNITARES_PREFER_POSTGRES_MIGRATION=1 _migrate_legacy_redis_state 2>/dev/null
+echo "MUTEX_RC=$?"
+
+# 1. First upgrade keeping REDIS_URL attached: reconciles once without pruning or stopping Redis!
+CURRENT_LOG="{log1}"
+CURRENT_ENV_CFG='{attached_env_cfg}'
+REDIS_RUNNING=1
+_compose() {{
+    printf '%s\\n' "$*" >> "$CURRENT_LOG"
+    case "$*" in
+        "config --format json") printf '%s\\n' "$CURRENT_ENV_CFG"; return 0 ;;
+        "--profile redis config --format json") printf '%s\\n' '{compose_vol_cfg}'; return 0 ;;
+        "--profile redis ps -a --services") printf 'redis\\n'; return 0 ;;
+        "--profile redis ps --status running --services")
+            if [ "$REDIS_RUNNING" = "1" ]; then printf 'redis\\n'; fi
+            return 0 ;;
+        "build governance-mcp") return 0 ;;
+        "--profile redis stop redis") REDIS_RUNNING=0; return 0 ;;
+        run*--delete-keys-file*)
+            cat >/dev/null
+            printf '{{"requested":1,"deleted_from_redis":1}}\\n'
+            return 0 ;;
+        run*migrate_redis_to_postgres.py*)
+            printf '{{"total_scanned":1,"total_migrated":1,"processed_redis_keys":["session:s1"],"written_pg_keys":{{"oauth_state":[],"session_bindings":["s1"],"onboard_pins":[],"identity_anchors":[],"provider_cooldowns":[]}}}}\\n'
+            return 0 ;;
+    esac
+    return 0
+}}
+_migrate_legacy_redis_state
+echo "STEP1_KEEP_ATTACHED=$LEGACY_REDIS_KEEP_ATTACHED"
+_finalize_legacy_redis_cutover
+echo "STEP1_REDIS_RUNNING=$REDIS_RUNNING"
+
+# 2. Second update while REDIS_URL stays attached -> skips reconciliation cleanly!
+CURRENT_LOG="{log2}"
+_migrate_legacy_redis_state
+echo "STEP2_PENDING=$LEGACY_REDIS_PENDING_CUTOVER"
+
+# 3. Later update detaching Redis -> automatically passes --prefer-postgres, prunes & stops redis!
+CURRENT_LOG="{log3}"
+CURRENT_ENV_CFG='{_DEFAULT_MCP_ENV_CFG}'
+_migrate_legacy_redis_state
+echo "STEP3_KEEP_ATTACHED=$LEGACY_REDIS_KEEP_ATTACHED"
+_finalize_legacy_redis_cutover
+echo "STEP3_REDIS_RUNNING=$REDIS_RUNNING"
+'''
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "MUTEX_RC=1" in out.stdout
+    assert "STEP1_KEEP_ATTACHED=1" in out.stdout
+    assert "STEP1_REDIS_RUNNING=1" in out.stdout
+    assert "STEP2_PENDING=0" in out.stdout
+    assert "STEP3_KEEP_ATTACHED=0" in out.stdout
+    assert "STEP3_REDIS_RUNNING=0" in out.stdout
+
+    reconciled_stamp = state_dir / "pg-primary-reconciled-unitares_roll.stamp"
+    retired_stamp = state_dir / "redis-retired-unitares_roll.stamp"
+    assert reconciled_stamp.is_file()
+    assert retired_stamp.is_file()
+
+    # Step 1 ran Phase 1 reconciliation WITHOUT --delete-keys-file and WITHOUT stopping redis!
+    calls1 = log1.read_text(encoding="utf-8")
+    assert "migrate_redis_to_postgres.py" in calls1
+    assert "--delete-keys-file" not in calls1
+    assert "stop redis" not in calls1
+
+    # Step 2 skipped migration completely!
+    calls2 = log2.read_text(encoding="utf-8")
+    assert "migrate_redis_to_postgres.py" not in calls2
+
+    # Step 3 auto-passed --prefer-postgres (never --prefer-redis!), pruned Redis, and stopped redis!
+    calls3 = log3.read_text(encoding="utf-8").splitlines()
+    step3_p1 = [c for c in calls3 if "migrate_redis_to_postgres.py" in c and "--json" in c]
+    assert len(step3_p1) == 1
+    assert "--prefer-postgres" in step3_p1[0]
+    assert "--prefer-redis" not in step3_p1[0]
+    assert any("--delete-keys-file" in c for c in calls3)
+    assert any(c == "--profile redis stop redis" for c in calls3)

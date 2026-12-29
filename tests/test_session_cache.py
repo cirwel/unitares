@@ -409,6 +409,60 @@ class TestCacheCoherency:
             assert _fallback_cache["sess-pg-fail"]["pg_write_failed"] is True
 
     @pytest.mark.asyncio
+    async def test_rollback_mode_apply_0_never_arms_or_consults_pg_write_failed(
+        self, cache, fake_redis, monkeypatch
+    ):
+        """Round-33 Claude [P2] #2: in rollback mode (UNITARES_SESSION_MIRROR_APPLY=0,
+        SHADOW=1), a PG write failure on rebind MUST NOT arm pg_write_failed=True,
+        and SessionCache.get() MUST always honor authoritative Redis (both on a
+        different Redis owner and on Redis key expiry/miss)."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from src.cache.session_cache import bind_in_memory_fallback
+        from src.mcp_handlers.identity import persistence, shared
+
+        monkeypatch.setenv("UNITARES_SESSION_MIRROR_APPLY", "0")
+        monkeypatch.setenv("UNITARES_SESSION_MIRROR_SHADOW", "1")
+        monkeypatch.setenv("REDIS_ENABLED", "1")
+
+        sk = "sess-rollback-apply0"
+        slow_db = MagicMock()
+
+        async def _timeout_upsert(*_a, **_kw):
+            raise asyncio.TimeoutError()
+
+        slow_db.upsert_session_binding = AsyncMock(side_effect=_timeout_upsert)
+
+        with patch.object(persistence, "get_db", return_value=slow_db), \
+             patch("src.db.get_db", return_value=slow_db), \
+             patch.object(persistence, "_get_redis", return_value=cache), \
+             patch("src.cache.redis_client.get_redis", AsyncMock(return_value=fake_redis)), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=fake_redis)), \
+             patch.object(shared, "_session_identities", {}):
+            # Rebind with PG write timeout in APPLY=0 rollback mode must NOT arm pg_write_failed!
+            await persistence._cache_session(sk, "agent-b", mint_guard=False)
+            assert _fallback_cache.get(sk, {}).get("pg_write_failed") is not True
+
+            # Even if an armed pg_write_failed=True entry pre-existed before switching
+            # to APPLY=0, SessionCache.get() MUST trust authoritative Redis!
+            bind_in_memory_fallback(sk, "agent-b", pg_write_failed=True)
+            await fake_redis.set(
+                f"{SESSION_PREFIX}{sk}",
+                json.dumps({"agent_id": "agent-redis-auth", "bound_at": "2026-04-07T00:00:00+00:00"}),
+            )
+            hit = await cache.get(sk)
+            assert hit is not None
+            assert hit["agent_id"] == "agent-redis-auth"
+            assert _fallback_cache[sk].get("pg_write_failed") is not True
+
+            # On Redis miss/expiry in APPLY=0, evict fallback and return None!
+            bind_in_memory_fallback(sk, "agent-b", pg_write_failed=True)
+            await fake_redis.delete(f"{SESSION_PREFIX}{sk}")
+            miss = await cache.get(sk)
+            assert miss is None
+            assert sk not in _fallback_cache
+
+    @pytest.mark.asyncio
     async def test_redis_update_syncs_to_fallback(self, cache, fake_redis):
         """When Redis has newer data, fallback should be updated on read."""
         with patch("src.cache.session_cache.get_redis", return_value=fake_redis):

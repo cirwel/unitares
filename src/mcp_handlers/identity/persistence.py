@@ -98,7 +98,7 @@ async def _cache_session(
     spawn_reason: Optional[str] = None,
     *,
     mint_guard: bool = False,
-) -> None:
+) -> Optional[str]:
     """Cache session->UUID mapping in Redis, with optional display agent_id.
 
     Args:
@@ -163,7 +163,7 @@ async def _cache_session(
     # If the in-memory guard fired, skip PG and Redis writes too — the slot for
     # this session_key already maps to a different live UUID.
     if in_memory_blocked:
-        return
+        return "blocked"
 
     # Capture binding-time fingerprint for PATH 1 cross-check.
     # Council follow-up to identity-honesty (KG 2026-04-20T00:57:45): session
@@ -236,7 +236,7 @@ async def _cache_session(
                     _bind_fingerprints.pop(session_key, None)
             except Exception:
                 pass
-            return
+            return "blocked"
 
     # PostgreSQL primary binding write (core.session_bindings) when
     # session_mirror_shadow_enabled() is True (default ON). Runs BEFORE optional
@@ -302,7 +302,7 @@ async def _cache_session(
                 _bind_fingerprints.pop(session_key, None)
         except Exception:
             pass
-        return
+        return "blocked"
 
     # Clear any prior failed-rebind fallback entry once PostgreSQL confirms a
     # durable write (inserted/updated).
@@ -329,7 +329,8 @@ async def _cache_session(
     #   pg_write_failed=False so clean PG misses survive a transient PG blip
     #   without ever overriding a pre-existing live PG owner (S21-a).
     rebind_failed = (
-        pg_outcome == "error"
+        pg_is_primary
+        and pg_outcome == "error"
         and not mint_guard
         and not session_key.startswith("oauth:")
     )
@@ -383,6 +384,7 @@ async def _cache_session(
             except Exception as e:
                 # WARNING level (v2.5.7): Cache failures should remain visible
                 logger.warning(f"Redis cache write failed for session binding: {e}")
+    return pg_outcome
 
 
 async def _shadow_mirror_session_binding(

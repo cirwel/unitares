@@ -2662,3 +2662,69 @@ async def test_blocked_pg_promotion_from_fallback_refuses_stale_owner(monkeypatc
     finally:
         _fallback_cache.clear()
         _observed_pg_rows.clear()
+
+
+@pytest.mark.asyncio
+async def test_path2_core_sessions_promotion_uses_mint_guard_and_refuses_when_blocked(monkeypatch):
+    """Round-33 Codex [P1] #2: when PATH 2 (core.sessions fallback) promotes
+    owner A after a core.session_bindings miss while concurrent worker 2
+    commits live binding B, promotion MUST use mint_guard=True, receive
+    'blocked', refuse cleanly (resume_failed=True, reason='pg_lookup_exception'),
+    never overwrite B, and never resume superseded A."""
+    from types import SimpleNamespace
+    from src.cache.session_cache import _fallback_cache, _observed_pg_rows
+    from src.mcp_handlers.identity import persistence, resolution, shared
+
+    monkeypatch.setenv("REDIS_ENABLED", "0")
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_APPLY", raising=False)
+    monkeypatch.delenv("UNITARES_SESSION_MIRROR_SHADOW", raising=False)
+    monkeypatch.setenv("UNITARES_SESSION_FINGERPRINT_CHECK", "off")
+    monkeypatch.setenv("UNITARES_PREFIX_BIND_FINGERPRINT", "off")
+
+    au_a = str(uuid.uuid4())
+    sk = f"mcp-p2-race-{au_a[:12]}"
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    session_a = SimpleNamespace(
+        session_id=sk,
+        agent_id=au_a,
+        is_active=True,
+        expires_at=future,
+        client_info={},
+    )
+
+    seen_mint_guards: list[bool] = []
+
+    async def _blocked_upsert(_sk, _au, **kwargs):
+        seen_mint_guards.append(bool(kwargs.get("mint_guard")))
+        return "blocked" if kwargs.get("mint_guard") else "updated"
+
+    fake_db = MagicMock()
+    fake_db.get_session_binding = AsyncMock(return_value=None)
+    fake_db.get_session = AsyncMock(return_value=session_a)
+    fake_db.upsert_session_binding = AsyncMock(side_effect=_blocked_upsert)
+    fake_db.update_session_activity = AsyncMock(return_value=True)
+
+    _fallback_cache.clear()
+    _observed_pg_rows.clear()
+    try:
+        with patch.object(resolution, "get_db", return_value=fake_db), \
+             patch.object(persistence, "get_db", return_value=fake_db), \
+             patch("src.db.get_db", return_value=fake_db), \
+             patch.object(shared, "_session_identities", {}), \
+             patch.object(resolution, "_agent_exists_in_postgres", AsyncMock(return_value=True)), \
+             patch.object(resolution, "_get_agent_label", AsyncMock(return_value="OldA")), \
+             patch.object(resolution, "_get_agent_status", AsyncMock(return_value="active")), \
+             patch.object(resolution, "_substrate_http_reject", AsyncMock(return_value=None)), \
+             patch.object(resolution, "_soft_verify_trajectory", AsyncMock(return_value={})), \
+             patch("src.cache.session_cache.get_redis", AsyncMock(return_value=None)):
+            res = await resolution.resolve_session_identity(sk, resume=True, persist=False)
+
+        assert seen_mint_guards == [True]
+        assert res.get("resume_failed") is True
+        assert res.get("error") == "session_resolve_miss"
+        assert res.get("reason") == "pg_lookup_exception"
+        assert res.get("agent_uuid") != au_a
+        fake_db.update_session_activity.assert_not_awaited()
+    finally:
+        _fallback_cache.clear()
+        _observed_pg_rows.clear()
