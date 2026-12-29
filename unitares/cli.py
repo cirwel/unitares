@@ -19,6 +19,21 @@ def server_root() -> Path:
 
 
 def main() -> int:
+    # Remote setup and diagnosis must never launch the local server, use
+    # its credentials or inspect installed agents.
+    args = sys.argv[1:]
+    help_requested = "-h" in args or "--help" in args
+    if (any(arg == "--remote" or arg.startswith("--remote=") for arg in args)
+            or (help_requested and args[0] == "doctor")):
+        from unitares.remote import remote_main
+
+        return remote_main(args)
+
+    if help_requested and (len(args) == 1 or args[0] == "connect"):
+        print("Remote setup and diagnostics")
+        print("  unitares connect --remote HOST [--apply]")
+        print("  unitares doctor --remote HTTPS_MCP_URL [--with-token] [--json]\n")
+
     sys.path.insert(0, str(server_root()))
     from src.local_install import cli_main
 
