@@ -1403,6 +1403,26 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
     assert not _added(calls)
     assert "OpenCode  set up\n" in capsys.readouterr().out
 
+    # v2 shape with disabled=true preserved even when a later doc omits disabled.
+    v2_off = tmp_path / "v2_off"
+    v2_off.mkdir()
+    calls_v2_off = _fake_tools(v2_off, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/", "disabled": True}}},
+            }},
+            {"type": "document", "path": "/project/opencode.json", "info": {
+                "mcp": {"servers": {"unitares": {"type": "remote", "url": "http://localhost:8767/mcp/"}}},
+            }},
+        ]),
+    })
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(v2_off), 8767)
+    assert not _added(calls_v2_off)
+    out_v2_off = capsys.readouterr().out
+    assert "OpenCode  set up, but turned off in its settings" in out_v2_off
+    assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out_v2_off
+
     # v1 fallback shape with enabled=false preserved even when a later doc omits enabled,
     # and non-server metadata dicts under `mcp` are ignored.
     v1_dir = tmp_path / "v1"

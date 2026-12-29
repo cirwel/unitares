@@ -927,8 +927,8 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
         by_name: dict[str, bool] = {}
 
         def _record(name: str, cfg: dict[str, Any]) -> None:
-            if "enabled" in cfg:
-                by_name[name] = cfg["enabled"] is not False
+            if "disabled" in cfg or "enabled" in cfg:
+                by_name[name] = (cfg.get("disabled") is not True) and (cfg.get("enabled") is not False)
             else:
                 by_name.setdefault(name, True)
 
