@@ -199,8 +199,6 @@ names, which are skipped outright rather than flagged:
 <!-- mirrors: scripts/dev/check_fleet_identity_leak.py::NOT_IDENTITIES -->
 - `src/evaluation/resident_validation/model.py`: "steward" as a role in
   `VALID_ROLES`, unrelated to the agent of that name.
-- `src/watcher_state_reader.py`: the legacy `data/watcher` path component,
-  read only to migrate off the pre-#595 location.
 
 Text the server delivers verbatim is held to a stricter rule, because it has
 no comments and every word reaches a reader: a resident name anywhere in it, as
