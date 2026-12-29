@@ -822,7 +822,7 @@ async def _join(port: int) -> None:
 
 
 _HERMES_VERSION_RE = re.compile(
-    r"^\s*version\s*:\s*['\"]?(\d+)\.(\d+)\.(\d+)([A-Za-z0-9._-]*)['\"]?\s*(?:#.*)?$",
+    r"^\s*version\s*:\s*['\"]?(\d+)\.(\d+)\.(\d+)([A-Za-z0-9._+-]*)['\"]?\s*(?:#.*)?$",
     re.MULTILINE,
 )
 
@@ -880,8 +880,8 @@ def _hermes_plugin_compat_warning(home: Path) -> str | None:
     return (
         f"  Warning: Hermes plugin unitares {version} stops reporting after 3 turns while check_in_scores = false.\n"
         f"           Update the Hermes plugin to 0.4.0+, or set "
-        f"`check_in_scores = true` in {settings_file(home)} (or unset UNITARES_CHECKIN_ASSESSOR) "
-        f"and run `unitares stop`."
+        f"`check_in_scores = true` in {settings_file(home)}, clear any "
+        f"UNITARES_CHECKIN_ASSESSOR=none override, and run `unitares stop`."
     )
 
 
