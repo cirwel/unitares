@@ -1767,6 +1767,7 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
 
     # Profile mismatch: remote UNITARES_SERVER_URL with unset LEASE_PLANE_BASE_URL,
     # loopback client entries, OR differing remote host/port MUST be flagged.
+    monkeypatch.setattr(local_install, "_health_at_url", lambda url, timeout=2.0: None)
     monkeypatch.setenv("UNITARES_SERVER_URL", "https://expected.example")
     bad_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
     assert bad_report["ok"] is False
@@ -1789,7 +1790,54 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert agy_remote["enforcement"] == "none"
     assert any("https://other.example:9443" in i and "https://expected.example:443" in i for i in agy_remote["issues"])
 
+    # Remote-only deployment: doctor queries UNITARES_SERVER_URL instead of reporting
+    # stopped, skips the local stdio probe, and validates remote auth headers accurately
+    # (unrelated headers like X-Client MUST NOT satisfy mcp_bearer_required=True).
+    remote_only_dir = tmp_path / "remote_only"
+    remote_only_dir.mkdir()
+    _fake_tools(remote_only_dir, monkeypatch, {
+        "codex": json.dumps([{
+            "name": "unitares",
+            "enabled": True,
+            "transport": {
+                "type": "streamable_http",
+                "url": "https://expected.example/mcp/",
+                "http_headers": {"X-Client": "unitares"},
+            },
+            "auth_status": "unknown",
+        }]),
+    })
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", 1)  # No local server running.
+    monkeypatch.setattr(
+        local_install,
+        "_health_at_url",
+        lambda url, timeout=2.0: {
+            "status": "ok",
+            "version": "5.2.0",
+            "database": {"status": "connected"},
+            "auth": {"enabled": True, "mcp_bearer_required": True},
+            "onboarding": {"harness": "agent_only"},
+            "transports": {"streamable_http": "/mcp"},
+        },
+    )
+    monkeypatch.setattr(
+        local_install,
+        "_inspect_lease_plane",
+        lambda: {"configured": True, "url": "https://leases.example", "status": "ok"},
+    )
+    monkeypatch.setenv("UNITARES_SERVER_URL", "https://expected.example")
+    remote_only = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+    assert remote_only["server"]["running"] is True
+    assert remote_only["server"]["mode"] == "remote"
+    assert remote_only["probe"]["status"] == "skipped"
+    assert "remote server" in remote_only["probe"]["reason"]
+    assert "uvx unitares" not in remote_only["next_actions"]
+    assert remote_only["clients"][0]["auth"] == "missing"
+    assert remote_only["ok"] is False
+
     # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    monkeypatch.setattr(local_install, "_inspect_lease_plane", lambda: {"configured": False, "url": None, "status": "not_configured"})
     cli_dir = tmp_path / "cli_ok"
     cli_dir.mkdir()
     _fake_tools(cli_dir, monkeypatch, {

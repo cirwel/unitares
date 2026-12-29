@@ -914,6 +914,23 @@ def _is_plugin_entry(entry: _ServerEntry) -> bool:
     return low == "unitares-governance" or low.startswith("plugin:unitares-governance:")
 
 
+_AUTH_HEADER_NAMES = (
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-unitares-token",
+)
+
+
+def _has_auth_header_map(headers: Any) -> bool:
+    return isinstance(headers, dict) and any(
+        str(k).strip().lower() in _AUTH_HEADER_NAMES and isinstance(v, str) and bool(v.strip())
+        for k, v in headers.items()
+    )
+
+
 def _opencode_entry(name: str, cfg: dict[str, Any], enabled: bool) -> _ServerEntry:
     raw_type = str(cfg.get("type") or "").lower()
     url = cfg.get("url").strip() if isinstance(cfg.get("url"), str) and cfg["url"].strip() else None
@@ -930,14 +947,7 @@ def _opencode_entry(name: str, cfg: dict[str, Any], enabled: bool) -> _ServerEnt
         transport = "stdio"
     else:
         transport = None
-    headers = cfg.get("headers") if isinstance(cfg.get("headers"), dict) else {}
-    has_auth_hdr = any(
-        str(k).lower() in ("authorization", "x-api-key", "api-key", "x-auth-token")
-        and isinstance(v, str)
-        and v.strip()
-        for k, v in headers.items()
-    )
-    auth_configured = has_auth_hdr if transport == "http" else None
+    auth_configured = _has_auth_header_map(cfg.get("headers")) if transport == "http" else None
     return _ServerEntry(
         name=name,
         enabled=enabled,
@@ -974,11 +984,13 @@ def _servers(tool: _Tool, output: str) -> list[_ServerEntry] | None:
             target = url or (" ".join([cmd, *args]) if cmd else None)
             auth_configured: bool | None = None
             if transport == "http":
+                bearer_env = tr.get("bearer_token_env_var")
+                helper = tr.get("http_headers_helper")
                 auth_configured = bool(
-                    tr.get("bearer_token_env_var")
-                    or tr.get("http_headers")
-                    or tr.get("env_http_headers")
-                    or tr.get("http_headers_helper")
+                    (isinstance(bearer_env, str) and bearer_env.strip())
+                    or (isinstance(helper, str) and helper.strip())
+                    or _has_auth_header_map(tr.get("http_headers"))
+                    or _has_auth_header_map(tr.get("env_http_headers"))
                 )
             auth_status = str(entry.get("auth_status") or "").lower()
             result.append(_ServerEntry(
@@ -1865,6 +1877,28 @@ def _inspect_client_report(
     return report, actions
 
 
+def _health_at_url(base_url: str, timeout: float = 2.0) -> dict[str, Any] | None:
+    """The /health answer of a UNITARES server at an explicit base URL, or None."""
+    url = f"{base_url.rstrip('/')}/health"
+    req = urllib.request.Request(url, headers=_authorization())
+    try:
+        try:
+            reply = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            reply = exc
+        with reply:
+            body = reply.read(65536)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if isinstance(data, dict) and ("server_version" in data or {"version", "onboarding", "transports"} <= data.keys()):
+        return data
+    return None
+
+
 def doctor(
     home: Path,
     *,
@@ -1875,11 +1909,50 @@ def doctor(
     from concurrent.futures import ThreadPoolExecutor
 
     resolved_user_home = user_home or Path.home()
-    port = running_port(home)
-    own = _own_port(home)
-    health = _health(port) if port is not None else None
-    running = port is not None and health is not None
-    mode = "stopped" if not running else ("local" if own == port else "external")
+    server_url_env = os.environ.get("UNITARES_SERVER_URL", "").strip()
+    issues: list[str] = []
+    next_actions: list[str] = []
+    profile_issues: list[str] = []
+    is_remote_target = False
+
+    if server_url_env:
+        srv_ep = _extract_url_endpoint(server_url_env)
+        if srv_ep is None:
+            port: int | None = None
+            health: dict[str, Any] | None = None
+            running = False
+            mode = "invalid"
+            server_url: str | None = server_url_env
+            dashboard_url: str | None = None
+            profile_issues.append(f"UNITARES_SERVER_URL ({server_url_env!r}) is not a valid HTTP(S) URL")
+        else:
+            _, srv_host, srv_port = srv_ep
+            base_url = server_url_env.rstrip("/")
+            is_remote_target = not _is_loopback_host(srv_host)
+            health = _health_at_url(base_url)
+            running = health is not None
+            port = srv_port
+            server_url = base_url
+            dashboard_url = f"{base_url}/dashboard"
+            if is_remote_target:
+                mode = "remote" if running else "stopped"
+            else:
+                own = _own_port(home)
+                local_port = running_port(home)
+                mode = "stopped" if not running else ("local" if own == srv_port else "external")
+                if local_port is not None and local_port != srv_port:
+                    profile_issues.append(
+                        f"UNITARES_SERVER_URL ({server_url_env}) points to port {srv_port}, "
+                        f"but local server is on port {local_port}"
+                    )
+    else:
+        port = running_port(home)
+        own = _own_port(home)
+        health = _health(port) if port is not None else None
+        running = port is not None and health is not None
+        mode = "stopped" if not running else ("local" if own == port else "external")
+        server_url = f"http://127.0.0.1:{port}" if running else None
+        dashboard_url = f"http://127.0.0.1:{port}/dashboard" if running else None
 
     parsed_settings, settings_error = _inspect_settings_readonly(home)
     auth_block = health.get("auth") if isinstance(health, dict) and isinstance(health.get("auth"), dict) else {}
@@ -1890,8 +1963,8 @@ def doctor(
         "running": running,
         "mode": mode,
         "port": port,
-        "url": f"http://127.0.0.1:{port}" if running else None,
-        "dashboard": f"http://127.0.0.1:{port}/dashboard" if running else None,
+        "url": server_url,
+        "dashboard": dashboard_url,
         "status": health.get("status") if isinstance(health, dict) else "stopped",
         "version": (health.get("version") or health.get("server_version")) if isinstance(health, dict) else None,
         "build_sha": health.get("build_sha") if isinstance(health, dict) else None,
@@ -1903,14 +1976,15 @@ def doctor(
         "settings_error": settings_error,
     }
 
-    issues: list[str] = []
-    next_actions: list[str] = []
-
-    if not running:
-        issues.append("UNITARES server is not running")
-        next_actions.append("uvx unitares")
-    elif server_info["status"] != "ok":
-        issues.append(f"UNITARES server status is {server_info['status']!r}")
+    if mode != "invalid":
+        if not running:
+            if server_url_env:
+                issues.append(f"configured UNITARES_SERVER_URL ({server_url}) is unreachable")
+            else:
+                issues.append("UNITARES server is not running")
+                next_actions.append("uvx unitares")
+        elif server_info["status"] != "ok":
+            issues.append(f"UNITARES server status is {server_info['status']!r}")
     if settings_error:
         issues.append(settings_error)
 
@@ -1918,27 +1992,15 @@ def doctor(
     if lease_plane["status"] in ("unreachable", "invalid"):
         issues.append(f"LEASE_PLANE_BASE_URL ({lease_plane['url']}) is {lease_plane['status']}")
 
-    # Profile consistency: verify MCP endpoint env and lease plane agree.
-    server_url_env = os.environ.get("UNITARES_SERVER_URL", "").strip()
-    profile_issues: list[str] = []
-    if server_url_env:
+    if is_remote_target and server_url_env:
         srv_ep = _extract_url_endpoint(server_url_env)
-        if srv_ep is None:
-            profile_issues.append(f"UNITARES_SERVER_URL ({server_url_env!r}) is not a valid HTTP(S) URL")
-        else:
-            _, srv_host, srv_port = srv_ep
-            if running and _is_loopback_host(srv_host) and srv_port != port:
-                profile_issues.append(
-                    f"UNITARES_SERVER_URL ({server_url_env}) points to port {srv_port}, "
-                    f"but local server is on port {port}"
-                )
-            if not _is_loopback_host(srv_host):
-                lp_ep = _extract_url_endpoint(lease_plane["url"])
-                if not lease_plane["configured"] or (lp_ep is not None and _is_loopback_host(lp_ep[1])):
-                    profile_issues.append(
-                        f"UNITARES_SERVER_URL targets remote host {srv_host}, "
-                        "but LEASE_PLANE_BASE_URL is unset or loopback (hooks would silently fall back to localhost)"
-                    )
+        assert srv_ep is not None
+        lp_ep = _extract_url_endpoint(lease_plane["url"])
+        if not lease_plane["configured"] or (lp_ep is not None and _is_loopback_host(lp_ep[1])):
+            profile_issues.append(
+                f"UNITARES_SERVER_URL targets remote host {srv_ep[1]}, "
+                "but LEASE_PLANE_BASE_URL is unset or loopback (hooks would silently fall back to localhost)"
+            )
     issues.extend(profile_issues)
 
     entry = _agent_entry()
@@ -1951,6 +2013,8 @@ def doctor(
 
     if not running:
         probe: dict[str, Any] = {"status": "skipped", "reason": "server not running"}
+    elif is_remote_target:
+        probe = {"status": "skipped", "reason": "remote server (stdio launcher probe applies to local servers)"}
     elif not run_probe:
         probe = {"status": "skipped", "reason": "disabled via --no-probe"}
     elif entry is None:
