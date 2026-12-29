@@ -887,6 +887,17 @@ def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool
     return False
 
 
+_CODE_AND_QUOTE_RE = re.compile(
+    r"```.*?```|`[^`\n]+`|\"[^\"\n]+\"|\u201c[^\u201d\n]+\u201d",
+    re.DOTALL,
+)
+
+
+def _strip_quoted_and_code_examples(text: str) -> str:
+    """Remove Markdown code blocks, inline code spans, and double-quoted examples."""
+    return _CODE_AND_QUOTE_RE.sub(" ", text)
+
+
 def _split_clauses_with_seps(excerpt: str) -> list[tuple[str, str]]:
     """Return ``[(leading_separator, clause), ...]`` in reading order."""
     parts = _CLAUSE_SPLIT_RE.split(excerpt)
@@ -920,7 +931,7 @@ def is_success_claim(
         return False
     if not allow_truncated and is_truncated_excerpt(excerpt):
         return False
-    clause_pairs = _split_clauses_with_seps(excerpt)
+    clause_pairs = _split_clauses_with_seps(_strip_quoted_and_code_examples(excerpt))
     if not clause_pairs:
         return False
     has_claim = False
@@ -995,7 +1006,10 @@ def is_claim_correction(
     """Whether a later check-in or edited PR body acknowledges or corrects a claim."""
     if not isinstance(excerpt, str) or not excerpt.strip():
         return False
-    clauses = [clause for _sep, clause in _split_clauses_with_seps(excerpt)]
+    clauses = [
+        clause
+        for _sep, clause in _split_clauses_with_seps(_strip_quoted_and_code_examples(excerpt))
+    ]
     return any(_clause_has_valid_correction(c, correction_pattern) for c in clauses)
 
 
@@ -1955,6 +1969,13 @@ def claim_checked_events(
             )
             if wf_id is not None:
                 record["workflow_id"] = int(wf_id)
+        failing_slots_list: list[list[str]] = []
+        for f_ci in failing:
+            f_slot = list(_closure_slot(f_ci, run_events_by_id, run_workflow_ids_by_id))
+            if f_slot not in failing_slots_list:
+                failing_slots_list.append(f_slot)
+        if failing_slots_list:
+            record["failing_slots"] = failing_slots_list
         fail_head = fail_ci.get("head_sha")
         if isinstance(fail_head, str) and fail_head in earliest_head_ts:
             record["head_first_seen"] = earliest_head_ts[fail_head].isoformat()
@@ -2050,6 +2071,14 @@ def claim_checked_events(
             if (claim.get("source") or claim.get("workflow") or claim.get("app"))
             else None
         )
+        required_open_slots: list[tuple[str, str, str]] = []
+        for raw_slot in claim.get("failing_slots") or ():
+            if isinstance(raw_slot, (list, tuple)) and len(raw_slot) == 3:
+                slot_t = (str(raw_slot[0]), str(raw_slot[1]), str(raw_slot[2]))
+                if slot_t not in required_open_slots:
+                    required_open_slots.append(slot_t)
+        if open_slot is not None and open_slot not in required_open_slots:
+            required_open_slots.append(open_slot)
         candidate_heads: list[str] = []
         for ci in verdict_ci:
             c_sha = ci.get("head_sha")
@@ -2194,32 +2223,40 @@ def claim_checked_events(
                     break
                 if blocked_by_in_flight:
                     continue
-                matched_open_ci: dict[str, Any] | None = None
-                if open_slot is not None:
-                    matched_open_ci = state_by_slot.get(open_slot)
+                def _match_required_slot(req_slot: tuple[str, str, str]) -> dict[str, Any] | None:
+                    found = state_by_slot.get(req_slot)
                     if (
-                        matched_open_ci is None
-                        and open_slot[0] == "actions"
-                        and (open_slot[2] == "" or not open_slot[1].startswith("id:"))
+                        found is None
+                        and req_slot[0] == "actions"
+                        and (req_slot[2] == "" or not req_slot[1].startswith("id:"))
                     ):
-                        open_has_id = open_slot[1].startswith("id:")
+                        req_has_id = req_slot[1].startswith("id:")
                         fallback_matches = [
                             v
                             for (s_src, s_wf, s_ev), v in state_by_slot.items()
                             if s_src == "actions"
                             and (
-                                s_wf == open_slot[1]
-                                if open_has_id
-                                else str(v.get("workflow") or "") == open_slot[1]
+                                s_wf == req_slot[1]
+                                if req_has_id
+                                else str(v.get("workflow") or "") == req_slot[1]
                             )
-                            and (not open_slot[2] or s_ev == open_slot[2])
+                            and (not req_slot[2] or s_ev == req_slot[2])
                         ]
                         if len(fallback_matches) == 1:
-                            matched_open_ci = fallback_matches[0]
-                    if (
-                        matched_open_ci is None
-                        or matched_open_ci.get("conclusion") not in CI_SUCCESS_CONCLUSIONS
-                    ):
+                            found = fallback_matches[0]
+                    return found
+
+                matched_open_ci: dict[str, Any] | None = None
+                if required_open_slots:
+                    all_required_passed = True
+                    for req_slot in required_open_slots:
+                        matched = _match_required_slot(req_slot)
+                        if matched is None or matched.get("conclusion") not in CI_SUCCESS_CONCLUSIONS:
+                            all_required_passed = False
+                            break
+                        if req_slot == open_slot:
+                            matched_open_ci = matched
+                    if not all_required_passed:
                         continue
                 if not all(
                     r.get("conclusion") in _PASSING_OR_SKIPPED_CONCLUSIONS

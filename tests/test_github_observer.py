@@ -6994,3 +6994,86 @@ def test_same_name_different_workflow_ids_and_stale_external_check_block_closure
         (1255, "open", None),
         (1255, "closed", "ci_passed"),
     ]
+
+    # Codex P2: every failing workflow in the opening wave (Unit + Integration) must
+    # actually succeed on head B; skipping or omitting Integration must NOT close.
+    ci_two_fails_one_skipped = [
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9911,
+            "workflow_id": 301,
+            "attempt": 1,
+            "workflow": "Unit",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "created_at": "2026-11-14T00:06:00Z",
+            "observed_at": "2026-11-14T00:10:00Z",
+            "fingerprint": f"{RID}#3259:ci:9911:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9912,
+            "workflow_id": 302,
+            "attempt": 1,
+            "workflow": "Integration",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "created_at": "2026-11-14T00:06:00Z",
+            "observed_at": "2026-11-14T00:12:00Z",
+            "fingerprint": f"{RID}#3259:ci:9912:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9913,
+            "workflow_id": 301,
+            "attempt": 1,
+            "workflow": "Unit",
+            "ci_event": "pull_request",
+            "head_sha": head_b,
+            "conclusion": "success",
+            "created_at": "2026-11-14T00:16:00Z",
+            "observed_at": "2026-11-14T00:20:00Z",
+            "fingerprint": f"{RID}#3259:ci:9913:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9914,
+            "workflow_id": 302,
+            "attempt": 1,
+            "workflow": "Integration",
+            "ci_event": "pull_request",
+            "head_sha": head_b,
+            "conclusion": "skipped",
+            "created_at": "2026-11-14T00:16:00Z",
+            "observed_at": "2026-11-14T00:20:00Z",
+            "fingerprint": f"{RID}#3259:ci:9914:1",
+        },
+    ]
+    evs_multi_fail_skip, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_two_fails_one_skipped,
+        [_checkin(1256, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a, head_b],
+        checked_head_shas={head_a, head_b},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_multi_fail_skip] == [
+        (1256, "open", None),
+    ]
+
+    # Codex P2: quoted/backticked examples in check-in excerpts must neither open nor close claims.
+    for quoted_example in (
+        "Added a fixture containing `CI failed.`.",
+        'Added a fixture containing "CI failed.".',
+        "Added a fixture containing `All tests pass.`.",
+        'Documented "All tests pass." in examples.',
+    ):
+        assert ev.is_claim_correction(quoted_example) is False
+        assert ev.is_success_claim(quoted_example) is False
