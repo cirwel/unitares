@@ -6537,6 +6537,8 @@ def test_unrelated_body_typo_edit_and_pending_sibling_attempt2_do_not_falsely_cl
         f"<p>Example input:</p><pre><code>CI failed.</code></pre><p>UNITARES agent: {AGENT}</p>",
         f"<p>Example input: <code>CI failed.</code></p><p>UNITARES agent: {AGENT}</p>",
         f"<p>Quoted log:</p><blockquote><p>CI failed.</p></blockquote><p>UNITARES agent: {AGENT}</p>",
+        f"<p>Old note: <del>CI failed.</del></p><p>UNITARES agent: {AGENT}</p>",
+        f"<p>Old note: <s>CI failed.</s></p><p>UNITARES agent: {AGENT}</p>",
     ):
         pr_example = dict(
             pr_base,
@@ -6848,3 +6850,47 @@ def test_same_name_different_workflow_ids_and_stale_external_check_block_closure
     assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_stale_head] == [
         (1253, "open", None),
     ]
+
+    # Codex P1: a later independent run registered at 00:40 and failing at 00:50 must NOT
+    # be grouped into the initial wave that already passed at 00:10.
+    ci_later_separate_run = [
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9801,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "created_at": "2026-11-14T00:06:00Z",
+            "run_started_at": "2026-11-14T00:06:00Z",
+            "observed_at": "2026-11-14T00:10:00Z",
+            "fingerprint": f"{RID}#3259:ci:9801:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9802,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "created_at": "2026-11-14T00:40:00Z",
+            "run_started_at": "2026-11-14T00:40:00Z",
+            "observed_at": "2026-11-14T00:50:00Z",
+            "fingerprint": f"{RID}#3259:ci:9802:1",
+        },
+    ]
+    pr_wave = dict(pr_open, number=3259, head={"sha": head_a, "ref": "feat/wave-boundary"})
+    evs_wave, _ = ev.claim_checked_events(
+        REPO,
+        pr_wave,
+        ci_later_separate_run,
+        [_checkin(1254, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_wave == []

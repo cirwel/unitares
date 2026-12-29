@@ -653,7 +653,7 @@ _PROVENANCE_LINE_RE = re.compile(
 _BLOCK_TAGS = frozenset(
     {"p", "div", "li", "ul", "ol", "blockquote", "pre", "tr", "hr", "br", "h1", "h2", "h3", "h4", "h5", "h6"}
 )
-_NON_PROSE_TAGS = frozenset({"pre", "code", "blockquote"})
+_NON_PROSE_TAGS = frozenset({"pre", "code", "blockquote", "del", "s"})
 _CLAIM_CI_FIELDS = ("source", "workflow", "app", "run_id", "attempt", "check_run_id")
 
 
@@ -1750,6 +1750,23 @@ def claim_checked_events(
             for other_sha, other_ts in earliest_head_ts.items()
         )
 
+    def _ci_exec_start(ci_item: Mapping[str, Any]) -> datetime | None:
+        src = str(ci_item.get("source") or "")
+        cid = int(ci_item.get("run_id") or ci_item.get("check_run_id") or 0)
+        att = int(ci_item.get("attempt") or 1)
+        if cid > 0 and execution_started_at:
+            found = execution_started_at.get((src, cid, att))
+            if found is not None:
+                return found
+        if att == 1:
+            cands = [
+                ts
+                for k in ("created_at", "run_started_at", "started_at")
+                if (ts := parse_iso_utc(ci_item.get(k))) is not None
+            ]
+            return min(cands) if cands else None
+        return parse_iso_utc(ci_item.get("run_started_at") or ci_item.get("started_at"))
+
     def _head_can_close(
         open_head: str | None,
         cand_head: str,
@@ -1851,11 +1868,23 @@ def claim_checked_events(
             continue
 
         paired_head = first_ci.get("head_sha")
-        same_wave = [
+        head_ci = [
             ci
             for ci in eligible_ci
             if (ci.get("head_sha") == paired_head if paired_head is not None else ci is first_ci)
         ]
+        # Bound the initial wave by execution overlap: a separate run registered
+        # strictly after the initial wave finished belongs to a later execution,
+        # not the wave that already answered this claim.
+        wave_end = first_ci["_ts"]
+        same_wave: list[dict[str, Any]] = [first_ci]
+        for ci in head_ci[1:]:
+            ci_start = _ci_exec_start(ci)
+            if ci_start is not None and ci_start > wave_end:
+                continue
+            same_wave.append(ci)
+            if ci["_ts"] > wave_end:
+                wave_end = ci["_ts"]
         initial_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
         for ci in same_wave:
             slot = _opening_slot(ci)
@@ -2077,23 +2106,6 @@ def claim_checked_events(
                 if isinstance(p_slot, tuple) and isinstance(p_reg, datetime):
                     if p_slot not in slot_registered_at or p_reg < slot_registered_at[p_slot]:
                         slot_registered_at[p_slot] = p_reg
-
-            def _ci_exec_start(ci_item: Mapping[str, Any]) -> datetime | None:
-                src = str(ci_item.get("source") or "")
-                cid = int(ci_item.get("run_id") or ci_item.get("check_run_id") or 0)
-                att = int(ci_item.get("attempt") or 1)
-                if cid > 0 and execution_started_at:
-                    found = execution_started_at.get((src, cid, att))
-                    if found is not None:
-                        return found
-                if att == 1:
-                    cands = [
-                        ts
-                        for k in ("created_at", "run_started_at", "started_at")
-                        if (ts := parse_iso_utc(ci_item.get(k))) is not None
-                    ]
-                    return min(cands) if cands else None
-                return parse_iso_utc(ci_item.get("run_started_at") or ci_item.get("started_at"))
 
             def _supersedes(cand: Mapping[str, Any], prev: Mapping[str, Any]) -> bool:
                 c_start = _ci_exec_start(cand)
