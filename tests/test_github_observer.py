@@ -6554,3 +6554,74 @@ def test_unrelated_body_typo_edit_and_pending_sibling_attempt2_do_not_falsely_cl
             checked_head_shas={head_a},
         )
         assert ex_evs == []
+
+    # 5. Codex P1: slow older rerun (run 9301 attempt 2 started 00:11, passed 00:25)
+    # must NOT erase a newer sibling's failure (run 9305 started 00:12, failed 00:20).
+    ci_slow_older_vs_newer_fail = [
+        *ci_fail_only,
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9305,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "created_at": "2026-11-14T00:12:00Z",
+            "run_started_at": "2026-11-14T00:12:00Z",
+            "observed_at": "2026-11-14T00:20:00Z",
+            "fingerprint": f"{RID}#3259:ci:9305:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9301,
+            "attempt": 2,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "success",
+            "run_started_at": "2026-11-14T00:11:00Z",
+            "observed_at": "2026-11-14T00:25:00Z",
+            "fingerprint": f"{RID}#3259:ci:9301:2",
+        },
+    ]
+    evs_slow_older, _ = ev.claim_checked_events(
+        REPO,
+        pr_base,
+        ci_slow_older_vs_newer_fail,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1240: saved_1240},
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+    )
+    assert evs_slow_older == []
+
+    # 6. Codex P1: a sibling run registered/queued at 00:15 that starts executing at
+    # 00:21 and remains pending must block backdated closure at 00:20.
+    pending_queued_sibling = {
+        head_a: [
+            {
+                "slot": ("actions", "Tests", "pull_request"),
+                "registered_at": datetime(2026, 11, 14, 0, 15, tzinfo=timezone.utc),
+                "started_at": datetime(2026, 11, 14, 0, 21, tzinfo=timezone.utc),
+                "attempt": 1,
+                "id": 9306,
+            }
+        ]
+    }
+    evs_queued, _ = ev.claim_checked_events(
+        REPO,
+        pr_base,
+        ci_with_pass,
+        [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1240: saved_1240},
+        pr_commit_shas=[head_a],
+        pending_head_shas=frozenset({head_a}),
+        pending_runs_by_head=pending_queued_sibling,
+        checked_head_shas={head_a},
+    )
+    assert evs_queued == []

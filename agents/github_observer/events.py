@@ -2044,6 +2044,36 @@ def claim_checked_events(
                     if p_slot not in slot_registered_at or p_reg < slot_registered_at[p_slot]:
                         slot_registered_at[p_slot] = p_reg
 
+            def _ci_exec_start(ci_item: Mapping[str, Any]) -> datetime | None:
+                src = str(ci_item.get("source") or "")
+                cid = int(ci_item.get("run_id") or ci_item.get("check_run_id") or 0)
+                att = int(ci_item.get("attempt") or 1)
+                if cid > 0 and execution_started_at:
+                    found = execution_started_at.get((src, cid, att))
+                    if found is not None:
+                        return found
+                if att == 1:
+                    cands = [
+                        ts
+                        for k in ("created_at", "run_started_at", "started_at")
+                        if (ts := parse_iso_utc(ci_item.get(k))) is not None
+                    ]
+                    return min(cands) if cands else None
+                return parse_iso_utc(ci_item.get("run_started_at") or ci_item.get("started_at"))
+
+            def _supersedes(cand: Mapping[str, Any], prev: Mapping[str, Any]) -> bool:
+                c_start = _ci_exec_start(cand)
+                p_start = _ci_exec_start(prev)
+                c_id = int(cand.get("run_id") or cand.get("check_run_id") or 0)
+                p_id = int(prev.get("run_id") or prev.get("check_run_id") or 0)
+                c_att = int(cand.get("attempt") or 1)
+                p_att = int(prev.get("attempt") or 1)
+                if c_start is not None and p_start is not None and c_start != p_start:
+                    return c_start > p_start
+                if c_id > 0 and p_id > 0 and (c_id, c_att) != (p_id, p_att):
+                    return (c_id, c_att) > (p_id, p_att)
+                return (cand["_ts"], c_id, c_att) >= (prev["_ts"], p_id, p_att)
+
             all_slots_on_head = {_closure_slot(ci, run_events_by_id) for ci in all_head_ci}
             state_by_slot: dict[tuple[str, str, str], dict[str, Any]] = {}
             idx_ci = 0
@@ -2053,16 +2083,7 @@ def claim_checked_events(
                     ci = on_head[idx_ci]
                     slot = _closure_slot(ci, run_events_by_id)
                     prev = state_by_slot.get(slot)
-                    rank_key = (
-                        ci["_ts"],
-                        int(ci.get("run_id") or ci.get("check_run_id") or 0),
-                        int(ci.get("attempt") or 1),
-                    )
-                    if prev is None or rank_key >= (
-                        prev["_ts"],
-                        int(prev.get("run_id") or prev.get("check_run_id") or 0),
-                        int(prev.get("attempt") or 1),
-                    ):
+                    if prev is None or _supersedes(ci, prev):
                         state_by_slot[slot] = ci
                     idx_ci += 1
 
@@ -2087,21 +2108,34 @@ def claim_checked_events(
                             continue
                         blocked_by_pending = True
                         break
-                    p_start = p_run.get("started_at")
-                    if isinstance(p_start, datetime) and p_start >= step_ts:
+                    p_attempt = int(p_run.get("attempt") or 1)
+                    if p_attempt == 1:
+                        p_cands = [
+                            t
+                            for t in (p_run.get("registered_at"), p_run.get("started_at"))
+                            if isinstance(t, datetime)
+                        ]
+                        p_eff_start = min(p_cands) if p_cands else None
+                    else:
+                        p_eff_start = (
+                            p_run.get("started_at")
+                            if isinstance(p_run.get("started_at"), datetime)
+                            else None
+                        )
+                    if isinstance(p_eff_start, datetime) and p_eff_start >= step_ts:
                         continue
                     done_attempt = int(done.get("attempt") or 1)
                     done_id = int(done.get("run_id") or done.get("check_run_id") or 0)
                     p_id = int(p_run.get("id") or 0)
                     if (
-                        p_start is None
+                        p_eff_start is None
                         and done_id > 0
                         and p_id == done_id
-                        and int(p_run.get("attempt") or 1) > done_attempt
+                        and p_attempt > done_attempt
                         and done["_ts"] == step_ts
                     ):
                         continue
-                    if done_id > 0 and p_id > done_id and p_start is None:
+                    if done_id > 0 and p_id > done_id and p_eff_start is None:
                         continue
                     blocked_by_pending = True
                     break
@@ -2111,26 +2145,7 @@ def claim_checked_events(
                 for later_ci in all_head_ci:
                     if later_ci["_ts"] <= step_ts:
                         continue
-                    later_src = str(later_ci.get("source") or "")
-                    later_id = int(later_ci.get("run_id") or later_ci.get("check_run_id") or 0)
-                    later_attempt = int(later_ci.get("attempt") or 1)
-                    later_start = (
-                        (execution_started_at or {}).get((later_src, later_id, later_attempt))
-                        if later_id > 0
-                        else None
-                    )
-                    if later_start is None:
-                        if later_attempt == 1:
-                            cands = [
-                                ts
-                                for k in ("created_at", "run_started_at", "started_at")
-                                if (ts := parse_iso_utc(later_ci.get(k))) is not None
-                            ]
-                            later_start = min(cands) if cands else None
-                        else:
-                            later_start = parse_iso_utc(
-                                later_ci.get("run_started_at") or later_ci.get("started_at")
-                            )
+                    later_start = _ci_exec_start(later_ci)
                     if later_start is None or later_start >= step_ts:
                         continue
                     blocked_by_in_flight = True
