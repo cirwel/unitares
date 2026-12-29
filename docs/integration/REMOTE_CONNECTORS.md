@@ -251,7 +251,13 @@ tool runs:
      (while keeping PostgreSQL and Redis up, so OAuth refresh rotations cannot
      race the scan), apply migrations, and run
      `docker compose run --rm --no-deps -v "$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro" -e REDIS_URL=redis://redis:6379/0 governance-mcp python3 /tmp/migrate_redis_to_postgres.py --delete-migrated`,
-     then start the upgraded server and stop Redis. Even if keeping Redis
+     then stop/remove the retired `redis` container
+     (`docker compose --profile redis stop redis && docker compose --profile redis rm -f redis`)
+     and remove its emptied `redis-data` volume (check via
+     `docker volume ls --filter name=redis-data`, then
+     `docker volume rm <project>_redis-data` — `./scripts/unitares start`/`update`
+     intentionally fails closed if an unretired `redis-data` volume remains without
+     a `redis-retired` stamp) before starting the upgraded server. Even if keeping Redis
      attached during a rolling cutover (`REDIS_URL=redis://redis:6379/0` in
      `.env` + `docker compose --profile redis up -d` or `COMPOSE_PROFILES=redis`),
      manual upgraders must **still** quiesce writers, apply migrations, and run

@@ -2487,3 +2487,70 @@ async def test_live_pg_migration_respects_session_tombstones_without_pg_only_sha
         )
         assert row1_after["agent_uuid"] == live_redis_uuid
         await r.aclose()
+
+
+@pytest.mark.asyncio
+async def test_skipped_redis_payloads_do_not_trigger_false_pg_only_shadow_or_prune():
+    """Round-44 Opus #2: when a live PostgreSQL row in core.session_bindings or
+    core.onboard_pins has a matching Redis key whose payload is unusable/skipped
+    (malformed JSON, non-UUID agent_id, or skipped TTL-less entry), migration
+    records the key in seen_* BEFORE continuing so it is NEVER falsely flagged
+    as pg_only_shadow in strict mode AND NEVER deleted under --prefer-redis."""
+    u_sess_badjson = str(uuid.uuid4())
+    u_sess_baduuid = str(uuid.uuid4())
+    u_sess_nottl = str(uuid.uuid4())
+    u_pin_badjson = str(uuid.uuid4())
+    u_pin_baduuid = str(uuid.uuid4())
+    u_pin_nottl = str(uuid.uuid4())
+
+    for prefer_redis in (False, True):
+        r = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pg = _FakePGConn()
+
+        # Live PostgreSQL rows for all 6 keys.
+        pg.sessions["sk-badjson"] = {"agent_uuid": u_sess_badjson, "expired": False}
+        pg.sessions["sk-baduuid"] = {"agent_uuid": u_sess_baduuid, "expired": False}
+        pg.sessions["sk-nottl"] = {"agent_uuid": u_sess_nottl, "expired": False}
+        pg.core_sessions["sk-nottl"] = {"expired": True}
+
+        pg.pins["fp-badjson"] = {
+            "agent_uuid": u_pin_badjson,
+            "client_session_id": "s-1",
+            "expired": False,
+        }
+        pg.pins["fp-baduuid"] = {
+            "agent_uuid": u_pin_baduuid,
+            "client_session_id": "s-2",
+            "expired": False,
+        }
+        pg.pins["fp-nottl"] = {
+            "agent_uuid": u_pin_nottl,
+            "client_session_id": "s-3",
+            "expired": False,
+        }
+
+        # Matching Redis keys with unusable/skipped payloads.
+        await r.set("session:sk-badjson", "{not-json", ex=3600)
+        await r.set("session:sk-baduuid", json.dumps({"agent_id": "not-a-uuid"}), ex=3600)
+        await r.set("session:sk-nottl", json.dumps({"agent_id": u_sess_nottl}))  # pttl == -1 + expired core.sessions
+
+        await r.set("recent_onboard:fp-badjson", "{not-json", ex=1800)
+        await r.set(
+            "recent_onboard:fp-baduuid",
+            json.dumps({"agent_uuid": "not-a-uuid", "client_session_id": "s-2"}),
+            ex=1800,
+        )
+        await r.set(
+            "recent_onboard:fp-nottl",
+            json.dumps({"agent_uuid": u_pin_nottl, "client_session_id": "s-3"}),
+        )  # pttl == -1
+
+        report = await mig.migrate_redis_to_postgres(
+            r, pg, dry_run=False, delete_migrated=False, prefer_redis=prefer_redis,
+        )
+        # Zero conflicts in strict mode, zero PG rows pruned under --prefer-redis!
+        assert report.families["session_bindings"].pruned_pg_only_shadow == 0
+        assert report.families["onboard_pins"].pruned_pg_only_shadow == 0
+        assert set(pg.sessions.keys()) == {"sk-badjson", "sk-baduuid", "sk-nottl"}
+        assert set(pg.pins.keys()) == {"fp-badjson", "fp-baduuid", "fp-nottl"}
+        await r.aclose()

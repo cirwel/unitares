@@ -205,9 +205,14 @@ To cut over cleanly from a `SHADOW=1` deployment where Redis was authoritative:
        (substitute `--prefer-postgres` if PostgreSQL was already primary)
   3. On raw Compose, stop and remove the retired `redis` container
      (`docker compose --profile redis stop redis && docker compose --profile redis rm -f redis`)
-     so a later `unitares update` does not re-scan now-empty Redis against the
-     newly authoritative PostgreSQL rows. **Never** run `--prefer-redis` a second
-     time after `--delete-migrated` has emptied Redis.
+     and remove the emptied `redis-data` named volume (check the exact name via
+     `docker volume ls --filter name=redis-data`, then run
+     `docker volume rm <project>_redis-data`). `scripts/unitares` intentionally
+     fails closed on `start`/`update` whenever an unretired `redis-data` volume
+     remains without a `redis-retired` stamp, and removing the retired container
+     and volume prevents a later `unitares update` from re-scanning now-empty
+     Redis against the newly authoritative PostgreSQL rows. **Never** run
+     `--prefer-redis` a second time after `--delete-migrated` has emptied Redis.
   4. Start the upgraded PostgreSQL-primary server.
 
 ## Rollback

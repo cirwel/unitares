@@ -583,6 +583,10 @@ async def _migrate_session_bindings(
         if val is None or pttl == -2 or (pttl != -1 and pttl <= 0):
             stats.skipped_expired += 1
             continue
+        # Record every non-expired Redis key BEFORE malformed/skipped continues
+        # so a live PG row whose Redis entry exists with an unusable payload is
+        # never falsely flagged as pg_only_shadow or deleted under --prefer-redis.
+        seen_session_keys.add(session_key)
         if pttl == -1:
             # Matches background_maintenance_tasks._session_cleanup_pass and
             # 051_session_mirror_tables.sql (expires_at NULL = permanent):
@@ -620,7 +624,6 @@ async def _migrate_session_bindings(
         if not isinstance(agent_uuid, str) or not _UUID_RE.match(agent_uuid):
             stats.skipped_invalid += 1
             continue
-        seen_session_keys.add(session_key)
 
         public_agent_id = data.get("public_agent_id")
         display_agent_id = data.get("display_agent_id")
@@ -933,6 +936,10 @@ async def _migrate_onboard_pins(
         if val is None or pttl == -2 or (pttl != -1 and pttl <= 0):
             stats.skipped_expired += 1
             continue
+        # Record every non-expired Redis pin key BEFORE TTL-less/malformed
+        # continues so a live PG pin is not falsely flagged as pg_only_shadow
+        # or pruned under --prefer-redis when Redis holds an unusable payload.
+        seen_pin_fingerprints.add(fingerprint)
         if pttl == -1:
             stats.skipped_no_ttl += 1
             await _record_and_maybe_delete_redis_key(
@@ -962,7 +969,6 @@ async def _migrate_onboard_pins(
         ):
             stats.skipped_invalid += 1
             continue
-        seen_pin_fingerprints.add(fingerprint)
 
         async def _reconcile_same_owner_pin() -> bool:
             if dry_run:
