@@ -847,9 +847,15 @@ def _running_assessor(home: Path) -> str | None:
     if not path.exists():
         return None
     try:
+        raw_settings = tomllib.loads(path.read_text(encoding="utf-8"))
         chosen = read_settings(home)
-    except LocalInstallError:
+    except (OSError, ValueError, LocalInstallError):
         return None
+    # A pre-upgrade server.json has no "assessor" field; if settings.toml also
+    # omits check_in_scores, that older binary defaulted to eisv, so do not
+    # emit a false-positive warning during the upgrade window.
+    if isinstance(server_info, dict) and "assessor" not in server_info and "check_in_scores" not in raw_settings:
+        return "eisv"
     val = chosen.get("UNITARES_CHECKIN_ASSESSOR")
     return val.strip().lower() or "eisv" if isinstance(val, str) else None
 
@@ -874,7 +880,8 @@ def _hermes_plugin_compat_warning(home: Path) -> str | None:
     return (
         f"  Warning: Hermes plugin unitares {version} stops reporting after 3 turns while check_in_scores = false.\n"
         f"           Update the Hermes plugin to 0.4.0+, or set "
-        f"`check_in_scores = true` in {settings_file(home)} and run `unitares stop`."
+        f"`check_in_scores = true` in {settings_file(home)} (or unset UNITARES_CHECKIN_ASSESSOR) "
+        f"and run `unitares stop`."
     )
 
 

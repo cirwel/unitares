@@ -416,8 +416,9 @@ environment once per check-in; no request field selects it. Unset or blank is
 `eisv`, and the path above is unchanged. The only other value is `none`. The
 HTTP and stdio servers refuse to start with any other value, or with `none`
 under `UNITARES_POLICY_ACTUATION=enforce`; a check-in that still meets either
-returns `CHECKIN_ASSESSOR_CONFIG_ERROR` before acceptance. The opt-in core
-Compose profile sets `none`; nothing else does.
+returns `CHECKIN_ASSESSOR_CONFIG_ERROR` before acceptance. Both the opt-in core
+Compose profile and fresh `uvx unitares` local installs (`check_in_scores = false`)
+set `none`.
 
 With `none` the workflow runs identity resolution, onboarding/resume and input
 normalization as before, takes the same agent lock, resolves the agent and its

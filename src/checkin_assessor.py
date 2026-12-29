@@ -5,8 +5,9 @@ accepted check-in claims an assessment and runs the EISV estimator
 synchronously. ``none`` records the neutral checkpoint and returns a receipt
 with no assessment, verdict, risk or policy action. Only the operator selects
 it, through the server's environment; no request field or agent preference
-can. The opt-in core Compose profile (``docker-compose.core.yml``) sets
-``none``; nothing else does. The bounded authorization is
+can. Both the opt-in core Compose profile (``docker-compose.core.yml``) and
+fresh ``uvx unitares`` local installs (``check_in_scores = false`` in
+``settings.toml``) set ``none``. The bounded authorization is
 ``docs/proposals/active/eisv-core-boundary-v0.md`` section 13.2.
 
 This module imports only ``os`` and the call-set declaration type, so server
