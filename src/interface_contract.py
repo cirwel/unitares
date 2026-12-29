@@ -592,6 +592,25 @@ def get_public_tool_definitions(
     if mounted is not None and not include_unmounted:
         ordered_names = [name for name in ordered_names if name in mounted]
 
+    # When check-in scoring is disabled (UNITARES_CHECKIN_ASSESSOR=none), omit
+    # assessor-only tools from the public catalog and negotiated contract so
+    # tools/list, list_tools, capability_count, and surface_sha256 all agree.
+    # Direct dispatch and use_tool still answer them with ASSESSOR_DISABLED.
+    from src.checkin_assessor import (
+        ASSESSOR_ONLY_CALLS,
+        CheckinAssessorConfigError,
+        assessor_enabled,
+    )
+
+    try:
+        assessor_on = assessor_enabled()
+    except CheckinAssessorConfigError:
+        assessor_on = True
+    if not assessor_on:
+        ordered_names = [
+            name for name in ordered_names if name not in ASSESSOR_ONLY_CALLS.tools
+        ]
+
     return [public[name] for name in ordered_names]
 
 

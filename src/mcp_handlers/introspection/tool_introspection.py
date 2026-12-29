@@ -505,10 +505,6 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # Hide deprecated tools by default (they still work, just not shown)
         if tool_name in DEPRECATED_TOOLS:
             continue
-        # Hide EISV-only tools when check-in scoring is off (explicit dispatch
-        # via use_tool still returns ASSESSOR_DISABLED).
-        if not assessor_on and tool_name in assessor_only_tools:
-            continue
         if essential_only and tool_tier != "essential":
             continue
         if not include_advanced and tool_tier == "advanced":
@@ -1015,6 +1011,14 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     nested = dict(nested)
 
     public_names = set(_registered_public_tool_names())
+    if target not in public_names:
+        # Assessor-only tools are omitted from discovery when scoring is off,
+        # but explicit use_tool calls still reach dispatch so callers get an
+        # explicit ASSESSOR_DISABLED error rather than TOOL_NOT_FOUND.
+        from src.checkin_assessor import ASSESSOR_ONLY_CALLS
+
+        if not _assessor_enabled_for_introspection() and target in ASSESSOR_ONLY_CALLS.tools:
+            public_names.add(target)
     if target not in public_names:
         return [error_response(
             f"Unknown public capability: {target}",

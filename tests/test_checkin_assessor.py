@@ -1259,19 +1259,30 @@ async def test_list_tools_omits_assessor_only_tools_when_assessor_is_off(monkeyp
     import json
 
     from src.checkin_assessor import ASSESSOR_ONLY_CALLS
+    from src.interface_contract import build_interface_contract
     from src.mcp_handlers.introspection.tool_introspection import handle_list_tools
+    from src.tool_mode_listing import advertised_tool_names
 
     monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
     default_lite = json.loads((await handle_list_tools({"lite": True}))[0].text)
     default_names = {t["name"] for t in default_lite["tools"]}
+    default_contract = build_interface_contract()
     assert "simulate_update" in default_names
     assert "calibration" in default_names
+    assert default_lite["interface_contract"]["capability_count"] == len(default_names)
 
     monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "none")
     off_lite = json.loads((await handle_list_tools({"lite": True}))[0].text)
     off_lite_names = {t["name"] for t in off_lite["tools"]}
+    off_contract = build_interface_contract()
     assert off_lite_names.isdisjoint(ASSESSOR_ONLY_CALLS.tools)
     assert {"start_session", "sync_state", "check_working_state", "store_finding"} <= off_lite_names
+    # Negotiated contract count, hash, and full transport advertisement all agree.
+    assert off_lite["interface_contract"]["capability_count"] == len(off_lite_names)
+    assert off_lite["interface_contract"]["surface_sha256"] == off_contract["surface_sha256"]
+    assert off_contract["surface_sha256"] != default_contract["surface_sha256"]
+    assert {c["name"] for c in off_contract["capabilities"]} == off_lite_names
+    assert advertised_tool_names("full") == off_lite_names
 
     off_full = json.loads((await handle_list_tools({"lite": False}))[0].text)
     off_full_names = {t["name"] for t in off_full["tools"]}
