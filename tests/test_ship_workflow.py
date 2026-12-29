@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import stat
@@ -14,9 +13,6 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SHIP_SOURCE = PROJECT_ROOT / "scripts" / "dev" / "ship.sh"
-SHIP_WATCHER_HELPER_SOURCE = (
-    PROJECT_ROOT / "scripts" / "dev" / "_ship_watcher_fingerprints.py"
-)
 
 
 def run(
@@ -42,10 +38,6 @@ def ship_repo(tmp_path: Path) -> Path:
     script_path.parent.mkdir(parents=True)
     shutil.copy2(SHIP_SOURCE, script_path)
     script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
-    shutil.copy2(
-        SHIP_WATCHER_HELPER_SOURCE,
-        script_path.parent / "_ship_watcher_fingerprints.py",
-    )
 
     run(["git", "init", "-q", "-b", "main"], repo)
     run(["git", "config", "user.email", "t@t"], repo)
@@ -82,20 +74,6 @@ def ship_plan(repo: Path, *options: str) -> dict[str, str]:
         key, value = line.split("=", 1)
         parsed[key] = value
     return parsed
-
-
-def write_watcher_finding(findings: Path, repo: Path, relative_path: str, fp: str) -> None:
-    findings.parent.mkdir(parents=True, exist_ok=True)
-    findings.write_text(
-        json.dumps(
-            {
-                "file": str(repo / relative_path),
-                "fingerprint": fp,
-                "status": "surfaced",
-            }
-        )
-        + "\n"
-    )
 
 
 def run_direct_ship(repo: Path, *, env: dict[str, str]) -> tuple[str, str]:
@@ -233,72 +211,12 @@ def test_stage_all_plan_classifies_dirty_worktree_without_staging(ship_repo: Pat
     assert staged.stdout == ""
 
 
-def test_direct_ship_reads_shared_watcher_dir_for_commit_trailer(
-    ship_repo: Path,
-    tmp_path: Path,
-) -> None:
+def test_direct_ship_commits_clean_message(ship_repo: Path) -> None:
     stage_file(ship_repo, "agents/foo.py")
-
-    watcher_dir = tmp_path / "watcher"
-    write_watcher_finding(
-        watcher_dir / "findings.jsonl",
-        ship_repo,
-        "agents/foo.py",
-        "abc123",
-    )
-
-    env = {
-        **os.environ,
-        "UNITARES_WATCHER_DATA_DIR": str(watcher_dir),
-    }
-    stdout, message = run_direct_ship(ship_repo, env=env)
-
-    assert "[ship] appended Watcher-Findings trailer: abc123" in stdout
-    assert "Watcher-Findings: abc123" in message
-
-
-def test_direct_ship_reads_default_shared_watcher_dir_for_commit_trailer(
-    ship_repo: Path,
-    tmp_path: Path,
-) -> None:
-    stage_file(ship_repo, "agents/default_path.py")
-
-    home = tmp_path / "home"
-    write_watcher_finding(
-        home / ".unitares" / "watcher" / "findings.jsonl",
-        ship_repo,
-        "agents/default_path.py",
-        "default123",
-    )
-
-    env = {**os.environ, "HOME": str(home)}
-    env.pop("UNITARES_WATCHER_DATA_DIR", None)
-    stdout, message = run_direct_ship(ship_repo, env=env)
-
-    assert "[ship] appended Watcher-Findings trailer: default123" in stdout
-    assert "Watcher-Findings: default123" in message
-
-
-def test_direct_ship_falls_back_to_legacy_watcher_dir_for_commit_trailer(
-    ship_repo: Path,
-    tmp_path: Path,
-) -> None:
-    stage_file(ship_repo, "agents/legacy_path.py")
-
-    home = tmp_path / "home-without-shared-state"
-    write_watcher_finding(
-        ship_repo / "data" / "watcher" / "findings.jsonl",
-        ship_repo,
-        "agents/legacy_path.py",
-        "legacy123",
-    )
-
-    env = {**os.environ, "HOME": str(home)}
-    env.pop("UNITARES_WATCHER_DATA_DIR", None)
-    stdout, message = run_direct_ship(ship_repo, env=env)
-
-    assert "[ship] appended Watcher-Findings trailer: legacy123" in stdout
-    assert "Watcher-Findings: legacy123" in message
+    stdout, message = run_direct_ship(ship_repo, env={**os.environ})
+    assert "Watcher-Findings:" not in message
+    assert message.strip() == "test: change"
+    assert "Watcher-Findings" not in stdout
 
 
 def _stub_skills_sync(repo: Path, exit_code: int) -> None:
