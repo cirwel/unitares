@@ -19,6 +19,18 @@ defmodule AgentOrchestrator.HTTPAuth do
     * **Localhost-only bind** (enforced in `Application`, not here) — a single
       trust boundary at `127.0.0.1`.
 
+  ## The write token
+
+  `AGENT_ORCHESTRATOR_WRITE_BEARER_TOKEN` is optional (read at boot into
+  `:agent_orchestrator, :write_bearer_token`). Unset or blank, nothing here
+  changes. Set, it is a second credential this plug accepts on every route
+  exactly as it accepts the shared bearer, and a request that presented it is
+  marked, so `write_authorized?/1` is true for it. The router asks that
+  before it starts a launch profile marked `write_capable`; a request that
+  presented the shared bearer is refused there. The router asks it again on
+  the routes that list, read, await or stop an execution started from such a
+  profile. `Application` refuses to boot when the two tokens are equal.
+
   Auth runs BEFORE body parsing in the router so an unauthenticated caller
   cannot probe endpoint existence (or trip the spawn path) by sending a body;
   bearer auth only reads the `authorization` header.
@@ -27,6 +39,9 @@ defmodule AgentOrchestrator.HTTPAuth do
   import Plug.Conn
 
   @behaviour Plug
+
+  # Set on a request that presented the write token.
+  @write_bearer :agent_orchestrator_write_bearer
 
   @impl true
   def init(opts), do: opts
@@ -43,6 +58,9 @@ defmodule AgentOrchestrator.HTTPAuth do
           reason: "bearer token not configured"
         })
 
+      write_token_presented?(conn) ->
+        put_private(conn, @write_bearer, true)
+
       authorized?(conn, expected) ->
         conn
 
@@ -52,6 +70,34 @@ defmodule AgentOrchestrator.HTTPAuth do
           error: "permission_denied",
           reason: "bearer token missing or invalid"
         })
+    end
+  end
+
+  @doc """
+  The configured write token, or `nil` when none is (unset, empty or blank).
+  """
+  @spec write_token() :: String.t() | nil
+  def write_token do
+    case Application.get_env(:agent_orchestrator, :write_bearer_token) do
+      token when is_binary(token) -> if String.trim(token) == "", do: nil, else: token
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Whether this request may start a write-capable profile, or see and act on
+  an execution started from one: always when no write token is configured,
+  otherwise only when it presented that token.
+  """
+  @spec write_authorized?(Plug.Conn.t()) :: boolean()
+  def write_authorized?(conn) do
+    is_nil(write_token()) or conn.private[@write_bearer] == true
+  end
+
+  defp write_token_presented?(conn) do
+    case write_token() do
+      nil -> false
+      token -> authorized?(conn, token)
     end
   end
 

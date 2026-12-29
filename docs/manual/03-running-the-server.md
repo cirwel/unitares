@@ -108,8 +108,8 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 | Variable | Effect |
 |---|---|
 | `DB_POSTGRES_URL` | PostgreSQL DSN (PostgreSQL is the only database backend) |
-| `DB_AGE_GRAPH` | AGE graph name (e.g. `governance_graph`) |
-| `UNITARES_KNOWLEDGE_BACKEND` | `age` (the compose and `.env.example` default: adds graph edges, semantic search and `superseded_by`; see below) or `postgres` (findings and full-text search only); unset, a native install resolves to `postgres` |
+| `UNITARES_KNOWLEDGE_BACKEND` | `postgres` (the sole canonical backend across Compose, Homebrew, Glama, and source installs; stores findings, SQL discovery edges, full-text search, semantic search, and `superseded_by`). Legacy `age` is accepted as a deprecated 1-release alias for `postgres` |
+| `UNITARES_EMBEDDING_RUNTIME` | `numpy` (default across Compose, Homebrew, Glama, and `uvx` installs: pure-NumPy `all-MiniLM-L6-v2` semantic search with no PyTorch or `pgvector`), `none` (FTS-only), or unset (uses `sentence-transformers` + optional `pgvector` when installed, e.g. `docker-compose.full.yml` with `bge-m3`) |
 | `UNITARES_BIND_ALL_INTERFACES` / `UNITARES_MCP_HOST` | Bind beyond loopback |
 | `UNITARES_MCP_ALLOWED_HOSTS` / `UNITARES_MCP_ALLOWED_ORIGINS` | Host/Origin allowlists |
 | `UNITARES_MCP_BEARER_TOKENS` | Bearer auth (comma-separated, so old and new tokens can overlap during a rotation) |
@@ -128,16 +128,21 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 
 ### Search and retrieval flags
 
-Shared-memory search is full-text on the `postgres` backend and on the default
-Compose `age` image (which omits `sentence-transformers`), and semantic on
-`age` once embeddings are installed via `docker-compose.full.yml` or
-`pip install -e ".[embeddings]"` (pass `search_mode="fts"` to force full-text).
-Hybrid fusion, reranking and related-finding expansion are opt-in.
+All install surfaces (`uvx unitares`, Docker Compose, Homebrew, and Glama) use
+the unified `postgres` knowledge backend and default to
+`UNITARES_EMBEDDING_RUNTIME=numpy` for pure-NumPy `all-MiniLM-L6-v2` semantic
+search plus PostgreSQL full-text search (pass `search_mode="fts"` to force
+full-text, or set `UNITARES_EMBEDDING_RUNTIME=none` to disable embeddings).
+For larger multilingual embeddings (`bge-m3`) with `pgvector` HNSW and hybrid
+fusion, overlay `docker-compose.full.yml` or install
+`pip install -e ".[embeddings]"`. Hybrid fusion, reranking and related-finding
+expansion are opt-in.
 
 | Variable | Effect |
 |---|---|
-| `UNITARES_KNOWLEDGE_BACKEND` | `postgres` (what a native install resolves to when the variable is unset) stores findings and serves full-text search, with no graph edges. `age` (the compose default) stores the same rows and also writes the graph in Apache AGE: an `AUTHORED` edge from the writing process, `RELATED_TO` edges to earlier findings that share tags, `TAGGED`, `RESPONDS_TO` for a `response_to` link, and `SUPERSEDES` when a finding replaces another. Semantic search and the replacement id on a superseded result (`superseded_by`) both need `age`; a superseded result is flagged, and its replacement is not fetched into the results. |
-| `UNITARES_EMBEDDING_MODEL` | Picks the embedding model for semantic search (for example `bge-m3`). Unset means `minilm` (all-MiniLM-L6-v2); it does not turn semantic search off. Semantic search needs `sentence-transformers` and the `age` backend. |
+| `UNITARES_KNOWLEDGE_BACKEND` | `postgres` (canonical default everywhere; legacy `age` is a deprecated 1-release alias routed to `postgres`). Stores findings, tags, and relational discovery edges (`related`, `responds_to`, `supersedes`) in PostgreSQL tables (`knowledge.discoveries`, `knowledge.discovery_tags`, `knowledge.discovery_edges`), serving full-text search, semantic search, response chains, and `superseded_by` without Apache AGE. |
+| `UNITARES_EMBEDDING_RUNTIME` | `numpy` enables pure-NumPy local MiniLM embeddings over plain PostgreSQL; `none` forces FTS-only; unset delegates to `sentence-transformers` + optional `pgvector` when installed. |
+| `UNITARES_EMBEDDING_MODEL` | Picks the `sentence-transformers` embedding model when `UNITARES_EMBEDDING_RUNTIME` is unset (for example `bge-m3`). Unset means `minilm` (all-MiniLM-L6-v2); it does not turn semantic search off. |
 | `UNITARES_ENABLE_HYBRID` | `1` fuses semantic and full-text results with reciprocal rank fusion. Off by default; needs semantic search. |
 | `UNITARES_ENABLE_RERANKER` | `1` re-scores the top candidates with a cross-encoder (`UNITARES_RERANKER_MODEL`). Off by default; needs `sentence-transformers`. |
 | `UNITARES_ENABLE_RELATED_EXPANSION` | Off by default; leave it off. When on, it adds the findings each top result lists in its stored `related_to` column (its tag-overlap links), not the AGE edges, and it lets a finding's retrievability grow with its own link count. The docstring of `related_expansion_enabled` in `src/retrieval.py` explains the feedback loop. The old name, `UNITARES_ENABLE_GRAPH_EXPANSION`, is still read, with a deprecation warning, when this one is unset. |
@@ -165,12 +170,15 @@ The template sets `UNITARES_BIND_ALL_INTERFACES=0` and passes no `--host`, so th
 
 ## 3.8 Parts you can switch on or off
 
-The Docker quickstart runs the server, PostgreSQL (with the AGE and pgvector
-extensions installed), Redis and the lease plane. Several capabilities are off
-in it, either because they need something the stack does not start (a model
-server, the agent orchestrator, the embeddings package) or because they change
-live decisions and wait on an operator. Each row names what the quickstart
-does, how to turn the capability on, and what is missing while it is off.
+The Docker quickstart runs the server, PostgreSQL (with `pgcrypto` and `pg_trgm`
+required, plus optional `pgvector`; Apache AGE is retired), Redis and the lease
+plane. Pure-NumPy local MiniLM semantic search is on by default
+(`UNITARES_EMBEDDING_RUNTIME=numpy`). Several heavier or opt-in capabilities
+are off in it, either because they need something the stack does not start (a
+model server, the agent orchestrator, `sentence-transformers` / `bge-m3`) or
+because they change live decisions and wait on an operator. Each row names what
+the quickstart does, how to turn the capability on, and what is missing while it
+is off.
 
 Compose reads `.env` only to fill in variables that `docker-compose.yml` already
 names in the `governance-mcp` environment block: the knowledge backend, the
@@ -207,7 +215,7 @@ The search flags are in [§3.6](#search-and-retrieval-flags).
 
 | Capability | Quickstart default | How to enable | Without it | Source |
 |---|---|---|---|---|
-| Semantic search | Off: the image omits `sentence-transformers` and no embedding model is named | `docker-compose.full.yml` (above): it builds with `INSTALL_EMBEDDINGS=1` and sets `UNITARES_EMBEDDING_MODEL=bge-m3`; needs the `age` backend. Findings stored before then have no vector until `scripts/migration/reembed_corpus.py --only-missing` fills them | Search matches terms only; a query worded differently from the finding does not find it | `requirements/docker.txt`; `src/embeddings.py`; `src/storage/knowledge_graph_age.py` (`semantic_search`); `UNITARES_EMBEDDING_MODEL` |
+| Semantic search (`bge-m3` + hybrid) | Pure-NumPy local `all-MiniLM-L6-v2` is on by default (`UNITARES_EMBEDDING_RUNTIME=numpy`); `sentence-transformers` / `bge-m3` and hybrid RRF are off | `docker-compose.full.yml` (above): it builds with `INSTALL_EMBEDDINGS=1`, unsets `UNITARES_EMBEDDING_RUNTIME`, and sets `UNITARES_EMBEDDING_MODEL=bge-m3` + `UNITARES_ENABLE_HYBRID=1` (uses optional `pgvector` HNSW). Findings stored before switching models can be backfilled with `scripts/migration/reembed_corpus.py --only-missing` | Pure-NumPy MiniLM still provides semantic search; upgrading to `bge-m3` + hybrid adds multilingual embeddings and RRF fusion | `requirements/docker.txt`; `src/local_embedding_model.py`; `src/embeddings.py`; `src/storage/knowledge_graph_postgres.py`; `UNITARES_EMBEDDING_RUNTIME`, `UNITARES_EMBEDDING_MODEL` |
 | Model for `consult` and the local reviewer | None named | `UNITARES_MODEL_BASE_URL` and `UNITARES_MODEL_ID` ([Choose a model](02-install.md#choose-a-model-optional)), or `./scripts/unitares model` | `consult` answers `MODEL_NOT_CONFIGURED` (no model chosen and no explicitly configured endpoint with a sole served model); `request_review` records the thesis and waits for a peer or the operator | `docker-compose.yml`; `UNITARES_MODEL_BASE_URL`, `UNITARES_MODEL_ID` |
 | CLI hosts for `consult(effort='thorough')` and `delegate_inference` | Not available: the image has none of the command-line tools, and no Compose service starts the agent orchestrator | Not from this stack: it needs a source install ([steps](../guides/CONSULT.md#turn-it-on)). There, run the agent orchestrator, then set `UNITARES_HOST_ADAPTER_ENABLED=1`, `AGENT_ORCHESTRATOR_BEARER_TOKEN`, and an authenticated Codex, Claude or Antigravity CLI | Those calls fail and say the extension is not configured; `list_inference_hosts` reports it under `extensions.agent_orchestrator` | `src/mcp_handlers/support/inference_registry.py`; `UNITARES_HOST_ADAPTER_ENABLED` |
 | Orchestrated and cross-family dialectic review | Off: reviews run in-process | `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW=1` with the agent orchestrator reachable at `AGENT_ORCHESTRATOR_URL`; `UNITARES_DIALECTIC_REVIEWER_HOST` (or `_HOSTS`) picks the reviewer backend | Reviews come from the in-process reviewer (with a model) or a peer; no separately identified reviewer process from another model family. Any dispatch failure falls back to in-process | `src/mcp_handlers/dialectic/orchestrator_dispatch.py` (`orchestrated_review_enabled`); `UNITARES_DIALECTIC_ORCHESTRATED_REVIEW` |
@@ -286,7 +294,7 @@ that verifies identity for the BEAM writer is not running.
 | `check_working_state` | Reports identity, lifecycle, the write gate and the latest checkpoint |
 | `self_recovery` | Works. It reads and reports no risk or stability reading, so ownership and status decide |
 | EISV-only tools (`simulate_update`, `get_thresholds`, `set_thresholds`, `config`, `cirs_protocol`, `get_trajectory_status`, `verify_trajectory_identity`, `outcome_correlation`, `calibration`, `observe` with `agent`, `compare`, `similar` or `anomalies`) and the history-only export | Answer `ASSESSOR_DISABLED` |
-| Prediction ids (minted when a check-in states a confidence) | Kept in process memory: one minted before a restart no longer binds an outcome after it |
+| Prediction ids (minted when a check-in states a confidence) | Stored in PostgreSQL (`core.tactical_predictions`): one minted before a restart still binds its outcome after it within its TTL |
 | Non-keyed session keys (`X-Session-ID`, `Mcp-Session-Id`, fingerprint pins), OAuth state, provider cooldowns | Kept in process memory, lost on restart |
 | Onboard pins (the continuity a client gets when it does not pass its `client_session_id`) | Not available: the pin has no fallback without Redis, so pass `client_session_id` |
 | Surface leases, agent messages and coordination (the lease plane) | Not available |
@@ -306,9 +314,9 @@ no lease plane, and needs none of the dev-fleet hooks; the plugin needs no
 code change.
 
 Not yet available: the same choice under Homebrew (the formula depends on Redis
-and the lease plane, and its service script starts all four services), a setup
-without the AGE extension (the stock database init and the server's required
-extensions both expect it), and prediction ids that survive a restart.
+and the lease plane, and its service script starts all four services), and a
+setup without the AGE extension (the stock database init and the server's
+required extensions both expect it).
 
 ## 3.9 Model settings
 

@@ -45,11 +45,15 @@ or [User Manual](../manual/README.md).
   monitoring agents and the repository, owner and services they are pointed at.
 - [`cloud-deploy-runbook.md`](cloud-deploy-runbook.md) — hosting the governance
   stack off the primary machine: exposure, off-site backups, cutover.
+- [`inference-hosts-reference.md`](inference-hosts-reference.md) — which models
+  UNITARES may ask: the hosts file, the reviewer's host list, launch profiles.
 - [`cloud-session-plugin.md`](cloud-session-plugin.md) — why the governance
   plugin is absent in Claude Code cloud sessions, a hook-by-hook audit of what
   survives a residentless container, and the setup-script wiring.
 - [`redis-retirement-soak-runbook.md`](redis-retirement-soak-runbook.md) —
   staged Redis mirror-retirement checks and rollback gates.
+- [`lease-plane-reference.md`](lease-plane-reference.md) — what the lease plane
+  does now: surface ids, API, lease lifecycle, enforcement, rules for changing it.
 - [`lease-plane-operator-runbook.md`](lease-plane-operator-runbook.md) — Elixir
   lease-plane operations.
 - [`agent-orchestrator-idempotency.md`](agent-orchestrator-idempotency.md) —

@@ -28,7 +28,8 @@ stated, what is actually true, and the evidence a future release note needs.
 | `unitares` | Python distribution of the server and its command (`uvx unitares`). It is a command, not a library: only `unitares` is importable, and its contents are not an API. |
 | `governance-mcp` | The same distribution's name before it was published. It was never on PyPI. |
 | `unitares-sdk` / `unitares_sdk` | Python distribution and import package for client and resident integrations. |
-| `unitares-governance` | Installable Claude Code/Codex plugin name. |
+| `unitares-governance` | Installable Claude Code/Codex plugin name. Also the older name of the MCP server entry in client settings. |
+| `unitares` (MCP server entry) | Name of the server entry in client settings. The plugin's hooks also accept `unitares-governance`. |
 
 The server distribution was renamed when it became installable from PyPI. An
 existing editable install keeps working. To move it to the new name, run
@@ -38,6 +39,13 @@ would remove them.
 
 ## Compatibility policy
 
+- Interface contract 3.7.0 makes a security exception for diagnostic reads.
+  As with the REST credential changes shipped with 2.5.0, a minor release
+  tightens access while preserving negotiation for existing clients.
+  `unitares-resident` accepts interface majors through 3. Without proof,
+  callers now get summaries from `health_check` and `admin(action="server_info")`,
+  no caller identity from `admin(action="connections")` and a refusal from
+  `detect_stuck_agents`. Pass a valid `client_session_id` for details.
 - v5.2.0 keeps interface contract 3.3.0, adds no server database migrations
   and keeps Python support. A new `uvx unitares` install now starts with
   check-in scores on, so a check-in returns a policy action and risk fields
@@ -123,7 +131,7 @@ would remove them.
   now decides whether a harness may ask for an identity
   (`UNITARES_HARNESS_ONBOARDING`; unset, `welcome` on loopback and
   `agent_only` beyond it), and the Watcher resident no longer ships in this
-  repository (`UNITARES_WATCHER_AGENT` points tooling at one). Published install
+  repository. Published install
   pins stay on `v3.6.0` / `0.6.1` until release promotion verifies the
   published artifacts.
 
@@ -263,7 +271,7 @@ would remove them.
   and injected its action (`list_agents`, `observe_agent`,
   `request_dialectic_review`, `store_knowledge_graph`, `check_calibration`,
   `get_system_history`, `get_connection_status`, and 30 more; the full list and
-  replacements are in the [changelog entry](CHANGELOG.md)); each now returns
+  replacements are in the [changelog entry](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md#320---2026-10-04)); each now returns
   `tool_not_found_error`, and the same router call with that action replaces it
   (#2593). The eight advertised workflow aliases and `get_server_info` remain,
   and the advertised surface digest is unchanged. These names were not
@@ -292,7 +300,7 @@ would remove them.
   unadvertised aliases that only redirected a guessed or pre-consolidation
   name to one that keeps its own (`status`, `start`, `checkin`, `hello`,
   `get_agent_api_key`, and 20 more; the full list and replacements are in the
-  [changelog entry](CHANGELOG.md)); each now returns `tool_not_found_error`
+  [changelog entry](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md#310---2026-09-28)); each now returns `tool_not_found_error`
   (#2576). The eight advertised workflow aliases, the complete catalog, and
   the interface contract's advertised surface digest are unchanged. The HTTP
   adjudication surface (`/v1/sentinel/adjudication-queue`, `/adjudicate`,

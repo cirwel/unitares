@@ -7,12 +7,16 @@
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), on macOS
 or Linux (on Windows, inside WSL).
 
+Any MCP client: add `uvx unitares` as a local (stdio) server command, or
+register it directly from a supported CLI:
+
 ```bash
+agy mcp add unitares -- uvx unitares      # Antigravity CLI
 claude mcp add unitares -- uvx unitares   # Claude Code
 codex mcp add unitares -- uvx unitares    # Codex
 ```
 
-Any other MCP client: add `uvx unitares` as a local (stdio) server. The first
+The first
 agent starts the server and later ones share it. If UNITARES already runs on
 this machine on port 8767, however it was installed, agents join that one. If it
 runs on another port, set `UNITARES_LOCAL_PORT` to that port in each agent's
@@ -20,14 +24,25 @@ entry; otherwise they start a second server with its own data.
 
 | In a terminal | |
 |---|---|
-| `uvx unitares` | start it and print the dashboard address |
+| `uvx unitares` | start it, print the dashboard address, offer to connect Claude Code, Codex and Antigravity, and check that an agent's command reaches it |
 | `uvx unitares status` | show the dashboard, your data and your settings file |
 | `uvx unitares stop` | stop it and keep your data |
 
-The settings file, `settings.toml`, turns three parts on or off: `file_claims`,
-`other_models` and `check_in_scores` (EISV). All three start on. A change
-counts from the next start. This install has no semantic search and no graph links between
-findings; Docker has the links, and [can add the search](03-running-the-server.md#38-parts-you-can-switch-on-or-off).
+The settings file, `settings.toml`, turns four parts on or off: `file_claims`,
+`other_models`, `check_in_scores` (EISV) and `search_by_meaning`. All four start on. A change
+counts from the next start.
+
+Search by meaning can find a finding when you ask for it in other words. Its model,
+all-MiniLM-L6-v2 (about 91 MB), is downloaded once, in the background, from huggingface.co and
+the hf.co servers it points to. The model then runs on your machine: searching sends nothing off it.
+Until the model is there, search matches words, and a failed download is tried again while the
+server runs. The model works best in English and reads about the first 200 words of a finding;
+word search covers the rest. To start without downloading it, run
+`UNITARES_EMBEDDING_RUNTIME=none uvx unitares` the first time, then set `search_by_meaning = false`.
+A settings file from an earlier version has no such line; add it to turn the search off.
+
+This install keeps no AGE graph between findings;
+[Docker does](03-running-the-server.md#38-parts-you-can-switch-on-or-off).
 
 To update, run `uvx unitares stop`, then `uvx --refresh unitares`.
 

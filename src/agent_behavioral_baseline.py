@@ -21,6 +21,124 @@ from typing import Dict, Optional
 
 _logger = logging.getLogger(__name__)
 
+DEFAULT_EWMA_VARIANCE_ALPHA = 0.05
+
+
+class EwmaVarianceShadow:
+    """Recency-weighted online mean/variance shadow (Finch 2009).
+
+    Measurement-only parallel observer alongside ``WelfordStats``. Long-lived
+    agents accumulate hundreds of ``WelfordStats`` updates whose non-decaying
+    ``m2 / (count - 1)`` desensitizes or freezes around early-session regimes.
+    ``EwmaVarianceShadow`` tracks exponentially weighted mean and variance with
+    ``alpha = 0.05`` (~20-observation effective horizon) and the same ``count >=
+    5`` and ``min_std`` z-score floor so shadow telemetry can compare expanding
+    vs recency-weighted z-scores without altering live risk or verdicts.
+    """
+
+    __slots__ = ("alpha", "count", "mean", "ewma_var")
+
+    def __init__(self, alpha: float = DEFAULT_EWMA_VARIANCE_ALPHA):
+        if not (isinstance(alpha, (int, float)) and not isinstance(alpha, bool) and 0.0 < float(alpha) < 1.0):
+            alpha = DEFAULT_EWMA_VARIANCE_ALPHA
+        self.alpha: float = float(alpha)
+        self.count: int = 0
+        self.mean: float = 0.0
+        self.ewma_var: float = 0.0
+
+    def update(self, value: float) -> None:
+        val = float(value)
+        if not math.isfinite(val):
+            return
+        if self.count == 0:
+            self.count = 1
+            self.mean = val
+            self.ewma_var = 0.0
+            return
+        self.count += 1
+        diff = val - self.mean
+        incr = self.alpha * diff
+        self.mean += incr
+        self.ewma_var = max(0.0, (1.0 - self.alpha) * (self.ewma_var + diff * incr))
+
+    @property
+    def variance(self) -> float:
+        """Finite-sample bias-corrected EWMA variance under uncorrelated (i.i.d.) draws.
+
+        For independent draws seeded at ``m_1 = x_1`` with smoothing factor ``alpha``,
+        ``E[ewma_var_n] = (1 - V_n) * sigma^2`` where ``V_n = sum_k w_k^2 =
+        v_inf + (1 - v_inf) * (1 - alpha)**(2 * (n - 1))`` and ``v_inf =
+        alpha / (2 - alpha)``. Dividing by ``1 - V_n`` removes small-n initialization
+        bias for uncorrelated inputs. Note: when applied to already EMA-smoothed
+        trajectories (such as ``BehavioralEISV`` E/I/S/V scalars with positive lag-1
+        autocorrelation), local recency-weighted dispersion remains lower than
+        long-horizon unconditional stationary variance (~0.64-0.73x for axis alphas
+        0.08-0.12 at ``alpha = 0.05``), so ``ewma_z`` measures local trajectory
+        deviation around the recency-weighted mean rather than an unbiased
+        stationary variance estimate.
+        """
+        if self.count < 2:
+            return 0.0
+        v_inf = self.alpha / (2.0 - self.alpha)
+        v_n = v_inf + (1.0 - v_inf) * ((1.0 - self.alpha) ** (2 * (self.count - 1)))
+        bias = 1.0 - v_n
+        if bias <= 1e-12:
+            return 0.0
+        return self.ewma_var / bias
+
+    @property
+    def std(self) -> float:
+        return math.sqrt(self.variance)
+
+    def z_score(self, value: float, min_std: float = 0.0) -> float:
+        if self.count < 5:
+            return 0.0
+        val = float(value)
+        if not math.isfinite(val):
+            return 0.0
+        effective_std = max(self.std, min_std)
+        if effective_std < 1e-9:
+            return 0.0
+        return (val - self.mean) / effective_std
+
+    def to_dict(self) -> dict:
+        return {
+            "alpha": self.alpha,
+            "count": self.count,
+            "mean": self.mean,
+            "ewma_var": self.ewma_var,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "EwmaVarianceShadow":
+        if not isinstance(d, dict):
+            return cls()
+        raw_alpha = d.get("alpha", DEFAULT_EWMA_VARIANCE_ALPHA)
+        s = cls(alpha=raw_alpha)
+        raw_count = d.get("count", 0)
+        s.count = (
+            max(0, int(raw_count))
+            if isinstance(raw_count, (int, float)) and not isinstance(raw_count, bool)
+            else 0
+        )
+        raw_mean = d.get("mean", 0.0)
+        s.mean = (
+            float(raw_mean)
+            if isinstance(raw_mean, (int, float))
+            and not isinstance(raw_mean, bool)
+            and math.isfinite(float(raw_mean))
+            else 0.0
+        )
+        raw_var = d.get("ewma_var", 0.0)
+        s.ewma_var = (
+            max(0.0, float(raw_var))
+            if isinstance(raw_var, (int, float))
+            and not isinstance(raw_var, bool)
+            and math.isfinite(float(raw_var))
+            else 0.0
+        )
+        return s
+
 
 class WelfordStats:
     """Online mean/variance using Welford's algorithm. No numpy needed."""
@@ -106,11 +224,22 @@ class AgentBehavioralBaseline:
         self._stats: Dict[str, WelfordStats] = {
             name: WelfordStats() for name in self.TRACKED_SIGNALS
         }
+        self._ewma_shadow: Dict[str, EwmaVarianceShadow] = {
+            name: EwmaVarianceShadow() for name in self.TRACKED_SIGNALS
+        }
 
     def update(self, signal_name: str, value: float) -> None:
         """Record a new observation for this signal."""
         if signal_name in self._stats:
             self._stats[signal_name].update(value)
+            self._ewma_shadow[signal_name].update(value)
+
+    def ewma_z_score(self, signal_name: str, value: float) -> float:
+        """Measurement-only EWMA shadow z-score for ``signal_name``."""
+        stats = self._ewma_shadow.get(signal_name)
+        if stats is None:
+            return 0.0
+        return stats.z_score(value)
 
     def z_score(self, signal_name: str, value: float) -> float:
         """Z-score of current value relative to agent's own baseline."""
@@ -131,14 +260,21 @@ class AgentBehavioralBaseline:
         return min(s.count for s in self._stats.values())
 
     def to_dict(self) -> dict:
-        return {name: stats.to_dict() for name, stats in self._stats.items()}
+        out = {name: stats.to_dict() for name, stats in self._stats.items()}
+        out["_ewma_shadow"] = {
+            name: stats.to_dict() for name, stats in self._ewma_shadow.items()
+        }
+        return out
 
     @classmethod
     def from_dict(cls, d: dict) -> "AgentBehavioralBaseline":
         b = cls()
+        ewma_blob = d.get("_ewma_shadow") if isinstance(d, dict) else None
         for name in cls.TRACKED_SIGNALS:
             if name in d:
                 b._stats[name] = WelfordStats.from_dict(d[name])
+            if isinstance(ewma_blob, dict) and isinstance(ewma_blob.get(name), dict):
+                b._ewma_shadow[name] = EwmaVarianceShadow.from_dict(ewma_blob[name])
         return b
 
 

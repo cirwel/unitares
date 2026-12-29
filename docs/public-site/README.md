@@ -1,7 +1,7 @@
 # Public site (GitHub Pages)
 
 This folder holds the sources for the public UNITARES GitHub Pages directory.
-The overview, read-only demo, ontology glossary, interactive glossary
+The overview, read-only demo, case study, ontology glossary, interactive glossary
 viewer, and latest glossary drift audit are published to GitHub Pages. Each page
 is **generated from repository markdown**; the built HTML is never hand-edited.
 
@@ -9,6 +9,7 @@ is **generated from repository markdown**; the built HTML is never hand-edited.
 | --- | --- |
 | [`page.template.html`](page.template.html) | Shared page shell: nav, theme, type and footer for every page |
 | [`index.md`](index.md) | Overview page source |
+| [`decision-retrieval.md`](decision-retrieval.md) | Internal case study of decision retrieval in T3 Code and UNITARES |
 | [`demo.md`](demo.md) | Read-only demo source; the build fills its facts, record ids and link names from `tests/accountability_journey/incident-v0.json` and fails on anything it cannot fill |
 | [`demo-interactive.template.html`](demo-interactive.template.html) | Interactive 5-step incident walkthrough embedded into `demo.html`; step headings, prose, and quotes come from `demo.md` (`## 1.`–`## 5.`), records/edges/questions are validated against `tests/accountability_journey/incident-v0.json`, and the build fails on missing sections, mismatched ids/relations, or missing `<h2>` placement |
 | [`glossary-viewer.template.html`](glossary-viewer.template.html) | Glossary search, embedded into the shared shell; the build injects the glossary data and links each entry to its place in `glossary.html` |
@@ -21,6 +22,7 @@ this README also redeploys the (unchanged) site.
 ## How it builds
 
 - `scripts/dev/build_public_site.py` renders `docs/public-site/index.md`,
+  `docs/public-site/decision-retrieval.md`,
   `docs/public-site/demo.md` (filled from the accountability-journey fixture),
   `docs/ontology/glossary.md`, and the latest `glossary-drift-audit-*.md` into a
   small static site (`build/public-site/`), each page set in `page.template.html`. Only the
@@ -99,7 +101,12 @@ The landing page copies its shared wording verbatim:
 - The heading (the tagline, "Accountability infrastructure for long-running AI
   agents") and the one-line summary under it come from the root `README.md`.
 - The paragraph beginning "UNITARES is self-hosted" comes from
-  [`docs/PRODUCT_DEFINITION.md`](../PRODUCT_DEFINITION.md#how-it-fits-together).
+  [`docs/PRODUCT_DEFINITION.md`](../PRODUCT_DEFINITION.md#how-it-fits-together)
+  and sits below the fold under **In precise terms** (matching `cirwel.org`).
+
+The above-the-fold overview paragraph ("UNITARES is an open-source, self-hosted
+MCP server...") is a plain-language paraphrase owned by `index.md` itself, not a
+verbatim copy from `README.md`.
 
 To change one, change its owner first, then this landing page, then cirwel.org,
 which pins the same strings through its claims register
@@ -114,7 +121,7 @@ cirwel.org without shipping webfonts.
 
 ## What it publishes (and what it doesn't)
 
-Deliberately scoped to the landing page, demo, glossary, and drift audit rather than
+Deliberately scoped to the landing page, demo, case study, glossary, and drift audit rather than
 the whole `docs/` tree. Internal proposals and runbooks are not published as
 polished pages by this workflow; evaluator links point to their canonical files
 in the public repository.

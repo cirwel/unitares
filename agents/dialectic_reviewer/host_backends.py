@@ -26,6 +26,7 @@ from src.mcp_handlers.support.antigravity_cli_client import (
     parse_output as _parse_agy_output,
 )
 from src.mcp_handlers.support.host_adapter import (
+    claude_shell_command,
     codex_admin_config_conflict,  # noqa: F401 - re-exported for reviewer.py (component boundary)
     codex_confinement_verified,  # noqa: F401 - re-exported for reviewer.py (component boundary)
     codex_lane_config_overrides,  # noqa: F401 - re-exported for reviewer.py (component boundary)
@@ -156,13 +157,7 @@ async def call_claude_backend(prompt: str) -> HostReviewResult:
     except (TypeError, ValueError):
         timeout_s = 420.0
     timeout_s = max(1.0, timeout_s)
-    command = (
-        'if [ -n "$DR_MODEL" ]; then '
-        'exec "$DR_CLI" --safe-mode -p "$DR_PROMPT" --tools "" '
-        '--no-session-persistence --output-format json --model "$DR_MODEL" </dev/null; '
-        'else exec "$DR_CLI" --safe-mode -p "$DR_PROMPT" --tools "" '
-        '--no-session-persistence --output-format json </dev/null; fi'
-    )
+    command = claude_shell_command("DR")
     started = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(

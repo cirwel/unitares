@@ -4,6 +4,20 @@ One shared record for the AI coding agents on your machine: what each one found,
 
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), on macOS or Linux (on Windows, inside WSL).
 
+Any MCP client, as a local (stdio) server command:
+
+```bash
+uvx unitares
+```
+
+Or register it directly from a supported CLI:
+
+Antigravity CLI:
+
+```bash
+agy mcp add unitares -- uvx unitares
+```
+
 Claude Code:
 
 ```bash
@@ -16,10 +30,10 @@ Codex:
 codex mcp add unitares -- uvx unitares
 ```
 
-Any other MCP client, as a local (stdio) server command:
+Hermes Agent (lifecycle plugin via [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter)):
 
 ```bash
-uvx unitares
+hermes plugins install cirwel/unitares-host-adapter
 ```
 
 The first agent starts the server and later ones share it, so what one agent saves, the next can find. Typed in a terminal, `uvx unitares` also prints the address of the dashboard. `uvx unitares status` shows where your data and settings are, and `uvx unitares stop` stops the server and keeps your data.
@@ -29,3 +43,5 @@ The first agent starts the server and later ones share it, so what one agent sav
 - [What is and is not shown to work](https://github.com/cirwel/unitares/blob/master/docs/EVIDENCE_AND_LIMITS.md)
 
 An early project by an independent researcher, under the Apache License 2.0.
+
+<!-- mcp-name: io.github.cirwel/unitares -->

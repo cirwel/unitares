@@ -762,6 +762,32 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
                 return
 
             metrics_dict = ctx.response_data.get("metrics", {})
+            primary_source = metrics_dict.get("primary_eisv_source")
+            if primary_source is not None and primary_source != "behavioral":
+                ctx.response_data["convergence_guidance"] = {
+                    "message": "Not enough behavioral confidence yet to provide threshold guidance.",
+                    "note": (
+                        f"Published EISV comes from {primary_source} while behavioral "
+                        "confidence is below 0.3. Behavioral guidance appears once "
+                        "behavioral readings are active."
+                    ),
+                    "suppressed": True,
+                    "primary_eisv_source": primary_source,
+                }
+                return
+
+            from src.reading_coverage import axis_readings_for_response
+
+            readings = axis_readings_for_response(ctx.response_data)
+            unscored_axes: set[str] = set()
+            if isinstance(readings, dict) and readings.get("shown_from") == "behavioral":
+                axes_map = readings.get("axes") if isinstance(readings.get("axes"), dict) else {}
+                unscored_axes = {
+                    axis
+                    for axis, info in axes_map.items()
+                    if isinstance(info, dict) and info.get("status") in {"never_read", "stale"}
+                }
+
             E = metrics_dict.get("E", 0.7)
             I = metrics_dict.get("I", 0.8)
             S = metrics_dict.get("S", 0.2)
@@ -769,9 +795,11 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
 
             # Behavioral EISV: no equilibrium targets. Guidance is based on
             # safety floors and healthy operating ranges, not ODE attractors.
+            # Skip unscored (never-read or stale) dimensions so placeholder
+            # defaults never trigger false coaching.
             guidance_items = []
 
-            if S > 0.3:
+            if "S" not in unscored_axes and S > 0.3:
                 guidance_items.append({
                     "metric": "S (Entropy)",
                     "current": f"{S:.3f}",
@@ -779,7 +807,7 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
                     "priority": "high" if S > 0.5 else "medium"
                 })
 
-            if I < 0.4:
+            if "I" not in unscored_axes and I < 0.4:
                 guidance_items.append({
                     "metric": "I (Information Integrity)",
                     "current": f"{I:.3f}",
@@ -787,7 +815,7 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
                     "priority": "high" if I < 0.3 else "medium"
                 })
 
-            if E < 0.4:
+            if "E" not in unscored_axes and E < 0.4:
                 guidance_items.append({
                     "metric": "E (Energy)",
                     "current": f"{E:.3f}",
@@ -795,7 +823,7 @@ async def enrich_convergence_guidance(ctx: UpdateContext) -> None:
                     "priority": "high" if E < 0.3 else "medium"
                 })
 
-            if abs(V) > 0.2:
+            if "V" not in unscored_axes and abs(V) > 0.2:
                 guidance_items.append({
                     "metric": "V (Valence)",
                     "current": f"{V:.3f}",
@@ -1106,19 +1134,50 @@ def enrich_axis_readings(ctx: UpdateContext) -> None:
 
     Restates the source the check-in already chose and the reading counters
     the behavioral state already keeps; display only. ``source_changed`` is
-    added when the source differs from this agent's previous check-in in this
-    process, so a jump between the two vectors is not read as a state change.
+    added when the source differs from the last check-in response in this
+    process that actually published E/I/S/V (``sync_state`` receipt replies
+    omit E/I/S/V and defer the notice until a shown vector is served), so a
+    jump between the two vectors is not read as a state change.
     """
     try:
+        from src.mcp_handlers.response_formatter import resolve_checkin_response_mode
+        from src.mcp_handlers.support.param_normalization import (
+            ALIAS_RESPONSE_MODE_KEY,
+            SYNC_STATE_ALIAS_KEY,
+        )
         from src.reading_coverage import axis_readings_for_response, mark_source_change
 
         readings = axis_readings_for_response(ctx.response_data)
         if readings is None:
             return
         monitor = ctx.monitor
-        mark_source_change(readings, getattr(monitor, "_axis_readings_shown_from", None))
-        if monitor is not None:
-            monitor._axis_readings_shown_from = readings["shown_from"]
+        args = getattr(ctx, "arguments", None)
+        args_dict = args if isinstance(args, dict) else {}
+        resolved_mode = resolve_checkin_response_mode(
+            args_dict,
+            ctx.response_data,
+            meta=getattr(ctx, "meta", None),
+        )
+        # Only sync_state receipt replies project away E/I/S/V and axis_readings;
+        # canonical process_agent_update(response_mode="receipt") returns compact.
+        is_sync_state = bool(
+            args_dict.get(SYNC_STATE_ALIAS_KEY)
+            or args_dict.get(ALIAS_RESPONSE_MODE_KEY)
+        )
+        omits_axis_readings = is_sync_state and resolved_mode == "receipt"
+        if omits_axis_readings:
+            if monitor is not None and getattr(monitor, "_axis_readings_shown_from", None) is not None:
+                monitor._axis_readings_after_receipt = True
+        else:
+            after_receipt = bool(getattr(monitor, "_axis_readings_after_receipt", False))
+            mark_source_change(
+                readings,
+                getattr(monitor, "_axis_readings_shown_from", None),
+                after_receipt=after_receipt,
+            )
+            if monitor is not None:
+                monitor._axis_readings_shown_from = readings["shown_from"]
+                monitor._axis_readings_after_receipt = False
         ctx.response_data["axis_readings"] = readings
     except Exception as e:
         logger.debug(f"Could not build axis_readings: {e}")

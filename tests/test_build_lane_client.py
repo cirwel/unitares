@@ -160,6 +160,10 @@ def test_model_mcp_config_and_read_roots_are_passed(shim, roots, brief, tmp_path
     argv = report["argv"]
     assert argv[argv.index("--mcp-config") + 1] == str(config)
     assert argv[argv.index("--model") + 1] == "opus"
+    # The governance server is pre-approved under either registered name.
+    allowed = argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")]
+    assert {rule for rule in allowed if rule.startswith("mcp__")} == {
+        "mcp__unitares__*", "mcp__unitares-governance__*"}
     real_docs = os.path.realpath(docs)
     assert argv[argv.index("--add-dir") + 1] == real_docs
     # A read root stays read-only for the file tools: deny rules under it.

@@ -119,8 +119,8 @@ class InferenceHost:
     # for hosts the default install can reach (see inference_extensions()).
     extension: str | None = None
     # The model family this host serves, from the shared vocabulary in
-    # src/inference_config.py (an operator file may set it). Descriptive only:
-    # nothing routes on it yet (inference-hosts-config-v0 step 2).
+    # src/inference_config.py (an operator file may set it). Descriptive here:
+    # consult reads the family from the loaded config, not from this field.
     family: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -258,7 +258,9 @@ def _local_models(configured: str) -> list[str]:
 
 def _static_hosts() -> list[InferenceHost]:
     ollama_model = default_local_model()
-    local_models = _local_models(ollama_model)
+    # A switched-off endpoint is not contacted, not even to learn it is up.
+    local_on = inference_config.host_switched_off("ollama:local") is None
+    local_models = _local_models(ollama_model) if local_on else []
     hf_configured = _hf_token_present()
     hf_cooldown = host_availability.cooldown("hf:router")
     # The record describes the configured endpoint, not the loopback default:
@@ -274,7 +276,7 @@ def _static_hosts() -> list[InferenceHost]:
             # named, a call must pass one explicitly; models is then empty and
             # the notes say so.
             configured=True,
-            available=_ollama_available(),
+            available=local_on and _ollama_available(),
             privacy_class="local" if local_route_is_local else "external",
             cost_class="local_free" if local_route_is_local else "unknown",
             accountability_class="tool_evidence",
@@ -427,14 +429,55 @@ def _static_hosts() -> list[InferenceHost]:
                 "exact model identifier."
             ),
         ),
+        InferenceHost(
+            host_id="hermes:host-adapter",
+            display_name="Hermes host adapter",
+            provider_kind="hermes_host_adapter",
+            transport="host_adapter",
+            configured=host_adapter_lane_configured(),
+            extension=HOST_ADAPTER_EXTENSION,
+            available=host_adapter_available("hermes:host-adapter"),
+            cooldown=host_availability.cooldown("hermes:host-adapter"),
+            privacy_class="operator_authorized_external",
+            cost_class="subscription_backed",
+            accountability_class="tool_evidence",
+            capabilities=["reasoning", "review", "summarize"],
+            models=["hermes"],
+            implementation_status="active",
+            accepts_host_id_from=["delegate_inference", "consult"],
+            notes=(
+                "Agent-callable through consult or delegate_inference. Read-only "
+                "Hermes Agent (`hermes chat --oneshot --format stream-json --safe-mode "
+                "--max-turns 1 --toolsets \"\" --source tool`, default Nous Portal "
+                "`z-ai/glm-5.3`, zhipu family) runs in an empty temporary workspace "
+                "with an allowlisted environment via the agent-orchestrator (or, under "
+                "the `unitares` command, by this server itself). Requires "
+                "UNITARES_HOST_ADAPTER_ENABLED=1, an authenticated hermes CLI "
+                "(~/.hermes/hermes-agent/.hermes/bin/hermes, PATH, ~/.local/bin/hermes, "
+                "or UNITARES_HERMES_CLI), and AGENT_ORCHESTRATOR_BEARER_TOKEN where "
+                "the orchestrator runs it. Exact provider-reported model IDs, token "
+                "usage, and latency are returned as evidence."
+            ),
+        ),
     ]
 
 
 
 def _base_hosts() -> list[InferenceHost]:
-    """The registry's hosts, each with its family from the shared vocabulary."""
-    return [replace(host, family=inference_config.host_family(host.host_id))
-            for host in _static_hosts()]
+    """The registry's hosts, each with its family from the shared vocabulary.
+
+    The two HTTP hosts read as unavailable while the operator's hosts file
+    stops them; the CLI hosts' callers check the file themselves.
+    """
+    hosts = []
+    for host in _static_hosts():
+        host = replace(host, family=inference_config.host_family(host.host_id))
+        if host.provider_kind in ("ollama", "hf"):
+            off = inference_config.host_switched_off(host.host_id)
+            if off is not None:
+                host = replace(host, available=False, notes=f"Not callable: {off}. {host.notes}")
+        hosts.append(host)
+    return hosts
 
 
 def inference_extensions() -> dict[str, Any]:

@@ -1,0 +1,1162 @@
+#!/usr/bin/env python3
+"""deploy-tree-lock: OS-level read-only enforcement for deployment checkouts.
+
+Moves deploy-tree write protection below IDE PreToolUse hooks so a dropped or
+absent host hook config (isolated profiles, hookless MCP clients, shell
+redirects, or editors using atomic temp-file + rename saves) never silently
+disables write protection on production deployment checkouts.
+
+Only git-tracked regular files with zero symlink path components inside the
+checkout are locked:
+  * POSIX mode bits: clears all write bits (`mode & ~0o222`, preserving execute
+    bits: 0755 -> 0555, 0644 -> 0444).
+  * macOS/BSD `UF_IMMUTABLE` (`uchg`) flag when supported by the OS/filesystem:
+    blocks `open(O_WRONLY)`, `unlink()`, and atomic-save `rename()` replacement
+    even while parent directories remain writable (0755) for untracked runtime
+    state (`.vigil_state`, `data/logs/`, `.venv/`, `_build/`, `deps/`,
+    `__pycache__/`, `.unitares/`, and `.env` symlinks).
+
+Usage:
+  deploy-tree-lock status [--any-locked] [TREE...]
+  deploy-tree-lock lock [TREE...]
+  deploy-tree-lock unlock [--ttl SECONDS] [TREE...]   # default lease: 900s (0 = none)
+  deploy-tree-lock heal [TREE...]
+  deploy-tree-lock run TREE -- <command> [args...]
+
+Environment overrides:
+  DEPLOY_TREE_LOCK_DIRS    Colon-separated list of default managed trees
+                           (empty by default; pass TREE args or set this env var).
+  DEPLOY_TREE_LOCK_STATE   Lease/mutex state directory
+                           (default: ~/.local/state/unitares/deploy-tree-lock).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Iterator, Sequence
+
+
+_HAS_UF_IMMUTABLE = hasattr(os, "chflags") and hasattr(stat, "UF_IMMUTABLE")
+
+
+def _real_home() -> Path:
+    """Resolve the OS account's real home even under isolated harness $HOME."""
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return Path.home()
+
+
+def default_trees() -> list[Path]:
+    env = os.environ.get("DEPLOY_TREE_LOCK_DIRS")
+    if not env:
+        return []
+    return [Path(p).expanduser() for p in env.split(":") if p.strip()]
+
+
+def state_dir() -> Path:
+    raw = os.environ.get("DEPLOY_TREE_LOCK_STATE")
+    if raw:
+        return Path(raw).expanduser()
+    return _real_home() / ".local" / "state" / "unitares" / "deploy-tree-lock"
+
+
+def _canonical_tree(tree: Path) -> Path:
+    """Resolve symlinks and (on macOS APFS) canonical on-disk case for consistent keys."""
+    expanded = tree.expanduser()
+    try:
+        resolved = Path(os.path.realpath(str(expanded)))
+    except OSError:
+        resolved = expanded
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if f_getpath is not None:
+        # Walk up to the deepest existing ancestor so F_GETPATH normalizes APFS
+        # case even when the target checkout directory has not been created yet.
+        cur = resolved
+        tail: list[str] = []
+        while not cur.exists() and cur != cur.parent:
+            tail.append(cur.name)
+            cur = cur.parent
+        try:
+            fd = os.open(str(cur), os.O_RDONLY)
+            try:
+                raw = fcntl.fcntl(fd, f_getpath, bytes(1024))
+                canon_str = os.fsdecode(raw.split(b"\0", 1)[0])
+                if canon_str:
+                    canon = Path(canon_str)
+                    for part in reversed(tail):
+                        canon = canon / part
+                    return canon
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    return resolved
+
+
+def _tree_key(tree: Path) -> str:
+    return hashlib.sha256(os.fsencode(str(_canonical_tree(tree)))).hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def _tree_mutex(tree: Path) -> Iterator[Path]:
+    sdir = state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    try:
+        sdir.chmod(0o700)
+    except OSError:
+        pass
+    key = _tree_key(tree)
+    mutex_path = sdir / f"{key}.mutex"
+    fd = os.open(str(mutex_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield sdir
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_run_lease_meta(entry: Path) -> tuple[int | None, int | None]:
+    """Return `(lease_ts, recorded_boot)` from a run lease file when present."""
+    try:
+        lines = entry.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None, None
+    lease_ts = int(lines[1].strip()) if len(lines) >= 2 and lines[1].strip().isdigit() else None
+    recorded_boot = int(lines[3].strip()) if len(lines) >= 4 and lines[3].strip().isdigit() else None
+    return lease_ts, recorded_boot
+
+
+def _pid_is_live_lock_holder(
+    pid: int,
+    *,
+    lease_ts: int | None = None,
+    recorded_boot: int | None = None,
+) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Leases are created and checked by the same user account; EPERM means
+        # the PID was recycled by another user's process (e.g. a system daemon).
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-ww", "-p", str(pid), "-o", "uid=,etime=,command="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return True
+    if proc.returncode != 0:
+        return True
+    line = proc.stdout.strip()
+    if not line:
+        return False
+    parts = line.split(None, 2)
+    if len(parts) < 3:
+        return "deploy-tree-lock" in line
+    uid_s, etime_s, cmd = parts
+    if uid_s.isdigit() and int(uid_s) != os.getuid():
+        return False
+    if "deploy-tree-lock" not in cmd:
+        return False
+    age = _parse_ps_etime_seconds(etime_s)
+    if age is not None:
+        now = time.time()
+        proc_start = now - age
+        # A wrapper that created the lease at `lease_ts` cannot have started >30s after it.
+        if lease_ts is not None and proc_start > lease_ts + 30:
+            return False
+        # If the lease recorded a different host boot AND this process started in
+        # the current boot, the PID was recycled across a reboot.
+        if recorded_boot is not None and recorded_boot > 0:
+            cur_boot = _boot_time_epoch()
+            if cur_boot > 0 and abs(cur_boot - recorded_boot) > 60 and proc_start >= cur_boot - 60:
+                return False
+    return True
+
+
+DEFAULT_MANUAL_UNLOCK_TTL = 900
+
+
+def _boot_time_epoch() -> int:
+    """Return host boot time (epoch seconds), or 0 if unavailable."""
+    sysctl_bin = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").is_file() else "sysctl"
+    try:
+        out = subprocess.run(
+            [sysctl_bin, "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        ).stdout
+        # Format on macOS: `{ sec = 1798300000, usec = 123456 } ...`
+        if "sec =" in out:
+            sec_part = out.split("sec =", 1)[1].split(",", 1)[0].strip()
+            if sec_part.isdigit():
+                return int(sec_part)
+    except Exception:
+        pass
+    try:
+        for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+            if line.startswith("btime "):
+                val = line.split()[1]
+                if val.isdigit():
+                    return int(val)
+    except OSError:
+        pass
+    return 0
+
+
+def _parse_ps_etime_seconds(raw: str) -> int | None:
+    """Parse POSIX `ps -o etime=` (`[[dd-]hh:]mm:ss`) into seconds."""
+    text = raw.strip()
+    if not text:
+        return None
+    days = 0
+    if "-" in text:
+        d_part, text = text.split("-", 1)
+        if not d_part.isdigit():
+            return None
+        days = int(d_part)
+    parts = text.split(":")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        return None
+    if len(parts) == 2:
+        hours, mins, secs = 0, int(parts[0]), int(parts[1])
+    else:
+        hours, mins, secs = int(parts[0]), int(parts[1]), int(parts[2])
+    return days * 86400 + hours * 3600 + mins * 60 + secs
+
+
+def _pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+
+
+def _lease_from_prior_boot(entry: Path) -> bool:
+    """True when a run lease explicitly records a boot epoch from an earlier host boot."""
+    try:
+        lines = entry.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    if len(lines) >= 4 and lines[3].strip().isdigit():
+        recorded_boot = int(lines[3].strip())
+        cur_boot = _boot_time_epoch()
+        # Allow a 60s tolerance because macOS adjusts kern.boottime on NTP clock steps.
+        if recorded_boot > 0 and cur_boot > 0 and abs(cur_boot - recorded_boot) > 60:
+            return True
+    return False
+
+
+def _lease_child_pgid_alive(entry: Path) -> bool:
+    """True only when the lease's recorded child PGID is still running from the same boot & UID."""
+    if _lease_from_prior_boot(entry):
+        return False
+    try:
+        lines = entry.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    if len(lines) < 3 or not lines[1].strip().isdigit() or not lines[2].strip().isdigit():
+        return False
+    lease_ts = int(lines[1].strip())
+    pgid = int(lines[2].strip())
+    if not _pgid_alive(pgid):
+        return False
+    # Verify UID and start-time bounds via `ps` so a reused PGID or another
+    # user's process group never holds a lease open indefinitely. If `ps` itself
+    # fails, fail closed (treat the live PGID as still busy rather than deleting it).
+    now = time.time()
+    my_uid = os.getuid()
+    try:
+        proc = subprocess.run(
+            ["ps", "-A", "-o", "pid=,pgid=,uid=,etime="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return True
+    if proc.returncode != 0:
+        return True
+    out = proc.stdout
+    found_same_uid_member = False
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) < 4:
+            continue
+        if not (cols[0].isdigit() and cols[1].isdigit() and cols[2].isdigit()):
+            continue
+        row_pid, row_pgid, row_uid = int(cols[0]), int(cols[1]), int(cols[2])
+        if row_pgid != pgid or row_uid != my_uid:
+            continue
+        age = _parse_ps_etime_seconds(cols[3])
+        if age is None:
+            found_same_uid_member = True
+            continue
+        proc_start = now - age
+        if row_pid == pgid:
+            # Group leader must have started near lease creation time (rejects PGID reuse).
+            if lease_ts - 5 <= proc_start <= lease_ts + 30:
+                return True
+            return False
+        if proc_start >= lease_ts - 5:
+            found_same_uid_member = True
+    return found_same_uid_member
+
+
+def _other_live_leases(
+    sdir: Path,
+    key: str,
+    *,
+    ignore_pid: int | None = None,
+    include_manual: bool = True,
+    prune_stale: bool = True,
+) -> bool:
+    live = False
+    prefix = f"{key}.run."
+    for entry in sdir.glob(f"{prefix}*"):
+        suffix = entry.name[len(prefix):]
+        if not suffix.isdigit():
+            continue
+        pid = int(suffix)
+        if ignore_pid is not None and pid == ignore_pid:
+            continue
+        lease_ts, recorded_boot = _read_run_lease_meta(entry)
+        if _pid_is_live_lock_holder(pid, lease_ts=lease_ts, recorded_boot=recorded_boot) or (
+            not _lease_from_prior_boot(entry) and _lease_child_pgid_alive(entry)
+        ):
+            live = True
+        elif prune_stale:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+    if include_manual:
+        now = time.time()
+        manual_prefix = f"{key}.manual."
+        for entry in sdir.glob(f"{manual_prefix}*"):
+            suffix = entry.name[len(manual_prefix):]
+            if not suffix.isdigit():
+                continue
+            expires = int(suffix)
+            if expires > now:
+                live = True
+            elif prune_stale:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+    return live
+
+
+def _clear_manual_leases(sdir: Path, key: str) -> None:
+    for entry in sdir.glob(f"{key}.manual.*"):
+        try:
+            entry.unlink()
+        except OSError:
+            pass
+
+
+def _inspect_tree_kind(tree: Path) -> str:
+    """Return 'git', 'absent', or 'not-git'; propagate PermissionError / I/O errors."""
+    try:
+        st = os.stat(tree)
+    except FileNotFoundError:
+        return "absent"
+    if not stat.S_ISDIR(st.st_mode):
+        return "not-git"
+    try:
+        os.stat(tree / ".git")
+    except (FileNotFoundError, NotADirectoryError):
+        return "not-git"
+    return "git"
+
+
+def _is_git_worktree(tree: Path) -> bool:
+    return _inspect_tree_kind(tree) == "git"
+
+
+def _has_symlink_component(tree_root: Path, rel_path: Path) -> bool:
+    """True if any component from `tree_root` through `rel_path` is a symlink, absent, or escapes root.
+
+    Propagates permission/I/O errors (e.g. an unsearchable tracked directory) so
+    callers fail closed instead of silently omitting unreadable tracked files.
+    """
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return True
+    cur = tree_root
+    for part in rel_path.parts:
+        cur = cur / part
+        try:
+            st = cur.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        if stat.S_ISLNK(st.st_mode):
+            return True
+    return False
+
+
+def _tracked_files(tree: Path) -> list[Path]:
+    """Return git-tracked regular files strictly inside `tree` (zero symlink components)."""
+    tree_root = _canonical_tree(tree)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        }
+    }
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    proc = subprocess.run(
+        ["git", "-C", str(tree_root), "ls-files", "-z"],
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git ls-files failed for {tree}: {err}")
+    paths: list[Path] = []
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = Path(os.fsdecode(raw))
+        if _has_symlink_component(tree_root, rel):
+            continue
+        candidate = tree_root / rel
+        try:
+            st = candidate.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat.S_ISREG(st.st_mode):
+            paths.append(candidate)
+    return paths
+
+
+def _lock_one_file(path: Path) -> bool:
+    """Lock one regular file (chmod a-w + UF_IMMUTABLE when supported). Returns True if modified."""
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    mode = stat.S_IMODE(st.st_mode)
+    new_mode = mode & ~0o222
+    flags = getattr(st, "st_flags", 0)
+    needs_immutable = _HAS_UF_IMMUTABLE and not bool(flags & stat.UF_IMMUTABLE)
+    changed = False
+    if new_mode != mode:
+        # Must clear UF_IMMUTABLE temporarily if somehow already set with writable mode.
+        if _HAS_UF_IMMUTABLE and (flags & stat.UF_IMMUTABLE):
+            os.chflags(str(path), flags & ~stat.UF_IMMUTABLE)
+            flags &= ~stat.UF_IMMUTABLE
+            needs_immutable = True
+        path.chmod(new_mode)
+        changed = True
+    if needs_immutable:
+        try:
+            os.chflags(str(path), flags | stat.UF_IMMUTABLE)
+            changed = True
+        except OSError as exc:
+            # Filesystems without chflags support (e.g. tmpfs/NFS/FUSE) fall back to mode bits.
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+                raise
+    return changed
+
+
+def _unlock_one_file(path: Path) -> bool:
+    """Unlock one regular file (clear UF_IMMUTABLE, then chmod u+w). Returns True if modified."""
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    changed = False
+    flags = getattr(st, "st_flags", 0)
+    cleared_immutable = False
+    if _HAS_UF_IMMUTABLE and (flags & stat.UF_IMMUTABLE):
+        os.chflags(str(path), flags & ~stat.UF_IMMUTABLE)
+        changed = True
+        cleared_immutable = True
+    mode = stat.S_IMODE(st.st_mode)
+    new_mode = mode | 0o200
+    if new_mode != mode:
+        try:
+            path.chmod(new_mode)
+        except BaseException:
+            if cleared_immutable:
+                try:
+                    os.chflags(str(path), flags)
+                except OSError:
+                    pass
+            raise
+        changed = True
+    return changed
+
+
+def _fs_supports_immutable(tree: Path) -> bool:
+    """Probe whether `tree`'s filesystem supports `chflags(UF_IMMUTABLE)` without touching tracked files."""
+    if not _HAS_UF_IMMUTABLE:
+        return False
+    probe_path: Path | None = None
+    try:
+        fd, raw_name = tempfile.mkstemp(prefix=".deploy-tree-lock-probe-", dir=str(tree))
+        os.close(fd)
+        probe_path = Path(raw_name)
+        st = probe_path.lstat()
+        flags = getattr(st, "st_flags", 0)
+        try:
+            os.chflags(str(probe_path), flags | stat.UF_IMMUTABLE)
+            os.chflags(str(probe_path), flags)
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+                return False
+            return True
+    except OSError:
+        # Cannot create a temp probe in tree (e.g. EACCES/EROFS): fail closed by assuming support.
+        return True
+    finally:
+        if probe_path is not None:
+            try:
+                st = probe_path.lstat()
+                if getattr(st, "st_flags", 0) & stat.UF_IMMUTABLE:
+                    os.chflags(str(probe_path), getattr(st, "st_flags", 0) & ~stat.UF_IMMUTABLE)
+            except OSError:
+                pass
+            try:
+                probe_path.unlink()
+            except OSError:
+                pass
+
+
+def _file_is_open(
+    path: Path,
+    st: os.stat_result,
+    *,
+    tree: Path | None = None,
+    fs_immutable_cache: list[bool | None] | None = None,
+) -> bool:
+    """True when a tracked regular file is writable or lacks UF_IMMUTABLE where supported."""
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if stat.S_IMODE(st.st_mode) & 0o222:
+        return True
+    if _HAS_UF_IMMUTABLE:
+        flags = getattr(st, "st_flags", 0)
+        if not (flags & stat.UF_IMMUTABLE):
+            if fs_immutable_cache is not None:
+                if fs_immutable_cache[0] is None:
+                    fs_immutable_cache[0] = _fs_supports_immutable(tree or path.parent)
+                return bool(fs_immutable_cache[0])
+            return _fs_supports_immutable(tree or path.parent)
+    return False
+
+
+def _set_tracked_writable(tree: Path, *, writable: bool) -> tuple[int, int]:
+    """Set or clear lock on tracked regular files.
+
+    When unlocking (`writable=True`), rolls back both previously unlocked files
+    and any file partially mutated before an error, so a failure never leaves a
+    checkout half-open.
+    """
+    files = _tracked_files(tree)
+    changed = 0
+    rollback_paths: list[Path] = []
+    lock_errors: list[str] = []
+    try:
+        for path in files:
+            try:
+                st = path.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if writable:
+                # Register BEFORE mutating so even a mid-file failure (e.g. chflags
+                # cleared UF_IMMUTABLE, then chmod raised) gets relocked on rollback.
+                rollback_paths.append(path)
+                if _unlock_one_file(path):
+                    changed += 1
+                else:
+                    rollback_paths.pop()
+            else:
+                # Best-effort per file when locking: never let one un-lockable file
+                # leave the rest of the checkout unprotected; aggregate and raise.
+                try:
+                    if _lock_one_file(path):
+                        changed += 1
+                except OSError as exc:
+                    lock_errors.append(f"{path}: {exc}")
+    except BaseException:
+        if writable and rollback_paths:
+            for prev in reversed(rollback_paths):
+                try:
+                    _lock_one_file(prev)
+                except OSError:
+                    pass
+        raise
+    if lock_errors:
+        sample = "; ".join(lock_errors[:5])
+        extra = f" (+{len(lock_errors) - 5} more)" if len(lock_errors) > 5 else ""
+        raise RuntimeError(f"failed to lock {len(lock_errors)} file(s): {sample}{extra}")
+    return changed, len(files)
+
+
+def _file_has_any_lock(st: os.stat_result) -> bool:
+    """True if a tracked regular file has either cleared owner-write bits or UF_IMMUTABLE."""
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if not (stat.S_IMODE(st.st_mode) & 0o200):
+        return True
+    if _HAS_UF_IMMUTABLE and (getattr(st, "st_flags", 0) & stat.UF_IMMUTABLE):
+        return True
+    return False
+
+
+def _count_any_locked(tree: Path) -> tuple[int, int]:
+    files = _tracked_files(tree)
+    locked_count = 0
+    for path in files:
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if _file_has_any_lock(st):
+            locked_count += 1
+    return locked_count, len(files)
+
+
+def _count_writable(tree: Path) -> tuple[int, int]:
+    files = _tracked_files(tree)
+    open_count = 0
+    fs_immutable_cache: list[bool | None] = [None]
+    for path in files:
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if _file_is_open(path, st, tree=tree, fs_immutable_cache=fs_immutable_cache):
+            open_count += 1
+    return open_count, len(files)
+
+
+def _resolve_targets(raw_trees: Sequence[str]) -> list[Path]:
+    if raw_trees:
+        return [Path(t).expanduser() for t in raw_trees]
+    return default_trees()
+
+
+def _require_targets(raw_trees: Sequence[str]) -> list[Path] | None:
+    targets = _resolve_targets(raw_trees)
+    if not targets:
+        print(
+            "deploy-tree-lock: no target trees specified (pass TREE paths or set DEPLOY_TREE_LOCK_DIRS)",
+            file=sys.stderr,
+        )
+        return None
+    return targets
+
+
+def cmd_status(raw_trees: Sequence[str], *, any_locked: bool = False) -> int:
+    targets = _require_targets(raw_trees)
+    if targets is None:
+        return 64
+    if any_locked:
+        # Exit 0 if ANY tracked file in ANY target tree is locked (including
+        # partially locked trees) OR has a live deploy/manual unlock lease
+        # (so callers take a lease rather than racing a concurrent relock),
+        # 3 if all inspected trees are verified fully unlocked with no active
+        # lease (distinct from Python crash exit 1), 2 on error.
+        found_locked = False
+        had_error = False
+        sdir = state_dir()
+        for tree in targets:
+            try:
+                if _inspect_tree_kind(tree) != "git":
+                    continue
+                locked_count, total = _count_any_locked(tree)
+                has_lease = sdir.is_dir() and _other_live_leases(
+                    sdir, _tree_key(tree), include_manual=True, prune_stale=False
+                )
+            except Exception as exc:
+                print(f"ERROR     {tree}: {exc}", file=sys.stderr)
+                had_error = True
+                continue
+            if locked_count > 0:
+                print(f"locked    {tree} ({locked_count}/{total} tracked locked)")
+                found_locked = True
+            elif has_lease:
+                print(f"leased    {tree} (temporarily unlocked under active lease)")
+                found_locked = True
+            else:
+                print(f"unlocked  {tree} (0/{total} tracked locked)")
+        if found_locked:
+            return 0
+        return 2 if had_error else 3
+
+    explicit = bool(raw_trees)
+    rc = 0
+    for tree in targets:
+        try:
+            kind = _inspect_tree_kind(tree)
+            if kind != "git":
+                print(f"{kind:<9} {tree}")
+                if explicit:
+                    rc = 1
+                continue
+            open_count, total = _count_writable(tree)
+        except Exception as exc:
+            print(f"ERROR     {tree}: {exc}", file=sys.stderr)
+            rc = 1
+            continue
+        if open_count > 0:
+            print(f"OPEN      {tree} ({open_count}/{total} tracked unlocked)")
+            rc = 1
+        else:
+            print(f"locked    {tree} ({total} tracked)")
+    return rc
+
+
+def cmd_lock(raw_trees: Sequence[str]) -> int:
+    targets = _require_targets(raw_trees)
+    if targets is None:
+        return 64
+    explicit = bool(raw_trees)
+    rc = 0
+    for tree in targets:
+        try:
+            kind = _inspect_tree_kind(tree)
+            if kind != "git":
+                print(f"{kind:<9} {tree}")
+                if explicit:
+                    rc = 1
+                continue
+            key = _tree_key(tree)
+            with _tree_mutex(tree) as sdir:
+                if _other_live_leases(sdir, key, include_manual=False):
+                    print(f"busy      {tree} (live deploy lease; refusing to lock mid-deploy)", file=sys.stderr)
+                    rc = 1
+                    continue
+                _clear_manual_leases(sdir, key)
+                changed, total = _set_tracked_writable(tree, writable=False)
+            print(f"locked    {tree} ({changed} changed / {total} tracked)")
+        except Exception as exc:
+            print(f"deploy-tree-lock: failed to lock {tree}: {exc}", file=sys.stderr)
+            rc = 1
+    return rc
+
+
+def cmd_unlock(raw_trees: Sequence[str], *, ttl: int = DEFAULT_MANUAL_UNLOCK_TTL) -> int:
+    if ttl < 0:
+        print("deploy-tree-lock: --ttl must be >= 0", file=sys.stderr)
+        return 64
+    targets = _require_targets(raw_trees)
+    if targets is None:
+        return 64
+    explicit = bool(raw_trees)
+    rc = 0
+    for tree in targets:
+        try:
+            kind = _inspect_tree_kind(tree)
+            if kind != "git":
+                print(f"{kind:<9} {tree}")
+                if explicit:
+                    rc = 1
+                continue
+            key = _tree_key(tree)
+            with _tree_mutex(tree) as sdir:
+                # Create the manual lease BEFORE unlocking any file so a full or
+                # unwritable state filesystem fails closed without unlocking files.
+                lease_path: Path | None = None
+                if ttl > 0:
+                    expires = int(time.time()) + ttl
+                    lease_path = sdir / f"{key}.manual.{expires}"
+                    lease_path.write_text(f"{os.getpid()}\n{expires}\n", encoding="utf-8")
+                try:
+                    changed, total = _set_tracked_writable(tree, writable=True)
+                except BaseException:
+                    if lease_path is not None:
+                        try:
+                            lease_path.unlink()
+                        except OSError:
+                            pass
+                    raise
+                for entry in sdir.glob(f"{key}.manual.*"):
+                    if lease_path is not None and entry == lease_path:
+                        continue
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        pass
+            if ttl > 0:
+                print(
+                    f"unlocked  {tree} ({changed} changed / {total} tracked; "
+                    f"manual lease for {ttl}s, run 'deploy-tree-lock lock' when done)"
+                )
+            else:
+                print(f"unlocked  {tree} ({changed} changed / {total} tracked; no lease)")
+        except Exception as exc:
+            print(f"deploy-tree-lock: failed to unlock {tree}: {exc}", file=sys.stderr)
+            rc = 1
+    return rc
+
+
+def cmd_heal(raw_trees: Sequence[str]) -> int:
+    targets = _require_targets(raw_trees)
+    if targets is None:
+        return 64
+    rc = 0
+    for tree in targets:
+        try:
+            if _inspect_tree_kind(tree) != "git":
+                continue
+            key = _tree_key(tree)
+            with _tree_mutex(tree) as sdir:
+                if _other_live_leases(sdir, key):
+                    print(f"busy      {tree} (live deploy lease)")
+                    continue
+                open_count, total = _count_writable(tree)
+                if open_count == 0:
+                    continue
+                changed, total = _set_tracked_writable(tree, writable=False)
+                print(f"relocked  {tree} ({changed} of {total} tracked files)")
+        except Exception as exc:
+            print(f"deploy-tree-lock: heal failed for {tree}: {exc}", file=sys.stderr)
+            rc = 1
+    return rc
+
+
+def cmd_run(tree_arg: str, command: Sequence[str]) -> int:
+    cmd = list(command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("usage: deploy-tree-lock run TREE -- <command> [args...]", file=sys.stderr)
+        return 64
+
+    tree = Path(tree_arg).expanduser()
+    key = _tree_key(tree)
+    pid = os.getpid()
+    lease_path: Path | None = None
+    child: subprocess.Popen[bytes] | None = None
+    received_signal: list[int | None] = [None]
+    lease_created_ts = int(time.time())
+    boot_ts = _boot_time_epoch()
+
+    def _drain_process_group(pgid: int) -> None:
+        if not _pgid_alive(pgid):
+            return
+        if received_signal[0] is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not _pgid_alive(pgid):
+                return
+            time.sleep(0.05)
+        print(
+            f"deploy-tree-lock: warning: killing surviving background descendant(s) in pgid {pgid} before relocking",
+            file=sys.stderr,
+        )
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline and _pgid_alive(pgid):
+            time.sleep(0.05)
+
+    def _forward_signal(signum: int, _frame: object) -> None:
+        if received_signal[0] is None:
+            received_signal[0] = signum
+        if child is not None:
+            try:
+                os.killpg(child.pid, signum)
+            except OSError:
+                pass
+
+    # Install signal handlers BEFORE acquiring the lease and unlocking so a
+    # SIGTERM/SIGHUP during unlock never kills Python mid-unlock without relocking.
+    # Preserve inherited SIG_IGN (e.g. `nohup deploy-script &`) so we never break
+    # backgrounded deploys on terminal hangup.
+    old_handlers: dict[int, object] = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            prev = signal.getsignal(sig)
+            if prev == signal.SIG_IGN:
+                continue
+            old_handlers[sig] = prev
+            signal.signal(sig, _forward_signal)
+        except (ValueError, OSError):
+            pass
+
+    def _restore_signal_handlers() -> None:
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)  # type: ignore[arg-type]
+            except (ValueError, OSError):
+                pass
+
+    # Always establish a lease before running `cmd` (even when `tree` is being
+    # created by `cmd`), so periodic `heal` cannot race and lock a newly created
+    # checkout mid-command.
+    try:
+        with _tree_mutex(tree) as sdir:
+            lease_path = sdir / f"{key}.run.{pid}"
+            lease_path.write_text(f"{pid}\n{lease_created_ts}\n0\n{boot_ts}\n", encoding="utf-8")
+            try:
+                if _is_git_worktree(tree):
+                    _set_tracked_writable(tree, writable=True)
+            except BaseException:
+                try:
+                    lease_path.unlink()
+                except OSError:
+                    pass
+                if not _other_live_leases(sdir, key, ignore_pid=pid):
+                    try:
+                        if _is_git_worktree(tree):
+                            _set_tracked_writable(tree, writable=False)
+                    except (OSError, RuntimeError):
+                        pass
+                raise
+    except Exception as exc:
+        _restore_signal_handlers()
+        print(f"deploy-tree-lock: could not acquire lease/unlock {tree}: {exc}", file=sys.stderr)
+        return 73
+
+    child_rc = 1
+    relock_failed = False
+    try:
+        # If a termination signal arrived while acquiring lease/unlocking, skip
+        # launching the child and proceed directly to relock cleanup.
+        if received_signal[0] is not None:
+            child_rc = 128 + received_signal[0]
+        else:
+            # Run child in its own process group gated by a post-exec sync pipe:
+            # a minimal Python trampoline blocks on `sync_r` before `os.execvp(cmd)`
+            # until the parent atomically commits (fsync + replace) the child PGID
+            # lease to disk and writes b"1". Because the trampoline runs after Popen
+            # returns, it avoids Popen's internal errpipe deadlock; if the parent is
+            # SIGKILLed or lease persistence fails before b"1", the trampoline reads
+            # EOF and exits 73 without ever executing `cmd`.
+            child_started_ts = int(time.time())
+            sync_r, sync_w = os.pipe()
+            trampoline = (
+                "import errno, os, signal, sys\n"
+                "r = int(sys.argv[1])\n"
+                "ready = os.read(r, 1)\n"
+                "os.close(r)\n"
+                "if ready != b'1':\n"
+                "    os._exit(73)\n"
+                "for sig_name in ('SIGPIPE', 'SIGXFSZ'):\n"
+                "    sig = getattr(signal, sig_name, None)\n"
+                "    if sig is not None:\n"
+                "        try: signal.signal(sig, signal.SIG_DFL)\n"
+                "        except OSError: pass\n"
+                "try:\n"
+                "    os.execvp(sys.argv[2], sys.argv[2:])\n"
+                "except FileNotFoundError:\n"
+                "    sys.stderr.write(f'deploy-tree-lock: command not found: {sys.argv[2]}\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    os._exit(127)\n"
+                "except OSError as e:\n"
+                "    sys.stderr.write(f'deploy-tree-lock: failed to execute {sys.argv[2]}: {e}\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    os._exit(127 if e.errno == errno.ENOENT else 126)\n"
+            )
+            try:
+                child = subprocess.Popen(
+                    [sys.executable, "-I", "-c", trampoline, str(sync_r), *cmd],
+                    start_new_session=True,
+                    pass_fds=(sync_r,),
+                )
+            finally:
+                try:
+                    os.close(sync_r)
+                except OSError:
+                    pass
+
+            try:
+                if lease_path is not None:
+                    tmp_lease = lease_path.parent / f".{lease_path.name}.tmp"
+                    try:
+                        fd = os.open(str(tmp_lease), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                        try:
+                            os.write(fd, f"{pid}\n{child_started_ts}\n{child.pid}\n{boot_ts}\n".encode("utf-8"))
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        os.replace(tmp_lease, lease_path)
+                    except OSError as exc:
+                        try:
+                            tmp_lease.unlink()
+                        except OSError:
+                            pass
+                        print(f"deploy-tree-lock: failed to record child pgid in lease: {exc}", file=sys.stderr)
+                        os.close(sync_w)
+                        sync_w = -1
+                        child_rc = 73
+                        raise RuntimeError("lease update failed") from exc
+                if received_signal[0] is not None:
+                    os.close(sync_w)
+                    sync_w = -1
+                    child_rc = 128 + received_signal[0]
+                    raise RuntimeError("signal received before child release")
+                os.write(sync_w, b"1")
+            finally:
+                if sync_w >= 0:
+                    try:
+                        os.close(sync_w)
+                    except OSError:
+                        pass
+            # Forward any signal that arrived after releasing the child.
+            if received_signal[0] is not None:
+                try:
+                    os.killpg(child.pid, received_signal[0])
+                except OSError:
+                    pass
+            sig_deadline: float | None = None
+            while True:
+                try:
+                    child_rc = child.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if received_signal[0] is not None:
+                        if sig_deadline is None:
+                            sig_deadline = time.monotonic() + 5.0
+                        elif time.monotonic() >= sig_deadline:
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                            try:
+                                child_rc = child.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                child_rc = 128 + received_signal[0]
+                            break
+    except RuntimeError:
+        pass
+    except FileNotFoundError:
+        print(f"deploy-tree-lock: command not found: {cmd[0]}", file=sys.stderr)
+        child_rc = 127
+    except OSError as exc:
+        print(f"deploy-tree-lock: failed to execute {cmd[0]}: {exc}", file=sys.stderr)
+        child_rc = 126
+    finally:
+        # Ignore termination signals during descendant drain & relock cleanup.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except (ValueError, OSError):
+                pass
+        if child is not None:
+            _drain_process_group(child.pid)
+        try:
+            with _tree_mutex(tree) as sdir:
+                if lease_path is not None:
+                    try:
+                        lease_path.unlink()
+                    except OSError:
+                        pass
+                if _is_git_worktree(tree) and not _other_live_leases(sdir, key, ignore_pid=pid):
+                    _set_tracked_writable(tree, writable=False)
+        except Exception as exc:
+            relock_failed = True
+            print(
+                f"deploy-tree-lock: RELOCK FAILED for {tree}: {exc}",
+                file=sys.stderr,
+            )
+        _restore_signal_handlers()
+
+    if received_signal[0] is not None and not relock_failed:
+        sig = received_signal[0]
+        try:
+            signal.signal(sig, signal.SIG_DFL)
+            os.kill(os.getpid(), sig)
+        except OSError:
+            pass
+    if child_rc < 0:
+        child_rc = 128 + (-child_rc)
+    if relock_failed and child_rc == 0:
+        return 75
+    return child_rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd")
+
+    for name in ("status", "lock", "unlock", "heal"):
+        sp = sub.add_parser(name)
+        if name == "status":
+            sp.add_argument(
+                "--any-locked",
+                action="store_true",
+                help="Exit 0 if any tracked file is locked (including partially locked trees), 3 if all verified unlocked, 2 on inspect error.",
+            )
+        if name == "unlock":
+            sp.add_argument(
+                "--ttl",
+                type=int,
+                default=DEFAULT_MANUAL_UNLOCK_TTL,
+                help=f"Manual unlock lease duration in seconds before heal may relock (default: {DEFAULT_MANUAL_UNLOCK_TTL}; 0 = no lease).",
+            )
+        sp.add_argument("trees", nargs="*", help="Optional checkout paths (defaults to managed deploy trees).")
+
+    rp = sub.add_parser("run")
+    rp.add_argument("tree", help="Deployment checkout path to unlock during command execution.")
+    rp.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (after --).")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cmd = args.cmd or "status"
+    if cmd == "status":
+        return cmd_status(getattr(args, "trees", []), any_locked=getattr(args, "any_locked", False))
+    if cmd == "lock":
+        return cmd_lock(args.trees)
+    if cmd == "unlock":
+        return cmd_unlock(args.trees, ttl=args.ttl)
+    if cmd == "heal":
+        return cmd_heal(args.trees)
+    if cmd == "run":
+        return cmd_run(args.tree, args.command)
+    return 64
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

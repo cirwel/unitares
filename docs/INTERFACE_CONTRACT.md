@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.4.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.12.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -50,11 +50,15 @@ A contract capability is:
    under full advertisement, every transport listing.
 
 The `federation.lifecycle` section also names the product-facing lifecycle
-capabilities and their normalized success/failure envelope. It guarantees the
-small stable seam a separate userland needs: successful lifecycle calls carry
-`success`, `tool`, and `next_action`; optional state, risk, recovery, memory,
-and raw-governance fields may be omitted when they have nothing to say. It does
-not freeze every diagnostic field returned by Core. A checkpoint-only
+capabilities and their success, refusal and failure envelopes. Inspect the
+tool payload (on REST, the inner `result`) for `refused: true` **first**.
+This stops the operation even when `success` is true or absent. Use `status`
+and the supplied recovery guidance. Never mint a replacement automatically.
+
+Successful lifecycle calls carry `success`, `tool`, and `next_action`.
+Optional state, risk, recovery, memory and raw-governance fields may be
+omitted when they have nothing to say. The contract leaves other diagnostic
+fields open to change. A checkpoint-only
 acknowledgement keeps `next_action` as neutral evidence-handling guidance; it
 does not supply a new assessment or operational policy decision. The one
 exception is opt-in and listed under `success_envelope.opt_in_omissions`:
@@ -151,8 +155,9 @@ parameters through `describe_tool(tool_name=..., action=...)`.
 
 Adding a compatible capability increments the contract version. Renaming,
 removing, or changing the meaning of an existing capability requires a new
-major negotiated interface release or an explicit deprecation window. The
-document schema family changes only when the contract document’s shape breaks
+major negotiated interface release or an explicit deprecation window.
+The 3.7.0 entry documents a security exception for diagnostic access.
+The document schema family changes only when the contract document’s shape breaks
 compatibility, as distinguished below. Raw implementation
 names may remain callable for compatibility even when the preferred workflow
 alias is the documented integration name.
@@ -674,7 +679,9 @@ job is set, which is the order the per-family peer table gave. Results:
   for the current closed set of reason codes. `skipped` appears only when a host
   was skipped and is omitted for `privacy="local"`.
 - New refusals: `INFERENCE_CONFIG_INVALID` (the hosts file does not load; the
-  standard lane is unaffected), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
+  standard lane still answers from an endpoint that classifies local, and refuses
+  the Hugging Face route and an external endpoint with
+  `INFERENCE_HOST_UNAVAILABLE`), `CONSULT_NO_ELIGIBLE_HOST` (every host in the
   job was skipped; with `allow_degraded=true` the call answers locally
   instead, contacting no thorough host), `CONSULT_HOST_NOT_IN_JOB` and
   `CONSULT_HOST_DISABLED` for a pinned host. All are recorded.
@@ -1631,3 +1638,202 @@ Routine tool replies carry a short caller_model_observation (caller UUID, model 
 - **Compatibility:** a minor release. The block is an optional diagnostic field outside the lifecycle guarantees and nothing is renamed. A client that reads one of the dropped entries takes it from one of the calls above.
 - **Schema digests:** none move; no tool, argument or input schema changes.
 - **Client action:** none unless a client reads a dropped entry from a routine reply.
+
+## 3.5.0 (2026-12-23)
+
+A consult or council that was answered carries guidance.coverage saying its hosts were supplied only the brief; the council's standing note no longer says members answered when none did.
+
+- **Description:** the full description of `consult` says what its host is sent ("sent only the brief, not your files, repository, local paths or running system") rather than that it "cannot" open files or run commands, which the server does not observe. The short first line already says the same and is unchanged.
+- **Output:** `guidance.coverage` is added to a single consultation that was answered (completed or degraded) and to a council in which at least one member answered. It says each host was supplied only the brief and that what it says about code or live state the brief did not show should be checked before it is relied on. It states what was supplied because the server does not observe what a host did. A refusal, a failure and a council nobody answered do not carry it.
+- **Output:** `guidance.council` is reworded to the present tense ("Each member answers on its own...") because it is also returned when no member answered.
+- **Unchanged:** the schema names, `council_id`, the error codes, member entries (they never carried `guidance`) and everything recorded.
+- **Compatibility:** a minor release. One optional key is added inside `guidance` and one guidance string changes.
+- **Schema digests:** none move; no tool, argument or input schema changes.
+- **Client action:** none.
+
+## 3.6.0 (2026-12-24)
+
+consult's text calls the hosts it asks models, not council members; wire names are unchanged
+
+- **Why:** "council" also names a set of reviewers that examine the work itself. A consult of several models is given only pasted text, and its reply used the same word.
+- **Output:** a multi-model consult's `message` reads "Consult: N of M models answered. Those that answered were given only the brief, not the code or the running system." The second sentence is left out when none answered. `guidance.council` says "Each model answers on its own" and adds that this is a consult, not a council of reviewers that examine the work. The messages and recovery text of `INVALID_CONSULT_COUNCIL`, `CONSULT_COUNCIL_FAILED` and the other `host_ids` refusals say hosts or models.
+- **Descriptions:** `consult` and its `host_ids` argument no longer say "council", and the full description says once, not twice, that hosts get only the brief. `request_review` says it is not a PR diff review, in the line `tools/list` serves and in the full description.
+- **Unchanged:** the wire names `unitares.consultation_council.v1`, `council_id`, `guidance.council`, `members`, the error codes and the `reason` values. They are legacy names for a consult of several models; no alias is added.
+- **Compatibility:** a minor release. Only human-readable strings change; a client that matches on them should use the error code, `status` or `answered` instead.
+- **Schema digests:** `consult`'s `input_schema_sha256` and `surface_sha256` move, because the `host_ids` description is part of the input schema. No argument, type or constraint changes.
+- **Client action:** none.
+
+## 3.7.0 (2026-12-26)
+
+This minor release makes an explicit security exception to the usual
+deprecation rule. Like the REST credential tightening shipped with 2.5.0,
+it narrows what an unproven caller receives. Health and process details,
+fleet scans and connection identity require proof. Keeping major 3 lets
+existing `unitares-resident` clients negotiate the contract. Tool names and
+the document schema `unitares.interface-contract.v1` stay the same.
+
+- **Compatibility:** Without diagnostic access, an unbound client loses
+  `checks`, `operator_summary`, `redis_present`, `identity_continuity_mode`,
+  `status_breakdown` and cache timing details from `health_check`.
+  `admin(action='server_info')` and its alias `get_server_info` omit the
+  build date, detailed tool counts, PIDs, uptime, process list, process
+  limit and PID file details. `detect_stuck_agents({})` returns
+  `DIAGNOSTICS_RESTRICTED` before scanning the fleet.
+  `admin(action='connections')` remains available before onboarding. It
+  reports the caller's identity only with a proven binding and never
+  returns session keys. Shared client or connection headers alone cannot
+  establish a binding.
+  Where identity is required, unbound `request_review` calls over REST,
+  `use_tool` or stdio return `identity_required` before selector validation.
+  When validation runs, unsupported actions (including explicit null),
+  a conflicting `op` or a typed MCP call with `kwargs` return
+  `USE_DIALECTIC`. No review opens on either refusal.
+- **Client action:** Pass the `client_session_id` from `start_session` on
+  diagnostic reads that need details or a fleet sweep. Pass `request_review`
+  parameters directly and use `action='request'`, `'list'` or `'get'`.
+
+The handshake records the existing identity refusal shape in
+`federation.lifecycle.refusal_envelope`. Check `refused: true`, `status` and
+`tool` on the tool result before checking `success`. A refusal can omit
+`success` or carry `success: true`, including a harness onboarding decline
+wrapped by the server. Neither form calls for a fresh mint.
+On successful calls, a `continuity_token_invalid` warning now includes
+`bound` and reports `resolved_via: "unbound"` if no identity resolved.
+
+The public `health_check` reply contains cached status, version,
+timestamp and `_cache.stale` when available. `admin(action='server_info')`
+and its compatibility alias return version, transport, tool count and health.
+These limits also apply to BEAM shortcuts.
+
+A resolved identity from caller proof, a validated REST bearer or dashboard
+session, or a valid operator token grants diagnostic access after transport
+admission. On REST, an explicit agent UUID can be corroborated by a matching
+continuity token or client session, including inside `use_tool`. Neither
+proof can corroborate a different UUID. REST resolves proof before unpacking
+`kwargs`. On MCP, `use_tool` resolves proof inside the target's `kwargs`.
+Direct typed diagnostic calls drop `kwargs` and report it in `unknown_parameters`.
+A shared `Mcp-Session-Id`, an inferred session or local network admission
+alone grants no access.
+In the dashboard's Agents pane, sign in or add an operator token in Security
+to see stuck reasons, even on loopback. Refresh the pane after adding a token.
+Direct REST `health_check` calls with access run live checks. MCP reads the
+cached snapshot. Stuck-agent recovery still requires `X-Unitares-Operator`.
+
+Refresh the surface digest and the input digests for `health_check` (the
+`lite` field description changed) and `detect_stuck_agents` (now advertises
+`critical_margin_timeout_minutes`, `tight_margin_timeout_minutes` and
+`min_updates`). The tight timeout has a 60-minute floor. The legacy
+`timeout_minutes` and `auto_resolve` inputs remain ignored.
+
+Only explicit, unfiltered `describe_tool(lite=true)` requests can use the
+short BEAM probe. Default, full and action-specific descriptions use Python.
+The proxy replaces the probe's masked server time with the UTC response time.
+
+`request_review` still advertises opening a review and defaults to
+`action='request'`. Explicit `list` and `get` actions keep their filters and
+return the session result directly. Only `request` defaults `use_brief_as_thesis`
+to true. Reads omit that default from `normalized_parameters`.
+Leave `check_timeout` off for a read-only `get`. A bound caller who enables it
+can change session state. If supplied, the router synonym `op` must match
+`action` (default `request`). Schema-driven clients can call
+`use_tool(tool_name='dialectic', arguments={'action':'list'})` or pass
+`{'action':'get','session_id':'…'}` to the same tool.
+
+## 3.8.0 (2026-12-26)
+
+process_agent_update and sync_state take receipt_only, which reports an existing check-in and accepts nothing
+
+- **Why:** a caller that lost the reply to a check-in could only send it again. A pause, lifecycle or cooldown check can refuse that retry although the check-in was accepted, so the caller could not learn that it was.
+- **Input:** `receipt_only` (boolean, default `false`). Send it with the original `idempotency_key` and content. The REST endpoint does no schema conversion, so there a value such as the string `"true"` is refused with `INVALID_PARAM` instead of being recorded as a check-in.
+- **Output:** `receipt_only: true`, `success`, `checkpoint`, `assessment_repeated: false` and a `next_action` for that answer. `checkpoint.assessment.status` is the recorded status: `completed`, `failed`, `started`, `not_claimed`, or `not_requested` on a server with no assessor. There is no verdict, metric or prediction. `sync_state` returns the same reply with its own `tool` name, whatever the `response_mode`.
+- **Codes:** `CHECKPOINT_NOT_FOUND`, `CHECKPOINT_KEY_CONFLICT` (the key is bound to other content), `CHECKPOINT_LOOKUP_KEY_REQUIRED`, and `CHECKPOINT_LOOKUP_UNAVAILABLE` (the ledger could not be read, so nothing is known).
+- **Limits:** the caller's identity and proof are checked as for a check-in, and only its own checkpoints are reported. "Not found" says what is committed now: a check-in still being handled can be accepted afterwards. A lookup does not renew the agent's presence.
+- **Compatibility:** a minor release; the argument is optional and calls without it are unchanged. A server before 3.8.0 may ignore the argument and record a check-in, so read the contract version or the tool's schema first.
+- **Schema digests:** `input_schema_sha256` moves for `process_agent_update` and `sync_state`, and with them `surface_sha256`, because of the new property.
+- **Client action:** none.
+
+## 3.9.0 (2026-12-26)
+
+Adds `file_claim`, a router with the actions `check` (the default), `claim` and
+`release`. An agent uses it to say which files it is working on, and to see what
+others have claimed. A claim informs other agents and blocks no edit.
+
+- `claim` and `release` need an identity the caller proves on the call. `check`
+  answers an unproven caller only about paths it names, with whether each is
+  claimed and until when.
+- A conflict is a successful reply with `claimed: false` and `conflicts`. Check
+  `claimed` before relying on a claim.
+- A server whose database lacks migration 088 answers with
+  `FILE_CLAIMS_UNAVAILABLE`.
+
+The tool is in the default progressive `tools/list` and in the session-start
+orientation map. The surface digest moves because a tool was added; no existing
+tool's input schema or reply changes, and 3.x clients need no action.
+
+## 3.10.0 (2026-12-27)
+
+consult can let a host read a project.
+
+- **Input:** `consult` gains optional `project_dir`, the absolute path of a
+  project the operator lists under `projects:` in the inference hosts file, or
+  of a git working copy of one. The claude and codex hosts can then read its
+  files, read-only, apart from `.git`, `.env` files and `.unitares`. It needs
+  thorough effort, `privacy='cloud_allowed'`, `allow_degraded=false` and a
+  caller on the server's machine.
+- **Refusals:** `CONSULT_PROJECT_REFUSED` when the caller or directory is not
+  allowed, `CONSULT_POLICY_UNSATISFIED` when the options or host conflict. No
+  host is contacted.
+- **Output:** `request.project` names the project and `guidance.coverage` says
+  what the host could read. Audit records carry `request.access`, `brief` or
+  `project`. An attempt that failed carries a closed `reason`.
+- **Descriptions:** `consult`'s description and the session-start tool list mention
+  `project_dir`.
+- **Compatibility:** additive, and off until the operator lists a project. A
+  call without `project_dir` is unchanged apart from `reason`.
+
+## 3.11.0 (2026-12-28)
+
+Minor release adding `hermes:host-adapter` (Hermes Agent, `zhipu` family / Nous Portal `z-ai/glm-5.3`) to `consult`, `delegate_inference`, and `list_inference_hosts`.
+
+- **Affected:**
+  - `list_inference_hosts` adds `hermes:host-adapter` (`provider_kind: "hermes_host_adapter"`, `family: "zhipu"` by default or derived from `UNITARES_HERMES_MODEL` unless declared in the hosts file, `extension: "agent_orchestrator"`), and `provider_kind`'s parameter description lists `hermes_host_adapter`.
+  - `consult` accepts `host_id="hermes:host-adapter"` (auto-inferring `effort="thorough"`) and includes it in valid `host_ids` alongside `claude:host-adapter`, `codex:host-adapter`, and `antigravity:host-adapter`; `host_ids`'s full description names `hermes:host-adapter`. Like Antigravity, Hermes answers from the brief and does not read a `project_dir`.
+  - `inference_config` adds `JOB_NAME_HOST_CAP["consult.thorough"] = 4` so `consult.thorough` can list all four built-in thorough hosts, while `JOB_HOST_CAP["first_answer"]` (and `dialectic_reviewer`) remains `3`.
+- **Compatibility:** additive. On servers with a `consult.thorough` job in the inference hosts file, existing callers are unchanged unless the operator adds `hermes:host-adapter` to `consult.thorough.prefer`. Without a `consult.thorough` job, an installed and available `hermes` CLI joins the eligible thorough peers (when adapters are enabled via `UNITARES_HOST_ADAPTER_ENABLED=1` or, in direct mode, `other_models` in `settings.toml`), so `consult(effort="thorough")` without an explicit `host_id` may return `CONSULT_HOST_SELECTION_REQUIRED` when multiple peers are eligible.
+- **Schema digests:** `list_inference_hosts`'s `input_schema_sha256` and the overall `surface_sha256` move because `provider_kind`'s description changed. `consult`'s progressive brief schema is unchanged (39,168 / 39,200 B).
+- **Client action:** none required. Callers wishing to consult GLM-5.3 via Hermes Agent can pass `host_id="hermes:host-adapter"` (or include it in `host_ids`) with `privacy="cloud_allowed"`.
+
+## 3.12.0 (2026-12-28)
+
+knowledge(action='audit') takes optional exclude_types and exclude_tags, applied before top_stale is cut to top_n, and its reply adds top_stale_matching_total, top_stale_truncated and top_stale_exclusions; bucket counts are unchanged.
+
+- **Input:** `knowledge(action="audit")` gains optional `exclude_types` (exact
+  type names) and `exclude_tags` (whole tags; `*` matches any run of characters
+  within one tag and is the only wildcard). Each takes at most 50 values of at
+  most 128 characters. Types and tags combine by OR. They are applied to the
+  sorted stale and candidate entries before the cut to `top_n`.
+- **Output:** the audit reply always carries `top_stale_matching_total` (how
+  many entries the list was cut from, after exclusions), `top_stale_truncated`
+  (whether the cut to `top_n` or to the serializer's 100 entries left any out)
+  and `top_stale_exclusions` with `excluded_count`, `applied_types` and
+  `applied_tags`. `buckets` and `total_audited` are unchanged and still count
+  every entry scored, so `top_stale_matching_total + excluded_count` equals
+  `buckets.stale + buckets.candidate_for_archive`. `applied_types` and
+  `applied_tags` echo the filters as read; they do not say what matched.
+- **Refusals:** a list that is not a list of strings, or has more than 50
+  values, fails parameter validation. An empty value, a value over 128
+  characters, a `*` in `exclude_types`, or a tag pattern with no literal
+  character is refused with `Invalid audit exclusion`. Nothing is dropped
+  silently.
+- **Descriptions:** `knowledge` describes both parameters. They are left out of
+  the `search_shared_memory` alias schema, so the default tool listing is the
+  same size.
+- **Compatibility:** additive. A call without the parameters returns the same
+  `top_stale`, `buckets` and `total_audited` as before, plus the three new
+  fields. A server from before 3.12.0 ignores the parameters and returns no
+  `top_stale_exclusions`; a caller that relies on the exclusions checks for
+  that field.
+- **Schema digests:** `knowledge`'s `input_schema_sha256` and the overall
+  `surface_sha256` move. No other capability's digest moves.
+- **Client action:** none required. A client that pins digests refreshes the
+  two above.

@@ -670,6 +670,30 @@ class TestPrepareUnlockedInputsContract:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("text, origin, automatic, question_only", [
+        ("Turn summary: ready?", "substrate_interpretation", True, True),
+        ("Turn summary: ready.", "substrate_interpretation", True, False),
+        ("Turn summary: sync_state?", "substrate_interpretation", True, False),
+        ("2 tool calls completed: ready?", "agent_report", True, True),
+        ("Ready?", "agent_report", False, True),
+    ])
+    async def test_structure_flags_follow_prior_input(self, text, origin, automatic, question_only):
+        from src.dual_log.continuity import ContinuityLayer
+        from src.mcp_handlers.updates.phases import prepare_unlocked_inputs
+
+        monitor = self._make_mock_monitor()
+        monitor._last_continuity_metrics = ContinuityLayer("test-agent").process_update(
+            text, self_complexity=0.5, epistemic_class=origin,
+        )
+        ctx = self._make_ctx(monitor)
+        ctx.epistemic_class = "agent_report"
+        with patch("src.db.get_db", return_value=None):
+            await prepare_unlocked_inputs(ctx)
+        flags = ctx.agent_state["_eisv_derivation"]["substrate_canaries"]
+        assert flags["continuity_automatic_or_rollup"] is automatic
+        assert flags["continuity_question_only"] is question_only
+
+    @pytest.mark.asyncio
     async def test_populates_agent_state_inputs(self):
         from src.mcp_handlers.updates.phases import prepare_unlocked_inputs
         ctx = self._make_ctx()
@@ -1459,6 +1483,8 @@ class TestNeutralizeSensorSelfLoops:
 
         derivation = ctx.agent_state["_eisv_derivation"]
         assert derivation["substrate_canaries"]["template_divergence_excluded"] is True
+        assert "continuity_automatic_or_rollup" not in derivation["substrate_canaries"]
+        assert "continuity_question_only" not in derivation["substrate_canaries"]
         assert derivation["inputs"]["features"]["complexity_divergence"] is None
         assert derivation["inputs"]["features"]["continuity_I_input"] is None
         assert derivation["inputs"]["features"]["continuity_S_input"] is None

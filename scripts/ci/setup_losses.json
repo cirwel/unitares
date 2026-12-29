@@ -1,0 +1,19 @@
+{
+  "full": {},
+  "no-redis": {},
+  "no-lease-plane": {},
+  "no-age": {},
+  "minimal-core": {
+    "a check-in gets scores": "Scoring is turned off on purpose. Check-ins are still recorded.",
+    "calibration and the other score tools answer": "They read scores, so they answer ASSESSOR_DISABLED. The background tasks that read scores, stuck-agent recovery among them, do not start either."
+  },
+  "minimal-floor": {
+    "a check-in gets scores": "Scoring is turned off on purpose. Check-ins are still recorded.",
+    "calibration and the other score tools answer": "They read scores, so they answer ASSESSOR_DISABLED. The background tasks that read scores, stuck-agent recovery among them, do not start either."
+  },
+  "uvx": {},
+  "uvx-no-scores": {
+    "a check-in gets scores": "Scoring is turned off on purpose. Check-ins are still recorded.",
+    "calibration and the other score tools answer": "They read scores, so they answer ASSESSOR_DISABLED. The background tasks that read scores, stuck-agent recovery among them, do not start either."
+  }
+}

@@ -38,7 +38,8 @@ def placeholder_document():
     return gen.build_profiles(
         repo_root="/srv/unitares", python="/usr/bin/python3", user="operator",
         claude_cli="/usr/local/bin/claude", codex_cli="/usr/local/bin/codex",
-        antigravity_cli="/usr/local/bin/agy", council_roots=["/srv/repos"],
+        antigravity_cli="/usr/local/bin/agy", hermes_cli="/usr/local/bin/hermes",
+        council_roots=["/srv/repos"],
         reviewer={"fixed": fixed, "secrets": secrets, "clis": clis,
                   "max_runtime_ms": rc.reviewer_max_runtime_ms(settings)},
         build={"roots": ["/srv/builds"], "brief": "/srv/build-brief.md",
@@ -48,6 +49,35 @@ def placeholder_document():
 
 def test_fixture_is_the_generator_output_for_placeholder_paths():
     assert FIXTURE.read_text(encoding="utf-8") == gen.render(placeholder_document())
+
+
+def test_write_capable_is_an_attribute_of_the_lanes_that_change_files():
+    profiles = placeholder_document()["profiles"]
+    marked = sorted(name for name, profile in profiles.items() if "write_capable" in profile)
+    assert marked == ["adopt.codex", "build.claude"]
+    for name in marked:
+        assert profiles[name]["write_capable"] is True
+    # Decided where each profile is defined, so it follows the profile and
+    # not the name it is registered under.
+    assert gen.build_profile(repo_root="/r", python="/p", cli="/a", user="u", roots=["/b"],
+                             brief="/x", read_roots=[], mcp_config=None)["write_capable"] is True
+    assert gen.adopt_profile(repo_root="/r", python="/p", cli="/c", user="u", backend="codex",
+                             state_dir="/s")["write_capable"] is True
+    for read_only in (gen.claude_profile(repo_root="/r", python="/p", cli="/a", user="u"),
+                      gen.council_profile(repo_root="/r", python="/p", cli="/a", user="u",
+                                          lane="claude", roots=["/b"])):
+        assert "write_capable" not in read_only
+
+
+def test_a_generated_file_without_a_write_lane_carries_no_write_capable_field(tmp_path):
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\n")
+    cli.chmod(0o700)
+    (tmp_path / "server.env").write_text(f"UNITARES_CLAUDE_CLI={cli}\n")
+    out = tmp_path / "state" / "profiles.json"
+    assert gen.main(["--out", str(out), "--repo-root", str(REPO_ROOT), "--python", sys.executable,
+                     "--env-file", str(tmp_path / "server.env")]) == 0
+    assert "write_capable" not in out.read_text()
 
 
 def test_model_pattern_matches_the_client():
@@ -65,7 +95,8 @@ def test_no_cli_means_no_profile():
 
 def test_every_client_the_profiles_name_exists_in_this_checkout():
     document = gen.build_profiles(repo_root=str(REPO_ROOT), python=sys.executable, user="u",
-                                  claude_cli="/a", codex_cli="/b", antigravity_cli="/c")
+                                  claude_cli="/a", codex_cli="/b", antigravity_cli="/c",
+                                  hermes_cli="/d")
     for profile in document["profiles"].values():
         assert profile["args"][0] == "-I"
         assert Path(profile["args"][1]).is_file()
@@ -102,7 +133,7 @@ def test_app_server_switch_reads_like_the_host_adapter(value, expected):
 
 def test_no_host_profile_binds_a_secret_or_inherits_an_api_key():
     document = gen.build_profiles(repo_root="/r", python="/p", user="u", claude_cli="/a",
-                                  codex_cli="/b", antigravity_cli="/c")
+                                  codex_cli="/b", antigravity_cli="/c", hermes_cli="/d")
     assert all(name.startswith(("host.", "council.")) for name in document["profiles"])
     for profile in document["profiles"].values():
         assert "secrets" not in profile["env"]
@@ -750,3 +781,35 @@ def test_an_unusable_adopt_state_dir_is_an_error(tmp_path):
     with pytest.raises(SystemExit, match="home directory"):
         gen.main([*args, "--adopt-state-dir", os.path.expanduser("~")])
     assert not out.exists()
+
+
+def test_hermes_home_from_env_file_is_fixed_and_replays_without_ambient_env(tmp_path, monkeypatch, capsys):
+    custom_home = tmp_path / "custom-hermes"
+    bin_dir = custom_home / "hermes-agent" / ".hermes" / "bin"
+    bin_dir.mkdir(parents=True)
+    cli = bin_dir / "hermes"
+    cli.write_text("#!/bin/sh\n")
+    cli.chmod(0o700)
+
+    env_file = tmp_path / "server.env"
+    env_file.write_text(f"HERMES_HOME={custom_home}\n")
+    out = tmp_path / "out" / "profiles.json"
+
+    # Ambient HERMES_HOME must not affect generation or replay.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "ignored-ambient"))
+    assert gen.main([
+        "--out", str(out),
+        "--repo-root", str(REPO_ROOT),
+        "--python", sys.executable,
+        "--env-file", str(env_file),
+    ]) == 0
+    profile = json.loads(out.read_text())["profiles"]["host.hermes"]
+    assert profile["env"]["set"]["HA_CLI"] == os.path.abspath(cli)
+    assert profile["env"]["set"]["HERMES_HOME"] == os.path.abspath(custom_home)
+    assert "HERMES_HOME" not in profile["env"]["inherit"]
+
+    inputs_path = Path(f"{out}{gen.INPUTS_SUFFIX}")
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    capsys.readouterr()
+    assert gen.main(["--replay", str(inputs_path), "--check"]) == 0
+    assert "current" in capsys.readouterr().out

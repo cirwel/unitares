@@ -5,8 +5,8 @@ Provides DiscoveryNode/ResponseTo data types used by all backends,
 and get_knowledge_graph() factory for backend selection.
 
 Backends:
-- PostgreSQL FTS - canonical/default, configured via UNITARES_KNOWLEDGE_BACKEND=postgres
-- AGE (PostgreSQL + Apache AGE) - optional graph backend, configured via UNITARES_KNOWLEDGE_BACKEND=age
+- PostgreSQL - sole canonical backend, configured via UNITARES_KNOWLEDGE_BACKEND=postgres (or auto)
+- age - deprecated 1-release alias routed to PostgreSQL (Apache AGE is no longer required)
 """
 
 from dataclasses import dataclass, field
@@ -137,6 +137,40 @@ VALID_DISCOVERY_STATUSES = frozenset({
 
 VALID_SEVERITIES = frozenset({"low", "medium", "high", "critical"})
 
+# Status multipliers for search ranking - resolved/archived/cold entries rank lower.
+# cold is long-term storage (queryable only with include_cold) and ranks below
+# archived so that, when explicitly surfaced, it never outranks live tiers.
+STATUS_MULTIPLIERS: Dict[str, float] = {
+    "open": 1.0,
+    "resolved": 0.6,
+    "archived": 0.3,
+    "cold": 0.2,
+    "disputed": 0.5,
+}
+
+
+def build_discovery_metadata(discovery: "DiscoveryNode") -> Optional[Dict[str, Any]]:
+    """Build canonical metadata payload for size-bound validation and legacy mirrors."""
+    metadata: Dict[str, Any] = {}
+
+    if discovery.related_to:
+        metadata["related_to"] = discovery.related_to
+    if discovery.references_files:
+        metadata["references_files"] = discovery.references_files
+    if discovery.confidence is not None:
+        metadata["confidence"] = discovery.confidence
+    if discovery.provenance:
+        metadata["provenance"] = discovery.provenance
+    if discovery.provenance_chain:
+        metadata["provenance_chain"] = discovery.provenance_chain
+    if discovery.response_to:
+        metadata["response_to"] = {
+            "discovery_id": discovery.response_to.discovery_id,
+            "response_type": discovery.response_to.response_type,
+        }
+
+    return metadata or None
+
 # Statuses that reopen a discovery. A closure class names the standard a
 # closure rests on, so a row that is open again cannot keep one: migration 064
 # (and 071, which kept that half) refuses a class on these two statuses. Every
@@ -223,6 +257,8 @@ class DiscoveryNode:
     references_files: List[str] = field(default_factory=list)
     resolved_at: Optional[str] = None
     updated_at: Optional[str] = None
+    archived_at: Optional[str] = None
+    archive_reason: Optional[str] = None
     confidence: Optional[float] = None
     # ENHANCED PROVENANCE: Agent state at time of creation (2025-12-15)
     provenance: Optional[Dict[str, Any]] = None
@@ -265,6 +301,12 @@ class DiscoveryNode:
 
         if self.confidence is not None:
             result["confidence"] = self.confidence
+
+        if self.archived_at is not None:
+            result["archived_at"] = self.archived_at
+
+        if self.archive_reason is not None:
+            result["archive_reason"] = self.archive_reason
 
         if self.superseded_by is not None:
             result["superseded_by"] = self.superseded_by
@@ -334,6 +376,8 @@ class DiscoveryNode:
             references_files=data.get("references_files", []),
             resolved_at=data.get("resolved_at"),
             updated_at=data.get("updated_at"),
+            archived_at=data.get("archived_at"),
+            archive_reason=data.get("archive_reason"),
             confidence=data.get("confidence"),
             provenance=data.get("provenance"),
             provenance_chain=data.get("provenance_chain"),
@@ -346,6 +390,18 @@ class DiscoveryNode:
 # Global graph instance (initialized on first use)
 _graph_instance: Optional[Any] = None
 _graph_lock: Optional[asyncio.Lock] = None  # Created lazily to avoid binding to wrong event loop
+_age_deprecation_warned: bool = False
+
+
+def _warn_age_deprecated() -> None:
+    """Log a one-time deprecation warning when UNITARES_KNOWLEDGE_BACKEND=age is set."""
+    global _age_deprecation_warned
+    if not _age_deprecation_warned:
+        _age_deprecation_warned = True
+        logger.warning(
+            "UNITARES_KNOWLEDGE_BACKEND=age is deprecated and aliased to 'postgres'; "
+            "Apache AGE is no longer required"
+        )
 
 
 async def get_knowledge_graph() -> Any:
@@ -354,11 +410,11 @@ async def get_knowledge_graph() -> Any:
 
     Backend selection (priority order):
     1. UNITARES_KNOWLEDGE_BACKEND env var (explicit override)
-       - age     -> AGE (PostgreSQL + Apache AGE) backend
-       - postgres -> PostgreSQL FTS backend
-       - auto    -> see below
+       - postgres -> unified PostgreSQL backend (canonical)
+       - auto     -> resolves to PostgreSQL backend
+       - age      -> deprecated 1-release alias for 'postgres'
     2. DB_BACKEND env var (implicit selection when UNITARES_KNOWLEDGE_BACKEND=auto)
-       - postgres -> PostgreSQL FTS backend
+       - postgres -> unified PostgreSQL backend
 
     If PostgreSQL is unavailable, the server fails honestly rather than
     silently degrading to an in-memory store.
@@ -376,30 +432,32 @@ async def get_knowledge_graph() -> Any:
         backend = os.getenv("UNITARES_KNOWLEDGE_BACKEND", "auto").strip().lower()
         db_backend = os.getenv("DB_BACKEND", "postgres").strip().lower()
 
+        # Graceful 1-release deprecation alias for UNITARES_KNOWLEDGE_BACKEND=age
+        if backend == "age":
+            _warn_age_deprecated()
+            backend = "postgres"
+
         # If auto and main database is PostgreSQL, use PostgreSQL for knowledge graph too
         if backend == "auto" and db_backend == "postgres":
             backend = "postgres"
             logger.info("Auto-selecting PostgreSQL knowledge backend (DB_BACKEND=postgres)")
 
-        # AGE backend (PostgreSQL + Apache AGE)
-        if backend == "age":
-            from src.storage.knowledge_graph import KnowledgeGraphAGE
-            _graph_instance = KnowledgeGraphAGE()
-            await _graph_instance.load()
-            logger.info("Using AGE (PostgreSQL + Apache AGE) knowledge graph backend")
-            return _graph_instance
-
-        # PostgreSQL FTS backend (unified with main database)
+        # Unified PostgreSQL knowledge graph backend
         if backend in ("postgres", "auto"):
-            from src.storage.knowledge_graph import KnowledgeGraphPostgres
-            _graph_instance = KnowledgeGraphPostgres()
+            from src.local_embedding_model import local_runtime_active
+            if local_runtime_active():
+                from src.storage.knowledge_graph_local_search import KnowledgeGraphLocalSearch
+                _graph_instance = KnowledgeGraphLocalSearch()
+            else:
+                from src.storage.knowledge_graph import KnowledgeGraphPostgres
+                _graph_instance = KnowledgeGraphPostgres()
             await _graph_instance.load()
-            logger.info("Using PostgreSQL FTS knowledge graph backend")
+            logger.info("Using PostgreSQL knowledge graph backend")
             return _graph_instance
 
         raise RuntimeError(
             f"Unknown knowledge backend '{backend}'. "
-            f"Set UNITARES_KNOWLEDGE_BACKEND to 'age' or 'postgres'."
+            "Set UNITARES_KNOWLEDGE_BACKEND to 'postgres' (or 'auto')."
         )
 
 
@@ -452,11 +510,12 @@ def selected_backend_name() -> str:
     """
     backend = os.getenv("UNITARES_KNOWLEDGE_BACKEND", "auto").strip().lower()
     db_backend = os.getenv("DB_BACKEND", "postgres").strip().lower()
+    if backend == "age":
+        _warn_age_deprecated()
+        return "postgres"
     if backend == "auto" and db_backend == "postgres":
         return "postgres"
-    if backend in ("age", "postgres"):
-        return backend
-    if backend == "auto":
+    if backend in ("postgres", "auto"):
         return "postgres"
     return backend
 
@@ -469,10 +528,19 @@ def backend_supports_semantic_search() -> bool:
     loadable) from semantic-search reachability (the active backend can use it).
     """
     name = selected_backend_name()
-    if name == "age":
+    if name == "postgres":
+        from src.local_embedding_model import (
+            RUNTIME_ENV,
+            local_runtime_selected,
+            on_private_database,
+        )
+        if on_private_database():
+            return local_runtime_selected()
+        if os.getenv(RUNTIME_ENV, "").strip().lower() == "none":
+            return False
         try:
-            from src.storage.knowledge_graph import KnowledgeGraphAGE
-            return hasattr(KnowledgeGraphAGE, "semantic_search")
+            from src.storage.knowledge_graph import KnowledgeGraphPostgres
+            return hasattr(KnowledgeGraphPostgres, "semantic_search")
         except Exception:
             return False
     return False

@@ -37,7 +37,8 @@ name they were never given a schema for.
 | Ask another model for advice | `consult` | see [Model calls](#model-calls) |
 | Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (`get`, `list`, `thesis`, `antithesis`, `synthesis`, `reassign`); operators use `reconcile_effect` only when a terminal decision's runtime effect needs inspection or repair |
 | Lift a pause on yourself | `self_recovery` (`check`, then `quick` or `review`) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
-| Coordinate with live agents | `cirs_protocol` *(hidden)* | in-memory, process-local buffers; anything durable goes to `store_finding`. No lease or surface-claim tool is in the catalog |
+| Say which files you are working on, or see who else is | `file_claim` (`check`, `claim`, `release`) | Informs other agents; blocks no edit. The plugin's per-edit leases are separate and automatic |
+| Coordinate with live agents | `cirs_protocol` *(hidden)* | in-memory, process-local buffers; anything durable goes to `store_finding`. For files, use `file_claim` |
 | Look at other agents or the fleet | `observe` *(hidden)* | `agent(action="list" \| "get")`, `dashboard`, `detect_stuck_agents`, `export` *(all hidden)* |
 | Operate the server | `health_check` *(hidden)* | `admin`, `get_workspace_health`, `config`, `set_thresholds`, `archive_orphan_agents`, `archive_old_test_agents` *(all hidden; several need operator authority)* |
 
@@ -58,8 +59,8 @@ record**. Privacy narrows the first.
 |---|---|---|
 | Advice from whatever is configured, local only | `consult` (defaults: `effort="standard"`, `privacy="local"`) | `purpose` is `answer`, `critique`, `summarize` or `generate`. Writes an audit row with keyed hashes, not text (`_record_consultation`, `src/mcp_handlers/support/consultation.py`) |
 | Advice from a strong model of another family | `consult(effort="thorough", privacy="cloud_allowed")` | Needs the operator's agent-orchestrator extension (off by default). The server picks the host from the `consult.thorough` job (the operator's inference hosts file; without an order, only one eligible available host can be selected): it skips the caller's own family, inferred from transport signals, and takes the first available host, reporting the rest in `skipped` with a reason code (`_thorough_plan`, `_caller_family`). Set `host_id` to select a specific existing host instead |
-| Advice from 2 or 3 model families at once (a council) | `consult(host_ids=[...], privacy="cloud_allowed")` | Name 2 or 3 distinct CLI hosts. Each runs as a pinned consult in parallel, with its own audit record linked by `council_id`, and answers separately under `members`. Nothing combines or ranks the answers. One member failing leaves the others (`status: "partial"`) (`_handle_council`) |
-| A specific subscription CLI: Claude, Codex or Antigravity | `consult(host_id=..., privacy="cloud_allowed")` | Pin `claude:host-adapter`, `codex:host-adapter` or `antigravity:host-adapter`; `allow_degraded` must stay false. No alternate host is tried. `delegate_inference` remains available for raw model/timeout controls |
+| Advice from 2 or 3 model families at once | `consult(host_ids=[...], privacy="cloud_allowed")` | Name 2 or 3 distinct CLI hosts. Each runs as a pinned consult in parallel, with its own audit record linked by `council_id`, and answers separately under `members`. Nothing combines or ranks the answers. One member failing leaves the others (`status: "partial"`) (`_handle_council`) |
+| A specific subscription CLI: Claude, Codex, Antigravity or Hermes | `consult(host_id=..., privacy="cloud_allowed")` | Pin `claude:host-adapter`, `codex:host-adapter`, `antigravity:host-adapter` or `hermes:host-adapter`; `allow_degraded` must stay false. No alternate host is tried. `delegate_inference` remains available for raw model/timeout controls |
 | Advice from a specific HTTP host | `consult(host_id=...)` | Pin `ollama:local` or `hf:router`; HF requires `privacy="cloud_allowed"`. No fallback; consult takes no raw model/token/temperature controls, by design; the deprecated `call_model` keeps them until its removal (no earlier than 2026-12-02) |
 | A raw completion on a local or Hugging Face host | `consult(effort='standard')`; `call_model` *(hidden, deprecated 2026-10-16, removal no earlier than 2026-12-02)* only for model, temperature or max_tokens control | `provider` `auto`/`ollama`/`hf`, or `host_id` from `list_inference_hosts`; only hosts whose `accepts_host_id_from` includes `call_model` (local Ollama, HF router) are accepted |
 | Which configured hosts can serve | `list_inference_hosts`, `describe_inference_host` *(hidden)* | default list includes configured hosts, including temporary outages; inspect `available` and `cooldown`. Use `include_unconfigured=true` for the full inventory. Readable before `start_session`; inference calls need identity |
@@ -84,7 +85,7 @@ record**. Privacy narrows the first.
   hosts select thorough. With no host, omitted effort stays standard. An
   explicit effort must match the host; privacy is always a separate constraint.
 - **`effort="thorough"` routes to the operator-authorized subscription-CLI
-  lane** (Claude, Codex, Antigravity); it names a lane, not a measured
+  lane** (Claude, Codex, Antigravity, Hermes); it names a lane, not a measured
   capability tier.
 - **Strong-host preference belongs to the deployment.** Set
   `jobs.consult.thorough.prefer` in `UNITARES_INFERENCE_HOSTS_FILE` for an
@@ -113,6 +114,12 @@ record**. Privacy narrows the first.
   excerpt is not advice and is omitted from the durable consultation audit.
   Malformed output remains a failure; an exit code of zero alone does not
   establish a complete answer or trigger peer failover.
+- **The hosts file can stop the two HTTP hosts.** With `enabled: false` on
+  `hf:router` or `ollama:local`, `consult` and `call_model` do not use it, by any
+  route, and discovery shows it unavailable. If the file does not load,
+  `hf:router` and a configured endpoint that classifies external are refused,
+  because the server cannot tell whether they were switched off. The local reviewer and other internal local callers do not read this
+  switch; unset `UNITARES_MODEL_ID` to stop those.
 - **HF availability is based on configuration and observed failures.** A token
   with no known cooldown makes `hf:router` eligible to try; this is not a live
   credit check. Observed HTTP 401, 402 and 429 responses start the existing

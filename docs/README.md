@@ -95,7 +95,7 @@ User- and integrator-facing how-tos. Thin by design — most architecture lives 
 
 ### `ontology/` — identity ontology
 
-The system's versioned identity ontology, the resolution ledger, and the working RFCs that evolve them. Has its own reader's guide because the folder is dense. The question-keyed vocabulary glossary also lives here: [`ontology/glossary.md`](ontology/glossary.md), published with an interactive viewer at [cirwel.github.io/unitares](https://cirwel.github.io/unitares/glossary.html).
+The system's versioned identity ontology, the resolution ledger, and the working RFCs that evolve them. Has its own reader's guide because the folder is dense. The question-keyed vocabulary glossary also lives here: [`ontology/glossary.md`](ontology/glossary.md), published at [cirwel.github.io/unitares/glossary.html](https://cirwel.github.io/unitares/glossary.html) (with the [interactive viewer](https://cirwel.github.io/unitares/glossary-viewer.html) and [public site overview](https://cirwel.github.io/unitares/)).
 
 → Start at **[`ontology/README.md`](ontology/README.md)**.
 
@@ -133,7 +133,7 @@ For people working on UNITARES itself, not using it.
 
 ### `releases/` — release notes and errata
 
-Per-release notes and post-release errata, for example [`releases/3.4.0.md`](releases/3.4.0.md) and [`releases/4.0.0.md`](releases/4.0.0.md). [`CHANGELOG.md`](CHANGELOG.md) is the cumulative history from `3.0.0` onward; pre-`3.0.0` history lives in [`releases/archive/CHANGELOG-pre-3.0.md`](releases/archive/CHANGELOG-pre-3.0.md).
+Per-release notes and post-release errata, for example [`releases/3.4.0.md`](releases/3.4.0.md) and [`releases/4.0.0.md`](releases/4.0.0.md). [`CHANGELOG.md`](CHANGELOG.md) covers the current major version; `3.0.0` to `4.1.0` are in [the changelog as tagged at `v5.2.0`](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md), and pre-`3.0.0` history lives in [`releases/archive/CHANGELOG-pre-3.0.md`](releases/archive/CHANGELOG-pre-3.0.md).
 
 ## Research, provenance, and optional interpretation
 

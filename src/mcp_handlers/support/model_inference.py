@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import inspect
 import os
 import time
+import weakref
 
 from ..utils import success_response, error_response, require_argument
 from ..decorators import mcp_tool
@@ -46,10 +47,84 @@ from src.local_inference_env import (
     model_not_configured_message,
     resolve_local_model,
 )
+from src import inference_config
 from src.logging_utils import get_logger
 from src.mcp_handlers.context import get_context_resolved_agent_id
 from .inference_outcome import InferenceOutcome, record_inference_call
 logger = get_logger(__name__)
+
+_HF_COOLDOWN_CLEAR_BUDGET_S = host_availability.REDIS_TIMEOUT_S
+_deferred_cooldown_tasks: set[asyncio.Task] = set()
+_inflight_hf_clears: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[asyncio.Task, int]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _on_hf_clear_done(task: asyncio.Task) -> None:
+    _deferred_cooldown_tasks.discard(task)
+    try:
+        loop = task.get_loop()
+        entry = _inflight_hf_clears.get(loop)
+        if entry is not None and entry[0] is task:
+            _inflight_hf_clears.pop(loop, None)
+    except Exception:
+        pass
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("Deferred HF cooldown clear failed: %r", exc)
+
+
+async def _clear_hf_cooldown_bounded(
+    budget_s: float | None = None,
+) -> bool:
+    """Await ``host_availability.clear_async('hf:router')`` up to ``budget_s``.
+
+    Single-flight coalesced per event loop and failure epoch
+    (``host_availability.record_epoch('hf:router')``): redundant clears within
+    the same epoch join the existing clear task so a PostgreSQL hang cannot
+    build an unbounded backlog, while a success observed after a queued
+    ``record_unavailable_async`` sees a newer epoch and queues its own clear
+    behind that failure. Matches the pre-PostgreSQL inline budget (1s) without
+    cancelling the underlying clear on slow/hung DB or lock contention.
+    Returns True if the clear finished within ``budget_s``, False if deferred.
+    """
+    budget = _HF_COOLDOWN_CLEAR_BUDGET_S if budget_s is None else budget_s
+    loop = asyncio.get_running_loop()
+    epoch = host_availability.record_epoch("hf:router")
+    entry = _inflight_hf_clears.get(loop)
+    if entry is None or entry[0].done() or entry[1] != epoch:
+        task = asyncio.ensure_future(
+            host_availability.clear_async("hf:router", expected_epoch=epoch)
+        )
+        _inflight_hf_clears[loop] = (task, epoch)
+        task.add_done_callback(_on_hf_clear_done)
+    else:
+        task = entry[0]
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=max(0.0, budget))
+        return True
+    except asyncio.CancelledError:
+        if not task.done():
+            _deferred_cooldown_tasks.add(task)
+        raise
+    except TimeoutError:
+        if task.done() and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("HF cooldown clear failed: %r", exc)
+            return True
+        _deferred_cooldown_tasks.add(task)
+        logger.debug(
+            "[HOST_COOLDOWN] hf:router cooldown clear exceeded %.1fs inline budget; "
+            "continuing in background",
+            budget,
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001 — bookkeeping is best-effort
+        logger.warning("HF cooldown clear failed: %r", exc)
+        return True
 
 # Check if OpenAI SDK available (Ollama and HF Inference Providers expose
 # OpenAI-compatible APIs that this client speaks). Keep the historical
@@ -358,6 +433,30 @@ def _hf_cooldown_failure(cooling: dict[str, Any]) -> InferenceOutcome:
     )
 
 
+def _switched_off_outcome(host_id: str) -> InferenceOutcome | None:
+    """The refusal when the operator's inference hosts file stops this host."""
+    why = inference_config.host_switched_off(host_id)
+    if why is None:
+        return None
+    return InferenceOutcome.failed(
+        f"Not sent: {why}",
+        code="INFERENCE_HOST_UNAVAILABLE",
+        category="system_error",
+        details={
+            "host_id": host_id,
+            "reason": "stopped_by_hosts_file",
+            "dispatch_phase": "preflight",
+        },
+        recovery={
+            "action": (
+                "Use another host, or have the operator change "
+                "UNITARES_INFERENCE_HOSTS_FILE."
+            ),
+            "related_tools": ["list_inference_hosts"],
+        },
+    )
+
+
 async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
     """Run one standard advisory inference without an MCP response envelope."""
     if not OPENAI_AVAILABLE:
@@ -425,6 +524,9 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
                     "related_tools": ["list_inference_hosts", "delegate_inference"],
                 },
             )
+        switched_off = _switched_off_outcome(str(host_id))
+        if switched_off is not None:
+            return switched_off
         if not host.get("configured") or not host.get("available"):
             if host_id == "hf:router" and host.get("configured") and host.get("cooldown"):
                 return _hf_cooldown_failure(host["cooldown"])
@@ -502,6 +604,13 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
     # Set on the local route: where the configured endpoint sits (from its URL).
     local_endpoint = None
 
+    # The operator's hosts file can stop either host. Checked here for a route
+    # already decided; auto routing below checks each host as it considers it.
+    if provider == "ollama" or (privacy == "local" and not wants_hf) or wants_hf:
+        switched_off = _switched_off_outcome("hf:router" if wants_hf else "ollama:local")
+        if switched_off is not None:
+            return switched_off
+
     # Privacy routing: local unless the caller asked for a lane that is not.
     if provider == "ollama" or (privacy == "local" and not wants_hf):
         # Route to Ollama (local). Model names pass through verbatim so
@@ -560,7 +669,8 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         # Auto-select: Try Ollama first (local, free), then HF.
         # Reuse the registry's cached probe instead of a second inline socket
         # connect — same source of truth, and it benefits from the TTL cache.
-        ollama_available = _ollama_available()
+        local_off = _switched_off_outcome("ollama:local")
+        ollama_available = local_off is None and _ollama_available()
         # The local route needs a model: the caller's, the configured one, or
         # the endpoint's only served one. With none, auto routing falls through
         # to the HF fallback.
@@ -581,8 +691,9 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         else:
             # Fallback: HF if a token is configured; otherwise give up.
             hf_token = os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_TOKEN")
+            hf_off = _switched_off_outcome("hf:router") if hf_token else None
 
-            if hf_token:
+            if hf_token and hf_off is None:
                 base_url = "https://router.huggingface.co/v1"
                 api_key = hf_token
                 model = "deepseek-ai/DeepSeek-R1:fastest" if model == "auto" else model
@@ -593,6 +704,10 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
             elif ollama_available:
                 # Reachable, but no model is named and no HF token to fall back on.
                 return _model_not_configured_outcome()
+            elif hf_off is not None or local_off is not None:
+                # Say what stopped the route instead of "start Ollama or set
+                # HF_TOKEN", which would not help.
+                return hf_off or local_off
             elif not await asyncio.to_thread(_configured_endpoint_is_ollama):
                 configured = display_url(model_base_url())
                 return InferenceOutcome.failed(
@@ -727,7 +842,7 @@ async def run_model_inference(request: CallModelRequest) -> InferenceOutcome:
         tokens_used = response.usage.total_tokens if hasattr(response, 'usage') else 0
         model_used = getattr(response, 'model', model)
         if provider == "hf":
-            await host_availability.clear_async("hf:router")
+            await _clear_hf_cooldown_bounded()
         
         # Estimate Energy cost (simple: +0.01 per call; refine later based on tokens)
         # Free/local models (llama, qwen, gemma): minimal cost.

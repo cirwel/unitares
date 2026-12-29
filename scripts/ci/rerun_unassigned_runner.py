@@ -41,7 +41,11 @@ AGGREGATE_JOB = "test (3.12)"
 MACOS_JOB = "macos platform tests"
 EVENTS = ("push", "pull_request")
 UNASSIGNED_TEXT = "was not acquired by Runner"
-MAX_ATTEMPTS = 3
+# One immediate fast retry for a transient 15-minute macOS placement hiccup
+# (covering push/master and unqueued PRs); spaced backoff retries for queued and
+# declared PRs belong to scripts/ops/pr-babysitter.sh so bursts do not hammer a
+# congested runner pool back-to-back.
+MAX_ATTEMPTS = 2
 
 
 def left_red(why: str) -> int:
