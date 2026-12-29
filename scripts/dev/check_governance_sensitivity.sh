@@ -86,10 +86,11 @@ def _collect_self_attrs(target: ast.AST, receiver: str, out: set[str]) -> None:
 def _bind_target_value(
     target: ast.AST,
     value: ast.AST | None,
+    rhs_imported: frozenset[str],
     local_imported: set[str],
     defined: set[str],
 ) -> None:
-    """Update (defined, local_imported) for one assignment target/value pair, handling tuple destructuring."""
+    """Update (defined, local_imported) for one target/value pair against pre-assignment rhs_imported."""
     if isinstance(target, (ast.Tuple, ast.List)):
         has_star = any(isinstance(e, ast.Starred) for e in target.elts)
         if (
@@ -99,13 +100,12 @@ def _bind_target_value(
             and len(target.elts) == len(value.elts)
         ):
             for t_elt, v_elt in zip(target.elts, value.elts):
-                _bind_target_value(t_elt, v_elt, local_imported, defined)
+                _bind_target_value(t_elt, v_elt, rhs_imported, local_imported, defined)
             return
-        # Non-1:1 unpack (e.g. starred or opaque RHS): if RHS is or contains an imported alias, reject all targets.
-        rhs_tainted = _is_imported_alias_expr(value, local_imported) or (
+        rhs_tainted = _is_imported_alias_expr(value, rhs_imported) or (
             isinstance(value, (ast.Tuple, ast.List, ast.Set))
             and any(
-                _is_imported_alias_expr(e.value if isinstance(e, ast.Starred) else e, local_imported)
+                _is_imported_alias_expr(e.value if isinstance(e, ast.Starred) else e, rhs_imported)
                 for e in value.elts
             )
         )
@@ -122,7 +122,7 @@ def _bind_target_value(
 
     names = set()
     _collect_bound_names(target, names)
-    if _is_imported_alias_expr(value, local_imported):
+    if _is_imported_alias_expr(value, rhs_imported):
         for n in names:
             defined.discard(n)
             local_imported.add(n)
@@ -136,7 +136,8 @@ def _bind_self_attr_value(
     target: ast.AST,
     value: ast.AST | None,
     receiver: str,
-    local_imported: set[str],
+    rhs_imported: frozenset[str],
+    tainted_attrs: set[str],
     defined: set[str],
 ) -> None:
     if isinstance(target, (ast.Tuple, ast.List)):
@@ -148,31 +149,36 @@ def _bind_self_attr_value(
             and len(target.elts) == len(value.elts)
         ):
             for t_elt, v_elt in zip(target.elts, value.elts):
-                _bind_self_attr_value(t_elt, v_elt, receiver, local_imported, defined)
+                _bind_self_attr_value(t_elt, v_elt, receiver, rhs_imported, tainted_attrs, defined)
             return
-        rhs_tainted = _is_imported_alias_expr(value, local_imported) or (
+        rhs_tainted = _is_imported_alias_expr(value, rhs_imported) or (
             isinstance(value, (ast.Tuple, ast.List, ast.Set))
             and any(
-                _is_imported_alias_expr(e.value if isinstance(e, ast.Starred) else e, local_imported)
+                _is_imported_alias_expr(e.value if isinstance(e, ast.Starred) else e, rhs_imported)
                 for e in value.elts
             )
         )
-        if rhs_tainted:
-            attrs: set[str] = set()
-            _collect_self_attrs(target, receiver, attrs)
-            for a in attrs:
-                defined.discard(a)
-            return
-        _collect_self_attrs(target, receiver, defined)
-        return
-
-    if _is_imported_alias_expr(value, local_imported):
-        attrs = set()
+        attrs: set[str] = set()
         _collect_self_attrs(target, receiver, attrs)
         for a in attrs:
+            if rhs_tainted:
+                defined.discard(a)
+                tainted_attrs.add(a)
+            else:
+                defined.add(a)
+                tainted_attrs.discard(a)
+        return
+
+    attrs = set()
+    _collect_self_attrs(target, receiver, attrs)
+    if _is_imported_alias_expr(value, rhs_imported):
+        for a in attrs:
             defined.discard(a)
+            tainted_attrs.add(a)
     else:
-        _collect_self_attrs(target, receiver, defined)
+        for a in attrs:
+            defined.add(a)
+            tainted_attrs.discard(a)
 
 
 def _merge_branches(
@@ -182,40 +188,38 @@ def _merge_branches(
     *,
     in_class: bool,
     receiver: str | None = None,
-) -> tuple[set[str], set[str]]:
-    """Evaluate mutually exclusive branches; any branch importing/aliasing X taints X across the join."""
+    base_tainted_attrs: set[str] | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Lattice join across possible runtime paths: any path leaving X imported/aliased taints X."""
     if not branches:
-        return set(base_imported), set(base_defined)
-    branch_results: list[tuple[set[str], set[str]]] = []
+        return set(base_imported), set(base_defined), set(base_tainted_attrs or ())
+    merged_imported: set[str] = set()
+    merged_defined: set[str] = set()
+    merged_tainted_attrs: set[str] = set()
     for stmts in branches:
         b_imp = set(base_imported)
         b_def = set(base_defined)
+        b_taint = set(base_tainted_attrs or ())
         if receiver is not None:
-            _scan_method_stmts(stmts, receiver, b_imp, b_def)
+            _scan_method_stmts(stmts, receiver, b_imp, b_taint, b_def)
         else:
             _scan_scope_stmts(stmts, b_imp, b_def, in_class=in_class)
-        branch_results.append((b_imp, b_def))
-
-    newly_tainted: set[str] = set()
-    merged_defined: set[str] = set()
-    merged_imported: set[str] = set()
-    for b_imp, b_def in branch_results:
         merged_imported.update(b_imp)
         merged_defined.update(b_def)
-        # Any name bound as an import/alias in this branch that was not already imported before
-        # (or was discarded from base_defined in this branch) taints the join.
-        newly_tainted.update(b_imp - base_imported)
-        newly_tainted.update((base_defined - b_def) & b_imp)
+        merged_tainted_attrs.update(b_taint)
 
-    merged_defined.difference_update(newly_tainted)
-    merged_imported.update(newly_tainted)
-    return merged_imported, merged_defined
+    if receiver is not None:
+        merged_defined.difference_update(merged_tainted_attrs)
+    else:
+        merged_defined.difference_update(merged_imported)
+    return merged_imported, merged_defined, merged_tainted_attrs
 
 
 def _scan_method_stmts(
     stmts: list[ast.stmt],
     receiver: str,
     local_imported: set[str],
+    tainted_attrs: set[str],
     defined: set[str],
 ) -> None:
     for stmt in stmts:
@@ -227,37 +231,70 @@ def _scan_method_stmts(
                 if alias.name != "*":
                     local_imported.add(alias.asname or alias.name)
         elif isinstance(stmt, ast.Assign):
+            rhs_imp = frozenset(local_imported)
             for t in stmt.targets:
-                _bind_self_attr_value(t, stmt.value, receiver, local_imported, defined)
+                _bind_self_attr_value(t, stmt.value, receiver, rhs_imp, tainted_attrs, defined)
         elif isinstance(stmt, ast.AnnAssign):
             if stmt.value is not None:
-                _bind_self_attr_value(stmt.target, stmt.value, receiver, local_imported, defined)
+                rhs_imp = frozenset(local_imported)
+                _bind_self_attr_value(stmt.target, stmt.value, receiver, rhs_imp, tainted_attrs, defined)
         elif isinstance(stmt, ast.AugAssign):
-            _collect_self_attrs(stmt.target, receiver, defined)
-        elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-            branches = [stmt.body, stmt.orelse] if isinstance(stmt, ast.If) else [stmt.body + stmt.orelse]
-            imp_out, def_out = _merge_branches(local_imported, defined, branches, in_class=True, receiver=receiver)
+            attrs: set[str] = set()
+            _collect_self_attrs(stmt.target, receiver, attrs)
+            for a in attrs:
+                if a not in tainted_attrs:
+                    defined.add(a)
+        elif isinstance(stmt, ast.If):
+            branches = [stmt.body, stmt.orelse]
+            imp_out, def_out, taint_out = _merge_branches(
+                local_imported, defined, branches, in_class=True, receiver=receiver, base_tainted_attrs=tainted_attrs
+            )
             local_imported.clear()
             local_imported.update(imp_out)
             defined.clear()
             defined.update(def_out)
+            tainted_attrs.clear()
+            tainted_attrs.update(taint_out)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            branches = [[], stmt.body + stmt.orelse]
+            imp_out, def_out, taint_out = _merge_branches(
+                local_imported, defined, branches, in_class=True, receiver=receiver, base_tainted_attrs=tainted_attrs
+            )
+            local_imported.clear()
+            local_imported.update(imp_out)
+            defined.clear()
+            defined.update(def_out)
+            tainted_attrs.clear()
+            tainted_attrs.update(taint_out)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            _scan_method_stmts(stmt.body, receiver, local_imported, defined)
+            _scan_method_stmts(stmt.body, receiver, local_imported, tainted_attrs, defined)
         elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
             branches = [stmt.body + stmt.orelse] + [h.body for h in stmt.handlers]
-            imp_out, def_out = _merge_branches(local_imported, defined, branches, in_class=True, receiver=receiver)
+            imp_out, def_out, taint_out = _merge_branches(
+                local_imported, defined, branches, in_class=True, receiver=receiver, base_tainted_attrs=tainted_attrs
+            )
             local_imported.clear()
             local_imported.update(imp_out)
             defined.clear()
             defined.update(def_out)
-            _scan_method_stmts(stmt.finalbody, receiver, local_imported, defined)
+            tainted_attrs.clear()
+            tainted_attrs.update(taint_out)
+            _scan_method_stmts(stmt.finalbody, receiver, local_imported, tainted_attrs, defined)
         elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
-            branches = [case.body for case in stmt.cases]
-            imp_out, def_out = _merge_branches(local_imported, defined, branches, in_class=True, receiver=receiver)
+            has_wildcard = any(
+                isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None and c.guard is None
+                for c in stmt.cases
+            )
+            branches = [case.body for case in stmt.cases] + ([] if has_wildcard else [[]])
+            imp_out, def_out, taint_out = _merge_branches(
+                local_imported, defined, branches, in_class=True, receiver=receiver, base_tainted_attrs=tainted_attrs
+            )
             local_imported.clear()
             local_imported.update(imp_out)
             defined.clear()
             defined.update(def_out)
+            tainted_attrs.clear()
+            tainted_attrs.update(taint_out)
 
 
 def _scan_method_self_attrs(fn: ast.FunctionDef | ast.AsyncFunctionDef, imported: set[str], defined: set[str]) -> None:
@@ -265,7 +302,9 @@ def _scan_method_self_attrs(fn: ast.FunctionDef | ast.AsyncFunctionDef, imported
     if not all_args:
         return
     receiver = all_args[0].arg
-    _scan_method_stmts(fn.body, receiver, set(imported), defined)
+    method_defined: set[str] = set()
+    _scan_method_stmts(fn.body, receiver, set(imported), set(), method_defined)
+    defined.update(method_defined)
 
 
 def _scan_scope_stmts(stmts: list[ast.stmt], local_imported: set[str], defined: set[str], *, in_class: bool = False) -> None:
@@ -298,41 +337,51 @@ def _scan_scope_stmts(stmts: list[ast.stmt], local_imported: set[str], defined: 
                 defined.add(stmt.name.id)
                 local_imported.discard(stmt.name.id)
         elif isinstance(stmt, ast.Assign):
+            rhs_imp = frozenset(local_imported)
             for t in stmt.targets:
-                _bind_target_value(t, stmt.value, local_imported, defined)
+                _bind_target_value(t, stmt.value, rhs_imp, local_imported, defined)
         elif isinstance(stmt, ast.AnnAssign):
             if stmt.value is None:
                 continue
-            _bind_target_value(stmt.target, stmt.value, local_imported, defined)
+            rhs_imp = frozenset(local_imported)
+            _bind_target_value(stmt.target, stmt.value, rhs_imp, local_imported, defined)
         elif isinstance(stmt, ast.AugAssign):
             names: set[str] = set()
             _collect_bound_names(stmt.target, names)
             for n in names:
-                defined.add(n)
-                local_imported.discard(n)
+                if n not in local_imported:
+                    defined.add(n)
         elif isinstance(stmt, ast.If):
             branches = [stmt.body, stmt.orelse]
-            imp_out, def_out = _merge_branches(local_imported, defined, branches, in_class=in_class)
+            imp_out, def_out, _ = _merge_branches(local_imported, defined, branches, in_class=in_class)
             local_imported.clear()
             local_imported.update(imp_out)
             defined.clear()
             defined.update(def_out)
         elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-            _scan_scope_stmts(stmt.body, local_imported, defined, in_class=in_class)
-            _scan_scope_stmts(stmt.orelse, local_imported, defined, in_class=in_class)
+            branches = [[], stmt.body + stmt.orelse]
+            imp_out, def_out, _ = _merge_branches(local_imported, defined, branches, in_class=in_class)
+            local_imported.clear()
+            local_imported.update(imp_out)
+            defined.clear()
+            defined.update(def_out)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             _scan_scope_stmts(stmt.body, local_imported, defined, in_class=in_class)
         elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
             branches = [stmt.body + stmt.orelse] + [h.body for h in stmt.handlers]
-            imp_out, def_out = _merge_branches(local_imported, defined, branches, in_class=in_class)
+            imp_out, def_out, _ = _merge_branches(local_imported, defined, branches, in_class=in_class)
             local_imported.clear()
             local_imported.update(imp_out)
             defined.clear()
             defined.update(def_out)
             _scan_scope_stmts(stmt.finalbody, local_imported, defined, in_class=in_class)
         elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
-            branches = [case.body for case in stmt.cases]
-            imp_out, def_out = _merge_branches(local_imported, defined, branches, in_class=in_class)
+            has_wildcard = any(
+                isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None and c.guard is None
+                for c in stmt.cases
+            )
+            branches = [case.body for case in stmt.cases] + ([] if has_wildcard else [[]])
+            imp_out, def_out, _ = _merge_branches(local_imported, defined, branches, in_class=in_class)
             local_imported.clear()
             local_imported.update(imp_out)
             defined.clear()

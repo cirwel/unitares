@@ -120,21 +120,27 @@ def test_check_rejects_alias_passthroughs_annotation_only_and_local_shadows(tmp_
         "    from src.real_owner import E as FALLBACK_E\n"
         "except ImportError:\n"
         "    FALLBACK_E = 5\n"
-        "TUPLE_ALIAS, TUPLE_REAL = _B, 999\n",
+        "TUPLE_ALIAS, TUPLE_REAL = _B, 999\n"
+        "from src.real_owner import A as PRE_IMPORTED\n"
+        "if False:\n"
+        "    PRE_IMPORTED = 123\n"
+        "from src.real_owner import B as SWAP_SRC\n"
+        "SWAP_SRC, SWAP_DST = 1, SWAP_SRC\n",
         encoding="utf-8",
     )
-    for sym in ("A", "B", "C", "G", "D", "F", "LOCAL_ONLY", "FALLBACK_E", "TUPLE_ALIAS"):
+    for sym in ("A", "B", "C", "G", "D", "F", "LOCAL_ONLY", "FALLBACK_E", "TUPLE_ALIAS", "PRE_IMPORTED", "SWAP_DST"):
         manifest = tmp_path / f"manifest_{sym}.tsv"
         manifest.write_text(f"src/shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
         res = _run_checker("--check", root=tmp_path, manifest=manifest)
         assert res.returncode == 1, f"expected {sym} in shim.py to be rejected"
         assert f"not operatively defined in src/shim.py" in res.stderr
 
-    # Meanwhile the genuinely local half of a destructuring assignment still passes.
-    manifest_real = tmp_path / "manifest_TUPLE_REAL.tsv"
-    manifest_real.write_text("src/shim.py\tTUPLE_REAL\tgenuinely local tuple element\n", encoding="utf-8")
-    res_real = _run_checker("--check", root=tmp_path, manifest=manifest_real)
-    assert res_real.returncode == 0, res_real.stderr
+    # Meanwhile the genuinely local half of a destructuring/swap assignment still passes.
+    for local_sym in ("TUPLE_REAL", "SWAP_SRC"):
+        manifest_real = tmp_path / f"manifest_{local_sym}.tsv"
+        manifest_real.write_text(f"src/shim.py\t{local_sym}\tgenuinely local tuple element\n", encoding="utf-8")
+        res_real = _run_checker("--check", root=tmp_path, manifest=manifest_real)
+        assert res_real.returncode == 0, res_real.stderr
 
 
 def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
