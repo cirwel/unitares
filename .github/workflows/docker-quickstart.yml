@@ -70,13 +70,14 @@ jobs:
       - name: Build and start the documented stack
         run: docker compose up -d --wait --build
 
-      - name: Assert PG / AGE / pgvector versions
+      - name: Assert PG / pgvector extensions
         run: |
           set -euo pipefail
           versions=$(docker exec unitares-postgres-age psql -U postgres -d governance -tAc \
-            "SELECT extname||'='||extversion FROM pg_extension WHERE extname IN ('age','vector') ORDER BY extname;")
+            "SELECT extname||'='||extversion FROM pg_extension WHERE extname IN ('pgcrypto','pg_trgm','vector') ORDER BY extname;")
           echo "$versions"
-          echo "$versions" | grep -qx 'age=1.7.0'   || { echo "::error::AGE not 1.7.0"; exit 1; }
+          echo "$versions" | grep -q '^pgcrypto='    || { echo "::error::pgcrypto missing"; exit 1; }
+          echo "$versions" | grep -q '^pg_trgm='     || { echo "::error::pg_trgm missing"; exit 1; }
           echo "$versions" | grep -qx 'vector=0.8.3' || { echo "::error::pgvector not 0.8.3"; exit 1; }
 
       - name: Run the quickstart demo against the stack
@@ -85,8 +86,9 @@ jobs:
       - name: Run the two-agent coordination proof
         run: make coordination-demo
 
-      # The quickstart runs the AGE knowledge backend: a stored finding must get
-      # its AUTHORED and TAGGED edges, and tag overlap a RELATED_TO edge.
+      # The quickstart runs the unified PostgreSQL knowledge backend: a stored
+      # finding must record its author, normalized tags, and tag-overlap related
+      # edges in knowledge.*.
       - name: Prove stored findings are written as a graph
         run: python3 scripts/ci/kg_graph_proof.py
 

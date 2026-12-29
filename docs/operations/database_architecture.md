@@ -8,8 +8,7 @@ The canonical Unitares database is whatever instance `DB_POSTGRES_URL` points to
 
 ## Current Storage Model
 
-- PostgreSQL is the sole durable database backend
-- Apache AGE lives inside PostgreSQL for graph data
+- PostgreSQL is the sole durable database backend (`pgcrypto` and `pg_trgm` required; `pgvector` optional for `bge-m3`/HNSW; Apache AGE is retired, and discovery edges live in relational `knowledge.discovery_edges`)
 - Redis is the de-facto primary runtime session and identity store in the
   maintainer deployment. The server can boot without it only in degraded
   local-only mode; PostgreSQL remains the durable system of record.
@@ -51,7 +50,6 @@ production posture.
 
 ```bash
 export DB_POSTGRES_URL="postgresql://postgres:postgres@localhost:5432/governance"
-export DB_AGE_GRAPH="governance_graph"  # optional but recommended
 ```
 
 ## Quick Checks
@@ -74,4 +72,4 @@ redis-cli PING
 - [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md): startup, health, triage
 - [../dev/CANONICAL_SOURCES.md](../dev/CANONICAL_SOURCES.md): authority ordering
 
-**Last Updated:** 2026-12-16 (re-verified against master `f4bb86ed5`: `DB_POSTGRES_URL`/`DB_AGE_GRAPH` and their defaults resolve in `src/db/postgres_backend.py`, the audit JSONL is the local record with a best-effort PostgreSQL copy and a 7-day rotation into an archive (corrected here: the PostgreSQL write is not guaranteed), and Redis's degraded local-only mode is unchanged; thin infrastructure reference since 2026-04-04)
+**Last Updated:** 2026-12-28 (Apache AGE retired as a required extension — `DB_POSTGRES_URL` resolves in `src/db/postgres_backend.py`, standard `pgcrypto` + `pg_trgm` are required with `pgvector` optional; the audit JSONL is the local record with a best-effort PostgreSQL copy and a 7-day rotation into an archive, and Redis's degraded local-only mode is unchanged; thin infrastructure reference since 2026-04-04)

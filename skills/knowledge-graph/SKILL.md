@@ -42,11 +42,12 @@ source_files:
 
 ## What It Is
 
-Shared institutional memory across all agents, backed by PostgreSQL (canonical
-rows, edges, and semantic/hybrid search via `pgvector` or pure-NumPy
-`UNITARES_EMBEDDING_RUNTIME=numpy`), with Apache AGE graph edges enabled under
-`UNITARES_KNOWLEDGE_BACKEND=age` (required by the server either way except under
-the `unitares` command). Discoveries persist across sessions for every agent.
+Shared institutional memory across all agents, backed by PostgreSQL as the sole
+canonical knowledge graph backend (relational rows, tags, edges, and
+semantic/hybrid search via pure-NumPy `UNITARES_EMBEDDING_RUNTIME=numpy` or
+optional `pgvector` + `bge-m3`; Apache AGE is retired and
+`UNITARES_KNOWLEDGE_BACKEND=age` is a deprecated alias for `postgres`).
+Discoveries persist across sessions for every agent.
 
 ## Search Before Creating
 
@@ -109,7 +110,7 @@ store_finding(
 | `store` / `update` / `note` | Create (`store_finding`), modify (`update_finding`), or leave a quick note |
 | `search` / `get` / `details` | Search (`search_shared_memory`), fetch one agent's rows or ID, or paginate full `details` (`offset`, `length` default 2000; `include_response_chain=true`) |
 | `list` / `stats` / `audit` | Raw counts, lifecycle buckets, or read-only staleness audit (`scope`: `open`\|`all`\|`by_agent`; `exclude_types` / `exclude_tags` leave rows out of `top_stale` before the `top_n` cut) |
-| `supersede` | Create a `SUPERSEDES` edge (`discovery_id` → `supersedes_id`, SQL `discovery_edges` + AGE when enabled) and mark older `superseded` |
+| `supersede` | Create a `supersedes` edge (`discovery_id` → `supersedes_id` in `knowledge.discovery_edges`) and mark older `superseded` |
 | `promote` | Create a `governed_claim` from an imported memory + non-memory `evidence_ids` + `verification_basis` + `decision_standard` |
 | `synthesize` / `cleanup` | Roll up a topic tag into a `topic_rollup`, or run lifecycle archival passes (`dry_run` defaults true; never deletes) |
 | `notices` | Acknowledge received `knowledge_changes` revision UUIDs or mute/unmute delivery |

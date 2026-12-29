@@ -5,8 +5,8 @@ Provides DiscoveryNode/ResponseTo data types used by all backends,
 and get_knowledge_graph() factory for backend selection.
 
 Backends:
-- PostgreSQL FTS - canonical/default, configured via UNITARES_KNOWLEDGE_BACKEND=postgres
-- AGE (PostgreSQL + Apache AGE) - optional graph backend, configured via UNITARES_KNOWLEDGE_BACKEND=age
+- PostgreSQL - sole canonical backend, configured via UNITARES_KNOWLEDGE_BACKEND=postgres (or auto)
+- age - deprecated 1-release alias routed to PostgreSQL (Apache AGE is no longer required)
 """
 
 from dataclasses import dataclass, field
@@ -390,6 +390,18 @@ class DiscoveryNode:
 # Global graph instance (initialized on first use)
 _graph_instance: Optional[Any] = None
 _graph_lock: Optional[asyncio.Lock] = None  # Created lazily to avoid binding to wrong event loop
+_age_deprecation_warned: bool = False
+
+
+def _warn_age_deprecated() -> None:
+    """Log a one-time deprecation warning when UNITARES_KNOWLEDGE_BACKEND=age is set."""
+    global _age_deprecation_warned
+    if not _age_deprecation_warned:
+        _age_deprecation_warned = True
+        logger.warning(
+            "UNITARES_KNOWLEDGE_BACKEND=age is deprecated and aliased to 'postgres'; "
+            "Apache AGE is no longer required"
+        )
 
 
 async def get_knowledge_graph() -> Any:
@@ -398,11 +410,11 @@ async def get_knowledge_graph() -> Any:
 
     Backend selection (priority order):
     1. UNITARES_KNOWLEDGE_BACKEND env var (explicit override)
-       - age     -> AGE (PostgreSQL + Apache AGE) backend
-       - postgres -> PostgreSQL FTS backend
-       - auto    -> see below
+       - postgres -> unified PostgreSQL backend (canonical)
+       - auto     -> resolves to PostgreSQL backend
+       - age      -> deprecated 1-release alias for 'postgres'
     2. DB_BACKEND env var (implicit selection when UNITARES_KNOWLEDGE_BACKEND=auto)
-       - postgres -> PostgreSQL FTS backend
+       - postgres -> unified PostgreSQL backend
 
     If PostgreSQL is unavailable, the server fails honestly rather than
     silently degrading to an in-memory store.
@@ -420,42 +432,32 @@ async def get_knowledge_graph() -> Any:
         backend = os.getenv("UNITARES_KNOWLEDGE_BACKEND", "auto").strip().lower()
         db_backend = os.getenv("DB_BACKEND", "postgres").strip().lower()
 
+        # Graceful 1-release deprecation alias for UNITARES_KNOWLEDGE_BACKEND=age
+        if backend == "age":
+            _warn_age_deprecated()
+            backend = "postgres"
+
         # If auto and main database is PostgreSQL, use PostgreSQL for knowledge graph too
         if backend == "auto" and db_backend == "postgres":
             backend = "postgres"
             logger.info("Auto-selecting PostgreSQL knowledge backend (DB_BACKEND=postgres)")
 
-        # AGE backend (PostgreSQL + Apache AGE)
-        if backend == "age":
-            from src.local_embedding_model import local_runtime_selected
-            if local_runtime_selected():
-                logger.warning(
-                    "UNITARES_EMBEDDING_RUNTIME=numpy is only used by "
-                    "UNITARES_KNOWLEDGE_BACKEND=postgres; AGE backend uses "
-                    "sentence-transformers/pgvector"
-                )
-            from src.storage.knowledge_graph import KnowledgeGraphAGE
-            _graph_instance = KnowledgeGraphAGE()
-            await _graph_instance.load()
-            logger.info("Using AGE (PostgreSQL + Apache AGE) knowledge graph backend")
-            return _graph_instance
-
-        # PostgreSQL FTS backend (unified with main database)
+        # Unified PostgreSQL knowledge graph backend
         if backend in ("postgres", "auto"):
-            from src.local_embedding_model import local_runtime_selected
-            if local_runtime_selected():
+            from src.local_embedding_model import local_runtime_active
+            if local_runtime_active():
                 from src.storage.knowledge_graph_local_search import KnowledgeGraphLocalSearch
                 _graph_instance = KnowledgeGraphLocalSearch()
             else:
                 from src.storage.knowledge_graph import KnowledgeGraphPostgres
                 _graph_instance = KnowledgeGraphPostgres()
             await _graph_instance.load()
-            logger.info("Using PostgreSQL FTS knowledge graph backend")
+            logger.info("Using PostgreSQL knowledge graph backend")
             return _graph_instance
 
         raise RuntimeError(
             f"Unknown knowledge backend '{backend}'. "
-            f"Set UNITARES_KNOWLEDGE_BACKEND to 'age' or 'postgres'."
+            "Set UNITARES_KNOWLEDGE_BACKEND to 'postgres' (or 'auto')."
         )
 
 
@@ -508,11 +510,12 @@ def selected_backend_name() -> str:
     """
     backend = os.getenv("UNITARES_KNOWLEDGE_BACKEND", "auto").strip().lower()
     db_backend = os.getenv("DB_BACKEND", "postgres").strip().lower()
+    if backend == "age":
+        _warn_age_deprecated()
+        return "postgres"
     if backend == "auto" and db_backend == "postgres":
         return "postgres"
-    if backend in ("age", "postgres"):
-        return backend
-    if backend == "auto":
+    if backend in ("postgres", "auto"):
         return "postgres"
     return backend
 
@@ -525,12 +528,6 @@ def backend_supports_semantic_search() -> bool:
     loadable) from semantic-search reachability (the active backend can use it).
     """
     name = selected_backend_name()
-    if name == "age":
-        try:
-            from src.storage.knowledge_graph import KnowledgeGraphAGE
-            return hasattr(KnowledgeGraphAGE, "semantic_search")
-        except Exception:
-            return False
     if name == "postgres":
         from src.local_embedding_model import (
             RUNTIME_ENV,
