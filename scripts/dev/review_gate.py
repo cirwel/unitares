@@ -586,7 +586,7 @@ def attestation_only_commit(parent: str, commit: str) -> bool:
     return True
 
 
-def base_merge_equivalents(base: str, head: str) -> list[tuple[str, str]]:
+def base_merge_equivalents(base: str, head: str, *, force_sensitive: bool = False) -> list[tuple[str, str]]:
     """Earlier diff keys that describe the same PR change as `head`, newest
     first, as (key, commit) pairs.
 
@@ -635,7 +635,7 @@ def base_merge_equivalents(base: str, head: str) -> list[tuple[str, str]]:
     changed = changed_paths(base, head)
     if changed is None:
         return []
-    sensitive = bool(changed and sensitive_paths(changed, base_policy_paths(base)))
+    sensitive = force_sensitive or bool(changed and sensitive_paths(changed, base_policy_paths(base)))
     out: list[tuple[str, str]] = []
     try:
         cur = head
@@ -2489,28 +2489,69 @@ def eligible_families(authors: set[str], families: set[str]) -> list[str]:
     return sorted(set(_FAMILY_TOKENS) - set(authors) - set(families))
 
 
+# Same pattern as pr-babysitter.sh, _ship_resume.py, and check_detection_record.py
+# (plus optional emphasis around the label/value) across the full PR body so the
+# enforcing gate never fails open on any declaration another parser accepts.
+_CLASSIFICATION_RE = re.compile(
+    r"\b(?:classification|class)(?:\*{1,2}|_{1,2})?\s*:\s*[*_` ]*(fix|capability)\b",
+    re.IGNORECASE,
+)
+
+
+def pr_classifications(body: str) -> set[str]:
+    """Declared PR classifications (`fix`, `capability`) across the PR body."""
+    return {match.group(1).lower() for match in _CLASSIFICATION_RE.finditer(body or "")}
+
+
+def is_capability_pr(body: str) -> bool:
+    """True when the PR body declares `Classification: capability`."""
+    return "capability" in pr_classifications(body)
+
+
+def waiver_target_paths(changed: list[str] | None, sensitive: list[str],
+                        capability: bool = False) -> list[str]:
+    """Paths whose changed-line count governs a second-family waiver.
+
+    On a capability PR, the entire diff is under two-family review even if it
+    also touches a small listed path, so the waiver line count covers all
+    changed paths (failing closed when changed paths cannot be read).
+    """
+    if capability:
+        return ["(changed paths unreadable)"] if changed is None else list(changed)
+    return sensitive
+
+
 def second_family_check(conclusion: str, desc: str, sensitive: list[str],
-                        families: set[str], authors: set[str] = frozenset()) -> tuple[str, str]:
-    """Hold a passing check on a sensitive diff until two independent families passed.
+                        families: set[str], authors: set[str] = frozenset(),
+                        *, capability: bool = False) -> tuple[str, str]:
+    """Hold a passing check on a sensitive or capability diff until two independent families passed.
 
     Author families are excluded even when recorded on the PR, and unknown PR
-    authorship fails closed on sensitive paths (matching waiver semantics).
+    authorship fails closed on sensitive/capability diffs (matching waiver semantics).
+    Missing/failed reviews remain neutral (like sensitive paths, avoiding false
+    CI-RED states on unreviewed drafts); the merge queue (`pr-babysitter.sh`
+    `unmet_required_checks`) requires `review=SUCCESS` on both sensitive paths
+    and capability PRs before arming merge.
     The message states the facts an operator needs (who passed, who wrote it,
     who could still review) and no command: when no family outside the
     authors remains, the way forward is an operator decision, not a rerun.
     It names that decision in words (a waiver with a line allowance, and the
     one thing that rules it out), because "needs an operator decision" alone
     was read on #3222 as "no route exists"."""
-    if conclusion != "success" or not sensitive:
+    if conclusion != "success" or (not sensitive and not capability):
         return conclusion, desc
     independent = independent_families(families, authors)
     if len(independent) >= 2:
         return conclusion, desc
-    more = f" (+{len(sensitive) - 1} more)" if len(sensitive) > 1 else ""
+    if sensitive:
+        more = f" (+{len(sensitive) - 1} more)" if len(sensitive) > 1 else ""
+        subject = f"security-sensitive path {sensitive[0]}{more}"
+    else:
+        subject = "capability PR"
     if not authors:
         have = ", ".join(sorted(families)) or "none"
         return ("action_required",
-                f"security-sensitive path {sensitive[0]}{more}: PR author families are unknown "
+                f"{subject}: PR author families are unknown "
                 f"({_UNKNOWN_AUTHORS_GUIDANCE}); cannot verify independent two-family review "
                 f"coverage (have: {have}; authors: unknown)")
     have = ", ".join(sorted(independent)) or "none"
@@ -2527,7 +2568,7 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
                 "accepts only when the diff changes none of the gate's own files "
                 "(docs/operations/github-workflow-conventions.md#second-family-review)")
     return ("action_required",
-            f"security-sensitive path {sensitive[0]}{more}: needs review coverage "
+            f"{subject}: needs review coverage "
             f"from {missing} (have: {have}; authors: {wrote}{excl_note}); {tail}")
 
 
@@ -2596,8 +2637,11 @@ def base_waiver_policy(base: str) -> dict:
 def sensitive_changed_lines(base: str, head: str, sensitive: list[str]) -> int | None:
     """Added plus removed lines on ``sensitive``, from git; None when unknown
     (a binary change or an unreadable diff is never small)."""
+    if not sensitive or sensitive == ["(changed paths unreadable)"]:
+        return None
+    pathspecs = [f":(literal){p}" for p in sensitive]
     try:
-        proc = _launch(["git", "diff", "--numstat", "--no-renames", f"{base}...{head}", "--", *sensitive],
+        proc = _launch(["git", "diff", "--numstat", "--no-renames", f"{base}...{head}", "--", *pathspecs],
                        capture_output=True, text=True)
     except Exception:  # noqa: BLE001
         return None
@@ -2643,10 +2687,10 @@ def waiver_refusal(changed: list[str] | None, sensitive: list[str], families: se
     if held:
         return f"{held[0]} is part of the review gate and cannot be waived"
     if lines is None:
-        return "the size of the change on the sensitive paths could not be read"
+        return "the size of the change on the two-family scope could not be read"
     cap = max(policy["max_changed_lines"], allow_lines or 0)
     if lines > cap:
-        return (f"{lines} changed lines on the sensitive paths exceeds the waivable "
+        return (f"{lines} changed lines on the two-family scope exceeds the waivable "
                 f"limit of {cap}; get a second family, split the PR, or the operator "
                 "deliberately allows this size for this diff (waive --allow-lines)")
     return None
@@ -2708,17 +2752,20 @@ def applicable_waiver(comments, key, changed, sensitive, families, lines, policy
 
 def apply_waiver(held: tuple[str, str], comments: list[dict], key: str, changed: list[str] | None,
                  sensitive: list[str], families: set[str], lines: int | None,
-                 policy: dict, authors: set[str] = frozenset()) -> tuple[str, str]:
+                 policy: dict, authors: set[str] = frozenset(),
+                 *, capability: bool = False) -> tuple[str, str]:
     """``held`` is second_family_check's action_required; lift it when a valid,
     in-bounds waiver names this diff."""
     if held[0] != "action_required":
         return held
-    reason = applicable_waiver(comments, key, changed, sensitive, families, lines, policy, authors)
+    target_paths = waiver_target_paths(changed, sensitive, capability)
+    reason = applicable_waiver(comments, key, changed, target_paths, families, lines, policy, authors)
     if reason is None:
         return held
     have = ", ".join(sorted(independent_families(families, authors))) or ", ".join(sorted(families))
+    label = "capability PR" if capability and not sensitive else sensitive[0]
     return ("success", f"second family waived by the operator ({lines} changed line(s) on "
-                       f"{sensitive[0]}; have: {have}): {reason[:120]}")
+                       f"{label}; have: {have}): {reason[:120]}")
 
 
 def waiver_reason_for(comments: list[dict], key: str, changed: list[str] | None,
@@ -4091,11 +4138,15 @@ def _resolve(args) -> tuple[int, str, str, str]:
             raise SystemExit("review_gate: local HEAD differs from the PR head — push first, "
                              "or the record would describe a diff CI never sees")
     repo = repo_slug()
+    args._pr_body = info.get("body") or ""
+    capability = is_capability_pr(args._pr_body)
     # Read the PR's records as CI does: a review or open finding carried across
     # a base merge is this diff's, so `dispose` can answer it and `review` does
     # not start over as if it were absent.
     _CARRY_BASES[(repo, info["number"])] = git("rev-parse", args.base).strip()
-    _CARRY[(repo, info["number"])] = (key, base_merge_equivalents(args.base, head))
+    equivalents = (base_merge_equivalents(args.base, head, force_sensitive=True)
+                   if capability else base_merge_equivalents(args.base, head))
+    _CARRY[(repo, info["number"])] = (key, equivalents)
     return info["number"], repo, key, info["headRefName"]
 
 
@@ -4132,6 +4183,13 @@ def _advance_ref(ref: str, new: str) -> str:
     return "stuck"
 
 
+# Live PR body captured during completed_review_exit handoff, keyed by
+# (repo, pr, diff_key), so second_family_pass sees body edits (such as
+# Classification: fix -> capability) made while inference was running without
+# changing completed_review_exit's call signature.
+_REFRESHED_PR_BODIES: dict[tuple[str, int, str], str] = {}
+
+
 def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) -> int:
     """A completed review must still describe the PR we are handing back."""
     if result:
@@ -4143,6 +4201,7 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
     try:
         info = pr_view(pr)
         require_open(pr, info)
+        _REFRESHED_PR_BODIES[(repo, pr, key)] = info.get("body") or ""
         base_refspec = f"+refs/heads/{info['baseRefName']}:{base_ref}"
         git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
             base_refspec, f"+refs/pull/{pr}/head:{head_ref}")
@@ -4184,6 +4243,7 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
         fetched_head = git("rev-parse", head_ref).strip()
         current = fetched_key == key
         open_finding = None
+        pr_capability = is_capability_pr(info.get("body") or "")
         if fetched_head != head:
             # The head moved during the review: an amend, or a base merge GitHub
             # made. A clean base merge is the same PR change, as CI's carry
@@ -4191,7 +4251,8 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
             # fetched head with that chain, so read it as CI does: a finding
             # posted meanwhile, on any key or native to either head, keeps the
             # PR blocked.
-            equivalents = base_merge_equivalents(checked_base, head_ref)
+            equivalents = (base_merge_equivalents(checked_base, head_ref, force_sensitive=True)
+                           if pr_capability else base_merge_equivalents(checked_base, head_ref))
             current = current or key in {k for k, _ in equivalents}
             if current:
                 _CARRY[(repo, pr)] = (fetched_key, equivalents)
@@ -4214,7 +4275,9 @@ def completed_review_exit(repo: str, pr: int, key: str, head: str, result: int) 
             # more). Register that set for the second-family pass, and read
             # the findings through it as CI does, since a larger carry can
             # bring in an open finding the review never saw.
-            _CARRY[(repo, pr)] = (key, base_merge_equivalents(checked_base, head_ref))
+            equivalents = (base_merge_equivalents(checked_base, head_ref, force_sensitive=True)
+                           if pr_capability else base_merge_equivalents(checked_base, head_ref))
+            _CARRY[(repo, pr)] = (key, equivalents)
             latest = current_record(repo, pr, key, head, pr_comments(repo, pr))
             if latest and latest.verdict == "FINDINGS" and not latest.disposed:
                 open_finding = latest
@@ -4532,14 +4595,18 @@ def cmd_review(args) -> int:
                     req_fam = _provider_credit(reviewer)
                     req_sens = (sensitive_paths(changed, base_policy_paths(args.base))
                                 if changed is not None else ["(changed paths unreadable)"])
-                    req_auth = pr_authors_or_unknown(repo, pr, bool(req_sens))
-                    if not req_sens and not req_auth:
+                    req_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                               and not proposal_advisory(changed, args.base))
+                    req_two_family = bool(req_sens) or req_cap
+                    req_waiver_paths = waiver_target_paths(changed, req_sens, req_cap)
+                    req_auth = pr_authors_or_unknown(repo, pr, req_two_family)
+                    if not req_two_family and not req_auth:
                         branch_fam = branch_author_family(branch)
                         if branch_fam:
                             req_auth = {branch_fam}
                     snap_recs = initial_native.records
                     comp_fams, blocked_fams, blocked_revs = key_review_coverage(
-                        comments, key, snap_recs, sensitive=bool(req_sens)
+                        comments, key, snap_recs, sensitive=req_two_family
                     )
                     inflight_other = {
                         m.get("family") for m in active_family_locks(pr)
@@ -4548,15 +4615,15 @@ def cmd_review(args) -> int:
                         and (not m.get("head") or m.get("head") == head)
                     }
                     ind_done_or_inflight = (comp_fams | inflight_other) - req_auth
-                    author_ok = (bool(req_auth) and req_fam not in req_auth) if req_sens else (req_fam not in req_auth)
+                    author_ok = (bool(req_auth) and req_fam not in req_auth) if req_two_family else (req_fam not in req_auth)
                     resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
                     resumable_allows = (not resumable_only) or (
-                        bool(req_sens) and existing.status()[0] == "success"
+                        req_two_family and existing.status()[0] == "success"
                     )
-                    cur_fams = passing_families(comments, key, snap_recs) if req_sens else set()
+                    cur_fams = passing_families(comments, key, snap_recs) if req_two_family else set()
                     waived = bool(
-                        req_sens and req_auth and waiver_reason_for(
-                            comments, key, changed, req_sens,
+                        req_two_family and req_auth and waiver_reason_for(
+                            comments, key, changed, req_waiver_paths,
                             cur_fams, args.base, head, req_auth
                         )
                     )
@@ -4571,8 +4638,10 @@ def cmd_review(args) -> int:
                             why = ("resumable delivery returns open findings without starting another family"
                                    if open_existing else
                                    "resumable delivery keeps existing review on non-sensitive diffs")
-                        elif req_sens and not req_auth:
-                            why = "PR author families are unknown on sensitive path"
+                        elif req_two_family and not req_auth:
+                            why = ("PR author families are unknown on sensitive path"
+                                   if req_sens else
+                                   "PR author families are unknown on capability PR")
                         elif req_fam and req_fam in req_auth:
                             why = (f"{req_fam} is a PR author family and {existing.reviewer} has unresolved findings"
                                    if open_existing else
@@ -4821,11 +4890,15 @@ def cmd_review(args) -> int:
                                         source = None
                                     else:
                                         req_sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                                        req_authors = pr_authors_or_unknown(repo, pr) if req_sensitive else set()
-                                        anchor_families = all_anchor_families if req_sensitive and req_authors else set()
+                                        req_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                                                   and not proposal_advisory(changed, args.base))
+                                        req_two_family = bool(req_sensitive) or req_cap
+                                        req_waiver_paths = waiver_target_paths(changed, req_sensitive, req_cap)
+                                        req_authors = pr_authors_or_unknown(repo, pr) if req_two_family else set()
+                                        anchor_families = all_anchor_families if req_two_family and req_authors else set()
                                         anchor_independent = independent_families(anchor_families, req_authors) if req_authors else set()
-                                        if (req_sensitive and req_authors and len(anchor_independent) < 2
-                                                and not waiver_reason_for(comments, key, changed, req_sensitive,
+                                        if (req_two_family and req_authors and len(anchor_independent) < 2
+                                                and not waiver_reason_for(comments, key, changed, req_waiver_paths,
                                                                           anchor_families, args.base, head, req_authors)):
                                             if had_passing_followup:
                                                 # A follow-up already preserved the single anchor family on
@@ -4880,21 +4953,25 @@ def cmd_review(args) -> int:
                                              "model-family coverage still apply." if ROUND_CAP_ENABLED else
                                              "Provider limits and required model-family coverage still apply."))
                                 sensitive = sensitive_paths(changed or ["(unreadable)"], base_policy_paths(args.base))
-                                families = passing_families(comments, key, snapshot.records) if sensitive else set()
-                                authors = pr_authors_or_unknown(repo, pr) if sensitive else set()
+                                pr_cap = (is_capability_pr(getattr(args, "_pr_body", "") or "")
+                                          and not proposal_advisory(changed, args.base))
+                                two_family = bool(sensitive) or pr_cap
+                                waiver_paths = waiver_target_paths(changed, sensitive, pr_cap)
+                                families = passing_families(comments, key, snapshot.records) if two_family else set()
+                                authors = pr_authors_or_unknown(repo, pr) if two_family else set()
                                 independent = independent_families(families, authors)
                                 inflight_current = {
                                     m.get("family") for m in active_family_locks(pr)
                                     if m.get("scope") == "full"
                                     and m.get("family") in _FAMILY_TOKENS and m.get("family") != family
                                     and m.get("key") == key and m.get("head") == head
-                                } if sensitive else set()
+                                } if two_family else set()
                                 missing_required_family = bool(
-                                    sensitive and family and authors and family not in authors
+                                    two_family and family and authors and family not in authors
                                     and families and len(independent_families(families | inflight_current, authors)) < 2
                                     and family not in independent
                                     and family not in rounds.attempted_families
-                                    and not waiver_reason_for(comments, key, changed, sensitive, families, args.base, head,
+                                    and not waiver_reason_for(comments, key, changed, waiver_paths, families, args.base, head,
                                                               authors)
                                 )
                                 joining_cycle = rounds.can_join(head, key, budget_family) or missing_required_family
@@ -4929,7 +5006,7 @@ def cmd_review(args) -> int:
                                 if (rounds.last_findings and not rounds.answered_since and not args.fresh and not force_full
                                         and not joining_cycle and not (running_unrun_family or prior_completed)
                                         and not grant_id and not getattr(args, "authorize_full_review", None)
-                                        and not sensitive and not rounds.last_severe):
+                                        and not two_family and not rounds.last_severe):
                                     scope_kind = "fix"
                                     action = ("capped", rounds)
                                 else:
@@ -5106,8 +5183,13 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     # treated as sensitive rather than as "nothing changed".
     sensitive = (sensitive_paths(changed, base_policy_paths(base)) if changed is not None
                  else ["(changed paths unreadable)"])
-    if not sensitive:
+    refreshed_body = _REFRESHED_PR_BODIES.pop((repo, pr, key), None)
+    if refreshed_body is not None:
+        args._pr_body = refreshed_body
+    capability = is_capability_pr(getattr(args, "_pr_body", "") or "")
+    if (not sensitive and not capability) or proposal_advisory(changed, base):
         return result
+    waiver_paths = waiver_target_paths(changed, sensitive, capability)
     try:
         comments = pr_comments(repo, pr)
         native = read_native(repo, pr, key, head, comments).records
@@ -5140,7 +5222,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     independent = independent_families(families, authors)
     if len(independent) >= 2:
         return result
-    waived = waiver_reason_for(comments, key, changed, sensitive, families, base, head, authors)
+    waived = waiver_reason_for(comments, key, changed, waiver_paths, families, base, head, authors)
     if waived:
         print(f"[review] second family waived by the operator ({waived[:120]}); CI accepts it")
         return result
@@ -5167,8 +5249,12 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     have = ", ".join(sorted(independent)) or "none"
     note = f"; excluded author family: {', '.join(excluded)}" if excluded else ""
     if not authors:
-        print(f"[review] NEEDS SECOND FAMILY: {sensitive[0]} is security-sensitive and PR author "
-              f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
+        if sensitive:
+            print(f"[review] NEEDS SECOND FAMILY: {sensitive[0]} is security-sensitive and PR author "
+                  f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
+        else:
+            print(f"[review] NEEDS SECOND FAMILY: this PR is classified as capability and PR author "
+                  f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
         return NEEDS_SECOND_FAMILY
     if candidates or lanes:
         runs = "; ".join([f"./scripts/dev/review.sh --fresh --reviewer {c}" for c in candidates]
@@ -5181,7 +5267,9 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     else:
         next_step = ("no other provider is eligible now (disabled, cooling down or exhausted "
                      "on this diff)")
-    print(f"[review] NEEDS SECOND FAMILY: {sensitive[0]} is security-sensitive and needs review "
+    subject_phrase = (f"{sensitive[0]} is security-sensitive"
+                      if sensitive else "this PR is classified as capability")
+    print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
           f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}. "
           "Or record an independent review under a name that carries its model family "
           "(e.g. gemini-…, gpt-…, glm-…) with ./scripts/dev/review.sh record --independent.")
@@ -5697,17 +5785,19 @@ def cmd_waive(args) -> int:
     changed = changed_paths(args.base, head)
     sensitive = (sensitive_paths(changed, base_policy_paths(args.base)) if changed is not None
                  else ["(changed paths unreadable)"])
+    capability = is_capability_pr(getattr(args, "_pr_body", "") or "")
+    waiver_paths = waiver_target_paths(changed, sensitive, capability)
     comments = pr_comments(repo, pr)
     families = passing_families(comments, key, read_native(repo, pr, key, head, comments).records)
     policy = base_waiver_policy(args.base)
-    lines = sensitive_changed_lines(args.base, head, sensitive)
+    lines = sensitive_changed_lines(args.base, head, waiver_paths)
     authors = pr_authors_or_unknown(repo, pr)
     allow = getattr(args, "allow_lines", None)
     if allow is not None and lines is not None and allow < lines:
         print(f"[review] cannot waive: --allow-lines {allow} is below the {lines} changed "
-              "line(s) on the sensitive paths")
+              "line(s) on the two-family scope")
         return 1
-    refusal = waiver_refusal(changed, sensitive, families, lines, policy, authors, allow)
+    refusal = waiver_refusal(changed, waiver_paths, families, lines, policy, authors, allow)
     if refusal:
         print(f"[review] cannot waive: {refusal}")
         return 1
@@ -5717,7 +5807,8 @@ def cmd_waive(args) -> int:
         print(f"[review] cannot waive: this PR already carries {len(already)} waiver(s) "
               f"(limit {policy['max_per_pr']}); split the PR or get a second family")
         return 1
-    hunks = git("diff", "--no-renames", f"{args.base}...{head}", "--", *sensitive, check=False)
+    pathspecs = [f":(literal){p}" for p in waiver_paths]
+    hunks = git("diff", "--no-renames", f"{args.base}...{head}", "--", *pathspecs, check=False)
     if len(hunks) > 6000:
         hunks = hunks[:6000] + "\n… (truncated)"
     terms = f" allow_lines={allow}" if allow is not None else ""
@@ -5725,7 +5816,7 @@ def cmd_waive(args) -> int:
     independent = ", ".join(sorted(set(families) - authors))
     body = (f"<!-- {WAIVER_MARKER} key={key}{terms} -->\n### Second family waived by the operator\n\n"
             f"Diff key `{key[:12]}` · {lines} changed line(s) on "
-            f"{', '.join(sensitive)} · families that passed: {', '.join(sorted(families))}"
+            f"{', '.join(waiver_paths)} · families that passed: {', '.join(sorted(families))}"
             f" · author families: {', '.join(sorted(authors))} · independent: {independent}"
             + (f" · line allowance raised by the operator to {allow}" if allow is not None else "")
             + "\n\n"
@@ -6177,11 +6268,12 @@ def cmd_sweep(args) -> int:
         if git("rev-parse", f"refs/review-gate/pr-{n}").strip() != head:
             continue  # pushed since the listing; next run
         opening = pr_author_families(p)
+        capability = is_capability_pr(p.get("body") or "")
         try:
             authored_by = opening | commit_author_families(f"origin/{base}", head, repo=repo, body=p.get("body") or "")
         except SystemExit:
             paths = changed_paths(f"origin/{base}", head)
-            if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")):
+            if paths is None or sensitive_paths(paths, base_policy_paths(f"origin/{base}")) or capability:
                 print(f"[sweep] PR #{n}: commit provenance unavailable; skipping sensitive review")
                 continue
             print(f"[sweep] PR #{n}: commit provenance unavailable; using PR authorship for ordinary review")
@@ -6195,7 +6287,9 @@ def cmd_sweep(args) -> int:
         # The same records CI decides with, so the sweep does not re-review a
         # PR whose review carried across a base merge.
         _CARRY_BASES[(repo, n)] = git("rev-parse", f"origin/{base}").strip()
-        _CARRY[(repo, n)] = (key, base_merge_equivalents(f"origin/{base}", head))
+        equivalents = (base_merge_equivalents(f"origin/{base}", head, force_sensitive=True)
+                       if capability else base_merge_equivalents(f"origin/{base}", head))
+        _CARRY[(repo, n)] = (key, equivalents)
         comments = pr_comments(repo, n)
         try:
             rec = current_record(repo, n, key, head, comments)
@@ -6211,14 +6305,15 @@ def cmd_sweep(args) -> int:
             sensitive = (["(changed paths unreadable)"] if changed is None else
                          sensitive_paths(changed, base_policy_paths(f"origin/{base}"))
                          if changed else [])
-            if sensitive:
+            if (sensitive or capability) and not proposal_advisory(changed, f"origin/{base}"):
+                waiver_paths = waiver_target_paths(changed, sensitive, capability)
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
                 if not opening and DEPENDABOT_AUTHOR not in authored_by:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
                 elif len(independent := independent_families(families, authored_by)) < 2:
-                    waived = waiver_reason_for(comments, key, changed, sensitive, families,
+                    waived = waiver_reason_for(comments, key, changed, waiver_paths, families,
                                                f"origin/{base}", head, authored_by)
                     eligible = ([] if waived else second_family_candidates(
                         p["headRefName"], independent, comments, key))
@@ -6340,6 +6435,20 @@ def review_check(rec: Record | None, *, requested: bool = False, held: bool = Fa
     return "success", rec.status()[1]
 
 
+_CHECK_SUMMARY_META: dict[tuple[str, int, str], str] = {}
+
+
+def review_check_body_hash(body: str) -> str:
+    """Short SHA-256 digest of the PR body evaluated by ``cmd_ci``."""
+    return hashlib.sha256((body or "").encode("utf-8")).hexdigest()[:16]
+
+
+def review_check_body_marker(body: str, capability: bool) -> str:
+    """Machine-readable check-run summary marker binding a review pass to the evaluated PR body."""
+    return (f"<!-- unitares-review-check body_sha256={review_check_body_hash(body)} "
+            f"capability={'1' if capability else '0'} -->")
+
+
 def post_check(repo: str, pr: int, head: str, conclusion: str, description: str,
                url: str) -> None:
     """Use neutral for outages; commit statuses cannot represent a warning."""
@@ -6349,9 +6458,11 @@ def post_check(repo: str, pr: int, head: str, conclusion: str, description: str,
     existing = [c for page in pages for c in page.get("check_runs", [])
                 if c.get("external_id") == external_id
                 and (c.get("app") or {}).get("slug") == "github-actions"]
+    meta = _CHECK_SUMMARY_META.pop((repo, pr, head), "")
+    summary = f"{description}\n\n{url}" + (f"\n\n{meta}" if meta else "")
     payload = {"name": STATUS_CONTEXT, "head_sha": head, "external_id": external_id,
                "status": "completed", "conclusion": conclusion,
-               "output": {"title": description, "summary": f"{description}\n\n{url}"}}
+               "output": {"title": description, "summary": summary}}
     if url:
         payload["details_url"] = url
     endpoint = f"repos/{repo}/check-runs"
@@ -6397,7 +6508,9 @@ def cmd_ci(args) -> int:
         f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}",
         f"+refs/pull/{pr}/head:refs/review-gate/head")
     key = diff_key(f"origin/{base_ref}", head)
-    equivalents = base_merge_equivalents(f"origin/{base_ref}", head)
+    capability = is_capability_pr(info.get("body") or "")
+    equivalents = (base_merge_equivalents(f"origin/{base_ref}", head, force_sensitive=True)
+                   if capability else base_merge_equivalents(f"origin/{base_ref}", head))
     comments, carried = carry_records(pr_comments(repo, pr), key, equivalents)
     _CARRY_BASES[(repo, pr)] = git("rev-parse", f"origin/{base_ref}").strip()
     _CARRY[(repo, pr)] = (key, equivalents)  # after the read: read_native carries native evidence
@@ -6427,7 +6540,7 @@ def cmd_ci(args) -> int:
                  else ["(changed paths unreadable)"])
     families = passing_families(comments, key, snapshot.records)
     authors = set()
-    if sensitive:
+    if sensitive or capability:
         opening = pr_author_families(info)
         try:
             commits = commit_author_families(f"origin/{base_ref}", head, repo=repo, body=info.get("body") or "")
@@ -6436,12 +6549,14 @@ def cmd_ci(args) -> int:
         except SystemExit:
             if opening:
                 print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
-    held = second_family_check(conclusion, desc, sensitive, families, authors)
-    if held[0] != conclusion:
+    held = second_family_check(conclusion, desc, sensitive, families, authors, capability=capability)
+    if conclusion == "success" and held[0] != conclusion:
+        target_paths = waiver_target_paths(changed, sensitive, capability)
         held = apply_waiver(
             held, comments, key, changed, sensitive, families,
-            sensitive_changed_lines(f"origin/{base_ref}", head, sensitive),
-            base_waiver_policy(f"origin/{base_ref}"), authors)
+            sensitive_changed_lines(f"origin/{base_ref}", head, target_paths),
+            base_waiver_policy(f"origin/{base_ref}"), authors,
+            capability=capability)
     conclusion, desc = held
     carried = {**carried, **snapshot.carried}
     if rec is not None and rec.url in carried:
@@ -6454,7 +6569,11 @@ def cmd_ci(args) -> int:
     if conclusion == "neutral":
         print(f"::warning::{desc}")
     if args.post_status:
-        post_check(repo, pr, head, conclusion, desc, url)
+        _CHECK_SUMMARY_META[(repo, pr, head)] = review_check_body_marker(info.get("body") or "", capability)
+        try:
+            post_check(repo, pr, head, conclusion, desc, url)
+        finally:
+            _CHECK_SUMMARY_META.pop((repo, pr, head), None)
     return 0
 
 
