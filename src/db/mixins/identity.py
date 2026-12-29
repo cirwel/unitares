@@ -296,6 +296,61 @@ class IdentityMixin:
                 )
             return "UPDATE 1" in result
 
+    async def set_response_waiting(
+        self, agent_id: str, *, waiting: bool, lifecycle_event: dict[str, Any],
+    ) -> bool:
+        """Complete a response or resume a wait under the checkpoint row locks.
+
+        The caller has checked ownership. Recheck lifecycle here so a stale
+        cache cannot overwrite a concurrent pause or archival. A refused
+        transition writes nothing. Any partial write must roll back.
+        """
+        from src.agent_metadata_model import AgentMetadata
+
+        target = "waiting_input" if waiting else "active"
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT a.status, i.metadata->'lifecycle_events' AS events
+                      FROM core.agents a JOIN core.identities i ON i.agent_id = a.id
+                     WHERE a.id = $1 AND a.status = i.status
+                       AND i.disabled_at IS NULL AND i.metadata->>'paused_at' IS NULL
+                     FOR UPDATE OF a, i
+                    """, agent_id,
+                )
+                if not row or row["status"] not in ("active", "waiting_input"):
+                    return False
+                if not waiting and row["status"] != "waiting_input":
+                    return False
+
+                events = row["events"]
+                if isinstance(events, str):
+                    events = json.loads(events)
+                history = [*(events or []), lifecycle_event]
+                patch = {
+                    "response_completed": waiting,
+                    "lifecycle_events": history[-AgentMetadata.MAX_LIFECYCLE_EVENTS:],
+                }
+                if waiting:
+                    patch["last_response_at"] = lifecycle_event["timestamp"]
+                else:
+                    patch.update(loop_detected_at=None, loop_cooldown_until=None)
+
+                agent = await conn.execute(
+                    "UPDATE core.agents SET status = $2, updated_at = now() WHERE id = $1",
+                    agent_id, target,
+                )
+                identity = await conn.execute(
+                    """UPDATE core.identities
+                          SET status = $2, metadata = metadata || ($3::text)::jsonb, updated_at = now()
+                        WHERE agent_id = $1""",
+                    agent_id, target, json.dumps(patch),
+                )
+                if agent != "UPDATE 1" or identity != "UPDATE 1":
+                    raise RuntimeError("Incomplete response lifecycle transition")
+        return True
+
     async def pause_agent_with_token(
         self,
         agent_id: str,

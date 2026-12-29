@@ -70,6 +70,7 @@ def action(request, server):
     server.agent_metadata = {TARGET: meta}
     with patch_lifecycle_server(server, require_registered=(TARGET, None)), \
          patch_agent_storage() as storage:
+        storage.set_response_waiting = AsyncMock(return_value=True)
         storage.update_agent = AsyncMock(return_value=True)
         storage.persist_runtime_state = AsyncMock(return_value=True)
         storage.archive_agent = AsyncMock(return_value=True)

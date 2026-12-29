@@ -143,6 +143,11 @@ async def _accept_checkpoint(ctx) -> None:
             "This idempotency key is already bound to different submitted check-in content.",
         ) from exc
     except CheckpointIdentityRefused as exc:
+        if exc.agent_status == exc.identity_status == "waiting_input":
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_REFUSED",
+                "Agent is waiting_input. Call agent(action='resume') before retrying sync_state.",
+            ) from exc
         raise CheckpointBoundaryStop("CHECKPOINT_REFUSED", "Durable identity is not active and consistent.") from exc
     except CheckpointBoundaryStop:
         raise

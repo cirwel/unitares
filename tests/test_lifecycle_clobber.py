@@ -91,20 +91,17 @@ class TestMarkResponseCompletePersistsRuntimeState:
                                     require_registered=(AGENT_ID, None),
                                     **{"src.mcp_handlers.lifecycle.operations.resolve_agent_uuid":
                                        MagicMock(return_value=AGENT_ID)}):
-            storage.update_agent = AsyncMock(return_value=True)
-            storage.persist_runtime_state = AsyncMock(return_value=True)
+            storage.set_response_waiting = AsyncMock(return_value=True)
 
             from src.mcp_handlers.lifecycle.operations import handle_mark_response_complete
             await handle_mark_response_complete({"agent_id": AGENT_ID, "summary": "done"})
 
-            assert storage.persist_runtime_state.await_count >= 1, \
-                "mark_response_complete must persist response_completed=True and " \
-                "last_response_at so they survive force-reload"
-            kwargs = storage.persist_runtime_state.await_args.kwargs
-            assert kwargs.get("response_completed") is True
-            assert kwargs.get("last_response_at")
-            event = kwargs.get("append_lifecycle_event")
-            assert event and event.get("event") == "response_completed"
+            storage.set_response_waiting.assert_awaited_once()
+            kwargs = storage.set_response_waiting.await_args.kwargs
+            assert kwargs["waiting"] is True
+            event = kwargs["lifecycle_event"]
+            assert event["timestamp"] == meta.last_response_at
+            assert event["event"] == "response_completed"
 
 
 class TestSelfRecoveryReviewPersistsRecoveryAttempt:

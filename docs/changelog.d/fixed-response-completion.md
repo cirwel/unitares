@@ -1,0 +1,1 @@
+- **Response completion.** Completing a response and resuming a waiting agent now update both PostgreSQL status records together. Migration 092 repairs confirmed partial completions without activating the agents. After completion, call `agent(action="resume")` before sending a new `sync_state`. An existing checkpoint receipt can still be retrieved while waiting.

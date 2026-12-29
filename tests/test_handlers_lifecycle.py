@@ -396,6 +396,17 @@ class TestMarkResponseComplete:
         return server
 
     @pytest.mark.asyncio
+    async def test_missing_metadata_does_not_commit_completion(self, mock_mcp_server):
+        from src.mcp_handlers.lifecycle.operations import handle_mark_response_complete
+
+        with patch_lifecycle_server(mock_mcp_server, require_registered=("agent-1", None)), \
+             patch_agent_storage() as storage, \
+             patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
+            result = await handle_mark_response_complete({"agent_id": "agent-1"})
+            assert json.loads(result[0].text)["success"] is False
+            storage.set_response_waiting.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_mark_complete_success(self, mock_mcp_server):
         meta = make_agent_meta(status="active")
         mock_mcp_server.agent_metadata = {"agent-1": meta}
@@ -405,8 +416,7 @@ class TestMarkResponseComplete:
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
 
-            mock_storage.update_agent = AsyncMock()
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.set_response_waiting = AsyncMock(return_value=True)
 
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({"agent_id": "agent-1"})
@@ -414,6 +424,7 @@ class TestMarkResponseComplete:
             data = json.loads(result[0].text)
             assert data["success"] is True
             assert data["status"] == "waiting_input"
+            assert "agent(action='resume')" in data["next_action"]
             assert meta.status == "waiting_input"
 
     @pytest.mark.asyncio
@@ -426,8 +437,7 @@ class TestMarkResponseComplete:
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
 
-            mock_storage.update_agent = AsyncMock()
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.set_response_waiting = AsyncMock(return_value=True)
 
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({"agent_id": "agent-1", "summary": "Finished refactoring"})

@@ -584,8 +584,7 @@ class TestQuickResume:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            new_callable=AsyncMock,
+            "src.agent_storage.set_response_waiting", return_value=True,
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -617,8 +616,7 @@ class TestQuickResume:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            new_callable=AsyncMock,
+            "src.agent_storage.set_response_waiting", return_value=True,
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -711,17 +709,13 @@ class TestQuickResume:
             text = json.loads(result[0].text)
             assert "error" in text or "Cannot" in str(text)
 
-    # =====================================================================
-    # Watcher P011 — persist_runtime_state must be called with the
-    # paused_at/loop_detector clears + lifecycle event, and a persist
-    # failure must NOT mutate in-memory state. Mirrors the fix-resume
-    # pattern from operations.py:80-109 / resume.py 3a0de6b.
-    # =====================================================================
-
+    # P011 — persist the recovery attempt and the appropriate transition
+    # before changing the cached agent.
     @pytest.mark.asyncio
-    async def test_quick_resume_persists_runtime_state(self):
+    @pytest.mark.parametrize("status", ["waiting_input", "paused"])
+    async def test_quick_resume_persists_runtime_state(self, status):
         from src.mcp_handlers.lifecycle.self_recovery import handle_quick_resume
-        mock_server = self._make_mock_server()
+        mock_server = self._make_mock_server(status=status)
 
         with patch(
             "src.mcp_handlers.lifecycle.self_recovery.require_registered_agent",
@@ -740,6 +734,8 @@ class TestQuickResume:
             "src.agent_storage.update_agent",
             new_callable=AsyncMock,
         ) as mock_update, patch(
+            "src.agent_storage.set_response_waiting", return_value=True,
+        ) as mock_wait, patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
         ) as mock_persist:
@@ -751,17 +747,27 @@ class TestQuickResume:
             data = text.get("data", text)
             assert data.get("success") is True or data.get("recovered") is True
 
-            mock_update.assert_awaited_once_with("test-uuid", status="active")
-            assert mock_persist.await_count == 2
             attempt_call = mock_persist.await_args_list[0]
             assert attempt_call.args[0] == "test-uuid"
             assert attempt_call.kwargs["recovery_attempt_at"]
-            call = mock_persist.await_args_list[-1]
-            assert call.args[0] == "test-uuid"
-            assert call.kwargs["paused_at"] is None
-            assert call.kwargs["loop_detected_at"] is None
-            assert call.kwargs["loop_cooldown_until"] is None
-            event = call.kwargs["append_lifecycle_event"]
+            if status == "waiting_input":
+                mock_update.assert_not_awaited()
+                mock_persist.assert_awaited_once()
+                mock_wait.assert_awaited_once()
+                assert mock_wait.await_args.args == ("test-uuid",)
+                assert mock_wait.await_args.kwargs["waiting"] is False
+                event = mock_wait.await_args.kwargs["lifecycle_event"]
+                assert mock_server.agent_metadata.get("test-uuid").response_completed is False
+            else:
+                mock_wait.assert_not_awaited()
+                mock_update.assert_awaited_once_with("test-uuid", status="active")
+                assert mock_persist.await_count == 2
+                call = mock_persist.await_args_list[-1]
+                assert call.args[0] == "test-uuid"
+                assert call.kwargs["paused_at"] is None
+                assert call.kwargs["loop_detected_at"] is None
+                assert call.kwargs["loop_cooldown_until"] is None
+                event = call.kwargs["append_lifecycle_event"]
             assert event["event"] == "quick_resumed"
             assert "soak passed" in event["reason"]
             assert "timestamp" in event

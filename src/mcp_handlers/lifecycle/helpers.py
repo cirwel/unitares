@@ -6,6 +6,7 @@ Private utilities used across query, mutation, and operations modules.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Optional, Sequence
 
@@ -137,6 +138,8 @@ async def _resume_with_persistence(
     error_action: str,
     cache_agent_id: Optional[str] = None,
     details_key: str = "agent_id",
+    resume_wait: bool = False,
+    reflection_logged: Optional[bool] = None,
     storage_module=agent_storage,
 ) -> Optional[Sequence[TextContent]]:
     """Apply the canonical persist-first resume pattern.
@@ -151,15 +154,25 @@ async def _resume_with_persistence(
         "reason": reason,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    was_waiting = resume_wait or meta.status == "waiting_input"
     try:
-        await storage_module.update_agent(agent_uuid, status="active")
-        await storage_module.persist_runtime_state(
-            agent_uuid,
-            paused_at=None,
-            loop_detected_at=None,
-            loop_cooldown_until=None,
-            append_lifecycle_event=event_entry,
-        )
+        if was_waiting:
+            if not await storage_module.set_response_waiting(
+                agent_uuid, waiting=False, lifecycle_event=event_entry,
+            ):
+                return [error_response(
+                    "Cannot resume this wait. Check the current lifecycle state.",
+                    error_code="AGENT_NOT_RESUMABLE", error_category="state_error",
+                )]
+        else:
+            await storage_module.update_agent(agent_uuid, status="active")
+            await storage_module.persist_runtime_state(
+                agent_uuid,
+                paused_at=None,
+                loop_detected_at=None,
+                loop_cooldown_until=None,
+                append_lifecycle_event=event_entry,
+            )
         await _invalidate_agent_cache(cache_agent_id or agent_uuid)
     except Exception as e:
         logger.warning(
@@ -172,10 +185,15 @@ async def _resume_with_persistence(
             f"Failed to {error_action} agent '{error_response_id}': persistence error",
             error_code="PERSIST_FAILED",
             error_category="system_error",
-            details={details_key: error_response_id, "cause": str(e)},
+            details={
+                details_key: error_response_id, "cause": str(e),
+                **({"reflection_logged": reflection_logged} if reflection_logged is not None else {}),
+            },
         )]
 
     meta.status = "active"
+    if was_waiting:
+        meta.response_completed = False
     meta.paused_at = None
     clear_loop_detector_state(meta)
     meta.add_lifecycle_event(event_name, reason)
@@ -232,7 +250,7 @@ async def archive_one_agent(
 async def _invalidate_agent_cache(agent_id: str) -> None:
     """Invalidate Redis metadata cache for an agent. Best-effort, never raises."""
     try:
-        await get_metadata_cache().invalidate(agent_id)
+        await asyncio.wait_for(get_metadata_cache().invalidate(agent_id), timeout=1.0)
     except Exception as e:
         logger.debug(f"Cache invalidation failed: {e}")
 

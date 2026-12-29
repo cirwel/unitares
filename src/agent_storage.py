@@ -310,6 +310,16 @@ async def update_agent(
     return True
 
 
+async def set_response_waiting(
+    agent_id: str, *, waiting: bool, lifecycle_event: dict[str, Any],
+) -> bool:
+    """Persist response state, both lifecycle statuses and the event together."""
+    await _ensure_db_ready()
+    return await get_db().set_response_waiting(
+        agent_id, waiting=waiting, lifecycle_event=lifecycle_event,
+    )
+
+
 _RUNTIME_STATE_UNSET = object()
 
 

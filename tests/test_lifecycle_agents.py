@@ -1755,8 +1755,7 @@ class TestMarkResponseComplete:
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
-            mock_storage.update_agent = AsyncMock()
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.set_response_waiting = AsyncMock(return_value=True)
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({"agent_id": "agent-1"})
             data = _parse(result)
@@ -1773,8 +1772,7 @@ class TestMarkResponseComplete:
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
-            mock_storage.update_agent = AsyncMock()
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.set_response_waiting = AsyncMock(return_value=True)
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({
                 "agent_id": "agent-1", "summary": "Done with refactoring",
@@ -1809,7 +1807,7 @@ class TestMarkResponseComplete:
 
     @pytest.mark.asyncio
     async def test_persist_failure_does_not_mutate_meta(self, server):
-        """If update_agent raises, in-memory meta must NOT change (prevents clobber-on-load)."""
+        """If completion raises, in-memory meta must NOT change (prevents clobber-on-load)."""
         meta = make_agent_meta(status="active")
         meta.last_response_at = None
         meta.response_completed = False
@@ -1818,8 +1816,7 @@ class TestMarkResponseComplete:
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
-            mock_storage.update_agent = AsyncMock(side_effect=RuntimeError("DB offline"))
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.set_response_waiting = AsyncMock(side_effect=RuntimeError("DB offline"))
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({"agent_id": "agent-1"})
 
@@ -1873,12 +1870,12 @@ class TestResumeAgent:
 
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
              patch_agent_storage() as mock_storage:
-            mock_storage.update_agent = AsyncMock()
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.set_response_waiting = AsyncMock(return_value=False)
             from src.mcp_handlers.lifecycle.operations import handle_resume_agent
             result = await handle_resume_agent({"agent_id": "agent-1"})
 
             assert "AGENT_NOT_RESUMABLE" in result[0].text
+            mock_storage.set_response_waiting.assert_awaited_once()
             # No mutation, no persist call
             mock_storage.update_agent.assert_not_called()
             meta.add_lifecycle_event.assert_not_called()
@@ -3042,8 +3039,7 @@ class TestMarkResponseCompleteEdgeCases:
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, return_value=mock_graph):
-            mock_storage.update_agent = AsyncMock()
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.set_response_waiting = AsyncMock(return_value=True)
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({"agent_id": "agent-1"})
             data = _parse(result)
