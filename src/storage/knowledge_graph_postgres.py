@@ -1109,6 +1109,26 @@ class KnowledgeGraphPostgres:
             self._schedule_embedding_refresh(old_id)
         return result
 
+    async def resolve_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve corrections with conflict/target-hash metadata, raising on DB failure."""
+        if not discovery_ids:
+            return {}
+        db = await self._get_db()
+        return await db.kg_resolve_corrections(discovery_ids)
+
+    async def resolve_superseded_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve supersession chains with conflict/dead-end metadata, raising on DB failure."""
+        if not discovery_ids:
+            return {}
+        db = await self._get_db()
+        return await db.kg_resolve_supersession(discovery_ids)
+
     async def get_corrected_by(
         self,
         discovery_ids: List[str],
@@ -1190,6 +1210,10 @@ class KnowledgeGraphPostgres:
                 set_clauses.append(f"closure_evidence = ${param_idx}")
                 params.append(closure_evidence_to_json(value))
                 param_idx += 1
+            elif key == "provenance":
+                set_clauses.append(f"provenance = ${param_idx}::jsonb")
+                params.append(json.dumps(value) if value is not None else None)
+                param_idx += 1
 
         self._last_update_error = None
         if not set_clauses and not superseded_by:
@@ -1216,6 +1240,18 @@ class KnowledgeGraphPostgres:
                     [(discovery_id, tag) for tag in normalized_tags],
                 )
 
+        reopening_to_open = updates.get("status") == "open"
+        retire_supersedes_sql = """
+            UPDATE knowledge.discovery_edges
+            SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                'inactive_on_reopen', true,
+                'reopened_at', now()::text,
+                'reopened_by', COALESCE($2::text, 'unknown')
+            )
+            WHERE dst_id = $1
+              AND edge_type = 'supersedes'
+              AND NOT COALESCE((metadata->>'inactive_on_reopen')::boolean, false)
+        """
         if not actor and not superseded_by and normalized_tags is None:
             query = f"""
                 UPDATE knowledge.discoveries
@@ -1224,7 +1260,16 @@ class KnowledgeGraphPostgres:
                 RETURNING id
             """
             async with db.acquire() as conn:
-                result = await conn.fetchval(query, *params)
+                if reopening_to_open and hasattr(conn, "transaction"):
+                    async with conn.transaction():
+                        await acquire_supersedes_advisory_lock(conn)
+                        result = await conn.fetchval(query, *params)
+                        if result is not None:
+                            await conn.execute(retire_supersedes_sql, discovery_id, actor)
+                else:
+                    result = await conn.fetchval(query, *params)
+                    if result is not None and reopening_to_open and hasattr(conn, "execute"):
+                        await conn.execute(retire_supersedes_sql, discovery_id, actor)
             if result is not None and ("summary" in updates or "details" in updates):
                 self._schedule_embedding_refresh(discovery_id)
             return result is not None
@@ -1232,7 +1277,7 @@ class KnowledgeGraphPostgres:
         try:
             async with db.acquire() as conn:
                 async with conn.transaction():
-                    if superseded_by:
+                    if superseded_by or reopening_to_open:
                         await acquire_supersedes_advisory_lock(conn)
                     if set_clauses:
                         query = f"""
@@ -1247,6 +1292,8 @@ class KnowledgeGraphPostgres:
                         if result is None:
                             return False
                     await _sync_tags_in_tx(conn)
+                    if reopening_to_open:
+                        await conn.execute(retire_supersedes_sql, discovery_id, actor)
                     if superseded_by:
                         await insert_supersedes_edge_or_raise(
                             db, conn, superseded_by, discovery_id

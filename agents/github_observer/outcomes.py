@@ -66,10 +66,13 @@ AMBIGUOUS = "ambiguous_footers"
 VERIFICATION_SOURCE = "external_signal"
 PRODUCER = "github_observer"
 
-# Event fields copied into the outcome's ``detail``.
+# Event fields copied into the outcome's ``detail``. ``head_sha`` is the exact
+# pre-merge PR revision tested by CI/review when observed, kept distinct from
+# ``head_sha_at_observation`` (branch head at poll time) and ``merge_commit_sha``.
 _DETAIL_FIELDS = (
     "repo",
     "pr",
+    "head_sha",
     "head_sha_at_observation",
     "merge_commit_sha",
     "observed_at",

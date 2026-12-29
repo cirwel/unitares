@@ -61,6 +61,7 @@ from agents.github_observer.events import (
     review_events,
     run_belongs_to_pr,
     slot_start_times_by_head,
+    tested_merge_head_sha,
     trusted_pr_author,
 )
 from agents.github_observer.outcomes import (
@@ -469,20 +470,28 @@ def collect_pr_events(
     """
     number = int(pr["number"])
     head = pr.get("head") or {}
-    ordered_commits = list(reader.commit_shas(repo, number))
+    ordered_commits = [str(s) for s in reader.commit_shas(repo, number) if s]
     ordered_commit_set = set(ordered_commits)
+    merged_tip_sha = ordered_commits[-1] if ordered_commits else None
+    pr_timeline = list(reader.timeline(repo, number))
+    merged_changes = [
+        e for e in pr_timeline if e.get("event") == "merged" and e.get("id") is not None
+    ]
+    merged_ts = (
+        str(merged_changes[-1].get("created_at"))
+        if merged_changes and merged_changes[-1].get("created_at")
+        else pr.get("merged_at")
+    )
+    prefix = f"{repo_key(pr)}#{number}"
+    has_unseen_merge = any(not seen(f"{prefix}:state:{e['id']}") for e in merged_changes)
     shas = {*ordered_commit_set, *filter(None, [head.get("sha")])}
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
-    pr_timeline = reader.timeline(repo, number)
-    state_ev = pr_state_events(repo, pr, pr_timeline, agent_uuid)
-    merged_ts = pr.get("merged_at") or next(
-        (e.get("observed_at") for e in state_ev if e.get("type") == "github.pr_merged"),
-        None,
-    )
     closed_state_events = [
-        e.get("observed_at")
-        for e in state_ev
-        if e.get("type") == "github.pr_closed" and isinstance(e.get("observed_at"), str)
+        str(e.get("created_at"))
+        for e in pr_timeline
+        if e.get("event") == "closed"
+        and e.get("id") is not None
+        and isinstance(e.get("created_at"), str)
     ]
     closed_ts = (
         (pr.get("closed_at") or (closed_state_events[-1] if closed_state_events else None))
@@ -568,6 +577,20 @@ def collect_pr_events(
         if run.get("id") is None or not run_belongs_to_pr(run, pr, shas):
             continue
         runs.append(run)
+        latest_pre_merge_completed = (
+            run.get("status") == "completed"
+            and isinstance(run.get("updated_at"), str)
+            and bool(run["updated_at"])
+            and isinstance(merged_ts, str)
+            and bool(merged_ts)
+            and run["updated_at"] <= merged_ts
+        )
+        need_tip_history_for_merge = (
+            has_unseen_merge
+            and merged_tip_sha is not None
+            and run.get("head_sha") == merged_tip_sha
+            and not latest_pre_merge_completed
+        )
         run_dt = parse_iso_utc(run.get("updated_at"))
         run_created = parse_iso_utc(run.get("created_at") or run.get("run_started_at"))
         need_for_unopened_claim = any(
@@ -577,11 +600,14 @@ def collect_pr_events(
         ) or any(run_dt is None or run_dt >= p_ts for p_ts in prior_open_timestamps)
         # The run list carries only each run's latest attempt. An earlier
         # attempt that failed before a re-run passed is the "caught by CI"
-        # fact, so read each one not yet written, or still needed to pair an
-        # unopened success claim whose earlier poll could not write it.
+        # fact, so read each one not yet written — and also re-read earlier
+        # attempts on the merged tip when an unseen merge landed while the
+        # latest attempt was still in-progress or post-merge, or when still
+        # needed to pair an unopened success claim whose earlier poll could not
+        # write it.
         for earlier in range(1, int(run.get("run_attempt") or 1)):
             unseen_stage1 = not seen(ci_fingerprint(pr, run["id"], earlier))
-            if unseen_stage1:
+            if unseen_stage1 or need_tip_history_for_merge:
                 runs.append(reader.run_attempt(repo, int(run["id"]), earlier))
             elif need_for_unopened_claim:
                 try:
@@ -635,15 +661,17 @@ def collect_pr_events(
         for chk in fetched:
             if filter_to_sha and chk.get("head_sha") != sha:
                 continue
-            if not optional:
-                current_checks.append(chk)
             dedup = (chk.get("id"), chk.get("status"), chk.get("conclusion"))
             if dedup not in seen_check_keys:
                 seen_check_keys.add(dedup)
+                if not optional:
+                    current_checks.append(chk)
                 all_checks.append(chk)
 
     if current_head_str:
         _load_checks_for_sha(current_head_str, filter_to_sha=False, optional=False)
+    if merged_tip_sha and merged_tip_sha != current_head_str:
+        _load_checks_for_sha(merged_tip_sha, filter_to_sha=True, optional=False)
     if prior_claims or unopened_windows:
         extra_shas: list[str] = []
         prelim_starts = head_start_times(pr, runs, (), pr_commit_shas=shas)
@@ -729,7 +757,7 @@ def collect_pr_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
     # Stage 1 ``ci_result`` events depend strictly on ``current_checks`` (the
-    # current head's check runs, §6a), never on whether check-ins exist.
+    # observed head and PR tip check runs, §6a), never on whether check-ins exist.
     ci_ev = ci_events(
         repo,
         pr,
@@ -739,6 +767,22 @@ def collect_pr_events(
         pr_commit_shas=shas,
         failed_jobs=failed,
         skipped_checks=skipped_checks,
+    )
+    # Only the PR's own ordered commit list (never mutable branch refs or
+    # post-merge orphan pushes) qualifies as a tested PR revision.
+    tested_sha = tested_merge_head_sha(
+        pr,
+        ci_ev,
+        reviews,
+        pr_commit_shas=ordered_commits,
+        merged_at=merged_ts,
+    )
+    state_ev = pr_state_events(
+        repo,
+        pr,
+        pr_timeline,
+        agent_uuid,
+        tested_head_sha=tested_sha,
     )
     claim_ev: list[dict] = []
     claim_records: dict[str, dict[str, Any]] = {}

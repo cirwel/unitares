@@ -8006,3 +8006,163 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
         assert ev.is_success_claim(qual_fail) is False
         assert ev.is_claim_correction(qual_fail) is True
     assert ev.is_success_claim("Added a helper for cases that fail in CI. All tests pass.") is True
+
+
+def test_merged_pr_tested_head_and_stage2_claims_reconcile_post_merge_push(pr_open):
+    """Integration regression across #3775 (tested_merge_head_sha) and Stage 2 claims.
+
+    Verifies single timeline read, mandatory tested-tip check_runs coverage when
+    the branch has a post-merge orphan push, accurate ``head_sha`` vs
+    ``head_sha_at_observation`` on ``github.pr_merged``, and Stage 2 claim
+    lifecycle consistency with no stale merged-head attribution.
+    """
+    tested_sha = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
+    orphan_sha = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
+    squash_sha = "cccc3333cccc3333cccc3333cccc3333cccc3333"
+    merged_pr = dict(
+        pr_open,
+        number=4242,
+        state="closed",
+        draft=False,
+        merged_at="2026-11-14T02:00:00Z",
+        head={"ref": "gemini/merged-topic", "sha": orphan_sha},
+    )
+
+    class PostMergeCombinedReader(FakeReader):
+        def __init__(self, *, ext_fail_on_tested: bool):
+            super().__init__(pulls=[merged_pr])
+            self._ext_fail = ext_fail_on_tested
+            self.timeline_calls = 0
+            self.check_calls: list[str] = []
+
+        def commit_shas(self, repo, number):
+            return [tested_sha]
+
+        def timeline(self, repo, number):
+            self.timeline_calls += 1
+            return [
+                {
+                    "id": 9901,
+                    "event": "merged",
+                    "commit_id": squash_sha,
+                    "created_at": "2026-11-14T02:00:00Z",
+                }
+            ]
+
+        def workflow_runs(self, repo, branch):
+            return [
+                {
+                    "id": 7501,
+                    "workflow_id": 801,
+                    "name": "Tests",
+                    "event": "pull_request",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_sha": tested_sha,
+                    "run_attempt": 2,
+                    "created_at": "2026-11-14T01:05:00Z",
+                    "run_started_at": "2026-11-14T01:40:00Z",
+                    "updated_at": "2026-11-14T01:50:00Z",
+                    "pull_requests": [{"number": 4242}],
+                },
+                {
+                    "id": 7502,
+                    "workflow_id": 802,
+                    "name": "Orphan Guard",
+                    "event": "push",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_sha": orphan_sha,
+                    "run_attempt": 1,
+                    "created_at": "2026-11-14T02:20:00Z",
+                    "run_started_at": "2026-11-14T02:20:00Z",
+                    "updated_at": "2026-11-14T02:30:00Z",
+                    "pull_requests": [],
+                },
+            ]
+
+        def run_attempt(self, repo, run_id, attempt):
+            assert (run_id, attempt) == (7501, 1)
+            return {
+                "id": 7501,
+                "workflow_id": 801,
+                "name": "Tests",
+                "event": "pull_request",
+                "status": "completed",
+                "conclusion": "failure",
+                "head_sha": tested_sha,
+                "run_attempt": 1,
+                "created_at": "2026-11-14T01:05:00Z",
+                "run_started_at": "2026-11-14T01:05:00Z",
+                "updated_at": "2026-11-14T01:20:00Z",
+                "pull_requests": [{"number": 4242}],
+            }
+
+        def failed_jobs(self, repo, run_id, attempt):
+            return ["pytest"]
+
+        def check_runs(self, repo, sha):
+            self.check_calls.append(sha)
+            if self._ext_fail and sha == tested_sha:
+                return [
+                    {
+                        "id": 8801,
+                        "name": "External Security Gate",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "head_sha": tested_sha,
+                        "started_at": "2026-11-14T01:06:00Z",
+                        "completed_at": "2026-11-14T01:55:00Z",
+                        "app": {"slug": "sec-gate"},
+                    }
+                ]
+            return []
+
+        def comments(self, repo, number):
+            return []
+
+    checkins = [_checkin(1401, "2026-11-14T01:10:00Z", "All tests pass.")]
+
+    # Case A: Pre-merge fail -> pre-merge passing rerun on tested_sha; post-merge
+    # orphan push fails after merged_at.
+    r_ok = PostMergeCombinedReader(ext_fail_on_tested=False)
+    evs_ok, untrusted_ok, _ = obs.collect_pr_events(
+        r_ok,
+        REPO,
+        merged_pr,
+        AGENT,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        checkins=checkins,
+    )
+    assert untrusted_ok == 0
+    assert r_ok.timeline_calls == 1
+    assert orphan_sha in r_ok.check_calls and tested_sha in r_ok.check_calls
+    merged_ev_ok = next(e for e in evs_ok if e["type"] == "github.pr_merged")
+    assert merged_ev_ok["head_sha"] == tested_sha
+    assert merged_ev_ok["head_sha_at_observation"] == orphan_sha
+    assert merged_ev_ok["merge_commit_sha"] == squash_sha
+    claims_ok = [e for e in evs_ok if e["type"] == "github.claim_checked"]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"], c["head_sha"]) for c in claims_ok] == [
+        (1401, "open", None, tested_sha),
+        (1401, "closed", "ci_passed", tested_sha),
+    ]
+
+    # Case B: Unrecovered pre-merge external check failure on tested_sha blocks
+    # merged head_sha attribution AND keeps Stage 2 claim open (no false close).
+    r_fail = PostMergeCombinedReader(ext_fail_on_tested=True)
+    evs_fail, _, _ = obs.collect_pr_events(
+        r_fail,
+        REPO,
+        merged_pr,
+        AGENT,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        checkins=checkins,
+    )
+    assert r_fail.timeline_calls == 1
+    merged_ev_fail = next(e for e in evs_fail if e["type"] == "github.pr_merged")
+    assert "head_sha" not in merged_ev_fail
+    assert merged_ev_fail["head_sha_at_observation"] == orphan_sha
+    claims_fail = [e for e in evs_fail if e["type"] == "github.claim_checked"]
+    assert [(c["checkin_state_id"], c["status"], c["closed_by"], c["head_sha"]) for c in claims_fail] == [
+        (1401, "open", None, tested_sha),
+    ]

@@ -244,13 +244,21 @@ def _base(event: str, repo: str, pr: Mapping[str, Any], agent_uuid: str, **field
 
 
 def pr_state_events(
-    repo: str, pr: Mapping[str, Any], timeline: Iterable[Mapping[str, Any]], agent_uuid: str
+    repo: str,
+    pr: Mapping[str, Any],
+    timeline: Iterable[Mapping[str, Any]],
+    agent_uuid: str,
+    *,
+    tested_head_sha: str | None = None,
 ) -> list[dict]:
     """The PR's opening and each later merge, close and reopen.
 
     ``head_sha_at_observation`` is the head when the observer read the pull
     request, not the head at the moment of the event, which GitHub's timeline
-    does not record.
+    does not record. When pre-merge CI or review observations established the
+    exact PR commit tested before ``merged_at``, ``tested_head_sha`` is carried
+    on ``github.pr_merged`` as ``head_sha`` (never inferred from the post-merge
+    branch tip).
     """
     prefix = f"{repo_key(pr)}#{_number(pr)}"
     head_sha = (pr.get("head") or {}).get("sha")
@@ -287,8 +295,113 @@ def pr_state_events(
         )
         if change["event"] == "merged":
             event["merge_commit_sha"] = change.get("commit_id")
+            if tested_head_sha:
+                event["head_sha"] = tested_head_sha
         events.append(event)
     return events
+
+
+def tested_merge_head_sha(
+    pr: Mapping[str, Any],
+    ci_result_events: Iterable[Mapping[str, Any]],
+    review_record_events: Iterable[Mapping[str, Any]] = (),
+    *,
+    pr_commit_shas: Iterable[str] = (),
+    merged_at: str | None = None,
+) -> str | None:
+    """Return the PR's merged tip SHA iff pre-merge CI/review verified that exact commit.
+
+    Checks only the final commit in ``pr_commit_shas`` when the PR commit
+    listing is complete (refusing GitHub's 250-commit listing cap when the
+    true tip cannot be confirmed). Evaluates all pre-merge ``ci_result``
+    events on that SHA grouped by workflow/check so an unrecovered failure in
+    one workflow vetoes another workflow's green check (e.g. lint passing
+    while tests fail on an admin-merged PR).
+    """
+    ordered_commits = [str(s) for s in pr_commit_shas if s]
+    if not ordered_commits:
+        return None
+    total_pr_commits = pr.get("commits")
+    if isinstance(total_pr_commits, int) and total_pr_commits > len(ordered_commits):
+        return None
+    target_sha = ordered_commits[-1]
+    observed_branch_tip = (pr.get("head") or {}).get("sha")
+    if len(ordered_commits) >= 250 and observed_branch_tip != target_sha:
+        return None
+
+    effective_merged_at = merged_at if merged_at is not None else pr.get("merged_at")
+    if not isinstance(effective_merged_at, str) or not effective_merged_at:
+        return None
+
+    latest_ci_by_check: dict[tuple[str, str, str, str], tuple[tuple[str, int, int], str]] = {}
+    for idx, ev in enumerate(ci_result_events):
+        if ev.get("head_sha") != target_sha:
+            continue
+        obs = ev.get("observed_at")
+        if not isinstance(obs, str) or not obs or obs > effective_merged_at:
+            continue
+        conclusion = str(ev.get("conclusion") or "").strip().lower()
+        if not conclusion:
+            continue
+        source = str(ev.get("source") or "ci")
+        raw_app = ev.get("app")
+        if source == "check":
+            app_id = (
+                str(raw_app)
+                if raw_app
+                else f"unattributed-check-{ev.get('check_run_id') if ev.get('check_run_id') is not None else idx}"
+            )
+        else:
+            app_id = str(raw_app or "")
+        run_scope = (
+            str(ev["run_id"])
+            if source == "actions" and ev.get("run_id") is not None
+            else ""
+        )
+        check_name = str(
+            ev.get("workflow")
+            or ev.get("check_run_id")
+            or ev.get("run_id")
+            or f"unnamed-{idx}"
+        )
+        attempt = int(ev.get("attempt") or 0)
+        check_seq = int(ev.get("check_run_id") or 0)
+        order_key = (obs, attempt, check_seq)
+        key = (source, app_id, run_scope, check_name)
+        prev = latest_ci_by_check.get(key)
+        if prev is None or order_key >= prev[0]:
+            latest_ci_by_check[key] = (order_key, conclusion)
+
+    non_failing_conclusions = {"success", "neutral", "skipped"}
+    if latest_ci_by_check:
+        latest_conclusions = [c for _ord, c in latest_ci_by_check.values()]
+        if any(c not in non_failing_conclusions for c in latest_conclusions):
+            return None
+        if any(c == "success" for c in latest_conclusions):
+            return target_sha
+
+    has_clean_review = False
+    for ev in review_record_events:
+        if ev.get("head_sha") != target_sha:
+            continue
+        obs = ev.get("observed_at")
+        if not isinstance(obs, str) or not obs or obs > effective_merged_at:
+            continue
+        verdict = str(ev.get("verdict") or "").strip().upper()
+        findings_n = int(ev.get("findings") or 0)
+        disposed = bool(ev.get("disposed"))
+        # review_record carries raw marker attributes (raw=True) without the
+        # comment body needed to check review_gate.dispositions_complete, so any
+        # FINDINGS record (including disposed=True) or non-zero finding count on
+        # target_sha blocks review-only accreditation.
+        if verdict == "FINDINGS" or findings_n > 0:
+            return None
+        if verdict == "CLEAN" and not disposed and bool(ev.get("key")):
+            has_clean_review = True
+
+    if has_clean_review:
+        return target_sha
+    return None
 
 
 def ci_events(
