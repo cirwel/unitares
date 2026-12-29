@@ -375,7 +375,7 @@ async def _pg_get_session_binding_raw(
             normalized["label"] = row["agent_label"]
         return normalized, True
     except Exception as e:
-        logger.warning(f"[SESSION_HEAL] PostgreSQL binding re-read failed for {session_id[:20]}...: {e}")
+        logger.warning(f"[SESSION_HEAL] PostgreSQL binding re-read failed ({type(e).__name__})")
         return None, False
 
 
@@ -441,7 +441,7 @@ async def _pg_heal_session_binding(
             return "rejected"
         return "error"
     except Exception as e:
-        logger.warning(f"[SESSION_HEAL] PG rebind heal failed for {session_id[:20]}...: {e}")
+        logger.warning(f"[SESSION_HEAL] PG rebind heal failed ({type(e).__name__})")
         return "error"
 
 
