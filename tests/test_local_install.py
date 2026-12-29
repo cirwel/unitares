@@ -973,11 +973,21 @@ def _fake_tools(tmp_path, monkeypatch, listings: dict[str, str]) -> Path:
     for program, listing in listings.items():
         (tmp_path / f"{program}.list").write_text(listing)
         script = bin_dir / program
-        script.write_text(
-            "#!/bin/sh\n"
-            f'echo "{program} $*" >> "{calls}"\n'
-            f'if [ "$2" = list ] || [ "$2" = config ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
-        )
+        if program == "opencode":
+            script.write_text(
+                "#!/bin/sh\n"
+                f'echo "{program} $*" >> "{calls}"\n'
+                f'if [ "$2" = config ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
+                f'if [ "$2" = add ]; then\n'
+                f'  printf \'%s\\n\' \'[{{"type":"document","info":{{"mcp":{{"servers":{{"unitares":{{"type":"local","command":["uvx","unitares"]}}}}}}}}}}]\' > "{tmp_path / (program + ".list")}"\n'
+                'fi\n'
+            )
+        else:
+            script.write_text(
+                "#!/bin/sh\n"
+                f'echo "{program} $*" >> "{calls}"\n'
+                f'if [ "$2" = list ]; then /bin/cat "{tmp_path / (program + ".list")}"; fi\n'
+            )
         script.chmod(0o755)
     uvx = bin_dir / "uvx"
     uvx.write_text("#!/bin/sh\nexit 0\n")
@@ -1439,20 +1449,17 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
     assert not _added(calls_v2_override)
     assert "OpenCode  set up\n" in capsys.readouterr().out
 
-    # v1 fallback shape with enabled=false preserved even when a later doc omits enabled,
-    # and non-server metadata dicts under `mcp` are ignored.
+    # v1 fallback: flag-only override in a later doc disables an earlier entry,
+    # and a non-server metadata dict under an `_ours` name is ignored.
     v1_dir = tmp_path / "v1"
     v1_dir.mkdir()
     calls2 = _fake_tools(v1_dir, monkeypatch, {
         "opencode": json.dumps([
             {"type": "document", "path": "/global/opencode.json", "info": {
-                "mcp": {
-                    "unitares": {"type": "local", "enabled": False},
-                    "defaults": {"timeout": 30},
-                },
+                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
             }},
             {"type": "document", "path": "/project/opencode.json", "info": {
-                "mcp": {"unitares": {"type": "local", "command": ["uvx", "unitares"]}},
+                "mcp": {"unitares": {"enabled": False}},
             }},
         ]),
     })
@@ -1462,6 +1469,33 @@ def test_opencode_existing_and_disabled_servers_cover_v2_v1_and_deep_merge(tmp_p
     out2 = capsys.readouterr().out
     assert "OpenCode  set up, but turned off in its settings" in out2
     assert "enable unitares in your OpenCode config (e.g. ~/.config/opencode/opencode.json)" in out2
+
+    # Non-server dict under `unitares` (no type/command/url) is ignored -> not set up.
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir()
+    _fake_tools(meta_dir, monkeypatch, {
+        "opencode": json.dumps([
+            {"type": "document", "path": "/global/opencode.json", "info": {
+                "mcp": {"unitares": {"timeout": 30}},
+            }},
+        ]),
+    })
+    _answers(monkeypatch, False)
+    local_install._welcome(_home(meta_dir), 8767)
+    assert "OpenCode  not set up" in capsys.readouterr().out
+
+    # Interactive/no-op opencode `add` that exits 0 without writing config is caught.
+    noop_dir = tmp_path / "noop"
+    noop_dir.mkdir()
+    noop_calls = _fake_tools(noop_dir, monkeypatch, {"opencode": json.dumps([])})
+    (noop_dir / "bin" / "opencode").write_text(
+        f'#!/bin/sh\necho "opencode $*" >> "{noop_calls}"\n'
+        'if [ "$2" = config ]; then echo "[]"; fi\nexit 0\n'
+    )
+    (noop_dir / "bin" / "opencode").chmod(0o755)
+    _answers(monkeypatch, True)
+    local_install._welcome(_home(noop_dir), 8767)
+    assert "OpenCode: not set up (entry did not appear in opencode config)." in capsys.readouterr().out
 
 
 def test_connect_subcommand_offers_newly_installed_agent_after_welcome(tmp_path, monkeypatch, capsys):

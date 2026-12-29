@@ -942,15 +942,19 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
                             cfg.get("disabled") is not True and cfg.get("enabled") is not False
                         )
             # v1 fallback shape: `mcp.<name>` directly under `mcp`. Require a
-            # server-shaped key so non-server metadata dicts are ignored.
+            # server-shaped key on first definition, while allowing later docs
+            # to toggle `enabled`/`disabled` on an already-defined server.
             for name, cfg in mcp.items():
-                if name != "servers" and isinstance(cfg, dict) and any(k in cfg for k in ("type", "command", "url")):
+                key = str(name)
+                if name != "servers" and isinstance(cfg, dict) and (
+                    key in by_name or any(k in cfg for k in ("type", "command", "url"))
+                ):
                     if "disabled" in cfg or "enabled" in cfg:
-                        by_name[str(name)] = (
+                        by_name[key] = (
                             cfg.get("disabled") is not True and cfg.get("enabled") is not False
                         )
                     else:
-                        by_name.setdefault(str(name), True)
+                        by_name.setdefault(key, True)
         return [(name, on, False) for name, on in by_name.items()]
     if tool.program == "claude":
         # Claude Code: one "name: command - status" line per server.
@@ -1140,9 +1144,10 @@ def _welcome(
 ) -> None:
     """Set up this computer's agents, check the connection, say what to try.
 
-    The first time in full (or whenever `unitares connect` is run). After that,
-    plugin users among others type `unitares` after each restart, so only what
-    still needs doing is shown.
+    The first time in full. With `offer_missing=True` (`unitares connect`),
+    re-checks installed agents and offers to connect any missing ones without
+    repeating or consuming the first-run walkthrough when `record_welcome=False`.
+    After the first run, bare `unitares` shows only what still needs doing.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1206,6 +1211,11 @@ def _welcome(
                         )[-1]
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         failure = str(exc)
+                    if failure is None and tool.program == "opencode":
+                        # Guard against older interactive OpenCode releases that
+                        # cancel on closed stdin with exit 0 without writing config.
+                        if _listing(path, tool, home).state != "connected":
+                            failure = "entry did not appear in opencode config"
                     if failure is None:
                         print(f"  {tool.name}: set up. Its next new session can use UNITARES.")
                     else:
@@ -1269,7 +1279,7 @@ def cli_main(argv: list[str] | None = None) -> int:
         metavar="{status,stop,connect}",
         help="status: show whether it is running and where your data and settings are. "
         "stop: stop the server and keep your data. "
-        "connect: detect installed agents and offer to connect any missing ones.",
+        "connect: start the server if needed, detect installed agents, and offer to connect any missing ones.",
     )
     parser.add_argument("--version", action="version", version=f"unitares {_installed_version()}")
     args = parser.parse_args(argv)
