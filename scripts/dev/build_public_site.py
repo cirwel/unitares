@@ -232,7 +232,7 @@ def page(
     nav: str,
     source_path: str,
     body: str,
-    canonical_url: str = SITE_URL,
+    canonical_url: str,
 ) -> str:
     """Fill the shared shell. ``nav`` names the section to mark as current."""
     text = PAGE_TEMPLATE.read_text(encoding="utf-8")
@@ -617,13 +617,16 @@ def latest_drift_audit() -> Path | None:
 
 
 def build(out_dir: Path, cname: str | None) -> None:
+    cname = cname.strip() if cname else None
+    canonical_base = f"https://{cname}/" if cname else SITE_URL
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(FAVICON, out_dir / "favicon.svg")
     for name in SITE_ASSETS:
         shutil.copyfile(ASSETS / name, out_dir / name)
 
     def _write(name: str, **fields: str) -> None:
-        canonical_url = SITE_URL if name == "index.html" else f"{SITE_URL}{name}"
+        path = "" if name == "index.html" else name
+        canonical_url = f"{canonical_base}{path}"
         out_dir.joinpath(name).write_text(
             page(canonical_url=canonical_url, **fields), encoding="utf-8"
         )
@@ -725,7 +728,7 @@ def build(out_dir: Path, cname: str | None) -> None:
 
     # Optional custom domain for GitHub Pages.
     if cname:
-        out_dir.joinpath("CNAME").write_text(cname.strip() + "\n", encoding="utf-8")
+        out_dir.joinpath("CNAME").write_text(cname + "\n", encoding="utf-8")
 
     print(f"Built public site -> {out_dir} ({'with' if cname else 'no'} CNAME)")
 

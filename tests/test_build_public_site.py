@@ -451,6 +451,13 @@ def test_build_writes_normalized_cname(tmp_path):
     assert (tmp_path / "CNAME").read_text(encoding="utf-8") == (
         "docs.example.org\n"
     )
+    for filename, url in (
+        ("index.html", "https://docs.example.org/"),
+        ("glossary.html", "https://docs.example.org/glossary.html"),
+    ):
+        content = (tmp_path / filename).read_text(encoding="utf-8")
+        assert f'<link rel="canonical" href="{url}">' in content
+        assert f'<meta property="og:url" content="{url}">' in content
 
 
 def test_build_rewrites_relative_markdown_links_to_github_blobs(tmp_path):
