@@ -6018,3 +6018,96 @@ def test_questions_do_not_open_or_close_claims_and_multi_pr_excerpts_scope_per_p
         checked_head_shas={head_a},
     )
     assert evs_trunc == []
+
+
+def test_collector_scopes_multi_pr_excerpt_before_planning_historical_attempt_reads(pr_open):
+    """Codex P1: a failure clause for PR #2 in the same check-in must not suppress
+    re-reading PR #1's already-seen failed attempt 1 when attempt 2 passed."""
+    head_a = "262a42ab60980bbfcb40f6edc2d84bc3fa8662d4"
+    pr1 = dict(pr_open, number=1, head={"sha": head_a, "ref": "feat/pr-1"})
+    pr2 = dict(pr_open, number=2, head={"sha": HEAD, "ref": "feat/pr-2"})
+
+    class MultiPrAttemptReader(FakeReader):
+        def __init__(self):
+            super().__init__(pulls=[pr1, pr2])
+            self.attempt_reads: list[tuple[int, int]] = []
+
+        def timeline(self, repo, number):
+            return []
+
+        def commit_shas(self, repo, number):
+            return [head_a] if number == 1 else [HEAD]
+
+        def workflow_runs(self, repo, branch):
+            if branch == "feat/pr-1":
+                base_run = next(
+                    r for r in super().workflow_runs(repo, branch) if r["name"] == "Tests"
+                )
+                return [
+                    dict(
+                        base_run,
+                        id=9101,
+                        name="Tests",
+                        head_sha=head_a,
+                        head_branch="feat/pr-1",
+                        status="completed",
+                        conclusion="success",
+                        run_attempt=2,
+                        created_at="2026-11-14T00:06:00Z",
+                        run_started_at="2026-11-14T00:15:00Z",
+                        updated_at="2026-11-14T00:20:00Z",
+                        pull_requests=[{"number": 1}],
+                    )
+                ]
+            return []
+
+        def run_attempt(self, repo, run_id, attempt):
+            self.attempt_reads.append((run_id, attempt))
+            base_run = next(
+                r for r in super().workflow_runs(repo, "feat/pr-1") if r["name"] == "Tests"
+            )
+            return dict(
+                base_run,
+                id=9101,
+                name="Tests",
+                head_sha=head_a,
+                head_branch="feat/pr-1",
+                status="completed",
+                conclusion="failure",
+                run_attempt=1,
+                created_at="2026-11-14T00:06:00Z",
+                run_started_at="2026-11-14T00:07:00Z",
+                updated_at="2026-11-14T00:10:00Z",
+                pull_requests=[{"number": 1}],
+            )
+
+        def check_runs(self, repo, sha):
+            return []
+
+    reader = MultiPrAttemptReader()
+    # Mark attempt 1's Stage 1 CI event as already seen so only the claim read planner
+    # causes run_attempt(9101, 1) to be fetched.
+    already_seen = {f"{RID}#1:ci:9101:1"}
+    out = io.StringIO()
+    obs.run_cycle(
+        reader,
+        [REPO],
+        obs.DryRunWriter(out),
+        seen=lambda fp: fp in already_seen,
+        mark=lambda fp, t: None,
+        since=SINCE,
+        trusted_apps={APP_ID: APP_ACTOR_ID},
+        timeline_reader=_StaticTimelineReader(
+            {AGENT: [_checkin(1210, "2026-11-14T00:05:00Z", "PR #1: tests pass. PR #2: tests are failing.")]}
+        ),
+    )
+    assert (9101, 1) in reader.attempt_reads
+    claims = [
+        json.loads(line)
+        for line in out.getvalue().splitlines()
+        if json.loads(line)["type"] == "github.claim_checked"
+    ]
+    assert [(c["pr"], c["checkin_state_id"], c["status"], c["closed_by"]) for c in claims] == [
+        (1, 1210, "open", None),
+        (1, 1210, "closed", "ci_passed"),
+    ]

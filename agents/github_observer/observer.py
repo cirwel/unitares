@@ -42,6 +42,7 @@ from agents.github_observer.events import (
     EVENT_TYPES,
     agent_uuid_from_body_html,
     checkin_applies_to_pr,
+    scoped_excerpt_for_pr,
     ci_events,
     ci_fingerprint,
     claim_checked_events,
@@ -518,7 +519,17 @@ def collect_pr_events(
                 pr_end_at=current_pr_summary.get("end_at"),
             ):
                 continue
-            scoped_checkins.append((int(item["state_id"]), c_dt, clean_excerpt))
+            scoped_excerpt = scoped_excerpt_for_pr(
+                clean_excerpt,
+                repo,
+                number,
+                current_head_ref,
+                agent_prs=agent_prs,
+                other_agent_prs=other_agent_prs,
+            )
+            if not scoped_excerpt:
+                continue
+            scoped_checkins.append((int(item["state_id"]), c_dt, scoped_excerpt))
         scoped_checkins.sort(key=lambda row: (row[1], row[0]))
 
     unopened_windows: list[tuple[datetime, datetime]] = []
