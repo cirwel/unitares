@@ -7479,13 +7479,51 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
         == ""
     )
 
-    # 2. Codex P2: Markdown blockquotes must not open or close claims, while
-    # unquoted follow-on text and mid-line '>' operators remain active.
-    assert ev.is_success_claim("Documented the example:\n> All tests pass.") is False
-    assert ev.is_claim_correction("Documented the example:\n> CI failed.") is False
-    assert ev.is_success_claim("> CI failed.\nAll tests pass.") is True
-    assert ev.is_claim_correction("> All tests pass.\nCI failed on integration.") is True
-    assert ev.is_success_claim("Coverage > 90% and all tests pass.") is True
+    # 2. Codex P2 / P1: Markdown blockquotes must not open or close claims — both
+    # in raw multiline strings AND after production ``make_report_excerpt()``
+    # whitespace collapsing — without guessing where a flattened quote ends,
+    # while preserving ordinary claims, corrections, raw multiline follow-ons,
+    # preceding unquoted text, and numeric '>' comparisons.
+    from src.report_excerpt import make_report_excerpt
+
+    raw_quote_pos = "Documented the example:\n> All tests pass."
+    raw_quote_neg = "Documented the example:\n> CI failed."
+    raw_follow_pos = "> CI failed.\nAll tests pass."
+    raw_follow_neg = "> All tests pass.\nCI failed on integration."
+    raw_quote_multi_sent = "Documented the example:\n> First sentence. All tests pass."
+    raw_quote_semi = "Documented the example:\n> All tests pass; CI failed."
+    flat_quote_pos = make_report_excerpt(raw_quote_pos)
+    flat_quote_neg = make_report_excerpt(raw_quote_neg)
+    flat_follow_pos = make_report_excerpt(raw_follow_pos)
+    flat_quote_multi_sent = make_report_excerpt(raw_quote_multi_sent)
+    flat_quote_semi = make_report_excerpt(raw_quote_semi)
+    flat_ordinary_claim = make_report_excerpt("All tests pass.")
+    flat_ordinary_corr = make_report_excerpt("CI failed on integration.")
+    flat_preceding_claim = make_report_excerpt("All tests pass.\n> CI failed.")
+    assert flat_quote_pos == "Documented the example: > All tests pass."
+    assert flat_quote_neg == "Documented the example: > CI failed."
+
+    for ex_pos in (
+        raw_quote_pos,
+        flat_quote_pos,
+        flat_quote_multi_sent,
+        flat_follow_pos,
+        raw_quote_semi,
+        flat_quote_semi,
+    ):
+        assert ev.is_success_claim(ex_pos) is False
+    for ex_neg in (raw_quote_neg, flat_quote_neg, raw_quote_semi, flat_quote_semi):
+        assert ev.is_claim_correction(ex_neg) is False
+    assert ev.is_success_claim(raw_follow_pos) is True
+    assert ev.is_claim_correction(raw_follow_neg) is True
+    assert ev.is_success_claim(raw_follow_neg) is False
+    assert ev.is_success_claim(flat_ordinary_claim) is True
+    assert ev.is_claim_correction(flat_ordinary_corr) is True
+    assert ev.is_success_claim(flat_preceding_claim) is True
+    assert ev.is_claim_correction(flat_preceding_claim) is False
+    assert ev.is_success_claim(make_report_excerpt("Coverage > 90% and all tests pass.")) is True
+    assert ev.is_success_claim(make_report_excerpt("Coverage: > 90% and all tests pass.")) is True
+    assert ev.is_success_claim(make_report_excerpt("Coverage: >= 90% and all tests pass.")) is True
 
     wf_fail_only = [
         {
@@ -7507,7 +7545,11 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
         REPO,
         pr_a,
         ci_fail_only,
-        [_checkin(1270, "2026-11-14T00:05:00Z", "Documented the example:\n> All tests pass.")],
+        [
+            _checkin(1270, "2026-11-14T00:05:00Z", raw_quote_pos),
+            _checkin(1274, "2026-11-14T00:06:00Z", flat_quote_pos),
+            _checkin(1276, "2026-11-14T00:07:00Z", flat_quote_multi_sent),
+        ],
         AGENT,
         pr_commit_shas=[head_a],
         checked_head_shas={head_a},
@@ -7520,7 +7562,7 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
         REPO,
         pr_a,
         ci_fail_only,
-        [_checkin(1271, "2026-11-14T00:05:00Z", "> CI failed.\nAll tests pass.")],
+        [_checkin(1271, "2026-11-14T00:05:00Z", raw_follow_pos)],
         AGENT,
         pr_commit_shas=[head_a],
         checked_head_shas={head_a},
@@ -7535,8 +7577,9 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
         pr_a,
         ci_fail_only,
         [
-            _checkin(1271, "2026-11-14T00:05:00Z", "> CI failed.\nAll tests pass."),
-            _checkin(1272, "2026-11-14T00:12:00Z", "Documented the example:\n> CI failed."),
+            _checkin(1271, "2026-11-14T00:05:00Z", raw_follow_pos),
+            _checkin(1272, "2026-11-14T00:12:00Z", raw_quote_neg),
+            _checkin(1275, "2026-11-14T00:13:00Z", flat_quote_neg),
         ],
         AGENT,
         prior_claims={1271: saved_1271},
@@ -7552,8 +7595,8 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
         pr_a,
         ci_fail_only,
         [
-            _checkin(1271, "2026-11-14T00:05:00Z", "> CI failed.\nAll tests pass."),
-            _checkin(1273, "2026-11-14T00:12:00Z", "> All tests pass.\nCI failed on integration."),
+            _checkin(1271, "2026-11-14T00:05:00Z", raw_follow_pos),
+            _checkin(1273, "2026-11-14T00:12:00Z", raw_follow_neg),
         ],
         AGENT,
         prior_claims={1271: saved_1271},
@@ -7564,6 +7607,38 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
     )
     assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_follow_close] == [
         (1271, "closed", "agent_checkin"),
+    ]
+
+    evs_flat_ordinary_open, recs_flat_ordinary = ev.claim_checked_events(
+        REPO,
+        pr_a,
+        ci_fail_only,
+        [_checkin(1277, "2026-11-14T00:05:00Z", flat_ordinary_claim)],
+        AGENT,
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+        run_events_by_id={9951: "pull_request"},
+        run_workflow_ids_by_id={9951: 501},
+    )
+    assert [(e["checkin_state_id"], e["status"]) for e in evs_flat_ordinary_open] == [(1277, "open")]
+    saved_1277 = json.loads(json.dumps(next(iter(recs_flat_ordinary.values()))))
+    evs_flat_ordinary_close, _ = ev.claim_checked_events(
+        REPO,
+        pr_a,
+        ci_fail_only,
+        [
+            _checkin(1277, "2026-11-14T00:05:00Z", flat_ordinary_claim),
+            _checkin(1278, "2026-11-14T00:12:00Z", flat_ordinary_corr),
+        ],
+        AGENT,
+        prior_claims={1277: saved_1277},
+        pr_commit_shas=[head_a],
+        checked_head_shas={head_a},
+        run_events_by_id={9951: "pull_request"},
+        run_workflow_ids_by_id={9951: 501},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_flat_ordinary_close] == [
+        (1277, "closed", "agent_checkin"),
     ]
 
     # 3. Codex P1: queued replacement external check followed by completion across polls.

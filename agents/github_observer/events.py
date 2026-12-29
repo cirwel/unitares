@@ -888,14 +888,26 @@ def _clause_has_valid_claim(clause: str, claim_pattern: re.Pattern[str]) -> bool
 
 
 _CODE_AND_QUOTE_RE = re.compile(
-    r"```.*?```|^[ \t]*>[^\n]*|`[^`\n]+`|\"[^\"\n]+\"|\u201c[^\u201d\n]+\u201d",
-    re.DOTALL | re.MULTILINE,
+    r"```.*?```|`[^`\n]+`|\"[^\"\n]+\"|\u201c[^\u201d\n]+\u201d",
+    re.DOTALL,
 )
+_BLOCKQUOTE_LINE_RE = re.compile(r"^[ \t]*>[^\n]*", re.MULTILINE)
+_FLATTENED_BLOCKQUOTE_RE = re.compile(r"(?:^|[:.!?;)\]][ \t]+)>+(?![ \t]*[0-9=]).*$")
 
 
 def _strip_quoted_and_code_examples(text: str) -> str:
-    """Remove Markdown code blocks, blockquote lines, inline code spans, and double-quoted examples."""
-    return _CODE_AND_QUOTE_RE.sub(" ", text)
+    """Remove Markdown code blocks, inline code spans, double-quoted examples, and blockquotes.
+
+    Multiline inputs preserve line boundaries, so only ``>`` lines are removed
+    and unquoted follow-on lines remain active. Single-line excerpts flattened
+    by ``make_report_excerpt()`` have lost original line boundaries, so once a
+    Markdown blockquote starts we drop the quoted tail rather than guessing
+    where the quotation ended.
+    """
+    cleaned = _CODE_AND_QUOTE_RE.sub(" ", text)
+    if "\n" in cleaned:
+        return _BLOCKQUOTE_LINE_RE.sub(" ", cleaned)
+    return _FLATTENED_BLOCKQUOTE_RE.sub(" ", cleaned)
 
 
 def _split_clauses_with_seps(excerpt: str) -> list[tuple[str, str]]:
