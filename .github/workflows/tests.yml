@@ -244,9 +244,9 @@ jobs:
         # the smallest letter group. Each job gets its own DB and filesystem,
         # avoiding the shared-state hazards of pytest-xdist.
         #
-        # Keep four isolated runners; balance by observed elapsed time rather
-        # than filename counts. The Oct 20 runs left u-z idle for ~5 minutes.
-        # Moving e, l-m and s-t gives a-d / e-k / l-r / s-z + nested/agents.
+        # Keep stable job identities. Move the slow queue simulation to the
+        # lighter s-z leg on both interpreters. The gate test executes the
+        # selector and verifies an exact partition including both test roots.
         # Measurements and limits: docs/operations/ci-coverage-validation.md.
         shard: [tests-a-d, tests-e-k, tests-l-r, tests-s-z-and-agents]
 
@@ -337,10 +337,14 @@ jobs:
             targets=(tests/test_[e-k]*.py)
             ;;
           tests-l-r)
-            targets=(tests/test_[l-r]*.py)
+            targets=()
+            for file in tests/test_[l-r]*.py; do
+              [[ "$file" == tests/test_pr_babysitter_queue.py ]] || targets+=("$file")
+            done
             ;;
           tests-s-z-and-agents)
-            targets=(tests/test_[s-z]*.py agents/ tests/*/ tests/smoke_test.py)
+            targets=(tests/test_[s-z]*.py agents/ tests/*/ tests/smoke_test.py
+                     tests/test_pr_babysitter_queue.py)
             ;;
           *)
             echo "unknown test shard: ${{ matrix.shard }}" >&2
@@ -353,7 +357,8 @@ jobs:
           covargs=(--cov=src --cov=agents/sdk/src/unitares_sdk --cov=agents --cov-report=)
         fi
         python -m pytest "${targets[@]}" -q -ra \
-          "${covargs[@]}" --durations=25 --durations-min=0.5
+          "${covargs[@]}" --durations=25 --durations-min=0.5 \
+          -p scripts.ci.shard_timing --shard-timings="$RUNNER_TEMP/shard-timing.json"
 
     - name: Upload shard coverage data
       if: ${{ always() && matrix.python-version == env.COVERAGE_LEG }}
@@ -364,6 +369,16 @@ jobs:
         include-hidden-files: true
         if-no-files-found: warn
         retention-days: 1
+
+    - name: Upload file timings
+      timeout-minutes: 1
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: timings-${{ matrix.python-version }}-${{ matrix.shard }}
+        path: ${{ runner.temp }}/shard-timing.json
+        retention-days: 14
+        if-no-files-found: warn
 
   test:
     # Preserve the branch-protection context while the expensive work fans out

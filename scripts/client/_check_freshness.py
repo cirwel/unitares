@@ -896,29 +896,16 @@ def _transition_records(root: str, projects_root: str, skills_dir: Path, name: s
     return needed
 
 
-def prune_attestations(root: str, projects_root: str, keep: int) -> int:
-    """Delete all but the newest `keep` attestations per skill, never one
-    that still vouches for the current skill text.
-
-    While a record for the SKILL.md on disk exists, every such record vouches
-    and no other does (src/skill_attestations.py), so file-name recency alone
-    is not a safe pruning key. Beyond the newest `keep`, pruning retains the
-    newest record that certified the current text, and every current-text
-    record carrying a (source, digest) pair no retained current-text record
-    carries. What goes is history for other skill text and current-text
-    records whose every pair is covered elsewhere. That set is exactly what
-    the mirror sync's direction guard (scripts/dev/skills_direction_guard.py)
-    lets `rsync --delete` remove, so a prune never leaves the sync refusing,
-    and a source whose digest is not visible here keeps its voucher too.
-    A record whose recorded transition leads to a cited source's current
-    content is kept as well, whatever text it certified, while it is inside
-    the AGING window: a branch holding another version of the skill may
-    depend on it (see _transition_records for the window's limit).
-    """
+def plan_prune_attestations(
+    root: str, projects_root: str, keep: int
+) -> tuple[list[Path], int, int]:
+    """Return ``(removable_paths, retained_count, carrying_count)`` using the exact
+    retention rules of :func:`prune_attestations`, without deleting anything."""
     skills_dir = Path(root) / "skills"
     base = skills_dir / ATTESTATIONS_DIR
     keep = max(keep, 1)
-    removed = retained = carrying = 0
+    removable: list[Path] = []
+    retained = carrying = 0
     if base.is_dir():
         for adir in sorted(p for p in base.iterdir() if p.is_dir()):
             skill_md = skills_dir / adir.name / "SKILL.md"
@@ -953,8 +940,34 @@ def prune_attestations(root: str, projects_root: str, keep: int) -> int:
             kept |= carriers
             for path in paths:
                 if path not in kept:
-                    path.unlink()
-                    removed += 1
+                    removable.append(path)
+    return removable, retained, carrying
+
+
+def prune_attestations(root: str, projects_root: str, keep: int) -> int:
+    """Delete all but the newest `keep` attestations per skill, never one
+    that still vouches for the current skill text.
+
+    While a record for the SKILL.md on disk exists, every such record vouches
+    and no other does (src/skill_attestations.py), so file-name recency alone
+    is not a safe pruning key. Beyond the newest `keep`, pruning retains the
+    newest record that certified the current text, and every current-text
+    record carrying a (source, digest) pair no retained current-text record
+    carries. What goes is history for other skill text and current-text
+    records whose every pair is covered elsewhere. That set is exactly what
+    the mirror sync's direction guard (scripts/dev/skills_direction_guard.py)
+    lets `rsync --delete` remove, so a prune never leaves the sync refusing,
+    and a source whose digest is not visible here keeps its voucher too.
+    A record whose recorded transition leads to a cited source's current
+    content is kept as well, whatever text it certified, while it is inside
+    the AGING window: a branch holding another version of the skill may
+    depend on it (see _transition_records for the window's limit).
+    """
+    keep = max(keep, 1)
+    removable, retained, carrying = plan_prune_attestations(root, projects_root, keep)
+    for path in removable:
+        path.unlink()
+    removed = len(removable)
     note = f"; kept {retained} older record(s) that still vouch for the current text" if retained else ""
     if carrying:
         note += (f"; kept {carrying} record(s) whose re-check carries a source to its current "
