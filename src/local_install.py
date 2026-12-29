@@ -1450,6 +1450,11 @@ def _welcome(
                         if tool.program == "claude"
                         else None
                     )
+                    verified_plugin = next(
+                        (e for e in plugin_entries if e.connected and not e.failed and not e.needs_auth),
+                        None,
+                    )
+                    plugin_ep = _extract_url_endpoint(verified_plugin.target) if verified_plugin is not None else None
                     if snapshot is None:
                         print(
                             f"  {'':<{width}}  manual `unitares` entry has custom or unreadable settings; "
@@ -1457,12 +1462,36 @@ def _welcome(
                         )
                     else:
                         orig_argv, orig_env = snapshot
-                        restore_cmd = _add_command(tool, path, orig_argv, orig_env)
-                        print(
-                            f"  {'':<{width}}  the plugin's HTTP entry does not start UNITARES after a reboot; "
-                            "the manual entry does"
+                        manual_port_raw = orig_env.get("UNITARES_LOCAL_PORT", "").strip()
+                        manual_port = int(manual_port_raw) if manual_port_raw.isdigit() else (
+                            None if manual_port_raw else DEFAULT_PORT
                         )
-                        dedupe_candidates.append((tool, path, remove_cmd, restore_cmd))
+                        manual_home_raw = orig_env.get("UNITARES_LOCAL_HOME", "").strip()
+                        default_home = (Path.home() / ".local" / "share").resolve() / "unitares" / "server"
+                        manual_home = (
+                            Path(manual_home_raw).expanduser().resolve()
+                            if manual_home_raw
+                            else default_home
+                        )
+                        same_endpoint = (
+                            plugin_ep is not None
+                            and _is_loopback_host(plugin_ep[1])
+                            and manual_port is not None
+                            and plugin_ep[2] == manual_port == port
+                            and manual_home == home.resolve()
+                        )
+                        if not same_endpoint:
+                            print(
+                                f"  {'':<{width}}  manual `unitares` entry may target a different server/store than the plugin; "
+                                f"inspect `{tool.program} mcp get unitares` before removing by hand"
+                            )
+                        else:
+                            restore_cmd = _add_command(tool, path, orig_argv, orig_env)
+                            print(
+                                f"  {'':<{width}}  the plugin's HTTP entry does not start UNITARES after a reboot; "
+                                "the manual entry does"
+                            )
+                            dedupe_candidates.append((tool, path, remove_cmd, restore_cmd))
                 else:
                     print(f"  {'':<{width}}  remove one entry in {tool.name}'s settings so tools do not appear twice")
             if listing.state in ("connected", "duplicate", "failing", "off"):
@@ -1632,6 +1661,33 @@ def _extract_url_endpoint(raw: str | None) -> tuple[str, str, int] | None:
 
 def _is_loopback_host(host: str) -> bool:
     return host.lower() in ("localhost", "127.0.0.1", "::1")
+
+
+def _is_local_stdio_launcher(entry: _ServerEntry) -> bool:
+    """True when a stdio entry launches the local `unitares` / `uvx unitares` loopback bridge."""
+    if entry.transport != "stdio" or not entry.target:
+        return False
+    import shlex
+    try:
+        tokens = shlex.split(entry.target)
+    except ValueError:
+        tokens = entry.target.split()
+    if not tokens:
+        return False
+    if Path(tokens[0]).name == "env":
+        idx = 1
+        while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+            idx += 1
+        tokens = tokens[idx:]
+    if not tokens:
+        return False
+    prog = Path(tokens[0]).name
+    if prog == "unitares":
+        return True
+    if prog == "uvx":
+        rest = [t for t in tokens[1:] if not t.startswith("-")]
+        return bool(rest) and rest[0] == "unitares"
+    return False
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1827,12 +1883,17 @@ def _inspect_client_report(
     )
     if expected_ep is not None:
         exp_scheme, exp_host, exp_port = expected_ep
+        exp_loopback = _is_loopback_host(exp_host)
         for entry in enabled_ours:
             ep = _extract_url_endpoint(entry.target)
             if ep is None:
+                if not exp_loopback and _is_local_stdio_launcher(entry):
+                    issues.append(
+                        f"{tool.name}: entry {entry.name!r} runs the local stdio launcher ({entry.target}), "
+                        f"which connects only to loopback, not remote UNITARES_SERVER_URL ({exp_host})"
+                    )
                 continue
             c_scheme, c_host, c_port = ep
-            exp_loopback = _is_loopback_host(exp_host)
             c_loopback = _is_loopback_host(c_host)
             if exp_loopback and c_loopback:
                 if c_port != exp_port or (server_url_env and c_scheme != exp_scheme):

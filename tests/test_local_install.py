@@ -1578,6 +1578,7 @@ def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_p
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     orig_uvx = str(bin_dir / "uvx")
+    orig_home = _home(tmp_path).resolve()
     (bin_dir / "uvx").write_text("#!/bin/sh\nexit 0\n")
     (bin_dir / "uvx").chmod(0o755)
     (bin_dir / "claude").write_text(
@@ -1589,7 +1590,8 @@ def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_p
         f'  printf "  Command: {orig_uvx}\\n"\n'
         '  printf "  Args: unitares\\n"\n'
         '  printf "  Environment:\\n"\n'
-        '  printf "    UNITARES_LOCAL_PORT=18767\\n"\n'
+        '  printf "    UNITARES_LOCAL_PORT=8767\\n"\n'
+        f'  printf "    UNITARES_LOCAL_HOME={orig_home}\\n"\n'
         '  exit 0\n'
         'fi\n'
         'if [ "$2" = remove ]; then\n'
@@ -1608,16 +1610,39 @@ def test_duplicate_plugin_and_manual_entry_offers_reversible_removal_only_when_p
     monkeypatch.setattr(local_install, "_entry_answers", lambda entry, env: None)
     asked = _answers(monkeypatch, True)
 
-    local_install._welcome(_home(tmp_path), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    local_install._welcome(orig_home, 8767, offer_missing=True, interactive=True, record_welcome=False)
 
     out = capsys.readouterr().out
     assert asked == ["Remove the duplicate manual `unitares` entry from Claude Code?"]
     assert "duplicate entries (plugin:unitares-governance:unitares, unitares)" in out
     assert "does not start UNITARES after a reboot" in out
     assert "removed duplicate manual entry" in out
-    # Restore command preserves the original entry's UNITARES_LOCAL_PORT=18767!
-    assert f"To restore it: claude mcp add unitares --scope user -e UNITARES_LOCAL_PORT=18767 -- {orig_uvx} unitares" in out
+    # Restore command preserves the original entry's port and home!
+    assert (
+        f"To restore it: claude mcp add unitares --scope user -e UNITARES_LOCAL_PORT=8767 "
+        f"-e UNITARES_LOCAL_HOME={orig_home} -- {orig_uvx} unitares"
+    ) in out
     assert any("claude mcp remove unitares -s user" in line for line in _calls(calls))
+
+    # Manual entry pointing to a DIFFERENT port (18767 vs plugin 8767) MUST NOT be auto-removed.
+    diff_port_dir = tmp_path / "diff_port"
+    diff_port_dir.mkdir()
+    diff_calls = _fake_tools(diff_port_dir, monkeypatch, {"claude": ""})
+    (diff_port_dir / "bin" / "claude").write_text(
+        f'#!/bin/sh\necho "claude $*" >> "{diff_calls}"\n'
+        'if [ "$2" = get ]; then\n'
+        '  printf "unitares:\\n  Scope: User config\\n  Type: stdio\\n'
+        f'  Command: {orig_uvx}\\n  Args: unitares\\n  Environment:\\n    UNITARES_LOCAL_PORT=18767\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'printf "plugin:unitares-governance:unitares: http://localhost:8767/mcp/ (HTTP) - ✔ Connected\\n"\n'
+        f'printf "unitares: {orig_uvx} unitares - - Not checked\\n"\n'
+    )
+    (diff_port_dir / "bin" / "claude").chmod(0o755)
+    _never_asked(monkeypatch)
+    local_install._welcome(_home(diff_port_dir), 8767, offer_missing=True, interactive=True, record_welcome=False)
+    assert "different server/store" in capsys.readouterr().out
+    assert not any("remove" in line for line in _calls(diff_calls))
 
     # Custom manual entry (e.g. HTTP URL or custom auth env) MUST NOT be auto-removed.
     custom_dir = tmp_path / "custom_manual"
@@ -1839,6 +1864,22 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     assert "uvx unitares" not in remote_only["next_actions"]
     assert remote_only["clients"][0]["auth"] == "missing"
     assert remote_only["ok"] is False
+
+    # Local stdio `uvx unitares` launcher under a remote UNITARES_SERVER_URL MUST be flagged.
+    remote_stdio_dir = tmp_path / "remote_stdio"
+    remote_stdio_dir.mkdir()
+    _fake_tools(remote_stdio_dir, monkeypatch, {
+        "codex": json.dumps([{
+            "name": "unitares",
+            "enabled": True,
+            "transport": {"type": "stdio", "command": "/usr/local/bin/uvx", "args": ["unitares"]},
+            "auth_status": "unsupported",
+        }]),
+    })
+    monkeypatch.setenv("UNITARES_SERVER_URL", "https://expected.example")
+    remote_stdio = local_install.doctor(missing_home, user_home=user_home, run_probe=True)
+    assert remote_stdio["ok"] is False
+    assert any("local stdio launcher" in i and "expected.example" in i for i in remote_stdio["issues"])
 
     # Doctor MUST NEVER spawn the stdio launcher (`_entry_answers`) even on loopback URLs.
     monkeypatch.setenv("UNITARES_SERVER_URL", "http://localhost:9876")
