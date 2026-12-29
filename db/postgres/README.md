@@ -99,9 +99,14 @@ export UNITARES_KNOWLEDGE_BACKEND=age
 export UNITARES_KNOWLEDGE_BACKEND=postgres
 ```
 
-**Note:** This setting selects the *knowledge-graph* store only. The AGE
-extension itself is **required** regardless: lineage reachability and other
-graph reads run Cypher through `graph_query` (`src/db/mixins/graph.py`).
+**Note:** This setting selects the *knowledge-graph* store only. On this
+revision (until PR `#3759` retires AGE), the AGE extension itself is still
+**required** because `REQUIRED_EXTENSIONS` in `src/db/postgres_backend.py`
+lists `age`, connection setup runs `LOAD 'age'`, and the opt-in
+`UNITARES_KNOWLEDGE_BACKEND=age` backend runs Cypher through `graph_query`
+(`src/db/mixins/graph.py`). Agent lineage (`core.identities`), concept
+extraction, and `/v1/knowledge/flow` now use relational SQL and no longer
+read AGE.
 
 ### Migrations / Backfills
 
