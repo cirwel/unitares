@@ -1,8 +1,9 @@
-"""PR CI scope guards for macOS platform tests and isolated sidecar jobs."""
+"""CI scope guards for macOS platform tests and isolated sidecar jobs."""
 
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -13,25 +14,40 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
+NIGHTLY = yaml.safe_load((ROOT / ".github/workflows/macos-nightly.yml").read_text())
 JOBS = WORKFLOW["jobs"]
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+ZERO_SHA = "0" * 40
+
+# Pre-existing macOS-guarded tests outside the lightweight macos-platform slice.
+# Adding a new darwin/APFS skip anywhere under tests/ fails until it is either
+# selected in tests.yml or explicitly acknowledged here.
+KNOWN_UNCOVERED_MACOS_TESTS = {
+    "tests/test_hub_handoff.py::test_the_real_socket_listener_stamps_what_the_gate_reads",
+    "tests/test_hub_handoff.py::test_a_case_alias_of_the_approval_page_is_refused_where_it_resolves",
+    "tests/test_dashboard_token_injection.py::test_snapshot_gate_holds_for_every_name_of_the_file",
+}
 
 
 def _scope_script() -> str:
     return next(s["run"] for s in JOBS["macos-scope"]["steps"] if s.get("id") == "scope")
 
 
-def _macos_test_entrypoints() -> tuple[str, ...]:
-    """Parse pytest file targets directly from tests.yml so new macOS tests stay covered."""
-    step = next(
-        s["run"] for s in JOBS["macos-platform"]["steps"] if "pytest" in s.get("run", "")
-    )
-    found = [
-        token.split("::", 1)[0]
-        for token in re.findall(r"tests/[^\s\\]+?\.py(?:::\S+)?", step)
-    ]
-    assert found, "could not parse macos-platform pytest targets from tests.yml"
-    # Pytest always loads repo-root conftest.py and tests/conftest.py.
-    return tuple(dict.fromkeys([*found, "conftest.py", "tests/conftest.py"]))
+def _pytest_step(workflow_jobs: dict, job_id: str) -> dict:
+    return next(s for s in workflow_jobs[job_id]["steps"] if "pytest" in s.get("run", ""))
+
+
+def _pytest_targets(step: dict) -> tuple[str, ...]:
+    found = re.findall(r"tests/[^\s\\]+?\.py(?:::\S+)?", step["run"])
+    assert found, "could not parse macos-platform pytest targets"
+    return tuple(dict.fromkeys(found))
+
+
+def _macos_test_targets() -> tuple[str, ...]:
+    """Parse exact pytest file[::func] targets directly from tests.yml."""
+    return _pytest_targets(_pytest_step(JOBS, "macos-platform"))
 
 
 def _run_outputs(
@@ -40,17 +56,61 @@ def _run_outputs(
     event: str = "pull_request",
     files: list[tuple[str, str]] | None = None,
     reported: int | None = None,
+    compare_status: str = "ahead",
+    push_before: str = SHA_A,
+    push_sha: str = SHA_B,
+    pr_head_sha: str = SHA_B,
+    pr_live_shas: list[str] | None = None,
+    prev_push_runs: list[dict[str, str]] | None = None,
     gh_fails: bool = False,
+    gh_fail_on: str = "",
 ) -> dict[str, str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    listing = tmp_path / "listing.tsv"
     rows = files or []
+    listing = tmp_path / "listing.tsv"
     listing.write_text("".join(f"{name}\t{previous}\n" for name, previous in rows))
+    compare_fixture = tmp_path / "compare_fixture.json"
+    compare_fixture.write_text(
+        json.dumps(
+            {
+                "status": compare_status,
+                "files": [
+                    {"filename": name, **({"previous_filename": previous} if previous else {})}
+                    for name, previous in rows
+                ],
+            }
+        )
+    )
+    runs_fixture = tmp_path / "runs_fixture.json"
+    runs_fixture.write_text(
+        json.dumps(
+            {
+                "workflow_runs": (
+                    [{"status": "completed", "conclusion": "success"}]
+                    if prev_push_runs is None
+                    else prev_push_runs
+                )
+            }
+        )
+    )
+    shas_fixture = tmp_path / "pr_shas.txt"
+    shas_fixture.write_text("\n".join(pr_live_shas or [pr_head_sha, pr_head_sha]) + "\n")
+    sha_idx = tmp_path / "pr_sha_idx"
+    sha_idx.write_text("0")
+
     (bin_dir / "gh").write_text(
         "#!/bin/bash\n"
         'if [ "$GH_FAILS" = true ]; then exit 1; fi\n'
-        'cat "$LISTING"\n'
+        'if [ -n "$GH_FAIL_ON" ] && [[ "$*" == *"$GH_FAIL_ON"* ]]; then exit 1; fi\n'
+        'case "$*" in\n'
+        '  *"/compare/"*) cat "$COMPARE_FIXTURE" ;;\n'
+        '  *"/workflows/tests.yml/runs"*) cat "$RUNS_FIXTURE" ;;\n'
+        '  *"/pulls/"*"/files"*) cat "$LISTING" ;;\n'
+        '  *"/pulls/"*) idx=$(cat "$SHA_IDX"); echo $((idx + 1)) > "$SHA_IDX"; '
+        'sed -n "$((idx + 1))p" "$SHAS_FIXTURE" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n"
     )
     (bin_dir / "gh").chmod(0o755)
     out = tmp_path / "out"
@@ -66,9 +126,17 @@ def _run_outputs(
         "GITHUB_REPOSITORY": "cirwel/unitares",
         "EVENT_NAME": event,
         "PR_NUMBER": "1",
+        "PR_HEAD_SHA": pr_head_sha,
         "REPORTED_FILES": str(len(rows) if reported is None else reported),
+        "PUSH_BEFORE": push_before,
+        "PUSH_SHA": push_sha,
         "LISTING": str(listing),
+        "COMPARE_FIXTURE": str(compare_fixture),
+        "RUNS_FIXTURE": str(runs_fixture),
+        "SHAS_FIXTURE": str(shas_fixture),
+        "SHA_IDX": str(sha_idx),
         "GH_FAILS": "true" if gh_fails else "false",
+        "GH_FAIL_ON": gh_fail_on,
     }
     result = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", _scope_script()],
@@ -80,17 +148,8 @@ def _run_outputs(
     return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
 
-def _run(
-    tmp_path: Path,
-    *,
-    event: str = "pull_request",
-    files: list[tuple[str, str]] | None = None,
-    reported: int | None = None,
-    gh_fails: bool = False,
-) -> str:
-    return _run_outputs(
-        tmp_path, event=event, files=files, reported=reported, gh_fails=gh_fails
-    )["required"]
+def _run(tmp_path: Path, **kwargs) -> str:
+    return _run_outputs(tmp_path, **kwargs)["required"]
 
 
 def _resolve_repo_modules(module: str) -> list[Path]:
@@ -124,27 +183,18 @@ def _enclosing_package_parts(path: Path) -> list[str]:
     else:
         return []
     parts = list(rel.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
+    if parts:
         return parts[:-1]
-    return parts[:-1]
+    return []
 
 
-def _transitive_repo_imports(entrypoints: tuple[str, ...]) -> set[str]:
-    visited: set[Path] = set()
-    queue: list[Path] = [ROOT / ep for ep in entrypoints]
-    while queue:
-        path = queue.pop()
-        if path in visited or not path.is_file():
-            continue
-        visited.add(path)
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        enclosing = _enclosing_package_parts(path)
-        for node in ast.walk(tree):
+def _import_targets_in_nodes(nodes: list[ast.AST], enclosing: list[str]) -> list[Path]:
+    targets: list[Path] = []
+    for root_node in nodes:
+        for node in ast.walk(root_node):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    for target in _resolve_repo_modules(alias.name):
-                        if target not in visited:
-                            queue.append(target)
+                    targets.extend(_resolve_repo_modules(alias.name))
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
                     up = node.level - 1
@@ -153,23 +203,153 @@ def _transitive_repo_imports(entrypoints: tuple[str, ...]) -> set[str]:
                 else:
                     mod = node.module or ""
                 if mod:
-                    for target in _resolve_repo_modules(mod):
-                        if target not in visited:
-                            queue.append(target)
+                    targets.extend(_resolve_repo_modules(mod))
                 for alias in node.names:
                     if alias.name == "*":
                         continue
                     sub = f"{mod}.{alias.name}" if mod else alias.name
-                    for target in _resolve_repo_modules(sub):
-                        if target not in visited:
-                            queue.append(target)
-    return {p.relative_to(ROOT).as_posix() for p in visited}
+                    targets.extend(_resolve_repo_modules(sub))
+    return targets
+
+
+def _module_level_non_def_nodes(tree: ast.Module) -> list[ast.AST]:
+    """Top-level statements except function/class definitions (keeps conditional imports)."""
+    return [
+        node
+        for node in tree.body
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+
+
+def _reachable_module_nodes(tree: ast.Module, target_name: str) -> list[ast.AST]:
+    """Module-level imports/statements plus the selected function/class and same-file helpers."""
+    defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    assert target_name in defs, f"selected pytest target {target_name!r} not found"
+    selected: list[ast.AST] = _module_level_non_def_nodes(tree)
+    seen: set[str] = set()
+    stack = [target_name]
+    while stack:
+        current = stack.pop()
+        if current in seen or current not in defs:
+            continue
+        seen.add(current)
+        node = defs[current]
+        selected.append(node)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and sub.id in defs and sub.id not in seen:
+                stack.append(sub.id)
+    return selected
+
+
+def _transitive_repo_imports_for_targets(targets: tuple[str, ...]) -> set[str]:
+    visited_files: set[Path] = set()
+    queue: list[Path] = []
+    selected_files: set[Path] = set()
+
+    for target in targets:
+        rel_file, sep, func_name = target.partition("::")
+        path = ROOT / rel_file
+        assert path.is_file(), f"missing target file: {rel_file}"
+        selected_files.add(path)
+        if not sep:
+            queue.append(path)
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        enclosing = _enclosing_package_parts(path)
+        nodes = _reachable_module_nodes(tree, func_name)
+        for mod_path in _import_targets_in_nodes(nodes, enclosing):
+            if mod_path not in visited_files:
+                queue.append(mod_path)
+
+    while queue:
+        path = queue.pop()
+        if path in visited_files or not path.is_file():
+            continue
+        visited_files.add(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        enclosing = _enclosing_package_parts(path)
+        for mod_path in _import_targets_in_nodes([tree], enclosing):
+            if mod_path not in visited_files:
+                queue.append(mod_path)
+
+    return {p.relative_to(ROOT).as_posix() for p in visited_files | selected_files}
+
+
+def _has_macos_skip_call_or_decorator(node: ast.AST, markers: tuple[str, ...]) -> bool:
+    """Inspect only skip calls, their guarding `if` condition, and `skipif` decorators."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        for dec in node.decorator_list:
+            text = ast.unparse(dec).lower()
+            if "mark.skipif" in text and any(m in text for m in markers):
+                return True
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.If):
+            test_text = ast.unparse(sub.test).lower()
+            body_text = " ".join(ast.unparse(s).lower() for s in sub.body)
+            if "pytest.skip" in body_text and any(m in test_text or m in body_text for m in markers):
+                return True
+        elif isinstance(sub, ast.Call) and "pytest.skip" in ast.unparse(sub.func).lower():
+            args_text = " ".join(ast.unparse(a).lower() for a in (*sub.args, *sub.keywords))
+            if any(m in args_text for m in markers):
+                return True
+    return False
+
+
+def _darwin_skip_nodeids() -> set[str]:
+    """Find macOS/APFS-guarded tests across tests/, including methods, skipif, and helpers."""
+    markers = ("macos", "darwin", "/private/var", "case-sensitive", "launchd", "local_peerpid", "_is_case_insensitive")
+    found: set[str] = set()
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        if path.name == "test_macos_scope.py":
+            continue
+        if not (path.name.startswith("test_") or path.name.endswith("_test.py")):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        module_pytestmark = any(
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets)
+            and "skip" in ast.unparse(stmt).lower()
+            and any(m in ast.unparse(stmt).lower() for m in markers)
+            for stmt in tree.body
+        )
+        helpers = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and not node.name.startswith("test_")
+            and _has_macos_skip_call_or_decorator(node, markers)
+        }
+
+        def _is_macos_skip(node: ast.AST) -> bool:
+            if module_pytestmark or _has_macos_skip_call_or_decorator(node, markers):
+                return True
+            return any(
+                isinstance(sub, ast.Name) and sub.id in helpers
+                for sub in ast.walk(node)
+            )
+
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                if _is_macos_skip(node):
+                    found.add(f"{rel}::{node.name}")
+            elif isinstance(node, ast.ClassDef):
+                class_skip = _has_macos_skip_call_or_decorator(node, markers)
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
+                        if class_skip or _is_macos_skip(item):
+                            found.add(f"{rel}::{node.name}::{item.name}")
+    return found
 
 
 @pytest.mark.parametrize(
     ("files", "expected"),
     [
-        # Pure docs / root markdown: skips macOS, Python sidecars, server-package, dashboard.
+        # Pure docs / root markdown: skips every optional lane.
         (
             [("README.md", ""), ("docs/guides/CONSULT.md", "")],
             {"required": "false", "python_sidecars": "false", "server_package": "false", "dashboard_tests": "false"},
@@ -193,36 +373,55 @@ def _transitive_repo_imports(entrypoints: tuple[str, ...]) -> set[str]:
             [("formal/eisv.tla", ""), ("commands/closeout.md", ""), ("elixir/portal/lib/portal.ex", "")],
             {"required": "false", "python_sidecars": "false", "server_package": "false", "dashboard_tests": "false"},
         ),
-        # Nested Markdown outside allowlisted directories (e.g. packaged db/postgres/README.md,
-        # unitares/README.md, agents/sdk/README.md, src/NOTES.md) MUST fail closed.
+        # Unrelated Python / packaged Markdown / Elixir files skip macOS (positive allowlist)
+        # while keeping Python sidecars and server-package fail-closed.
         (
             [("unitares/README.md", "")],
-            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
         (
             [("agents/sdk/README.md", "")],
-            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
         (
             [("db/postgres/README.md", "")],
-            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
         (
-            [("src/NOTES.md", "")],
-            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+            [("src/mcp_handlers/core.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
-        # elixir/lease_plane stays required (test_lease_plane_canonicalize reads canonicalize.ex).
+        (
+            [("src/services/mcp_transport_service.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
+        (
+            [("src/lease_plane/__init__.py", "")],
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
         (
             [("elixir/lease_plane/lib/unitares_lease_plane/canonicalize.ex", "")],
-            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
-        # Python / script / dependency changes keep macOS, Python sidecars, and server-package required.
+        # Allowlisted macOS runtime closure, subprocess script, tests, and config force required=true.
         (
             [("README.md", ""), ("src/substrate/peer_attestation.py", "")],
             {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
         (
+            [("src/uds_listener.py", "")],
+            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
+        (
+            [("agents/sdk/src/unitares_sdk/lease_plane/canonicalize.py", "")],
+            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
+        (
             [("tests/test_uds_listener.py", "")],
+            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
+        (
+            [("tests/test_macos_scope.py", "")],
             {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
         (
@@ -233,19 +432,27 @@ def _transitive_repo_imports(entrypoints: tuple[str, ...]) -> set[str]:
             [("requirements/full.txt", "")],
             {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
+        (
+            [("pyproject.toml", "")],
+            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
+        (
+            [(".github/workflows/macos-nightly.yml", "")],
+            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
+        ),
         # Workflow edits force every lane, including dashboard.
         (
             [(".github/workflows/tests.yml", "")],
             {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "true"},
         ),
-        # Dependency regression script edits force dashboard checks too.
+        # Dependency regression script edits skip macOS but force dashboard checks.
         (
             [("scripts/dev/check_dependency_regression.py", "")],
-            {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "true"},
+            {"required": "false", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "true"},
         ),
-        # Renames count under both names: moving code or dashboard files into docs/ still counts.
+        # Renames count under both names: moving an allowlisted file out still runs macOS.
         (
-            [("docs/notes.md", "src/lease_plane/canonicalize.py")],
+            [("docs/notes.md", "src/uds_listener.py")],
             {"required": "true", "python_sidecars": "true", "server_package": "true", "dashboard_tests": "false"},
         ),
         (
@@ -258,48 +465,132 @@ def test_scope_outputs_match_file_isolation_contract(tmp_path, files, expected):
     assert _run_outputs(tmp_path, files=files) == expected
 
 
-def test_pushes_and_merge_groups_always_run_every_lane(tmp_path):
+def test_push_scopes_macos_with_allowlist_and_keeps_other_lanes_required(tmp_path):
+    (tmp_path / "unrelated").mkdir()
+    assert _run_outputs(tmp_path / "unrelated", event="push", files=[("src/mcp_handlers/core.py", "")]) == {
+        "required": "false",
+        "python_sidecars": "true",
+        "server_package": "true",
+        "dashboard_tests": "true",
+    }
+    (tmp_path / "hit").mkdir()
+    assert _run_outputs(tmp_path / "hit", event="push", files=[("src/substrate/peer_attestation.py", "")]) == {
+        "required": "true",
+        "python_sidecars": "true",
+        "server_package": "true",
+        "dashboard_tests": "true",
+    }
+    (tmp_path / "rename").mkdir()
+    assert _run_outputs(tmp_path / "rename", event="push", files=[("docs/x.md", "scripts/unitares")]) == {
+        "required": "true",
+        "python_sidecars": "true",
+        "server_package": "true",
+        "dashboard_tests": "true",
+    }
+
+
+def test_merge_group_and_unverifiable_pushes_fail_closed(tmp_path):
     all_true = {
         "required": "true",
         "python_sidecars": "true",
         "server_package": "true",
         "dashboard_tests": "true",
     }
-    for event in ("push", "merge_group"):
-        case = tmp_path / event
+    cases = [
+        ("merge_group", dict(event="merge_group", files=[("README.md", "")])),
+        ("workflow_dispatch", dict(event="workflow_dispatch", files=[("README.md", "")])),
+        ("zero_before", dict(event="push", files=[("README.md", "")], push_before=ZERO_SHA)),
+        ("empty_before", dict(event="push", files=[("README.md", "")], push_before="")),
+        ("diverged", dict(event="push", files=[("README.md", "")], compare_status="diverged")),
+        ("empty_push", dict(event="push", files=[])),
+        ("empty_filename_push", dict(event="push", files=[("", "")])),
+        ("truncated_push", dict(event="push", files=[(f"docs/f{i}.md", "") for i in range(300)])),
+        ("gh_fail_push", dict(event="push", files=[("README.md", "")], gh_fails=True)),
+        ("prev_cancelled", dict(event="push", files=[("README.md", "")], prev_push_runs=[{"status": "completed", "conclusion": "cancelled"}])),
+        ("prev_failed", dict(event="push", files=[("README.md", "")], prev_push_runs=[{"status": "completed", "conclusion": "failure"}])),
+        ("prev_in_progress", dict(event="push", files=[("README.md", "")], prev_push_runs=[{"status": "in_progress", "conclusion": ""}])),
+        ("prev_missing", dict(event="push", files=[("README.md", "")], prev_push_runs=[])),
+        ("prev_api_fail", dict(event="push", files=[("README.md", "")], gh_fail_on="/workflows/tests.yml/runs")),
+    ]
+    for name, kwargs in cases:
+        case = tmp_path / name
         case.mkdir()
-        assert _run_outputs(case, event=event, files=[("README.md", "")]) == all_true
+        assert _run_outputs(case, **kwargs) == all_true, name
 
 
-def test_an_incomplete_or_unreadable_file_list_fails_closed_for_every_lane(tmp_path):
+def test_an_incomplete_or_unreadable_pr_file_list_fails_closed_for_every_lane(tmp_path):
     all_true = {
         "required": "true",
         "python_sidecars": "true",
         "server_package": "true",
         "dashboard_tests": "true",
     }
-    (tmp_path / "short").mkdir()
-    (tmp_path / "failed").mkdir()
-    (tmp_path / "empty").mkdir()
-    # GitHub lists at most 3,000 files; fewer rows than the reported count fails closed.
-    assert _run_outputs(tmp_path / "short", files=[("README.md", "")], reported=3500) == all_true
-    assert _run_outputs(tmp_path / "failed", files=[("README.md", "")], gh_fails=True) == all_true
-    assert _run_outputs(tmp_path / "empty", files=[], reported=0) == all_true
+    cases = [
+        ("short", dict(files=[("README.md", "")], reported=3500)),
+        ("failed", dict(files=[("README.md", "")], gh_fails=True)),
+        ("empty", dict(files=[], reported=0)),
+        ("head_moved_before", dict(files=[("README.md", "")], pr_live_shas=[SHA_A, SHA_A])),
+        ("head_moved_during", dict(files=[("README.md", "")], pr_live_shas=[SHA_B, SHA_A])),
+        ("head_check_failed", dict(files=[("README.md", "")], gh_fail_on="pulls/1")),
+    ]
+    for name, kwargs in cases:
+        case = tmp_path / name
+        case.mkdir()
+        assert _run_outputs(case, **kwargs) == all_true, name
+    (tmp_path / "empty_filename").mkdir()
+    assert _run_outputs(tmp_path / "empty_filename", files=[("", "")])["required"] == "true"
 
 
-def test_macos_skip_patterns_do_not_overlap_macos_test_import_closure(tmp_path):
-    """Any file transitively imported by macos-platform tests or conftest.py must keep required=true."""
-    entrypoints = _macos_test_entrypoints()
-    imported = sorted(_transitive_repo_imports(entrypoints))
-    assert "conftest.py" in imported and "tests/conftest.py" in imported
-    assert "agents/sdk/src/unitares_sdk/__init__.py" in imported
-    assert len(imported) >= 400, f"unexpectedly small import closure: {len(imported)}"
+def test_macos_allowlist_covers_selected_target_import_closure(tmp_path):
+    """Every file transitively imported by the selected macOS targets must keep required=true."""
+    step = _pytest_step(JOBS, "macos-platform")
+    assert "--noconftest" in step["run"], "macos-platform must pass --noconftest to avoid tests/conftest.py"
+    assert "unset REDIS_SENTINEL_HOSTS" in step["run"]
+    assert step["env"]["PYTHON_DOTENV_DISABLED"] == "1"
+    assert step["env"]["REDIS_URL"] == "redis://127.0.0.1:1/0"
+
+    targets = _macos_test_targets()
+    imported = sorted(_transitive_repo_imports_for_targets(targets))
+    assert "conftest.py" not in imported and "tests/conftest.py" not in imported
+    assert "src/lease_plane/__init__.py" not in imported
+    assert "src/services/mcp_transport_service.py" not in imported
+    assert "agents/sdk/src/unitares_sdk/lease_plane/canonicalize.py" in imported
+    assert "src/substrate/peer_attestation.py" in imported
+    assert "src/uds_listener.py" in imported
+    assert len(imported) < 40, f"macOS closure regressed: {len(imported)} files: {imported}"
+
     case_dir = tmp_path / "case"
     case_dir.mkdir()
-    for rel in imported:
+    for rel in (*imported, "scripts/unitares"):
         assert _run(case_dir, files=[(rel, "")]) == "true", (
-            f"macos-scope erroneously skipped {rel}, which is in the macOS test import closure"
+            f"macos-scope erroneously skipped {rel}, which is in the macOS target closure"
         )
+
+
+def test_every_darwin_skip_is_selected_in_macos_platform():
+    selected = set(_macos_test_targets())
+    selected_files = {t for t in selected if "::" not in t}
+    discovered = _darwin_skip_nodeids()
+    assert "tests/test_unitares_cli_script.py::test_install_commands_refuse_a_launchd_install" in discovered
+    for nodeid in sorted(discovered):
+        file_part = nodeid.split("::", 1)[0]
+        assert nodeid in selected or file_part in selected_files or nodeid in KNOWN_UNCOVERED_MACOS_TESTS, (
+            f"macOS-guarded test {nodeid} is not selected by macos-platform in tests.yml"
+        )
+
+
+def test_macos_nightly_matches_tests_yml():
+    assert NIGHTLY[True]["schedule"]
+    assert "workflow_dispatch" in NIGHTLY[True]
+    assert NIGHTLY["permissions"] == {"contents": "read"}
+    tests_step = _pytest_step(JOBS, "macos-platform")
+    nightly_step = _pytest_step(NIGHTLY["jobs"], "macos-platform")
+    assert _pytest_targets(nightly_step) == _pytest_targets(tests_step)
+    assert "--noconftest" in nightly_step["run"]
+    assert "unset REDIS_SENTINEL_HOSTS" in nightly_step["run"]
+    assert "grep -q '^SKIPPED'" in nightly_step["run"]
+    assert nightly_step["env"] == tests_step["env"]
+    assert NIGHTLY["jobs"]["macos-platform"]["runs-on"] == JOBS["macos-platform"]["runs-on"]
 
 
 def test_the_gate_accepts_skips_only_on_the_scope_decision():
@@ -335,8 +626,6 @@ def test_the_gate_accepts_skips_only_on_the_scope_decision():
             f"|| needs.macos-scope.outputs.{out_key} != 'false') }}}}"
         )
 
-    # dashboard is a required status check: always runs, fails closed if scope
-    # failed/omitted dashboard_tests, and skips npm steps only on explicit false.
     dashboard = JOBS["dashboard"]
     assert dashboard["needs"] == "macos-scope"
     assert dashboard["if"] == "${{ always() }}"
@@ -352,5 +641,4 @@ def test_the_gate_accepts_skips_only_on_the_scope_decision():
 
     scope = JOBS["macos-scope"]
     assert scope["permissions"] == {"contents": "read", "pull-requests": "read"}
-    # Event fields reach the shell only through env.
     assert "github.event" not in _scope_script()
