@@ -742,11 +742,15 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     # catalog also holds records for plugin-provided tools; a deployment
     # without the plugin would otherwise describe relationships of a tool it
     # cannot dispatch.
-    tool_relationships = {
-        name: tool_relationships[name]
-        for name in listed_names
-        if name in tool_relationships
-    }
+    listed_set = set(listed_names)
+    tool_relationships = {}
+    for name in listed_names:
+        if name not in tool_catalog.TOOL_RELATIONSHIPS:
+            continue
+        rel = dict(tool_catalog.TOOL_RELATIONSHIPS[name])
+        if not assessor_on and isinstance(rel.get("related_to"), list):
+            rel["related_to"] = [r for r in rel["related_to"] if r in listed_set]
+        tool_relationships[name] = rel
 
     tools_info = {
         "success": True,
@@ -874,6 +878,45 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
 """
     }
 
+    if not assessor_on:
+        tools_info["tool_map"] = """
+┌──────────────────────────────────────────────────────────────────────┐
+│                       UNITARES TOOL MAP                              │
+├──────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│  ┌────────────────┐                                                  │
+│  │ start_session  │ ◄── START HERE (fresh process identity)          │
+│  └───────┬────────┘                                                  │
+│          │                                                           │
+│          │           ┌──────────────┐                                │
+│          │           │   identity   │ ◄── name yourself              │
+│          │           └──────────────┘                                │
+│          │                                                           │
+│          ▼                                                           │
+│  ┌────────────────────────┐       ┌─────────────────────────────┐    │
+│  │ sync_state             │◄─────►│ check_working_state         │    │
+│  │ (record checkpoint)    │       │ (read status & checkpoint)  │    │
+│  └───────────┬────────────┘       └─────────────────────────────┘    │
+│              │                                                       │
+│              ├───────────────────────────────────────┐               │
+│              │                                       │               │
+│              ▼                                       ▼               │
+│  ┌────────────────────────────┐   ┌────────────────────────────────┐ │
+│  │ KNOWLEDGE GRAPH            │   │ COORDINATION & REVIEW          │ │
+│  ├────────────────────────────┤   ├────────────────────────────────┤ │
+│  │ search_shared_memory       │   │ file_claim                     │ │
+│  │ store_finding              │   │ request_review / dialectic     │ │
+│  │ knowledge                  │   │ consult                        │ │
+│  │ leave_note                 │   │ record_result                  │ │
+│  └────────────────────────────┘   └────────────────────────────────┘ │
+│                                                                      │
+│  ────────────────────────────────────────────────────────────────    │
+│  ADMIN: health_check, describe_tool, admin                           │
+│  EXPORT: export(action='file', complete_package=true)                │
+│  LIFECYCLE: agent (action=list | get | update | archive | delete)    │
+│                                                                      │
+└──────────────────────────────────────────────────────────────────────┘
+"""
     # Calculate total_tools dynamically to avoid discrepancies
     tools_info["total_tools"] = len(tools_info["tools"])
     

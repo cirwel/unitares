@@ -166,12 +166,23 @@ def build_server_info_payload() -> Dict[str, Any]:
     from src.mcp_handlers.decorators import get_tool_registry
     from src.mcp_handlers.tool_stability import AGENT_WORKFLOW_ALIASES
     from src.interface_contract import mounted_tool_names
+    from src.checkin_assessor import (
+        ASSESSOR_ONLY_CALLS,
+        CheckinAssessorConfigError,
+        assessor_enabled,
+    )
 
     _registry = set(get_tool_registry())
     _aliases = set(AGENT_WORKFLOW_ALIASES)
     _full_surface = _registry | _aliases
     _mounted = mounted_tool_names()
     _advertised_surface = _full_surface if _mounted is None else (_full_surface & _mounted)
+    try:
+        _assessor_on = assessor_enabled()
+    except CheckinAssessorConfigError:
+        _assessor_on = True
+    if not _assessor_on:
+        _advertised_surface = _advertised_surface - ASSESSOR_ONLY_CALLS.tools
     tool_count = len(TOOL_HANDLERS)
     tool_counts = {
         "registry": len(_registry),
