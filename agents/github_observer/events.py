@@ -892,7 +892,9 @@ _CODE_AND_QUOTE_RE = re.compile(
     re.DOTALL,
 )
 _BLOCKQUOTE_LINE_RE = re.compile(r"^[ \t]*>[^\n]*", re.MULTILINE)
-_FLATTENED_BLOCKQUOTE_RE = re.compile(r"(?:^|[:.!?;)\]][ \t]+)>+(?![ \t]*[0-9=]).*$")
+_FLATTENED_BLOCKQUOTE_RE = re.compile(
+    r"(?:(?:^|[:.!?;)\]][ \t]+)>+(?![ \t]*(?:=|[+-]?[0-9.]))|[ \t]+>+[ \t]+(?!(?:=|[+-]?[0-9.]))).*$"
+)
 
 
 def _strip_quoted_and_code_examples(text: str) -> str:

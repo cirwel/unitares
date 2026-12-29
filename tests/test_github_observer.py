@@ -7488,12 +7488,16 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
 
     raw_quote_pos = "Documented the example:\n> All tests pass."
     raw_quote_neg = "Documented the example:\n> CI failed."
+    raw_unpunct_pos = "Documented the example\n> All tests pass."
+    raw_unpunct_neg = "Documented the example\n> CI failed."
     raw_follow_pos = "> CI failed.\nAll tests pass."
     raw_follow_neg = "> All tests pass.\nCI failed on integration."
     raw_quote_multi_sent = "Documented the example:\n> First sentence. All tests pass."
     raw_quote_semi = "Documented the example:\n> All tests pass; CI failed."
     flat_quote_pos = make_report_excerpt(raw_quote_pos)
     flat_quote_neg = make_report_excerpt(raw_quote_neg)
+    flat_unpunct_pos = make_report_excerpt(raw_unpunct_pos)
+    flat_unpunct_neg = make_report_excerpt(raw_unpunct_neg)
     flat_follow_pos = make_report_excerpt(raw_follow_pos)
     flat_quote_multi_sent = make_report_excerpt(raw_quote_multi_sent)
     flat_quote_semi = make_report_excerpt(raw_quote_semi)
@@ -7502,17 +7506,28 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
     flat_preceding_claim = make_report_excerpt("All tests pass.\n> CI failed.")
     assert flat_quote_pos == "Documented the example: > All tests pass."
     assert flat_quote_neg == "Documented the example: > CI failed."
+    assert flat_unpunct_pos == "Documented the example > All tests pass."
+    assert flat_unpunct_neg == "Documented the example > CI failed."
 
     for ex_pos in (
         raw_quote_pos,
         flat_quote_pos,
+        raw_unpunct_pos,
+        flat_unpunct_pos,
         flat_quote_multi_sent,
         flat_follow_pos,
         raw_quote_semi,
         flat_quote_semi,
     ):
         assert ev.is_success_claim(ex_pos) is False
-    for ex_neg in (raw_quote_neg, flat_quote_neg, raw_quote_semi, flat_quote_semi):
+    for ex_neg in (
+        raw_quote_neg,
+        flat_quote_neg,
+        raw_unpunct_neg,
+        flat_unpunct_neg,
+        raw_quote_semi,
+        flat_quote_semi,
+    ):
         assert ev.is_claim_correction(ex_neg) is False
     assert ev.is_success_claim(raw_follow_pos) is True
     assert ev.is_claim_correction(raw_follow_neg) is True
@@ -7524,6 +7539,8 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
     assert ev.is_success_claim(make_report_excerpt("Coverage > 90% and all tests pass.")) is True
     assert ev.is_success_claim(make_report_excerpt("Coverage: > 90% and all tests pass.")) is True
     assert ev.is_success_claim(make_report_excerpt("Coverage: >= 90% and all tests pass.")) is True
+    assert ev.is_success_claim(make_report_excerpt("Latency > -5ms and all tests pass.")) is True
+    assert ev.is_success_claim(make_report_excerpt("a -> b; all tests pass.")) is True
 
     wf_fail_only = [
         {
@@ -7549,6 +7566,7 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
             _checkin(1270, "2026-11-14T00:05:00Z", raw_quote_pos),
             _checkin(1274, "2026-11-14T00:06:00Z", flat_quote_pos),
             _checkin(1276, "2026-11-14T00:07:00Z", flat_quote_multi_sent),
+            _checkin(1279, "2026-11-14T00:08:00Z", flat_unpunct_pos),
         ],
         AGENT,
         pr_commit_shas=[head_a],
@@ -7580,6 +7598,7 @@ def test_queued_external_replacement_check_markdown_blockquotes_and_joint_list_p
             _checkin(1271, "2026-11-14T00:05:00Z", raw_follow_pos),
             _checkin(1272, "2026-11-14T00:12:00Z", raw_quote_neg),
             _checkin(1275, "2026-11-14T00:13:00Z", flat_quote_neg),
+            _checkin(1288, "2026-11-14T00:14:00Z", flat_unpunct_neg),
         ],
         AGENT,
         prior_claims={1271: saved_1271},
