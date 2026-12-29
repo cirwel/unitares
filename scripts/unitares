@@ -2048,18 +2048,35 @@ sys.exit(0 if actual_set == cfg_set else 1)
 }
 
 _verify_existing_container_mounts_for_swap() {
-    # Ensure probing the existing postgres-age container actually verified the
-    # configured target mount(s) before stamping or recreating the container.
-    # Stamps AGE-free ONLY when mounts match; on mismatch, fails closed unless
-    # the configured target mount(s) are fresh, already stamped, or explicitly
-    # verified via UNITARES_AGE_VOLUME_VERIFIED=1.
-    local mount_rc=0 target_vol_rc=0
+    # Ensure probing/migrating the existing postgres-age container actually
+    # matches the configured Compose data mount(s) and PGDATA path.
+    # Contexts:
+    #   start            — `unitares start` (no migrations): stamps AGE-free on
+    #                      match; on mismatch, fails closed unless the target
+    #                      mount is fresh, stamped, or UNITARES_AGE_VOLUME_VERIFIED=1.
+    #   update-preflight — up-front `unitares update` check before backup and
+    #                      migrations: never stamps yet; unconditionally refuses
+    #                      any mount/PGDATA mismatch (cannot bypass with stamp or
+    #                      UNITARES_AGE_VOLUME_VERIFIED=1).
+    #   update           — post-migration `unitares update` check right before
+    #                      recreating postgres-age: stamps AGE-free on match;
+    #                      unconditionally refuses any mount/PGDATA mismatch.
+    local context="${1:-start}" mount_rc=0 target_vol_rc=0
     _container_postgres_mounts_match_config || mount_rc=$?
     if [ "$mount_rc" -eq 0 ]; then
-        _mark_age_free
+        if [ "$context" != "update-preflight" ]; then
+            _mark_age_free
+        fi
         return 0
     fi
     if [ "$mount_rc" -eq 1 ]; then
+        if [ "$context" = "update" ] || [ "$context" = "update-preflight" ]; then
+            MIGRATION_AGE_SWAP_BLOCKED=1
+            echo "error: configured Compose postgres-age mount(s) or PGDATA differ from the existing container's actual mount(s)." >&2
+            echo "       Refusing to switch PostgreSQL data stores during 'unitares update' (backup, schema checks, and migrations target the running container's store, not the new Compose mount)." >&2
+            echo "       Align your Compose volume/PGDATA configuration with the existing container, or recreate and initialize the target data store cleanly before re-running 'unitares update'." >&2
+            return 1
+        fi
         _has_existing_postgres_volume || target_vol_rc=$?
         if [ "$target_vol_rc" -eq 1 ]; then
             return 0
@@ -2308,10 +2325,15 @@ _migrate_quiesced() {
     elif printf '%s\n' "$existing_services" | grep -qx postgres-age; then
         pg_preexisting=1
         MIGRATION_PG_CONTAINER_EXISTED=1
-        echo "… Starting the existing database container without replacing its image"
-        if ! _compose start postgres-age >/dev/null || ! _wait_for_postgres; then
-            echo "error: the existing database container did not start; see: unitares logs postgres-age" >&2
-            return 1
+    fi
+    if [ "$pg_preexisting" = "1" ]; then
+        _verify_existing_container_mounts_for_swap update-preflight || return 1
+        if ! printf '%s\n' "$running" | grep -qx postgres-age; then
+            echo "… Starting the existing database container without replacing its image"
+            if ! _compose start postgres-age >/dev/null || ! _wait_for_postgres; then
+                echo "error: the existing database container did not start; see: unitares logs postgres-age" >&2
+                return 1
+            fi
         fi
     else
         local fresh_vol_rc=0 compose_preload_rc=0
@@ -2466,7 +2488,7 @@ _migrate_quiesced() {
         return 1
     fi
     if [ "$pg_preexisting" = "1" ]; then
-        _verify_existing_container_mounts_for_swap || return 1
+        _verify_existing_container_mounts_for_swap update || return 1
         MIGRATION_AGE_SWAP_BLOCKED=0
         echo "… Updating the database container"
         _compose up -d --build --wait postgres-age >/dev/null || { echo "error: the database did not start; see: unitares logs postgres-age" >&2; return 1; }
