@@ -1120,28 +1120,42 @@ async def _capture_store_provenance(arguments: Dict[str, Any], agent_id: str) ->
     return _tag_src(provenance, "explicit_store"), provenance_chain
 
 
+async def _stamp_target_claim_sha256_on_provenance(
+    graph: Any,
+    response_to: Optional[ResponseTo],
+    provenance: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Record parent claim SHA-256 on correction/supersedes replies across store, batch, and note paths."""
+    if response_to is None or response_to.response_type not in ("correction", "supersedes"):
+        return provenance
+    try:
+        parent_node = await graph.get_discovery(response_to.discovery_id)
+    except Exception:
+        parent_node = None
+    if not isinstance(parent_node, DiscoveryNode):
+        return provenance
+    from src.knowledge_graph import compute_claim_content_sha256
+
+    updated = dict(provenance or {})
+    updated["target_claim_sha256"] = compute_claim_content_sha256(
+        parent_node.summary,
+        parent_node.details,
+        parent_node.provenance if isinstance(parent_node.provenance, dict) else None,
+    )
+    return updated
+
+
 async def _build_store_discovery(state: _KnowledgeStoreState) -> None:
     request = state.request
     arguments = request.arguments
     state.response_to = _parse_store_response_to(arguments)
     state.severity = _parse_store_severity(arguments)
     state.provenance, state.provenance_chain = await _capture_store_provenance(arguments, request.agent_id)
-    if (
-        state.response_to is not None
-        and state.response_to.response_type in ("correction", "supersedes")
-    ):
-        try:
-            parent_node = await state.graph.get_discovery(state.response_to.discovery_id)
-        except Exception:
-            parent_node = None
-        if isinstance(parent_node, DiscoveryNode):
-            from src.knowledge_graph import compute_claim_content_sha256
-
-            state.provenance = dict(state.provenance or {})
-            state.provenance["target_claim_sha256"] = compute_claim_content_sha256(
-                parent_node.summary,
-                parent_node.details,
-            )
+    state.provenance = await _stamp_target_claim_sha256_on_provenance(
+        state.graph,
+        state.response_to,
+        state.provenance,
+    )
     state.discovery = DiscoveryNode(
         id=_new_discovery_id(),
         agent_id=request.agent_id,
@@ -1966,6 +1980,11 @@ async def _persist_batch_discovery(
 ) -> dict[str, Any]:
     """Apply graph-side enrichment, authorization, and persistence."""
     discovery = prepared.discovery
+    discovery.provenance = await _stamp_target_claim_sha256_on_provenance(
+        graph,
+        discovery.response_to,
+        discovery.provenance,
+    )
     _annotate_knowledge_confidence_authority(discovery)
 
     if _auto_link_requested(disc_data.get("auto_link_related")):
@@ -2174,6 +2193,11 @@ async def _persist_note_discovery(
     graph: Any, note: DiscoveryNode, agent_id: str
 ) -> None:
     """Link, store, and broadcast one prepared note."""
+    note.provenance = await _stamp_target_claim_sha256_on_provenance(
+        graph,
+        note.response_to,
+        note.provenance,
+    )
     if note.tags:
         similar = await graph.find_similar(note, limit=3)
         note.related_to = [item.id for item in similar]

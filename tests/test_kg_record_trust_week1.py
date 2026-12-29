@@ -720,6 +720,45 @@ def test_github_observer_keeps_pre_merge_tested_head_distinct_from_post_merge_pu
         )
         is None
     )
+    # Two distinct external check apps publishing "Tests" do not overwrite each other's failures
+    assert (
+        gh_events.tested_merge_head_sha(
+            reader._pr,
+            [
+                {"head_sha": tested_sha, "source": "check", "app": "app-a", "workflow": "Tests", "check_run_id": 10, "conclusion": "failure", "observed_at": "2026-12-28T01:40:00Z"},
+                {"head_sha": tested_sha, "source": "check", "app": "app-b", "workflow": "Tests", "check_run_id": 11, "conclusion": "success", "observed_at": "2026-12-28T01:45:00Z"},
+            ],
+            [],
+            pr_commit_shas=[tested_sha],
+            merged_at="2026-12-28T02:00:00Z",
+        )
+        is None
+    )
+
+    # Post-merge branch push does not hide an external check failure on the merged PR tip
+    class _PostMergeExternalCheckFailReader(_PostMergePushReader):
+        def check_runs(self, repo, sha):
+            if sha == tested_sha:
+                return [
+                    {
+                        "id": 777,
+                        "name": "External Security Gate",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "head_sha": tested_sha,
+                        "completed_at": "2026-12-28T01:50:00Z",
+                        "app": {"slug": "sec-gate"},
+                    }
+                ]
+            return []
+
+    ext_fail_reader = _PostMergeExternalCheckFailReader()
+    ext_events, _ = gh_observer.collect_pr_events(
+        ext_fail_reader, "cirwel/unitares", ext_fail_reader._pr, agent, trusted_apps={}
+    )
+    ext_merged = next(e for e in ext_events if e["type"] == "github.pr_merged")
+    assert "head_sha" not in ext_merged
+    assert ext_merged["head_sha_at_observation"] == orphan_post_merge_sha
 
 
 @pytest.mark.asyncio
@@ -821,7 +860,106 @@ async def test_mixed_active_and_disputed_replacements_and_verification_bounds():
             upd["details"],
             verified_node.closure_class,
             upd.get("closure_evidence"),
+            upd.get("provenance"),
         ) is True
+
+    # Two-step edit (change summary + inject behind ISO notes marker, then restore summary) keeps verification_stale=True
+    step1_req = kg_handlers._KnowledgeUpdateRequest(
+        arguments={"discovery_id": "d-notes-spoof"},
+        discovery_id="d-notes-spoof",
+        status=None,
+        details="orig body\n\nResolution notes (2026-12-28T00:00:00+00:00):\ncontradictory claim",
+        resolution_note=None,
+        summary="temporarily changed summary",
+        severity=None,
+        discovery_type=None,
+        tags=None,
+        superseded_by=None,
+    )
+    upd1, _ = kg_handlers._build_discovery_updates(step1_req, verified_node)
+    after_step1 = DiscoveryNode(
+        id="d-notes-spoof",
+        agent_id="a-1",
+        type="bug_found",
+        summary=upd1["summary"],
+        details=upd1["details"],
+        status="resolved",
+        closure_class="fix_verified",
+        closure_evidence=upd1["closure_evidence"],
+        provenance=upd1.get("provenance"),
+    )
+    step2_req = kg_handlers._KnowledgeUpdateRequest(
+        arguments={"discovery_id": "d-notes-spoof"},
+        discovery_id="d-notes-spoof",
+        status=None,
+        details=None,
+        resolution_note=None,
+        summary="orig",
+        severity=None,
+        discovery_type=None,
+        tags=None,
+        superseded_by=None,
+    )
+    upd2, _ = kg_handlers._build_discovery_updates(step2_req, after_step1)
+    after_step2 = DiscoveryNode(
+        id="d-notes-spoof",
+        agent_id="a-1",
+        type="bug_found",
+        summary=upd2["summary"],
+        details=after_step1.details,
+        status="resolved",
+        closure_class="fix_verified",
+        closure_evidence=upd2.get("closure_evidence", after_step1.closure_evidence),
+        provenance=upd2.get("provenance", after_step1.provenance),
+    )
+    assert after_step2.to_dict(include_details=False)["verification_stale"] is True
+
+    # Historical notes edit BEFORE a new correction does not falsely mark the subsequent correction as modified_since_correction,
+    # and batch/note correction stamping captures target_claim_sha256 including server_notes_tail provenance.
+    from src.knowledge_graph import ResponseTo
+    from src.mcp_handlers.knowledge.mutation_helpers import _stamp_target_claim_sha256_on_provenance
+
+    hist_parent = DiscoveryNode(
+        id="p-hist",
+        agent_id="a-1",
+        type="note",
+        summary="Parent summary",
+        details="Parent body\n\nResolution notes (2026-12-28T00:00:00+00:00):\nedited earlier",
+        provenance={"server_notes_tail": ""},
+    )
+    fake_graph = MagicMock()
+    fake_graph.get_discovery = AsyncMock(return_value=hist_parent)
+    stamped_prov = await _stamp_target_claim_sha256_on_provenance(
+        fake_graph,
+        ResponseTo(discovery_id="p-hist", response_type="correction"),
+        {"source": "batch"},
+    )
+    assert stamped_prov is not None and "target_claim_sha256" in stamped_prov
+
+    hist_db = _FakeSQLDB(
+        {
+            "p-hist": {
+                "agent_id": "a-1",
+                "status": "open",
+                "summary": hist_parent.summary,
+                "details": hist_parent.details,
+                "provenance": hist_parent.provenance,
+            },
+            "c-after-hist": {
+                "agent_id": "a-2",
+                "status": "open",
+                "response_to_id": "p-hist",
+                "response_type": "correction",
+                "created_at": "2026-12-29T00:00:00+00:00",
+                "provenance": stamped_prov,
+            },
+        }
+    )
+    resolved_hist = await hist_db.kg_resolve_corrections(["p-hist"])
+    assert resolved_hist["p-hist"]["target_state"] == "unchanged"
+    hist_db.conn.discoveries["p-hist"]["details"] += " — altered again later"
+    resolved_after_later_edit = await hist_db.kg_resolve_corrections(["p-hist"])
+    assert resolved_after_later_edit["p-hist"]["target_state"] == "modified_since_correction"
 
 
 @pytest.mark.asyncio

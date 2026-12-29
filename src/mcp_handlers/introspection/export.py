@@ -219,6 +219,7 @@ async def _attach_replacements(items: list, graph: Any = None) -> None:
             item.get("details"),
             item.get("closure_class"),
             item.get("closure_evidence"),
+            item.get("provenance") if isinstance(item.get("provenance"), dict) else None,
         ):
             item["verification_stale"] = True
             item["verification_state"] = "claim_modified_after_verification"

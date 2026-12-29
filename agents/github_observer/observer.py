@@ -266,7 +266,19 @@ def collect_pr_events(
         key = (int(run["id"]), int(run.get("run_attempt") or 1))
         if not seen(ci_fingerprint(pr, *key)):
             failed[key] = reader.failed_jobs(repo, *key)
-    checks = reader.check_runs(repo, str(head["sha"])) if head.get("sha") else []
+    check_target_shas: list[str] = []
+    if head.get("sha"):
+        check_target_shas.append(str(head["sha"]))
+    if pr_commit_list and pr_commit_list[-1] not in check_target_shas:
+        check_target_shas.append(pr_commit_list[-1])
+    checks: list[dict] = []
+    seen_check_keys: set[tuple[Any, Any]] = set()
+    for check_sha in check_target_shas:
+        for chk in reader.check_runs(repo, check_sha):
+            ck = (chk.get("id"), chk.get("conclusion"))
+            if ck not in seen_check_keys:
+                seen_check_keys.add(ck)
+                checks.append(chk)
     reviews, untrusted = review_events(
         repo, pr, reader.comments(repo, number), agent_uuid, trusted_apps=trusted_apps
     )
