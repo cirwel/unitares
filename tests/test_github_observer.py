@@ -6530,3 +6530,27 @@ def test_unrelated_body_typo_edit_and_pending_sibling_attempt2_do_not_falsely_cl
         checked_head_shas={head_a},
     )
     assert evs_att3_failed == []
+
+    # 4. Codex P1: code blocks, inline code, and blockquotes in PR body edits must
+    # NOT count as authored correction prose (e.g. adding an example input).
+    for non_prose_html in (
+        f"<p>Example input:</p><pre><code>CI failed.</code></pre><p>UNITARES agent: {AGENT}</p>",
+        f"<p>Example input: <code>CI failed.</code></p><p>UNITARES agent: {AGENT}</p>",
+        f"<p>Quoted log:</p><blockquote><p>CI failed.</p></blockquote><p>UNITARES agent: {AGENT}</p>",
+    ):
+        pr_example = dict(
+            pr_base,
+            updated_at="2026-11-14T00:18:00Z",
+            body_html=non_prose_html,
+        )
+        ex_evs, _ = ev.claim_checked_events(
+            REPO,
+            pr_example,
+            ci_fail_only,
+            [_checkin(1240, "2026-11-14T00:05:00Z", "All tests pass.")],
+            AGENT,
+            prior_claims={1240: saved_1240},
+            pr_commit_shas=[head_a],
+            checked_head_shas={head_a},
+        )
+        assert ex_evs == []
