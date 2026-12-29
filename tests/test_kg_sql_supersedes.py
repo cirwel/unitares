@@ -145,6 +145,13 @@ class _FakeSQLConn:
             if "ORDER BY created_at DESC, id DESC" in sql:
                 rows.sort(key=lambda row: (row["at"], row["id"]), reverse=True)
             return rows
+        if "SELECT id, provenance" in sql and "FROM knowledge.discoveries" in sql:
+            ids = set(args[0])
+            return [
+                {"id": did, "provenance": row.get("provenance")}
+                for did, row in self.discoveries.items()
+                if did in ids
+            ]
         if "FROM knowledge.discoveries" in sql and "ANY($1::text[])" in sql:
             ids = set(args[0])
             return [
@@ -252,11 +259,18 @@ class _FakeSQLConn:
             if did not in self.discoveries:
                 return None
             row = self.discoveries[did]
+            import json as _json
             import re as _re
-            for col, idx_str in _re.findall(r"\b(status|details|closure_class|updated_at)\s*=\s*\$(\d+)", sql):
+            for col, idx_str in _re.findall(r"\b(status|details|closure_class|updated_at|provenance)\s*=\s*\$(\d+)", sql):
                 idx = int(idx_str) - 1
                 if 0 <= idx < len(args):
-                    row[col] = args[idx]
+                    val = args[idx]
+                    if col == "provenance" and isinstance(val, str):
+                        try:
+                            val = _json.loads(val)
+                        except Exception:
+                            pass
+                    row[col] = val
             return {"id": did, **row}
         return None
 

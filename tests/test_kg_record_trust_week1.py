@@ -1026,6 +1026,160 @@ async def test_mixed_active_and_disputed_replacements_and_verification_bounds():
     resolved_after_later_edit = await hist_db.kg_resolve_corrections(["p-hist"])
     assert resolved_after_later_edit["p-hist"]["target_state"] == "modified_since_correction"
 
+    # Superseding a stale correction C1 (hash H1) with C2 stamped against the updated parent claim (hash H2)
+    # clears modified_since_correction back to unchanged instead of staying poisoned by C1's H1.
+    h1 = compute_claim_content_sha256("Timeout is 5s", "body")
+    h2 = compute_claim_content_sha256("Timeout is 30s", "body")
+    sup_corr_db = _FakeSQLDB(
+        {
+            "p-edit": {"agent_id": "a-1", "status": "open", "summary": "Timeout is 30s", "details": "body"},
+            "c1-stale": {
+                "agent_id": "a-2",
+                "status": "superseded",
+                "response_to_id": "p-edit",
+                "response_type": "correction",
+                "created_at": "2026-12-28T01:00:00+00:00",
+                "provenance": {"target_claim_sha256": h1},
+            },
+            "c2-fresh": {
+                "agent_id": "a-2",
+                "status": "open",
+                "response_to_id": "p-edit",
+                "response_type": "correction",
+                "created_at": "2026-12-28T02:00:00+00:00",
+                "provenance": {"target_claim_sha256": h2},
+            },
+        }
+    )
+    await sup_corr_db.kg_add_supersedes_edge("c2-fresh", "c1-stale")
+    sup_corr_res = await sup_corr_db.kg_resolve_corrections(["p-edit"])
+    assert sup_corr_res["p-edit"]["active"] == ["c2-fresh"]
+    assert sup_corr_res["p-edit"]["target_state"] == "unchanged"
+
+    # Supersede resolution_notes append preserves/updates server_notes_tail in provenance so primary_claim_details stays unchanged
+    from src.mcp_handlers.knowledge.mutation_helpers import (
+        _locked_row_to_discovery_node,
+        _supersede_flip_updates_from_node,
+    )
+
+    locked_node = _locked_row_to_discovery_node(
+        "p-hist",
+        {
+            "id": "p-hist",
+            "agent_id": "a-1",
+            "type": "note",
+            "summary": "Parent summary",
+            "details": "Parent body\n\nResolution notes (2026-12-28T00:00:00+00:00):\nedited earlier",
+            "status": "open",
+            "provenance": {"server_notes_tail": ""},
+        },
+    )
+    sup_note_req = kg_handlers._KnowledgeUpdateRequest(
+        arguments={"discovery_id": "p-hist"},
+        discovery_id="p-hist",
+        status="superseded",
+        details=None,
+        resolution_note="Superseded by newer finding",
+        summary=None,
+        severity=None,
+        discovery_type=None,
+        tags=None,
+        superseded_by="new-id",
+    )
+    flip_upd, flip_prob = _supersede_flip_updates_from_node(
+        sup_note_req, locked_node, "p-hist", inferred_exempt=True
+    )
+    assert flip_prob is None and flip_upd is not None
+    assert "provenance" in flip_upd and flip_upd["provenance"]["server_notes_tail"].startswith("\n\nResolution notes (")
+    assert compute_claim_content_sha256(
+        "Parent summary",
+        flip_upd["details"],
+        flip_upd["provenance"],
+    ) == compute_claim_content_sha256(
+        "Parent summary",
+        "Parent body\n\nResolution notes (2026-12-28T00:00:00+00:00):\nedited earlier",
+        {"server_notes_tail": ""},
+    )
+
+    # Multi-poll observer race: pre-merge attempt 1 failed (already seen on Poll 1), attempt 2 still in_progress at unseen merge
+    tip_sha = "dddd4444dddd4444dddd4444dddd4444dddd4444"
+
+    class _MultiPollAdminMergeReader:
+        _pr = {
+            "number": 99,
+            "base": {"repo": {"id": 99}},
+            "head": {"ref": "claude/topic", "sha": tip_sha},
+            "created_at": "2026-12-28T01:00:00Z",
+            "merged_at": "2026-12-28T02:00:00Z",
+            "author_association": "OWNER",
+            "user": {"id": 1, "type": "User"},
+        }
+
+        def commit_shas(self, repo, number):
+            return [tip_sha]
+
+        def workflow_runs(self, repo, branch):
+            return [
+                {
+                    "id": 500,
+                    "name": "Lint",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_sha": tip_sha,
+                    "run_attempt": 1,
+                    "updated_at": "2026-12-28T01:20:00Z",
+                    "pull_requests": [{"number": 99}],
+                },
+                {
+                    "id": 501,
+                    "name": "Tests",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "head_sha": tip_sha,
+                    "run_attempt": 2,
+                    "updated_at": "2026-12-28T02:05:00Z",
+                    "pull_requests": [{"number": 99}],
+                },
+            ]
+
+        def run_attempt(self, repo, run_id, attempt):
+            assert (run_id, attempt) == (501, 1)
+            return {
+                "id": 501,
+                "name": "Tests",
+                "status": "completed",
+                "conclusion": "failure",
+                "head_sha": tip_sha,
+                "run_attempt": 1,
+                "updated_at": "2026-12-28T01:25:00Z",
+                "pull_requests": [{"number": 99}],
+            }
+
+        def failed_jobs(self, repo, run_id, attempt):
+            return ["pytest"]
+
+        def check_runs(self, repo, sha):
+            return []
+
+        def comments(self, repo, number):
+            return []
+
+        def timeline(self, repo, number):
+            return [{"id": 9901, "event": "merged", "commit_id": "eeee5555" * 5, "created_at": "2026-12-28T02:00:00Z"}]
+
+    mp_reader = _MultiPollAdminMergeReader()
+    already_seen = {gh_events.ci_fingerprint(mp_reader._pr, 500, 1), gh_events.ci_fingerprint(mp_reader._pr, 501, 1)}
+    mp_events, _ = gh_observer.collect_pr_events(
+        mp_reader,
+        "cirwel/unitares",
+        mp_reader._pr,
+        "11111111-2222-3333-4444-555555555555",
+        trusted_apps={},
+        seen=lambda fp: fp in already_seen,
+    )
+    mp_merged = next(e for e in mp_events if e["type"] == "github.pr_merged")
+    assert "head_sha" not in mp_merged
+
 
 @pytest.mark.asyncio
 async def test_live_postgres_supersession_and_correction_resolution(live_postgres_backend):

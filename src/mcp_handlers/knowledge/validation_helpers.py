@@ -2091,6 +2091,16 @@ def _infer_note_severity(tags: list[str]) -> str:
     return "low"
 
 
+def _supersede_notes_updates(
+    request: _KnowledgeUpdateRequest, discovery: DiscoveryNode
+) -> dict[str, Any]:
+    """Build ``details`` (and ``provenance`` when ``server_notes_tail`` is tracked) for a supersede flip."""
+    updates: dict[str, Any] = {}
+    _apply_update_text_fields(request, discovery, updates)
+    _refuse_oversized_details(request, updates, call="supersede")
+    return updates
+
+
 def _supersede_notes_block_details(
     request: _KnowledgeUpdateRequest, discovery: DiscoveryNode
 ) -> str:
@@ -2099,9 +2109,6 @@ def _supersede_notes_block_details(
     Built as an update builds them (_apply_update_text_fields) and held to
     the same bound; over it, raises _UpdateResponseError.
     """
-    updates: dict[str, Any] = {}
-    _apply_update_text_fields(request, discovery, updates)
-    _refuse_oversized_details(request, updates, call="supersede")
-    return updates["details"]
+    return _supersede_notes_updates(request, discovery)["details"]
 
 

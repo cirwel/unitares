@@ -1288,6 +1288,10 @@ class KnowledgeGraphMixin:
                     if key in effective_updates:
                         params.append(effective_updates[key])
                         set_parts.append(f"{key} = ${len(params)}")
+                if "provenance" in effective_updates:
+                    prov_val = effective_updates["provenance"]
+                    params.append(json.dumps(prov_val) if prov_val is not None else None)
+                    set_parts.append(f"provenance = ${len(params)}::jsonb")
                 if "updated_at" in effective_updates:
                     val = effective_updates["updated_at"]
                     if isinstance(val, str):
@@ -1306,7 +1310,7 @@ class KnowledgeGraphMixin:
                         await set_notice_actor(conn, actor)
                     row = await conn.fetchrow(
                         f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} "
-                        "WHERE id = $1 RETURNING id, status, resolved_at, updated_at, severity, type, summary, details, tags, closure_class, closure_evidence",
+                        "WHERE id = $1 RETURNING id, status, resolved_at, updated_at, severity, type, summary, details, tags, closure_class, closure_evidence, provenance",
                         *params,
                     )
                     if row is not None:
@@ -1585,6 +1589,47 @@ class KnowledgeGraphMixin:
             else {}
         )
 
+        def _extract_target_sha(raw_prov: Any) -> Optional[str]:
+            if isinstance(raw_prov, str):
+                try:
+                    raw_prov = json.loads(raw_prov)
+                except Exception:
+                    raw_prov = None
+            if isinstance(raw_prov, dict):
+                val = raw_prov.get("target_claim_sha256")
+                if isinstance(val, str) and val:
+                    return val
+            return None
+
+        direct_target_sha_by_id: Dict[str, Optional[str]] = {}
+        for row in rows:
+            rid = str(row["id"]) if row.get("id") else ""
+            if rid:
+                direct_target_sha_by_id[rid] = _extract_target_sha(row.get("provenance"))
+
+        missing_rep_ids = list(
+            dict.fromkeys(
+                str(rep_id)
+                for info in sup_map.values()
+                for rep_id in (info.get("active") or [])
+                if rep_id and str(rep_id) not in direct_target_sha_by_id
+            )
+        )
+        if missing_rep_ids:
+            async with self.acquire() as conn:
+                rep_rows = await conn.fetch(
+                    """
+                    SELECT id, provenance
+                    FROM knowledge.discoveries
+                    WHERE id = ANY($1::text[])
+                    """,
+                    missing_rep_ids,
+                )
+            for rr in rep_rows:
+                rid = str(rr["id"]) if rr.get("id") else ""
+                if rid:
+                    direct_target_sha_by_id[rid] = _extract_target_sha(rr.get("provenance"))
+
         parent_hashes: Dict[str, Optional[str]] = {}
         out: Dict[str, Dict[str, Any]] = {}
 
@@ -1598,8 +1643,7 @@ class KnowledgeGraphMixin:
                 {
                     "active_scores": {},
                     "contested_scores": {},
-                    "target_modified": False,
-                    "has_matching_hash": False,
+                    "active_target_shas": {},
                     "truncated": False,
                 },
             )
@@ -1622,22 +1666,11 @@ class KnowledgeGraphMixin:
                     else None
                 )
 
-            prov = row.get("provenance")
-            if isinstance(prov, str):
-                try:
-                    prov = json.loads(prov)
-                except Exception:
-                    prov = None
-            recorded_target_sha = (
-                prov.get("target_claim_sha256")
-                if isinstance(prov, dict)
-                else None
-            )
+            recorded_target_sha = direct_target_sha_by_id.get(corr_id)
 
             status = str(row.get("status") or "open")
             closure_class = str(row.get("closure_class") or "")
             row_ts = _corr_ts(row.get("created_at"))
-            contributed_active = False
 
             if status == "disputed":
                 score = (row_ts, corr_id)
@@ -1652,12 +1685,16 @@ class KnowledgeGraphMixin:
                     bucket["truncated"] = True
                 leaf_ts_map = sup_info.get("leaf_timestamps") or {}
                 for rep_id in sup_info.get("active") or []:
-                    if rep_id != parent_id:
-                        contributed_active = True
-                        score = (str(leaf_ts_map.get(rep_id) or row_ts), str(rep_id))
-                        prev = bucket["active_scores"].get(rep_id)
+                    rep_str = str(rep_id)
+                    if rep_str != parent_id:
+                        score = (str(leaf_ts_map.get(rep_id) or row_ts), rep_str)
+                        prev = bucket["active_scores"].get(rep_str)
                         if prev is None or score > prev:
-                            bucket["active_scores"][rep_id] = score
+                            bucket["active_scores"][rep_str] = score
+                        rep_own_sha = direct_target_sha_by_id.get(rep_str)
+                        eff_sha = rep_own_sha if rep_own_sha else recorded_target_sha
+                        if eff_sha and (rep_own_sha or rep_str not in bucket["active_target_shas"]):
+                            bucket["active_target_shas"][rep_str] = eff_sha
                 for crep_id in sup_info.get("contested") or []:
                     if crep_id != parent_id:
                         score = (str(leaf_ts_map.get(crep_id) or row_ts), str(crep_id))
@@ -1667,23 +1704,12 @@ class KnowledgeGraphMixin:
             elif status == "superseded":
                 continue
             else:
-                contributed_active = True
                 score = (row_ts, corr_id)
                 prev = bucket["active_scores"].get(corr_id)
                 if prev is None or score > prev:
                     bucket["active_scores"][corr_id] = score
-
-            current_sha = parent_hashes.get(parent_id)
-            if (
-                contributed_active
-                and isinstance(recorded_target_sha, str)
-                and recorded_target_sha
-                and current_sha is not None
-            ):
-                if recorded_target_sha != current_sha:
-                    bucket["target_modified"] = True
-                else:
-                    bucket["has_matching_hash"] = True
+                if recorded_target_sha:
+                    bucket["active_target_shas"][corr_id] = recorded_target_sha
 
         result: Dict[str, Dict[str, Any]] = {}
         for parent_id, bucket in out.items():
@@ -1704,10 +1730,21 @@ class KnowledgeGraphMixin:
                 )
                 if cid not in bucket["active_scores"]
             ]
+            current_sha = parent_hashes.get(parent_id)
+            target_modified = False
+            has_matching_hash = False
+            if current_sha is not None:
+                for cid in active:
+                    eff_sha = bucket["active_target_shas"].get(cid)
+                    if eff_sha:
+                        if eff_sha != current_sha:
+                            target_modified = True
+                        else:
+                            has_matching_hash = True
             target_state: Optional[str] = None
-            if bucket["target_modified"]:
+            if target_modified:
                 target_state = "modified_since_correction"
-            elif bucket["has_matching_hash"]:
+            elif has_matching_hash:
                 target_state = "unchanged"
             if active or contested or bucket["truncated"]:
                 result[parent_id] = {

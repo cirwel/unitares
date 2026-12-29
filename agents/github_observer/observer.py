@@ -41,6 +41,7 @@ from agents.github_observer.events import (
     ci_events,
     ci_fingerprint,
     pr_state_events,
+    repo_key as gh_events_repo_key,
     review_events,
     run_belongs_to_pr,
     tested_merge_head_sha,
@@ -243,6 +244,17 @@ def collect_pr_events(
     number = int(pr["number"])
     head = pr.get("head") or {}
     pr_commit_list = [str(s) for s in reader.commit_shas(repo, number) if s]
+    merged_tip_sha = pr_commit_list[-1] if pr_commit_list else None
+    timeline = list(reader.timeline(repo, number))
+    merged_changes = [e for e in timeline if e.get("event") == "merged" and e.get("id") is not None]
+    merged_at = (
+        str(merged_changes[-1].get("created_at"))
+        if merged_changes and merged_changes[-1].get("created_at")
+        else pr.get("merged_at")
+    )
+    prefix = f"{gh_events_repo_key(pr)}#{number}"
+    has_unseen_merge = any(not seen(f"{prefix}:state:{e['id']}") for e in merged_changes)
+
     shas = {*pr_commit_list, *filter(None, [head.get("sha")])}
     listed = reader.workflow_runs(repo, str(head.get("ref") or "")) if head.get("ref") else []
     runs: list[Mapping[str, Any]] = []
@@ -250,11 +262,27 @@ def collect_pr_events(
         if run.get("id") is None or not run_belongs_to_pr(run, pr, shas):
             continue
         runs.append(run)
+        latest_pre_merge_completed = (
+            run.get("status") == "completed"
+            and isinstance(run.get("updated_at"), str)
+            and bool(run["updated_at"])
+            and isinstance(merged_at, str)
+            and bool(merged_at)
+            and run["updated_at"] <= merged_at
+        )
+        need_tip_history_for_merge = (
+            has_unseen_merge
+            and merged_tip_sha is not None
+            and run.get("head_sha") == merged_tip_sha
+            and not latest_pre_merge_completed
+        )
         # The run list carries only each run's latest attempt. An earlier
         # attempt that failed before a re-run passed is the "caught by CI"
-        # fact, so read each one not yet written.
+        # fact, so read each one not yet written — and also re-read earlier
+        # attempts on the merged tip when an unseen merge landed while the
+        # latest attempt was still in-progress or post-merge.
         for earlier in range(1, int(run.get("run_attempt") or 1)):
-            if not seen(ci_fingerprint(pr, run["id"], earlier)):
+            if need_tip_history_for_merge or not seen(ci_fingerprint(pr, run["id"], earlier)):
                 runs.append(reader.run_attempt(repo, int(run["id"]), earlier))
     # A run kept on its association alone ran on a head the PR no longer
     # lists; its commit was this PR's, so its earlier attempts count too.
@@ -293,13 +321,6 @@ def collect_pr_events(
         pr_commit_shas=shas,
         failed_jobs=failed,
         skipped_checks=skipped_checks,
-    )
-    timeline = list(reader.timeline(repo, number))
-    merged_changes = [e for e in timeline if e.get("event") == "merged" and e.get("id") is not None]
-    merged_at = (
-        str(merged_changes[-1].get("created_at"))
-        if merged_changes and merged_changes[-1].get("created_at")
-        else pr.get("merged_at")
     )
     tested_sha = tested_merge_head_sha(
         pr,
