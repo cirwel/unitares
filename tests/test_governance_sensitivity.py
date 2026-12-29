@@ -247,6 +247,78 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         assert "not operatively defined in src/control_flow_shim.py" in res.stderr
 
 
+def test_check_rejects_container_provenance_and_trystar_handler_chains(tmp_path: Path) -> None:
+    """Rejects local container/callable carriers (`values = (_F,); FLOOR, = values`) and sequential `except*` handlers."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "owner.py").write_text("FLOOR = 0.65\n", encoding="utf-8")
+    (src_dir / "carrier_and_trystar.py").write_text(
+        "from src.owner import FLOOR as _F\n"
+        "\n"
+        "# 1. Tuple/list/dict/callable carriers retain element provenance across unpacking, indexing, and methods.\n"
+        "values = (_F,)\n"
+        "UNPACKED_FROM_TUPLE, = values\n"
+        "nested_values = ((_F,),)\n"
+        "_inner, = nested_values\n"
+        "UNPACKED_NESTED, = _inner\n"
+        "mut_list: list[float] = []\n"
+        "mut_list.append(_F)\n"
+        "INDEXED_FROM_APPEND = mut_list[0]\n"
+        "mut_dict: dict[str, float] = {}\n"
+        "mut_dict['k'] = _F\n"
+        "FETCHED_FROM_DICT = mut_dict.get('k')\n"
+        "def _forward_outer() -> float:\n"
+        "    return _forward_inner()\n"
+        "def _forward_inner() -> float:\n"
+        "    return _F\n"
+        "CALLED_FROM_HELPER = _forward_outer()\n"
+        "closure_box: list[float] = []\n"
+        "def _fill_closure_box() -> None:\n"
+        "    closure_box.append(_F)\n"
+        "_fill_closure_box()\n"
+        "CLOSURE_MUTATED = closure_box[0]\n"
+        "\n"
+        "# 2. PEP 654 except* handlers execute sequentially across matching sub-exceptions.\n"
+        "try:\n"
+        "    raise ExceptionGroup('eg', [ValueError(1), TypeError(2)])\n"
+        "except* ValueError:\n"
+        "    from src.owner import FLOOR as EG_IMPORTED\n"
+        "except* TypeError:\n"
+        "    EG_CHAINED = EG_IMPORTED\n"
+        "\n"
+        "# 3. Earlier except* handler raising mid-body still feeds subsequent matching except* handlers.\n"
+        "try:\n"
+        "    try:\n"
+        "        raise ExceptionGroup('eg2', [ValueError(1), TypeError(2)])\n"
+        "    except* ValueError:\n"
+        "        from src.owner import FLOOR as EG_RAISE_IMP\n"
+        "        raise RuntimeError('boom')\n"
+        "    except* TypeError:\n"
+        "        EG_AFTER_RAISE = EG_RAISE_IMP\n"
+        "except* BaseException:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    for sym in (
+        "UNPACKED_FROM_TUPLE",
+        "UNPACKED_NESTED",
+        "INDEXED_FROM_APPEND",
+        "FETCHED_FROM_DICT",
+        "CALLED_FROM_HELPER",
+        "CLOSURE_MUTATED",
+        "EG_IMPORTED",
+        "EG_CHAINED",
+        "EG_RAISE_IMP",
+        "EG_AFTER_RAISE",
+    ):
+        manifest = tmp_path / f"manifest_{sym}.tsv"
+        manifest.write_text(f"src/carrier_and_trystar.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
+        res = _run_checker("--check", root=tmp_path, manifest=manifest)
+        assert res.returncode == 1, f"expected {sym} in carrier_and_trystar.py to be rejected"
+        assert "not operatively defined in src/carrier_and_trystar.py" in res.stderr
+
+
 def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
