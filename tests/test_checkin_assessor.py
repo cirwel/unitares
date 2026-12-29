@@ -1223,3 +1223,75 @@ def test_tool_descriptions_say_what_a_no_assessor_server_returns(tool):
     text = alias.migration_note if alias is not None else TOOL_DESCRIPTIONS[tool]
     first_paragraph = text.split("\n\n", 1)[0]
     assert "UNITARES_CHECKIN_ASSESSOR=none" in first_paragraph, tool
+
+
+@pytest.mark.asyncio
+async def test_health_endpoint_reports_checkin_assessor(monkeypatch):
+    import json
+    import time
+    from types import SimpleNamespace
+
+    from src.http_routes.health import http_health
+
+    def _req():
+        return SimpleNamespace(
+            state=SimpleNamespace(
+                _http_api_server_ready_fn=lambda: True,
+                _http_api_server_start_time=time.time() - 5,
+                _http_api_server_version="5.0.0",
+                _http_api_server_build_sha="abc1234",
+                _http_api_has_streamable_http=True,
+            )
+        )
+
+    monkeypatch.setattr("src.db.get_db", lambda: SimpleNamespace(_pool=None))
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+    default_body = json.loads((await http_health(_req())).body)
+    assert default_body["checkin_assessor"] == "eisv"
+
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "none")
+    off_body = json.loads((await http_health(_req())).body)
+    assert off_body["checkin_assessor"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_list_tools_omits_assessor_only_tools_when_assessor_is_off(monkeypatch):
+    import json
+
+    from src.checkin_assessor import ASSESSOR_ONLY_CALLS
+    from src.mcp_handlers.introspection.tool_introspection import handle_list_tools
+
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+    default_lite = json.loads((await handle_list_tools({"lite": True}))[0].text)
+    default_names = {t["name"] for t in default_lite["tools"]}
+    assert "simulate_update" in default_names
+    assert "calibration" in default_names
+
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "none")
+    off_lite = json.loads((await handle_list_tools({"lite": True}))[0].text)
+    off_lite_names = {t["name"] for t in off_lite["tools"]}
+    assert off_lite_names.isdisjoint(ASSESSOR_ONLY_CALLS.tools)
+    assert {"start_session", "sync_state", "check_working_state", "store_finding"} <= off_lite_names
+
+    off_full = json.loads((await handle_list_tools({"lite": False}))[0].text)
+    off_full_names = {t["name"] for t in off_full["tools"]}
+    assert off_full_names.isdisjoint(ASSESSOR_ONLY_CALLS.tools)
+    for tier_names in off_full["tiers"].values():
+        assert set(tier_names).isdisjoint(ASSESSOR_ONLY_CALLS.tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["sync_state", "check_working_state", "record_result"])
+async def test_describe_tool_omits_eisv_glossary_when_assessor_is_off(monkeypatch, tool_name):
+    import json
+
+    from src.governance_glossary import EISV_INLINE_SUMMARY
+    from src.mcp_handlers.introspection.tool_introspection import handle_describe_tool
+
+    monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
+    on_payload = json.loads((await handle_describe_tool({"tool_name": tool_name, "lite": False}))[0].text)
+    assert EISV_INLINE_SUMMARY in on_payload["tool"]["description"]
+
+    monkeypatch.setenv("UNITARES_CHECKIN_ASSESSOR", "none")
+    off_payload = json.loads((await handle_describe_tool({"tool_name": tool_name, "lite": False}))[0].text)
+    assert EISV_INLINE_SUMMARY not in off_payload["tool"]["description"]

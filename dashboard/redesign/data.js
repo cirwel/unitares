@@ -311,7 +311,12 @@
     async health() {
       return withFallback(async () => {
         const h = await authFetch("/health");
-        return { version: h.version, uptime: h.uptime && h.uptime.formatted, db: h.database && h.database.status };
+        return {
+          version: h.version,
+          uptime: h.uptime && h.uptime.formatted,
+          db: h.database && h.database.status,
+          assessor: h.checkin_assessor || null,
+        };
       }, () => S().health);
     },
 

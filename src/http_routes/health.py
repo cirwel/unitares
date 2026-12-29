@@ -93,10 +93,18 @@ async def http_health(request):
     else:
         overall = "ok"
 
+    try:
+        from src.checkin_assessor import CheckinAssessorConfigError, checkin_assessor
+
+        assessor = checkin_assessor()
+    except CheckinAssessorConfigError:
+        assessor = "unknown"
+
     return JSONResponse({
         "status": overall,
         "version": server_version,
         "build_sha": server_build_sha,
+        "checkin_assessor": assessor,
         "uptime": {
             "seconds": int(uptime_seconds),
             "formatted": uptime_str,

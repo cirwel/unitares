@@ -176,6 +176,11 @@
 
   function checkinsCard() {
     if (!CHK) return { h: "Check-ins", id: "checkins", num: "—", sub: "unavailable", href: "#activity" };
+    if (ASSESSOR_OFF) {
+      return { h: "Check-ins", id: "checkins", num: CHK.total, href: "#activity",
+        sub: "last hour · checkpoints recorded" + coveredLabel(CHK.coverageStart, CHK.windowMin || 60),
+        title: "Checkpoints recorded in the last hour. Check-in scoring is off on this server." };
+    }
     // Pause here is a verdict PRODUCED, not an intervention delivered.
     return { h: "Check-ins", id: "checkins", num: CHK.total, href: "#activity",
       sub: `last hour · ${CHK.proceed} proceed · ${CHK.guide} guide · ${CHK.pause} pause` + coveredLabel(CHK.coverageStart, CHK.windowMin || 60),
@@ -277,18 +282,23 @@
     v.title = last.action && last.action !== verdictLabel(last.action) ? "recorded as " + last.action : "";
 
     if (detail) {
-      const statusLine = !last.action
-        ? "No verdict recorded on this check-in."
-        : {
-          proceed: "Within normal operating bounds.",
-          guide: "Guidance active — check-in flagged for attention.",
-          pause: "Threshold crossed — review or recovery recommended.",
-        }[verdictBucket(last.action)];
       const countTxt = last.checkins
         ? `${last.checkins} check-in${last.checkins === 1 ? "" : "s"} in history`
         : "Check-in recorded";
-      detail.innerHTML = `<div style="color:var(--ink)">${statusLine}</div>`
-        + `<div>${esc(countTxt)} · <a href="#eisv" style="color:var(--accent);text-decoration:none">State telemetry →</a></div>`;
+      if (ASSESSOR_OFF) {
+        detail.innerHTML = `<div style="color:var(--ink)">Checkpoint recorded.</div>`
+          + `<div>${esc(countTxt)} · check-in scoring is off</div>`;
+      } else {
+        const statusLine = !last.action
+          ? "No verdict recorded on this check-in."
+          : {
+            proceed: "Within normal operating bounds.",
+            guide: "Guidance active — check-in flagged for attention.",
+            pause: "Threshold crossed — review or recovery recommended.",
+          }[verdictBucket(last.action)];
+        detail.innerHTML = `<div style="color:var(--ink)">${statusLine}</div>`
+          + `<div>${esc(countTxt)} · <a href="#eisv" style="color:var(--accent);text-decoration:none">State telemetry →</a></div>`;
+      }
     }
     if (legacyEisv) legacyEisv.innerHTML = "";
   }
@@ -300,12 +310,19 @@
     if (!el) return;
     const rows = (AMODEL || []).slice(0, RECENT_ROWS);
     if (!rows.length) { el.innerHTML = ""; return; }
-    el.innerHTML = `<table class="tbl"><thead><tr><th>Agent</th><th>Verdict</th><th>Risk</th><th>Check-ins</th><th>Last</th></tr></thead><tbody>`
-      + rows.map((a) => `<tr><td>${esc(a.name)}</td>`
-        + `<td><span class="verdict${tone(a.action)}"><span class="pip"></span><span>${esc(verdictLabel(a.action))}</span></span></td>`
-        + `<td class="mono">${num(a.risk)}</td><td class="mono">${a.checkins || "—"}</td>`
-        + `<td class="mono">${ago(a._ms)}</td></tr>`).join("")
-      + `</tbody></table>`
+    const table = ASSESSOR_OFF
+      ? `<table class="tbl"><thead><tr><th>Agent</th><th>Check-ins</th><th>Last</th></tr></thead><tbody>`
+        + rows.map((a) => `<tr><td>${esc(a.name)}</td>`
+          + `<td class="mono">${a.checkins || "—"}</td>`
+          + `<td class="mono">${ago(a._ms)}</td></tr>`).join("")
+        + `</tbody></table>`
+      : `<table class="tbl"><thead><tr><th>Agent</th><th>Verdict</th><th>Risk</th><th>Check-ins</th><th>Last</th></tr></thead><tbody>`
+        + rows.map((a) => `<tr><td>${esc(a.name)}</td>`
+          + `<td><span class="verdict${tone(a.action)}"><span class="pip"></span><span>${esc(verdictLabel(a.action))}</span></span></td>`
+          + `<td class="mono">${num(a.risk)}</td><td class="mono">${a.checkins || "—"}</td>`
+          + `<td class="mono">${ago(a._ms)}</td></tr>`).join("")
+        + `</tbody></table>`;
+    el.innerHTML = table
       + (AMODEL.length > RECENT_ROWS ? `<p style="margin-top:var(--space-2);font-size:var(--text-xs);color:var(--muted)">${AMODEL.length - RECENT_ROWS} more checked in since the server's check-in history began · <a href="#agents" style="color:var(--accent)">all agents</a></p>` : "");
   }
 
@@ -392,14 +409,29 @@
   }
 
   let lastHealthSource = "snapshot";
+  let ASSESSOR_OFF = false;
+  function syncAssessorChrome() {
+    const nav = $("nav");
+    if (nav) {
+      nav.querySelectorAll('a[data-section="eisv"], a[data-section="risk"]').forEach((link) => {
+        link.hidden = ASSESSOR_OFF;
+      });
+    }
+    const riskBlock = $("pulseRisk");
+    if (riskBlock) riskBlock.hidden = ASSESSOR_OFF;
+    const verdict = $("pulseVerdict");
+    if (verdict) verdict.hidden = ASSESSOR_OFF;
+  }
   function applyHealth(health) {
     lastHealthSource = health.source;
     if (health.data) {
+      if (health.data.assessor != null) ASSESSOR_OFF = health.data.assessor === "none";
       const h = health.data;
       $("serverStat").innerHTML = `v<b>${h.version}</b> · up <b>${h.uptime}</b> · db <b>${h.db}</b>`;
     } else {
       $("serverStat").textContent = "server not answering";
     }
+    syncAssessorChrome();
   }
   function footnote(anyLive) {
     $("foot").innerHTML = anyLive

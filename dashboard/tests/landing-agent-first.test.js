@@ -25,7 +25,7 @@ const A = (id, secondsAgo, over) => Object.assign({
   coherence: 0.5, risk: 0.2, action: "proceed", checkins: 3,
 }, over);
 
-async function boot({ residents = [], agents = [], coverageAgo = 7200, checkins, stats = {} } = {}) {
+async function boot({ residents = [], agents = [], coverageAgo = 7200, checkins, stats = {}, health = {} } = {}) {
   const dom = new JSDOM(`${chromeMarkup}<section class="section" ${overviewPane}<div id="foot"></div>`,
     { runScripts: "outside-only", url: "https://governance.test/" });
   const cover = Date.now() / 1000 - coverageAgo;
@@ -34,7 +34,7 @@ async function boot({ residents = [], agents = [], coverageAgo = 7200, checkins,
       if (!r || ["silent", "paused", "archived"].includes(r.status)) return "down";
       return r.coherence != null ? "reporting" : "alive-no-eisv";
     },
-    health: async () => ({ source: "live", data: { version: "t", uptime: "1h", db: "ok" } }),
+    health: async () => ({ source: "live", data: Object.assign({ version: "t", uptime: "1h", db: "ok" }, health) }),
     residents: async () => ({ source: "live", data: residents }),
     stats: async () => ({ source: "live", data: Object.assign({
       agentsActive: 1, agentsLive: 1, agentsPresenceUnknown: 0, agentsPresenceUnavailable: 0,
@@ -237,5 +237,71 @@ describe("zero private vocabulary on default overview", () => {
     expect(doc.querySelector('#pulseDetail a[href="#eisv"]')?.textContent).toContain("State telemetry");
     expect(doc.querySelector('nav a[data-section="dialectic"]')?.textContent).toBe("Reviews");
     expect(doc.querySelector('nav a[data-section="eisv"]')?.textContent).toBe("State");
+  });
+});
+
+describe("overview when check-in scoring is off", () => {
+  const dataSource = readFileSync(new URL("../redesign/data.js", import.meta.url), "utf8");
+
+  it("hides State/Risk nav links, Risk bar, verdict pill, and verdict/risk table columns", async () => {
+    const { dom, doc, card } = await boot({
+      health: { assessor: "none" },
+      agents: [A("x", 15, { name: "agent-x", action: null, risk: null, checkins: 2 })],
+      checkins: { proceed: 0, guide: 0, pause: 1, total: 2 },
+    });
+    expect(doc.querySelector('nav a[data-section="eisv"]').hidden).toBe(true);
+    expect(doc.querySelector('nav a[data-section="risk"]').hidden).toBe(true);
+    expect(doc.querySelector('nav a[data-section="discoveries"]').hidden).toBe(false);
+    expect(doc.getElementById("pulseRisk").hidden).toBe(true);
+    expect(doc.getElementById("pulseVerdict").hidden).toBe(true);
+    expect(doc.getElementById("pulseDetail").textContent).toContain("Checkpoint recorded.");
+    expect(doc.getElementById("pulseDetail").textContent).toContain("check-in scoring is off");
+    expect(doc.querySelector('#pulseDetail a[href="#eisv"]')).toBeNull();
+
+    const chk = card("Check-ins");
+    expect(chk.num).toBe("2");
+    expect(chk.sub.textContent).toBe("last hour · checkpoints recorded");
+    expect(chk.sub.className).not.toContain("warn");
+
+    const headers = [...doc.querySelectorAll("#recent thead th")].map((th) => th.textContent);
+    expect(headers).toEqual(["Agent", "Check-ins", "Last"]);
+
+    const combined = `${doc.body.textContent} ${[...doc.querySelectorAll("[title]")].map((el) => el.getAttribute("title")).join(" ")}`;
+    expect(combined).not.toMatch(/\b(eisv|basins?|dialectic|coh|coherence|void)\b/i);
+
+    // A transient health outage does not flash EISV chrome back into view.
+    dom.window.DATA.health = async () => ({ source: "unavailable", data: null });
+    await dom.window.Landing.refresh();
+    expect(doc.querySelector('nav a[data-section="eisv"]').hidden).toBe(true);
+    expect(doc.getElementById("pulseRisk").hidden).toBe(true);
+  });
+
+  it("keeps State/Risk nav links and Risk bar visible when scoring is on", async () => {
+    const { doc } = await boot({
+      health: { assessor: "eisv" },
+      agents: [A("x", 15, { name: "agent-x", action: "proceed", risk: 0.2 })],
+    });
+    expect(doc.querySelector('nav a[data-section="eisv"]').hidden).toBe(false);
+    expect(doc.querySelector('nav a[data-section="risk"]').hidden).toBe(false);
+    expect(doc.getElementById("pulseRisk").hidden).toBe(false);
+    expect(doc.getElementById("pulseVerdict").hidden).toBe(false);
+  });
+
+  it("surfaces checkin_assessor from /health in DATA.health()", async () => {
+    const dom = new JSDOM("", { runScripts: "outside-only", url: "https://gov.example/" });
+    dom.window.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        version: "5.0.0",
+        uptime: { formatted: "2m" },
+        database: { status: "connected" },
+        checkin_assessor: "none",
+      }),
+    });
+    dom.window.eval(dataSource);
+    const res = await dom.window.DATA.health();
+    expect(res.source).toBe("live");
+    expect(res.data.assessor).toBe("none");
   });
 });

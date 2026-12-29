@@ -27,6 +27,16 @@ _EISV_SUMMARY_ALIAS_CALLS = call_set(
     tools={"process_agent_update", "get_governance_metrics", "outcome_event"},
 )
 
+
+def _assessor_enabled_for_introspection() -> bool:
+    """Whether check-in scoring (EISV) is active for discovery/introspection."""
+    from src.checkin_assessor import CheckinAssessorConfigError, assessor_enabled
+
+    try:
+        return assessor_enabled()
+    except CheckinAssessorConfigError:
+        return True
+
 logger = get_logger(__name__)
 
 import time as _time
@@ -472,6 +482,10 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     from src.tool_schemas import get_tool_definitions
     schema_tools = {t.name: t.description or "" for t in get_tool_definitions()}
 
+    from src.checkin_assessor import ASSESSOR_ONLY_CALLS
+    assessor_on = _assessor_enabled_for_introspection()
+    assessor_only_tools = ASSESSOR_ONLY_CALLS.tools
+
     tools_list = []
     for tool_name in registered_tool_names:
         description = _orientation_description(
@@ -490,6 +504,10 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         # Apply filters
         # Hide deprecated tools by default (they still work, just not shown)
         if tool_name in DEPRECATED_TOOLS:
+            continue
+        # Hide EISV-only tools when check-in scoring is off (explicit dispatch
+        # via use_tool still returns ASSESSOR_DISABLED).
+        if not assessor_on and tool_name in assessor_only_tools:
             continue
         if essential_only and tool_tier != "essential":
             continue
@@ -741,9 +759,9 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         "tools": tools_list,
         "not_advertised": _not_advertised_summary(tools_list, active_tool_mode),
         "tiers": {
-            "essential": list(TOOL_TIERS["essential"]),
-            "common": list(TOOL_TIERS["common"]),
-            "advanced": list(TOOL_TIERS["advanced"]),
+            "essential": [n for n in TOOL_TIERS["essential"] if assessor_on or n not in assessor_only_tools],
+            "common": [n for n in TOOL_TIERS["common"] if assessor_on or n not in assessor_only_tools],
+            "advanced": [n for n in TOOL_TIERS["advanced"] if assessor_on or n not in assessor_only_tools],
         },
         "tier_counts": tier_counts,
         "filter_applied": {
@@ -1293,7 +1311,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
                     )
                 except Exception:
                     pass
-            if _EISV_SUMMARY_ALIAS_CALLS.matches(requested_tool_name):
+            if _EISV_SUMMARY_ALIAS_CALLS.matches(requested_tool_name) and _assessor_enabled_for_introspection():
                 from src.governance_glossary import EISV_INLINE_SUMMARY
 
                 if EISV_INLINE_SUMMARY not in (description or ""):
