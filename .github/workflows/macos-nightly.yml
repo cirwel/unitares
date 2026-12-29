@@ -58,8 +58,26 @@ jobs:
           tests/test_unitares_cli_script.py::test_install_commands_refuse_a_launchd_install \
           tests/test_lease_plane_canonicalize.py::test_canonicalize_resolves_var_to_private_var_on_macos \
           tests/test_lease_plane_canonicalize.py::test_file_canonicalization_case_insensitive_apfs \
+          tests/test_dashboard_macos_paths.py \
           --noconftest -q -rs -p no:cacheprovider | tee macos-tests.log
         if grep -q '^SKIPPED' macos-tests.log; then
           echo "::error::a macOS-only test skipped on macOS; see the summary above"
+          exit 1
+        fi
+
+    - name: Run full-stack macOS integration tests and refuse skips
+      shell: bash
+      env:
+        PYTHON_DOTENV_DISABLED: "1"
+        REDIS_URL: "redis://127.0.0.1:1/0"
+      run: |
+        unset REDIS_SENTINEL_HOSTS
+        python -m pytest \
+          tests/test_hub_handoff.py::test_the_real_socket_listener_stamps_what_the_gate_reads \
+          tests/test_hub_handoff.py::test_a_case_alias_of_the_approval_page_is_refused_where_it_resolves \
+          tests/test_dashboard_token_injection.py::test_snapshot_gate_holds_for_every_name_of_the_file \
+          --noconftest -q -rs -p no:cacheprovider | tee macos-integration-tests.log
+        if grep -q '^SKIPPED' macos-integration-tests.log; then
+          echo "::error::a full-stack macOS integration test skipped on macOS; see the summary above"
           exit 1
         fi

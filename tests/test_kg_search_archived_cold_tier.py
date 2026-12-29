@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -484,6 +485,19 @@ async def test_stalled_broadcast_does_not_cost_the_page(graph, small_budget):
         await asyncio.sleep(0)
 
 
+class _ControlledMonotonic:
+    """Local `time` proxy for search modules that fixes `monotonic()` while keeping real `perf_counter()`."""
+
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
 @pytest.mark.asyncio
 async def test_slow_supersession_lookup_after_the_second_pass_keeps_the_page(
     graph, small_budget, monkeypatch,
@@ -491,17 +505,26 @@ async def test_slow_supersession_lookup_after_the_second_pass_keeps_the_page(
     # Codex review of 0d636d64f [P1]: the second pass may spend the budget down
     # to its reserve, and the replacement-id lookup for a superseded first-page
     # row then ran unbounded into the handler timeout.
+    # Control only the search modules' local monotonic clock (never the process
+    # or asyncio clock) so CI event-loop jitter after `second()` cannot eat the
+    # remaining budget before the slow lookup starts.
+    clock = _ControlledMonotonic()
+    monkeypatch.setattr(handlers, "time", clock)
+    monkeypatch.setattr(search_helpers, "time", clock)
     monkeypatch.setattr(search_helpers, "SUPERSESSION_LOOKUP_RESERVE_S", 0.1)
+    monkeypatch.setattr(search_helpers, "load_writer_facts", AsyncMock(return_value={}))
+    started = asyncio.Event()
     cancelled = asyncio.Event()
 
     async def first():
         return [_node("d-stale", status="superseded")]
 
     async def second():
-        await asyncio.sleep(_BUDGET_S * 0.6)
+        clock.now += _BUDGET_S * 0.8
         return []
 
     async def slow_lookup(ids):
+        started.set()
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
@@ -509,13 +532,53 @@ async def test_slow_supersession_lookup_after_the_second_pass_keeps_the_page(
             raise
         return {"d-stale": ["d-new"]}
 
-    _two_pass_fts(graph, first, second)
+    calls = _two_pass_fts(graph, first, second)
     graph.get_superseded_by = slow_lookup
 
     data = await _search_within_handler_timeout({"query": "dormancy"})
 
+    assert data["success"] is True
+    assert calls["n"] == 2
+    assert started.is_set()
     [row] = data["discoveries"]
     assert row["id"] == "d-stale"
     assert row["superseded"] is True
     assert "superseded_by" not in row
     await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+    for _ in range(10):
+        if not handlers._ABANDONED_ARCHIVED_COLD_PASSES:
+            break
+        await asyncio.sleep(0)
+    assert not handlers._ABANDONED_ARCHIVED_COLD_PASSES
+
+
+@pytest.mark.asyncio
+async def test_supersession_lookup_skipped_when_budget_already_spent_keeps_the_page(
+    graph, small_budget, monkeypatch,
+):
+    clock = _ControlledMonotonic()
+    monkeypatch.setattr(handlers, "time", clock)
+    monkeypatch.setattr(search_helpers, "time", clock)
+    monkeypatch.setattr(search_helpers, "SUPERSESSION_LOOKUP_RESERVE_S", 0.1)
+    monkeypatch.setattr(search_helpers, "load_writer_facts", AsyncMock(return_value={}))
+
+    async def first():
+        return [_node("d-stale", status="superseded")]
+
+    async def second():
+        clock.now += _BUDGET_S
+        return []
+
+    lookup = AsyncMock(return_value={"d-stale": ["d-new"]})
+    calls = _two_pass_fts(graph, first, second)
+    graph.get_superseded_by = lookup
+
+    data = await _search_within_handler_timeout({"query": "dormancy"})
+
+    assert data["success"] is True
+    assert calls["n"] == 2
+    lookup.assert_not_called()
+    [row] = data["discoveries"]
+    assert row["id"] == "d-stale"
+    assert row["superseded"] is True
+    assert "superseded_by" not in row

@@ -1171,6 +1171,36 @@ def _validate_session_key(session_key: str) -> str:
     return session_key
 
 
+def _stamp_verified_token_proof(token_agent_uuid: str) -> None:
+    """Upgrade request provenance when a verified continuity token matches the
+    resolved agent UUID (whether via keyed/PATH 1/PATH 2 hit or PATH 2.8
+    token_rebind).
+
+    When ``derive_session_key`` flagged ``continuity_token_invalid`` (e.g.
+    model-family mismatch or expired token under ``log`` mode) and fell through
+    to another source, preserve that fallback ``session_resolution_source`` so
+    ``apply_identity_warnings`` (#1351) still names the real fallback instead
+    of contradicting itself ("failed verification … succeeded via
+    'continuity_token' instead"). ``verified_token_proof_uuid`` +
+    ``caller_asserted`` still satisfy ``is_unproven_for_centralized_gate``.
+    """
+    try:
+        from ..context import (
+            get_continuity_token_invalid,
+            set_credential_proof_uuid,
+            set_session_proof_origin,
+            set_session_resolution_source,
+            set_verified_token_proof_uuid,
+        )
+        set_credential_proof_uuid(token_agent_uuid)
+        set_verified_token_proof_uuid(token_agent_uuid)
+        set_session_proof_origin("caller_asserted")
+        if not get_continuity_token_invalid():
+            set_session_resolution_source("continuity_token")
+    except Exception:
+        pass
+
+
 async def _refresh_session_ttl(session_key: str) -> None:
     """SLIDING TTL: refresh PostgreSQL binding expiry (and optional Redis expiry)
     on every session hit.
@@ -1202,6 +1232,46 @@ async def _refresh_session_ttl(session_key: str) -> None:
                     raw_redis.expire(f"session:{session_key}", GovernanceConfig.SESSION_TTL_SECONDS),
                     timeout=1.0,
                 )
+        except Exception:
+            pass
+
+
+async def refresh_resolved_session_activity(
+    session_key: str,
+    *,
+    agent_uuid: str,
+    display_agent_id: Optional[str] = None,
+    from_postgres: bool = False,
+    trajectory_required: bool = False,
+) -> None:
+    """Apply deferred resolver-level Redis/PG renewal once an exempt call is admitted.
+
+    Used when ``resolve_session_identity(..., refresh_activity=False)`` ran
+    ahead of the resident-exemption check so refused calls never prolong
+    inferred sessions while admitted exempt residents keep full sliding TTLs.
+    """
+    from .session import oauth_bare_key_disallowed
+
+    if oauth_bare_key_disallowed(session_key):
+        return
+    try:
+        if from_postgres:
+            await _cache_session(
+                session_key,
+                agent_uuid,
+                display_agent_id=display_agent_id,
+                trajectory_required=trajectory_required,
+            )
+        else:
+            await _refresh_session_ttl(session_key)
+    except Exception:
+        pass
+    if from_postgres:
+        try:
+            db = get_db()
+            if hasattr(db, "init"):
+                await db.init()
+            await db.update_session_activity(session_key)
         except Exception:
             pass
 
@@ -1289,6 +1359,7 @@ def _resumed_identity_result(
         "identity_resolution_outcome": "resumed",
 
         "trajectory_verified": traj_result.get("verified"),
+        "trajectory_checked": bool(traj_result.get("checked", False)),
 
         "trajectory_warning": traj_result.get("warning"),
 
@@ -1450,6 +1521,8 @@ async def resolve_session_identity(
     onboard_origin: Optional[OnboardOrigin] = None,
 
     onboard_origin_basis: Optional[OnboardOriginBasis] = None,
+
+    refresh_activity: bool = True,
 
 ) -> Dict[str, Any]:
 
@@ -1710,7 +1783,10 @@ async def resolve_session_identity(
                 return _rebind_conflict
             # Sliding TTL, as on a PATH 1 hit: the binding keeps its recorded
             # fingerprint, which the strict check above compares against.
-            await _refresh_session_ttl(session_key)
+            if token_agent_uuid and token_agent_uuid == _keyed_uuid:
+                _stamp_verified_token_proof(token_agent_uuid)
+            if refresh_activity:
+                await _refresh_session_ttl(session_key)
             _keyed_status = await _get_agent_status(_keyed_uuid)
             return _resumed_identity_result(
                 agent_id=await _get_agent_id_from_metadata(_keyed_uuid) or _keyed_uuid,
@@ -1946,7 +2022,9 @@ async def resolve_session_identity(
                     traj_result = await _soft_verify_trajectory(
                         agent_uuid, trajectory_signature, pg_source
                     )
-                    if pg_source == "postgres":
+                    if token_agent_uuid and token_agent_uuid == agent_uuid:
+                        _stamp_verified_token_proof(token_agent_uuid)
+                    if pg_source == "postgres" and refresh_activity:
                         await _refresh_session_ttl(session_key)
                     return _resumed_identity_result(
                         agent_id=agent_id,
@@ -2053,39 +2131,42 @@ async def resolve_session_identity(
                                     traj_result = await _soft_verify_trajectory(
                                         agent_uuid, trajectory_signature, "redis"
                                     )
-                                    # Best-effort promote transitional Redis hit
-                                    # into PostgreSQL core.session_bindings.
-                                    _promoted: Optional[str] = None
-                                    try:
-                                        _promoted = await asyncio.wait_for(
-                                            _shadow_mirror_session_binding(
-                                                session_key,
-                                                agent_uuid,
-                                                display_agent_id=cached.get("display_agent_id"),
-                                                spawn_reason=cached.get("spawn_reason"),
-                                                bind_ip_ua=cached.get("bind_ip_ua"),
-                                                trajectory_required=bool(cached.get("trajectory_required", False)),
-                                                mint_guard=True,
-                                                respect_tombstone=True,
-                                                agent_label=label or cached.get("label") or cached.get("agent_label"),
-                                            ),
-                                            timeout=_PG_READ_TIMEOUT,
-                                        )
-                                    except Exception:
-                                        pass
-                                    if _promoted == "blocked":
-                                        return _promotion_blocked_response(
-                                            session_key=session_key,
-                                            resume=resume,
-                                            force_new=force_new,
-                                            token_agent_uuid=token_agent_uuid,
-                                            client_hint=client_hint,
-                                            model_type=model_type,
-                                            path_label="path1_5_redis_readthrough",
-                                        )
-                                    if _promoted in ("inserted", "updated"):
-                                        clear_in_memory_fallback(session_key)
-                                    await _refresh_session_ttl(session_key)
+                                    if token_agent_uuid and token_agent_uuid == agent_uuid:
+                                        _stamp_verified_token_proof(token_agent_uuid)
+                                    if refresh_activity:
+                                        # Best-effort promote transitional Redis hit
+                                        # into PostgreSQL core.session_bindings.
+                                        _promoted: Optional[str] = None
+                                        try:
+                                            _promoted = await asyncio.wait_for(
+                                                _shadow_mirror_session_binding(
+                                                    session_key,
+                                                    agent_uuid,
+                                                    display_agent_id=cached.get("display_agent_id"),
+                                                    spawn_reason=cached.get("spawn_reason"),
+                                                    bind_ip_ua=cached.get("bind_ip_ua"),
+                                                    trajectory_required=bool(cached.get("trajectory_required", False)),
+                                                    mint_guard=True,
+                                                    respect_tombstone=True,
+                                                    agent_label=label or cached.get("label") or cached.get("agent_label"),
+                                                ),
+                                                timeout=_PG_READ_TIMEOUT,
+                                            )
+                                        except Exception:
+                                            pass
+                                        if _promoted == "blocked":
+                                            return _promotion_blocked_response(
+                                                session_key=session_key,
+                                                resume=resume,
+                                                force_new=force_new,
+                                                token_agent_uuid=token_agent_uuid,
+                                                client_hint=client_hint,
+                                                model_type=model_type,
+                                                path_label="path1_5_redis_readthrough",
+                                            )
+                                        if _promoted in ("inserted", "updated"):
+                                            clear_in_memory_fallback(session_key)
+                                        await _refresh_session_ttl(session_key)
                                     return _resumed_identity_result(
                                         agent_id=agent_id,
                                         agent_uuid=agent_uuid,
@@ -2208,37 +2289,40 @@ async def resolve_session_identity(
                         traj_result = await _soft_verify_trajectory(
                             agent_uuid, trajectory_signature, "postgres"
                         )
-                        # Promote core.sessions fallback into core.session_bindings
-                        # with mint_guard=True unless an explicit continuity_token
-                        # proves this agent (prevents overwriting a concurrent
-                        # worker's newer live binding B).
-                        _use_p2_mint_guard = not (token_agent_uuid and token_agent_uuid == agent_uuid)
-                        _p2_outcome = await _cache_session(
-                            session_key,
-                            agent_uuid,
-                            display_agent_id=agent_id,
-                            label=label,
-                            trajectory_required=traj_result.get("checked", False),
-                            mint_guard=_use_p2_mint_guard,
-                            respect_tombstone=_use_p2_mint_guard,
-                        )
-                        if _use_p2_mint_guard and _p2_outcome == "blocked":
-                            return _promotion_blocked_response(
-                                session_key=session_key,
-                                resume=resume,
-                                force_new=force_new,
-                                token_agent_uuid=token_agent_uuid,
-                                client_hint=client_hint,
-                                model_type=model_type,
-                                path_label="path2_core_sessions",
+                        if token_agent_uuid and token_agent_uuid == agent_uuid:
+                            _stamp_verified_token_proof(token_agent_uuid)
+                        if refresh_activity:
+                            # Promote core.sessions fallback into core.session_bindings
+                            # with mint_guard=True unless an explicit continuity_token
+                            # proves this agent (prevents overwriting a concurrent
+                            # worker's newer live binding B).
+                            _use_p2_mint_guard = not (token_agent_uuid and token_agent_uuid == agent_uuid)
+                            _p2_outcome = await _cache_session(
+                                session_key,
+                                agent_uuid,
+                                display_agent_id=agent_id,
+                                label=label,
+                                trajectory_required=traj_result.get("checked", False),
+                                mint_guard=_use_p2_mint_guard,
+                                respect_tombstone=_use_p2_mint_guard,
                             )
-                        try:
-                            await asyncio.wait_for(
-                                db.update_session_activity(session_key),
-                                timeout=_PG_READ_TIMEOUT,
-                            )
-                        except Exception:
-                            pass
+                            if _use_p2_mint_guard and _p2_outcome == "blocked":
+                                return _promotion_blocked_response(
+                                    session_key=session_key,
+                                    resume=resume,
+                                    force_new=force_new,
+                                    token_agent_uuid=token_agent_uuid,
+                                    client_hint=client_hint,
+                                    model_type=model_type,
+                                    path_label="path2_core_sessions",
+                                )
+                            try:
+                                await asyncio.wait_for(
+                                    db.update_session_activity(session_key),
+                                    timeout=_PG_READ_TIMEOUT,
+                                )
+                            except Exception:
+                                pass
                         return _resumed_identity_result(
                             agent_id=agent_id,
                             agent_uuid=agent_uuid,
@@ -2348,41 +2432,44 @@ async def resolve_session_identity(
                             traj_result = await _soft_verify_trajectory(
                                 agent_uuid, trajectory_signature, "memory_fallback"
                             )
-                            # Best-effort self-heal into PG core.session_bindings.
-                            _promoted_mem: Optional[str] = None
-                            try:
-                                _promoted_mem = await asyncio.wait_for(
-                                    _shadow_mirror_session_binding(
-                                        session_key,
-                                        agent_uuid,
-                                        display_agent_id=mem_cached.get("display_agent_id"),
-                                        spawn_reason=mem_cached.get("spawn_reason"),
-                                        bind_ip_ua=mem_cached.get("bind_ip_ua"),
-                                        trajectory_required=bool(mem_cached.get("trajectory_required", False)),
-                                        mint_guard=True,
-                                        respect_tombstone=True,
-                                        agent_label=label or mem_cached.get("label") or mem_cached.get("agent_label"),
-                                    ),
-                                    timeout=_PG_READ_TIMEOUT,
-                                )
-                            except Exception:
-                                pass
-                            if _promoted_mem == "blocked":
-                                return _promotion_blocked_response(
-                                    session_key=session_key,
-                                    resume=resume,
-                                    force_new=force_new,
-                                    token_agent_uuid=token_agent_uuid,
-                                    client_hint=client_hint,
-                                    model_type=model_type,
-                                    path_label="path1_5_memory_fallback",
-                                )
-                            if _promoted_mem in ("inserted", "updated"):
+                            if token_agent_uuid and token_agent_uuid == agent_uuid:
+                                _stamp_verified_token_proof(token_agent_uuid)
+                            if refresh_activity:
+                                # Best-effort self-heal into PG core.session_bindings.
+                                _promoted_mem: Optional[str] = None
                                 try:
-                                    from src.cache.session_cache import clear_in_memory_fallback
-                                    clear_in_memory_fallback(session_key)
+                                    _promoted_mem = await asyncio.wait_for(
+                                        _shadow_mirror_session_binding(
+                                            session_key,
+                                            agent_uuid,
+                                            display_agent_id=mem_cached.get("display_agent_id"),
+                                            spawn_reason=mem_cached.get("spawn_reason"),
+                                            bind_ip_ua=mem_cached.get("bind_ip_ua"),
+                                            trajectory_required=bool(mem_cached.get("trajectory_required", False)),
+                                            mint_guard=True,
+                                            respect_tombstone=True,
+                                            agent_label=label or mem_cached.get("label") or mem_cached.get("agent_label"),
+                                        ),
+                                        timeout=_PG_READ_TIMEOUT,
+                                    )
                                 except Exception:
                                     pass
+                                if _promoted_mem == "blocked":
+                                    return _promotion_blocked_response(
+                                        session_key=session_key,
+                                        resume=resume,
+                                        force_new=force_new,
+                                        token_agent_uuid=token_agent_uuid,
+                                        client_hint=client_hint,
+                                        model_type=model_type,
+                                        path_label="path1_5_memory_fallback",
+                                    )
+                                if _promoted_mem in ("inserted", "updated"):
+                                    try:
+                                        from src.cache.session_cache import clear_in_memory_fallback
+                                        clear_in_memory_fallback(session_key)
+                                    except Exception:
+                                        pass
                             return _resumed_identity_result(
                                 agent_id=agent_id,
                                 agent_uuid=agent_uuid,
@@ -2494,7 +2581,10 @@ async def resolve_session_identity(
                                 agent_status = await _get_agent_status(agent_uuid) if persisted else None
                                 is_archived = agent_status == "archived"
                                 traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "redis")
-                                await _refresh_session_ttl(session_key)
+                                if token_agent_uuid and token_agent_uuid == agent_uuid:
+                                    _stamp_verified_token_proof(token_agent_uuid)
+                                if refresh_activity:
+                                    await _refresh_session_ttl(session_key)
                                 return _resumed_identity_result(
                                     agent_id=agent_id,
                                     agent_uuid=agent_uuid,
@@ -2619,17 +2709,20 @@ async def resolve_session_identity(
                         agent_status = await _get_agent_status(agent_uuid)
                         is_archived = agent_status == "archived"
                         traj_result = await _soft_verify_trajectory(agent_uuid, trajectory_signature, "postgres")
-                        await _cache_session(
-                            session_key, agent_uuid, display_agent_id=agent_id,
-                            trajectory_required=traj_result.get("checked", False),
-                        )
-                        try:
-                            await asyncio.wait_for(
-                                db.update_session_activity(session_key),
-                                timeout=_PG_READ_TIMEOUT,
+                        if token_agent_uuid and token_agent_uuid == agent_uuid:
+                            _stamp_verified_token_proof(token_agent_uuid)
+                        if refresh_activity:
+                            await _cache_session(
+                                session_key, agent_uuid, display_agent_id=agent_id,
+                                trajectory_required=traj_result.get("checked", False),
                             )
-                        except Exception:
-                            pass
+                            try:
+                                await asyncio.wait_for(
+                                    db.update_session_activity(session_key),
+                                    timeout=_PG_READ_TIMEOUT,
+                                )
+                            except Exception:
+                                pass
                         return _resumed_identity_result(
                             agent_id=agent_id,
                             agent_uuid=agent_uuid,
@@ -2785,12 +2878,11 @@ async def resolve_session_identity(
                         f"[TOKEN_REBIND] Rebound {token_agent_uuid[:8]}... via direct agent lookup "
                         f"(session binding had expired)"
                     )
-                    # A verified token named this agent: proof for credential issuance.
-                    try:
-                        from ..context import set_credential_proof_uuid
-                        set_credential_proof_uuid(token_agent_uuid)
-                    except Exception:
-                        pass
+                    # A verified token named this agent: proof for credential
+                    # issuance and for caller-proven write gates on both MCP
+                    # and REST (the underlying session key may have been
+                    # server-inferred before PATH 2.8 token_rebind took over).
+                    _stamp_verified_token_proof(token_agent_uuid)
                     return {
                         "agent_id": agent_id,
                         "public_agent_id": agent_id,

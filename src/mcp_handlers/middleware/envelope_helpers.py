@@ -2558,12 +2558,21 @@ def _truncate_search_projection(
             for key in (
                 "status",
                 "superseded_by",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
                 "corrected_by",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
                 "last_activity_days",
                 "last_written_on",
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "verification_stale",
+                "verification_state",
                 "resolution_notes",
             ):
                 value = item.get(key)

@@ -540,6 +540,8 @@ VALID OUTCOME TYPES:
 - tool_rejected: A tool call was rejected by governance
 - task_completed: Agent completed a significant task
 - task_failed: Agent failed to complete a task
+- dialectic_resolved: A governed dialectic review resolved
+- trajectory_validated: Substrate trajectory check validated
 
 PARAMETERS:
 - outcome_type (required): One of the valid types above
@@ -946,7 +948,7 @@ Store and search discoveries, insights, and notes
 Search the shared knowledge graph; prefer search_shared_memory or knowledge(action='search'), which reach this same handler.
 Returns summaries unless include_details=true or <=3 rows match; excludes archived and cold rows unless status is set.
 
-Search the shared cross-agent knowledge graph; prefer knowledge(action='search') or search_shared_memory, which reach this same handler. Full bodies attach only with include_details=true, or automatically when a request that leaves it unset matches three or fewer rows. Archived and cold rows are excluded unless status is set. search_mode 'semantic' or 'hybrid' errors on a backend lacking it rather than downgrading.
+Search the shared cross-agent knowledge graph; prefer knowledge(action='search') or search_shared_memory, which reach this same handler. Full bodies attach only with include_details=true, or automatically when a request that leaves it unset matches three or fewer rows. Archived and cold rows are excluded from the primary pass unless status is set (a second-pass fallback appends lower-ranked archived/cold matches when fewer than 3 primary matches are found). search_mode 'semantic' or 'hybrid' errors on a backend lacking it rather than downgrading.
 
 Search knowledge graph - returns summaries only (use knowledge(action='details') for full content).
 
@@ -955,7 +957,7 @@ USE CASES:
 - Search by agent, type, severity
 - Query system knowledge
 - Learn from past discoveries
-- Full-text search (PostgreSQL FTS or AGE)
+- Full-text search (PostgreSQL FTS)
 - Semantic search (vector embeddings) - find similar meaning, not just keywords
 
 SEE ALSO:
@@ -972,11 +974,10 @@ ALTERNATIVES:
 
 ~~~text
 SEARCH BEHAVIOR:
-- Multi-term queries (e.g., "coherence basin") use OR operator by default
-  → Finds discoveries matching ANY term (more results)
-- If 0 results, automatically retries with individual terms (fallback)
-  → More permissive search to help you find relevant content
-- Single-term queries: exact match
+- Multi-term queries (e.g., "coherence basin") use AND operator by default
+  → Finds discoveries matching ALL terms; pass operator="OR" to match any term
+- If 0 results under AND, automatically retries with OR fallback (reported via fts_fallback_used=true)
+- Single-term queries: exact token/stem match
 - tags is an exact filter in every search mode (a discovery matches when it carries any of the given tags)
 ~~~
 
@@ -1012,7 +1013,7 @@ RELATED TOOLS:
 VALID ENUM VALUES:
 - discovery_type: the values listed in the discovery_type parameter description (describe_tool)
 - severity: "low" | "medium" | "high" | "critical"
-- status: "open" | "resolved" | "archived" | "disputed"
+- status: "open" | "resolved" | "closed" | "wont_fix" | "superseded" | "disputed" | "archived" | "cold"
 
 ~~~text
 EXAMPLE REQUEST:
@@ -1152,7 +1153,7 @@ DEPENDENCIES:
 Manage the shared knowledge graph; for one plain call use search_shared_memory, store_finding, or update_finding.
 Actions: search, get, list, details, stats (unbound); store, update, note, cleanup, synthesize, supersede, promote, audit, notices (bound).
 
-Store, search, and curate the fleet-wide discovery graph. search/get/list/details/stats serve unbound callers; every other action, audit included, needs a bound identity. store requires summary and adds a new row every call; get takes agent_id or discovery_id, never both; update sets each field you pass (a supplied details replaces the stored details; resolution_notes is the one field appended to details). To keep earlier details, resend them with your addition or put the addition in resolution_notes. note stores an open discovery from summary (or content) and requires that bound identity. supersede links two existing rows and needs AGE. promote creates a new governed claim from imported memory plus non-memory evidence while leaving the source unchanged. dry_run previews cleanup by default but not synthesize, which persists rollups unless you set it. notices reads your proved-process change inbox; acknowledge exact receipts or mute delivery. For one plain search, store or revision use search_shared_memory, store_finding or update_finding; same backend, narrower schema.
+Store, search, and curate the fleet-wide discovery graph. search/get/list/details/stats serve unbound callers; every other action, audit included, needs a bound identity. store requires summary and adds a new row every call; get takes agent_id or discovery_id, never both; update sets each field you pass (a supplied details replaces the stored details; resolution_notes is the one field appended to details). To keep earlier details, resend them with your addition or put the addition in resolution_notes. note stores an open discovery from summary (or content) and requires that bound identity. supersede links two existing rows in SQL and flips the older row to superseded. promote creates a new governed claim from imported memory plus non-memory evidence while leaving the source unchanged. dry_run previews cleanup by default but not synthesize, which persists rollups unless you set it. notices reads your proved-process change inbox; acknowledge exact receipts or mute delivery. For one plain search, store or revision use search_shared_memory, store_finding or update_finding; same backend, narrower schema.
 
 promote is router-only and adds no top-level tool.
 

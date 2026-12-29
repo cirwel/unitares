@@ -958,11 +958,22 @@ def bind_destination_refusal(
     return None
 
 
+async def refresh_onboard_pin_ttl(candidate: str) -> None:
+    """Renew an onboard pin's sliding TTL after an exempt call is admitted."""
+    if not candidate:
+        return
+    try:
+        await lookup_onboard_pin(candidate, refresh_ttl=True)
+    except Exception:
+        pass
+
+
 async def derive_session_key(
     signals: "Optional[SessionSignals]" = None,
     arguments: Optional[Dict[str, Any]] = None,
     *,
     stamp: bool = True,
+    refresh_pin_ttl: bool = True,
 ) -> str:
     """Resolve a session key from transport signals and call arguments.
 
@@ -980,7 +991,9 @@ async def derive_session_key(
     leaving ``proof_origin`` unset, which ``updates/phases.py`` passes through
     by design.
     """
-    key, _ = await derive_session_key_with_source(signals, arguments, stamp=stamp)
+    key, _ = await derive_session_key_with_source(
+        signals, arguments, stamp=stamp, refresh_pin_ttl=refresh_pin_ttl
+    )
     return key
 
 
@@ -989,6 +1002,7 @@ async def derive_session_key_with_source(
     arguments: Optional[Dict[str, Any]] = None,
     *,
     stamp: bool = True,
+    refresh_pin_ttl: bool = True,
 ) -> "tuple[str, Optional[str]]":
     """Resolve a session key AND report which ladder source won.
 
@@ -1012,7 +1026,11 @@ async def derive_session_key_with_source(
     arguments = arguments or {}
     sink: Dict[str, Any] = {}
     resolved = await _derive_session_key_impl(
-        signals, arguments, stamp=stamp, sink=sink
+        signals,
+        arguments,
+        stamp=stamp,
+        sink=sink,
+        refresh_pin_ttl=refresh_pin_ttl,
     )
     source = sink.get("source")
     try:
@@ -1188,6 +1206,7 @@ async def _derive_session_key_impl(
     *,
     stamp: bool = True,
     sink: Optional[Dict[str, Any]] = None,
+    refresh_pin_ttl: bool = True,
 ) -> str:
     """Single source of truth for session key derivation.
 
@@ -1387,11 +1406,16 @@ async def _derive_session_key_impl(
             include_unscoped_fallback=not bool(hint or model),
         )
         for candidate in oauth_candidates:
-            pinned = await lookup_onboard_pin(candidate, refresh_ttl=stamp)
+            pinned = await lookup_onboard_pin(
+                candidate, refresh_ttl=(stamp and refresh_pin_ttl)
+            )
             if pinned:
                 _mark("pinned_onboard_session")
                 if stamp:
                     _mark_pin_scope(candidate, signals.oauth_client_id, hint, model, signals.user_agent)
+                    if not refresh_pin_ttl:
+                        from ..context import set_deferred_pin_refresh_candidate
+                        set_deferred_pin_refresh_candidate(candidate)
                 return pinned
         _mark("oauth_client_id")
         return signals.oauth_client_id
@@ -1425,11 +1449,16 @@ async def _derive_session_key_impl(
                 # the pin to decide something about itself; it must not keep a
                 # slot alive. Refreshing here would let a caller that merely
                 # LOOKED at a foreign pin extend its 30-minute sliding window.
-                pinned = await lookup_onboard_pin(candidate, refresh_ttl=stamp)
+                pinned = await lookup_onboard_pin(
+                    candidate, refresh_ttl=(stamp and refresh_pin_ttl)
+                )
                 if pinned:
                     _mark("pinned_onboard_session")
                     if stamp:
                         _mark_pin_scope(candidate, base_fp, hint, model, signals.user_agent)
+                        if not refresh_pin_ttl:
+                            from ..context import set_deferred_pin_refresh_candidate
+                            set_deferred_pin_refresh_candidate(candidate)
                     # S13: emit passive observation event distinct from the
                     # active-alert identity_hijack_suspected. Caller may still
                     # have proof signals; this fires regardless to build the

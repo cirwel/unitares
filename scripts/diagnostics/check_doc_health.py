@@ -1299,6 +1299,10 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         re.compile(
             r"\bAGE\b(?:\s+\*?extension\*?)?\s+is\s+(?:\*\*)?required\b"
             r"|\bAGE\s*\(required\)"
+            r"|\bPostgreSQL\s*\+\s*AGE\b"
+            r"|\brequires\s+the\s+AGE\s+backend\b"
+            r"|\bAGE\s+backend\s+only\b"
+            r"|\bwithout\s+the\s+AGE\s+extension\b"
         ),
         "corrected: Apache AGE is retired as a required extension; plain "
         "PostgreSQL (pgcrypto, pg_trgm; optional pgvector) is the sole "

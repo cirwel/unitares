@@ -1326,24 +1326,64 @@ def _apply_update_text_fields(
     discovery: DiscoveryNode,
     updates: dict[str, Any],
 ) -> None:
-    """Apply summary, details, and resolution-note edits."""
+    """Apply summary, details, and resolution-note edits while tracking genuine server-appended notes."""
+    from src.knowledge_graph import split_primary_and_resolution_notes
+
     if request.summary is not None:
         updates["summary"] = str(request.summary)
+
+    if request.details is None and request.resolution_note is None:
+        return
+
+    old_raw = str(discovery.details or "")
+    old_prov = (
+        dict(discovery.provenance)
+        if isinstance(getattr(discovery, "provenance", None), dict)
+        else {}
+    )
+    had_explicit_tail = "server_notes_tail" in old_prov
+    if had_explicit_tail and isinstance(old_prov.get("server_notes_tail"), str) and old_raw.endswith(old_prov["server_notes_tail"]):
+        prior_server_tail = old_prov["server_notes_tail"]
+    elif had_explicit_tail:
+        prior_server_tail = ""
+    else:
+        _legacy_primary, prior_server_tail = split_primary_and_resolution_notes(old_raw)
+
     if request.details is not None:
-        updates["details"] = str(request.details)
+        supplied = str(request.details)
+        kept_tail = (
+            prior_server_tail
+            if (prior_server_tail and supplied.endswith(prior_server_tail))
+            else ""
+        )
+    else:
+        supplied = old_raw
+        kept_tail = prior_server_tail
+
     if request.resolution_note is not None:
-        base_details = (
-            str(request.details)
-            if request.details is not None
-            else (discovery.details or "")
-        ).rstrip()
+        base_details = supplied.rstrip()
+        kept_stripped = prior_server_tail.rstrip()
+        effective_kept = (
+            kept_stripped
+            if (kept_tail and kept_stripped and base_details.endswith(kept_stripped))
+            else ""
+        )
         note_block = (
             f"Resolution notes ({_utc_now_iso()}):\n"
             f"{request.resolution_note}"
         )
-        updates["details"] = (
-            f"{base_details}\n\n{note_block}" if base_details else note_block
-        )
+        sep = "\n\n" if base_details else ""
+        final_details = f"{base_details}{sep}{note_block}"
+        new_server_tail = f"{effective_kept}{sep}{note_block}"
+    else:
+        final_details = supplied
+        new_server_tail = kept_tail
+
+    updates["details"] = final_details
+    _inferred_primary, inferred_iso_tail = split_primary_and_resolution_notes(final_details)
+    if had_explicit_tail or inferred_iso_tail != new_server_tail:
+        old_prov["server_notes_tail"] = new_server_tail
+        updates["provenance"] = old_prov
 
 
 def _refuse_oversized_details(
@@ -1700,6 +1740,15 @@ def _validate_closure_class(
                 ),
             )
 
+    if isinstance(evidence, dict) and "verified_claim_sha256" in evidence:
+        raise _UpdateResponseError(
+            error_response(
+                "closure_evidence.verified_claim_sha256 is server-managed and cannot be supplied by callers.",
+                error_code="INVALID_PARAM",
+                error_category="validation_error",
+            )
+        )
+
     required = _CLOSURE_EVIDENCE_REQUIRED.get(request.closure_class)
     if not required:
         return
@@ -1837,6 +1886,52 @@ def _build_discovery_updates(
     _refuse_oversized_details(request, updates)
     _apply_update_metadata_fields(request, updates)
     _refuse_invalid_operator_decision_update(request, discovery)
+
+    if (
+        request.closure_class is None
+        and normalized_status not in CLOSURE_CLASS_CLEARING_STATUSES
+        and discovery.closure_class == "fix_verified"
+        and (request.summary is not None or request.details is not None)
+    ):
+        from src.knowledge_graph import compute_claim_content_sha256
+
+        prior_prov = (
+            discovery.provenance
+            if isinstance(getattr(discovery, "provenance", None), dict)
+            else None
+        )
+        prior_hash = compute_claim_content_sha256(
+            discovery.summary,
+            discovery.details,
+            prior_prov,
+        )
+        effective_summary = updates.get("summary", discovery.summary)
+        effective_details = updates.get("details", discovery.details)
+        effective_prov = updates.get("provenance", prior_prov)
+        next_hash = compute_claim_content_sha256(
+            effective_summary,
+            effective_details,
+            effective_prov,
+        )
+        if next_hash != prior_hash:
+            base_evidence = (
+                dict(discovery.closure_evidence)
+                if isinstance(discovery.closure_evidence, dict)
+                else {}
+            )
+            base_evidence.setdefault("verified_claim_sha256", prior_hash)
+            encoded = closure_evidence_to_json(base_evidence)
+            if encoded is None or len(encoded.encode("utf-8")) > MAX_CLOSURE_EVIDENCE_BYTES:
+                raise _UpdateResponseError(
+                    _write_bound_refusal(
+                        "Editing a fix_verified discovery requires recording its prior claim digest in "
+                        f"closure_evidence, which would exceed {MAX_CLOSURE_EVIDENCE_BYTES:,} bytes. "
+                        "Nothing was changed.",
+                        "Pass concise re-verified closure_evidence with closure_class='fix_verified', "
+                        "or reopen the finding with status='open' before editing its claim.",
+                    )
+                )
+            updates["closure_evidence"] = base_evidence
     if request.superseded_by:
         updates["superseded_by"] = str(request.superseded_by)
     return updates, normalized_status
@@ -1996,6 +2091,16 @@ def _infer_note_severity(tags: list[str]) -> str:
     return "low"
 
 
+def _supersede_notes_updates(
+    request: _KnowledgeUpdateRequest, discovery: DiscoveryNode
+) -> dict[str, Any]:
+    """Build ``details`` (and ``provenance`` when ``server_notes_tail`` is tracked) for a supersede flip."""
+    updates: dict[str, Any] = {}
+    _apply_update_text_fields(request, discovery, updates)
+    _refuse_oversized_details(request, updates, call="supersede")
+    return updates
+
+
 def _supersede_notes_block_details(
     request: _KnowledgeUpdateRequest, discovery: DiscoveryNode
 ) -> str:
@@ -2004,9 +2109,6 @@ def _supersede_notes_block_details(
     Built as an update builds them (_apply_update_text_fields) and held to
     the same bound; over it, raises _UpdateResponseError.
     """
-    updates: dict[str, Any] = {}
-    _apply_update_text_fields(request, discovery, updates)
-    _refuse_oversized_details(request, updates, call="supersede")
-    return updates["details"]
+    return _supersede_notes_updates(request, discovery)["details"]
 
 

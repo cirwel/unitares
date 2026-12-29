@@ -23,7 +23,7 @@ A full UNITARES deployment is several bound services. All bind loopback by defau
 | Governance MCP | `8767` | `/mcp/` (Streamable HTTP), `/v1/tools/call` (REST), `/dashboard`, `/health` | Primary agent surface — check-ins, queries, verdicts |
 | Gateway MCP | `8768` | `/mcp/` | Reduced surface for weak external clients (optional; not started by Compose) |
 | Lease plane | `8788` | `/v1/lease/*`, `/v1/effects`, `/v1/dialectic/*`, `/v1/msg/*` (bearer-auth, fail-closed); open `GET /health` | Elixir/OTP coordination for single-writer surfaces and governed effects |
-| PostgreSQL + AGE | `5432` | `postgresql://…/governance` | Canonical durable store — source of truth for identities, session bindings, onboard pins, identity anchors, OAuth state, cooldowns, findings, dialectic, and check-ins |
+| PostgreSQL | `5432` | `postgresql://…/governance` | Canonical durable store — source of truth for identities, session bindings, onboard pins, identity anchors, OAuth state, cooldowns, findings, dialectic, and check-ins |
 | Redis | `6379` | `redis://…/0` | Optional opt-in acceleration cache (off by default; Compose: set `REDIS_URL=redis://redis:6379/0` in `.env` and start with `docker compose --profile redis up -d` or `COMPOSE_PROFILES=redis`; native/Homebrew: set `REDIS_URL=redis://127.0.0.1:6379/0` or `REDIS_ENABLED=1`) |
 
 **Upgrading an existing Compose deployment:** `./scripts/unitares update` automatically quiesces writers, applies migrations, and runs a two-phase migration (`scripts/migration/migrate_redis_to_postgres.py`) against any pre-existing `redis` container — copying live keys into PostgreSQL before cutover so pre-start and image-build failures revert those PostgreSQL copies and roll back cleanly leaving Redis intact (while post-start failures after the upgraded server launches fence automatic rollback to avoid resurrecting consumed OAuth tokens and require forward recovery), then pruning migrated keys and stopping optional Redis once the upgraded stack is healthy (or reconciling without pruning if Redis stays attached). If you upgrade manually (`git pull && docker compose up -d`), **stop `governance-mcp` first** (keeping PostgreSQL and Redis up so OAuth refresh rotations cannot race the scan), apply migrations, and run `docker compose run --rm --no-deps -v "$PWD/scripts/migration/migrate_redis_to_postgres.py:/tmp/migrate_redis_to_postgres.py:ro" -e REDIS_URL=redis://redis:6379/0 governance-mcp python3 /tmp/migrate_redis_to_postgres.py --delete-migrated`, then stop/remove the retired `redis` container (`docker compose --profile redis stop redis && docker compose --profile redis rm -f redis`) and remove its emptied `redis-data` volume (check via `docker volume ls --filter name=redis-data`, then `docker volume rm <project>_redis-data` — `./scripts/unitares start`/`update` intentionally fails closed if an unretired `redis-data` volume remains without a `redis-retired` stamp) before starting the upgraded server. Even if keeping Redis attached during a rolling cutover (`REDIS_URL=redis://redis:6379/0` in `.env` + `docker compose --profile redis up -d`), manual Compose upgraders must **still** quiesce writers, apply migrations, and run that pre-start reconciliation pass **without** `--delete-migrated` (adding `--prefer-redis` if pre-cutover `SHADOW=1` divergence is reported) before starting the PostgreSQL-primary server so stale PG shadow rows cannot outrank Redis on restart.
@@ -149,7 +149,7 @@ expansion are opt-in.
 | `UNITARES_EMBEDDING_MODEL` | Picks the `sentence-transformers` embedding model when `UNITARES_EMBEDDING_RUNTIME` is unset (for example `bge-m3`). Unset means `minilm` (all-MiniLM-L6-v2); it does not turn semantic search off. |
 | `UNITARES_ENABLE_HYBRID` | `1` fuses semantic and full-text results with reciprocal rank fusion. Off by default; needs semantic search. |
 | `UNITARES_ENABLE_RERANKER` | `1` re-scores the top candidates with a cross-encoder (`UNITARES_RERANKER_MODEL`). Off by default; needs `sentence-transformers`. |
-| `UNITARES_ENABLE_RELATED_EXPANSION` | Off by default; leave it off. When on, it adds the findings each top result lists in its stored `related_to` column (its tag-overlap links), not the AGE edges, and it lets a finding's retrievability grow with its own link count. The docstring of `related_expansion_enabled` in `src/retrieval.py` explains the feedback loop. The old name, `UNITARES_ENABLE_GRAPH_EXPANSION`, is still read, with a deprecation warning, when this one is unset. |
+| `UNITARES_ENABLE_RELATED_EXPANSION` | Off by default; leave it off. When on, it adds the findings each top result lists in its stored `related_to` column (its tag-overlap links), and it lets a finding's retrievability grow with its own link count. The docstring of `related_expansion_enabled` in `src/retrieval.py` explains the feedback loop. The old name, `UNITARES_ENABLE_GRAPH_EXPANSION`, is still read, with a deprecation warning, when this one is unset. |
 
 The graph records who wrote what and what replaced it. It is not an entity or
 fact graph, and search does not traverse its edges.
@@ -317,10 +317,10 @@ an agent using the governance plugin against it sets
 no lease plane, and needs none of the dev-fleet hooks; the plugin needs no
 code change.
 
-Not yet available: the same choice under Homebrew (the formula depends on Redis
-and the lease plane, and its service script starts all four services), and a
-setup without the AGE extension (the stock database init and the server's
-required extensions both expect it).
+Not yet available: the same single-process, PostgreSQL-only choice under
+Homebrew (the formula depends on Redis and the lease plane, and its service
+script starts all four services). Plain PostgreSQL without Apache AGE is the
+standard database setup across Compose, Homebrew, and source installs.
 
 ## 3.9 Model settings
 

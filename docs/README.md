@@ -89,6 +89,7 @@ User- and integrator-facing how-tos. Thin by design — most architecture lives 
 ### `integration/` — MCP and client wiring
 
 - [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md) — every way to reach the server (one-command install, direct MCP, stdio bridge, REST, hosted connector, gateway), every layer that adds the lifecycle (plugin, host adapter, SDK), and Claude Code tool names
+- [`T3_CODE.md`](integration/T3_CODE.md) — connect T3 Code agents, check an earlier decision across threads and coordinate edits
 - [`REMOTE_CONNECTORS.md`](integration/REMOTE_CONNECTORS.md) — operator reference for hosted connectors, tunnels, Bearer and OAuth
 - [`INTENT_MAP.md`](integration/INTENT_MAP.md) — *draft:* the tool surface organized by agent need, with recipes and the guarantees it does not make
 - [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md) — *draft:* overlaps, gaps and open questions behind the intent map, and a proposed check for new tools
@@ -150,7 +151,7 @@ Study protocols, enrollments, schemas and results, one subfolder per study.
 [`EVALUATION_INDEX.md`](EVALUATION_INDEX.md) is the reader's index; the
 subfolders are:
 
-- [`accountability-journey/`](evaluations/accountability-journey/) — accountability-journey rehearsal (mechanism validation only)
+- [`accountability-journey/`](evaluations/accountability-journey/) — accountability-journey rehearsal, `#2168` natural-capture comparison ([`capture-stage-2168-v0.md`](evaluations/accountability-journey/capture-stage-2168-v0.md)), and pre-declared 30-day product validation sprint protocol ([`product-validation-sprint-30d-v0.md`](evaluations/accountability-journey/product-validation-sprint-30d-v0.md))
 - [`accountable-coordination-ablation/`](evaluations/accountable-coordination-ablation/) — draft plumbing pilot plan
 - [`assurance-cases/`](evaluations/assurance-cases/) — draft outcome-binding assurance case
 - [`ax-dogfood/`](evaluations/ax-dogfood/) — exploratory agent-experience dogfood read
