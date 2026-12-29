@@ -212,6 +212,21 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "with _PatchedExitCM():\n"
         "    _ = 1 / 0\n"
         "    PATCHED_EXIT_CM_SKIPPED = 0.65\n"
+        "class _CodeSwapCM:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "_exit_alias = _CodeSwapCM.__exit__\n"
+        "_exit_alias.__code__ = (lambda *args: True).__code__\n"
+        "with _CodeSwapCM():\n"
+        "    _ = 1 / 0\n"
+        "    CODE_SWAP_CM_SKIPPED = 0.65\n"
+        "from contextlib import nullcontext as _mut_nullctx\n"
+        "_mut_nullctx.__exit__ = lambda *args: True\n"
+        "with _mut_nullctx():\n"
+        "    _ = 1 / 0\n"
+        "    PATCHED_NULLCTX_SKIPPED = 0.65\n"
         "\n"
         "# 5. match pattern binding, starred RHS unpacking, walrus, and global function taint.\n"
         "from src.owner import FLOOR as _RAW\n"
@@ -258,6 +273,8 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "SUPPRESSED_SKIPPED_DEF",
         "EXCEPT_EXIT_CM_SKIPPED",
         "PATCHED_EXIT_CM_SKIPPED",
+        "CODE_SWAP_CM_SKIPPED",
+        "PATCHED_NULLCTX_SKIPPED",
         "MATCH_BOUND",
         "STAR_TAINTED",
         "COMP_WALRUS",

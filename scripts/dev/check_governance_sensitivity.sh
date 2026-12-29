@@ -104,6 +104,9 @@ _REFLECTIVE_OR_MUTATOR_SENTINELS = _ALL_REFLECTIVE_SENTINELS | frozenset(
 )
 _TREE_FILE_PATH: Path | None = None
 _TREE_CLS_IDS: frozenset[int] = frozenset()
+_TREE_DEF_IDS: frozenset[int] = frozenset()
+_TREE_CM_IMPORT_IDS: frozenset[int] = frozenset()
+_TREE_TOUCHES_BUILTINS: bool = False
 _TREE_PARAM_MUTATOR_IDS: frozenset[int] = frozenset()
 _TREE_PARAM_ATTR_DELETER_IDS: frozenset[int] = frozenset()
 _TREE_INST_CLS_MUTATOR_IDS: frozenset[int] = frozenset()
@@ -707,7 +710,8 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
             and expr.value.id not in state.tainted_containers
             and expr.attr in {"nullcontext", "closing", "redirect_stdout", "redirect_stderr"}
         ):
-            return frozenset({_NONSUPPRESSING_CM_FN_ID})
+            cm_imp_aids = _var_alloc_ids(state, expr.value.id) & _TREE_CM_IMPORT_IDS
+            return frozenset({_NONSUPPRESSING_CM_FN_ID}) | cm_imp_aids
         if expr.attr in _CONTAINER_MUTATOR_METHODS:
             val_aids = _propagate_tainted_allocs(_expr_allocs(expr.value, state, receiver), state.linked_allocs)
             if _GLOBALS_DICT_ALLOC_ID in val_aids or _is_globals_dict_expr(expr.value):
@@ -828,7 +832,8 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
         ):
             return _attr_alloc_ids(state, "__class__")
         if (
-            isinstance(expr.func, ast.Name)
+            not _TREE_TOUCHES_BUILTINS
+            and isinstance(expr.func, ast.Name)
             and expr.func.id == "open"
             and "open" not in state.imported
             and "open" not in state.defined
@@ -838,8 +843,10 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
             return frozenset({_NONSUPPRESSING_CM_OBJ_ID})
         raw_fn_only = _expr_allocs(expr.func, state, receiver)
         if _NONSUPPRESSING_CM_FN_ID in raw_fn_only:
-            pos_fn_ids = frozenset(aid for aid in raw_fn_only if aid > 0)
-            return frozenset({_NONSUPPRESSING_CM_OBJ_ID}) | pos_fn_ids
+            tracked_fn_ids = frozenset(
+                aid for aid in raw_fn_only if aid > 0 and aid in (_TREE_DEF_IDS | _TREE_CM_IMPORT_IDS)
+            )
+            return frozenset({_NONSUPPRESSING_CM_OBJ_ID}) | tracked_fn_ids
         if isinstance(expr.func, ast.Name) and expr.func.id in {
             "frozenset",
             "int",
@@ -860,7 +867,8 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
         instantiated_cls = _propagate_tainted_allocs(raw_fn_allocs, state.linked_allocs) & _TREE_CLS_IDS
         inst_sent = frozenset(-cid for cid in instantiated_cls)
         if instantiated_cls and instantiated_cls.issubset(state.nonsuppressing_cls_ids):
-            return frozenset({_NONSUPPRESSING_CM_OBJ_ID}) | inst_sent
+            cls_member_fn_ids = raw_fn_allocs & _TREE_DEF_IDS
+            return frozenset({_NONSUPPRESSING_CM_OBJ_ID}) | inst_sent | cls_member_fn_ids
         fn_part_allocs = frozenset(
             aid
             for aid in raw_fn_allocs
@@ -989,19 +997,13 @@ def _record_cm_dunder_mutation(
     *,
     is_dict_target: bool = False,
 ) -> State:
-    if isinstance(attr_or_key, str):
-        hits = attr_or_key in _CM_DUNDER_ATTRS
-    elif isinstance(attr_or_key, ast.Constant) and isinstance(attr_or_key.value, str):
-        hits = attr_or_key.value in _CM_DUNDER_ATTRS
-    else:
-        hits = True
-    if not hits:
-        return state
+    _ = attr_or_key
+    tracked = def_node_ids | _TREE_CM_IMPORT_IDS
     owners = (
         _dict_owner_cls_allocs(target_expr, state, receiver)
         if is_dict_target
         else _owner_cls_or_inst_allocs(target_expr, state, receiver)
-    ) | (_expr_allocs(target_expr, state, receiver) & def_node_ids)
+    ) | (_expr_allocs(target_expr, state, receiver) & tracked)
     if not owners or owners.issubset(state.mutated_cm_allocs):
         return state
     return replace(state, mutated_cm_allocs=state.mutated_cm_allocs | owners)
@@ -2115,8 +2117,12 @@ def _eval_expr(
                 obs.append(cur)
             arg_cls_allocs = reachable_arg_allocs & _TREE_CLS_IDS
             arg_inst_cls_allocs = _inst_to_cls_ids(reachable_arg_allocs)
-            if is_param_mutator or is_unbound_mutator:
-                pm_cm_owners = arg_cls_allocs | arg_inst_cls_allocs | (reachable_arg_allocs & def_node_ids)
+            if is_param_mutator or is_unbound_mutator or (any_arg_tainted and can_mutate_args) or fn_is_tainted:
+                pm_cm_owners = (
+                    arg_cls_allocs
+                    | arg_inst_cls_allocs
+                    | (reachable_arg_allocs & (def_node_ids | _TREE_CM_IMPORT_IDS))
+                )
                 if pm_cm_owners:
                     cur = replace(cur, mutated_cm_allocs=cur.mutated_cm_allocs | pm_cm_owners)
                     obs.append(cur)
@@ -3042,7 +3048,12 @@ def _scan_function_global_taints(
         late_module_wildcard=late_module_wildcard,
     )
     touches = _body_touches_taint(fn, outer_state, probe_ctx)
-    if not global_names and not touches and not _body_has_delete_effect(fn):
+    if (
+        not global_names
+        and not touches
+        and not _body_has_delete_effect(fn)
+        and not _callable_mutates_params(fn)
+    ):
         return set(), set(), set(), set(), set(), set(), set(), set(), False
 
     pinned_nl = nonlocal_names if touches else frozenset()
@@ -3434,8 +3445,12 @@ def _is_valid_nonsuppressing_cm_allocs(
                 or (cid, "__enter__") in state.tainted_member_allocs
             ):
                 return False
-        elif aid > 0 and aid in def_node_ids:
-            if aid in state.wiped_member_allocs or aid in state.mutated_cm_allocs:
+        elif aid > 0 and aid in (def_node_ids | _TREE_CM_IMPORT_IDS):
+            if (
+                aid in state.wiped_member_allocs
+                or aid in state.mutated_cm_allocs
+                or aid in state.tainted_allocs
+            ):
                 return False
         else:
             return False
@@ -3506,7 +3521,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                 else frozenset()
             )
             ctxlib_allocs = (
-                frozenset({_CONTEXTLIB_MOD_ID})
+                frozenset({_CONTEXTLIB_MOD_ID, id(alias)})
                 if (alias.name == "contextlib")
                 else frozenset()
             )
@@ -3546,7 +3561,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                 )
                 self_sent = frozenset({_GLOBALS_DICT_ALLOC_ID}) if is_self_submod else frozenset()
                 cm_sent = (
-                    frozenset({_NONSUPPRESSING_CM_FN_ID})
+                    frozenset({_NONSUPPRESSING_CM_FN_ID, id(alias)})
                     if (
                         stmt.level == 0
                         and (
@@ -4476,12 +4491,16 @@ def _exec_stmts(stmts: list[ast.stmt], entry: State, ctx: _ScopeCtx) -> ExecResu
 
 def defined_python_symbols(file_path: Path) -> set[str]:
     """Names operatively defined in module/class scope or self/cls attrs, excluding imports and alias pass-throughs."""
-    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_PARAM_MUTATOR_IDS, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
+    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_DEF_IDS, _TREE_CM_IMPORT_IDS, _TREE_TOUCHES_BUILTINS
+    global _TREE_PARAM_MUTATOR_IDS, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
     global _CUR_SCOPE_KIND, _CUR_ENCLOSING_CLS_ID, _TREE_FN_WIPED_MODULE, _TREE_READONLY_VARS
     resolved_file = file_path.resolve()
     prev_globals = (
         _TREE_FILE_PATH,
         _TREE_CLS_IDS,
+        _TREE_DEF_IDS,
+        _TREE_CM_IMPORT_IDS,
+        _TREE_TOUCHES_BUILTINS,
         _TREE_PARAM_MUTATOR_IDS,
         _TREE_PARAM_ATTR_DELETER_IDS,
         _TREE_INST_CLS_MUTATOR_IDS,
@@ -4502,6 +4521,9 @@ def defined_python_symbols(file_path: Path) -> set[str]:
         (
             _TREE_FILE_PATH,
             _TREE_CLS_IDS,
+            _TREE_DEF_IDS,
+            _TREE_CM_IMPORT_IDS,
+            _TREE_TOUCHES_BUILTINS,
             _TREE_PARAM_MUTATOR_IDS,
             _TREE_PARAM_ATTR_DELETER_IDS,
             _TREE_INST_CLS_MUTATOR_IDS,
@@ -4513,7 +4535,8 @@ def defined_python_symbols(file_path: Path) -> set[str]:
 
 
 def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[str]:
-    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_PARAM_MUTATOR_IDS, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
+    global _TREE_FILE_PATH, _TREE_CLS_IDS, _TREE_DEF_IDS, _TREE_CM_IMPORT_IDS, _TREE_TOUCHES_BUILTINS
+    global _TREE_PARAM_MUTATOR_IDS, _TREE_PARAM_ATTR_DELETER_IDS, _TREE_INST_CLS_MUTATOR_IDS
     global _TREE_FN_WIPED_MODULE, _TREE_READONLY_VARS
     _TREE_FILE_PATH = resolved_file
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
@@ -4523,6 +4546,31 @@ def _defined_python_symbols_impl(file_path: Path, resolved_file: Path) -> set[st
         for n in ast.walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     )
+    _TREE_DEF_IDS = def_node_ids
+    cm_imp_ids: set[int] = set()
+    touches_builtins = False
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id in {"builtins", "__builtins__"}:
+            touches_builtins = True
+        elif isinstance(n, ast.Import):
+            for a in n.names:
+                if a.name == "contextlib":
+                    cm_imp_ids.add(id(a))
+                elif a.name == "builtins":
+                    touches_builtins = True
+        elif isinstance(n, ast.ImportFrom):
+            if n.module == "builtins":
+                touches_builtins = True
+            elif n.level == 0 and n.module == "contextlib":
+                for a in n.names:
+                    if a.name in {"nullcontext", "closing", "redirect_stdout", "redirect_stderr"}:
+                        cm_imp_ids.add(id(a))
+            elif n.level == 0 and n.module == "tempfile":
+                for a in n.names:
+                    if a.name in {"TemporaryDirectory", "NamedTemporaryFile"}:
+                        cm_imp_ids.add(id(a))
+    _TREE_CM_IMPORT_IDS = frozenset(cm_imp_ids)
+    _TREE_TOUCHES_BUILTINS = touches_builtins
     cls_node_ids = frozenset(id(n) for n in ast.walk(tree) if isinstance(n, ast.ClassDef))
     _TREE_CLS_IDS = cls_node_ids
     _TREE_PARAM_MUTATOR_IDS = frozenset(
