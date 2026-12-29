@@ -1140,7 +1140,7 @@ def scoped_excerpt_for_pr(
     }
     all_nums = {n for _, n in repo_refs} | explicit_nums | bare_nums | {n for _, n in branch_targets}
     distinct_repos = {r for r, _ in repo_refs} | {r for r, _ in branch_targets}
-    if len(all_nums) <= 1 and len(distinct_repos) <= 1:
+    if len(all_nums) <= 1 and distinct_repos <= {repo_lower}:
         return excerpt
 
     truncated = is_truncated_excerpt(excerpt)
