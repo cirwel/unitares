@@ -28,7 +28,8 @@ stated, what is actually true, and the evidence a future release note needs.
 | `unitares` | Python distribution of the server and its command (`uvx unitares`). It is a command, not a library: only `unitares` is importable, and its contents are not an API. |
 | `governance-mcp` | The same distribution's name before it was published. It was never on PyPI. |
 | `unitares-sdk` / `unitares_sdk` | Python distribution and import package for client and resident integrations. |
-| `unitares-governance` | Installable Claude Code/Codex plugin name. |
+| `unitares-governance` | Installable Claude Code/Codex plugin name. Also the older name of the MCP server entry in client settings. |
+| `unitares` (MCP server entry) | Name of the server entry in client settings. The plugin's hooks also accept `unitares-governance`. |
 
 The server distribution was renamed when it became installable from PyPI. An
 existing editable install keeps working. To move it to the new name, run

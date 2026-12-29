@@ -108,7 +108,7 @@ store_finding(
 |---|---|
 | `store` / `update` / `note` | Create (`store_finding`), modify (`update_finding`), or leave a quick note |
 | `search` / `get` / `details` | Search (`search_shared_memory`), fetch one agent's rows or ID, or paginate full `details` (`offset`, `length` default 2000; `include_response_chain=true`) |
-| `list` / `stats` / `audit` | Raw counts, lifecycle buckets, or read-only staleness audit (`scope`: `open`\|`all`\|`by_agent`) |
+| `list` / `stats` / `audit` | Raw counts, lifecycle buckets, or read-only staleness audit (`scope`: `open`\|`all`\|`by_agent`; `exclude_types` / `exclude_tags` leave rows out of `top_stale` before the `top_n` cut) |
 | `supersede` | Create a `SUPERSEDES` edge (`discovery_id` → `supersedes_id`, SQL `discovery_edges` + AGE when enabled) and mark older `superseded` |
 | `promote` | Create a `governed_claim` from an imported memory + non-memory `evidence_ids` + `verification_basis` + `decision_standard` |
 | `synthesize` / `cleanup` | Roll up a topic tag into a `topic_rollup`, or run lifecycle archival passes (`dry_run` defaults true; never deletes) |
