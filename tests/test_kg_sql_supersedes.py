@@ -23,6 +23,7 @@ class _FakeSQLConn:
     def __init__(self, discoveries: dict[str, dict]):
         self.discoveries = discoveries
         self.edges: list[tuple[str, str, str, str, float, str | None]] = []
+        self.edge_metadata: dict[tuple[str, str, str], dict] = {}
         self.pending_mirrors: set[tuple[str, str]] = set()
         self.tx_entries = 0
         self.tx_exits = 0
@@ -38,6 +39,7 @@ class _FakeSQLConn:
         self.tx_entries += 1
         snap_disc = copy.deepcopy(self.discoveries)
         snap_edges = list(self.edges)
+        snap_meta = copy.deepcopy(self.edge_metadata)
         snap_pending = set(self.pending_mirrors)
         self._tx_depth += 1
         try:
@@ -46,6 +48,8 @@ class _FakeSQLConn:
             self.discoveries.clear()
             self.discoveries.update(snap_disc)
             self.edges[:] = snap_edges
+            self.edge_metadata.clear()
+            self.edge_metadata.update(snap_meta)
             self.pending_mirrors.clear()
             self.pending_mirrors.update(snap_pending)
             raise
@@ -56,54 +60,36 @@ class _FakeSQLConn:
                 self._advisory_lock.release()
             self.tx_exits += 1
 
+    def _is_active_supersedes(self, src: str, dst: str, etype: str) -> bool:
+        if etype != "supersedes":
+            return False
+        meta = self.edge_metadata.get((src, dst, etype)) or {}
+        return not bool(meta.get("inactive_on_reopen"))
+
     async def fetch(self, sql: str, *args):
-        if "WITH RECURSIVE walk(" in sql:
-            roots = set(args[0])
-            edge_idx_by_pair: dict[tuple[str, str], int] = {}
-            adj: dict[str, set[str]] = {}
-            max_in_edge: dict[str, int] = {}
+        if "WITH RECURSIVE reach(" in sql:
+            reach: set[str] = set(args[0])
+            adj: dict[str, list[tuple[str, int]]] = {}
             for idx, (src, dst, etype, *_) in enumerate(self.edges):
-                if etype == "supersedes":
-                    edge_idx_by_pair[(dst, src)] = idx
-                    adj.setdefault(dst, set()).add(src)
-                    max_in_edge[src] = max(max_in_edge.get(src, -1), idx)
-
-            def _can_reach_self(node: str) -> bool:
-                seen_n: set[str] = set()
-                stack_n = list(adj.get(node, ()))
-                while stack_n:
-                    cur = stack_n.pop()
-                    if cur == node:
-                        return True
-                    if cur in seen_n:
-                        continue
-                    seen_n.add(cur)
-                    stack_n.extend(adj.get(cur, ()))
-                return False
-
+                if self._is_active_supersedes(src, dst, etype):
+                    adj.setdefault(dst, []).append((src, idx))
+            queue_n = list(reach)
+            while queue_n:
+                node_id = queue_n.pop(0)
+                for nxt, _idx in adj.get(node_id, ()):
+                    if nxt not in reach:
+                        reach.add(nxt)
+                        queue_n.append(nxt)
             out_rows = []
-            for root_id in roots:
-                if root_id not in adj:
-                    continue
-                visited: set[str] = set()
-                queue_n = list(adj.get(root_id, ()))
-                while queue_n:
-                    curr_id = queue_n.pop(0)
-                    if curr_id in visited:
-                        continue
-                    visited.add(curr_id)
-                    queue_n.extend(adj.get(curr_id, ()))
-                    disc = self.discoveries.get(curr_id)
-                    in_idx = max_in_edge.get(curr_id, -1)
+            for u in reach:
+                for v, idx in adj.get(u, ()):
+                    disc = self.discoveries.get(v)
                     out_rows.append(
                         {
-                            "root_id": root_id,
-                            "curr_id": curr_id,
-                            "is_direct": (root_id, curr_id) in edge_idx_by_pair,
-                            "has_further_edge": bool(adj.get(curr_id)),
-                            "in_cycle": (curr_id == root_id) or _can_reach_self(curr_id),
-                            "edge_created_at": f"edge-{in_idx:06d}" if in_idx >= 0 else None,
-                            "node_exists": curr_id if disc is not None else None,
+                            "u": u,
+                            "v": v,
+                            "edge_created_at": f"edge-{idx:06d}",
+                            "node_exists": v if disc is not None else None,
                             "status": (disc.get("status") or "open") if disc is not None else "open",
                             "closure_class": disc.get("closure_class") if disc is not None else None,
                             "node_created_at": disc.get("created_at") if disc is not None else None,
@@ -130,11 +116,12 @@ class _FakeSQLConn:
                             "created_at": row.get("created_at") or "",
                             "provenance": row.get("provenance"),
                             "has_supersedes_edge": any(
-                                et == "supersedes" and dst == did
-                                for _src, dst, et, *_ in self.edges
+                                self._is_active_supersedes(src, dst, et) and dst == did
+                                for src, dst, et, *_ in self.edges
                             ),
                             "parent_summary": parent.get("summary"),
                             "parent_details": parent.get("details"),
+                            "parent_provenance": parent.get("provenance"),
                         }
                     )
             rows.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
@@ -231,7 +218,7 @@ class _FakeSQLConn:
                     continue
                 visited.add(cur)
                 for src, dst, etype, *_ in self.edges:
-                    if etype == "supersedes" and src == cur:
+                    if self._is_active_supersedes(src, dst, etype) and src == cur:
                         if dst == target_id:
                             return 1
                         stack.append(dst)
@@ -274,6 +261,23 @@ class _FakeSQLConn:
         return None
 
     async def execute(self, sql: str, *args):
+        if "UPDATE knowledge.discovery_edges" in sql and "inactive_on_reopen" in sql:
+            dst_id = args[0]
+            actor = args[1] if len(args) > 1 else None
+            updated = 0
+            for src, dst, etype, *_ in self.edges:
+                if dst == dst_id and self._is_active_supersedes(src, dst, etype):
+                    meta = dict(self.edge_metadata.get((src, dst, etype)) or {})
+                    meta.update(
+                        {
+                            "inactive_on_reopen": True,
+                            "reopened_at": "2026-12-29T00:00:00+00:00",
+                            "reopened_by": actor or "unknown",
+                        }
+                    )
+                    self.edge_metadata[(src, dst, etype)] = meta
+                    updated += 1
+            return f"UPDATE {updated}"
         if "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'" in sql:
             dst_id = args[0]
             self.edges[:] = [
@@ -314,6 +318,11 @@ class _FakeSQLConn:
             src, dst, created_by = args[0], args[1], args[2]
             if not any(e[0] == src and e[1] == dst and e[2] == "supersedes" for e in self.edges):
                 self.edges.append((src, dst, "supersedes", "supersedes", 1.0, created_by))
+            elif "DO UPDATE" in sql:
+                meta = dict(self.edge_metadata.get((src, dst, "supersedes")) or {})
+                if meta.get("inactive_on_reopen"):
+                    meta.pop("inactive_on_reopen", None)
+                    self.edge_metadata[(src, dst, "supersedes")] = meta
             return "INSERT 0 1"
         return "OK"
 

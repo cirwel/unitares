@@ -289,36 +289,84 @@ def tested_merge_head_sha(
     pr_commit_shas: Iterable[str] = (),
     merged_at: str | None = None,
 ) -> str | None:
-    """Return the PR's merged tip SHA iff pre-merge CI or review verified that exact commit.
+    """Return the PR's merged tip SHA iff pre-merge CI/review verified that exact commit.
 
-    Checks only the final commit in ``pr_commit_shas`` (the PR's commit tip,
-    ignoring late CI re-runs on older superseded commits, empty commit lists,
-    missing merge/observation timestamps, and post-merge branch pushes).
-    Requires at least one pre-merge passing CI result (``conclusion == 'success'``)
-    or clean review record (``verdict == 'CLEAN'``) on that exact SHA.
+    Checks only the final commit in ``pr_commit_shas`` when the PR commit
+    listing is complete (refusing GitHub's 250-commit listing cap when the
+    true tip cannot be confirmed). Evaluates all pre-merge ``ci_result``
+    events on that SHA grouped by workflow/check so an unrecovered failure in
+    one workflow vetoes another workflow's green check (e.g. lint passing
+    while tests fail on an admin-merged PR).
     """
     ordered_commits = [str(s) for s in pr_commit_shas if s]
     if not ordered_commits:
         return None
+    total_pr_commits = pr.get("commits")
+    if isinstance(total_pr_commits, int) and total_pr_commits > len(ordered_commits):
+        return None
+    target_sha = ordered_commits[-1]
+    observed_branch_tip = (pr.get("head") or {}).get("sha")
+    if len(ordered_commits) >= 250 and observed_branch_tip != target_sha:
+        return None
+
     effective_merged_at = merged_at if merged_at is not None else pr.get("merged_at")
     if not isinstance(effective_merged_at, str) or not effective_merged_at:
         return None
-    target_sha = ordered_commits[-1]
-    for ev in ci_result_events:
+
+    latest_ci_by_check: dict[tuple[str, str], tuple[tuple[str, int], str]] = {}
+    for idx, ev in enumerate(ci_result_events):
         if ev.get("head_sha") != target_sha:
             continue
-        if ev.get("conclusion") != "success":
-            continue
         obs = ev.get("observed_at")
-        if isinstance(obs, str) and obs and obs <= effective_merged_at:
+        if not isinstance(obs, str) or not obs or obs > effective_merged_at:
+            continue
+        conclusion = str(ev.get("conclusion") or "").strip().lower()
+        if not conclusion:
+            continue
+        source = str(ev.get("source") or "ci")
+        check_name = str(
+            ev.get("workflow")
+            or ev.get("check_run_id")
+            or ev.get("run_id")
+            or f"unnamed-{idx}"
+        )
+        attempt = int(ev.get("attempt") or 0)
+        order_key = (obs, attempt)
+        key = (source, check_name)
+        prev = latest_ci_by_check.get(key)
+        if prev is None or order_key >= prev[0]:
+            latest_ci_by_check[key] = (order_key, conclusion)
+
+    non_failing_conclusions = {"success", "neutral", "skipped"}
+    if latest_ci_by_check:
+        latest_conclusions = [c for _ord, c in latest_ci_by_check.values()]
+        if any(c not in non_failing_conclusions for c in latest_conclusions):
+            return None
+        if any(c == "success" for c in latest_conclusions):
             return target_sha
-    for ev in review_record_events:
+
+    latest_review_by_actor: dict[str, tuple[tuple[str, int], str]] = {}
+    for idx, ev in enumerate(review_record_events):
         if ev.get("head_sha") != target_sha:
             continue
-        if ev.get("verdict") != "CLEAN":
-            continue
         obs = ev.get("observed_at")
-        if isinstance(obs, str) and obs and obs <= effective_merged_at:
+        if not isinstance(obs, str) or not obs or obs > effective_merged_at:
+            continue
+        verdict = str(ev.get("verdict") or "").strip().upper()
+        if not verdict:
+            continue
+        reviewer = str(ev.get("reviewer") or f"reviewer-{idx}")
+        comment_id = int(ev.get("comment_id") or idx)
+        order_key = (obs, comment_id)
+        prev = latest_review_by_actor.get(reviewer)
+        if prev is None or order_key >= prev[0]:
+            latest_review_by_actor[reviewer] = (order_key, verdict)
+
+    if latest_review_by_actor:
+        latest_verdicts = [v for _ord, v in latest_review_by_actor.values()]
+        if any(v == "FINDINGS" for v in latest_verdicts):
+            return None
+        if any(v == "CLEAN" for v in latest_verdicts):
             return target_sha
     return None
 

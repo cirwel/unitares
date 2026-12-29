@@ -1700,10 +1700,12 @@ def _validate_closure_class(
                 ),
             )
 
-    if isinstance(evidence, dict) and "verified_claim_sha256" in evidence:
+    if isinstance(evidence, dict) and (
+        "verified_claim_sha256" in evidence or "verified_claim_mutated" in evidence
+    ):
         raise _UpdateResponseError(
             error_response(
-                "closure_evidence.verified_claim_sha256 is server-managed and cannot be supplied by callers.",
+                "closure_evidence.verified_claim_sha256 and verified_claim_mutated are server-managed and cannot be supplied by callers.",
                 error_code="INVALID_PARAM",
                 error_category="validation_error",
             )
@@ -1846,14 +1848,32 @@ def _build_discovery_updates(
     _refuse_oversized_details(request, updates)
     _apply_update_metadata_fields(request, updates)
     _refuse_invalid_operator_decision_update(request, discovery)
+
+    from src.knowledge_graph import (
+        compute_claim_content_sha256,
+        split_primary_and_resolution_notes,
+    )
+
+    direct_notes_tail_mutated = False
+    if request.details is not None:
+        _old_primary, old_notes_tail = split_primary_and_resolution_notes(discovery.details)
+        _new_primary, new_notes_tail = split_primary_and_resolution_notes(str(request.details))
+        if new_notes_tail and new_notes_tail.strip() != old_notes_tail.strip():
+            direct_notes_tail_mutated = True
+            base_prov = (
+                dict(discovery.provenance)
+                if isinstance(getattr(discovery, "provenance", None), dict)
+                else {}
+            )
+            base_prov["claim_notes_tail_mutated"] = True
+            updates["provenance"] = base_prov
+
     if (
         request.closure_class is None
         and normalized_status not in CLOSURE_CLASS_CLEARING_STATUSES
         and discovery.closure_class == "fix_verified"
         and (request.summary is not None or request.details is not None)
     ):
-        from src.knowledge_graph import compute_claim_content_sha256
-
         prior_hash = compute_claim_content_sha256(
             discovery.summary,
             discovery.details,
@@ -1864,13 +1884,15 @@ def _build_discovery_updates(
             effective_summary,
             effective_details,
         )
-        if next_hash != prior_hash:
+        if next_hash != prior_hash or direct_notes_tail_mutated:
             base_evidence = (
                 dict(discovery.closure_evidence)
                 if isinstance(discovery.closure_evidence, dict)
                 else {}
             )
             base_evidence.setdefault("verified_claim_sha256", prior_hash)
+            if direct_notes_tail_mutated and next_hash == prior_hash:
+                base_evidence["verified_claim_mutated"] = True
             encoded = closure_evidence_to_json(base_evidence)
             if encoded is None or len(encoded.encode("utf-8")) > MAX_CLOSURE_EVIDENCE_BYTES:
                 raise _UpdateResponseError(

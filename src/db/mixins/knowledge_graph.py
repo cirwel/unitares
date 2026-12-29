@@ -1075,24 +1075,37 @@ class KnowledgeGraphMixin:
                     WHERE id = $2
                 """, status, discovery_id)
 
+            async def _retire_supersedes_on_reopen() -> None:
+                await conn.execute(
+                    """
+                    UPDATE knowledge.discovery_edges
+                    SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                        'inactive_on_reopen', true,
+                        'reopened_at', now()::text,
+                        'reopened_by', COALESCE($2::text, 'unknown')
+                    )
+                    WHERE dst_id = $1
+                      AND edge_type = 'supersedes'
+                      AND NOT COALESCE((metadata->>'inactive_on_reopen')::boolean, false)
+                    """,
+                    discovery_id,
+                    actor,
+                )
+
             if actor or status == "open":
                 if hasattr(conn, "transaction"):
                     async with conn.transaction():
+                        if status == "open":
+                            await acquire_supersedes_advisory_lock(conn)
                         if actor:
                             await set_notice_actor(conn, actor)
                         result = await _run_status_update()
                         if status == "open" and "UPDATE 1" in result:
-                            await conn.execute(
-                                "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'",
-                                discovery_id,
-                            )
+                            await _retire_supersedes_on_reopen()
                 else:
                     result = await _run_status_update()
                     if status == "open" and "UPDATE 1" in result:
-                        await conn.execute(
-                            "DELETE FROM knowledge.discovery_edges WHERE dst_id = $1 AND edge_type = 'supersedes'",
-                            discovery_id,
-                        )
+                        await _retire_supersedes_on_reopen()
             else:
                 result = await _run_status_update()
             return "UPDATE 1" in result
@@ -1176,11 +1189,14 @@ class KnowledgeGraphMixin:
             """
             WITH RECURSIVE chain(id) AS (
                 SELECT dst_id FROM knowledge.discovery_edges
-                WHERE src_id = $1 AND edge_type = 'supersedes'
+                WHERE src_id = $1
+                  AND edge_type = 'supersedes'
+                  AND NOT COALESCE((metadata->>'inactive_on_reopen')::boolean, false)
                 UNION
                 SELECT e.dst_id FROM knowledge.discovery_edges e
                 JOIN chain c ON e.src_id = c.id
                 WHERE e.edge_type = 'supersedes'
+                  AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
             )
             SELECT 1 FROM chain WHERE id = $2 LIMIT 1
             """,
@@ -1198,7 +1214,10 @@ class KnowledgeGraphMixin:
             INSERT INTO knowledge.discovery_edges (
                 src_id, dst_id, edge_type, response_type, weight, created_by
             ) VALUES ($1, $2, 'supersedes', 'supersedes', 1.0, $3)
-            ON CONFLICT (src_id, dst_id, edge_type) DO NOTHING
+            ON CONFLICT (src_id, dst_id, edge_type) DO UPDATE
+            SET metadata = COALESCE(knowledge.discovery_edges.metadata, '{}'::jsonb) - 'inactive_on_reopen',
+                created_by = COALESCE(EXCLUDED.created_by, knowledge.discovery_edges.created_by)
+            WHERE COALESCE((knowledge.discovery_edges.metadata->>'inactive_on_reopen')::boolean, false)
             """,
             new_id,
             old_id,
@@ -1316,174 +1335,169 @@ class KnowledgeGraphMixin:
     ) -> Dict[str, Dict[str, Any]]:
         """Resolve supersession chains to active terminal leaves with conflict/dead-end metadata.
 
-        Walks ``knowledge.discovery_edges`` (``edge_type = 'supersedes'``) with
-        PostgreSQL ``UNION`` deduplication (strictly ``O(V + E)`` across layered
-        diamonds and guaranteed termination on cycles), ordering active
-        replacements newest-first with a deterministic ``(node_ts, edge_ts, id)``
-        tie-breaker. Preserves direct 1-hop targets, contested (``disputed``)
-        leaves, dead-end indicators (``had_edges`` with no active leaf), and
-        ``truncated`` when a cycle is detected.
+        Fetches the reachable active ``supersedes`` subgraph via a single-column
+        ``WITH RECURSIVE reach(node_id)`` CTE (``UNION``-deduplicated so every
+        reachable vertex and edge is scanned once in ``O(V_sub + E_sub)`` SQL
+        work, avoiding quadratic reachability pairs on long chains or layered
+        diamonds), then runs reverse-Kahn sink peeling in Python (``O(V_sub +
+        E_sub)``) to detect cycle-reaching nodes without path blowup. Orders
+        active replacements newest-first with a deterministic ``(node_ts,
+        edge_ts, id)`` tie-breaker.
         """
         if not discovery_ids:
             return {}
+        from collections import deque
+
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 """
-                WITH RECURSIVE walk(root_id, curr_id) AS (
-                    SELECT e.dst_id, e.src_id
-                    FROM knowledge.discovery_edges e
-                    WHERE e.dst_id = ANY($1::text[])
-                      AND e.edge_type = 'supersedes'
+                WITH RECURSIVE reach(node_id) AS (
+                    SELECT unnest($1::text[])
                     UNION
-                    SELECT w.root_id, e.src_id
-                    FROM walk w
+                    SELECT e.src_id
+                    FROM reach r
                     JOIN knowledge.discovery_edges e
-                      ON e.dst_id = w.curr_id
+                      ON e.dst_id = r.node_id
                      AND e.edge_type = 'supersedes'
-                ),
-                sub_edges AS (
-                    SELECT DISTINCT e.dst_id AS u, e.src_id AS v
-                    FROM walk w
-                    JOIN knowledge.discovery_edges e
-                      ON e.dst_id = w.curr_id
-                     AND e.edge_type = 'supersedes'
-                ),
-                cyc(start_node, node) AS (
-                    SELECT u, v FROM sub_edges
-                    UNION
-                    SELECT c.start_node, se.v
-                    FROM cyc c
-                    JOIN sub_edges se ON se.u = c.node
-                    WHERE c.start_node <> c.node
+                     AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
                 )
                 SELECT
-                    w.root_id,
-                    w.curr_id,
-                    EXISTS (
-                        SELECT 1
-                        FROM knowledge.discovery_edges d1
-                        WHERE d1.dst_id = w.root_id
-                          AND d1.src_id = w.curr_id
-                          AND d1.edge_type = 'supersedes'
-                    ) AS is_direct,
-                    EXISTS (
-                        SELECT 1
-                        FROM knowledge.discovery_edges nxt
-                        WHERE nxt.dst_id = w.curr_id
-                          AND nxt.edge_type = 'supersedes'
-                    ) AS has_further_edge,
-                    (
-                        w.root_id = w.curr_id
-                        OR EXISTS (
-                            SELECT 1
-                            FROM cyc
-                            WHERE cyc.start_node = w.curr_id
-                              AND cyc.node = w.curr_id
-                        )
-                    ) AS in_cycle,
-                    (
-                        SELECT MAX(e_in.created_at)
-                        FROM knowledge.discovery_edges e_in
-                        WHERE e_in.src_id = w.curr_id
-                          AND e_in.edge_type = 'supersedes'
-                    ) AS edge_created_at,
+                    e.dst_id AS u,
+                    e.src_id AS v,
+                    e.created_at AS edge_created_at,
                     d.id AS node_exists,
                     COALESCE(d.status, 'open') AS status,
                     d.closure_class AS closure_class,
                     d.created_at AS node_created_at
-                FROM walk w
-                LEFT JOIN knowledge.discoveries d ON d.id = w.curr_id
+                FROM reach r
+                JOIN knowledge.discovery_edges e
+                  ON e.dst_id = r.node_id
+                 AND e.edge_type = 'supersedes'
+                 AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
+                LEFT JOIN knowledge.discoveries d
+                  ON d.id = e.src_id
                 """,
                 discovery_ids,
             )
+
+        if not rows:
+            return {}
 
         def _ts_key(val: Any) -> str:
             if val is None:
                 return ""
             return val.isoformat() if hasattr(val, "isoformat") else str(val)
 
-        invalid_classes = {"obsolete", "duplicate", "not_reproducible"}
-        grouped: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            root = row.get("root_id") if isinstance(row, dict) else row["root_id"]
-            curr = row.get("curr_id") if isinstance(row, dict) else row["curr_id"]
-            if not root or not curr:
-                continue
-            bucket = grouped.setdefault(
-                root,
-                {
-                    "active_scores": {},
-                    "contested_scores": {},
-                    "direct_scores": {},
-                    "leaf_timestamps": {},
-                    "had_edges": True,
-                    "truncated": False,
-                },
-            )
-            node_ts = _ts_key(row["node_created_at"])
-            edge_ts = _ts_key(row["edge_created_at"])
-            score = (node_ts or edge_ts, edge_ts, str(curr))
-            if bool(row["is_direct"]) and curr != root:
-                prev = bucket["direct_scores"].get(curr)
-                if prev is None or score > prev:
-                    bucket["direct_scores"][curr] = score
-            if bool(row["in_cycle"]):
-                bucket["truncated"] = True
-                continue
-            if bool(row["has_further_edge"]):
-                continue
-            if row["node_exists"] is None:
-                continue
-            status = str(row["status"] or "open")
-            closure_class = str(row["closure_class"] or "")
-            bucket["leaf_timestamps"][str(curr)] = node_ts or edge_ts
-            if status == "disputed":
-                prev = bucket["contested_scores"].get(curr)
-                if prev is None or score > prev:
-                    bucket["contested_scores"][curr] = score
-            elif status in ("superseded", "wont_fix") or closure_class in invalid_classes:
-                continue
-            else:
-                prev = bucket["active_scores"].get(curr)
-                if prev is None or score > prev:
-                    bucket["active_scores"][curr] = score
+        out_adj: Dict[str, set[str]] = {}
+        rev_adj: Dict[str, set[str]] = {}
+        vertices: set[str] = set()
+        node_info: Dict[str, Dict[str, Any]] = {}
+        max_in_edge_ts: Dict[str, str] = {}
 
+        for row in rows:
+            u = str(row["u"]) if row["u"] else ""
+            v = str(row["v"]) if row["v"] else ""
+            if not u or not v:
+                continue
+            vertices.add(u)
+            vertices.add(v)
+            out_adj.setdefault(u, set()).add(v)
+            rev_adj.setdefault(v, set()).add(u)
+            e_ts = _ts_key(row["edge_created_at"])
+            if e_ts >= max_in_edge_ts.get(v, ""):
+                max_in_edge_ts[v] = e_ts
+            if v not in node_info:
+                node_info[v] = {
+                    "node_exists": row["node_exists"],
+                    "status": str(row["status"] or "open"),
+                    "closure_class": str(row["closure_class"] or ""),
+                    "node_ts": _ts_key(row["node_created_at"]),
+                }
+
+        # Reverse Kahn's sink peeling: `v in acyclic` iff `v` cannot reach any cycle.
+        rem_out: Dict[str, int] = {x: len(out_adj.get(x, ())) for x in vertices}
+        peel_q: deque[str] = deque(x for x, deg in rem_out.items() if deg == 0)
+        acyclic: set[str] = set()
+        while peel_q:
+            sink = peel_q.popleft()
+            acyclic.add(sink)
+            for pred in rev_adj.get(sink, ()):
+                rem_out[pred] -= 1
+                if rem_out[pred] == 0:
+                    peel_q.append(pred)
+
+        invalid_classes = {"obsolete", "duplicate", "not_reproducible"}
         out: Dict[str, Dict[str, Any]] = {}
-        for root, bucket in grouped.items():
+        for root in dict.fromkeys(str(d) for d in discovery_ids if d):
+            direct_neighbors = out_adj.get(root)
+            if not direct_neighbors:
+                continue
+            active_scores: Dict[str, tuple[str, str, str]] = {}
+            contested_scores: Dict[str, tuple[str, str, str]] = {}
+            direct_scores: Dict[str, tuple[str, str, str]] = {}
+            leaf_timestamps: Dict[str, str] = {}
+            truncated = root not in acyclic
+
+            for d_curr in direct_neighbors:
+                if d_curr == root:
+                    truncated = True
+                    continue
+                d_meta = node_info.get(d_curr) or {}
+                d_node_ts = d_meta.get("node_ts") or ""
+                d_edge_ts = max_in_edge_ts.get(d_curr, "")
+                direct_scores[d_curr] = (d_node_ts or d_edge_ts, d_edge_ts, d_curr)
+
+            visited: set[str] = set()
+            bfs: deque[str] = deque(direct_neighbors)
+            while bfs:
+                curr = bfs.popleft()
+                if curr in visited:
+                    continue
+                visited.add(curr)
+                if curr == root or curr not in acyclic:
+                    truncated = True
+                further = out_adj.get(curr)
+                if further:
+                    for nxt in further:
+                        if nxt not in visited:
+                            bfs.append(nxt)
+                    continue
+                meta = node_info.get(curr)
+                if not meta or meta["node_exists"] is None or curr == root:
+                    continue
+                node_ts = meta["node_ts"]
+                edge_ts = max_in_edge_ts.get(curr, "")
+                score = (node_ts or edge_ts, edge_ts, curr)
+                leaf_timestamps[curr] = node_ts or edge_ts
+                status = meta["status"]
+                closure_class = meta["closure_class"]
+                if status == "disputed":
+                    contested_scores[curr] = score
+                elif status in ("superseded", "wont_fix") or closure_class in invalid_classes:
+                    continue
+                else:
+                    active_scores[curr] = score
+
             active = [
                 cid
-                for cid, _score in sorted(
-                    bucket["active_scores"].items(),
-                    key=lambda item: item[1],
-                    reverse=True,
-                )
-                if cid != root
+                for cid, _sc in sorted(active_scores.items(), key=lambda kv: kv[1], reverse=True)
             ]
             contested = [
                 cid
-                for cid, _score in sorted(
-                    bucket["contested_scores"].items(),
-                    key=lambda item: item[1],
-                    reverse=True,
-                )
-                if cid != root and cid not in active
+                for cid, _sc in sorted(contested_scores.items(), key=lambda kv: kv[1], reverse=True)
+                if cid not in active_scores
             ]
             direct = [
                 cid
-                for cid, _score in sorted(
-                    bucket["direct_scores"].items(),
-                    key=lambda item: item[1],
-                    reverse=True,
-                )
-                if cid != root
+                for cid, _sc in sorted(direct_scores.items(), key=lambda kv: kv[1], reverse=True)
             ]
             out[root] = {
                 "active": active,
                 "contested": contested,
                 "direct": direct,
-                "leaf_timestamps": dict(bucket["leaf_timestamps"]),
+                "leaf_timestamps": leaf_timestamps,
                 "had_edges": True,
-                "truncated": bool(bucket["truncated"]),
+                "truncated": truncated,
             }
         return out
 
@@ -1533,9 +1547,11 @@ class KnowledgeGraphMixin:
                         FROM knowledge.discovery_edges e
                         WHERE e.dst_id = c.id
                           AND e.edge_type = 'supersedes'
+                          AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
                     ) AS has_supersedes_edge,
                     p.summary AS parent_summary,
-                    p.details AS parent_details
+                    p.details AS parent_details,
+                    p.provenance AS parent_provenance
                 FROM knowledge.discoveries c
                 LEFT JOIN knowledge.discoveries p ON p.id = c.response_to_id
                 WHERE c.response_to_id = ANY($1::text[])
@@ -1595,6 +1611,16 @@ class KnowledgeGraphMixin:
                     if (p_sum is not None or p_det is not None)
                     else None
                 )
+            p_prov = row.get("parent_provenance")
+            if isinstance(p_prov, str):
+                try:
+                    p_prov = json.loads(p_prov)
+                except Exception:
+                    p_prov = None
+            parent_tail_mutated = (
+                isinstance(p_prov, dict)
+                and p_prov.get("claim_notes_tail_mutated") is True
+            )
 
             prov = row.get("provenance")
             if isinstance(prov, str):
@@ -1648,7 +1674,9 @@ class KnowledgeGraphMixin:
                     bucket["active_scores"][corr_id] = score
 
             current_sha = parent_hashes.get(parent_id)
-            if (
+            if contributed_active and parent_tail_mutated:
+                bucket["target_modified"] = True
+            elif (
                 contributed_active
                 and isinstance(recorded_target_sha, str)
                 and recorded_target_sha
@@ -1872,7 +1900,9 @@ class KnowledgeGraphMixin:
                   CASE
                     WHEN COALESCE(d.status, 'open') = 'open' THEN 0
                     ELSE (SELECT count(*) FROM knowledge.discovery_edges s
-                      WHERE s.dst_id = t.id AND s.edge_type = 'supersedes')
+                      WHERE s.dst_id = t.id
+                        AND s.edge_type = 'supersedes'
+                        AND NOT COALESCE((s.metadata->>'inactive_on_reopen')::boolean, false))
                   END AS superseded
                 FROM unnest($1::text[]) AS t(id)
                 LEFT JOIN knowledge.discoveries d ON d.id = t.id

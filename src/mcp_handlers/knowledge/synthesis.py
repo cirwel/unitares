@@ -114,6 +114,22 @@ def extract_related_topics(members: List[Dict[str, Any]], topic: str, limit: int
     return [tag for tag, _ in ranked[:limit]]
 
 
+def _member_trust_qualifiers(m: Dict[str, Any]) -> str:
+    """Format correction and verification-staleness warnings for a rollup member line."""
+    notes: List[str] = []
+    corrections = m.get("corrected_by")
+    if isinstance(corrections, list) and corrections:
+        notes.append(f"[corrected by {', '.join(str(c) for c in corrections[:3])}]")
+    contested = m.get("contested_corrections")
+    if isinstance(contested, list) and contested:
+        notes.append(f"[contested corrections: {', '.join(str(c) for c in contested[:3])}]")
+    if m.get("correction_target_state") == "modified_since_correction":
+        notes.append("[claim modified since correction]")
+    if m.get("verification_stale") is True:
+        notes.append("[verification stale: claim modified after verification]")
+    return (" " + " ".join(notes)) if notes else ""
+
+
 def _member_lines(members: List[Dict[str, Any]]) -> List[str]:
     """One ``[type] summary (status)`` line per member, capped for prompt size."""
     lines = []
@@ -122,13 +138,8 @@ def _member_lines(members: List[Dict[str, Any]]) -> List[str]:
         dtype = m.get("type") or "note"
         status = m.get("status") or "open"
         reference = f" [{m['id']}]" if m.get("id") else ""
-        corrections = m.get("corrected_by")
-        corr_note = (
-            f" [corrected by {', '.join(str(c) for c in corrections[:3])}]"
-            if isinstance(corrections, list) and corrections
-            else ""
-        )
-        lines.append(f"[{dtype}] {summary} ({status}){corr_note}{reference}")
+        trust_note = _member_trust_qualifiers(m)
+        lines.append(f"[{dtype}] {summary} ({status}){trust_note}{reference}")
     return lines
 
 
@@ -183,6 +194,21 @@ async def _generate_narrative(
             **(
                 {"corrected_by": [str(c) for c in m["corrected_by"][:3]]}
                 if isinstance(m.get("corrected_by"), list) and m["corrected_by"]
+                else {}
+            ),
+            **(
+                {"contested_corrections": [str(c) for c in m["contested_corrections"][:3]]}
+                if isinstance(m.get("contested_corrections"), list) and m["contested_corrections"]
+                else {}
+            ),
+            **(
+                {"correction_target_state": m["correction_target_state"]}
+                if m.get("correction_target_state") == "modified_since_correction"
+                else {}
+            ),
+            **(
+                {"verification_stale": True}
+                if m.get("verification_stale") is True
                 else {}
             ),
         }
@@ -355,7 +381,11 @@ async def synthesize_topic(
     if member_dicts:
         from src.mcp_handlers.knowledge.search_helpers import _annotate_corrections
 
-        await _annotate_corrections(member_dicts, graph)
+        annotations_incomplete = await _annotate_corrections(member_dicts, graph)
+        if annotations_incomplete or any(m.get("annotations_incomplete") for m in member_dicts):
+            raise RuntimeError(
+                f"correction annotations incomplete for topic '{topic}'; refusing to synthesize degraded rollup"
+            )
 
     if len(member_dicts) < min_members:
         return {"topic": topic, "member_count": len(member_dicts), "action": "skipped", "reason": "below_min_members"}

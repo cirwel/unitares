@@ -312,6 +312,8 @@ async def _attach_replacements(items: list, graph: Any = None) -> None:
             item["replacement_state"] = "contested"
         elif info.get("had_edges"):
             item["replacement_state"] = "no_active_successor"
+        else:
+            item["replacement_state"] = "unlinked"
 
     for item in non_superseded:
         did = item["id"]

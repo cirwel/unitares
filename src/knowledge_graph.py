@@ -219,18 +219,28 @@ def closure_evidence_from_stored(value: Any) -> Optional[Dict[str, Any]]:
 
 
 _RESOLUTION_NOTES_SPLIT_RE = re.compile(
-    r"(?:\A|\n\n)Resolution notes \([^)\n]+\):\n",
+    r"(?:\A|\n\n)Resolution notes \(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\):\n",
     re.DOTALL,
 )
 
 
-def primary_claim_details(details: Optional[str]) -> str:
-    """Return discovery details stripped of appended ``Resolution notes (...)`` blocks."""
+def split_primary_and_resolution_notes(details: Optional[str]) -> tuple[str, str]:
+    """Split discovery details into ``(primary_claim, resolution_notes_tail)``.
+
+    Only genuine ISO-8601 UTC/offset ``Resolution notes (<iso>):`` blocks match;
+    arbitrary ``Resolution notes (x):`` prose remains part of ``primary_claim``.
+    """
     raw = str(details or "")
     match = _RESOLUTION_NOTES_SPLIT_RE.search(raw)
     if match is None:
-        return raw
-    return raw[: match.start()]
+        return raw, ""
+    return raw[: match.start()], raw[match.start() :]
+
+
+def primary_claim_details(details: Optional[str]) -> str:
+    """Return discovery details stripped of server-formatted ``Resolution notes (<iso>)`` blocks."""
+    primary, _tail = split_primary_and_resolution_notes(details)
+    return primary
 
 
 def compute_claim_content_sha256(
@@ -255,9 +265,11 @@ def is_verification_stale(
     closure_class: Optional[str],
     closure_evidence: Optional[Dict[str, Any]],
 ) -> bool:
-    """Whether a ``fix_verified`` discovery's primary claim text changed after verification."""
+    """Whether a ``fix_verified`` discovery's claim text changed after verification."""
     if closure_class != "fix_verified" or not isinstance(closure_evidence, dict):
         return False
+    if closure_evidence.get("verified_claim_mutated") is True:
+        return True
     verified_hash = closure_evidence.get("verified_claim_sha256")
     if not isinstance(verified_hash, str) or not verified_hash.strip():
         return False

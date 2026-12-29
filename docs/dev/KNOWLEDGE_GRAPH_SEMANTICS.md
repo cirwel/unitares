@@ -146,19 +146,23 @@ validate membership only, not the transition. Treat the lifecycle as advisory.
   (`supersedes=<old_id>`) and `knowledge(action="supersede")` the edge and status
   flip are written in PostgreSQL; via update (`superseded_by=<new_id>`) the
   caller must also pass `status="superseded"`. Reopening a row (`status="open"`)
-  clears its closure pair and removes incoming `supersedes` edges. On read,
-  `superseded_by` resolves transitive `supersedes` chains (`UNION`-deduplicated
-  in `O(V + E)` across diamonds, cycle-safe) to active terminal replacements
-  ordered newest-first, setting `replacement_state` (`single`, `multiple` with
+  clears its closure pair and soft-retires incoming `supersedes` edges in place
+  (`metadata.inactive_on_reopen = true`, recording `reopened_at` and
+  `reopened_by` under the supersession advisory lock so edge provenance is
+  preserved). On read, `superseded_by` fetches the reachable active
+  `supersedes` subgraph via a single-column `reach(node_id)` CTE (`O(V_sub +
+  E_sub)`) and runs reverse-Kahn sink peeling in Python (`O(V_sub + E_sub)`
+  cycle detection) to resolve active terminal replacements ordered
+  newest-first, setting `replacement_state` (`single`, `multiple` with
   `active_replacements`, `contested` with `contested_replacements`,
   `no_active_successor`, `unlinked`, or `incomplete`). When lookup times out,
   errors, or encounters a cycle, affected rows and the response carry
   `annotations_incomplete=true` instead of silently appearing clean.
-- **verified closures** — if a later edit mutates the primary claim text
-  (`summary` or `details`, ignoring appended `Resolution notes (...)` blocks)
-  of an already-`fix_verified` row without re-verifying, the pre-edit claim's
-  `verified_claim_sha256` is preserved in `closure_evidence` and reads surface
-  `verification_stale=true`
+- **verified closures** — if a later edit mutates the claim text (`summary` or
+  `details`, ignoring only server-formatted ISO-timestamped `Resolution notes`
+  appends) of an already-`fix_verified` row without re-verifying, the pre-edit
+  claim's `verified_claim_sha256` is preserved in `closure_evidence` and reads
+  surface `verification_stale=true`
   (`verification_state="claim_modified_after_verification"`).
 
 ## Usage / read auditing

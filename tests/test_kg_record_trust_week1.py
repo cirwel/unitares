@@ -323,7 +323,8 @@ def test_fix_verified_post_verification_edit_marks_verification_stale_while_note
         closure_class="fix_verified",
         closure_evidence={"deployed": "build abc123", "observed": "verified live"},
     )
-    assert primary_claim_details("Body\n\nResolution notes (2026-12-21):\nextra") == "Body"
+    assert primary_claim_details("Body\n\nResolution notes (2026-12-21T00:00:00+00:00):\nextra") == "Body"
+    assert primary_claim_details("Body\n\nResolution notes (x):\nextra") != "Body"
     assert is_verification_stale(node.summary, node.details, node.closure_class, node.closure_evidence) is False
 
     # Appending resolution notes alone does not alter primary claim text
@@ -376,7 +377,7 @@ def test_fix_verified_post_verification_edit_marks_verification_stale_while_note
 
 
 @pytest.mark.asyncio
-async def test_reopening_superseded_row_deletes_incoming_supersedes_edges():
+async def test_reopening_superseded_row_soft_retires_incoming_supersedes_edges_preserving_provenance():
     db = _FakeSQLDB(
         {
             "old-1": {"agent_id": "a1", "status": "superseded"},
@@ -391,13 +392,31 @@ async def test_reopening_superseded_row_deletes_incoming_supersedes_edges():
     ok = await pg.update_discovery("old-1", {"status": "open", "updated_at": "2026-12-28T00:00:00+00:00"})
     assert ok is True
     assert await pg.get_superseded_by(["old-1"]) == {}
+    # Provenance edge remains stored with inactive_on_reopen metadata rather than deleted
+    assert len(db.conn.edges) == 1
+    assert db.conn.edge_metadata[("new-1", "old-1", "supersedes")]["inactive_on_reopen"] is True
+    # Re-superseding clears inactive_on_reopen while keeping reopen history
+    await pg.supersede_discovery("new-1", "old-1")
+    assert await pg.get_superseded_by(["old-1"]) == {"old-1": ["new-1"]}
+    assert "inactive_on_reopen" not in db.conn.edge_metadata[("new-1", "old-1", "supersedes")]
+    assert "reopened_at" in db.conn.edge_metadata[("new-1", "old-1", "supersedes")]
 
 
 @pytest.mark.asyncio
 async def test_synthesis_excludes_invalid_rows_and_export_includes_corrected_by_and_aged_undeclared():
     members = [
         DiscoveryNode(id="m-1", agent_id="a1", type="insight", summary="open 1", tags=["caching"], status="open"),
-        DiscoveryNode(id="m-2", agent_id="a1", type="insight", summary="open 2", tags=["caching"], status="open"),
+        DiscoveryNode(
+            id="m-2",
+            agent_id="a1",
+            type="bug_found",
+            summary="open 2",
+            details="Edited claim",
+            tags=["caching"],
+            status="resolved",
+            closure_class="fix_verified",
+            closure_evidence={"deployed": "d", "observed": "o", "verified_claim_sha256": "stale-hash"},
+        ),
         DiscoveryNode(id="m-3", agent_id="a1", type="insight", summary="open 3", tags=["caching"], status="open"),
         DiscoveryNode(id="m-sup", agent_id="a1", type="insight", summary="stale", tags=["caching"], status="superseded"),
         DiscoveryNode(
@@ -413,21 +432,38 @@ async def test_synthesis_excludes_invalid_rows_and_export_includes_corrected_by_
     graph = MagicMock()
     graph.query = AsyncMock(return_value=members)
     graph.add_discovery = AsyncMock()
-    graph.get_corrected_by = AsyncMock(return_value={"m-1": ["corr-m1"], "f-open": ["corr-fopen"]})
+    graph.resolve_corrected_by = AsyncMock(
+        return_value={
+            "m-1": {"active": ["corr-m1"], "contested": ["disp-m1"], "target_state": "modified_since_correction"},
+            "f-open": {"active": ["corr-fopen"], "contested": []},
+        }
+    )
 
     preview = await kg_synthesis.synthesize_topic(graph, "caching", use_llm=False, dry_run=False, min_members=3)
     assert preview is not None
     assert preview["member_count"] == 3
     rollup_node = graph.add_discovery.await_args.args[0]
     assert "[corrected by corr-m1]" in rollup_node.details
+    assert "[contested corrections: disp-m1]" in rollup_node.details
+    assert "[claim modified since correction]" in rollup_node.details
+    assert "[verification stale: claim modified after verification]" in rollup_node.details
 
+    # Incomplete correction annotations refuse rollup persistence so degraded summaries never overwrite rollups
+    graph.resolve_corrected_by = AsyncMock(side_effect=RuntimeError("db timeout"))
+    with pytest.raises(RuntimeError, match="annotations incomplete"):
+        await kg_synthesis.synthesize_topic(graph, "caching", use_llm=False, dry_run=False, min_members=3)
+
+    graph.resolve_corrected_by = AsyncMock(return_value={"f-open": {"active": ["corr-fopen"], "contested": []}})
+    graph.resolve_superseded_by = AsyncMock(return_value={})
     findings = [
         {"id": "f-open", "status": "open", "summary": "s"},
         {"id": "f-aged", "status": "archived", "resolved_at": "2026-10-01T00:00:00+00:00", "closure_class": None, "summary": "s"},
+        {"id": "f-unlinked", "status": "superseded", "summary": "s"},
     ]
     await export_mod._attach_replacements(findings, graph)
     assert findings[0]["corrected_by"] == ["corr-fopen"]
     assert findings[1]["closure_standard"] == "undeclared"
+    assert findings[2]["replacement_state"] == "unlinked"
 
 
 def test_trial_mcp_resolves_transitive_supersession_and_preserves_lossless_bundles(tmp_path: Path):
@@ -472,6 +508,32 @@ def test_trial_mcp_resolves_transitive_supersession_and_preserves_lossless_bundl
         read_dead = store.search_shared_memory({"discovery_id": r1["discovery_id"]})["discovery"]
         assert "superseded_by" not in read_dead
         assert read_dead["replacement_state"] == "no_active_successor"
+
+        # Mixed active + disputed replacements (imported from PG bundle) surface contested_replacements alongside superseded_by
+        m_root = store.store_finding(sess, {"summary": "mixed root", "tags": ["mixed"]})["discovery_id"]
+        m_act = store.store_finding(
+            sess, {"summary": "active rep", "tags": ["mixed"], "supersedes": m_root}
+        )["discovery_id"]
+        m_disp = store.store_finding(sess, {"summary": "disputed rep", "tags": ["mixed"]})["discovery_id"]
+        with store._lock:
+            store._conn.execute("UPDATE trial_discoveries SET status = 'disputed' WHERE id = ?", (m_disp,))
+            store._conn.execute(
+                "INSERT INTO trial_supersedes (target_id, replacement_id, created_at) VALUES (?, ?, ?)",
+                (m_root, m_disp, "2026-12-29T01:00:00+00:00"),
+            )
+            store._conn.commit()
+        read_mixed = store.search_shared_memory({"discovery_id": m_root})["discovery"]
+        assert read_mixed["superseded_by"] == [m_act]
+        assert read_mixed["contested_replacements"] == [m_disp]
+        assert read_mixed["replacement_state"] == "multiple"
+        list_mixed = next(
+            r
+            for r in store.search_shared_memory({"tags": ["mixed"]})["results"]
+            if r["discovery_id"] == m_root
+        )
+        assert list_mixed["superseded_by"] == [m_act]
+        assert list_mixed["contested_replacements"] == [m_disp]
+        assert list_mixed["replacement_state"] == "multiple"
     finally:
         store.close()
 
@@ -619,6 +681,45 @@ def test_github_observer_keeps_pre_merge_tested_head_distinct_from_post_merge_pu
         )
         is None
     )
+    # Failing check on merged tip vetoes another green check on the same SHA (e.g. admin-merge over red Tests)
+    assert (
+        gh_events.tested_merge_head_sha(
+            reader._pr,
+            [
+                {"head_sha": tested_sha, "source": "actions", "workflow": "Lint", "attempt": 1, "conclusion": "success", "observed_at": "2026-12-28T01:40:00Z"},
+                {"head_sha": tested_sha, "source": "actions", "workflow": "Tests", "attempt": 1, "conclusion": "failure", "observed_at": "2026-12-28T01:45:00Z"},
+            ],
+            [{"head_sha": tested_sha, "reviewer": "claude", "comment_id": 1, "verdict": "CLEAN", "observed_at": "2026-12-28T01:50:00Z"}],
+            pr_commit_shas=[tested_sha],
+            merged_at="2026-12-28T02:00:00Z",
+        )
+        is None
+    )
+    # Subsequent pre-merge passing re-run of the same workflow clears its earlier failure
+    assert (
+        gh_events.tested_merge_head_sha(
+            reader._pr,
+            [
+                {"head_sha": tested_sha, "source": "actions", "workflow": "Tests", "attempt": 1, "conclusion": "failure", "observed_at": "2026-12-28T01:30:00Z"},
+                {"head_sha": tested_sha, "source": "actions", "workflow": "Tests", "attempt": 2, "conclusion": "success", "observed_at": "2026-12-28T01:45:00Z"},
+            ],
+            [],
+            pr_commit_shas=[tested_sha],
+            merged_at="2026-12-28T02:00:00Z",
+        )
+        == tested_sha
+    )
+    # Truncated PR commit listing (pr["commits"] > len(pr_commit_shas)) refuses to guess from commit #250
+    assert (
+        gh_events.tested_merge_head_sha(
+            {**reader._pr, "commits": 260},
+            [{"head_sha": tested_sha, "source": "actions", "workflow": "Tests", "attempt": 1, "conclusion": "success", "observed_at": "2026-12-28T01:45:00Z"}],
+            [],
+            pr_commit_shas=[tested_sha],
+            merged_at="2026-12-28T02:00:00Z",
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -686,6 +787,41 @@ async def test_mixed_active_and_disputed_replacements_and_verification_bounds():
     )
     with pytest.raises(kg_handlers._UpdateResponseError):
         kg_handlers._build_discovery_updates(mutate_req, near_full_node)
+
+    # Caller injecting text behind a 'Resolution notes (...)' marker via direct details=... still marks verification stale
+    verified_node = DiscoveryNode(
+        id="d-notes-spoof",
+        agent_id="a-1",
+        type="bug_found",
+        summary="orig",
+        details="orig body",
+        status="resolved",
+        closure_class="fix_verified",
+        closure_evidence={"deployed": "d", "observed": "o"},
+    )
+    for spoof_details in (
+        "orig body\n\nResolution notes (x):\ncontradictory claim",
+        "orig body\n\nResolution notes (2026-12-28T00:00:00+00:00):\ncontradictory claim",
+    ):
+        spoof_notes_req = kg_handlers._KnowledgeUpdateRequest(
+            arguments={"discovery_id": "d-notes-spoof"},
+            discovery_id="d-notes-spoof",
+            status=None,
+            details=spoof_details,
+            resolution_note=None,
+            summary=None,
+            severity=None,
+            discovery_type=None,
+            tags=None,
+            superseded_by=None,
+        )
+        upd, _ = kg_handlers._build_discovery_updates(spoof_notes_req, verified_node)
+        assert is_verification_stale(
+            verified_node.summary,
+            upd["details"],
+            verified_node.closure_class,
+            upd.get("closure_evidence"),
+        ) is True
 
 
 @pytest.mark.asyncio
@@ -784,4 +920,53 @@ async def test_live_postgres_supersession_and_correction_resolution(live_postgre
     assert corr[f"{prefix}parent"]["active"] == [f"{prefix}c_v2"]
     assert corr[f"{prefix}parent"]["contested"] == [f"{prefix}c_disp"]
     assert corr[f"{prefix}parent"]["target_state"] == "modified_since_correction"
+
+    # Long linear chain of 40 hops returns strictly 40 edge rows from the reach CTE (O(V + E), not quadratic)
+    chain_len = 40
+    async with backend.acquire() as conn:
+        for i in range(chain_len + 1):
+            st = "open" if i == chain_len else "superseded"
+            await conn.execute(
+                """
+                INSERT INTO knowledge.discoveries (id, agent_id, type, summary, details, status)
+                VALUES ($1, 'pg-test-agent', 'note', $2, 'd', $3)
+                """,
+                f"{prefix}ch_{i}",
+                f"chain {i}",
+                st,
+            )
+        for i in range(chain_len):
+            await conn.execute(
+                """
+                INSERT INTO knowledge.discovery_edges (src_id, dst_id, edge_type, response_type)
+                VALUES ($1, $2, 'supersedes', 'supersedes')
+                """,
+                f"{prefix}ch_{i + 1}",
+                f"{prefix}ch_{i}",
+            )
+        reach_rows = await conn.fetch(
+            """
+            WITH RECURSIVE reach(node_id) AS (
+                SELECT unnest($1::text[])
+                UNION
+                SELECT e.src_id
+                FROM reach r
+                JOIN knowledge.discovery_edges e
+                  ON e.dst_id = r.node_id
+                 AND e.edge_type = 'supersedes'
+                 AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
+            )
+            SELECT e.dst_id AS u, e.src_id AS v
+            FROM reach r
+            JOIN knowledge.discovery_edges e
+              ON e.dst_id = r.node_id
+             AND e.edge_type = 'supersedes'
+             AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
+            """,
+            [f"{prefix}ch_0"],
+        )
+    assert len(reach_rows) == chain_len
+    chain_sup = await backend.kg_resolve_supersession([f"{prefix}ch_0"])
+    assert chain_sup[f"{prefix}ch_0"]["active"] == [f"{prefix}ch_{chain_len}"]
+    assert chain_sup[f"{prefix}ch_0"]["truncated"] is False
 

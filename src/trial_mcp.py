@@ -1045,6 +1045,8 @@ class TrialStore:
     def _resolve_supersession_in_lock(self, ids: list[str]) -> dict[str, dict[str, Any]]:
         if not ids:
             return {}
+        from collections import deque
+
         rows = self._conn.execute(
             """
             SELECT s.target_id, s.replacement_id, s.created_at AS edge_created_at,
@@ -1055,59 +1057,88 @@ class TrialStore:
             ORDER BY s.created_at ASC, s.replacement_id ASC
             """
         ).fetchall()
-        children: dict[str, list[sqlite3.Row]] = {}
+        if not rows:
+            return {}
+
+        out_adj: dict[str, set[str]] = {}
+        rev_adj: dict[str, set[str]] = {}
+        vertices: set[str] = set()
+        node_info: dict[str, dict[str, Any]] = {}
+        max_in_edge_ts: dict[str, str] = {}
         for r in rows:
-            children.setdefault(str(r["target_id"]), []).append(r)
+            u = str(r["target_id"])
+            v = str(r["replacement_id"])
+            vertices.add(u)
+            vertices.add(v)
+            out_adj.setdefault(u, set()).add(v)
+            rev_adj.setdefault(v, set()).add(u)
+            e_ts = str(r["edge_created_at"] or "")
+            if e_ts >= max_in_edge_ts.get(v, ""):
+                max_in_edge_ts[v] = e_ts
+            if v not in node_info:
+                node_info[v] = {
+                    "node_exists": r["node_exists"],
+                    "status": str(r["status"] or "open"),
+                    "closure_class": str(r["closure_class"] or ""),
+                    "node_ts": str(r["node_created_at"] or ""),
+                }
+
+        rem_out: dict[str, int] = {x: len(out_adj.get(x, ())) for x in vertices}
+        peel_q: deque[str] = deque(x for x, deg in rem_out.items() if deg == 0)
+        acyclic: set[str] = set()
+        while peel_q:
+            sink = peel_q.popleft()
+            acyclic.add(sink)
+            for pred in rev_adj.get(sink, ()):
+                rem_out[pred] -= 1
+                if rem_out[pred] == 0:
+                    peel_q.append(pred)
 
         invalid_classes = {"obsolete", "duplicate", "not_reproducible"}
         out: dict[str, dict[str, Any]] = {}
         for root in ids:
-            if root not in children:
+            direct_neighbors = out_adj.get(root)
+            if not direct_neighbors:
                 continue
             active_scores: dict[str, tuple[str, str, str]] = {}
             contested_scores: dict[str, tuple[str, str, str]] = {}
-            truncated = False
-            stack: list[tuple[str, int, frozenset[str]]] = [
-                (root, 0, frozenset({root}))
-            ]
-            while stack:
-                curr, depth, path = stack.pop()
-                for edge_row in children.get(curr, ()):
-                    nxt = str(edge_row["replacement_id"])
-                    if nxt in path or depth >= 16:
-                        truncated = True
-                        continue
-                    if nxt in children:
-                        stack.append((nxt, depth + 1, path | {nxt}))
-                        continue
-                    if edge_row["node_exists"] is None:
-                        continue
-                    st = str(edge_row["status"] or "open")
-                    cc = str(edge_row["closure_class"] or "")
-                    score = (
-                        str(edge_row["node_created_at"] or edge_row["edge_created_at"] or ""),
-                        str(edge_row["edge_created_at"] or ""),
-                        nxt,
-                    )
-                    if st == "disputed":
-                        prev = contested_scores.get(nxt)
-                        if prev is None or score > prev:
-                            contested_scores[nxt] = score
-                    elif st in ("superseded", "wont_fix") or cc in invalid_classes:
-                        continue
-                    else:
-                        prev = active_scores.get(nxt)
-                        if prev is None or score > prev:
-                            active_scores[nxt] = score
+            truncated = root not in acyclic
+            visited: set[str] = set()
+            bfs: deque[str] = deque(direct_neighbors)
+            while bfs:
+                curr = bfs.popleft()
+                if curr in visited:
+                    continue
+                visited.add(curr)
+                if curr == root or curr not in acyclic:
+                    truncated = True
+                further = out_adj.get(curr)
+                if further:
+                    for nxt in further:
+                        if nxt not in visited:
+                            bfs.append(nxt)
+                    continue
+                meta = node_info.get(curr)
+                if not meta or meta["node_exists"] is None or curr == root:
+                    continue
+                st = meta["status"]
+                cc = meta["closure_class"]
+                edge_ts = max_in_edge_ts.get(curr, "")
+                score = (meta["node_ts"] or edge_ts, edge_ts, curr)
+                if st == "disputed":
+                    contested_scores[curr] = score
+                elif st in ("superseded", "wont_fix") or cc in invalid_classes:
+                    continue
+                else:
+                    active_scores[curr] = score
             active = [
                 cid
                 for cid, _sc in sorted(active_scores.items(), key=lambda kv: kv[1], reverse=True)
-                if cid != root
             ]
             contested = [
                 cid
                 for cid, _sc in sorted(contested_scores.items(), key=lambda kv: kv[1], reverse=True)
-                if cid != root and cid not in active
+                if cid not in active_scores
             ]
             out[root] = {
                 "active": active,
@@ -1175,15 +1206,21 @@ class TrialStore:
                 row["status"] in ("archived", "cold") and row["resolved_at"]
             ):
                 rec["closure_standard"] = "undeclared"
+            contested_list = list(sup_info.get("contested") or [])
+            if contested_list:
+                rec["contested_replacements"] = contested_list
             if sup_list:
                 rec["superseded_by"] = sup_list
-                rec["replacement_state"] = "multiple" if len(sup_list) > 1 else "single"
+                rec["replacement_state"] = (
+                    "multiple" if (len(sup_list) > 1 or bool(contested_list)) else "single"
+                )
             elif row["status"] == "superseded":
-                if sup_info.get("contested"):
-                    rec["contested_replacements"] = list(sup_info["contested"])
+                if contested_list:
                     rec["replacement_state"] = "contested"
                 elif sup_info.get("had_edges"):
                     rec["replacement_state"] = "no_active_successor"
+                else:
+                    rec["replacement_state"] = "unlinked"
             if sup_info.get("truncated"):
                 rec["annotations_incomplete"] = True
             for k, v in json.loads(row["extra_json"] or "{}").items():
@@ -1322,15 +1359,21 @@ class TrialStore:
                     + json.loads(row["unresolved_supersedes_json"])
                 )
             )
+            contested_list = list(sup_info.get("contested") or [])
+            if contested_list:
+                item["contested_replacements"] = contested_list
             if sup_list:
                 item["superseded_by"] = sup_list
-                item["replacement_state"] = "multiple" if len(sup_list) > 1 else "single"
+                item["replacement_state"] = (
+                    "multiple" if (len(sup_list) > 1 or bool(contested_list)) else "single"
+                )
             elif row["status"] == "superseded":
-                if sup_info.get("contested"):
-                    item["contested_replacements"] = list(sup_info["contested"])
+                if contested_list:
                     item["replacement_state"] = "contested"
                 elif sup_info.get("had_edges"):
                     item["replacement_state"] = "no_active_successor"
+                else:
+                    item["replacement_state"] = "unlinked"
             if sup_info.get("truncated"):
                 item["annotations_incomplete"] = True
             if row["closure_class"]:
