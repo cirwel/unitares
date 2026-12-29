@@ -6894,3 +6894,47 @@ def test_same_name_different_workflow_ids_and_stale_external_check_block_closure
         checked_head_shas={head_a},
     )
     assert evs_wave == []
+
+    # Codex P2: renaming a workflow's display name ("Tests" -> "Unit tests") while keeping
+    # the same workflow_id=101 must still match the saved failing slot and close on pass.
+    ci_renamed_wf = [
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9901,
+            "workflow_id": 101,
+            "attempt": 1,
+            "workflow": "Tests",
+            "ci_event": "pull_request",
+            "head_sha": head_a,
+            "conclusion": "failure",
+            "observed_at": "2026-11-14T00:10:00Z",
+            "fingerprint": f"{RID}#3259:ci:9901:1",
+        },
+        {
+            "type": "github.ci_result",
+            "source": "actions",
+            "run_id": 9902,
+            "workflow_id": 101,
+            "attempt": 1,
+            "workflow": "Unit tests",
+            "ci_event": "pull_request",
+            "head_sha": head_b,
+            "conclusion": "success",
+            "observed_at": "2026-11-14T00:20:00Z",
+            "fingerprint": f"{RID}#3259:ci:9902:1",
+        },
+    ]
+    evs_renamed, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_renamed_wf,
+        [_checkin(1255, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a, head_b],
+        checked_head_shas={head_a, head_b},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_renamed] == [
+        (1255, "open", None),
+        (1255, "closed", "ci_passed"),
+    ]

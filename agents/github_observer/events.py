@@ -1317,16 +1317,8 @@ def _actions_slot(
     wf_name = str(name or "")
     ev_name = str(event or "")
     if workflow_id is not None and str(workflow_id).strip():
-        return ("actions", f"id:{workflow_id}:{wf_name}", ev_name)
+        return ("actions", f"id:{workflow_id}", ev_name)
     return ("actions", wf_name, ev_name)
-
-
-def _actions_slot_display_name(slot_wf: str) -> str:
-    if slot_wf.startswith("id:"):
-        parts = slot_wf.split(":", 2)
-        if len(parts) == 3:
-            return parts[2]
-    return slot_wf
 
 
 def pending_ci_runs_by_head(
@@ -2218,7 +2210,7 @@ def claim_checked_events(
                             and (
                                 s_wf == open_slot[1]
                                 if open_has_id
-                                else _actions_slot_display_name(s_wf) == open_slot[1]
+                                else str(v.get("workflow") or "") == open_slot[1]
                             )
                             and (not open_slot[2] or s_ev == open_slot[2])
                         ]
