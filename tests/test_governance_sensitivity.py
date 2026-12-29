@@ -1,0 +1,161 @@
+"""Tests for scripts/dev/check_governance_sensitivity.sh and its manifest."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CHECKER = REPO_ROOT / "scripts" / "dev" / "check_governance_sensitivity.sh"
+
+
+def _run_checker(
+    *args: str,
+    root: Path = REPO_ROOT,
+    manifest: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["GOVERNANCE_SENSITIVITY_ROOT"] = str(root)
+    if manifest is not None:
+        env["GOVERNANCE_SENSITIVITY_MANIFEST"] = str(manifest)
+    return subprocess.run(
+        ["bash", str(CHECKER), *args],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_live_manifest_passes_check() -> None:
+    res = _run_checker("--check")
+    assert res.returncode == 0, res.stderr
+    assert "paths and operative symbols all verified" in res.stdout
+
+
+def test_check_rejects_missing_file(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text("src/does_not_exist.py\tFOO\tmissing file probe\n", encoding="utf-8")
+    res = _run_checker("--check", root=tmp_path, manifest=manifest)
+    assert res.returncode == 1
+    assert "names a missing path: src/does_not_exist.py" in res.stderr
+
+
+def test_check_rejects_hollow_reexport_after_modular_extraction(tmp_path: Path) -> None:
+    """Regression for #3169/#1671: a `from other import X as X` re-export must fail --check."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "extracted_owner.py").write_text(
+        "_MIN_TACTICAL_EVIDENCE_WEIGHT = 0.65\n",
+        encoding="utf-8",
+    )
+    (src_dir / "legacy_handler.py").write_text(
+        "from src.extracted_owner import (\n"
+        "    _MIN_TACTICAL_EVIDENCE_WEIGHT as _MIN_TACTICAL_EVIDENCE_WEIGHT,\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "src/legacy_handler.py\t_MIN_TACTICAL_EVIDENCE_WEIGHT\textracted constant left as re-export\n",
+        encoding="utf-8",
+    )
+    res = _run_checker("--check", root=tmp_path, manifest=manifest)
+    assert res.returncode == 1
+    assert "not operatively defined in src/legacy_handler.py" in res.stderr
+    assert "_MIN_TACTICAL_EVIDENCE_WEIGHT" in res.stderr
+
+    # Re-anchoring to the extracted owner passes.
+    manifest.write_text(
+        "src/extracted_owner.py\t_MIN_TACTICAL_EVIDENCE_WEIGHT\tanchored to defining module\n",
+        encoding="utf-8",
+    )
+    res_fixed = _run_checker("--check", root=tmp_path, manifest=manifest)
+    assert res_fixed.returncode == 0, res_fixed.stderr
+
+
+def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path) -> None:
+    mod = tmp_path / "monitor.py"
+    mod.write_text(
+        "class Monitor:\n"
+        "    def __init__(self) -> None:\n"
+        "        self._window_remaining: int = 0\n"
+        "    async def _gate_effect(self) -> bool:\n"
+        "        return True\n",
+        encoding="utf-8",
+    )
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "monitor.py\t_window_remaining|_gate_effect\tinstance attr + async method\n",
+        encoding="utf-8",
+    )
+    res = _run_checker("--check", root=tmp_path, manifest=manifest)
+    assert res.returncode == 0, res.stderr
+
+
+def test_check_rejects_alias_passthroughs_annotation_only_and_local_shadows(tmp_path: Path) -> None:
+    """Rejects X = mod.X, getattr(mod, 'X'), X: float without value, function locals, and import overwrites."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "real_owner.py").write_text("A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n", encoding="utf-8")
+    (src_dir / "shim.py").write_text(
+        "import types\n"
+        "import src.real_owner as owner\n"
+        "from src.real_owner import B as _B, C\n"
+        "A = owner.A\n"
+        "B = _B\n"
+        "C: int\n"
+        "G = getattr(owner, 'A')\n"
+        "D = 99\n"
+        "from src.real_owner import D\n"
+        "other = types.SimpleNamespace()\n"
+        "other.F = 1\n"
+        "def unrelated_helper() -> int:\n"
+        "    LOCAL_ONLY = 42\n"
+        "    return LOCAL_ONLY\n",
+        encoding="utf-8",
+    )
+    for sym in ("A", "B", "C", "G", "D", "F", "LOCAL_ONLY"):
+        manifest = tmp_path / f"manifest_{sym}.tsv"
+        manifest.write_text(f"src/shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
+        res = _run_checker("--check", root=tmp_path, manifest=manifest)
+        assert res.returncode == 1, f"expected {sym} in shim.py to be rejected"
+        assert f"not operatively defined in src/shim.py" in res.stderr
+
+
+def test_diff_mode_flags_symbol_and_whole_file_touches(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+
+    (tmp_path / "gates.py").write_text("FLOOR = 0.65\nUNRELATED = 1\n", encoding="utf-8")
+    (tmp_path / "test_anti_gaming.py").write_text("def test_gate():\n    assert True\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        "gates.py\tFLOOR\tadmission floor\n"
+        "test_anti_gaming.py\t-\tanti-gaming test\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=tmp_path, check=True)
+
+    # Touching UNRELATED in gates.py does not trigger FLOOR; touching whole-file test does.
+    (tmp_path / "gates.py").write_text("FLOOR = 0.65\nUNRELATED = 2\n", encoding="utf-8")
+    (tmp_path / "test_anti_gaming.py").write_text("def test_gate():\n    assert 1 == 1\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "unrelated + test"], cwd=tmp_path, check=True)
+
+    res1 = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
+    assert res1.returncode == 0
+    assert "gates.py\t" not in res1.stdout
+    assert "test_anti_gaming.py\tanti-gaming test" in res1.stdout
+
+    # Touching FLOOR triggers gates.py too.
+    (tmp_path / "gates.py").write_text("FLOOR = 0.35\nUNRELATED = 2\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-qam", "weaken floor"], cwd=tmp_path, check=True)
+
+    res2 = _run_checker("--diff", "HEAD~1", root=tmp_path, manifest=manifest)
+    assert res2.returncode == 0
+    assert "gates.py\tadmission floor" in res2.stdout

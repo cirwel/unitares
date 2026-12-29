@@ -168,3 +168,103 @@ def test_agent_channel_exception_reports_estimator_unavailable_and_preserves_fle
         "evidence_status": "unavailable",
         "default_reason": "estimator_unavailable",
     }
+
+
+def test_agent_tactical_calibration_channel_surfaces_freshness_laundering_across_bins():
+    """One recent pair in a second bin must expose stale/untimestamped bin mass additively."""
+    from datetime import timedelta
+
+    checker = CalibrationChecker()
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+    stale_ts = now - timedelta(days=60)
+
+    with patch.object(checker, "save_state"):
+        # 10 stale well-calibrated pairs in 0.9-1.0 (9/10 correct -> gap = 0.0)
+        for i in range(10):
+            checker.record_tactical_decision(
+                0.9, "proceed", i < 9, signal_source="tests",
+                include_in_aggregate=True, agent_id="agent-mixed", observed_at=stale_ts,
+            )
+        # 2 recent badly miscalibrated pairs in 0.7-0.8 (0/2 correct -> expected=0.75, actual=0.0, gap=0.75)
+        for _ in range(2):
+            checker.record_tactical_decision(
+                0.75, "proceed", False, signal_source="tests",
+                include_in_aggregate=True, agent_id="agent-mixed", observed_at=now,
+            )
+
+    # Inject one untimestamped legacy bin (e.g. 0.0-0.5, count=4, expected=0.25, actual=0.25 -> gap=0.0)
+    checker.tactical_bins_by_agent["agent-mixed"]["0.0-0.5"] = {
+        "count": 4,
+        "predicted_correct": 0,
+        "actual_correct": 1.0,
+        "confidence_sum": 1.0,
+        "last_observed_at": None,
+    }
+
+    channel = checker.compute_agent_tactical_calibration_channel(
+        "agent-mixed", now=now, max_staleness_days=30.0
+    )
+    # Era-neutral primary fields remain unchanged (total=16, weighted_gap_sum=1.5 -> err=0.09375)
+    assert channel["freshness_status"] == "recent"
+    assert channel["n_verified_pairs"] == 16
+    assert channel["populated_bin_count"] == 3
+    assert channel["calibration_error"] == pytest.approx(1.5 / 16.0)
+    assert channel["value"] == pytest.approx(1.0 - 1.5 / 16.0)
+
+    # Additive per-bin staleness telemetry flags the mixed freshness state
+    assert channel["freshness_mixed"] is True
+    assert channel["recent_bin_count"] == 1
+    assert channel["recent_n_pairs"] == 2
+    assert channel["stale_bin_count"] == 1
+    assert channel["stale_n_pairs"] == 10
+    assert channel["untimestamped_bin_count"] == 1
+    assert channel["untimestamped_n_pairs"] == 4
+    assert channel["recent_only_calibration_error"] == pytest.approx(0.75)
+    assert channel["recent_only_value"] == pytest.approx(0.25)
+
+    # When all observations are older than max_staleness_days, freshness_status is 'stale'
+    # and freshness_mixed is False (nothing recent is laundering stale bins).
+    future = now + timedelta(days=45)
+    all_stale = checker.compute_agent_tactical_calibration_channel(
+        "agent-mixed", now=future, max_staleness_days=30.0
+    )
+    assert all_stale["freshness_status"] == "stale"
+    assert all_stale["freshness_mixed"] is False
+    assert all_stale["recent_bin_count"] == 0
+    assert all_stale["recent_n_pairs"] == 0
+    assert all_stale["stale_bin_count"] == 2
+    assert all_stale["stale_n_pairs"] == 12
+    assert all_stale["untimestamped_bin_count"] == 1
+    assert all_stale["untimestamped_n_pairs"] == 4
+    assert all_stale["recent_only_calibration_error"] is None
+    assert all_stale["recent_only_value"] is None
+    assert all_stale["freshness_granularity"] == "bin_last_observed_at"
+
+
+def test_agent_tactical_calibration_channel_documents_same_bin_timestamp_granularity():
+    """Within one bin, _record_agent_bin keeps only last_observed_at, so a new sample refreshes that bin."""
+    from datetime import timedelta
+
+    checker = CalibrationChecker()
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+    stale_ts = now - timedelta(days=60)
+
+    with patch.object(checker, "save_state"):
+        checker.record_tactical_decision(
+            0.92, "proceed", True, signal_source="tests",
+            include_in_aggregate=True, agent_id="agent-same-bin", observed_at=stale_ts,
+        )
+        checker.record_tactical_decision(
+            0.92, "proceed", False, signal_source="tests",
+            include_in_aggregate=True, agent_id="agent-same-bin", observed_at=now,
+        )
+
+    channel = checker.compute_agent_tactical_calibration_channel(
+        "agent-same-bin", now=now, max_staleness_days=30.0
+    )
+    assert channel["freshness_granularity"] == "bin_last_observed_at"
+    assert channel["freshness_status"] == "recent"
+    assert channel["freshness_mixed"] is False
+    assert channel["recent_bin_count"] == 1
+    assert channel["recent_n_pairs"] == 2
+    assert channel["stale_bin_count"] == 0

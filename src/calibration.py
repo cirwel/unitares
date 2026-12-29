@@ -589,6 +589,14 @@ class CalibrationChecker:
         ``calibration_error=None``, ``evidence_status="unavailable"``, and
         ``default_reason="no_verified_agent_pairs"`` rather than substituting a
         numeric ``0.75`` stand-in.
+
+        Additive freshness diagnostics (``recent_*``, ``stale_*``,
+        ``untimestamped_*``, ``recent_only_*``, ``freshness_mixed``) partition
+        pair counts at **bin granularity** (``freshness_granularity =
+        "bin_last_observed_at"``), because ``_record_agent_bin`` stores one
+        ``last_observed_at`` timestamp per confidence bin rather than individual
+        pair timestamps. Cross-bin staleness mixing is surfaced directly; a new
+        observation landing in an existing bin refreshes that bin's timestamp.
         """
         if not math.isfinite(max_staleness_days) or max_staleness_days < 0:
             raise ValueError('max_staleness_days must be finite and nonnegative')
@@ -619,6 +627,16 @@ class CalibrationChecker:
                 'no_verified_agent_pairs' if identity else 'missing_identity'
             ),
             'excluded_bins': {},
+            'freshness_granularity': 'bin_last_observed_at',
+            'recent_bin_count': 0,
+            'stale_bin_count': 0,
+            'untimestamped_bin_count': 0,
+            'recent_n_pairs': 0,
+            'stale_n_pairs': 0,
+            'untimestamped_n_pairs': 0,
+            'recent_only_calibration_error': None,
+            'recent_only_value': None,
+            'freshness_mixed': False,
         }
         if identity is None:
             return result
@@ -629,6 +647,13 @@ class CalibrationChecker:
         weighted_gap_sum = 0.0
         total_pairs = 0
         populated_bins = 0
+        recent_weighted_gap_sum = 0.0
+        recent_bin_count = 0
+        stale_bin_count = 0
+        untimestamped_bin_count = 0
+        recent_n_pairs = 0
+        stale_n_pairs = 0
+        untimestamped_n_pairs = 0
         newest = None
         for key, stats in bins.items():
             try:
@@ -643,6 +668,7 @@ class CalibrationChecker:
                 result['excluded_bins'][key] = 'invalid_statistics'
                 continue
 
+            bin_age: Optional[float] = None
             timestamp = stats.get('last_observed_at')
             if timestamp is not None:
                 try:
@@ -653,6 +679,7 @@ class CalibrationChecker:
                     age = (now - observed).total_seconds() / 86400.0
                     if age >= 0:
                         newest = max(newest, observed) if newest is not None else observed
+                        bin_age = age
                 except (AttributeError, TypeError, ValueError, OverflowError):
                     pass
 
@@ -660,6 +687,27 @@ class CalibrationChecker:
             weighted_gap_sum += count * gap
             total_pairs += count
             populated_bins += 1
+            if bin_age is None:
+                untimestamped_bin_count += 1
+                untimestamped_n_pairs += count
+            elif bin_age <= max_staleness_days:
+                recent_bin_count += 1
+                recent_n_pairs += count
+                recent_weighted_gap_sum += count * gap
+            else:
+                stale_bin_count += 1
+                stale_n_pairs += count
+
+        result['recent_bin_count'] = recent_bin_count
+        result['stale_bin_count'] = stale_bin_count
+        result['untimestamped_bin_count'] = untimestamped_bin_count
+        result['recent_n_pairs'] = recent_n_pairs
+        result['stale_n_pairs'] = stale_n_pairs
+        result['untimestamped_n_pairs'] = untimestamped_n_pairs
+        if recent_n_pairs > 0:
+            recent_err = max(0.0, min(1.0, recent_weighted_gap_sum / recent_n_pairs))
+            result['recent_only_calibration_error'] = recent_err
+            result['recent_only_value'] = max(0.0, min(1.0, 1.0 - recent_err))
 
         if newest is not None:
             result['newest_pair_at'] = newest.isoformat()
@@ -667,6 +715,10 @@ class CalibrationChecker:
             result['freshness_status'] = (
                 'recent' if result['age_days'] <= max_staleness_days else 'stale'
             )
+        result['freshness_mixed'] = bool(
+            result['freshness_status'] == 'recent'
+            and (stale_n_pairs > 0 or untimestamped_n_pairs > 0)
+        )
 
         if total_pairs > 0:
             cal_err = max(0.0, min(1.0, weighted_gap_sum / total_pairs))
