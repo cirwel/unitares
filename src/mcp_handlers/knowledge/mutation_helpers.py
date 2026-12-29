@@ -2895,6 +2895,10 @@ async def _handle_promote_memory_claim(
         return [error_response(f"Failed to promote memory claim: {str(exc)}")]
 
 
+# src/mcp_handlers/serialization.py keeps this many entries of a list.
+_SERIALIZED_LIST_MAX = 100
+
+
 async def _handle_audit_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Audit knowledge graph for staleness and health.
 
@@ -2905,6 +2909,8 @@ async def _handle_audit_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[T
         scope: "open" (default), "all", "by_agent"
         top_n: Number of stale entries to return (default: 10)
         use_model: If true, ask the local model to assess relevance (default: false)
+        exclude_types: Entry types to leave out of top_stale (counts unaffected)
+        exclude_tags: Tags to leave out of top_stale; * matches within a tag
 
     Returns audit report with bucket counts and top stale entries.
     """
@@ -2919,13 +2925,26 @@ async def _handle_audit_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[T
         use_model = use_model.lower() in ("true", "1", "yes")
 
     try:
-        from src.knowledge_graph_lifecycle import run_kg_audit
-        result = await run_kg_audit(
-            scope=scope,
-            top_n=top_n,
-            use_model=use_model,
-            agent_id=arguments.get("agent_id"),
-        )
+        from src.knowledge_graph_lifecycle import AuditExclusionError, run_kg_audit
+        try:
+            result = await run_kg_audit(
+                scope=scope,
+                top_n=top_n,
+                use_model=use_model,
+                agent_id=arguments.get("agent_id"),
+                exclude_types=arguments.get("exclude_types"),
+                exclude_tags=arguments.get("exclude_tags"),
+            )
+        except AuditExclusionError as exc:
+            # Refused, not repaired: an exclusion the server shortened or
+            # guessed at would report as applied while it was not.
+            return [error_response(f"Invalid audit exclusion: {exc}")]
+        # The response serializer keeps the first 100 entries of any list, so
+        # a longer top_stale is cut again after run_kg_audit made its own cut.
+        if isinstance(result.get("top_stale"), list) and "top_stale_matching_total" in result:
+            result["top_stale_truncated"] = result["top_stale_matching_total"] > min(
+                len(result["top_stale"]), _SERIALIZED_LIST_MAX
+            )
         return success_response({
             "message": f"KG audit complete ({scope} scope, {result['total_audited']} entries)",
             "audit": result,

@@ -971,11 +971,112 @@ def _score_discovery(discovery, lifecycle: KnowledgeGraphLifecycle) -> Dict[str,
     return entry
 
 
+# How many exclusion values one audit call may carry, and how long each may be.
+AUDIT_EXCLUDE_MAX_VALUES = 50
+AUDIT_EXCLUDE_MAX_CHARS = 128
+
+
+class AuditExclusionError(ValueError):
+    """An exclude_types / exclude_tags value the audit will not act on."""
+
+
+def _audit_exclusion_values(values: Any, name: str, *, wildcard: bool) -> List[str]:
+    """Validated, lower-cased, de-duplicated exclusion values.
+
+    A value the audit cannot use is an error, not a value dropped: a caller
+    whose list was silently shortened would be told its exclusions applied
+    while the entries it meant to leave out kept the head of the list.
+    """
+    if values is None:
+        return []
+    if isinstance(values, str) or not isinstance(values, (list, tuple)):
+        raise AuditExclusionError(f"{name} must be a list of strings")
+    if len(values) > AUDIT_EXCLUDE_MAX_VALUES:
+        raise AuditExclusionError(
+            f"{name} takes at most {AUDIT_EXCLUDE_MAX_VALUES} values, got {len(values)}"
+        )
+    cleaned: List[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            raise AuditExclusionError(f"{name} must be a list of strings")
+        text = value.strip().lower()
+        if not text:
+            raise AuditExclusionError(f"{name} has an empty value")
+        if len(text) > AUDIT_EXCLUDE_MAX_CHARS:
+            raise AuditExclusionError(
+                f"{name} values are at most {AUDIT_EXCLUDE_MAX_CHARS} characters"
+            )
+        if wildcard:
+            while "**" in text:
+                text = text.replace("**", "*")
+            if not text.replace("*", ""):
+                raise AuditExclusionError(
+                    f"{name} value {value!r} has no literal character: it would "
+                    "leave out every tagged entry"
+                )
+        elif "*" in text:
+            raise AuditExclusionError(f"{name} values are exact; * is read only in exclude_tags")
+        if text not in cleaned:
+            cleaned.append(text)
+    return cleaned
+
+
+def _star_match(pattern: str, text: str) -> bool:
+    """Whether ``text`` matches ``pattern``, where ``*`` is any run of characters.
+
+    Whole-string match, no other wildcard, no regular expression: each literal
+    piece is found at its leftmost position after the previous one, which is
+    linear in the two lengths.
+    """
+    if "*" not in pattern:
+        return pattern == text
+    pieces = pattern.split("*")
+    first, last, middle = pieces[0], pieces[-1], pieces[1:-1]
+    if len(text) < len(first) + len(last):
+        return False
+    if not text.startswith(first) or not text.endswith(last):
+        return False
+    position, end = len(first), len(text) - len(last)
+    for piece in middle:
+        if not piece:
+            continue
+        found = text.find(piece, position, end)
+        if found < 0:
+            return False
+        position = found + len(piece)
+    return True
+
+
+def _audit_entry_excluded(
+    entry: Dict[str, Any], types: List[str], tag_patterns: List[str]
+) -> bool:
+    """Whether a scored entry matches any exclusion (types and tags combine by OR).
+
+    Types match exactly. A tag pattern matches one whole tag.
+    """
+    if types:
+        entry_type = entry.get("type")
+        if isinstance(entry_type, str) and entry_type.strip().lower() in types:
+            return True
+    if tag_patterns:
+        tags = entry.get("tags")
+        if isinstance(tags, (list, tuple, set, frozenset)):
+            for tag in tags:
+                if not isinstance(tag, str):
+                    continue
+                low = tag.strip().lower()
+                if any(_star_match(pattern, low) for pattern in tag_patterns):
+                    return True
+    return False
+
+
 async def run_kg_audit(
     scope: str = "open",
     top_n: int = 10,
     use_model: bool = False,
     agent_id: Optional[str] = None,
+    exclude_types: Any = None,
+    exclude_tags: Any = None,
 ) -> Dict[str, Any]:
     """
     Audit the knowledge graph for staleness.
@@ -990,10 +1091,32 @@ async def run_kg_audit(
             relevance check. Housekeeping about the graph, so it bills no
             Energy to the caller (see llm_delegation's module docstring).
         agent_id: Filter by agent (used when scope="by_agent")
+        exclude_types: Entry types to leave out of ``top_stale`` (exact).
+        exclude_tags: Tags to leave out of ``top_stale``; ``*`` matches any
+            run of characters within one tag.
+
+    The exclusions shape only ``top_stale``. ``buckets`` and ``total_audited``
+    still count every entry scored. They are applied before the list is cut to
+    ``top_n``, so a caller that will not act on some entries can still reach
+    the ones behind them: the list is oldest first and has no cursor, and
+    entries a caller leaves alone would otherwise hold its head for good.
+
+    Raises:
+        AuditExclusionError: an exclusion value the audit will not act on.
 
     Returns:
         Structured audit report with bucket counts and top stale entries.
+        ``top_stale_matching_total`` is how many stale or candidate entries
+        the list was cut from, after exclusions. ``top_stale_truncated`` says
+        whether the cut to ``top_n`` left any of them out. Under
+        ``top_stale_exclusions``, ``excluded_count`` is how many entries the
+        exclusions left out (each once), and ``applied_types`` /
+        ``applied_tags`` echo the filters as read: they are the request, not
+        what matched. ``top_stale_matching_total + excluded_count`` equals
+        ``buckets["stale"] + buckets["candidate_for_archive"]``.
     """
+    excluded_types = _audit_exclusion_values(exclude_types, "exclude_types", wildcard=False)
+    excluded_tags = _audit_exclusion_values(exclude_tags, "exclude_tags", wildcard=True)
     from src.knowledge_graph import get_knowledge_graph
     graph = await get_knowledge_graph()
     lifecycle = KnowledgeGraphLifecycle()
@@ -1025,6 +1148,14 @@ async def run_kg_audit(
     # upper-bound list truncation stays in the shared MCP serializer (see docs/guides/kg-audit-limits.md).
     stale_entries = [s for s in scored if s["bucket"] in ("stale", "candidate_for_archive")]
     stale_entries.sort(key=lambda x: x["last_activity_days"], reverse=True)
+    excluded_count = 0
+    if excluded_types or excluded_tags:
+        listed = [
+            s for s in stale_entries
+            if not _audit_entry_excluded(s, excluded_types, excluded_tags)
+        ]
+        excluded_count = len(stale_entries) - len(listed)
+        stale_entries = listed
     top_stale = stale_entries[: max(0, top_n)]
 
     # Optional model assessment
@@ -1061,6 +1192,13 @@ async def run_kg_audit(
         "total_audited": len(scored),
         "buckets": buckets,
         "top_stale": top_stale,
+        "top_stale_matching_total": len(stale_entries),
+        "top_stale_truncated": len(top_stale) < len(stale_entries),
+        "top_stale_exclusions": {
+            "excluded_count": excluded_count,
+            "applied_types": excluded_types,
+            "applied_tags": excluded_tags,
+        },
         "model_assessment": model_assessment,
         "thresholds": {
             "healthy_days": AUDIT_HEALTHY_DAYS,
