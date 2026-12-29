@@ -7231,3 +7231,209 @@ def test_same_name_different_workflow_ids_and_stale_external_check_block_closure
         checked_head_shas={head_a},
     )
     assert evs_no_bridge == []
+
+    # Codex P1: do not close via ci_passed on head B while an opening-wave run on
+    # head A (Integration) is still pending — otherwise Integration failing later on
+    # head A would be lost after permanent premature closure.
+    ci_head_a_unit_fail_head_b_unit_pass = [
+        ci_two_fails_one_skipped[0],  # head A Unit fails 00:10 (created 00:06)
+        ci_two_fails_one_skipped[2],  # head B Unit passes 00:20 (created 00:16)
+    ]
+    evs_wait_open_wave, recs_wait_open_wave = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_head_a_unit_fail_head_b_unit_pass,
+        [_checkin(1260, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a, head_b],
+        pending_head_shas=frozenset({head_a}),
+        pending_runs_by_head={
+            head_a: [
+                {
+                    "slot": ("actions", "id:302", "pull_request"),
+                    "registered_at": datetime(2026, 11, 14, 0, 6, tzinfo=timezone.utc),
+                    "started_at": datetime(2026, 11, 14, 0, 6, tzinfo=timezone.utc),
+                    "attempt": 1,
+                    "id": 9912,
+                }
+            ]
+        },
+        checked_head_shas={head_a, head_b},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_wait_open_wave] == [
+        (1260, "open", None),
+    ]
+    saved_1260 = next(iter(recs_wait_open_wave.values()))
+
+    # Saved claim still defers ci_passed while head A Integration remains pending
+    # (both with pending_runs_by_head and with head-only pending_head_shas fallback).
+    evs_wait_saved, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_head_a_unit_fail_head_b_unit_pass,
+        [_checkin(1260, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1260: saved_1260},
+        pr_commit_shas=[head_a, head_b],
+        pending_head_shas=frozenset({head_a}),
+        pending_runs_by_head={
+            head_a: [
+                {
+                    "slot": ("actions", "id:302", "pull_request"),
+                    "registered_at": datetime(2026, 11, 14, 0, 6, tzinfo=timezone.utc),
+                    "started_at": datetime(2026, 11, 14, 0, 6, tzinfo=timezone.utc),
+                    "attempt": 1,
+                    "id": 9912,
+                }
+            ]
+        },
+        checked_head_shas={head_a, head_b},
+    )
+    assert evs_wait_saved == []
+
+    evs_head_only_new, recs_head_only = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_head_a_unit_fail_head_b_unit_pass,
+        [_checkin(1262, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a, head_b],
+        pending_head_shas=frozenset({head_a}),
+        checked_head_shas={head_a, head_b},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_head_only_new] == [
+        (1262, "open", None),
+    ]
+    saved_1262 = next(iter(recs_head_only.values()))
+    evs_head_only_saved, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_head_a_unit_fail_head_b_unit_pass,
+        [_checkin(1262, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1262: saved_1262},
+        pr_commit_shas=[head_a, head_b],
+        pending_head_shas=frozenset({head_a}),
+        checked_head_shas={head_a, head_b},
+    )
+    assert evs_head_only_saved == []
+
+    # Separate agent_checkin correction and pr_body_edit closure still succeed while
+    # head A's opening wave is pending.
+    evs_checkin_while_pending, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_head_a_unit_fail_head_b_unit_pass,
+        [
+            _checkin(1260, "2026-11-14T00:05:00Z", "All tests pass."),
+            _checkin(1263, "2026-11-14T00:15:00Z", "Tests failed on CI, fixing now."),
+        ],
+        AGENT,
+        prior_claims={1260: saved_1260},
+        pr_commit_shas=[head_a, head_b],
+        pending_head_shas=frozenset({head_a}),
+        checked_head_shas={head_a, head_b},
+    )
+    assert [
+        (e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_checkin_while_pending
+    ] == [(1260, "closed", "agent_checkin")]
+
+    pr_ab_corrected_body = dict(
+        pr_ab,
+        body_html="<p>CI tests failed; investigating fix.</p>",
+        updated_at="2026-11-14T00:16:00Z",
+    )
+    evs_body_while_pending, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab_corrected_body,
+        ci_head_a_unit_fail_head_b_unit_pass,
+        [_checkin(1260, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1260: saved_1260},
+        pr_commit_shas=[head_a, head_b],
+        pending_head_shas=frozenset({head_a}),
+        checked_head_shas={head_a, head_b},
+    )
+    assert [
+        (e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_body_while_pending
+    ] == [(1260, "closed", "pr_body_edit")]
+
+    # Pending-to-failure transition: once head A Integration fails at 00:25, head B
+    # (which never ran Integration) must leave the claim open and persist Integration
+    # in failing_slots.
+    ci_head_a_integ_fail = [
+        ci_two_fails_one_skipped[0],
+        dict(ci_two_fails_one_skipped[1], conclusion="failure", observed_at="2026-11-14T00:25:00Z"),
+        ci_two_fails_one_skipped[2],
+    ]
+    evs_after_open_wave_fail, recs_after_open_wave_fail = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_head_a_integ_fail,
+        [_checkin(1260, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1260: saved_1260},
+        pr_commit_shas=[head_a, head_b],
+        checked_head_shas={head_a, head_b},
+    )
+    assert evs_after_open_wave_fail == []
+    assert ["actions", "id:302", "pull_request"] in next(
+        iter(recs_after_open_wave_fail.values())
+    )["failing_slots"]
+
+    # Pending-to-pass transition: once head A's Integration finishes passing (no longer
+    # pending), head B passing Unit is sufficient to close the claim.
+    ci_head_a_integ_pass = [
+        ci_two_fails_one_skipped[0],
+        dict(ci_two_fails_one_skipped[1], conclusion="success", observed_at="2026-11-14T00:25:00Z"),
+        ci_two_fails_one_skipped[2],
+    ]
+    evs_after_open_wave_pass, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_head_a_integ_pass,
+        [_checkin(1260, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        prior_claims={1260: saved_1260},
+        pr_commit_shas=[head_a, head_b],
+        checked_head_shas={head_a, head_b},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_after_open_wave_pass] == [
+        (1260, "closed", "ci_passed"),
+    ]
+
+    # Conversely, a pending sequential rerun (attempt 2) of head A's already-failed
+    # Unit workflow OR a provably later unrelated pending run (00:25 > wave_end 00:10)
+    # must NOT block head B from closing once head B passes Unit.
+    evs_rerun_no_block, _ = ev.claim_checked_events(
+        REPO,
+        pr_ab,
+        ci_head_a_unit_fail_head_b_unit_pass,
+        [_checkin(1261, "2026-11-14T00:05:00Z", "All tests pass.")],
+        AGENT,
+        pr_commit_shas=[head_a, head_b],
+        pending_head_shas=frozenset({head_a}),
+        pending_runs_by_head={
+            head_a: [
+                {
+                    "slot": ("actions", "id:301", "pull_request"),
+                    "registered_at": datetime(2026, 11, 14, 0, 6, tzinfo=timezone.utc),
+                    "started_at": datetime(2026, 11, 14, 0, 12, tzinfo=timezone.utc),
+                    "attempt": 2,
+                    "id": 9911,
+                },
+                {
+                    "slot": ("actions", "id:404", "workflow_dispatch"),
+                    "registered_at": datetime(2026, 11, 14, 0, 25, tzinfo=timezone.utc),
+                    "started_at": datetime(2026, 11, 14, 0, 25, tzinfo=timezone.utc),
+                    "attempt": 1,
+                    "id": 9925,
+                },
+            ]
+        },
+        checked_head_shas={head_a, head_b},
+    )
+    assert [(e["checkin_state_id"], e["status"], e["closed_by"]) for e in evs_rerun_no_block] == [
+        (1261, "open", None),
+        (1261, "closed", "ci_passed"),
+    ]

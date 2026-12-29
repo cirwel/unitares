@@ -1773,12 +1773,11 @@ def claim_checked_events(
             return min(cands) if cands else None
         return parse_iso_utc(ci_item.get("run_started_at") or ci_item.get("started_at"))
 
-    def _opening_wave_failures(
-        paired_head: str | None,
+    def _opening_wave_details(
         eligible_head_ci: Sequence[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], datetime | None]:
         if not eligible_head_ci:
-            return []
+            return [], None
         first_item = eligible_head_ci[0]
         wave_end = first_item["_ts"]
         included = [False] * len(eligible_head_ci)
@@ -1822,6 +1821,13 @@ def claim_checked_events(
             for idx_ci, ci_item in enumerate(eligible_head_ci)
             if included[idx_ci]
         ]
+        return wave, wave_end
+
+    def _opening_wave_failures(
+        paired_head: str | None,
+        eligible_head_ci: Sequence[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        wave, _wave_end = _opening_wave_details(eligible_head_ci)
         initial_by_slot: dict[tuple[str, Any], dict[str, Any]] = {}
         for ci_item in wave:
             slot = _opening_slot(ci_item)
@@ -2124,7 +2130,10 @@ def claim_checked_events(
             required_open_slots.append(open_slot)
         # Refresh failing slots from the opening wave on ``open_head`` so a sibling
         # workflow that was still running on the first poll and failed later is
-        # still required to pass before emitting ``ci_passed``.
+        # still required to pass before emitting ``ci_passed``. Defer ``ci_passed``
+        # while the opening wave on ``open_head`` still has unresolved runs (without
+        # blocking separate ``agent_checkin`` or ``pr_body_edit`` closures).
+        open_wave_unresolved = False
         if isinstance(open_head, str) and open_head:
             claim_checkin_dt = parse_iso_utc(claim.get("checkin_ts"))
             wave_floor = claim_checkin_dt if claim_checkin_dt is not None else open_ts
@@ -2140,17 +2149,75 @@ def claim_checked_events(
                 and wave_floor <= ci["_ts"] <= wave_ceil
                 and (pr_merged_dt is None or ci["_ts"] <= pr_merged_dt)
             ]
+            open_wave_items, open_wave_end = _opening_wave_details(open_head_verdicts)
             for f_ci in _opening_wave_failures(open_head, open_head_verdicts):
                 f_slot = _closure_slot(f_ci, run_events_by_id, run_workflow_ids_by_id)
                 if f_slot not in required_open_slots:
                     required_open_slots.append(f_slot)
+            if (
+                open_head in pending_set
+                and (pending_runs_by_head is None or open_head not in pending_runs_by_head)
+            ):
+                open_wave_unresolved = True
+            else:
+                open_pending_runs = list((pending_runs_by_head or {}).get(open_head, ()))
+                if open_pending_runs:
+                    eff_wave_end = open_wave_end if open_wave_end is not None else open_ts
+                    wave_closure_min_end: dict[tuple[str, str, str], datetime] = {}
+                    for w_ci in open_wave_items:
+                        w_slot = _closure_slot(w_ci, run_events_by_id, run_workflow_ids_by_id)
+                        if (
+                            w_slot not in wave_closure_min_end
+                            or w_ci["_ts"] < wave_closure_min_end[w_slot]
+                        ):
+                            wave_closure_min_end[w_slot] = w_ci["_ts"]
+                    for req_slot in required_open_slots:
+                        if req_slot not in wave_closure_min_end:
+                            wave_closure_min_end[req_slot] = open_ts
+                    for p_run in open_pending_runs:
+                        p_slot = p_run.get("slot")
+                        p_att = int(p_run.get("attempt") or 1)
+                        p_reg = p_run.get("registered_at")
+                        p_started = p_run.get("started_at")
+                        if p_att == 1:
+                            p_cands = [
+                                t for t in (p_reg, p_started) if isinstance(t, datetime)
+                            ]
+                            p_start = min(p_cands) if p_cands else None
+                        else:
+                            p_start = (
+                                p_started
+                                if isinstance(p_started, datetime)
+                                else (p_reg if isinstance(p_reg, datetime) else None)
+                            )
+                        if p_start is not None and p_start > wave_ceil:
+                            continue
+                        if (
+                            pr_merged_dt is not None
+                            and p_start is not None
+                            and p_start > pr_merged_dt
+                        ):
+                            continue
+                        prev_end = (
+                            wave_closure_min_end.get(p_slot)
+                            if isinstance(p_slot, tuple)
+                            else None
+                        )
+                        if prev_end is not None and (
+                            p_att > 1 or (p_start is not None and p_start >= prev_end)
+                        ):
+                            continue
+                        if p_start is None or p_start <= eff_wave_end:
+                            open_wave_unresolved = True
+                            break
         if required_open_slots:
             stored_record["failing_slots"] = [list(s) for s in required_open_slots]
         candidate_heads: list[str] = []
-        for ci in verdict_ci:
-            c_sha = ci.get("head_sha")
-            if isinstance(c_sha, str) and c_sha and c_sha not in candidate_heads:
-                candidate_heads.append(c_sha)
+        if not open_wave_unresolved:
+            for ci in verdict_ci:
+                c_sha = ci.get("head_sha")
+                if isinstance(c_sha, str) and c_sha and c_sha not in candidate_heads:
+                    candidate_heads.append(c_sha)
         for cand_head in candidate_heads:
             if not _head_can_close(open_head, cand_head, open_head_seen=open_head_seen):
                 continue
