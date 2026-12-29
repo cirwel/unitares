@@ -141,7 +141,7 @@ identity and continuity inputs are visible before any session resolution or alia
 
 <!-- mirrors: src/mcp_handlers/middleware/__init__.py::PRE_DISPATCH_STEPS,POST_VALIDATION_STEPS,POST_EXECUTION_STEPS -->
 ```
-unwrap_kwargs → strip_untrusted_dispatch_metadata → resolve_identity → verify_trajectory → resolve_alias → inject_identity → validate_params
+unwrap_kwargs → strip_untrusted_dispatch_metadata → resolve_identity → enforce_caller_proven_identity → verify_trajectory → resolve_alias → inject_identity → validate_params
     ↓ (handler lookup)
 check_rate_limit → track_patterns → handler()
     ↓ (result)
