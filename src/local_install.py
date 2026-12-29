@@ -915,8 +915,9 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
     if tool.program == "opencode":
         # OpenCode v2.6+: `opencode debug config --standalone` emits JSON config
         # source documents without starting MCP servers or requiring a running
-        # background service. Deep-merge semantics: preserve an earlier
-        # document's `enabled: false` if a later document omits `enabled`.
+        # background service. V2 `mcp.servers.<name>` replaces the server object
+        # per document (with optional `disabled: true`), while v1 `mcp.<name>`
+        # deep-merges `enabled: false`.
         try:
             parsed = json.loads(output)
         except ValueError:
@@ -925,12 +926,6 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
         if docs is None:
             return None
         by_name: dict[str, bool] = {}
-
-        def _record(name: str, cfg: dict[str, Any]) -> None:
-            if "disabled" in cfg or "enabled" in cfg:
-                by_name[name] = (cfg.get("disabled") is not True) and (cfg.get("enabled") is not False)
-            else:
-                by_name.setdefault(name, True)
 
         for doc in docs:
             if not isinstance(doc, dict):
@@ -943,12 +938,19 @@ def _servers(tool: _Tool, output: str) -> list[tuple[str, bool, bool]] | None:
             if isinstance(servers, dict):
                 for name, cfg in servers.items():
                     if isinstance(cfg, dict):
-                        _record(str(name), cfg)
+                        by_name[str(name)] = (
+                            cfg.get("disabled") is not True and cfg.get("enabled") is not False
+                        )
             # v1 fallback shape: `mcp.<name>` directly under `mcp`. Require a
             # server-shaped key so non-server metadata dicts are ignored.
             for name, cfg in mcp.items():
                 if name != "servers" and isinstance(cfg, dict) and any(k in cfg for k in ("type", "command", "url")):
-                    _record(str(name), cfg)
+                    if "disabled" in cfg or "enabled" in cfg:
+                        by_name[str(name)] = (
+                            cfg.get("disabled") is not True and cfg.get("enabled") is not False
+                        )
+                    else:
+                        by_name.setdefault(str(name), True)
         return [(name, on, False) for name, on in by_name.items()]
     if tool.program == "claude":
         # Claude Code: one "name: command - status" line per server.
