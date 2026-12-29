@@ -619,7 +619,15 @@ async def _substrate_http_reject(agent_uuid: str, source: str):
 
 
 async def _keyed_redis_binding(session_key: str) -> tuple[Optional[str], Optional[str]]:
-    """(agent_uuid, bind_ip_ua) of the Redis binding for a keyed id, or Nones."""
+    """(agent_uuid, bind_ip_ua) of the verified session binding for a keyed id, or Nones.
+
+    Gated on optional Redis being enabled. Calls ``SessionCache.get()``, which
+    reads PostgreSQL ``core.session_bindings`` first when
+    ``UNITARES_SESSION_MIRROR_APPLY=1`` (failing closed on PostgreSQL outage so
+    this path degrades only when identity-table lookup failed while
+    session-binding lookup succeeded) and degrades to Redis only under
+    ``UNITARES_SESSION_MIRROR_APPLY=0`` rollback with optional Redis enabled.
+    """
     if not _redis_enabled():
         return None, None
     try:
@@ -1592,9 +1600,12 @@ async def resolve_session_identity(
             try:
                 _keyed_uuid, _keyed_refusal = await _resolve_keyed(session_key)
             except Exception as e:
-                # Identity store unavailable. Only when optional Redis is
-                # enabled may we degrade to the verified Redis binding; never
-                # consult Redis when disabled.
+                # Identity-table lookup failed. When optional Redis is enabled,
+                # SessionCache.get() reads PostgreSQL core.session_bindings
+                # first under UNITARES_SESSION_MIRROR_APPLY=1 (failing closed on
+                # PostgreSQL outage, degrading only if identity-table lookup
+                # failed while session-binding lookup succeeded) and degrades
+                # to Redis only under UNITARES_SESSION_MIRROR_APPLY=0 rollback.
                 from .stable_session import verifies_for as _csid_verifies
 
                 _bound_uuid, _bound_fp = (
@@ -1605,7 +1616,7 @@ async def resolve_session_identity(
                 if _bound_uuid and _csid_verifies(session_key, _bound_uuid):
                     logger.warning(
                         "[STABLE_SESSION] identity lookup failed (%s); resuming %s... "
-                        "from its verified Redis binding",
+                        "from its verified session binding",
                         type(e).__name__,
                         _bound_uuid[:8],
                     )
@@ -2950,6 +2961,27 @@ async def resolve_session_identity(
                 except Exception:
                     if isinstance(session_key, str) and session_key.startswith("oauth:"):
                         _pg_mint_conflict = True
+                if not _pg_mint_conflict and _pg_session_primary_enabled():
+                    _get_binding_fn = getattr(db, "get_session_binding", None)
+                    if callable(_get_binding_fn):
+                        try:
+                            _binding_res = _get_binding_fn(session_key)
+                            _existing_pg_binding = (
+                                await asyncio.wait_for(_binding_res, timeout=_PG_READ_TIMEOUT)
+                                if inspect.isawaitable(_binding_res)
+                                else _binding_res
+                            )
+                            if isinstance(_existing_pg_binding, dict):
+                                _existing_binding_owner = _existing_pg_binding.get("agent_uuid")
+                                if (
+                                    _existing_binding_owner
+                                    and str(_existing_binding_owner) != agent_uuid
+                                ):
+                                    _pg_mint_conflict = True
+                        except Exception:
+                            # Fail closed on core.session_bindings lookup error/timeout
+                            # so persisted force_new cannot overwrite an unseen live lazy binding.
+                            _pg_mint_conflict = True
             from ..context import (
                 get_csid_injected_source,
                 get_csid_transport_injected,
@@ -2999,12 +3031,34 @@ async def resolve_session_identity(
             # mint_guard=True: PATH 3 must not silently overwrite an
             # existing live binding for the same session_key (S21-a).
             if _persist_mint_key:
-                await _cache_session(
+                _persist_cache_outcome = await _cache_session(
                     _persist_mint_key, agent_uuid, display_agent_id=agent_id,
                     label=label,
                     spawn_reason=spawn_reason,
                     mint_guard=True,
                 )
+                _own_persist_key = make_client_session_id(agent_uuid)
+                if (
+                    _persist_cache_outcome == "blocked"
+                    and _persist_mint_key != _own_persist_key
+                ):
+                    if identity:
+                        await db.create_session(
+                            session_id=_own_persist_key,
+                            identity_id=identity.identity_id,
+                            expires_at=datetime.now() + timedelta(hours=GovernanceConfig.SESSION_TTL_HOURS),
+                            client_type="mcp",
+                            client_info=attach_oauth_bind_ip_ua(
+                                _own_persist_key,
+                                {"agent_uuid": agent_uuid, "agent_id": agent_id},
+                            ),
+                        )
+                    await _cache_session(
+                        _own_persist_key, agent_uuid, display_agent_id=agent_id,
+                        label=label,
+                        spawn_reason=spawn_reason,
+                        mint_guard=True,
+                    )
 
             logger.info(f"Created new agent: {agent_id} (uuid: {agent_uuid[:8]}...)")
 
