@@ -1,8 +1,9 @@
 cff-version: 1.2.0
 title: "UNITARES: accountability infrastructure for long-running AI agents"
 message: >
-  If you use this software or its underlying ideas, please cite both the
-  software (this entry) and the paper (preferred-citation, below).
+  If you use UNITARES, cite the software entry below. The preferred-citation
+  article is the companion v6 paper on the EISV state-estimation model
+  (Feb–Apr 2026 study), not a specification of the full accountability kernel.
 type: software
 version: "5.2.0"
 date-released: "2026-12-23"
@@ -15,11 +16,13 @@ repository-code: "https://github.com/CIRWEL/unitares"
 url: "https://github.com/CIRWEL/unitares"
 license: Apache-2.0
 keywords:
-  - agent observability
-  - runtime state telemetry
+  - agent accountability
+  - shared agent memory
+  - cross-model review
   - audit trails
   - Model Context Protocol
   - multi-agent systems
+  - runtime state telemetry
 preferred-citation:
   type: article
   title: "UNITARES: Information-Theoretic Governance of Heterogeneous Agent Fleets"

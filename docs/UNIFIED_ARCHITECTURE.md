@@ -423,6 +423,6 @@ The deployment defaults are listed under [Security defaults](#interfaces-and-tra
 
 ## What's in flight
 
-Current priorities are in [`ROADMAP.md`](ROADMAP.md). Shipping RFCs and their status (Built / Active / Parked) are indexed in [`proposals/active/README.md`](proposals/active/README.md); the identity ontology and its RFCs start at [`ontology/README.md`](ontology/README.md). The paper is [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159)); how v7 was positioned is recorded in [`ontology/paper-positioning.md`](ontology/paper-positioning.md).
+Current priorities are in [`ROADMAP.md`](ROADMAP.md). Shipping RFCs and their status (Built / Active / Parked) are indexed in [`proposals/active/README.md`](proposals/active/README.md); the identity ontology and its RFCs start at [`ontology/README.md`](ontology/README.md). The companion EISV dynamics and calibration paper (Feb–Apr 2026 deployment) is [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159)); it describes the EISV state-estimation model rather than the full accountability kernel documented here. How v7 was originally positioned is recorded in [`ontology/paper-positioning.md`](ontology/paper-positioning.md).
 
 If runtime code and this doc disagree, runtime wins. Disputes resolve against [`dev/CANONICAL_SOURCES.md`](dev/CANONICAL_SOURCES.md).

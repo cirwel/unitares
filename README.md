@@ -131,14 +131,17 @@ Agents can read the [lifecycle skill](skills/governance-lifecycle/SKILL.md) to l
 | Run a deployment | [Operator manual](docs/manual/README.md) |
 | See it without installing | [Overview](https://cirwel.github.io/unitares/) · [Recorded example](https://cirwel.github.io/unitares/demo.html) · [Case study](https://cirwel.github.io/unitares/decision-retrieval.html) |
 | See how check-ins are scored | [EISV](docs/EISV_COMPUTATION.md#role-runtime-and-evidence) · [What it does and does not measure](docs/ontology/eisv-proprioception-contract.md) |
-| Check the evidence | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](docs/REVIEWER_GUIDE.md) · [Paper](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
+| Check the evidence | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](docs/REVIEWER_GUIDE.md) · [Paper (v6, EISV dynamics)](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
 | Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) · [Contributions to other projects](docs/PRODUCT_DEFINITION.md#contributions-to-other-projects) |
 | Everything else | [Documentation index](docs/README.md) |
 
 ## Citation and license
 
 Kenny Wang ([ORCID 0009-0006-7544-2374](https://orcid.org/0009-0006-7544-2374)),
-CIRWEL Systems. See [`CITATION.cff`](CITATION.cff) for the versioned citation.
+CIRWEL Systems. See [`CITATION.cff`](CITATION.cff) to cite the UNITARES
+software. The BibTeX below cites the companion v6 paper covering the EISV
+state-estimation model (Feb–Apr 2026 deployment study, not a specification of
+the full system):
 
 ```bibtex
 @misc{wang2026unitares,
