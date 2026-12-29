@@ -892,6 +892,7 @@ class _ServerEntry(NamedTuple):
     transport: str | None = None
     target: str | None = None
     auth_configured: bool | None = None
+    env: tuple[tuple[str, str], ...] = ()
 
 
 class _Listing(NamedTuple):
@@ -961,12 +962,19 @@ def _opencode_entry(name: str, cfg: dict[str, Any], enabled: bool) -> _ServerEnt
     else:
         transport = None
     auth_configured = _has_bearer_header(cfg.get("headers")) if transport == "http" else None
+    raw_env = cfg.get("environment") if isinstance(cfg.get("environment"), dict) else {}
+    env_items = tuple(
+        (str(k), str(v))
+        for k, v in raw_env.items()
+        if isinstance(k, str) and isinstance(v, (str, int, float))
+    )
     return _ServerEntry(
         name=name,
         enabled=enabled,
         transport=transport,
         target=url or cmd_str,
         auth_configured=auth_configured,
+        env=env_items,
     )
 
 
@@ -1009,6 +1017,12 @@ def _servers(tool: _Tool, output: str) -> list[_ServerEntry] | None:
                     auth_configured = None  # Helper output cannot be inspected statically.
                 else:
                     auth_configured = False
+            raw_env = tr.get("env") if isinstance(tr.get("env"), dict) else {}
+            env_items = tuple(
+                (str(k), str(v))
+                for k, v in raw_env.items()
+                if isinstance(k, str) and isinstance(v, (str, int, float))
+            )
             auth_status = str(entry.get("auth_status") or "").lower()
             result.append(_ServerEntry(
                 name=str(entry.get("name", "")),
@@ -1017,6 +1031,7 @@ def _servers(tool: _Tool, output: str) -> list[_ServerEntry] | None:
                 transport=transport,
                 target=target,
                 auth_configured=auth_configured,
+                env=env_items,
             ))
         return result
     if tool.program == "agy":
@@ -1690,6 +1705,26 @@ def _is_local_stdio_launcher(entry: _ServerEntry) -> bool:
     return False
 
 
+def _extract_stdio_launcher_env(entry: _ServerEntry) -> dict[str, str] | None:
+    """Return effective env vars for a local stdio `unitares`/`uvx unitares` launcher."""
+    if not _is_local_stdio_launcher(entry):
+        return None
+    env = dict(entry.env)
+    import shlex
+    try:
+        tokens = shlex.split(entry.target or "")
+    except ValueError:
+        tokens = (entry.target or "").split()
+    if tokens and Path(tokens[0]).name == "env":
+        idx = 1
+        while idx < len(tokens) and (tokens[idx].startswith("-") or "=" in tokens[idx]):
+            if "=" in tokens[idx] and not tokens[idx].startswith("-"):
+                k, _, v = tokens[idx].partition("=")
+                env[k] = v
+            idx += 1
+    return env
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
         return None
@@ -1750,6 +1785,8 @@ def _inspect_client_report(
     listing: _Listing,
     *,
     user_home: Path,
+    server_home_path: Path,
+    server_mode: str,
     hook_python_ok: bool,
     mcp_bearer_required: bool | None,
     active_port: int | None,
@@ -1857,10 +1894,11 @@ def _inspect_client_report(
         plugin_verified = any(
             e.connected and not e.failed and not e.needs_auth for e in plugin_entries
         )
-        if tool.program in ("claude", "codex") and plugin_verified and any(e.name == "unitares" for e in enabled_ours):
-            actions.append(_REMOVE[tool.program])
-        elif plugin_entries and not plugin_verified:
+        if plugin_entries and not plugin_verified:
             issues.append(f"{tool.name}: keep the working manual entry until the plugin entry is verified reachable")
+        if tool.program in ("claude", "codex"):
+            actions.append(f"{tool.program} mcp get {listing.off}")
+        actions.append("uvx unitares connect")
     elif registration == "disabled":
         issues.append(f"{tool.name}: UNITARES entry {listing.off!r} is disabled")
         hint = _TURN_ON.get(tool.program)
@@ -1887,11 +1925,32 @@ def _inspect_client_report(
         for entry in enabled_ours:
             ep = _extract_url_endpoint(entry.target)
             if ep is None:
-                if not exp_loopback and _is_local_stdio_launcher(entry):
-                    issues.append(
-                        f"{tool.name}: entry {entry.name!r} runs the local stdio launcher ({entry.target}), "
-                        f"which connects only to loopback, not remote UNITARES_SERVER_URL ({exp_host})"
-                    )
+                stdio_env = _extract_stdio_launcher_env(entry)
+                if stdio_env is not None:
+                    if not exp_loopback:
+                        issues.append(
+                            f"{tool.name}: entry {entry.name!r} runs the local stdio launcher ({entry.target}), "
+                            f"which connects only to loopback, not remote UNITARES_SERVER_URL ({exp_host})"
+                        )
+                    else:
+                        port_raw = stdio_env.get("UNITARES_LOCAL_PORT", "").strip()
+                        if port_raw:
+                            if not port_raw.isdigit() or not 0 < int(port_raw) < 65536:
+                                issues.append(
+                                    f"{tool.name}: entry {entry.name!r} has invalid UNITARES_LOCAL_PORT={port_raw!r}"
+                                )
+                            elif int(port_raw) != exp_port:
+                                issues.append(
+                                    f"{tool.name}: entry {entry.name!r} sets UNITARES_LOCAL_PORT={port_raw}, "
+                                    f"but diagnosed UNITARES is on port {exp_port}"
+                                )
+                        home_raw = stdio_env.get("UNITARES_LOCAL_HOME", "").strip()
+                        if home_raw and server_mode == "local":
+                            if Path(home_raw).expanduser().resolve() != server_home_path.resolve():
+                                issues.append(
+                                    f"{tool.name}: entry {entry.name!r} sets UNITARES_LOCAL_HOME={home_raw}, "
+                                    f"which differs from diagnosed server home {server_home_path}"
+                                )
                 continue
             c_scheme, c_host, c_port = ep
             c_loopback = _is_loopback_host(c_host)
@@ -2161,6 +2220,8 @@ def doctor(
                 path,
                 listing,
                 user_home=resolved_user_home,
+                server_home_path=home,
+                server_mode=mode,
                 hook_python_ok=hook_python_ok,
                 mcp_bearer_required=mcp_bearer_required,
                 active_port=port if running else None,

@@ -1903,6 +1903,35 @@ def test_doctor_reports_five_layers_profile_consistency_and_stays_read_only(
     ]))
     assert url_after is not None and url_after[0].auth_configured is True and url_after[0].target == "https://b.example/mcp/"
 
+    # Local stdio entry targeting a DIFFERENT local port (`env UNITARES_LOCAL_PORT=18767 uvx unitares`
+    # or Codex transport.env) MUST be flagged against a diagnosed local server on another port,
+    # and doctor MUST NEVER recommend raw `claude mcp remove` for a duplicate pointing at another store.
+    stdio_mismatch_dir = tmp_path / "stdio_mismatch"
+    stdio_mismatch_dir.mkdir()
+    _fake_tools(stdio_mismatch_dir, monkeypatch, {
+        "claude": (
+            f"plugin:unitares-governance:unitares: http://localhost:{port}/mcp/ (HTTP) - ✔ Connected\n"
+            "unitares: https://separate-store.example/mcp/ (HTTP) - ✔ Connected\n"
+        ),
+        "codex": json.dumps([{
+            "name": "unitares",
+            "enabled": True,
+            "transport": {
+                "type": "stdio",
+                "command": "env",
+                "args": ["UNITARES_LOCAL_PORT=18767", "uvx", "unitares"],
+            },
+            "auth_status": "unsupported",
+        }]),
+    })
+    monkeypatch.delenv("UNITARES_SERVER_URL", raising=False)
+    monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
+    mismatch_report = local_install.doctor(missing_home, user_home=user_home, run_probe=False)
+    assert mismatch_report["ok"] is False
+    assert not any("mcp remove" in a for a in mismatch_report["next_actions"])
+    by_m = {c["host"]: c for c in mismatch_report["clients"]}
+    assert any("UNITARES_LOCAL_PORT=18767" in i for i in by_m["codex"]["issues"])
+
     # CLI wiring: `doctor --json --no-probe` prints valid JSON; `--json` on `status` fails cleanly.
     monkeypatch.setattr(local_install, "DEFAULT_PORT", port)
     monkeypatch.setattr(local_install, "_inspect_lease_plane", lambda: {"configured": False, "url": None, "status": "not_configured"})
