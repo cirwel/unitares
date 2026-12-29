@@ -13,25 +13,15 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from src.logging_utils import get_logger
 from src.http_routes import access
+from src.http_routes.dashboard_paths import (
+    AUTHENTICATED_ONLY_FILES as _AUTHENTICATED_ONLY_FILES,
+    AUTH_HANDLER_PAGES as _AUTH_HANDLER_PAGES,
+    classify_redesign_file,
+    same_file_as_any as _same_file_as_any,
+)
 
 
 logger = get_logger(__name__)
-
-# Files under dashboard/redesign/ that carry governance data rather than
-# presentation, and are therefore served only to an authenticated caller.
-#
-# The test is the DATA CLASS, not the file extension. snapshot.js was gated
-# first because a .js file under a public shell is what a "static assets are
-# public" reading waves through; it was a real capture of the operator's fleet.
-# Since 2026-09-27 it is a synthetic fixture, and it stays gated anyway: the
-# gate costs nothing (app.html's same-origin <script src> carries the session
-# cookie) and it keeps the rule simple if a capture is ever bundled again.
-# preview.html carried the same capture and was deleted then; PLAN.md, the
-# original design plan describing the operator's own fleet, followed. Only
-# app.html's snapshot <script> loads this file, so gating takes no rendering
-# path with it.
-_AUTHENTICATED_ONLY_FILES = {"snapshot.js"}
-_AUTH_HANDLER_PAGES = {"auth/signin.html", "auth/enroll.html", "auth/hub-authorize.html"}
 
 # Baseline browser security headers for all dashboard routes (HTML shells,
 # static assets, and operator extensions). Inline styles/scripts remain allowed
@@ -69,17 +59,6 @@ def _with_dashboard_security_headers(response: Response) -> Response:
     for header, value in _DASHBOARD_SECURITY_HEADERS.items():
         response.headers.setdefault(header, value)
     return response
-
-
-def _same_file_as_any(target: Path, base: Path, names) -> bool:
-    """Whether ``target`` is one of the named files under ``base``, by inode."""
-    for name in names:
-        try:
-            if os.path.samefile(target, base / name):
-                return True
-        except OSError:
-            continue
-    return False
 
 
 # Dashboard endpoint
@@ -170,31 +149,23 @@ async def http_dashboard_static(request):
 async def http_dashboard_redesign(request):
     """Serve the buildless dashboard redesign reference at /dashboard/redesign/."""
     rel = request.path_params.get("file", "") or "app.html"
-    if ".." in rel or rel.startswith("/"):
-        return _dashboard_json_error({"error": "Invalid file path"}, status_code=400)
-    if not rel.endswith((".html", ".css", ".js", ".md")):
-        return _dashboard_json_error({"error": "File type not allowed", "requested": rel}, status_code=403)
-
     base = (Path(__file__).resolve().parents[2] / "dashboard" / "redesign").resolve()
-    target = (base / rel).resolve()
-    if not str(target).startswith(str(base) + os.sep) or not target.is_file():
-        return _dashboard_json_error({"error": "File not found", "requested": rel}, status_code=404)
-    # The two rules below compare the resolved FILE, not the requested name:
-    # `auth//x.html`, `./x.html` and, on a case-insensitive filesystem,
+    # The classifier compares resolved inodes (os.path.samefile), not requested
+    # strings: `auth//x.html`, `./x.html` and, on a case-insensitive filesystem,
     # `X.html` all name the same file under a different string.
-    #
-    # Auth HTML is served only through the gated /auth handlers. Shared CSS/JS
-    # remains available here so those standalone pages stay buildless. The hub
-    # approval page in particular must never be served without the handler's
-    # anti-framing headers, or another page could frame its Allow button.
-    if _same_file_as_any(target, base, _AUTH_HANDLER_PAGES):
+    kind, target = classify_redesign_file(rel, base)
+    if kind == "invalid":
+        return _dashboard_json_error({"error": "Invalid file path"}, status_code=400)
+    if kind == "forbidden_type":
+        return _dashboard_json_error({"error": "File type not allowed", "requested": rel}, status_code=403)
+    if kind in ("not_found", "auth_handler") or target is None:
         return _dashboard_json_error({"error": "File not found", "requested": rel}, status_code=404)
     # Not every file under the shell is shell. snapshot.js once bundled a
     # capture of real governance state (it is a synthetic fixture now), the
     # same data class the /v1/eisv/* routes are gated for. app.html loads it
     # with a same-origin <script src>, which carries the session cookie, so a
     # signed-in operator and a loopback caller still get it; nobody else does.
-    if _same_file_as_any(target, base, _AUTHENTICATED_ONLY_FILES):
+    if kind == "authenticated_only":
         http_api_token = os.getenv("UNITARES_HTTP_API_TOKEN")
         if not access._check_http_auth(request, http_api_token=http_api_token):
             return _with_dashboard_security_headers(access._http_unauthorized())
