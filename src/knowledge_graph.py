@@ -237,21 +237,31 @@ def split_primary_and_resolution_notes(details: Optional[str]) -> tuple[str, str
     return raw[: match.start()], raw[match.start() :]
 
 
-def primary_claim_details(details: Optional[str]) -> str:
-    """Return discovery details stripped of server-formatted ``Resolution notes (<iso>)`` blocks."""
-    primary, _tail = split_primary_and_resolution_notes(details)
+def primary_claim_details(
+    details: Optional[str],
+    provenance: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Return discovery details stripped only of server-appended ``Resolution notes (<iso>)`` blocks."""
+    raw = str(details or "")
+    if isinstance(provenance, dict) and "server_notes_tail" in provenance:
+        tail = provenance.get("server_notes_tail")
+        if isinstance(tail, str) and tail and raw.endswith(tail):
+            return raw[: len(raw) - len(tail)]
+        return raw
+    primary, _tail = split_primary_and_resolution_notes(raw)
     return primary
 
 
 def compute_claim_content_sha256(
     summary: Optional[str],
     details: Optional[str],
+    provenance: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Deterministic SHA-256 over primary claim content (excluding appended resolution notes)."""
+    """Deterministic SHA-256 over primary claim content (excluding server-appended resolution notes)."""
     canonical = json.dumps(
         {
             "summary": str(summary or "").strip(),
-            "details": primary_claim_details(details).strip(),
+            "details": primary_claim_details(details, provenance).strip(),
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -264,16 +274,17 @@ def is_verification_stale(
     details: Optional[str],
     closure_class: Optional[str],
     closure_evidence: Optional[Dict[str, Any]],
+    provenance: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Whether a ``fix_verified`` discovery's claim text changed after verification."""
     if closure_class != "fix_verified" or not isinstance(closure_evidence, dict):
         return False
-    if closure_evidence.get("verified_claim_mutated") is True:
-        return True
     verified_hash = closure_evidence.get("verified_claim_sha256")
     if not isinstance(verified_hash, str) or not verified_hash.strip():
         return False
-    return verified_hash.strip() != compute_claim_content_sha256(summary, details)
+    return verified_hash.strip() != compute_claim_content_sha256(
+        summary, details, provenance
+    )
 
 
 @dataclass
@@ -382,6 +393,7 @@ class DiscoveryNode:
                 self.details,
                 self.closure_class,
                 self.closure_evidence,
+                self.provenance,
             ):
                 result["verification_stale"] = True
                 result["verification_state"] = "claim_modified_after_verification"

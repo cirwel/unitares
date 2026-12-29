@@ -313,7 +313,7 @@ def tested_merge_head_sha(
     if not isinstance(effective_merged_at, str) or not effective_merged_at:
         return None
 
-    latest_ci_by_check: dict[tuple[str, str], tuple[tuple[str, int], str]] = {}
+    latest_ci_by_check: dict[tuple[str, str, str, str], tuple[tuple[str, int, int], str]] = {}
     for idx, ev in enumerate(ci_result_events):
         if ev.get("head_sha") != target_sha:
             continue
@@ -324,6 +324,20 @@ def tested_merge_head_sha(
         if not conclusion:
             continue
         source = str(ev.get("source") or "ci")
+        raw_app = ev.get("app")
+        if source == "check":
+            app_id = (
+                str(raw_app)
+                if raw_app
+                else f"unattributed-check-{ev.get('check_run_id') if ev.get('check_run_id') is not None else idx}"
+            )
+        else:
+            app_id = str(raw_app or "")
+        run_scope = (
+            str(ev["run_id"])
+            if source == "actions" and ev.get("run_id") is not None
+            else ""
+        )
         check_name = str(
             ev.get("workflow")
             or ev.get("check_run_id")
@@ -331,8 +345,9 @@ def tested_merge_head_sha(
             or f"unnamed-{idx}"
         )
         attempt = int(ev.get("attempt") or 0)
-        order_key = (obs, attempt)
-        key = (source, check_name)
+        check_seq = int(ev.get("check_run_id") or 0)
+        order_key = (obs, attempt, check_seq)
+        key = (source, app_id, run_scope, check_name)
         prev = latest_ci_by_check.get(key)
         if prev is None or order_key >= prev[0]:
             latest_ci_by_check[key] = (order_key, conclusion)

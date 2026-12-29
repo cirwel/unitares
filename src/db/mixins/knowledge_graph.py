@@ -1606,21 +1606,21 @@ class KnowledgeGraphMixin:
             if parent_id not in parent_hashes:
                 p_sum = row.get("parent_summary")
                 p_det = row.get("parent_details")
+                p_prov = row.get("parent_provenance")
+                if isinstance(p_prov, str):
+                    try:
+                        p_prov = json.loads(p_prov)
+                    except Exception:
+                        p_prov = None
                 parent_hashes[parent_id] = (
-                    compute_claim_content_sha256(p_sum, p_det)
+                    compute_claim_content_sha256(
+                        p_sum,
+                        p_det,
+                        p_prov if isinstance(p_prov, dict) else None,
+                    )
                     if (p_sum is not None or p_det is not None)
                     else None
                 )
-            p_prov = row.get("parent_provenance")
-            if isinstance(p_prov, str):
-                try:
-                    p_prov = json.loads(p_prov)
-                except Exception:
-                    p_prov = None
-            parent_tail_mutated = (
-                isinstance(p_prov, dict)
-                and p_prov.get("claim_notes_tail_mutated") is True
-            )
 
             prov = row.get("provenance")
             if isinstance(prov, str):
@@ -1674,9 +1674,7 @@ class KnowledgeGraphMixin:
                     bucket["active_scores"][corr_id] = score
 
             current_sha = parent_hashes.get(parent_id)
-            if contributed_active and parent_tail_mutated:
-                bucket["target_modified"] = True
-            elif (
+            if (
                 contributed_active
                 and isinstance(recorded_target_sha, str)
                 and recorded_target_sha
