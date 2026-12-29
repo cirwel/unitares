@@ -47,6 +47,30 @@ _REFLECTIVE_CALLS = frozenset(
 _MUTATING_REFLECTIVE_CALLS = frozenset(
     {"eval", "exec", "globals", "locals", "vars", "setattr", "delattr"}
 )
+_CONTAINER_MUTATOR_METHODS = frozenset(
+    {
+        "append",
+        "extend",
+        "insert",
+        "add",
+        "update",
+        "setdefault",
+        "clear",
+        "pop",
+        "popitem",
+        "remove",
+        "discard",
+        "setitem",
+        "delitem",
+        "__setitem__",
+        "__delitem__",
+        "__setattr__",
+        "__delattr__",
+    }
+)
+_TREE_CLS_IDS: frozenset[int] = frozenset()
+_TREE_PARAM_MUTATOR_IDS: frozenset[int] = frozenset()
+_TREE_INST_CLS_MUTATOR_IDS: frozenset[int] = frozenset()
 _SAFE_BUILTIN_DECORATORS = frozenset({"staticmethod", "classmethod", "property"})
 _SAFE_BUILTIN_BASES = frozenset(
     {
@@ -86,9 +110,11 @@ class State:
     trusted_decorators: frozenset[str] = frozenset()
     tainted_containers: frozenset[str] = frozenset()
     defined: frozenset[str] = frozenset()
+    deleted_vars: frozenset[str] = frozenset()
     tainted_attrs: frozenset[str] = frozenset()
     tainted_container_attrs: frozenset[str] = frozenset()
     defined_attrs: frozenset[str] = frozenset()
+    deleted_attrs: frozenset[str] = frozenset()
     var_allocs: frozenset[tuple[str, int]] = frozenset()
     attr_allocs: frozenset[tuple[str, int]] = frozenset()
     linked_allocs: frozenset[tuple[int, int]] = frozenset()
@@ -184,13 +210,13 @@ def _join(states: Iterable[State]) -> State:
         return State()
     if len(items) == 1:
         s = items[0]
-        dfn_single = s.defined - s.imported
+        dfn_single = s.defined - s.imported - s.deleted_vars
         return replace(
             s,
             raw_imports=s.raw_imports - s.tainted_containers - dfn_single,
             trusted_decorators=s.trusted_decorators - s.tainted_containers - dfn_single,
             defined=dfn_single,
-            defined_attrs=s.defined_attrs - s.tainted_attrs,
+            defined_attrs=s.defined_attrs - s.tainted_attrs - s.deleted_attrs,
             class_members=_filter_live_class_members(
                 s.class_members,
                 dfn_single,
@@ -202,15 +228,17 @@ def _join(states: Iterable[State]) -> State:
         )
     imp = frozenset().union(*(s.imported for s in items))
     t_cont = frozenset().union(*(s.tainted_containers for s in items))
-    dfn = frozenset().union(*(s.defined for s in items)) - imp
+    del_v = frozenset().union(*(s.deleted_vars for s in items))
+    dfn = frozenset().union(*(s.defined for s in items)) - imp - del_v
     for s in items:
         if s.wildcard_imported:
             dfn &= s.defined
-    raw_imp = frozenset.intersection(*(s.raw_imports for s in items)) - t_cont - dfn
-    t_decs = frozenset.intersection(*(s.trusted_decorators for s in items)) - t_cont - dfn
+    raw_imp = frozenset.intersection(*(s.raw_imports for s in items)) - t_cont - dfn - del_v
+    t_decs = frozenset.intersection(*(s.trusted_decorators for s in items)) - t_cont - dfn - del_v
     t_attr = frozenset().union(*(s.tainted_attrs for s in items))
     tc_attr = frozenset().union(*(s.tainted_container_attrs for s in items))
-    d_attr = frozenset().union(*(s.defined_attrs for s in items)) - t_attr
+    del_a = frozenset().union(*(s.deleted_attrs for s in items))
+    d_attr = frozenset().union(*(s.defined_attrs for s in items)) - t_attr - del_a
     v_alloc = frozenset().union(*(s.var_allocs for s in items))
     a_alloc = frozenset().union(*(s.attr_allocs for s in items))
     l_alloc = frozenset().union(*(s.linked_allocs for s in items))
@@ -228,9 +256,11 @@ def _join(states: Iterable[State]) -> State:
         trusted_decorators=t_decs,
         tainted_containers=t_cont,
         defined=dfn,
+        deleted_vars=del_v,
         tainted_attrs=t_attr,
         tainted_container_attrs=tc_attr,
         defined_attrs=d_attr,
+        deleted_attrs=del_a,
         var_allocs=v_alloc,
         attr_allocs=a_alloc,
         linked_allocs=l_alloc,
@@ -331,6 +361,7 @@ def _bind_var(
             trusted_decorators=next_trusted_dec,
             tainted_containers=next_containers,
             defined=state.defined - {name},
+            deleted_vars=state.deleted_vars - {name},
             var_allocs=next_v_allocs,
             class_members=cleaned_members,
         )
@@ -342,6 +373,7 @@ def _bind_var(
             trusted_decorators=next_trusted_dec,
             tainted_containers=next_containers,
             defined=state.defined | {name},
+            deleted_vars=state.deleted_vars - {name},
             var_allocs=next_v_allocs,
             class_members=cleaned_members,
         )
@@ -387,6 +419,7 @@ def _bind_attr(
             tainted_attrs=state.tainted_attrs | {attr},
             tainted_container_attrs=next_c_attrs,
             defined_attrs=state.defined_attrs - {attr},
+            deleted_attrs=state.deleted_attrs - {attr},
             attr_allocs=next_a_allocs,
         )
     return replace(
@@ -394,6 +427,7 @@ def _bind_attr(
         tainted_attrs=state.tainted_attrs - {attr},
         tainted_container_attrs=next_c_attrs,
         defined_attrs=state.defined_attrs | {attr},
+        deleted_attrs=state.deleted_attrs - {attr},
         attr_allocs=next_a_allocs,
     )
 
@@ -411,6 +445,7 @@ def _delete_var(state: State, name: str) -> State:
         trusted_decorators=state.trusted_decorators - {name},
         tainted_containers=state.tainted_containers - {name},
         defined=state.defined - {name},
+        deleted_vars=state.deleted_vars | {name},
         var_allocs=frozenset((v, aid) for (v, aid) in state.var_allocs if v != name),
         class_members=_strip_class_owner(state.class_members, name),
     )
@@ -422,6 +457,7 @@ def _delete_attr(state: State, attr: str) -> State:
         tainted_attrs=state.tainted_attrs - {attr},
         tainted_container_attrs=state.tainted_container_attrs - {attr},
         defined_attrs=state.defined_attrs - {attr},
+        deleted_attrs=state.deleted_attrs | {attr},
         attr_allocs=frozenset((a, aid) for (a, aid) in state.attr_allocs if a != attr),
     )
 
@@ -446,7 +482,7 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
     if isinstance(expr, ast.Attribute):
         if receiver is not None and isinstance(expr.value, ast.Name) and expr.value.id == receiver:
             return _attr_alloc_ids(state, expr.attr)
-        return _expr_allocs(expr.value, state, receiver)
+        return _expr_allocs(expr.value, state, receiver) - _TREE_CLS_IDS
     if isinstance(expr, (ast.Subscript, ast.Starred, ast.Await)):
         return _expr_allocs(expr.value, state, receiver)
     if isinstance(expr, ast.NamedExpr):
@@ -466,6 +502,16 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
         ]
         return frozenset({id(expr)}).union(*sub_allocs)
     if isinstance(expr, ast.Call):
+        if (
+            isinstance(expr.func, ast.Name)
+            and expr.func.id == "type"
+            and len(expr.args) == 1
+            and not expr.keywords
+            and receiver is not None
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id == receiver
+        ):
+            return _attr_alloc_ids(state, "__class__")
         if isinstance(expr.func, ast.Name) and expr.func.id in {
             "frozenset",
             "int",
@@ -482,8 +528,13 @@ def _expr_allocs(expr: ast.AST | None, state: State, receiver: str | None = None
             "repr",
         }:
             return frozenset()
-        parts = [expr.func] + list(expr.args) + [kw.value for kw in expr.keywords]
-        return frozenset({id(expr)}).union(*(_expr_allocs(p, state, receiver) for p in parts))
+        fn_part_allocs = _expr_allocs(expr.func, state, receiver) - _TREE_CLS_IDS
+        arg_parts = list(expr.args) + [kw.value for kw in expr.keywords]
+        return (
+            frozenset({id(expr)})
+            | fn_part_allocs
+            | frozenset().union(*(_expr_allocs(p, state, receiver) for p in arg_parts))
+        )
     if isinstance(expr, ast.IfExp):
         return _expr_allocs(expr.body, state, receiver) | _expr_allocs(expr.orelse, state, receiver)
     if isinstance(expr, ast.BoolOp):
@@ -778,20 +829,24 @@ def _restore_comp_locals(inner: State, outer: State, comp_locals: set[str], *, i
     raw_imp = (inner.raw_imports - comp_locals) | (outer.raw_imports & comp_locals)
     t_decs = (inner.trusted_decorators - comp_locals) | (outer.trusted_decorators & comp_locals)
     t_cont = (inner.tainted_containers - comp_locals) | (outer.tainted_containers & comp_locals)
+    del_v = (inner.deleted_vars - comp_locals) | (outer.deleted_vars & comp_locals)
     v_alloc = frozenset((v, aid) for (v, aid) in inner.var_allocs if v not in comp_locals) | frozenset(
         (v, aid) for (v, aid) in outer.var_allocs if v in comp_locals
     )
     dfn_base = outer.defined if is_genexp else inner.defined
-    dfn = ((dfn_base - comp_locals) | (outer.defined & comp_locals)) - imp
+    dfn = ((dfn_base - comp_locals) | (outer.defined & comp_locals)) - imp - del_v
     return _prune_class_members(
         replace(
             inner,
             imported=imp,
-            raw_imports=raw_imp - t_cont - dfn,
-            trusted_decorators=t_decs - t_cont - dfn,
+            raw_imports=raw_imp - t_cont - dfn - del_v,
+            trusted_decorators=t_decs - t_cont - dfn - del_v,
             tainted_containers=t_cont,
             defined=dfn,
-            defined_attrs=(outer.defined_attrs if is_genexp else inner.defined_attrs) - inner.tainted_attrs,
+            deleted_vars=del_v,
+            defined_attrs=(outer.defined_attrs if is_genexp else inner.defined_attrs)
+            - inner.tainted_attrs
+            - inner.deleted_attrs,
             var_allocs=v_alloc,
         )
     )
@@ -1060,6 +1115,43 @@ def _eval_expr(
                     cur = _wipe_module_scope(cur)
             obs.append(cur)
 
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"pop", "popitem", "clear"}:
+            if _is_globals_dict_expr(expr.func.value):
+                if (
+                    expr.func.attr == "pop"
+                    and expr.args
+                    and isinstance(expr.args[0], ast.Constant)
+                    and isinstance(expr.args[0].value, str)
+                ):
+                    cur = _delete_var(cur, expr.args[0].value)
+                else:
+                    cur = _wipe_module_scope(cur)
+                obs.append(cur)
+            else:
+                obj_owner = _object_dict_owner(expr.func.value)
+                if obj_owner is not None:
+                    owner_aids = _expr_allocs(obj_owner, cur, receiver)
+                    if (
+                        expr.func.attr == "pop"
+                        and expr.args
+                        and isinstance(expr.args[0], ast.Constant)
+                        and isinstance(expr.args[0].value, str)
+                    ):
+                        cur = _taint_member_allocs(cur, owner_aids, expr.args[0].value)
+                    else:
+                        cur = _wipe_member_allocs(cur, owner_aids)
+                    obs.append(cur)
+
+        fn_allocs = _expr_allocs(expr.func, cur, receiver)
+        is_param_mutator = bool(fn_allocs & _TREE_PARAM_MUTATOR_IDS) or (
+            isinstance(expr.func, ast.Lambda) and id(expr.func) in _TREE_PARAM_MUTATOR_IDS
+        )
+        is_inst_cls_mutator = bool(fn_allocs & _TREE_INST_CLS_MUTATOR_IDS) or (
+            isinstance(expr.func, ast.Lambda) and id(expr.func) in _TREE_INST_CLS_MUTATOR_IDS
+        )
+        fn_is_tainted = _expr_touches_imported(expr.func, cur, receiver) or _is_tainted_carrier_expr(
+            expr.func, cur, receiver, alias_memo, seq_memo
+        )
         any_arg_tainted = any(
             _expr_touches_imported(a, cur, receiver)
             or _is_tainted_carrier_expr(a, cur, receiver, alias_memo, seq_memo)
@@ -1070,6 +1162,42 @@ def _eval_expr(
             or is_unbound_mutator
             or (isinstance(expr.func, ast.Name) and expr.func.id in cur.imported)
         )
+        if is_inst_cls_mutator and call_args:
+            inst_cls_aids = frozenset().union(
+                *(
+                    _expr_allocs(sub.func, cur, receiver) & _TREE_CLS_IDS
+                    for a in call_args
+                    for sub in ast.walk(a)
+                    if isinstance(sub, ast.Call)
+                )
+            )
+            if inst_cls_aids:
+                cur = _wipe_member_allocs(cur, inst_cls_aids)
+                obs.append(cur)
+        if all_arg_allocs and not is_readonly_literal_method:
+            reachable_arg_allocs = _propagate_tainted_allocs(all_arg_allocs, cur.linked_allocs)
+            arg_cls_allocs = reachable_arg_allocs & _TREE_CLS_IDS
+            if arg_cls_allocs and (
+                is_param_mutator or (any_arg_tainted and can_mutate_args) or fn_is_tainted
+            ):
+                cur = _wipe_member_allocs(cur, arg_cls_allocs)
+                obs.append(cur)
+            if is_param_mutator and (fn_is_tainted or any_arg_tainted):
+                direct_arg_allocs = frozenset().union(
+                    *(
+                        _expr_allocs(a, cur, receiver)
+                        for a in call_args
+                        if not isinstance(a, ast.Subscript)
+                    )
+                )
+                param_mut_containers = direct_arg_allocs - def_node_ids
+                if param_mut_containers:
+                    cur = _taint_allocs(cur, param_mut_containers)
+                    cur = replace(
+                        cur,
+                        mutated_tainted_allocs=cur.mutated_tainted_allocs | param_mut_containers,
+                    )
+                    obs.append(cur)
         if any_arg_tainted and can_mutate_args and not is_readonly_literal_method:
             fn_default_allocs = _expr_allocs(expr.func, cur, receiver) - def_node_ids
             cur = _taint_allocs(cur, fn_default_allocs | mut_arg_allocs)
@@ -1541,6 +1669,8 @@ class _ScopeCtx:
     in_class: bool
     receiver: str | None
     global_taints: set[str]
+    in_function: bool = False
+    enclosing_cls_id: int | None = None
     late_module_imports: frozenset[str] = frozenset()
     late_module_containers: frozenset[str] = frozenset()
     pinned_containers: frozenset[str] = frozenset()
@@ -1549,6 +1679,49 @@ class _ScopeCtx:
     def_node_ids: frozenset[int] = frozenset()
     literal_container_ids: frozenset[int] = frozenset()
     late_module_wildcard: bool = False
+
+
+def _callable_mutates_params(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.Attribute, ast.Subscript)) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+            return True
+        if isinstance(sub, ast.AugAssign) and isinstance(sub.target, (ast.Attribute, ast.Subscript)):
+            return True
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Name) and sub.func.id in {"setattr", "delattr", "exec", "eval"}:
+                return True
+            if isinstance(sub.func, ast.Attribute) and sub.func.attr in _CONTAINER_MUTATOR_METHODS:
+                return True
+    return False
+
+
+def _callable_mutates_instance_cls(node: ast.AST) -> bool:
+    if not _callable_mutates_params(node):
+        return False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute) and sub.attr == "__class__":
+            return True
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "type":
+            return True
+    return False
+
+
+def _body_has_delete_effect(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Delete):
+            return True
+        if isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Name) and sub.func.id == "delattr":
+                return True
+            if isinstance(sub.func, ast.Attribute) and sub.func.attr in {
+                "pop",
+                "popitem",
+                "clear",
+                "__delattr__",
+                "__delitem__",
+            }:
+                return True
+    return False
 
 
 def _body_touches_taint(node: ast.AST, state: State, ctx: _ScopeCtx) -> bool:
@@ -1725,10 +1898,11 @@ def _scan_function_global_taints(
         literal_container_ids=literal_container_ids,
         late_module_wildcard=late_module_wildcard,
     )
-    if not global_names and not _body_touches_taint(fn, outer_state, probe_ctx):
+    touches = _body_touches_taint(fn, outer_state, probe_ctx)
+    if not global_names and not touches and not _body_has_delete_effect(fn):
         return set(), set(), set(), set(), set(), set(), set()
 
-    pinned_nl = nonlocal_names if _body_touches_taint(fn, outer_state, probe_ctx) else frozenset()
+    pinned_nl = nonlocal_names if touches else frozenset()
     outer_var_allocs = frozenset((v, aid) for (v, aid) in outer_state.var_allocs if v not in local_assigned)
     fn_entry = State(
         imported=(outer_state.imported | late_module_imports | pinned_nl),
@@ -1752,6 +1926,7 @@ def _scan_function_global_taints(
         in_class=False,
         receiver=None,
         global_taints=nested_taints,
+        in_function=True,
         late_module_imports=late_module_imports,
         late_module_containers=late_module_containers,
         pinned_nonlocals=pinned_nl,
@@ -1771,7 +1946,7 @@ def _scan_function_global_taints(
     mutated_allocs_out: set[int] = set()
     baseline_containers = fn_entry.tainted_containers
     for s in all_states:
-        tainted_globals.update(global_names & s.imported)
+        tainted_globals.update(global_names & (s.imported | s.deleted_vars))
         tainted_global_containers.update(global_names & s.tainted_containers)
         tainted_global_containers.update((s.tainted_containers - baseline_containers) - local_assigned)
         tainted_global_allocs.update(s.tainted_allocs)
@@ -1796,11 +1971,15 @@ def _scan_method_self_attrs(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     outer_state: State,
     ctx: _ScopeCtx,
-) -> set[str]:
+) -> tuple[set[str], frozenset[tuple[int, str]], frozenset[int], frozenset[int]]:
+    is_classmethod = any(isinstance(d, ast.Name) and d.id == "classmethod" for d in fn.decorator_list)
+    is_staticmethod = any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in fn.decorator_list)
     all_args = list(fn.args.posonlyargs) + list(fn.args.args)
-    if not all_args:
-        return set()
-    receiver = all_args[0].arg
+    if not all_args and not is_staticmethod:
+        return set(), frozenset(), frozenset(), frozenset()
+    if is_staticmethod and not _body_touches_taint(fn, outer_state, ctx) and not _body_has_delete_effect(fn):
+        return set(), frozenset(), frozenset(), frozenset()
+    receiver = None if (is_classmethod or is_staticmethod or not all_args) else all_args[0].arg
     arg_names = {a.arg for a in all_args}
     if fn.args.vararg is not None:
         arg_names.add(fn.args.vararg.arg)
@@ -1808,28 +1987,70 @@ def _scan_method_self_attrs(
         arg_names.add(fn.args.kwarg.arg)
     arg_names.update(a.arg for a in fn.args.kwonlyargs)
     eff_imp = (outer_state.imported | ctx.late_module_imports) - arg_names
+    extra_v_allocs = (
+        frozenset({(all_args[0].arg, ctx.enclosing_cls_id)})
+        if (is_classmethod and all_args and ctx.enclosing_cls_id is not None)
+        else frozenset()
+    )
+    extra_a_allocs = (
+        frozenset({("__class__", ctx.enclosing_cls_id)})
+        if (receiver is not None and ctx.enclosing_cls_id is not None)
+        else frozenset()
+    )
     method_entry = State(
         imported=eff_imp,
         raw_imports=outer_state.raw_imports - arg_names,
         trusted_decorators=outer_state.trusted_decorators - arg_names,
         tainted_containers=(outer_state.tainted_containers | ctx.late_module_containers) - arg_names,
         defined=((outer_state.defined - eff_imp) | frozenset(arg_names)),
-        var_allocs=frozenset((v, aid) for (v, aid) in outer_state.var_allocs if v not in arg_names),
+        var_allocs=frozenset((v, aid) for (v, aid) in outer_state.var_allocs if v not in arg_names)
+        | extra_v_allocs,
+        attr_allocs=extra_a_allocs,
         linked_allocs=outer_state.linked_allocs,
         tainted_allocs=_propagate_tainted_allocs(
             outer_state.tainted_allocs | ctx.pinned_allocs, outer_state.linked_allocs
         ),
+        mutated_tainted_allocs=outer_state.mutated_tainted_allocs,
         tainted_member_allocs=outer_state.tainted_member_allocs,
         wiped_member_allocs=outer_state.wiped_member_allocs,
         wildcard_imported=outer_state.wildcard_imported or ctx.late_module_wildcard,
     )
-    method_ctx = replace(ctx, in_class=False, receiver=receiver)
+    method_ctx = replace(ctx, in_class=False, in_function=True, receiver=receiver)
     res = _exec_stmts(fn.body, method_entry, method_ctx)
+    all_states = list(res.observed) + list(res.returns) + ([res.normal] if res.normal is not None else [])
+    tm_out = frozenset().union(*(s.tainted_member_allocs for s in all_states)) if all_states else frozenset()
+    wm_out = frozenset().union(*(s.wiped_member_allocs for s in all_states)) if all_states else frozenset()
+    mt_out = frozenset().union(*(s.mutated_tainted_allocs for s in all_states)) if all_states else frozenset()
+    if receiver is None:
+        return set(), tm_out, wm_out, mt_out
     exits = ([res.normal] if res.normal is not None else []) + list(res.returns)
     if not exits:
-        return set()
+        return set(), tm_out, wm_out, mt_out
     joined = _join(exits)
-    return set(joined.defined_attrs)
+    return set(joined.defined_attrs), tm_out, wm_out, mt_out
+
+
+def _collect_direct_class_globals(stmts: list[ast.stmt], out: set[str]) -> None:
+    for s in stmts:
+        if isinstance(s, ast.Global):
+            out.update(s.names)
+        elif isinstance(s, ast.If):
+            _collect_direct_class_globals(s.body, out)
+            _collect_direct_class_globals(s.orelse, out)
+        elif isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
+            _collect_direct_class_globals(s.body, out)
+            _collect_direct_class_globals(s.orelse, out)
+        elif isinstance(s, (ast.With, ast.AsyncWith)):
+            _collect_direct_class_globals(s.body, out)
+        elif isinstance(s, ast.Try) or (hasattr(ast, "TryStar") and isinstance(s, ast.TryStar)):
+            _collect_direct_class_globals(s.body, out)
+            _collect_direct_class_globals(s.orelse, out)
+            for h in s.handlers:
+                _collect_direct_class_globals(h.body, out)
+            _collect_direct_class_globals(s.finalbody, out)
+        elif hasattr(ast, "Match") and isinstance(s, ast.Match):
+            for case in s.cases:
+                _collect_direct_class_globals(case.body, out)
 
 
 def _collect_direct_class_bound_names(stmts: list[ast.stmt], out: set[str]) -> None:
@@ -1945,10 +2166,10 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
                 cur = _bind_var(cur, nl, tainted=True, carrier=True)
         dec_tainted = any(_is_tainted_decorator(dec, cur, receiver, a_memo, s_memo) for dec in stmt.decorator_list)
         fn_tainted = dec_tainted or _is_hollow_delegation_stub(stmt, cur, ctx)
-        method_attrs = (
+        method_attrs, m_tm, m_wm, m_mt = (
             _scan_method_self_attrs(stmt, cur, ctx)
             if (ctx.in_class and receiver is None and not fn_tainted)
-            else set()
+            else (set(), frozenset(), frozenset(), frozenset())
         )
         fn_carrier = fn_tainted or touches
         cur = _bind_var(
@@ -1959,10 +2180,15 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             allocs=frozenset({id(stmt)}) | default_allocs,
         )
         cur = _reapply_pins(cur, ctx)
-        if method_attrs:
-            cur = replace(
-                cur,
-                class_members=cur.class_members | frozenset((stmt.name, attr) for attr in method_attrs),
+        if method_attrs or m_tm or m_wm or m_mt:
+            cur = _prune_class_members(
+                replace(
+                    cur,
+                    mutated_tainted_allocs=cur.mutated_tainted_allocs | m_mt,
+                    tainted_member_allocs=cur.tainted_member_allocs | m_tm,
+                    wiped_member_allocs=cur.wiped_member_allocs | m_wm,
+                    class_members=cur.class_members | frozenset((stmt.name, attr) for attr in method_attrs),
+                )
             )
         obs.append(cur)
         return ExecResult(normal=cur, observed=tuple(obs))
@@ -1992,8 +2218,55 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             wiped_member_allocs=cur.wiped_member_allocs,
             wildcard_imported=cur.wildcard_imported,
         )
-        class_ctx = replace(ctx, in_class=True, receiver=None, pinned_containers=frozenset())
+        class_ctx = replace(
+            ctx,
+            in_class=True,
+            receiver=None,
+            enclosing_cls_id=id(stmt),
+            pinned_containers=frozenset(),
+        )
         class_res = _exec_stmts(stmt.body, class_entry, class_ctx)
+        cls_globals: set[str] = set()
+        _collect_direct_class_globals(stmt.body, cls_globals)
+        for g in cls_globals:
+            if class_res.normal is not None:
+                if (
+                    g in class_res.normal.imported
+                    or g in class_res.normal.tainted_containers
+                    or class_res.normal.wildcard_imported
+                ):
+                    ctx.global_taints.add(g)
+                    if not ctx.in_class and not ctx.in_function:
+                        cur = _bind_var(
+                            cur,
+                            g,
+                            tainted=True,
+                            carrier=True,
+                            allocs=_var_alloc_ids(class_res.normal, g),
+                        )
+                elif g in class_res.normal.deleted_vars:
+                    ctx.global_taints.add(g)
+                    if not ctx.in_class and not ctx.in_function:
+                        cur = _delete_var(cur, g)
+                elif g in class_res.normal.defined and not ctx.in_class and not ctx.in_function:
+                    cur = _bind_var(
+                        cur,
+                        g,
+                        tainted=False,
+                        carrier=False,
+                        allocs=_var_alloc_ids(class_res.normal, g),
+                    )
+            else:
+                if any(
+                    g in s.imported
+                    or g in s.tainted_containers
+                    or g in s.deleted_vars
+                    or s.wildcard_imported
+                    for s in class_res.observed
+                ):
+                    ctx.global_taints.add(g)
+                    if not ctx.in_class and not ctx.in_function:
+                        cur = _bind_var(cur, g, tainted=True, carrier=True)
         dec_tainted = any(_is_tainted_decorator(dec, cur, receiver, a_memo, s_memo) for dec in stmt.decorator_list)
         base_tainted = any(
             not (
@@ -2018,7 +2291,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             frozenset(
                 aid
                 for (v, aid) in class_res.normal.var_allocs
-                if (v, aid) not in class_entry.var_allocs
+                if v not in cls_globals and (v, aid) not in class_entry.var_allocs
             )
             if class_res.normal is not None
             else frozenset()
@@ -2034,6 +2307,7 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
         cur = _reapply_pins(cur, ctx)
         body_bound: set[str] = set()
         _collect_direct_class_bound_names(stmt.body, body_bound)
+        body_bound -= cls_globals
         had_cls_wildcard = any(
             s.wildcard_imported and not class_entry.wildcard_imported for s in class_res.observed
         )
@@ -2594,6 +2868,7 @@ def _exec_stmts(stmts: list[ast.stmt], entry: State, ctx: _ScopeCtx) -> ExecResu
 
 def defined_python_symbols(file_path: Path) -> set[str]:
     """Names operatively defined in module/class scope or self/cls attrs, excluding imports and alias pass-throughs."""
+    global _TREE_CLS_IDS, _TREE_PARAM_MUTATOR_IDS, _TREE_INST_CLS_MUTATOR_IDS
     tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
     def_node_ids = frozenset(
         id(n)
@@ -2601,6 +2876,19 @@ def defined_python_symbols(file_path: Path) -> set[str]:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     )
     cls_node_ids = frozenset(id(n) for n in ast.walk(tree) if isinstance(n, ast.ClassDef))
+    _TREE_CLS_IDS = cls_node_ids
+    _TREE_PARAM_MUTATOR_IDS = frozenset(
+        id(n)
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+        and _callable_mutates_params(n)
+    )
+    _TREE_INST_CLS_MUTATOR_IDS = frozenset(
+        id(n)
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+        and _callable_mutates_instance_cls(n)
+    )
     literal_container_ids = frozenset(
         id(n)
         for n in ast.walk(tree)
@@ -2670,8 +2958,21 @@ def defined_python_symbols(file_path: Path) -> set[str]:
                     )
                     or (
                         isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Attribute)
-                        and sub.func.attr in {"append", "extend", "insert", "add", "update", "setdefault"}
+                        and (
+                            (
+                                isinstance(sub.func, ast.Attribute)
+                                and sub.func.attr in _CONTAINER_MUTATOR_METHODS
+                            )
+                            or any(
+                                isinstance(arg_node, (ast.Name, ast.List, ast.Tuple, ast.Set, ast.Dict))
+                                and any(
+                                    isinstance(arg_sub, ast.Name) and arg_sub.id in (top_cls_names | top_fn_names)
+                                    for arg_sub in ast.walk(arg_node)
+                                    if not isinstance(arg_sub, ast.Attribute)
+                                )
+                                for arg_node in list(sub.args) + [kw.value for kw in sub.keywords]
+                            )
+                        )
                     )
                     for sub in ast.walk(node)
                 )

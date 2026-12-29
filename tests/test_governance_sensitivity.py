@@ -452,7 +452,69 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "        x = _F\n"
         "    _inner_nl()\n"
         "    global NONLOCAL_GLOBAL\n"
-        "    NONLOCAL_GLOBAL = x\n",
+        "    NONLOCAL_GLOBAL = x\n"
+        "\n"
+        "# 4. Helper parameter mutation on class arguments, classmethod/self.__class__ clobbers,\n"
+        "#    class-body global imports/deletes, and function/conditional global deletions.\n"
+        "class HolderArg:\n"
+        "    FLOOR_ARG_HELPER = 0.65\n"
+        "def _clobber_arg(h) -> None:\n"
+        "    h.FLOOR_ARG_HELPER = _F\n"
+        "_clobber_arg(HolderArg)\n"
+        "\n"
+        "class HolderArgTwo:\n"
+        "    FLOOR_ARG_TWO = 0.65\n"
+        "def _clobber_arg_val(h, val) -> None:\n"
+        "    h.FLOOR_ARG_TWO = val\n"
+        "_clobber_arg_val(HolderArgTwo, _F)\n"
+        "\n"
+        "class HolderArgDel:\n"
+        "    FLOOR_ARG_DEL = 0.65\n"
+        "def _drop_arg_member(h) -> None:\n"
+        "    del h.FLOOR_ARG_DEL\n"
+        "_drop_arg_member(HolderArgDel)\n"
+        "\n"
+        "class HolderClsMethod:\n"
+        "    FLOOR_CLSMETHOD = 0.65\n"
+        "    @classmethod\n"
+        "    def clobber(cls) -> None:\n"
+        "        cls.FLOOR_CLSMETHOD = _F\n"
+        "HolderClsMethod.clobber()\n"
+        "\n"
+        "class HolderDunderCls:\n"
+        "    FLOOR_DUNDER_CLS = 0.65\n"
+        "    def clobber(self) -> None:\n"
+        "        self.__class__.FLOOR_DUNDER_CLS = _F\n"
+        "HolderDunderCls().clobber()\n"
+        "\n"
+        "class HolderInstType:\n"
+        "    FLOOR_INST_TYPE = 0.65\n"
+        "def _clobber_inst_type(inst) -> None:\n"
+        "    type(inst).FLOOR_INST_TYPE = _F\n"
+        "_clobber_inst_type(HolderInstType())\n"
+        "\n"
+        "CLS_GLOBAL_IMP = 0.65\n"
+        "class _GlobalImpShim:\n"
+        "    global CLS_GLOBAL_IMP\n"
+        "    from src.owner import FLOOR as CLS_GLOBAL_IMP\n"
+        "\n"
+        "CLS_GLOBAL_DEL = 0.65\n"
+        "class _GlobalDelShim:\n"
+        "    global CLS_GLOBAL_DEL\n"
+        "    del CLS_GLOBAL_DEL\n"
+        "\n"
+        "FN_GLOBAL_DEL = 0.65\n"
+        "def _remove_global() -> None:\n"
+        "    global FN_GLOBAL_DEL\n"
+        "    del FN_GLOBAL_DEL\n"
+        "_remove_global()\n"
+        "\n"
+        "BRANCH_DEL = 0.65\n"
+        "if os.getenv('COND'):\n"
+        "    del BRANCH_DEL\n"
+        "\n"
+        "GLOBALS_POP_DEL = 0.65\n"
+        "globals().pop('GLOBALS_POP_DEL')\n",
         encoding="utf-8",
     )
 
@@ -477,6 +539,17 @@ def test_check_rejects_class_member_mutations_exception_bindings_and_indirect_ca
         "META_MEMBER",
         "_hollow_stub",
         "NONLOCAL_GLOBAL",
+        "FLOOR_ARG_HELPER",
+        "FLOOR_ARG_TWO",
+        "FLOOR_ARG_DEL",
+        "FLOOR_CLSMETHOD",
+        "FLOOR_DUNDER_CLS",
+        "FLOOR_INST_TYPE",
+        "CLS_GLOBAL_IMP",
+        "CLS_GLOBAL_DEL",
+        "FN_GLOBAL_DEL",
+        "BRANCH_DEL",
+        "GLOBALS_POP_DEL",
     ):
         manifest = tmp_path / f"manifest_{sym}.tsv"
         manifest.write_text(f"src/class_and_exc_shim.py\t{sym}\tprobe {sym}\n", encoding="utf-8")
