@@ -192,6 +192,26 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "with contextlib.suppress(ZeroDivisionError):\n"
         "    _ = 1 / 0\n"
         "    SUPPRESSED_SKIPPED_DEF = 0.65\n"
+        "class _ExceptReturnCM:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        try:\n"
+        "            raise ValueError()\n"
+        "        except ValueError:\n"
+        "            return True\n"
+        "with _ExceptReturnCM():\n"
+        "    _ = 1 / 0\n"
+        "    EXCEPT_EXIT_CM_SKIPPED = 0.65\n"
+        "class _PatchedExitCM:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "_PatchedExitCM.__exit__ = lambda *args: True\n"
+        "with _PatchedExitCM():\n"
+        "    _ = 1 / 0\n"
+        "    PATCHED_EXIT_CM_SKIPPED = 0.65\n"
         "\n"
         "# 5. match pattern binding, starred RHS unpacking, walrus, and global function taint.\n"
         "from src.owner import FLOOR as _RAW\n"
@@ -236,6 +256,8 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "BREAK_ALIAS",
         "SUPPRESSED_ALIAS",
         "SUPPRESSED_SKIPPED_DEF",
+        "EXCEPT_EXIT_CM_SKIPPED",
+        "PATCHED_EXIT_CM_SKIPPED",
         "MATCH_BOUND",
         "STAR_TAINTED",
         "COMP_WALRUS",
