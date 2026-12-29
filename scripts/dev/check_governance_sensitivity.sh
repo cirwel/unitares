@@ -179,10 +179,25 @@ _CM_PROTOCOL_MEMBER_NAMES = frozenset(
         "__getattr__",
     }
 )
+_BENIGN_METADATA_DUNDERS = frozenset(
+    {
+        "__doc__",
+        "__name__",
+        "__qualname__",
+        "__module__",
+        "__annotations__",
+        "__annotate__",
+        "__type_params__",
+        "__firstlineno__",
+        "__static_attributes__",
+    }
+)
 _ALL_STDLIB_CM_IDS = frozenset(range(1, 13))
 
 
 def _stdlib_mod_attr_cm_ids(mod_name: str, attr_name: str | None) -> frozenset[int]:
+    if attr_name is not None and attr_name in _BENIGN_METADATA_DUNDERS:
+        return frozenset()
     if attr_name is not None and (mod_name, attr_name) in _STDLIB_MOD_ATTR_AFFECTED_CM_IDS:
         return _STDLIB_MOD_ATTR_AFFECTED_CM_IDS[(mod_name, attr_name)]
     return _STDLIB_MOD_OWNED_CM_IDS[mod_name]
@@ -224,6 +239,8 @@ py_cache: dict[Path, set[str]] = {}
 
 
 def _is_cm_dunder_or_stdlib_attr(name: str) -> bool:
+    if name in _BENIGN_METADATA_DUNDERS:
+        return False
     return (
         (name.startswith("__") and name.endswith("__"))
         or name in _CM_DUNDER_ATTRS
@@ -2766,6 +2783,8 @@ def _bind_arbitrary_target(
         and target.value.id == receiver
     ):
         cur = _bind_attr(cur, target.attr, tainted=is_bad, carrier=is_bad, allocs=allocs)
+        if _CUR_ENCLOSING_CLS_ID is not None and _is_cm_dunder_or_stdlib_attr(target.attr):
+            cur = replace(cur, mutated_cm_allocs=cur.mutated_cm_allocs | frozenset({_CUR_ENCLOSING_CLS_ID}))
         obs.append(cur)
     elif isinstance(target, (ast.Tuple, ast.List)):
         for elt in target.elts:
@@ -2885,6 +2904,7 @@ def _bind_arbitrary_target(
                         isinstance(target, ast.Attribute)
                         and isinstance(target.value, ast.Name)
                         and target.attr.startswith("__")
+                        and target.attr not in _BENIGN_METADATA_DUNDERS
                     )
                 ):
                     cur = _bind_var(
@@ -3846,16 +3866,30 @@ def _node_has_truthy_return_or_yield(node: ast.AST) -> bool:
 
 
 def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
+    if stmt.decorator_list or stmt.keywords:
+        return False
     if any(not (isinstance(b, ast.Name) and b.id == "object") for b in stmt.bases):
         return False
-    if stmt.keywords:
-        return False
+    for sub in ast.walk(stmt):
+        if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+            if sub.attr in {"__class__", "__bases__", "__exit__", "__enter__", "__new__"}:
+                return False
+        elif isinstance(sub, ast.Call):
+            if isinstance(sub.func, ast.Name) and sub.func.id in {"setattr", "delattr", "exec", "eval"}:
+                return False
+            if isinstance(sub.func, ast.Attribute) and sub.func.attr in {"__setattr__", "__delattr__"}:
+                return False
     enter_fns: list[ast.FunctionDef] = []
     exit_fns: list[ast.FunctionDef] = []
+    forbidden_cls_names = {"__enter__", "__exit__", "__new__"}
 
     def _scan_cls_stmts(stmts: list[ast.stmt], *, top_level: bool) -> bool:
         for item in stmts:
             if isinstance(item, ast.FunctionDef):
+                if item.name == "__new__":
+                    return False
+                if item.name == "__init__" and (not top_level or item.decorator_list):
+                    return False
                 if item.name == "__enter__":
                     if not top_level or item.decorator_list:
                         return False
@@ -3865,17 +3899,17 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
                         return False
                     exit_fns.append(item)
             elif isinstance(item, ast.AsyncFunctionDef):
-                if item.name in {"__enter__", "__exit__"}:
+                if item.name in (forbidden_cls_names | {"__init__"}):
                     return False
             elif isinstance(item, ast.ClassDef):
-                if item.name in {"__enter__", "__exit__"}:
+                if item.name in (forbidden_cls_names | {"__init__"}):
                     return False
             elif isinstance(item, (ast.Import, ast.ImportFrom)):
                 for alias in item.names:
                     bound = alias.asname or (
                         alias.name.split(".")[0] if isinstance(item, ast.Import) else alias.name
                     )
-                    if bound in {"__enter__", "__exit__"} or alias.name == "*":
+                    if bound in (forbidden_cls_names | {"__init__"}) or alias.name == "*":
                         return False
             else:
                 for child in ast.iter_child_nodes(item):
@@ -3887,7 +3921,7 @@ def _class_is_nonsuppressing_cm(stmt: ast.ClassDef) -> bool:
                         if (
                             isinstance(sub, ast.Name)
                             and isinstance(sub.ctx, (ast.Store, ast.Del))
-                            and sub.id in {"__enter__", "__exit__"}
+                            and sub.id in (forbidden_cls_names | {"__init__"})
                         ):
                             return False
                     if isinstance(child, ast.stmt) and not _scan_cls_stmts([child], top_level=False):
@@ -4469,6 +4503,14 @@ def _exec_stmt(stmt: ast.stmt, state: State, ctx: _ScopeCtx) -> ExecResult:
             if (
                 "__enter__" in cls_own_defined
                 and "__exit__" in cls_own_defined
+                and (
+                    not stmt.bases
+                    or (
+                        "object" not in cur.defined
+                        and "object" not in cur.imported
+                        and not cur.wildcard_imported
+                    )
+                )
                 and _class_is_nonsuppressing_cm(stmt)
             ):
                 merged_ns_cls = merged_ns_cls | frozenset({id(stmt)})

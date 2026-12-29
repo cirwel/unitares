@@ -89,6 +89,7 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
         "    def __exit__(self, *args):\n"
         "        return False\n"
         "_LabeledCM.label = 1\n"
+        "_LabeledCM.__doc__ = 'harmless docstring'\n"
         "with _LabeledCM():\n"
         "    _ = 1 / 1\n"
         "    LABELED_CM_DEFINED = 0.65\n"
@@ -285,6 +286,16 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "from contextlib import suppress as _multi_suppress\n"
         "with _multi_suppress(ValueError), int('bad'):\n"
         "    MULTI_WITH_ENTER_SKIPPED = 0.65\n"
+        "class _NewHijackCM:\n"
+        "    def __new__(cls):\n"
+        "        return _multi_suppress(ZeroDivisionError)\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "with _NewHijackCM():\n"
+        "    _ = 1 / 0\n"
+        "    NEW_HIJACK_CM_SKIPPED = 0.65\n"
         "from functools import cache as _fn_cache\n"
         "class _SuppressorCM:\n"
         "    def __enter__(self):\n"
@@ -386,6 +397,7 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "PATCHED_REDIRECT_BASE_SKIPPED",
         "PATCHED_REDIRECT_BASES_SKIPPED",
         "MULTI_WITH_ENTER_SKIPPED",
+        "NEW_HIJACK_CM_SKIPPED",
         "CACHED_SUPPRESSOR_SKIPPED",
         "YIELD_FROM_CM_SKIPPED",
         "BRANCHED_CM_CLS_SKIPPED",
