@@ -64,7 +64,7 @@ setup step failed.
 ## Remote connectors (hosted Claude.ai, Perplexity, etc.)
 
 A hosted MCP connector reaches the server over the public internet, usually via
-a reverse proxy or Cloudflare tunnel (e.g. `https://gov.example.org/mcp/`).
+a reverse proxy or Cloudflare tunnel (e.g. `https://gov.example.org/mcp`).
 Two server-side gates must be configured or the connection fails before any
 tool runs:
 
@@ -132,7 +132,18 @@ tool runs:
      The protected MCP resource defaults to
      `<UNITARES_OAUTH_ISSUER_URL>/mcp`; set `UNITARES_OAUTH_RESOURCE_URL` only
      if a reverse proxy exposes the MCP resource at a different public URL.
-     See `src/oauth_provider.py`.
+     Copy the exact server URL from **Connectors**. Both `/mcp` and `/mcp/`
+     accept requests directly, but the advertised OAuth resource has one
+     spelling. An explicit `resource` on authorization, code exchange or
+     refresh must match it exactly, including the trailing slash. A client
+     that omits the indicator at sign-in receives the configured resource.
+     Refresh keeps the original resource across rotations and restarts.
+
+     **Upgrading an existing connector:** sign in again if your token has
+     no recorded resource or the public resource URL changed. Earlier
+     versions stored refresh tokens without a resource, so the next refresh
+     of an old grant requires a new sign-in. Keep the existing client ID and
+     secret. No database migration is needed for this change.
 
      A connector that cannot self-register asks for a client ID and secret
      instead (Google's custom MCP connector does this, and shows a redirect
@@ -298,7 +309,7 @@ After changing any of these, restart the server, then sanity-check from
 outside:
 
 ```bash
-curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
+curl -i https://gov.example.org/mcp -H 'Accept: text/event-stream'
 # 401 -> auth gate is on (expected before the client sends a valid bearer/OAuth access token).
 # 421 -> the Host is not on the allowlist. 403 is an Origin rejection, not a Host one.
 ```
@@ -322,9 +333,9 @@ deployment there is no token to borrow, and comparing the hostname against
 Three things make a lockout harder than it needs to be:
 
 - **421 is not an auth failure and no credential fixes it.** DNS-rebinding
-  protection validates the `Host` on `/mcp/` only, so `/health` and every other
-  custom route keeps returning 200 while MCP calls are refused, and both the
-  deploy check and the status table read green. Add the hostname to
+  protection validates the `Host` on `/mcp`, `/mcp/` and the MCP mode paths.
+  The `/health` route can still return 200 while MCP calls are refused.
+  Add the hostname to
   `UNITARES_MCP_ALLOWED_HOSTS`. An entry without a port does not match a `Host`
   that carries one, so use an explicit `host:port` or a `host:*` wildcard.
 - **Do not let OAuth be the only credential.** `UNITARES_MCP_BEARER_TOKENS` is

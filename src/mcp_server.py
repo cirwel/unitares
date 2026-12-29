@@ -176,20 +176,13 @@ if _oauth_issuer_url:
             # StaticClientBasicAuthShim. Derived, never logged or stored.
             _static_pkce_verifier = static_pkce_verifier(_static_clients[0].client_secret)
         _oauth_fallback_redis = RedisOAuthStore() if is_redis_enabled() else None
-        _oauth_provider = GovernanceOAuthProvider(
-            secret=_oauth_secret,
-            auto_approve=_auto_approve,
-            static_clients=_static_clients,
-            # Tokens and DCR clients survive restarts in PostgreSQL; migration 090
-            # (core.oauth_state) is a prerequisite before cutover so writes land in
-            # PostgreSQL while legacy Redis keys remain readable until consumed or expired.
-            store=PostgresOAuthStore(fallback_redis=_oauth_fallback_redis),
-            connector_registry=ConnectorRegistry(),
-        )
         _auth_settings = AuthSettings(
             issuer_url=_oauth_issuer_url,
             resource_server_url=_oauth_resource_url,
             required_scopes=_OAUTH_REQUIRED_SCOPES,
+            # The SDK added this option after 1.x. The provider also checks
+            # the audience because our custom /mcp gate calls it directly.
+            **({"validate_token_resource": True} if "validate_token_resource" in AuthSettings.model_fields else {}),
             # DCR is closed by default. Opening it plus auto-approval lets any
             # reachable caller mint a token, so both switches require a
             # deliberate operator choice. Static clients remain explicitly
@@ -199,6 +192,19 @@ if _oauth_issuer_url:
                 valid_scopes=["mcp:tools"],
                 default_scopes=["mcp:tools"],
             ),
+        )
+        _oauth_provider = GovernanceOAuthProvider(
+            secret=_oauth_secret,
+            auto_approve=_auto_approve,
+            static_clients=_static_clients,
+            # Use exactly the URL published by the SDK, including any
+            # normalization performed when it parsed the configured URL.
+            resource_url=str(_auth_settings.resource_server_url),
+            # Tokens and DCR clients survive restarts in PostgreSQL; migration 090
+            # (core.oauth_state) is a prerequisite before cutover so writes land in
+            # PostgreSQL while legacy Redis keys remain readable until consumed or expired.
+            store=PostgresOAuthStore(fallback_redis=_oauth_fallback_redis),
+            connector_registry=ConnectorRegistry(),
         )
         print(f"[FastMCP] OAuth 2.1 enabled (issuer: {_oauth_issuer_url})", file=sys.stderr, flush=True)
         print(

@@ -124,6 +124,53 @@ def test_supplied_pkce_is_preserved_and_wrong_verifier_rejected():
     assert exchange(client, auth_code, code_verifier=verifier).status_code == 200
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_every_explicit_resource_must_match_the_configured_target(method):
+    url = "https://server.example/mcp"
+    client = client_app(GovernanceOAuthProvider(connector_registry=Registry(), resource_url=url))
+    fields = {"client_id": ID, "redirect_uri": CALLBACK, "response_type": "code"}
+    for bad in ("", url + "/", "https://other.example/mcp", [url + "/", url]):
+        fields["resource"] = bad
+        args = {"params": fields} if method == "GET" else {"data": fields}
+        response = client.request(method, "/authorize", **args, follow_redirects=False)
+        assert response.status_code == 400
+        assert response.json()["error"] == "invalid_target"
+
+
+def test_wrong_token_target_does_not_consume_code_or_refresh_grant():
+    url = "https://server.example/mcp"
+    p = GovernanceOAuthProvider(connector_registry=Registry(), resource_url=url)
+    client = client_app(p)
+    grant = code(client, resource=url)
+    denied = exchange(client, grant, resource=url + "/")
+    assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+    tokens = exchange(client, grant, resource=url).json()
+    fields = {"client_id": ID, "client_secret": SECRET, "grant_type": "refresh_token",
+              "refresh_token": tokens["refresh_token"]}
+    denied = client.post("/token", data={**fields, "resource": "https://other.example/mcp"},
+                         headers={"Origin": "https://client.example"})
+    assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+    assert denied.headers["access-control-allow-origin"] == "*"
+    rotated = client.post("/token", data=fields).json()
+    assert asyncio.run(p.load_access_token(rotated["access_token"])).resource == url
+
+
+def test_legacy_multipart_grants_obey_the_same_resource_check():
+    from src.oauth_provider import build_static_client
+
+    url = "https://server.example/mcp"
+    p = GovernanceOAuthProvider(resource_url=url, connector_registry=Registry(),
+        static_clients=[build_static_client("legacy", "legacy-secret", [CALLBACK])])
+    client = client_app(p)
+    fields = {"client_id": "legacy", "client_secret": "legacy-secret",
+              "grant_type": "refresh_token", "refresh_token": "unknown"}
+    for target, error in [(url + "/", "invalid_target"), (url, "invalid_grant")]:
+        response = client.post("/token", files={
+            key: (None, value) for key, value in {**fields, "resource": target}.items()
+        })
+        assert response.status_code == 400 and response.json()["error"] == error
+
+
 @pytest.mark.asyncio
 async def test_managed_fallback_challenge_is_bound_to_server_secret():
     registry = Registry()

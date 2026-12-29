@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl
 
 from mcp.server.auth.handlers.token import TokenHandler
 from mcp.server.auth.middleware.client_auth import AuthenticationError, ClientAuthenticator
+from starlette.exceptions import HTTPException
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -20,7 +21,7 @@ from starlette.routing import Route, request_response
 from src.oauth_connectors import managed_client_id, secret_digest
 from src.oauth_provider import (
     _REQUEST_CONNECTOR_CACHE, StaticClientBasicAuthShim, _basic_credentials,
-    _is_urlencoded, _MAX_TOKEN_BODY, _peek_body,
+    _is_urlencoded, _MAX_TOKEN_BODY, _peek_body, _replay,
 )
 
 
@@ -71,22 +72,36 @@ class ConnectorCompatibility:
         body = b""
         text = ""
         if method == "GET":
-            fields = parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True)
+            fields = Request(scope).query_params.multi_items()
         elif method == "POST":
             # All token requests are bounded, including unknown clients. Reject
             # ambiguous encodings instead of letting the authenticator and shim
             # interpret different credentials.
-            _, body, complete, replay = await _peek_body(receive, _MAX_TOKEN_BODY)
+            seen, body, complete, replay = await _peek_body(receive, _MAX_TOKEN_BODY)
             if not complete:
                 return await JSONResponse({"error": "invalid_request"}, 413)(scope, receive, send)
             receive = replay
-            if not _is_urlencoded(scope):
-                # Preserve SDK-supported encodings for legacy clients. The
-                # managed authenticator independently requires urlencoding.
-                return await self.app(scope, receive, send)
+            try:
+                async with Request(scope, receive=_replay(seen)).form() as form:
+                    fields = form.multi_items()
+            except HTTPException:
+                return await JSONResponse({"error": "invalid_request"}, 400)(scope, receive, send)
             text = body.decode("utf-8", errors="replace")
-            fields = parse_qsl(text, keep_blank_values=True)
         else:
+            return await self.app(scope, receive, send)
+        # The SDK flattens repeated indicators and doesn't forward /token
+        # resource to the grant handlers. Check every value before consuming
+        # a grant, using the SDK's form parser for all client types.
+        target = self.provider.resource_url
+        if target is not None and any(k == "resource" and v != target for k, v in fields):
+            response = JSONResponse(
+                {"error": "invalid_target"}, 400, headers={"Cache-Control": "no-store"},
+            )
+            # Match the SDK routes. Only the token endpoint permits CORS.
+            app = _token_cors(response) if scope["path"] == "/token" else response
+            return await app(scope, receive, send)
+        if method == "POST" and not _is_urlencoded(scope):
+            # Legacy multipart requests remain the SDK's responsibility.
             return await self.app(scope, receive, send)
         values = dict(fields)
         basic = _basic_credentials(scope) if scope.get("path") == "/token" else None
@@ -131,13 +146,17 @@ class ConnectorCompatibility:
         await shim(scope, receive, send)
 
 
+def _token_cors(app):
+    return CORSMiddleware(
+        app, allow_origins=["*"],
+        allow_methods=["POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"],
+    )
+
+
 def install_connector_transport(app, provider):
     """Replace the SDK token route without replacing its grant implementation."""
     handler = TokenHandler(provider, ConnectorAuthenticator(provider))
-    token_app = CORSMiddleware(
-        request_response(handler.handle), allow_origins=["*"],
-        allow_methods=["POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"],
-    )
+    token_app = _token_cors(request_response(handler.handle))
     found = False
     for index, route in enumerate(app.routes):
         if getattr(route, "path", None) == "/token":
