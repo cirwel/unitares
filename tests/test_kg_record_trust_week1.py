@@ -784,7 +784,8 @@ def test_github_observer_keeps_pre_merge_tested_head_distinct_from_post_merge_pu
     assert "head_sha" not in ext_merged
     assert ext_merged["head_sha_at_observation"] == orphan_post_merge_sha
 
-    # Review retry CLEAN on the same diff key does NOT erase undisposed FINDINGS; only disposition settles them
+    # Review-only accreditation requires a genuine CLEAN record with zero FINDINGS on target_sha;
+    # neither a CLEAN retry nor a raw disposed=True marker (whose body prose is absent from review_record) clears FINDINGS.
     assert (
         gh_events.tested_merge_head_sha(
             reader._pr,
@@ -809,22 +810,19 @@ def test_github_observer_keeps_pre_merge_tested_head_distinct_from_post_merge_pu
             pr_commit_shas=[tested_sha],
             merged_at="2026-12-28T02:00:00Z",
         )
-        == tested_sha
+        is None
     )
-    # One disposition consumes at most one matching FINDINGS record when two separate FINDINGS(2) records exist
     assert (
         gh_events.tested_merge_head_sha(
             reader._pr,
             [],
             [
-                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 1, "verdict": "FINDINGS", "findings": 2, "disposed": False, "observed_at": "2026-12-28T01:30:00Z"},
-                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 2, "verdict": "FINDINGS", "findings": 2, "disposed": False, "observed_at": "2026-12-28T01:35:00Z"},
-                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 3, "verdict": "FINDINGS", "findings": 2, "disposed": True, "observed_at": "2026-12-28T01:45:00Z"},
+                {"head_sha": tested_sha, "key": "k1", "reviewer": "codex", "comment_id": 4, "verdict": "CLEAN", "findings": 0, "disposed": False, "observed_at": "2026-12-28T01:45:00Z"},
             ],
             pr_commit_shas=[tested_sha],
             merged_at="2026-12-28T02:00:00Z",
         )
-        is None
+        == tested_sha
     )
 
 

@@ -360,47 +360,27 @@ def tested_merge_head_sha(
         if any(c == "success" for c in latest_conclusions):
             return target_sha
 
-    pre_merge_reviews: list[tuple[tuple[str, int], str, str, str, int, bool]] = []
-    for idx, ev in enumerate(review_record_events):
+    has_clean_review = False
+    for ev in review_record_events:
         if ev.get("head_sha") != target_sha:
             continue
         obs = ev.get("observed_at")
         if not isinstance(obs, str) or not obs or obs > effective_merged_at:
             continue
         verdict = str(ev.get("verdict") or "").strip().upper()
-        if not verdict:
-            continue
-        reviewer = str(ev.get("reviewer") or f"reviewer-{idx}")
-        r_key = str(ev.get("key") or "")
         findings_n = int(ev.get("findings") or 0)
         disposed = bool(ev.get("disposed"))
-        comment_id = int(ev.get("comment_id") or idx)
-        pre_merge_reviews.append(((obs, comment_id), r_key, reviewer, verdict, findings_n, disposed))
+        # review_record carries raw marker attributes (raw=True) without the
+        # comment body needed to check review_gate.dispositions_complete, so any
+        # FINDINGS record (including disposed=True) or non-zero finding count on
+        # target_sha blocks review-only accreditation.
+        if verdict == "FINDINGS" or findings_n > 0:
+            return None
+        if verdict == "CLEAN" and not disposed and bool(ev.get("key")):
+            has_clean_review = True
 
-    if pre_merge_reviews:
-        pre_merge_reviews.sort(key=lambda item: item[0])
-        open_findings_counts: dict[tuple[str, str, int], int] = {}
-        has_passing_review = False
-        for _ord, r_key, reviewer, verdict, findings_n, disposed in pre_merge_reviews:
-            if verdict == "FINDINGS":
-                ftuple = (r_key, reviewer, findings_n)
-                if disposed:
-                    pending_count = open_findings_counts.get(ftuple, 0)
-                    if pending_count > 0:
-                        if pending_count == 1:
-                            open_findings_counts.pop(ftuple, None)
-                        else:
-                            open_findings_counts[ftuple] = pending_count - 1
-                        has_passing_review = True
-                else:
-                    open_findings_counts[ftuple] = open_findings_counts.get(ftuple, 0) + 1
-            elif verdict == "CLEAN":
-                # Matches review_gate anti-reroll semantics: a later CLEAN retry
-                # on the same diff key never erases undisposed FINDINGS.
-                if not any(fk == r_key and fr == reviewer for fk, fr, _fn in open_findings_counts):
-                    has_passing_review = True
-        if not open_findings_counts and has_passing_review:
-            return target_sha
+    if has_clean_review:
+        return target_sha
     return None
 
 
