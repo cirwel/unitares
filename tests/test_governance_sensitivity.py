@@ -92,6 +92,26 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
         "with _LabeledCM():\n"
         "    _ = 1 / 1\n"
         "    LABELED_CM_DEFINED = 0.65\n"
+        "import contextlib as _ctxlib_sib\n"
+        "_ctxlib_sib.nullcontext = lambda: None\n"
+        "class _Closable:\n"
+        "    def close(self) -> None:\n"
+        "        return None\n"
+        "with _ctxlib_sib.closing(_Closable()):\n"
+        "    _ = 1 / 1\n"
+        "    SIBLING_CLOSING_DEFINED = 0.65\n"
+        "@_ctxlib_sib.contextmanager\n"
+        "def _attr_ctxmgr():\n"
+        "    yield\n"
+        "with _attr_ctxmgr():\n"
+        "    _ = 1 / 1\n"
+        "    ATTR_CTXMGR_DEFINED = 0.65\n"
+        "def _raw_gen():\n"
+        "    yield\n"
+        "_func_cm = _ctxlib_sib.contextmanager(_raw_gen)\n"
+        "with _func_cm():\n"
+        "    _ = 1 / 1\n"
+        "    FUNC_CTXMGR_DEFINED = 0.65\n"
         "class Monitor:\n"
         "    def __init__(self) -> None:\n"
         "        self._window_remaining: int = 0\n"
@@ -101,7 +121,7 @@ def test_check_accepts_functions_methods_and_instance_attributes(tmp_path: Path)
     )
     manifest = tmp_path / "manifest.tsv"
     manifest.write_text(
-        "monitor.py\t_window_remaining|_gate_effect|NULLCTX_DEFINED|LABELED_CM_DEFINED\tinstance attr + async method + CMs\n",
+        "monitor.py\t_window_remaining|_gate_effect|NULLCTX_DEFINED|LABELED_CM_DEFINED|SIBLING_CLOSING_DEFINED|ATTR_CTXMGR_DEFINED|FUNC_CTXMGR_DEFINED\tinstance attr + async method + CMs\n",
         encoding="utf-8",
     )
     res = _run_checker("--check", root=tmp_path, manifest=manifest)
@@ -237,6 +257,56 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "with _mut_nullctx_second():\n"
         "    _ = 1 / 0\n"
         "    PATCHED_NULLCTX_SKIPPED = 0.65\n"
+        "from functools import cache as _fn_cache\n"
+        "class _SuppressorCM:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return True\n"
+        "@_fn_cache\n"
+        "def _cached_suppressor():\n"
+        "    def _nested_gen():\n"
+        "        yield\n"
+        "    return _SuppressorCM()\n"
+        "with _cached_suppressor():\n"
+        "    _ = 1 / 0\n"
+        "    CACHED_SUPPRESSOR_SKIPPED = 0.65\n"
+        "from contextlib import contextmanager as _cm_dec\n"
+        "def _suppressing_subgen():\n"
+        "    try:\n"
+        "        yield\n"
+        "    except ZeroDivisionError:\n"
+        "        return\n"
+        "@_cm_dec\n"
+        "def _yield_from_cm():\n"
+        "    yield from _suppressing_subgen()\n"
+        "with _yield_from_cm():\n"
+        "    _ = 1 / 0\n"
+        "    YIELD_FROM_CM_SKIPPED = 0.65\n"
+        "from contextlib import suppress as _ext_suppress\n"
+        "from contextlib import nullcontext as _pure_nullctx\n"
+        "class _GoodBranchCM:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "_branch_cm_cls = _GoodBranchCM if False else _SuppressorCM\n"
+        "with _branch_cm_cls():\n"
+        "    _ = 1 / 0\n"
+        "    BRANCHED_CM_CLS_SKIPPED = 0.65\n"
+        "_branch_cm_fn = _pure_nullctx if False else (lambda: _SuppressorCM())\n"
+        "with _branch_cm_fn():\n"
+        "    _ = 1 / 0\n"
+        "    BRANCHED_CM_FN_SKIPPED = 0.65\n"
+        "class _InBodyMutCM:\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *args):\n"
+        "        return False\n"
+        "with _InBodyMutCM():\n"
+        "    _InBodyMutCM.__exit__.__code__ = (lambda *args: True).__code__\n"
+        "    _ = 1 / 0\n"
+        "    IN_BODY_EXIT_PATCH_SKIPPED = 0.65\n"
         "\n"
         "# 5. match pattern binding, starred RHS unpacking, walrus, and global function taint.\n"
         "from src.owner import FLOOR as _RAW\n"
@@ -285,6 +355,11 @@ def test_check_rejects_try_mid_body_imports_loop_fixpoints_and_indirect_control_
         "PATCHED_EXIT_CM_SKIPPED",
         "CODE_SWAP_CM_SKIPPED",
         "PATCHED_NULLCTX_SKIPPED",
+        "CACHED_SUPPRESSOR_SKIPPED",
+        "YIELD_FROM_CM_SKIPPED",
+        "BRANCHED_CM_CLS_SKIPPED",
+        "BRANCHED_CM_FN_SKIPPED",
+        "IN_BODY_EXIT_PATCH_SKIPPED",
         "MATCH_BOUND",
         "STAR_TAINTED",
         "COMP_WALRUS",
