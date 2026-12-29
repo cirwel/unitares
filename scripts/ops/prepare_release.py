@@ -312,17 +312,28 @@ def _working_tree_dirty(repo_root: Path) -> bool:
     return bool(proc.stdout.strip())
 
 
-def estimate_attestation_prune_count(repo_root: Path, keep: int = 3) -> int:
-    """Count skill attestation files that `check-skill-freshness.sh --prune <keep>` would delete."""
+def estimate_attestation_prune_count(
+    repo_root: Path,
+    keep: int = 3,
+    projects_root: Path | None = None,
+) -> int:
+    """Count skill attestation files that `check-skill-freshness.sh --prune <keep>` would delete.
+
+    Delegates directly to `scripts.client._check_freshness.plan_prune_attestations` so
+    protected current-text vouchers and active transition carriers are respected.
+    """
     att_root = repo_root / "skills" / ".attestations"
     if not att_root.is_dir():
         return 0
-    total = 0
-    for skill_dir in sorted(p for p in att_root.iterdir() if p.is_dir()):
-        files = sorted(p for p in skill_dir.glob("*.json") if p.is_file())
-        if len(files) > keep:
-            total += len(files) - keep
-    return total
+    resolved_projects = projects_root or resolve_projects_root(repo_root)
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from scripts.client._check_freshness import plan_prune_attestations
+
+    removable, _retained, _carrying = plan_prune_attestations(
+        str(repo_root), str(resolved_projects), keep
+    )
+    return len(removable)
 
 
 def release_status(
@@ -612,6 +623,10 @@ def prepare_release(
             "or pass --allow-untagged-bump to override."
         )
     new_version = bump_semver(old_version, part)
+    # Run read-only git range checks before mutating any tracked files so git errors
+    # never leave a partially bumped working tree.
+    needs_quickstart, quickstart_commits = check_quickstart_gate(repo_root, prev_tag)
+    migrations = detect_migrations_since(repo_root, prev_tag)
 
     snapshot = _snapshot_tree(repo_root)
     try:
@@ -704,9 +719,7 @@ def prepare_release(
         if dry_run:
             _restore_tree(snapshot)
 
-    # 6. Check range-scoped quickstart gate
-    needs_quickstart, quickstart_commits = check_quickstart_gate(repo_root, prev_tag)
-    migrations = detect_migrations_since(repo_root, prev_tag)
+    # 6. Extract release changelog section
     changelog_section = extract_changelog_section(stamped_changelog, new_version)
 
     # 7. Write artifacts to output_dir

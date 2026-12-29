@@ -443,3 +443,54 @@ def test_release_status_reports_cadence_breaking_and_prune_split(
     cli_report = json.loads(capsys.readouterr().out)
     assert cli_report["suggested_part"] == "major"
     assert cli_report["attestation_prune_count"] == 7
+
+
+def test_estimate_attestation_prune_respects_protected_vouchers(tmp_path: Path):
+    import json
+    from scripts.client._check_freshness import skill_text_digest
+
+    repo = tmp_path / "repo"
+    skill_dir = repo / "skills" / "demo"
+    att_dir = repo / "skills" / ".attestations" / "demo"
+    skill_dir.mkdir(parents=True)
+    att_dir.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: demo\n---\n# Demo\n", encoding="utf-8")
+    current_digest = skill_text_digest(skill_md)
+
+    # 6 records all certifying the current SKILL.md with distinct (source, digest) pairs:
+    # every record is protected and none may be pruned.
+    for idx in range(6):
+        (att_dir / f"20261201T00000{idx}Z.json").write_text(
+            json.dumps({
+                "skill_digest": current_digest,
+                "source_digests": {f"unitares/src/mod_{idx}.py": f"sha256:d{idx}"},
+            }),
+            encoding="utf-8",
+        )
+    assert prepare_release.estimate_attestation_prune_count(repo, keep=3, projects_root=tmp_path) == 0
+
+
+def test_prepare_release_git_range_failure_leaves_working_tree_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "v1.0.0")
+    _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+
+    monkeypatch.setattr(
+        prepare_release,
+        "check_quickstart_gate",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("git log failed")),
+    )
+    with pytest.raises(RuntimeError, match="git log failed"):
+        prepare_release.prepare_release(
+            repo_root=repo, part="patch", release_date="2026-12-29", dry_run=False
+        )
+    assert (repo / "VERSION").read_text(encoding="utf-8").strip() == "1.0.0"
