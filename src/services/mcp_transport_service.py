@@ -750,7 +750,10 @@ def build_transport_runtime(
             else "OAuth now gates every /mcp request on the main listener",
         )
         auth_config = dataclasses.replace(auth_config, oauth_public_listener_only=False)
-    if getattr(auth_config.oauth_provider, "connector_registry", None) is not None:
+    # The same middleware checks raw resource indicators for static and
+    # dynamically registered clients, even without a managed registry.
+    if (getattr(auth_config.oauth_provider, "connector_registry", None) is not None
+            or getattr(auth_config.oauth_provider, "resource_url", None) is not None):
         from src.oauth_connector_transport import install_connector_transport
 
         install_connector_transport(app, auth_config.oauth_provider)

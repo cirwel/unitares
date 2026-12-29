@@ -82,6 +82,15 @@ async def test_canonical_mcp_challenges_and_initializes_without_redirect(monkeyp
             assert response.headers["www-authenticate"] == f'Bearer resource_metadata="{metadata}"'
         assert (await client.get(metadata)).json()["resource"] == origin + "/mcp"
 
+        # This runtime has no managed connector registry. Static and DCR
+        # clients still need every resource checked before the SDK flattens
+        # parameters or authenticates a token request.
+        denied = await client.get("/authorize", params={"resource": [resource + "/", resource]})
+        assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+        for grant_type in ("authorization_code", "refresh_token"):
+            denied = await client.post("/token", data={"grant_type": grant_type, "resource": resource + "/"})
+            assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+
         for name, audience in [("missing", None), ("other", resource + "/"), ("valid", resource)]:
             provider._cache_access(AccessToken(
                 token=name, client_id="client", scopes=["mcp:tools"], resource=audience,
