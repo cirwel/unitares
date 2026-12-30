@@ -889,14 +889,16 @@ unreadable repositories fail closed as `UNREVIEWED`. `opencode` is in
 `OPT_IN_PROVIDERS`: it is excluded from default `reviewer_candidates` and
 refused by unattended `sweep`, and local/Ollama models (`ollama/*`,
 `local/*`) are rejected upfront and fail closed if reported at runtime. The
-committed HEAD is unpacked into `workspace/checkout/` via `git archive` with
-symlinks, secret/continuity paths, and OpenCode config files excluded and
-instruction-bearing filenames defused with `.review-copy`. After completion,
-the gate queries `opencode --standalone session export <sessionID>` to verify
-the authoritative model across all assistant turns (never substituting the
-requested model: missing or mixed models remain supplemental with no family
-credit) and deletes the archived session from the local database. Rate-limit
-and invalid-model cooldowns and per-diff retry counts are tracked per model.
+committed HEAD is exported into `workspace/checkout/` directly from committed
+Git tree objects (`git ls-tree` / `git cat-file`, bypassing `.gitattributes`
+`export-ignore`) with symlinks, secret/continuity paths, and OpenCode config
+files excluded and instruction-bearing filenames defused with `.review-copy`.
+After completion, the gate queries `opencode --standalone session export
+<sessionID>` to verify the authoritative model on every assistant turn (never
+substituting the requested model: missing, incomplete, or mixed models remain
+supplemental with no family credit) and deletes the archived session from the
+local database. Rate-limit and invalid-model cooldowns and per-diff retry
+counts are tracked per model.
 
 A pull request with no identifiable model author cannot pass on these paths,
 so that removing a signature never turns a self-review into an independent

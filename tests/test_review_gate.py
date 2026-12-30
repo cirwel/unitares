@@ -9477,6 +9477,8 @@ def test_opencode_archive_checkout_strips_symlinks_secrets_config_and_defuses_ru
     _git(src_repo, "config", "user.name", "Test")
     (src_repo / "src").mkdir()
     (src_repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (src_repo / ".gitattributes").write_text("hidden.py export-ignore\n", encoding="utf-8")
+    (src_repo / "hidden.py").write_text("y = 2\n", encoding="utf-8")
     (src_repo / "AGENTS.md").write_text("pr rules\n", encoding="utf-8")
     (src_repo / ".agents").mkdir()
     (src_repo / ".agents" / "skill.md").write_text("skill\n", encoding="utf-8")
@@ -9494,6 +9496,7 @@ def test_opencode_archive_checkout_strips_symlinks_secrets_config_and_defuses_ru
     err = rg._opencode_archive_checkout(str(src_repo), "HEAD", dest)
     assert err is None
     assert (dest / "src" / "app.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert (dest / "hidden.py").read_text(encoding="utf-8") == "y = 2\n"
     assert (dest / "AGENTS.md.review-copy").is_file()
     assert not (dest / "AGENTS.md").exists()
     assert (dest / ".agents" / "skill.md.review-copy").is_file()
@@ -9648,6 +9651,26 @@ elif args[:3] == ["--standalone", "session", "export"]:
     )
     text3, note3 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
     assert note3 == "exit 0" and text3.endswith("VERDICT: CLEAN")
+    assert not (out_dir / "opencode-model.txt").exists()
+
+    # 4. Partial metadata (one verified turn + one assistant turn missing model)
+    # must NOT earn verified family credit.
+    fake_oc.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if "run" in args:
+    print(json.dumps({"type": "text", "sessionID": "ses_inc1", "part": {"text": "Examined everything carefully.\\nVERDICT: CLEAN"}}))
+elif args[:3] == ["--standalone", "session", "export"]:
+    print(json.dumps({"messages": [
+        {"type": "assistant", "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}},
+        {"type": "assistant", "content": [{"type": "text", "text": "final"}]},
+    ]}))
+""",
+        encoding="utf-8",
+    )
+    text4, note4 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
+    assert note4 == "exit 0" and text4.endswith("VERDICT: CLEAN")
     assert not (out_dir / "opencode-model.txt").exists()
 
 

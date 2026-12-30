@@ -79,7 +79,6 @@ import contextlib
 import errno
 import fnmatch
 import hashlib
-import io
 import json
 import os
 import re
@@ -88,7 +87,6 @@ import signal
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unicodedata
 import time
@@ -3796,57 +3794,100 @@ def _opencode_write_config(xdg_root: Path, max_steps: int) -> None:
 def _opencode_archive_checkout(repo_cwd: str, ref: str, dest: Path) -> str | None:
     """Safely export committed ``ref`` into ``dest`` for read-only OpenCode review.
 
-    Rejects symlinks, hardlinks, device nodes, absolute paths and path traversal,
-    strips secret/continuity files and OpenCode config files, and defuses
+    Reads committed Git tree entries directly via ``git ls-tree -r -z`` and
+    ``git cat-file --batch`` so ``.gitattributes`` ``export-ignore`` rules can
+    never silently hide tracked files from review. Rejects symlinks, gitlinks,
+    non-regular modes, absolute paths and path traversal, strips
+    secret/continuity files and OpenCode config files, and defuses
     instruction-bearing filenames with ``AGY_CONFIG_COPY_SUFFIX``.
     """
-    proc = subprocess.run(
-        ["git", "archive", "--format=tar", ref],
+    ls = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", ref],
         cwd=repo_cwd,
         capture_output=True,
         check=False,
     )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", "replace").strip()
-        return f"could not export committed checkout {ref}: {err or f'git archive exit {proc.returncode}'}"
+    if ls.returncode != 0:
+        err = ls.stderr.decode("utf-8", "replace").strip()
+        return f"could not list committed checkout {ref}: {err or f'git ls-tree exit {ls.returncode}'}"
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     placed: set[str] = set()
     omitted: list[str] = []
+    to_export: list[tuple[str, str]] = []  # (blob_oid, rel_dest)
+
+    for entry in ls.stdout.split(b"\0"):
+        if not entry:
+            continue
+        header, sep, raw_path_bytes = entry.partition(b"\t")
+        if not sep:
+            continue
+        parts = header.decode("ascii", "replace").split()
+        if len(parts) < 3:
+            continue
+        mode, obj_type, oid = parts[0], parts[1], parts[2]
+        raw_name = raw_path_bytes.decode("utf-8", "surrogateescape")
+        while raw_name.startswith("./"):
+            raw_name = raw_name[2:]
+        if not raw_name or raw_name == ".":
+            continue
+        if raw_name.startswith("/") or ".." in Path(raw_name).parts:
+            omitted.append(f"{raw_name}: unsafe archive path")
+            continue
+        if obj_type != "blob" or mode not in ("100644", "100755"):
+            omitted.append(f"{raw_name}: non-regular archive entry skipped")
+            continue
+        skip_reason = _opencode_secret_or_config_path(raw_name)
+        if skip_reason:
+            omitted.append(f"{raw_name}: {skip_reason}")
+            continue
+        rel = agy_review_path(raw_name)
+        key = unicodedata.normalize("NFC", rel).casefold()
+        if key in placed or any(key.startswith(p + "/") or p.startswith(key + "/")
+                                for p in placed):
+            omitted.append(f"{rel}: path collision in exported checkout")
+            continue
+        placed.add(key)
+        to_export.append((oid, rel))
+
     try:
-        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
-            for member in tf.getmembers():
-                raw_name = member.name
-                while raw_name.startswith("./"):
-                    raw_name = raw_name[2:]
-                if not raw_name or raw_name == "." or member.isdir():
+        if to_export:
+            batch_in = ("\n".join(oid for oid, _ in to_export) + "\n").encode("ascii")
+            cat = subprocess.run(
+                ["git", "cat-file", "--batch"],
+                cwd=repo_cwd,
+                input=batch_in,
+                capture_output=True,
+                check=False,
+            )
+            if cat.returncode != 0:
+                err = cat.stderr.decode("utf-8", "replace").strip()
+                return f"could not read committed blobs for {ref}: {err or f'git cat-file exit {cat.returncode}'}"
+            buf = cat.stdout
+            pos = 0
+            n_buf = len(buf)
+            for expected_oid, rel in to_export:
+                nl = buf.find(b"\n", pos)
+                if nl < 0:
+                    return f"could not unpack committed checkout {ref}: truncated git cat-file stream"
+                meta_line = buf[pos:nl].decode("ascii", "replace")
+                pos = nl + 1
+                meta_parts = meta_line.split()
+                if len(meta_parts) != 3 or meta_parts[1] != "blob":
+                    omitted.append(f"{rel}: unreadable archive entry ({meta_line})")
                     continue
-                if raw_name.startswith("/") or ".." in Path(raw_name).parts:
-                    omitted.append(f"{raw_name}: unsafe archive path")
-                    continue
-                if not member.isreg():
-                    omitted.append(f"{raw_name}: non-regular archive entry skipped")
-                    continue
-                skip_reason = _opencode_secret_or_config_path(raw_name)
-                if skip_reason:
-                    omitted.append(f"{raw_name}: {skip_reason}")
-                    continue
-                rel = agy_review_path(raw_name)
-                key = unicodedata.normalize("NFC", rel).casefold()
-                if key in placed or any(key.startswith(p + "/") or p.startswith(key + "/")
-                                        for p in placed):
-                    omitted.append(f"{rel}: path collision in exported checkout")
-                    continue
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    omitted.append(f"{rel}: unreadable archive entry")
-                    continue
+                size = int(meta_parts[2])
+                if pos + size > n_buf:
+                    return f"could not unpack committed checkout {ref}: truncated blob for {rel}"
+                blob_bytes = buf[pos:pos + size]
+                pos += size
+                if pos < n_buf and buf[pos:pos + 1] == b"\n":
+                    pos += 1
                 target = dest / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(extracted.read())
-                placed.add(key)
+                target.write_bytes(blob_bytes)
         if omitted:
             (dest / "omitted.txt").write_text("\n".join(omitted) + "\n", encoding="utf-8")
-    except (tarfile.TarError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         return f"could not unpack committed checkout {ref}: {exc.__class__.__name__}: {exc}"
     return None
 
@@ -3966,8 +4007,9 @@ def _verify_opencode_session_model(
         model_id = str(md.get("id") or info.get("modelID") or "").strip()
         if provider_id.lower() in OPENCODE_LOCAL_PROVIDERS:
             return "", "local_provider", f"local provider {provider_id!r} is not eligible for review credit"
-        if model_id:
-            models_seen.add((provider_id, model_id))
+        if not model_id:
+            return "", "unavailable", "assistant message missing model metadata in session export"
+        models_seen.add((provider_id, model_id))
 
     if not models_seen:
         return "", "unavailable", "no assistant model recorded in session export"
