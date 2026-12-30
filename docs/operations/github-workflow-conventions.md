@@ -889,8 +889,11 @@ prompt embeds the base `AGENTS.md`, full diff (refusing as `UNREVIEWED` rather
 than truncating if the core diff exceeds `NOUS_MAX_PROMPT_BYTES`), and
 non-secret, non-binary post-change files from committed Git objects while they
 fit within the budget (defusing instruction-bearing names with `.review-copy`).
-The record stamps `reviewer=nous model=<model>` and derives its family strictly
-from the recorded model (never mapping `default` to `google`); rate-limit and
+The record stamps `reviewer=nous model=<model>` from the model Hermes
+actually reports (never falling back to the requested model: if the provider
+omits or reports an invalid model, the record omits `model=` and remains
+supplemental with no family credit). Family credit is derived strictly from the
+recorded model (never mapping `default` to `google`); rate-limit and
 invalid-model cooldowns and per-diff retry counts are tracked per model.
 
 A pull request with no identifiable model author cannot pass on these paths,

@@ -9676,7 +9676,12 @@ def test_nous_supplies_second_family_and_allows_second_nous_family_past_first_fi
     monkeypatch.setattr(rg, "completed_review_exit", lambda repo, pr, key, head, result: result)
     clean_answer = ("Examined the full diff, base house rules, and changed files; verified "
                     "every branch and edge case cleanly with no defects found.\n\nVERDICT: CLEAN")
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a, **k: (clean_answer, "exit 0"))
+
+    def fake_run(reviewer, prompt, out_dir, budget, *rest, **kw):
+        (out_dir / "nous-model.txt").write_text(rg.nous_model_name() + "\n")
+        return (clean_answer, "exit 0")
+
+    monkeypatch.setattr(rg, "run_reviewer", fake_run)
 
     rc = rg.cmd_review(SimpleNamespace(
         base="master", reviewer="nous", nous_model="z-ai/glm-5.3", fresh=False, budget=60,
@@ -9694,6 +9699,7 @@ def test_nous_supplies_second_family_and_allows_second_nous_family_past_first_fi
 
     def track_run(reviewer, prompt, out_dir, budget, *rest, **kw):
         runs.append((reviewer, rg.nous_model_name()))
+        (out_dir / "nous-model.txt").write_text(rg.nous_model_name() + "\n")
         return (clean_answer, "exit 0")
 
     monkeypatch.setattr(rg, "run_reviewer", track_run)
@@ -9703,3 +9709,94 @@ def test_nous_supplies_second_family_and_allows_second_nous_family_past_first_fi
     # Distinct family (xai) on `nous` IS allowed to run over zhipu's open findings.
     rg.cmd_review(SimpleNamespace(base="master", reviewer="nous", nous_model="x-ai/grok-4", fresh=False, budget=60))
     assert runs == [("nous", "x-ai/grok-4")]
+
+
+@pytest.mark.parametrize("reported_model", [None, "", "bad model name"])
+def test_nous_missing_or_invalid_reported_model_remains_supplemental(repo, tmp_path, monkeypatch, reported_model):
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "master")
+    key = rg.diff_key("master", head)
+    comments = [_comment(full_record(key, "CLEAN", 0, False, "codex", head=head, base=base))]
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_hermes = fake_bin / "hermes"
+    init_frame = {"type": "system", "subtype": "init"}
+    if reported_model is not None:
+        init_frame["model"] = reported_model
+    result_frame = {
+        "type": "result",
+        "exit_code": 0,
+        "text": ("Examined the full diff, base house rules, and changed files; verified "
+                 "every branch and edge case cleanly with no defects found.\n\nVERDICT: CLEAN"),
+    }
+    fake_hermes.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' {json.dumps(json.dumps(init_frame))}\n"
+        f"printf '%s\\n' {json.dumps(json.dumps(result_frame))}\n",
+        encoding="utf-8",
+    )
+    fake_hermes.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    def fake_post(pr, rec, heading, text):
+        rec.text = rg.render_body(rec, heading, text)
+        comments.append({"id": len(comments) + 1, "author_association": "OWNER", "body": rec.text})
+
+    monkeypatch.setattr(rg, "_resolve", lambda args: (9, "cirwel/unitares", key, "gemini/x"))
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {"private": False, "visibility": "public"})
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: _PATHS)
+    monkeypatch.setattr(rg, "base_policy_paths", lambda b: _PATHS)
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
+    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
+    monkeypatch.setattr(rg, "post_record", fake_post)
+    monkeypatch.setattr(rg, "finish_record", lambda *a, **k: 0)
+    monkeypatch.setattr(rg, "completed_review_exit", lambda repo, pr, key, head, result: result)
+
+    rc = rg.cmd_review(SimpleNamespace(
+        base="master", reviewer="nous", nous_model="z-ai/glm-5.3", fresh=False, budget=60,
+    ))
+    assert rc == rg.NEEDS_SECOND_FAMILY
+    posted_rec = rg.comment_record(comments[-1])
+    assert posted_rec is not None and posted_rec.reviewer == "nous" and posted_rec.model == ""
+    assert rg.record_family(posted_rec) is None
+    assert rg.passing_families(comments, key) == {"openai"}
+
+
+def test_nous_portal_http_402_utc_reset_and_agy_third_party_quota(monkeypatch, tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    now = datetime(2026, 12, 29, 23, 57, tzinfo=ZoneInfo("UTC")).timestamp()
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+
+    nous_msg = (
+        "NOUS_ERROR: HTTP 402: Your included Hermes usage for today is used up. "
+        "It resets at Dec 30, 8:47 AM UTC. To keep going now, turn on Keep going on credits."
+    )
+    with rg._nous_model("z-ai/glm-5.3"):
+        assert rg.remember_unavailable("nous", nous_msg, "exit 1")
+        hold = rg._provider_hold("nous")
+        assert hold["reason"] == "subscription"
+        expected_reset = datetime(2026, 12, 30, 8, 47, tzinfo=ZoneInfo("UTC")).timestamp()
+        assert abs(hold["retry_after"] - expected_reset) < 1.0
+    # Account-wide daily Nous exhaustion holds other Nous models too.
+    with rg._nous_model("x-ai/grok-4"):
+        assert rg.provider_cooldown("nous") == "subscription"
+
+    agy_payload = json.dumps({
+        "status": "ERROR",
+        "response": "",
+        "error": ("Third-party quota reached. Please switch to Gemini models or upgrade "
+                  "your subscription to increase your limits. Resets in 109h7m38s."),
+    })
+    with rg._agy_model("claude-opus-5-5-high"):
+        assert rg.remember_unavailable("antigravity", agy_payload, "exit 3")
+        agy_hold = rg._provider_hold("antigravity")
+        assert agy_hold["reason"] == "quota"
+        assert abs((agy_hold["retry_after"] - now) - (109 * 3600 + 7 * 60 + 38)) < 1.0
+    with rg._agy_model("gemini-4-neon-high"):
+        assert rg.provider_cooldown("antigravity") is None

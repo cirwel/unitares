@@ -3372,6 +3372,16 @@ def _reset_delay(message: str, now: float, default: int = PROVIDER_COOLDOWN_S) -
             if reset.timestamp() <= now:
                 reset = reset.replace(year=local.year + 1) if m[1] else reset + timedelta(days=1)
             delay = reset.timestamp() - now
+        elif m := re.search(r"\bresets at ([a-z]{3} \d{1,2}),\s*(\d{1,2}):(\d{2})\s*([ap]m)\s+UTC\b",
+                            message, re.I):
+            # Nous Portal prints UTC reset dates ("It resets at Dec 30, 8:47 AM UTC.").
+            utc = ZoneInfo("UTC")
+            local = datetime.fromtimestamp(now, utc)
+            reset = datetime.strptime(f"{m[1]} {local.year} {m[2]}:{m[3]}{m[4]}", "%b %d %Y %I:%M%p")
+            reset = reset.replace(tzinfo=utc)
+            if reset.timestamp() <= now:
+                reset = reset.replace(year=local.year + 1)
+            delay = reset.timestamp() - now
         elif m := re.search(r"\btry again at ([a-z]{3} \d{1,2})(?:st|nd|rd|th)?, "
                             r"(\d{4} \d{1,2}:\d{2} [ap]m)\b", message, re.I):
             # Codex prints the local date and time without a timezone.
@@ -3457,7 +3467,7 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
     if _CLAUDE_EPOCH_LIMIT.fullmatch(message):
         return "quota", message
     if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour|opus|sonnet|haiku|fable) )?limit|"
-                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:individual )?quota|"
+                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:(?:individual|third-party) )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
                 r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
                 message, re.I):
@@ -3671,13 +3681,22 @@ def _effective_agy_model(out_dir: Path) -> str:
     return recorded or agy_model_name()
 
 
-def _effective_nous_model(out_dir: Path) -> str:
-    """Model actually reported by the latest nous run in ``out_dir``."""
+def _reported_nous_model(out_dir: Path) -> str:
+    """Provider-reported model from the latest nous run, or '' when absent/invalid.
+
+    Never substitutes the requested model: completed review records must carry
+    provider-reported model provenance to earn classified family credit.
+    """
     try:
         recorded = (out_dir / "nous-model.txt").read_text().strip()
     except OSError:
-        recorded = ""
-    return recorded or nous_model_name()
+        return ""
+    return marker_model(recorded)
+
+
+def _effective_nous_model(out_dir: Path) -> str:
+    """Model key for nous cooldown/retry accounting: reported model, else requested."""
+    return _reported_nous_model(out_dir) or nous_model_name()
 
 
 def _repo_is_public(repo: str) -> tuple[bool, str]:
@@ -6086,6 +6105,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                      else _effective_nous_model(out_dir) if reviewer == "nous"
                      else "")
     eff_model = marker_model(eff_model_raw) if reviewer in MULTI_FAMILY_PROVIDERS else ""
+    completed_model = (_reported_nous_model(out_dir) if reviewer == "nous" else eff_model)
     with _private_output(out_dir / "review.txt") as result:
         result.write(text if parsed else f"{note}\n\n{text}")
     if parsed is None:
@@ -6102,7 +6122,8 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                 outage = remember_unavailable(reviewer, text, note)
         partial = partial_finding_count(answer)
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
-                     model=eff_model, provider_outage=bool(outage and not partial))
+                     model=(completed_model if partial else eff_model),
+                     provider_outage=bool(outage and not partial))
         # Never send a CLI error, account detail or arbitrary exception to GitHub.
         if partial:
             heading = f"FINDINGS({partial}) (incomplete review)"
@@ -6122,9 +6143,11 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         elif reviewer == "nous":
             with _nous_model(eff_model_raw):
                 clear_provider_cooldown(reviewer, started)
+            if eff_model_raw != nous_model_name():
+                clear_provider_cooldown(reviewer, started)
         else:
             clear_provider_cooldown(reviewer, started)
-        rec = Record(key, verdict, n, False, reviewer, model=eff_model)
+        rec = Record(key, verdict, n, False, reviewer, model=completed_model)
         heading = "CLEAN" if verdict == "CLEAN" else f"FINDINGS({n})"
     stamp_record(rec, args.base, "fix" if followup else "full", text,
                  argparse.Namespace(review_id=review_run_id,
