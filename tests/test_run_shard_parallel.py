@@ -122,16 +122,22 @@ def test_parallel_runner_combines_coverage_and_timings_and_isolates_sentinel(
     )
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_one.py").write_text(
-        "import os\nfrom pkg.mod import add\n"
+        "import os\nfrom pathlib import Path\nfrom pkg.mod import add\n"
         "def test_add():\n"
         "    assert add(1, 2) == 3\n"
         "    assert os.environ.get('SENTINEL_LOG_FILE', '').endswith('.log')\n"
+        "    state_root = os.environ.get('UNITARES_TEST_AGENT_STATE_ROOT', '')\n"
+        "    assert state_root and Path(state_root).is_dir()\n"
+        "    (Path(state_root) / 'marker_one').write_text(state_root)\n"
     )
     (tmp_path / "tests" / "test_two.py").write_text(
-        "import os\nfrom pkg.mod import mul\n"
+        "import os\nfrom pathlib import Path\nfrom pkg.mod import mul\n"
         "def test_mul():\n"
         "    assert mul(2, 3) == 6\n"
         "    assert os.environ.get('SENTINEL_LOG_FILE', '').endswith('.log')\n"
+        "    state_root = os.environ.get('UNITARES_TEST_AGENT_STATE_ROOT', '')\n"
+        "    assert state_root and Path(state_root).is_dir()\n"
+        "    (Path(state_root) / 'marker_two').write_text(state_root)\n"
     )
 
     cov_path = tmp_path / ".coverage.shard"
@@ -209,4 +215,37 @@ def test_combine_coverage_fails_closed_when_worker_data_missing(tmp_path: Path):
     target = tmp_path / ".coverage.out"
     with pytest.raises(RuntimeError, match="missing worker coverage"):
         runner._combine_coverage([cov_a, cov_b], target, require_all=True, cwd=tmp_path)
+
+
+def test_parallel_workers_receive_distinct_agent_state_roots(tmp_path: Path):
+    roots_file = tmp_path / "roots.txt"
+    (tmp_path / "tests").mkdir()
+    for name in ("a", "b"):
+        (tmp_path / "tests" / f"test_{name}.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            f"def test_{name}():\n"
+            "    root = os.environ['UNITARES_TEST_AGENT_STATE_ROOT']\n"
+            f"    with open({str(roots_file)!r}, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(root + '\\n')\n"
+        )
+    proc = _run_cli(tmp_path, ["--workers", "2", "--targets", "tests", "--", "-q"])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    roots = [line.strip() for line in roots_file.read_text().splitlines() if line.strip()]
+    assert len(roots) == 2
+    assert len(set(roots)) == 2
+
+
+def test_conftest_isolates_agent_state_from_shared_repo_data():
+    from src.agent_state import get_state_file
+    from src.governance_monitor import UNITARESMonitor
+
+    repo_agents_dir = (ROOT / "data" / "agents").resolve()
+    state_file = get_state_file("test_isolation_check").resolve()
+    assert not state_file.is_relative_to(repo_agents_dir)
+
+    mon = UNITARESMonitor("test_isolation_monitor_check", load_state=False)
+    mon.save_persisted_state()
+    assert not (repo_agents_dir / "test_isolation_monitor_check_state.json").exists()
+    assert (state_file.parent / "test_isolation_monitor_check_state.json").is_file()
+
 

@@ -563,9 +563,51 @@ def _isolate_repo_data_writers(tmp_path_factory):
     mp.setattr(sequential_calibration, "DEFAULT_STATE_FILE", seq_file)
     mp.setattr(sequential_calibration, "_sequential_calibration_tracker_instance", None)
 
+    # Isolate agent state files (data/agents/{agent_id}_state.json) per worker
+    # so concurrent pytest workers never race on or delete each other's files.
+    env_state_root = os.environ.get("UNITARES_TEST_AGENT_STATE_ROOT")
+    agent_state_root = Path(env_state_root) if env_state_root else (root / "agent_state")
+    (agent_state_root / "data" / "agents").mkdir(parents=True, exist_ok=True)
+    global _ISOLATED_AGENT_STATE_ROOT
+    prev_state_root = _ISOLATED_AGENT_STATE_ROOT
+    _ISOLATED_AGENT_STATE_ROOT = agent_state_root
+
+    import src.agent_monitor_state as agent_monitor_state
+    mp.setattr(agent_monitor_state, "project_root", agent_state_root)
+
+    import src._imports as _imports
+    import src.governance_monitor as governance_monitor_mod
+
+    real_repo_root = Path(__file__).resolve().parent.parent
+
+    def _wrap_persisted_state(orig_fn):
+        def _wrapped(self, *args, **kwargs):
+            prev = getattr(_imports, "_project_root", None)
+            if prev is None or Path(prev).resolve() == real_repo_root:
+                _imports._project_root = agent_state_root
+                try:
+                    return orig_fn(self, *args, **kwargs)
+                finally:
+                    _imports._project_root = prev
+            return orig_fn(self, *args, **kwargs)
+
+        return _wrapped
+
+    mp.setattr(
+        governance_monitor_mod.UNITARESMonitor,
+        "load_persisted_state",
+        _wrap_persisted_state(governance_monitor_mod.UNITARESMonitor.load_persisted_state),
+    )
+    mp.setattr(
+        governance_monitor_mod.UNITARESMonitor,
+        "save_persisted_state",
+        _wrap_persisted_state(governance_monitor_mod.UNITARESMonitor.save_persisted_state),
+    )
+
     try:
         yield root
     finally:
+        _ISOLATED_AGENT_STATE_ROOT = prev_state_root
         mp.undo()
 
 
@@ -908,11 +950,22 @@ def _isolate_drift_telemetry(tmp_path, monkeypatch):
     dt_module._telemetry = old
 
 
+_ISOLATED_AGENT_STATE_ROOT: Path | None = None
+
+
+def _agent_state_root() -> Path:
+    if _ISOLATED_AGENT_STATE_ROOT is not None:
+        return _ISOLATED_AGENT_STATE_ROOT
+    env_state_root = os.environ.get("UNITARES_TEST_AGENT_STATE_ROOT")
+    if env_state_root:
+        return Path(env_state_root)
+    return Path(__file__).parent.parent
+
+
 @pytest.fixture(autouse=True, scope="session")
-def _cleanup_stale_ghost_files():
-    """Remove test agent files left over from previous test runs."""
-    from pathlib import Path
-    agents_dir = Path(__file__).parent.parent / "data" / "agents"
+def _cleanup_stale_ghost_files(_isolate_repo_data_writers):
+    """Remove test agent files left over in this worker's isolated agents dir."""
+    agents_dir = _agent_state_root() / "data" / "agents"
     if agents_dir.exists():
         for pattern in ["test_*_state.json", ".test_*_state.lock",
                         "mcp_*test*_state.json", ".mcp_*test*_state.lock"]:
@@ -925,17 +978,17 @@ def _cleanup_stale_ghost_files():
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_ghost_agent_state_files():
+def _cleanup_ghost_agent_state_files(_isolate_repo_data_writers):
     """
     Remove agent state files created during each test.
 
     Tests that call dispatch_tool("process_agent_update") or create
     UNITARESMonitor instances with load_state=True auto-save state to
-    data/agents/{agent_id}_state.json. Without per-test cleanup, these
-    accumulate and can cause cross-test contamination.
+    data/agents/{agent_id}_state.json inside this worker's isolated state root.
+    Without per-test cleanup, these accumulate and can cause cross-test
+    contamination.
     """
-    from pathlib import Path
-    agents_dir = Path(__file__).parent.parent / "data" / "agents"
+    agents_dir = _agent_state_root() / "data" / "agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
     pre_existing = set(agents_dir.iterdir())
 

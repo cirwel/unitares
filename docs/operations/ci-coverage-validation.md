@@ -78,7 +78,9 @@ Each `test_shard` job runs its resolved `"${targets[@]}"` through
 deterministically packs the shard's test files across up to four parallel
 `pytest` subprocesses on the same runner without adding GitHub Actions jobs or
 changing the matrix legs. Each worker uses its own pytest `cache_dir`,
-`SENTINEL_LOG_FILE`, and `.coverage.w<n>` data file (leaving `TMPDIR` intact so
+`SENTINEL_LOG_FILE`, `UNITARES_TEST_AGENT_STATE_ROOT` (redirecting `data/agents`
+state files and per-test ghost-file cleanup out of the shared checkout), and
+`.coverage.w<n>` data file (leaving `TMPDIR` intact so
 Unix-socket `sun_path` bounds hold), while live PostgreSQL tests continue to
 serialize across worker processes through `tests/test_db_utils.py`'s
 `/tmp/unitares-test-db-governance_test.lock` flock. After all workers finish,

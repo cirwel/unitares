@@ -181,12 +181,17 @@ def coverage_enabled(pytest_args: Sequence[str]) -> bool:
 
 
 def _extract_summary_line(log_text: str) -> str:
-    for line in reversed(log_text.splitlines()):
-        stripped = line.strip()
-        if stripped and any(
-            tok in stripped for tok in ("passed", "failed", "error", "skipped", "no tests ran")
+    lines = [line.strip() for line in log_text.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith("=") and line.endswith("=") and any(
+            tok in line for tok in ("passed", "failed", "error", "skipped", "no tests ran")
         ):
-            return stripped
+            return line
+    for line in reversed(lines):
+        if any(
+            tok in line for tok in ("passed", "failed", "error", "skipped", "no tests ran")
+        ):
+            return line
     return "(no summary line)"
 
 
@@ -316,10 +321,14 @@ def run_parallel(
 
         for idx, bucket in enumerate(buckets):
             log_path = workdir / f"worker-{idx}.log"
+            agent_state_root = workdir / f"agent_state_w{idx}"
+            agent_state_root.mkdir()
             env = dict(os.environ)
-            # Isolate per-worker sentinel log without altering TMPDIR (short
-            # default TMPDIR preserves AF_UNIX sun_path socket bounds).
+            # Isolate per-worker sentinel log and agent-state root without
+            # altering TMPDIR (short default TMPDIR preserves AF_UNIX sun_path
+            # socket bounds).
             env["SENTINEL_LOG_FILE"] = str(workdir / f"sentinel-w{idx}.log")
+            env["UNITARES_TEST_AGENT_STATE_ROOT"] = str(agent_state_root)
             cmd: list[str] = [
                 sys.executable,
                 "-m",
