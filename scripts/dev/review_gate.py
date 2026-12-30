@@ -5878,17 +5878,18 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         next_step = ("no other automated provider is eligible now (disabled, cooling down or exhausted "
                      "on this diff)")
     if "meta" in eligible:
-        next_step += (". With existing authorized access, record an independent hosted Muse "
-                      "review with --reviewer-name hosted:cli or hosted:t3 and --served-model "
-                      "from the completed turn")
+        next_step += (". With existing authorized access, use ./scripts/dev/review.sh record FILE "
+                      "--independent for a hosted Muse review with --reviewer-name hosted:cli "
+                      "or hosted:t3 and --served-model from the completed turn")
     if eligible == ["meta"]:
         next_step += ". " + _META_ONLY_GUIDANCE.rstrip(".")
+    if other := [family for family in eligible if family != "meta"]:
+        next_step += (". For an independent review from " + ", ".join(other)
+                      + ", use ./scripts/dev/review.sh record --independent with the verified model ID")
     subject_phrase = (f"{sensitive[0]} is security-sensitive"
                       if sensitive else "this PR is classified as capability")
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
-          f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}. "
-          "Or record an independent review under a name that carries its model family "
-          "(e.g. gemini-…, gpt-…, glm-…, grok-4.7, deepseek-…) with ./scripts/dev/review.sh record --independent.")
+          f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}.")
     return NEEDS_SECOND_FAMILY
 
 
@@ -6350,7 +6351,8 @@ def cmd_record(args) -> int:
     served = getattr(args, "served_model", "")
     if served or args.reviewer_name in _HOSTED_MUSE_HOSTS:
         if args.reviewer_name not in _HOSTED_MUSE_HOSTS or _review_credit(args.reviewer_name, served) != "meta":
-            raise SystemExit("review_gate: expected hosted:cli or hosted:t3 and an exact supported --served-model")
+            raise SystemExit("review_gate: expected hosted:cli or hosted:t3 and an exact --served-model "
+                             "from the completed turn. Supported IDs: " + ", ".join(sorted(_HOSTED_MUSE)))
     heading = (f"{verdict if verdict == 'CLEAN' else f'FINDINGS({n})'} "
                f"(recorded, reviewed by {args.reviewer_name})")
     if args.emit:

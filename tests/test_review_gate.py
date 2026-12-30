@@ -4845,6 +4845,7 @@ def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
     assert rg.MUSE_MODEL in hint and hint.count("meta") == 1
     assert not rg.muse_reviewer_for({"meta"}, {"openai"}, "origin/master", ["new.py"], True)
     assert pair(clean) == {"google", "meta"}
+    assert pair(clean, families={"meta"}) == {"meta"}
     assert pair(clean, families=set()) == set()
     assert pair(clean, families={"openai"}) == {"openai"}
     assert pair(clean, authors=set()) == {"google"}
@@ -7892,6 +7893,7 @@ def test_manual_meta_notice_distinguishes_exhausted_families(monkeypatch, capsys
         out = capsys.readouterr().out
         assert "operator decision" in out and "cooling down" not in out
         assert ("hosted:cli" in out) == ("meta" not in excluded)
+        assert "gemini-" not in out and "For an independent review from" not in out
 
 
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
@@ -8008,6 +8010,7 @@ def test_hosted_muse_records_share_one_family(repo, tmp_path, capsys, monkeypatc
 
 
 @pytest.mark.parametrize("host,model", [
+    ("Hosted:CLI", "muse-wonder-1.0"), ("hosted:cli", "muse-ember-1.1-contributor"),
     ("hosted:unknown", "muse-wonder-1.0"), ("hosted:localcli", "muse-wonder-1.0"),
     ("hosted:codex2gemini", "muse-wonder-1.0"),
     ("hosted:t3", ""), ("hosted:t3", "muse-glimmer-1.5:30b"),
@@ -8042,9 +8045,26 @@ def test_hosted_disposition_cannot_supply_or_replace_model():
     assert coverage("muse-ember-1.0", "muse-ember-1.0") == {"meta"}
 
 
+def test_hosted_post_requires_independence_and_full_source(monkeypatch, tmp_path):
+    _sensitive_manual(monkeypatch, comments=[_comment(full_record("k", "CLEAN", 0, False, "codex"))])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: posted.append(rec))
+    path = tmp_path / "review.txt"
+    path.write_text(_REASONED)
+    args = ["record", str(path), "--reviewer-name", "hosted:t3", "--served-model", "muse-spark-1.3"]
+    with pytest.raises(SystemExit, match="independent"):
+        rg.main(args)
+    with pytest.raises(SystemExit, match="reviewed-from"):
+        rg.main([*args, "--independent", "--scope", "fix"])
+    assert not posted
+    assert rg.main([*args, "--independent"]) == 0
+    assert len(posted) == 1 and posted[0].model == "muse-spark-1.3"
+    assert rg.record_family(posted[0]) == "meta" and posted[0].full()
+
+
 def test_hosted_record_rejects_missing_or_misplaced_model(tmp_path):
     path = tmp_path / "review.txt"
-    path.write_text("Checked the complete diff and callers.\nVERDICT: CLEAN\n")
+    path.write_text(_REASONED)
     for flags in [["hosted:t3"], ["hosted:cli", "--served-model", "muse-glimmer-1.5:30b"],
                   ["codex", "--served-model", "muse-wonder-1.0"]]:
         with pytest.raises(SystemExit, match="served-model"):

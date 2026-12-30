@@ -628,8 +628,10 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     --served-model muse-wonder-1.0` (use `hosted:t3` for T3 and replace the
     example ID with the actual one). Use the GitHub App wrapper where required.
     This is a trusted recorder's attestation. The gate checks the marker
-    against `_HOSTED_MUSE` and does not query the provider. Preserve suffixes
-    such as `-contributor`. Leave ambiguous executions uncredited. Local
+    against `_HOSTED_MUSE` and does not query the provider. Keep the exact ID.
+    The only supported suffixed ID is `muse-wonder-1.0-contributor`.
+    Leave other variants and ambiguous executions uncredited. A follow-up
+    can preserve existing coverage only. It cannot add a family. Local
     Glimmer follows the separate policy below. A Muse author excludes Meta.
   - Only capability PRs with known paths entirely outside the sensitive list
     and the gate itself can pair an independent hosted pass with a verified
