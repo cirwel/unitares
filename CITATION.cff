@@ -1,9 +1,9 @@
 cff-version: 1.2.0
 title: "UNITARES: accountability infrastructure for long-running AI agents"
 message: >
-  If you use UNITARES, cite the software entry below. The preferred-citation
-  article is the companion v6 paper on the EISV state-estimation model
-  (Feb–Apr 2026 study), not a specification of the full accountability kernel.
+  If you use UNITARES, cite the software entry below. The companion v6 paper
+  (listed under references) covers the Feb–Apr 2026 EISV state-estimation model
+  and calibration study rather than the full accountability kernel.
 type: software
 version: "5.2.0"
 date-released: "2026-12-23"
@@ -23,15 +23,16 @@ keywords:
   - Model Context Protocol
   - multi-agent systems
   - runtime state telemetry
-preferred-citation:
-  type: article
-  title: "UNITARES: Information-Theoretic Governance of Heterogeneous Agent Fleets"
-  authors:
-    - family-names: Wang
-      given-names: Kenny
-      affiliation: "CIRWEL Systems"
-      orcid: "https://orcid.org/0009-0006-7544-2374"
-  year: 2026
-  doi: 10.5281/zenodo.19647159
-  url: "https://github.com/CIRWEL/unitares-paper-v6"
-  license: CC-BY-4.0
+references:
+  - type: article
+    title: "UNITARES: Information-Theoretic Governance of Heterogeneous Agent Fleets"
+    authors:
+      - family-names: Wang
+        given-names: Kenny
+        affiliation: "CIRWEL Systems"
+        orcid: "https://orcid.org/0009-0006-7544-2374"
+    year: 2026
+    doi: 10.5281/zenodo.19647159
+    url: "https://github.com/CIRWEL/unitares-paper-v6"
+    license: CC-BY-4.0
+    notes: "Companion paper on the Feb–Apr 2026 EISV state-estimation model and calibration study (not a specification of the full accountability kernel)."
