@@ -758,8 +758,9 @@ during outages.
    One numbered line per finding (`1. fixed in <sha>` or `1. rebutted: <why>`).
    Copy `--reviewer` and `--cites` verbatim from the open record. CI checks the
    diff key and count, plus the `#pullrequestreview-…` URL for native reviews.
-   [Muse family credit](local-pr-review.md#review-with-muse-glimmer) also
-   requires the exact reviewer and review comment URL.
+   On every PR, closing a Muse finding requires the exact `muse-local@<digest>`
+   reviewer and the original review comment URL, even when the review
+   cannot earn [Meta credit](local-pr-review.md#review-with-muse-glimmer).
 
 Fresh same-model contexts count for ordinary code; sensitive diffs also need a
 distinct model family. Name the reviewer honestly in `--reviewer-name`.

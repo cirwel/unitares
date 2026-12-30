@@ -30,10 +30,11 @@ earlier head or a targeted fix check cannot supply Meta coverage. An
 advisory review of selected files remains advisory.
 
 For a Muse finding, `review.sh dispose` binds the response to the original
-run ID, head and base. With [offline dispositions](github-workflow-conventions.md#recording-a-review-without-gh),
-pass the exact review comment URL to `--cites`. The gate matches the generated
-heading to the latest verified Muse run for this head and diff. A response
-to an earlier run cannot clear a newer finding for Meta credit.
+run ID, head and base. For [offline dispositions](github-workflow-conventions.md#recording-a-review-without-gh)
+on any PR, copy the full `muse-local@<digest>` name into `--reviewer` and the
+original review comment URL into `--cites`. The response closes findings only
+for that run. Only the latest verified full Muse review of the current head
+and diff can earn Meta credit.
 
 ### Other local reviews
 

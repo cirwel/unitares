@@ -5981,15 +5981,12 @@ def cmd_dispose(args) -> int:
 
 
 def _dispose_emit(args) -> int:
-    """`dispose --emit`: the disposition body, without gh.
+    """Render a disposition offline. Copy the count, reviewer and URL from the open record.
 
-    Offline there is no way to read the open FINDINGS record, so the caller
-    names it: its finding count, its reviewer and its URL, all as shown on the
-    PR. CI checks only the diff key, the count, and a native-review URL
-    (`_cited_native_review`); a wrong count or key leaves the findings open.
-    Any other cite, and the reviewer, are NOT verified: CI answers the latest
-    open FINDINGS record with the same count, and the check shows whatever
-    reviewer was passed. Copy both from the open record exactly.
+    CI matches the diff key and finding count. Native reviews use the cited
+    review URL. To close a Muse finding on any PR, the marker must name the
+    exact muse-local@<digest> reviewer and the generated heading must cite
+    the original comment URL. This applies even without Meta credit.
     """
     missing = [f for f in ("findings", "reviewer", "cites") if getattr(args, f, None) in (None, "")]
     if missing:
