@@ -104,7 +104,8 @@ does not move a pass past a newer failure. A mismatch, unreadable input or old
 pass without a digest requires a recheck. A recorded failure still needs a
 later pass. Omitting `local_tests` keeps historical replay independent of disk.
 
-Use distinct relative file paths. The checker normalizes redundant separators
+Bind only evidence checks that accept test tool results at the
+`tool_observed` grade or below. Use distinct relative file paths. The checker normalizes redundant separators
 and dots and rejects symlinks below the chosen root. Only run trusted commands
 in a stable workspace. Recovery reads declared local
 paths and never executes a command from evidence. The digest cannot authenticate

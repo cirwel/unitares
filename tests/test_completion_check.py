@@ -1005,7 +1005,7 @@ def test_recovery_never_runs_a_command_and_preserves_replay(local_test, tmp_path
         evaluate_claim(checks, records, claim, local_tests={"typo": local_test})
 
 
-@pytest.mark.parametrize("files", [(), ("../outside",), ("/outside",), ("a", "a")])
+@pytest.mark.parametrize("files", [(), ("../outside",), ("/outside",), ("a", "a"), ("C:outside",), ("dir/C:outside",)])
 def test_invalid_test_input_lists(local_test, files):
     from dataclasses import replace
 
@@ -1085,3 +1085,16 @@ def test_recovery_rejects_conflicting_outcomes_and_extra_fields(local_test):
     assert local_test.latest_pass("C1", evidence) is None
     with pytest.raises(CompletionCheckError, match="observed_command"):
         _recover(local_test, dict(item, observed_command={"exit_code": 0}))
+
+
+@pytest.mark.parametrize("rule", [
+    {"tool_kinds": ["command"]}, {"accepts": ["finding"]},
+    {"min_grade": "externally_verified"}, {"kind": "review"},
+])
+def test_incompatible_local_test_contract_is_rejected(local_test, rule):
+    from scripts.eval.completion_check import evaluate_claim
+
+    checks = parse_contract({"checks": [{"id": "C1", **rule}]})
+    claim = {"id": "done", "type": "checkin", "at": "2026-12-17T11:00:00Z"}
+    with pytest.raises(CompletionCheckError, match="invalid local test binding"):
+        evaluate_claim(checks, [claim], claim, local_tests={"C1": local_test})

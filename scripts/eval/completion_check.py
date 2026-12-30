@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 import sys
@@ -72,6 +72,11 @@ class CompletionCheckError(ValueError):
     """Raised when a fixture or contract is malformed."""
 
 
+def _valid_local_id(check_id: str) -> bool:
+    token = f"[check:{check_id}]"
+    return len(token) <= 400 and CHECK_TOKEN.fullmatch(token) is not None
+
+
 @dataclass(frozen=True, slots=True)
 class LocalTest:
     """Trusted local configuration, never loaded from a fixture or a check-in."""
@@ -81,25 +86,31 @@ class LocalTest:
     files: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        if isinstance(self.files, str) or isinstance(self.argv, str):
+            raise CompletionCheckError("provide separate arguments and input paths")
         names = tuple(Path(name).as_posix() for name in self.files)
+        object.__setattr__(self, "argv", tuple(self.argv))
         object.__setattr__(self, "files", names)
         if not self.argv or not names or len(set(names)) != len(names):
             raise CompletionCheckError("expected a command and distinct test inputs")
         for name in self.files:
             path = Path(name)
-            if not path.parts or path.is_absolute() or ".." in path.parts:
+            if (
+                not path.parts or path.anchor or ".." in path.parts
+                or any(PureWindowsPath(part).anchor for part in path.parts)
+            ):
                 raise CompletionCheckError("expected a relative input path under the test root")
 
     def _summary(self, check_id: str) -> str:
         token = f"[check:{check_id}]"
-        if not CHECK_TOKEN.fullmatch(token) or len(token) > 400:
+        if not _valid_local_id(check_id):
             raise CompletionCheckError("invalid local test check ID")
         inputs = []
         for name in sorted(self.files):
             path = self.root
             for part in Path(name).parts:
                 path = path / part
-                if path.is_symlink():
+                if path.is_symlink() or path.is_junction():
                     raise OSError("symlink in local test inputs")
             if not path.is_file():
                 raise FileNotFoundError(name)
@@ -751,7 +762,14 @@ def evaluate_claim(
     without running the command or taking any paths from the recorded claim.
     """
     bindings = local_tests or {}
-    evidence_ids = {check.id for check in checks if check.kind == "evidence"}
+    evidence_ids = {
+        check.id for check in checks
+        if check.kind == "evidence"
+        and "tool_result" in check.accepts
+        and (not check.tool_kinds or "test" in check.tool_kinds)
+        and _RANK[check.min_grade] <= _RANK[TOOL_OBSERVED]
+        and _valid_local_id(check.id)
+    }
     for key, test in bindings.items():
         if key not in evidence_ids or not isinstance(test, LocalTest):
             raise CompletionCheckError(f"invalid local test binding for {key}")
