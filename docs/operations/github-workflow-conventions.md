@@ -944,8 +944,10 @@ update-branch loop (`unitares-governance-plugin` uses manual
 
 - **Pinning:** Pins head + diff fingerprint in its own state file; post-label
   commits, unverified diff changes (without
-  `scripts/ops/verify_clean_base_merge.py` proof), or labels >15m old lapse
-  until renewed (pushes fixing findings need a fresh declaration).
+  `scripts/ops/verify_clean_base_merge.py` proof), or labels first seen
+  unpinned more than 15 minutes after application lapse until renewed (once
+  pinned, a declaration remains eligible across long CI or review waits; pushes
+  fixing findings need a fresh declaration).
 - **Preflight & `review-requested`:** Adds `review-requested` when no passing
   review exists (including `action_required` for a missing family) and neither
   `review-requested` nor `no-auto-review` is set — deferred until preflight
