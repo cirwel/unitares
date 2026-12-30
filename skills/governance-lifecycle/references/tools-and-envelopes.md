@@ -6,7 +6,7 @@ mapping primary workflow names to raw implementation tools, checking
 unauthenticated diagnostic behavior, choosing between `consult` and `dialectic`,
 or handling `knowledge_changes` pointers.
 
-## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.12.0)
+## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.13.0)
 
 Interface contract 1.13.0 and later separates the complete negotiated catalog
 from the initial transport advertisement. MCP, REST, and stdio start with a
@@ -102,8 +102,12 @@ replies omit session keys.
   project the operator listed, but not its git history. A failure with
   `failure.upstream.hint` means the host ran but gave no usable answer, which is
   usually the brief, not an outage; follow `recovery.action`. *(Advertised)*
-- `file_claim(action="check"|"claim"|"release", ...)` — advisory edit claims on
-  absolute `paths`; release with `file_claim(action="release", all=true)`.
+- `file_claim(action="check"|"claim"|"release", ...)` — advisory edit claims.
+  A bound session can check without filters to see claims across checkouts.
+  A `paths` filter matches only the absolute paths you supply. On a successful
+  claim, an exact `work` label match returns one example per other agent in
+  `related_claims` (up to three agents). Check `has_more_related` for more.
+  Coordinate before editing. Release with `file_claim(action="release", all=true)`.
   *(Advertised)*
 - `list_tools()` / `describe_tool()` / `use_tool()` — inspect and invoke the
   complete catalog. *(Advertised)*
