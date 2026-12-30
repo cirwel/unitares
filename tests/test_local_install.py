@@ -509,14 +509,13 @@ def test_a_refused_agent_is_told_and_leaves_no_process_behind(tmp_path):
         server.server_close()
 
 
-def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
+def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(tmp_path):
     pytest.importorskip("pixeltable_pgserver")
-    # Few enough characters, too many bytes for the database's socket.
-    home = Path(tempfile.gettempdir()) / f"uni{os.getpid()}" / ("\u6587" * 25)
-    assert len(str(home)) < 90
-    home.mkdir(parents=True)
-    request.addfinalizer(lambda: shutil.rmtree(home.parent, ignore_errors=True))
-    command, env = _command(home, 1)
+    server_dir = tmp_path / "s"
+    server_dir.mkdir(parents=True)
+    # Invalid settings fail inside serve() before PostgreSQL starts.
+    local_install.settings_file(server_dir).write_text("file_claims = 0\n", encoding="utf-8")
+    command, env = _command(tmp_path, 1)
     begin = time.monotonic()
     agents = [
         subprocess.Popen(command, env=env, cwd=REPO, text=True, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -524,7 +523,7 @@ def test_a_failed_start_is_reported_quickly_to_every_waiting_agent(request):
     ]
     for agent in agents:
         _, errors = agent.communicate(timeout=60)
-        assert agent.returncode == 1 and "is too long; set UNITARES_LOCAL_HOME" in errors
+        assert agent.returncode == 1 and "file_claims must be true or false" in errors
     assert time.monotonic() - begin < 45
 
 
@@ -983,6 +982,180 @@ def test_long_pgdata_path_error_names_the_byte_limit(monkeypatch, tmp_path):
     with pytest.raises(local_install.LocalInstallError) as caught:
         local_install._check_pgdata_path(long_home)
     assert "is too long; set XDG_DATA_HOME to a shorter one" in str(caught.value)
+
+
+def test_long_pgdata_path_uses_private_0700_socket_root_for_non_root(monkeypatch, tmp_path):
+    short_home = Path("/tmp/u-short")
+    pgdata, sock_root = local_install._prepare_pg_socket_root(short_home)
+    assert pgdata == short_home / "database"
+    assert sock_root is None
+
+    long_home = tmp_path / ("a" * 90)
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
+
+    # Non-root with long path gets a short owner-only 0700 socket root.
+    pgdata, sock_root = local_install._prepare_pg_socket_root(long_home)
+    try:
+        assert pgdata == long_home / "database"
+        assert sock_root is not None and sock_root.is_dir()
+        assert (sock_root.stat().st_mode & 0o777) == 0o700
+        assert len(os.fsencode(sock_root)) + local_install._PGSERVER_HASH_SUFFIX_BYTES <= local_install._MAX_PGDATA_BYTES
+    finally:
+        if sock_root is not None:
+            sock_root.rmdir()
+
+    # Prefers an existing short 0700 XDG_RUNTIME_DIR owned by the caller.
+    short_xdg = Path(local_install.tempfile.mkdtemp(prefix="ux-", dir="/tmp"))
+    try:
+        short_xdg.chmod(0o700)
+        owner_uid = short_xdg.stat().st_uid
+        monkeypatch.setattr(local_install.os, "geteuid", lambda: owner_uid)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_xdg))
+        _, xdg_sock = local_install._prepare_pg_socket_root(long_home)
+        try:
+            assert xdg_sock is not None and xdg_sock.parent == short_xdg
+            assert (xdg_sock.stat().st_mode & 0o777) == 0o700
+        finally:
+            if xdg_sock is not None:
+                xdg_sock.rmdir()
+
+        # Ignores a group/world-accessible XDG_RUNTIME_DIR.
+        short_xdg.chmod(0o755)
+        _, fallback_sock = local_install._prepare_pg_socket_root(long_home)
+        try:
+            assert fallback_sock is not None and fallback_sock.parent != short_xdg
+            assert (fallback_sock.stat().st_mode & 0o777) == 0o700
+        finally:
+            if fallback_sock is not None:
+                fallback_sock.rmdir()
+    finally:
+        short_xdg.rmdir()
+
+    # Multibyte path: few characters (< 90), but > 80 UTF-8 bytes.
+    multibyte_home = Path("/tmp") / f"u{os.getpid()}" / ("\u6587" * 25)
+    assert len(str(multibyte_home)) < 90
+    assert len(os.fsencode(multibyte_home / "database")) > local_install._MAX_PGDATA_BYTES
+    _, mb_sock = local_install._prepare_pg_socket_root(multibyte_home)
+    try:
+        assert mb_sock is not None and mb_sock.is_dir()
+        assert (mb_sock.stat().st_mode & 0o777) == 0o700
+        assert len(os.fsencode(mb_sock)) + local_install._PGSERVER_HASH_SUFFIX_BYTES <= local_install._MAX_PGDATA_BYTES
+    finally:
+        if mb_sock is not None:
+            mb_sock.rmdir()
+
+    # Root still refuses long pgdata paths (pixeltable_pgserver chmods fallback to 0777 for pgserver).
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 0)
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(long_home)
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(multibyte_home)
+
+    # No short candidate parent falls back to the same clear byte-limit error.
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(local_install, "_private_socket_parent_candidates", lambda: [])
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install._prepare_pg_socket_root(long_home)
+
+
+def test_serve_wires_and_cleans_private_socket_root_and_refuses_root_before_install(
+    monkeypatch, tmp_path
+):
+    long_home = tmp_path / ("a" * 90)
+    seen: dict[str, object] = {}
+
+    class FakePostgresServer:
+        runtime_path = None
+
+    class FakeDatabase:
+        def get_uri(self, name):
+            return f"postgresql:///{name}"
+
+        def cleanup(self):
+            seen["cleaned_db"] = True
+
+    class FakeChild:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_get_server(pgdata):
+        seen["pgdata"] = pgdata
+        seen["runtime_path"] = FakePostgresServer.runtime_path
+        seen["runtime_exists_during_start"] = (
+            FakePostgresServer.runtime_path is not None
+            and Path(FakePostgresServer.runtime_path).is_dir()
+        )
+        seen["runtime_mode"] = (
+            Path(FakePostgresServer.runtime_path).stat().st_mode & 0o777
+            if FakePostgresServer.runtime_path is not None
+            else None
+        )
+        return FakeDatabase()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pixeltable_pgserver",
+        types.SimpleNamespace(PostgresServer=FakePostgresServer, get_server=fake_get_server),
+    )
+    monkeypatch.setattr(local_install, "_refuse_root_where_others_have_accounts", lambda: None)
+    monkeypatch.setattr(local_install.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(local_install.subprocess, "Popen", FakeChild)
+    monkeypatch.setattr(local_install, "server_home", lambda: long_home)
+    monkeypatch.setattr(local_install, "prepare_database", lambda *args: None)
+    monkeypatch.setattr(local_install, "trial_database", lambda: tmp_path / "no-trial.sqlite3")
+    monkeypatch.setattr(local_install, "_choose_port", lambda: 9)
+
+    install_calls: list[Path] = []
+    monkeypatch.setattr(
+        local_install, "install_program", lambda h: install_calls.append(h) or tmp_path
+    )
+
+    # Root refuses before install_program runs or settings.toml is written.
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 0)
+    with pytest.raises(local_install.LocalInstallError, match="is too long"):
+        local_install.serve()
+    assert install_calls == []
+    assert not local_install.settings_file(long_home).exists()
+
+    # Non-root wires PostgresServer.runtime_path to a 0700 dir and removes it on exit.
+    monkeypatch.setattr(local_install.os, "geteuid", lambda: 1000)
+    assert local_install.serve() == 0
+    assert seen["pgdata"] == long_home / "database"
+    assert seen["runtime_exists_during_start"] is True
+    assert seen["runtime_mode"] == 0o700
+    assert seen["cleaned_db"] is True
+    assert not Path(seen["runtime_path"]).exists()
+
+
+def test_real_pgserver_starts_on_long_pgdata_with_private_socket_root(tmp_path):
+    pgserver = pytest.importorskip("pixeltable_pgserver")
+    if os.geteuid() == 0:
+        pytest.skip("non-root private socket root test")
+    long_home = tmp_path / ("long-pgdata-" + "x" * 75)
+    long_home.mkdir(parents=True)
+    assert len(os.fsencode(long_home / "database")) > local_install._MAX_PGDATA_BYTES
+
+    pgdata, sock_root = local_install._prepare_pg_socket_root(long_home)
+    assert sock_root is not None and (sock_root.stat().st_mode & 0o777) == 0o700
+    previous_runtime_path = pgserver.PostgresServer.runtime_path
+    server = None
+    try:
+        pgserver.PostgresServer.runtime_path = sock_root
+        server = pgserver.get_server(pgdata)
+        assert local_install._psql(server, "SELECT 1;", database="postgres") == "1"
+        sock_dir = Path(server.pgdata_socket_dir if hasattr(server, "pgdata_socket_dir") else sock_root)
+        assert str(sock_dir).startswith(str(sock_root))
+    finally:
+        pgserver.PostgresServer.runtime_path = previous_runtime_path
+        if server is not None:
+            server.cleanup()
+        shutil.rmtree(sock_root, ignore_errors=True)
 
 
 # --- after a start typed in a terminal ----------------------------------------

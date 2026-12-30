@@ -1307,7 +1307,7 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
             r"\bAGE\b(?:\s+\*?extension\*?)?\s+is\s+(?:\*\*)?required\b"
             r"|\bAGE\s*\(required\)"
             r"|\bPostgreSQL\s*\+\s*AGE\b"
-            r"|\brequires\s+the\s+AGE\s+backend\b"
+            r"|\b(?:requires?|needs?)\s+the\s+AGE\s+backend\b"
             r"|\bAGE\s+backend\s+only\b"
             r"|\bwithout\s+the\s+AGE\s+extension\b"
         ),
@@ -1485,6 +1485,20 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
         "enforce, or a pause already in force, holds writes. Name the posture "
         "on the same line, or point at STOP_PATHS.md",
     ),
+    (
+        re.compile(
+            r"uses\s+lifetime\s+fleet\s+strategic\s+bins"
+            r"|lifetime\s+fleet\s+strategic\s+error"
+            r"|the\s+agent-scoped\s+candidate\s+is\s+measurement-only"
+            r"|deployed\s+calibration\s+input\s+is\s+a\s+lifetime\s+fleet"
+            r"|currently\s+blended\s+into\s+I\s+on\s+the\s+handler\s+path\s+is\s+a\s+lifetime",
+            re.IGNORECASE,
+        ),
+        "corrected (SN1 / UNITARES_PER_AGENT_I_CALIBRATION=1): behavioral I uses "
+        "eligible per-agent tactical calibration by default (and holds unread "
+        "under HU1), not lifetime fleet strategic bins — see EISV_COMPUTATION.md "
+        "and CANONICAL_SOURCES.md",
+    ),
     # The loop-cooldown rule is in _CONTESTED_PARAGRAPH_CLAIMS below: its
     # stale sentence was found wrapped across lines.
 ]
@@ -1545,6 +1559,7 @@ _CONTESTED_EXTRA_SURFACES: tuple[str, ...] = (
     # Agent-facing tool descriptions, served verbatim by list_tools and
     # describe_tool; a stale pause claim here reaches every agent.
     "src/tool_descriptions.json",
+    "src/governance_glossary.py",
     "src/cache/redis_client.py",
     "scripts/dev/brand/render_social_preview.py",
 )
