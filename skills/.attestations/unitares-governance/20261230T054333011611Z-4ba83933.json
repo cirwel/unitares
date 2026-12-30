@@ -1,14 +1,14 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "unitares-governance",
-  "verified_at": "2026-12-30T05:38:27Z",
+  "verified_at": "2026-12-30T05:43:33Z",
   "verified_date": "2026-12-30",
-  "verifier": "gemini-antigravity (re-verified governance-lifecycle and reference guides against interface contract 3.12.0, tool_modes.py, tool_meta.py, file_claim.py, operations.py, self_recovery.py, and envelope_step.py; re-verified unitares-governance against updated governance-lifecycle)",
+  "verifier": "gemini-antigravity (re-verified governance-lifecycle and reference guides against interface contract 3.12.0, tool_modes.py, tool_meta.py, file_claim.py, operations.py, self_recovery.py, envelope_step.py, and knowledge closure_evidence validation; re-verified unitares-governance against updated governance-lifecycle)",
   "source_digests": {
     "unitares/docs/EISV_COMPUTATION.md": "6198422c9bcb5754",
     "unitares/skills/dialectic-reasoning/SKILL.md": "98e62fd1153e2fb9",
     "unitares/skills/governance-fundamentals/SKILL.md": "074e97f0c266496b",
-    "unitares/skills/governance-lifecycle/SKILL.md": "8de941aeecd4ae24",
+    "unitares/skills/governance-lifecycle/SKILL.md": "35c05ba961026f96",
     "unitares/skills/knowledge-graph/SKILL.md": "61a84ca18fb49ed5",
     "unitares/skills/unitares-dashboard/SKILL.md": "70e1890f000043df",
     "unitares/src/agent_loop_detection.py": "62e5dac787ce1608",

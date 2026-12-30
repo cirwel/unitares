@@ -261,9 +261,11 @@ Before your final response:
    `use_tool(tool_name="knowledge", arguments={"action": "search", "agent_id_filter": "<your UUID>", "status": "open", "limit": 10, "include_details": false, "response_mode": "lean"})`,
    then review and close **at most 3** addressed bugs, questions, or
    improvements via
-   `use_tool(tool_name="update_finding", arguments={"discovery_id": "...", "status": "resolved", "closure_class": "...", "resolution_notes": "..."})`
-   with evidence (a merged fix is not `fix_verified` until deployed and
-   positively observed). Skip if you wrote no actionable findings.
+   `use_tool(tool_name="update_finding", arguments={"discovery_id": "...", "status": "resolved", "closure_class": "fix_verified", "closure_evidence": {"deployed": "...", "observed": "..."}, "resolution_notes": "..."})`
+   (pass `closure_evidence` with `{"deployed", "observed"}` for `fix_verified`
+   — a merged fix alone is insufficient until deployed and observed — or
+   `{"window", "instrument_check"}` for `unobserved`). Skip if you wrote no
+   actionable findings.
 4. **No session-close call is required** — never emit a final `sync_state` just
    because the turn or session is ending (`commands/closeout.md`,
    `skills/knowledge-graph/SKILL.md`).

@@ -1,9 +1,9 @@
 {
   "schema": "unitares.skill_attestation.v1",
   "skill": "governance-lifecycle",
-  "verified_at": "2026-12-30T05:38:27Z",
+  "verified_at": "2026-12-30T05:43:33Z",
   "verified_date": "2026-12-30",
-  "verifier": "gemini-antigravity (re-verified governance-lifecycle and reference guides against interface contract 3.12.0, tool_modes.py, tool_meta.py, file_claim.py, operations.py, self_recovery.py, and envelope_step.py; re-verified unitares-governance against updated governance-lifecycle)",
+  "verifier": "gemini-antigravity (re-verified governance-lifecycle and reference guides against interface contract 3.12.0, tool_modes.py, tool_meta.py, file_claim.py, operations.py, self_recovery.py, envelope_step.py, and knowledge closure_evidence validation; re-verified unitares-governance against updated governance-lifecycle)",
   "source_digests": {
     "unitares/commands/closeout.md": "0055db80330890ec",
     "unitares/skills/governance-lifecycle/references/checkpoints-and-envelopes.md": "4d1d75f33013eb28",
@@ -44,5 +44,5 @@
     "unitares/src/tool_mode_listing.py": "064c316908899aac",
     "unitares/src/tool_modes.py": "2b404f935706f5cc"
   },
-  "skill_digest": "8de941aeecd4ae24"
+  "skill_digest": "35c05ba961026f96"
 }
