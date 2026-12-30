@@ -30,24 +30,16 @@ STATE_SAVE_TIMEOUT_SECONDS = 2.0
 # Store monitors per agent (shared mutable dict)
 monitors: dict[str, UNITARESMonitor] = {}
 
-_DEFAULT_PROJECT_ROOT = Path(project_root)
-
 
 def get_state_file(agent_id: str) -> Path:
     """
     Get path to state file for an agent.
 
     Uses organized structure: data/agents/{agent_id}_state.json
-    (overridden by UNITARES_AGENT_STATE_DIR when set and module-level
-    project_root has not been explicitly patched).
 
     Provides automatic migration: if file exists in old location (data/ root),
     it will be automatically moved to new location on first access.
     """
-    env_state_dir = os.environ.get("UNITARES_AGENT_STATE_DIR")
-    if env_state_dir and Path(project_root) == _DEFAULT_PROJECT_ROOT:
-        return Path(env_state_dir) / f"{agent_id}_state.json"
-
     new_path = Path(project_root) / "data" / "agents" / f"{agent_id}_state.json"
     old_path = Path(project_root) / "data" / f"{agent_id}_state.json"
 

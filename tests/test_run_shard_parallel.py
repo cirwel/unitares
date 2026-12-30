@@ -249,3 +249,36 @@ def test_conftest_isolates_agent_state_from_shared_repo_data():
     assert (state_file.parent / "test_isolation_monitor_check_state.json").is_file()
 
 
+def test_subprocess_agent_state_isolation_keeps_save_and_load_aligned(tmp_path: Path):
+    """Both get_state_file and UNITARESMonitor.{load,save}_persisted_state
+    must resolve to the same isolated directory in a fresh subprocess."""
+    probe = (
+        "import json, sys; from pathlib import Path; "
+        "from tests.helpers.agent_state_isolation import install_agent_state_isolation; "
+        "root = install_agent_state_isolation(Path(sys.argv[1])); "
+        "from src.agent_monitor_state import get_state_file, save_monitor_state; "
+        "from src.governance_monitor import UNITARESMonitor; "
+        "aid = 'subproc_roundtrip_iso'; "
+        "m = UNITARESMonitor(aid, load_state=False); "
+        "m.process_update({'response_text': 'iso check', 'complexity': 0.3, 'confidence': 0.8}); "
+        "save_monitor_state(aid, m); "
+        "saved = get_state_file(aid); "
+        "reloaded = UNITARESMonitor(aid, load_state=True); "
+        "print(json.dumps({'saved': str(saved), 'exists': saved.is_file(), 'updates': reloaded.state.update_count}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(tmp_path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    expected = tmp_path / "data" / "agents" / "subproc_roundtrip_iso_state.json"
+    assert Path(out["saved"]).resolve() == expected.resolve()
+    assert out["exists"] is True
+    assert out["updates"] == 1
+    assert not (ROOT / "data" / "agents" / "subproc_roundtrip_iso_state.json").exists()
+
+
+

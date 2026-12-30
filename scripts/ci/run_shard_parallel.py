@@ -322,15 +322,13 @@ def run_parallel(
         for idx, bucket in enumerate(buckets):
             log_path = workdir / f"worker-{idx}.log"
             agent_state_root = workdir / f"agent_state_w{idx}"
-            agent_state_dir = agent_state_root / "data" / "agents"
-            agent_state_dir.mkdir(parents=True)
+            agent_state_root.mkdir()
             env = dict(os.environ)
-            # Isolate per-worker sentinel log and agent-state root/dir without
+            # Isolate per-worker sentinel log and agent-state root without
             # altering TMPDIR (short default TMPDIR preserves AF_UNIX sun_path
             # socket bounds).
             env["SENTINEL_LOG_FILE"] = str(workdir / f"sentinel-w{idx}.log")
             env["UNITARES_TEST_AGENT_STATE_ROOT"] = str(agent_state_root)
-            env["UNITARES_AGENT_STATE_DIR"] = str(agent_state_dir)
             cmd: list[str] = [
                 sys.executable,
                 "-m",

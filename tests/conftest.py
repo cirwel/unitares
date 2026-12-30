@@ -564,47 +564,19 @@ def _isolate_repo_data_writers(tmp_path_factory):
     mp.setattr(sequential_calibration, "_sequential_calibration_tracker_instance", None)
 
     # Isolate agent state files (data/agents/{agent_id}_state.json) per worker
-    # (both in-process and for subprocess-spawned servers via UNITARES_AGENT_STATE_DIR)
     # so concurrent pytest workers never race on or delete each other's files.
     env_state_root = os.environ.get("UNITARES_TEST_AGENT_STATE_ROOT")
     agent_state_root = Path(env_state_root) if env_state_root else (root / "agent_state")
-    agent_state_dir = agent_state_root / "data" / "agents"
-    agent_state_dir.mkdir(parents=True, exist_ok=True)
-    mp.setenv("UNITARES_AGENT_STATE_DIR", str(agent_state_dir))
     global _ISOLATED_AGENT_STATE_ROOT
     prev_state_root = _ISOLATED_AGENT_STATE_ROOT
     _ISOLATED_AGENT_STATE_ROOT = agent_state_root
 
-    import src.agent_monitor_state as agent_monitor_state
-    mp.setattr(agent_monitor_state, "project_root", agent_state_root)
+    from tests.helpers.agent_state_isolation import install_agent_state_isolation
 
-    import src._imports as _imports
-    import src.governance_monitor as governance_monitor_mod
-
-    real_repo_root = Path(__file__).resolve().parent.parent
-
-    def _wrap_persisted_state(orig_fn):
-        def _wrapped(self, *args, **kwargs):
-            prev = getattr(_imports, "_project_root", None)
-            if prev is None or Path(prev).resolve() == real_repo_root:
-                _imports._project_root = agent_state_root
-                try:
-                    return orig_fn(self, *args, **kwargs)
-                finally:
-                    _imports._project_root = prev
-            return orig_fn(self, *args, **kwargs)
-
-        return _wrapped
-
-    mp.setattr(
-        governance_monitor_mod.UNITARESMonitor,
-        "load_persisted_state",
-        _wrap_persisted_state(governance_monitor_mod.UNITARESMonitor.load_persisted_state),
-    )
-    mp.setattr(
-        governance_monitor_mod.UNITARESMonitor,
-        "save_persisted_state",
-        _wrap_persisted_state(governance_monitor_mod.UNITARESMonitor.save_persisted_state),
+    install_agent_state_isolation(
+        agent_state_root,
+        repo_root=Path(__file__).resolve().parent.parent,
+        setattr_fn=mp.setattr,
     )
 
     try:
