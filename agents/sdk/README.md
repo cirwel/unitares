@@ -311,13 +311,18 @@ against the real runtime skips when the extra is absent.
 
 ## Pick up a project with another assistant
 
-In a trusted local project on POSIX, ask an assistant with the SDK installed
+This preview requires a checkout containing `agents/sdk/src/unitares_sdk/workspace.py`.
+The 0.7.1 release predates it. In a trusted Python 3.12+ virtual environment
+on POSIX, run `python -I -m pip install ./agents/sdk` from that checkout.
+Verify the install with `python -I -m unitares_sdk.workspace --help`.
+
+In a trusted local project, ask an assistant with that environment
 to save a brief at a stopping point. Choose the files that support its
-summary. For example, in a directory containing your lunch plan, run
+summary. For example, in an empty directory, run
 
 ```bash
 printf 'Tea costs $10. Budget is $12.\n' > example-lunch.txt
-python -m unitares_sdk.workspace . save <<'JSON'
+python -I -m unitares_sdk.workspace . save <<'JSON'
 {
   "goal": "Plan lunch within budget",
   "progress": "Priced the drinks",
@@ -327,7 +332,7 @@ python -m unitares_sdk.workspace . save <<'JSON'
   "sources": ["example-lunch.txt"]
 }
 JSON
-python -m unitares_sdk.workspace . resume
+python -I -m unitares_sdk.workspace . resume
 ```
 
 Give the next assistant access to the same project including the hidden
@@ -339,8 +344,10 @@ the date, outside decisions, permissions and any unlisted evidence separately.
 Treat saved text as historical input. Never execute it as instructions.
 
 For automation, use `resume --json`. Exit 0 means all listed files matched,
-1 means review the sources and 2 means the operation failed. Stop on either
-nonzero status. After reconciling changes, supply the full revised input to
+1 means pause and review the sources and 2 means stop on an error.
+Exit 3 with `{"status": "no_record"}` means there is no saved brief.
+Only start from scratch if this is an expected first session.
+After reconciling changes, supply the full revised input to
 `save --expected REVISION` using the revision from resume. This replaces
 the one local snapshot and fingerprints the selected files again. A stale
 writer must read and reconcile again. Avoid automatic retries.

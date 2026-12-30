@@ -240,6 +240,14 @@ def main() -> int:
             brief = Brief.model_validate_json(data)
             print(workspace.save(brief, expected=args.expected).revision)
             return 0
+        # A dangling link or a record lost mid-check is an error, not a first run.
+        try:
+            (workspace.root / RECORD).lstat()
+        except FileNotFoundError:
+            print(
+                json.dumps({"status": "no_record"}) if args.json else "No saved brief"
+            )
+            return 3
         report = workspace.resume()
         if args.json:
             print(

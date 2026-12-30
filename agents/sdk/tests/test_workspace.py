@@ -31,17 +31,30 @@ def brief(tmp_path):
 def test_portable_cli(tmp_path, brief):
     def run(root, *args, data=None):
         return subprocess.run(
-            [sys.executable, "-m", "unitares_sdk.workspace", str(root), *args],
-            env={
-                **os.environ,
-                "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
-            },
+            # Isolate from the project even when testing an uninstalled checkout.
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys,runpy;sys.path.insert(0,sys.argv.pop(1));"
+                "runpy.run_module('unitares_sdk.workspace',run_name='__main__',alter_sys=True)",
+                str(Path(__file__).resolve().parents[1] / "src"),
+                str(root),
+                *args,
+            ],
             input=data,
             text=True,
             capture_output=True,
             cwd=root,
         )
 
+    (tmp_path / "json.py").write_text("raise AssertionError('imported project code')")
+    missing = run(tmp_path, "resume", "--json")
+    assert missing.returncode == 3
+    assert json.loads(missing.stdout) == {"status": "no_record"}
+    (tmp_path / RECORD).write_text("invalid")
+    assert run(tmp_path, "resume", "--json").returncode == 2
+    (tmp_path / RECORD).unlink()
     saved = run(tmp_path, "save", data=brief.model_dump_json())
     assert saved.returncode == 0, saved.stderr
     assert str(tmp_path) not in (tmp_path / RECORD).read_text()
@@ -51,6 +64,11 @@ def test_portable_cli(tmp_path, brief):
     resumed = run(copy, "resume")
     assert resumed.returncode == 0
     assert "How many guests?" in resumed.stdout
+    before = (copy / RECORD).read_bytes()
+    refused = run(copy, "save", data=brief.model_dump_json())
+    assert refused.returncode == 2
+    assert "revision conflict" in refused.stderr
+    assert (copy / RECORD).read_bytes() == before
     (copy / "budget").write_text("12")
     (copy / "plans/menu").unlink()
     stale = run(copy, "resume", "--json")
@@ -59,7 +77,6 @@ def test_portable_cli(tmp_path, brief):
     assert result["needs_review"]
     assert result["checks"] == {"plans/menu": "missing", "budget": "changed"}
     assert run(copy, "resume").stdout.startswith("REVIEW")
-    assert run(copy, "save", data=brief.model_dump_json()).returncode == 2
     assert run(copy, "resume", "--json").stdout == stale.stdout
     (copy / "plans/menu").write_text("coffee")
     brief.progress = "Picked coffee"
