@@ -2338,8 +2338,7 @@ def followup_passes(rec: Record, body: str, originals: list[Record | None]) -> b
                 for r in originals))
 
 
-def passing_families(comments: list[dict], key: str, native: list[Record] = (), *,
-                     muse_receipt: tuple[str, str] | None = None) -> set[str]:
+def passing_families(comments: list[dict], key: str, native: list[Record] = ()) -> set[str]:
     """Full-review families, with independent coverage of any follow-up delta.
 
     A follow-up preserves source families; its reviewer never invents an
@@ -2400,14 +2399,6 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = (), 
                 original = originals.get((rec.reviewer, rec.findings))
                 rec.model = original.model if original else ""
             families.add(record_family(rec))
-            # Only the original review can establish which model ran. A
-            # disposition answers findings but cannot supply its own evidence.
-            if muse_receipt and rec.reviewer == muse_receipt[0]:
-                source = originals.get((rec.reviewer, rec.findings)) if rec.disposed else rec
-                if (source and source.full() and source.model == MUSE_MODEL
-                        and source.head == muse_receipt[1] and not source.original_key
-                        and re.fullmatch(r"[0-9a-f]{32}", source.review_id)):
-                    families.add("meta")
     for rec in native:
         if rec.key == key and rec.scope == "full" and rec.head and (rec.verdict == "CLEAN" or (rec.verdict == "FINDINGS" and rec.disposed)):
             families.add(record_family(rec))
@@ -2448,10 +2439,46 @@ def with_muse_pair(families: set[str], comments: list[dict], key: str, authors: 
     reviewer = muse_reviewer_for(families, authors, base, changed, capability)
     if not reviewer:
         return families
-    receipt = (reviewer, head)
-    if "meta" in passing_families(comments, key, muse_receipt=receipt):
-        return families | {"meta"}
-    return families
+    # Review comments arrive oldest first. Bind a disposition to the most
+    # recent verified run, never to all reviews with the same finding count.
+    source = None
+    passed = False
+    for comment in comments:
+        if not trusted_review_comment(comment):
+            continue
+        rec = comment_record(comment)
+        if (not rec or not rec.full() or rec.original_key or rec.key != key
+                or rec.reviewer != reviewer or rec.head != head):
+            continue
+        if rec.disposed:
+            if (source and source.verdict == rec.verdict == "FINDINGS"
+                    and source.review_id == rec.review_id and source.base == rec.base
+                    and source.findings == rec.findings
+                    and dispositions_complete(comment["body"], rec.findings)):
+                passed = True
+        elif rec.verdict in {"CLEAN", "FINDINGS"}:
+            source = (rec if rec.model == MUSE_MODEL and re.fullmatch(r"[0-9a-f]{32}", rec.review_id)
+                      else None)
+            passed = source is not None and rec.verdict == "CLEAN"
+    return families | {"meta"} if passed else families
+
+
+def with_local_muse_pair(families: set[str], comments: list[dict], key: str, authors: set[str],
+                         base: str, pr: int, changed: list[str] | None, capability: bool) -> set[str]:
+    # Local HEAD can differ from the PR even when the diff keys agree.
+    # The author check has fetched the current PR objects. Match the remote
+    # head and decline credit on missing objects, retargets or a new diff.
+    if not capability or not any(MUSE_REVIEWER_PREFIX in (c.get("body") or "") for c in comments):
+        return families
+    try:
+        info = pr_view(pr)
+        head = info["headRefOid"]
+        if (info["state"] != "OPEN" or base != f"origin/{info['baseRefName']}"
+                or not is_capability_pr(info.get("body") or "") or diff_key(base, head) != key):
+            return families
+    except (SystemExit, subprocess.SubprocessError, OSError, KeyError, ValueError):
+        return families
+    return with_muse_pair(families, comments, key, authors, base, head, changed, capability)
 
 
 def key_review_coverage(
@@ -4675,7 +4702,7 @@ def cmd_review(args) -> int:
                         and (not m.get("head") or m.get("head") == head)
                     }
                     cur_fams = passing_families(comments, key, snap_recs) if req_two_family else set()
-                    paired = with_muse_pair(cur_fams, comments, key, req_auth, args.base, head, changed, req_cap)
+                    paired = with_local_muse_pair(cur_fams, comments, key, req_auth, args.base, pr, changed, req_cap)
                     ind_done_or_inflight = (comp_fams | paired | inflight_other) - req_auth
                     author_ok = (bool(req_auth) and req_fam not in req_auth) if req_two_family else (req_fam not in req_auth)
                     resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
@@ -5020,8 +5047,8 @@ def cmd_review(args) -> int:
                                 waiver_paths = waiver_target_paths(changed, sensitive, pr_cap)
                                 families = passing_families(comments, key, snapshot.records) if two_family else set()
                                 authors = pr_authors_or_unknown(repo, pr) if two_family else set()
-                                families = with_muse_pair(families, comments, key, authors, args.base, head,
-                                                          changed, pr_cap)
+                                families = with_local_muse_pair(families, comments, key, authors, args.base,
+                                                                pr, changed, pr_cap)
                                 independent = independent_families(families, authors)
                                 inflight_current = {
                                     m.get("family") for m in active_family_locks(pr)
@@ -5282,7 +5309,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         # own model-aware family (record_family), not by a provider name.
         families.add(passed_family)
     authors = pr_authors_or_unknown(repo, pr)
-    families = with_muse_pair(families, comments, key, authors, base, head, changed, capability)
+    families = with_local_muse_pair(families, comments, key, authors, base, pr, changed, capability)
     independent = independent_families(families, authors)
     if len(independent) >= 2:
         return result

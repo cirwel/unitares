@@ -62,6 +62,24 @@ def test_context_failure_never_calls_model(repo):
         local.review(path, head, 'x' * 17000, 'gemma4', 'http://localhost', 16384, 10, forbidden)
 
 
+def test_muse_pin_uses_fetched_base_not_local_checkout(repo):
+    path, original = repo
+    policy = path / "scripts/dev/review_policy.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({"muse_glimmer_digest": "1" * 64}))
+    local.command("git", "add", "scripts", cwd=path)
+    local.command("git", "commit", "-m", "pin model", cwd=path)
+    target = local.command("git", "rev-parse", "HEAD", cwd=path).strip()
+    policy.write_text(json.dumps({"muse_glimmer_digest": "2" * 64}))
+    assert local.muse_pin(path, target) == "1" * 64
+    with pytest.raises(subprocess.CalledProcessError):
+        local.muse_pin(path, original)
+    policy.write_text("[]")
+    local.command("git", "commit", "-am", "invalid model policy", cwd=path)
+    with pytest.raises(ValueError, match="approved Muse digest"):
+        local.muse_pin(path, "HEAD")
+
+
 def test_optional_source_reduced_before_full_diff(repo):
     path, head = repo
     diff = "start-" + "d" * 3000 + "-end"

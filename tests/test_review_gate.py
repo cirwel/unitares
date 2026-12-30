@@ -4862,12 +4862,38 @@ def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
     assert pair(_comment(finding)) == {"google"}
     assert pair(answer) == {"google"}
     assert pair(_comment(finding), answer) == {"google", "meta"}
+    newer = _muse_review(k, verdict="FINDINGS", findings=1, review_id="2" * 32)
+    assert pair(_comment(finding), answer, _comment(newer)) == {"google"}
+    assert pair(answer, _comment(finding)) == {"google"}
+    assert pair(_comment(newer), answer) == {"google"}
+    older = _muse_review(k, verdict="FINDINGS", findings=1, head="9" * 40)
+    old_answer = _comment(_muse_review(k, verdict="FINDINGS", findings=1, head="9" * 40, disposed=True))
+    assert pair(_comment(older), old_answer, _comment(newer)) == {"google"}
     finding.model = ""
     assert pair(_comment(finding), answer) == {"google"}
     policy["second_family_paths"] = [None]
     assert pair(clean) == {"google"}
     policy.clear()
     assert pair(clean) == {"google"}
+
+
+def test_muse_local_credit_tracks_remote_head_even_on_same_diff(monkeypatch):
+    k = "d" * 64
+    info = {"headRefOid": "b" * 40, "baseRefName": "master",
+            "state": "OPEN", "body": "Classification: capability"}
+    monkeypatch.setattr(rg, "pr_view", lambda pr: info)
+    monkeypatch.setattr(rg, "diff_key", lambda *args: k)
+    monkeypatch.setattr(rg, "git", lambda *args: rg.POLICY_FILE.read_text())
+
+    def coverage(head):
+        comments = [_comment(_muse_review(k, head=head))]
+        return rg.with_local_muse_pair({"google"}, comments, k, {"openai"},
+                                       "origin/master", 5, ["feature.py"], True)
+
+    assert coverage("a" * 40) == {"google"}
+    assert coverage("b" * 40) == {"google", "meta"}
+    info["baseRefName"] = "release"
+    assert coverage("b" * 40) == {"google"}
 
 
 @pytest.mark.parametrize("paths,commits,status", [

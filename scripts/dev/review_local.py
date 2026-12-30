@@ -139,6 +139,15 @@ def chat(url: str, payload: dict, timeout: float) -> dict:
     return api(url, '/api/chat', payload, timeout)
 
 
+def muse_pin(repo: Path, base: str) -> str:
+    """Read only the immutable target commit fetched for this PR."""
+    policy = json.loads(command('git', 'show', f'{base}:scripts/dev/review_policy.json', cwd=repo))
+    pin = policy.get('muse_glimmer_digest') if isinstance(policy, dict) else None
+    if not isinstance(pin, str) or not re.fullmatch(r'[0-9a-f]{64}', pin):
+        raise ValueError('PR target has no approved Muse digest')
+    return pin
+
+
 def muse_transport(url: str, model: str, architecture: str, digest: str):
     """Verify the installed tag and the loaded artifact on every model turn."""
     if architecture != 'muse_glimmer' or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
@@ -392,12 +401,12 @@ def main(argv=None) -> int:
         reviewer = ('gemma-local' if architecture.startswith('gemma') else
                     'qwen-local' if architecture.startswith('qwen') else
                     f'{budget_family}-local' if budget_family else 'ollama-local')
+        command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
         transport = chat
         if model == gate.MUSE_MODEL:
-            digest = json.loads(gate.POLICY_FILE.read_text()).get('muse_glimmer_digest', '')
+            digest = muse_pin(repo, base)
             transport = muse_transport(url, model, architecture, digest)
             reviewer = gate.MUSE_REVIEWER_PREFIX + digest
-        command('git', 'fetch', '--quiet', 'origin', head, base, cwd=repo)
         review_id = uuid.uuid4().hex
         old = Path.cwd()
         try:
