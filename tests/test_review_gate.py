@@ -9586,12 +9586,115 @@ elif args[:3] == ["--standalone", "session", "delete"]:
     assert "GITHUB_TOKEN" not in seen["env"]
     assert "ANTHROPIC_API_KEY" not in seen["env"]
     assert "OPENCODE_CONFIG_CONTENT" not in seen["env"]
+    assert seen["env"].get("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT") == "1"
     assert seen["cfg"]["mcp"] == {"servers": {}}
     assert seen["cfg"]["instructions"] == []
     assert seen["cfg"]["agent"]["review"]["steps"] == rg.OPENCODE_DEFAULT_MAX_STEPS
     assert {"action": "*", "resource": "*", "effect": "deny"} in seen["cfg"]["permissions"]
     assert {"action": "external_directory", "resource": "*", "effect": "deny"} in seen["cfg"]["permissions"]
     assert not os.path.exists(seen["cwd"])
+
+
+def test_run_reviewer_opencode_forces_disable_claude_prompt_and_preserves_home(tmp_path, monkeypatch):
+    synthetic_home = tmp_path / "synthetic-home"
+    claude_dir = synthetic_home / ".claude"
+    claude_dir.mkdir(parents=True)
+    claude_md = claude_dir / "CLAUDE.md"
+    claude_md.write_text("SYNTHETIC_HOME_INSTRUCTION_MARKER\n", encoding="utf-8")
+
+    invocations = tmp_path / "invocations.jsonl"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_oc = fake_bin / "opencode"
+    fake_oc.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+xdg = os.environ.get("XDG_CONFIG_HOME", "")
+entry = {{
+    "argv": args,
+    "home": os.environ.get("HOME"),
+    "xdg": xdg,
+    "disable_claude_prompt": os.environ.get("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"),
+    "cwd": os.getcwd(),
+}}
+if "run" in args:
+    entry["phase"] = "run"
+    entry["instructions"] = json.loads(
+        Path(xdg, "opencode", "opencode.json").read_text(encoding="utf-8")
+    ).get("instructions")
+    with open({str(invocations)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+    print(json.dumps({{"type": "step_start", "sessionID": "ses_iso3799", "part": {{"type": "step-start"}}}}))
+    print(json.dumps({{"type": "text", "sessionID": "ses_iso3799", "part": {{"text": "Examined diff cleanly under isolated prompt settings.\\n\\nVERDICT: CLEAN"}}}}))
+    print(json.dumps({{"type": "step_finish", "sessionID": "ses_iso3799", "part": {{"reason": "stop"}}}}))
+elif args[:3] == ["--standalone", "session", "export"]:
+    entry["phase"] = "export"
+    with open({str(invocations)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+    print(json.dumps({{
+        "info": {{"id": args[3]}},
+        "messages": [
+            {{"type": "user", "text": "prompt"}},
+            {{"type": "assistant", "model": {{"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}}}},
+        ],
+    }}))
+elif args[:3] == ["--standalone", "session", "delete"]:
+    entry["phase"] = "delete"
+    with open({str(invocations)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+""",
+        encoding="utf-8",
+    )
+    fake_oc.chmod(0o755)
+
+    monkeypatch.setenv("HOME", str(synthetic_home))
+    monkeypatch.setenv("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "0")
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    # Non-opencode reviewer environments remain unaffected by the caller's flag.
+    plain_env = rg.reviewer_environment(str(tmp_path / "gh"))
+    assert "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT" not in plain_env
+    assert plain_env["HOME"] == str(synthetic_home)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with rg._opencode_model("opencode/deepseek-v4.1-flash-free"):
+        text, note = rg.run_reviewer(
+            "opencode", "review prompt", out_dir, 30,
+            materials=[("diff.patch", b"diff --git a/a.py b/a.py\n+1\n")],
+        )
+    assert note == "exit 0"
+    assert text.endswith("VERDICT: CLEAN")
+    assert (out_dir / "opencode-model.txt").read_text(encoding="utf-8").strip() == "opencode/deepseek-v4.1-flash-free"
+    assert claude_md.read_text(encoding="utf-8") == "SYNTHETIC_HOME_INSTRUCTION_MARKER\n"
+
+    records = [
+        json.loads(line)
+        for line in invocations.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["phase"] for r in records] == ["run", "export", "delete"]
+    assert records[0]["instructions"] == []
+    assert records[0]["argv"][:9] == [
+        "--standalone", "run", "--archived", "--format", "json",
+        "--agent", "review", "-m", "opencode/deepseek-v4.1-flash-free",
+    ]
+    for rec in records:
+        assert rec["disable_claude_prompt"] == "1"
+        assert rec["home"] == str(synthetic_home)
+        xdg_path = Path(rec["xdg"]).resolve()
+        cwd_path = Path(rec["cwd"]).resolve()
+        assert xdg_path.name == "xdg"
+        assert xdg_path.parent == cwd_path.parent
+        assert xdg_path.parent.name.startswith("review-opencode-")
+        assert not xdg_path.is_relative_to(synthetic_home.resolve())
+        assert not os.path.exists(rec["xdg"])
+    assert len({r["xdg"] for r in records}) == 1
+    assert len({r["cwd"] for r in records}) == 1
 
 
 def test_run_reviewer_opencode_rejects_disallowed_tool_and_local_provider(tmp_path, monkeypatch):

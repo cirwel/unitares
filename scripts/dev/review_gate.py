@@ -4430,8 +4430,14 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     deadline = time.monotonic() + budget_s
     github_config = tempfile.TemporaryDirectory(prefix="review-github-")
     model_env = reviewer_environment(github_config.name, agy_home if isolated else None)
-    if is_opencode and opencode_xdg:
-        model_env["XDG_CONFIG_HOME"] = opencode_xdg
+    if is_opencode:
+        if opencode_xdg:
+            model_env["XDG_CONFIG_HOME"] = opencode_xdg
+        # Disable OpenCode's automatic ~/.claude/CLAUDE.md fallback when the
+        # isolated XDG_CONFIG_HOME has no global AGENTS.md, while keeping HOME
+        # intact for OpenCode auth and its local session store across run,
+        # session export, and session delete.
+        model_env["OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"] = "1"
 
     def launch(argv: list[str], fh, timeout: float) -> tuple[int | None, str | None]:
         """Run once; (exit code, None) or (None, failure note)."""
