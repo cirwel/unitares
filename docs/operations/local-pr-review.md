@@ -41,9 +41,18 @@ across repositories to avoid simultaneous large-model loads.
 
 Default context is 131,072 tokens for both models (sized for the reference deployment's 128 GiB review host) with a conservative byte-based admission budget;
 131,072 is also the maximum (further capped by the installed model's context length); `--context` can only lower it, down to 16,384.
-Default total generation budget is 1,800 seconds (`--budget`, maximum 3,600).
+Generation and model-requested tools share one deadline (`--budget`, default
+1,800 seconds, maximum 3,600). The clock starts after setup and stops before
+posting. At expiry the runner interrupts the current call, records the local
+run as UNREVIEWED and exits 2. A late reply cannot publish a verdict.
 Context overflow, missing source context/inspection, incomplete generation, malformed output,
 and tool/time exhaustion fail as UNREVIEWED. No truncated full diff earns a pass.
+
+Run the outage checks offline with
+`python3 -m pytest -m chaos tests/test_review_local.py tests/test_review_gate.py -q --no-cov`.
+They simulate a stalled reviewer, late replies, a tool batch that runs out of time,
+and an unavailable provider. They also check that an explicitly chosen alternate
+can finish an ordinary review while a sensitive change still needs independent coverage.
 
 Review without `--record` first when trying a new model. `--record` uses the provenance-aware gate in the runner checkout and explicitly posts
 through the canonical gate renderer, after verifying both PR head and base still
