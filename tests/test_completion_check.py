@@ -1,6 +1,7 @@
 """Tests for the advisory task completion check prototype."""
 
 from copy import deepcopy
+from datetime import datetime, timezone
 
 import pytest
 
@@ -921,3 +922,115 @@ def test_an_unattributed_message_counts_when_the_paused_agent_is_not_recorded(
     assert _status(result, "C4") == status
     item = next(i for i in result["claims"][0]["completion_check"]["recheck"] if i["check"] == "C4")
     assert item["review_conditions"] == ["Fix rounding"]
+
+
+@pytest.fixture
+def local_test(tmp_path):
+    import sys
+    from scripts.eval.completion_check import LocalTest
+
+    (tmp_path / "answer.txt").write_text("42")
+    (tmp_path / "check.py").write_text(
+        "from pathlib import Path\n"
+        "raise SystemExit(Path('answer.txt').read_text() != '42')\n"
+    )
+    return LocalTest(tmp_path, (sys.executable, "-I", "check.py"), ("answer.txt", "check.py"))
+
+
+def _recover(test, *results):
+    from scripts.eval.completion_check import evaluate_claim
+
+    checks = parse_contract({"checks": [{"id": "C1", "tool_kinds": ["test"]}]})
+    records = [dict(_checkin_with(str(i), result), at=datetime.now(timezone.utc).isoformat())
+               for i, result in enumerate(results)]
+    claim = {"id": "done", "type": "checkin", "at": datetime.now(timezone.utc).isoformat(),
+             "task_outcome": "done", "response_text": "[x] C1 passed"}
+    return evaluate_claim(checks, [*records, claim], claim, local_tests={"C1": test})
+
+
+def test_missing_edit_and_test_cannot_reuse_a_pass(local_test, tmp_path):
+    old = local_test.run("C1")
+    assert _recover(local_test, old)["completion_check"]["all_required_met"]
+    (tmp_path / "answer.txt").write_text("41")
+    report = _recover(local_test, old)
+    assert report["checks"][0]["status"] == STALE
+    assert not report["completion_check"]["all_required_met"]
+    assert report["completion_check"]["recheck"][0]["check"] == "C1"
+    failure = local_test.run("C1")
+    assert _recover(local_test, old, failure)["checks"][0]["status"] == FAILING
+    (tmp_path / "answer.txt").write_text("42")
+    assert _recover(local_test, old, failure)["checks"][0]["status"] == FAILING
+    assert _recover(local_test, old, failure, local_test.run("C1"))["checks"][0]["status"] == MET
+
+
+def test_recovery_binds_test_source_command_and_input_set(local_test, tmp_path):
+    from dataclasses import replace
+
+    old = local_test.run("C1")
+    for changed in (replace(local_test, argv=(*local_test.argv, "-q")),
+                    replace(local_test, files=("check.py",))):
+        assert _recover(changed, old)["checks"][0]["status"] == STALE
+    reordered = replace(local_test, files=tuple(reversed(local_test.files)))
+    assert _recover(reordered, old)["checks"][0]["status"] == MET
+    (tmp_path / "check.py").write_text("raise SystemExit(1)")
+    assert _recover(local_test, old)["checks"][0]["status"] == STALE
+    (tmp_path / "check.py").unlink()
+    assert _recover(local_test, old)["checks"][0]["status"] == STALE
+
+
+def test_unbound_or_unstable_pass_needs_recheck(local_test, tmp_path):
+    plain = {"kind": "test", "tool": "pytest", "summary": "[check:C1] passed", "exit_code": 0}
+    assert _recover(local_test, plain)["checks"][0]["status"] == STALE
+    (tmp_path / "check.py").write_text("from pathlib import Path\nPath('answer.txt').write_text('43')")
+    with pytest.raises(CompletionCheckError, match="changed"):
+        local_test.run("C1")
+
+
+def test_recovery_never_runs_a_command_and_preserves_replay(local_test, tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from scripts.eval.completion_check import evaluate_claim
+
+    checks = parse_contract({"checks": [{"id": "C1"}]})
+    result = json.loads(json.dumps(local_test.run("C1")))
+    claim = {"id": "done", "type": "checkin", "at": datetime.now(timezone.utc).isoformat(),
+             "task_outcome": "done"}
+    records = [dict(_checkin_with("run", result), at=claim["at"]), claim]
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("reran command"))
+    (tmp_path / "answer.txt").write_text("41")
+    historical = evaluate_run(checks, {"id": "original", "records": records})
+    assert _status(historical, "C1") == MET
+    assert _recover(local_test, result)["checks"][0]["status"] == STALE
+    with pytest.raises(CompletionCheckError, match="binding"):
+        evaluate_claim(checks, records, claim, local_tests={"typo": local_test})
+
+
+@pytest.mark.parametrize("files", [(), ("../outside",), ("/outside",), ("a", "a")])
+def test_invalid_test_input_lists(local_test, files):
+    from dataclasses import replace
+
+    with pytest.raises(CompletionCheckError):
+        replace(local_test, files=files)
+
+
+def test_delayed_pass_cannot_clear_a_newer_failure(local_test):
+    passed = local_test.run("C1")
+    assert passed["observed_at"]
+    failed = dict(passed, exit_code=1, observed_at="2024-01-02T00:00:00Z")
+    late = dict(passed, observed_at="2024-01-01T00:00:00Z")
+    assert _recover(local_test, failed, late)["checks"][0]["status"] == FAILING
+    other = dict(passed, tool="other")
+    assert _recover(local_test, other)["checks"][0]["status"] == STALE
+
+
+def test_reported_edit_invalidates_even_a_matching_digest(local_test):
+    from scripts.eval.completion_check import evaluate_claim
+
+    checks = parse_contract({"checks": [{"id": "C1", "fresh_after": [{"tools": ["Edit"]}]}]})
+    passed = dict(local_test.run("C1"), observed_at="2024-01-01T00:00:00Z")
+    edit = {"kind": "file_op", "tool": "Edit", "summary": "edited input"}
+    claim = {"id": "done", "type": "checkin", "at": "2026-12-17T11:00:00Z"}
+    records = [_checkin_with("pass", passed), _checkin_with("edit", edit), claim]
+    result = evaluate_claim(checks, records, claim, local_tests={"C1": local_test})
+    assert result["checks"][0]["status"] == STALE
+    assert "predates" in result["checks"][0]["why"]

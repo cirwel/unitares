@@ -68,3 +68,43 @@ transcripts. Invalid predecessor batches are logged exclusions (empty result).
 Count them separately. Invalid successor responses, including invented
 indices, count as unsuccessful. A missing answer has zero observed repeats,
 so always report errors alongside repeated work.
+
+## Rechecking a pass against the current files
+
+The separate completion evaluator can compare a past test with a working tree
+even if the handoff omitted the last edit. A trusted local caller chooses the
+command and lists its source, tests, fixtures and configuration. For example,
+run this from a checkout containing `total.py` and `test_total.py`.
+
+```python
+from pathlib import Path
+import sys
+from scripts.eval.completion_check import LocalTest, evaluate_claim, parse_contract
+
+test = LocalTest(Path.cwd(), (sys.executable, "-m", "pytest", "test_total.py"),
+                 ("total.py", "test_total.py"))
+item = test.run("C1")
+```
+
+Save the returned item in the test check-in's `recent_tool_results` before the
+completion claim. At recovery, reconstruct the same local configuration from
+trusted settings without calling `run`. With the stored records in time order
+and the actual claim object from that list, evaluate the current files.
+
+```python
+checks = parse_contract({"checks": [{"id": "C1", "tool_kinds": ["test"]}]})
+report = evaluate_claim(checks, records, claim, local_tests={"C1": test})
+print(report["completion_check"]["recheck"])
+```
+
+A pass carries a SHA-256 digest of the check ID, command arguments and sorted
+relative paths with their file digests. Matching across checkout roots is
+intentional. The result includes its observation time so delayed submission
+does not move a pass past a newer failure. A mismatch, unreadable input or old
+pass without a digest requires a recheck. A recorded failure still needs a
+later pass. Omitting `local_tests` keeps historical replay independent of disk.
+
+Only run trusted commands in a stable workspace. Recovery reads declared local
+paths and never executes a command from evidence. The digest cannot authenticate
+a report or cover undeclared dependencies, environment changes or edits reverted
+between the two snapshots. No live hook or server setting enables this option.
