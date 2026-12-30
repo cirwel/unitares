@@ -14,7 +14,9 @@ the independent review record. For example, for a CLI review use
 `unitares-github -- review record review.txt --independent --reviewer-name muse-wonder-1.0@hosted-cli`.
 For T3, use `muse-wonder-1.0@hosted-t3`. These names declare where
 the review ran. A bare ID leaves the host unspecified. Both models
-belong to Meta. Labels grant no credit toward independent review.
+belong to Meta. A clean manual Wonder review can satisfy ordinary review,
+but it cannot supply a family for the two-family check. Glimmer has the
+limited pairing rule below.
 
 Use this command in a trusted checkout with the installed Ollama model.
 Omit `--record` to keep the review local.

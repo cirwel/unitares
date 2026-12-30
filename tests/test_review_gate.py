@@ -4815,7 +4815,9 @@ def test_muse_display_preserves_review_evidence(real_floor, reviewer, model, lab
         rg.render_marker(rec), f"### Review record — CLEAN · {label}", "",
         f"Diff key `{rec.key[:12]}` · reviewer `{reviewer}`"]
     summary = rg.parse_record(body).status()[1]
-    assert label in summary and reviewer in summary and model in summary
+    assert label in summary and reviewer in summary
+    assert (model or "muse-wonder-1.0") in summary
+    assert rg.record_reviewed(rec, rg.render_body(rec, "CLEAN", _REASONED))
     assert not rg.record_reviewed(rec, body)
     assert rg.record_family(rec) is None
 
@@ -4848,6 +4850,7 @@ def test_manual_wonder_host_round_trip(repo, tmp_path, capsys):
     body = capsys.readouterr().out
     assert "Muse Wonder (Hosted)" in body
     assert rg.parse_record(body).reviewer == name
+    assert rg.record_reviewed(rg.parse_record(body), body)
 
 
 def test_muse_is_meta_for_authorship_only(repo):

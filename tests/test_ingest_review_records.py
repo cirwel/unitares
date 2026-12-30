@@ -241,6 +241,19 @@ def test_history_labels_muse_without_changing_reviewer_tags():
     assert producer.reviewers_of(entries) == [raw, other]
 
 
+def test_long_glimmer_summary_keeps_tally_and_full_record_in_details():
+    raw = "muse-local@" + "a" * 64
+    rec = gate.Record("a" * 64, "FINDINGS", 3, True, raw, model=gate.MUSE_MODEL)
+    entries = [{"record": rec, "comment": {}, "disposition_comment": None,
+                "items": {1: "accepted", 2: "accepted", 3: "rebutted"}},
+               {"record": gate.Record("a" * 64, "CLEAN", 0, False, "antigravity")}]
+    summary = producer.build_summary({"number": 3801}, entries)
+    assert len(summary) <= producer.MAX_SUMMARY_CHARS
+    assert "2 accepted, 1 rebutted" in summary
+    assert "Muse Glimmer (Local)" in summary
+    assert raw in producer._round_lines(entries, 0)[0]
+
+
 def test_history_is_stored_resolved_under_apply(env):
     environ, data, stub = env
     one_disposed_pr(data)

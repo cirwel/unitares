@@ -414,14 +414,15 @@ def build_summary(pull: dict, entries: list[dict]) -> str:
     names = dict.fromkeys(e["record"].display_reviewer() for e in entries)
     t = disposition_tally(entries)
     findings = sum(t.values())
-    summary = (
-        f"Review history PR #{pull.get('number')}: {len(entries)} round(s) "
-        f"({', '.join(names)}), {findings} finding(s): "
-        + ", ".join(f"{v} {k}" for k, v in t.items() if v)
-        if findings else
-        f"Review history PR #{pull.get('number')}: {len(entries)} round(s) "
-        f"({', '.join(names)}), no findings"
-    )
+    title = f"Review history PR #{pull.get('number')}: {len(entries)} round(s)"
+    tally = "no findings"
+    if findings:
+        tally = f"{findings} finding(s): " + ", ".join(f"{v} {k}" for k, v in t.items() if v)
+    reviewers = ", ".join(names)
+    summary = f"{title} ({reviewers}), {tally}"
+    # Preserve the tally when long identifiers overflow. Details retain every full ID.
+    if len(summary) > MAX_SUMMARY_CHARS:
+        summary = f"{title}, {tally} · {reviewers}"
     if len(summary) > MAX_SUMMARY_CHARS:
         summary = summary[: MAX_SUMMARY_CHARS - 3].rstrip() + "..."
     return summary
