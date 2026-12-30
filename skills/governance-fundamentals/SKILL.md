@@ -4,7 +4,7 @@ description: >
   Use when an agent needs to understand UNITARES governance concepts — EISV state vectors,
   basins, policy actions, coherence, calibration. Reference material for interpreting
   governance metrics as proprioceptive state estimation, not outcome judgment.
-last_verified: "2026-11-29"
+last_verified: "2026-12-29"
 freshness_days: 21
 source_files:
   - unitares/config/governance_config.py
@@ -53,9 +53,9 @@ the operator turns the assessor off (the core profile); see the [computation con
 
 | Dimension | Range | What the current computation records |
 |-----------|-------|---------|
-| **E** (Energy) | [0, 1] | Weighted observations: complexity divergence, recent outcome success, and available continuity and tool features (controller decision and coherence-level self-loops neutralized by default) |
-| **I** (Information Integrity) | [0, 1] | Eligible per-agent calibration accuracy and non-echo outcome consistency (or uncalibrated base fallback when neither gate is met), plus available continuity and tool-variety features (controller coherence-trend and fleet-strategic self-loops neutralized by default) |
-| **S** (Entropy) | [0, 1] | Drift, complexity divergence, and available continuity and tool features (controller regime-instability self-loop neutralized by default) |
+| **E** (Energy) | [0, 1] | Weighted observations: complexity divergence, non-echo outcome success, and caller-bound actor work-tool error rate (`continuity_E_input` excluded; controller decision and coherence-level self-loops neutralized by default under `SH1`/`SN1`) |
+| **I** (Information Integrity) | [0, 1] | Eligible per-agent tactical calibration accuracy, non-echo outcome-score consistency, and `continuity_I_input` (or held unread under `HU1` when neither gate is met; `unique_tools_ratio` excluded; controller coherence-trend and fleet-strategic self-loops neutralized by default under `SH1`/`SN1`) |
+| **S** (Entropy) | [0, 1] | Agent-local drift, complexity divergence, `continuity_S_input`, and caller-bound work-tool call velocity (controller regime-instability self-loop and shared fleet drift neutralized by default under `SN1`/`SD1`) |
 | **V** (Valence) | [-1, 1] | Separately EMA-smoothed gap between raw E and I observations |
 
 These are weighted indices with historical names, not thermodynamic quantities.

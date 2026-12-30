@@ -1,7 +1,7 @@
 # EISV Proprioception Contract
 
 **Created:** June 26, 2026
-**Last Updated:** December 22, 2026
+**Last Updated:** December 29, 2026
 **Status:** Active
 
 > **Scope:** This is the contract for EISV, one state-estimation instrument
@@ -550,7 +550,8 @@ degrees.
 - **Reference frame: the record.** Identity with declared lineage, claims and
   their supersession links, reviews, outcomes and time locate every piece of
   work. They give addresses and order, not distances. Declared lineage is an
-  attributed assertion, and full supersession traversal needs the AGE backend.
+  attributed assertion, and supersession links are stored in PostgreSQL
+  `knowledge.discovery_edges` (Apache AGE is retired).
 - **Chart: EISV's shared axes.** The v6 paper places every agent on one state
   space, $\mathcal{X} = [0,1]^3 \times [-1,1]$, and treats class as an affine
   rescaling of that shared coordinate system. The chart is declared, not

@@ -97,7 +97,7 @@ Project status & policies: [roadmap](ROADMAP.md),
 
 ## Sibling repos
 
-- Paper: [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159))
+- Companion EISV paper (Feb–Apr 2026 study): [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159))
 - Plugin (skills & hooks): [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin)
 - Discord bridge: [`unitares-discord-bridge`](https://github.com/cirwel/unitares-discord-bridge)
 - Pi embodiment: [`anima-mcp`](https://github.com/cirwel/anima-mcp)
