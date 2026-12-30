@@ -117,6 +117,12 @@ class JobEntry:
     name: str
     mode: str
     prefer: tuple[str, ...]
+    explicit_only: tuple[str, ...] = ()
+
+    @property
+    def automatic_order(self) -> tuple[str, ...]:
+        """Keep explicit pins in the job, outside all automatic attempts."""
+        return tuple(host for host in self.prefer if host not in self.explicit_only)
 
 
 @dataclass(frozen=True)
@@ -338,7 +344,10 @@ def _parse_job(name: str, raw: Any, hosts: Mapping[str, HostEntry]) -> JobEntry:
     if name not in JOB_MODES:
         raise InferenceConfigError(where, f"unknown job; jobs are {', '.join(JOB_MODES)}")
     body = _require_mapping(raw, where)
-    _unknown_fields(body, {"mode", "prefer"}, where)
+    fields = {"mode", "prefer"}
+    if name == "consult.thorough":
+        fields.add("explicit_only")
+    _unknown_fields(body, fields, where)
     mode = body.get("mode", JOB_MODES[name])
     if mode != JOB_MODES[name]:
         raise InferenceConfigError(f"{where}.mode", f"this job's mode is {JOB_MODES[name]}")
@@ -353,7 +362,15 @@ def _parse_job(name: str, raw: Any, hosts: Mapping[str, HostEntry]) -> JobEntry:
     for host_id in prefer:
         if host_id not in hosts:
             raise InferenceConfigError(f"{where}.prefer", f"names {host_id!r}, which is declared nowhere")
-    return JobEntry(name, mode, tuple(prefer))
+    explicit_only = body.get("explicit_only", [])
+    if not isinstance(explicit_only, list) or not all(isinstance(h, str) for h in explicit_only):
+        raise InferenceConfigError(f"{where}.explicit_only", "expected a list of host ids")
+    if len(set(explicit_only)) != len(explicit_only):
+        raise InferenceConfigError(f"{where}.explicit_only", "lists a host twice")
+    for host_id in explicit_only:
+        if host_id not in prefer:
+            raise InferenceConfigError(f"{where}.explicit_only", f"{host_id!r} is absent from prefer")
+    return JobEntry(name, mode, tuple(prefer), tuple(explicit_only))
 
 
 def _parse_projects(raw: Any) -> tuple[str, ...]:
@@ -505,7 +522,10 @@ def describe(result: LoadResult) -> list[str]:
         state = "" if host.enabled else ", disabled"
         lines.append(f"host {host.host_id}: {host.kind}, family {host.family}{extra}{state}")
     for job in config.jobs.values():
-        lines.append(f"job {job.name} ({job.mode}): {' -> '.join(job.prefer)}")
+        order = " -> ".join(job.automatic_order) or "no automatic hosts"
+        lines.append(f"job {job.name} ({job.mode}): {order}")
+        if job.explicit_only:
+            lines.append(f"  explicit only: {', '.join(job.explicit_only)}")
     if not config.jobs:
         lines.append("jobs: none declared; each caller keeps its built-in order")
     lines.append("projects listed for consult hosts to read: " + (", ".join(

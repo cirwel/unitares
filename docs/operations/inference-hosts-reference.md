@@ -77,6 +77,28 @@ Without a `consult.thorough` job, the server picks a host only when exactly one
 is eligible. With several, the agent must name one. The routing details are in
 [Model calls](../integration/INTENT_MAP.md#model-calls).
 
+To keep a host available by name while excluding it from automatic selection,
+list it under both `prefer` and `explicit_only` in the `consult.thorough` job.
+
+```yaml
+jobs:
+  consult.thorough:
+    prefer: [claude:host-adapter, codex:host-adapter, antigravity:host-adapter]
+    explicit_only: [claude:host-adapter]
+```
+
+Only this job accepts `explicit_only`. It defaults to an empty list and must
+contain distinct entries from `prefer`. Automatic consultations, including
+failover, and unpinned delegations use the remaining order. If none remain,
+no host is selected automatically. Explicit `host_id` and council `host_ids`
+requests still follow the existing access rules. A client that supplies a
+default host ID makes an explicit request.
+
+Upgrade the server and orchestrator profile reader before adding the field.
+Older readers reject the file. Before rolling back either reader, remove the
+field. To keep the host out of automatic routing, also remove it from `prefer`
+in the same update. Older versions will then refuse a named consultation with it.
+
 **Projects** (`projects:`) lists the git checkouts a `consult` host may read, by
 absolute path. None is listed by default. The rules are in
 [Let Claude or Codex read a project](../guides/CONSULT.md#let-claude-or-codex-read-a-project).

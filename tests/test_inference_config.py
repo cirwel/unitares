@@ -87,6 +87,14 @@ def test_defaults_without_a_file_name():
     ("version: 1\njobs:\n  pr_review: { mode: first_answer, prefer: [codex:host-adapter] }\n", "jobs.pr_review.mode", "collect_families"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, codex:host-adapter] }\n", "jobs.consult.thorough.prefer", "twice"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [external:acme/nope] }\n", "jobs.consult.thorough.prefer", "declared nowhere"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: codex:host-adapter }\n",
+     "jobs.consult.thorough.explicit_only", "list"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: [claude:host-adapter] }\n",
+     "jobs.consult.thorough.explicit_only", "prefer"),
+    ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter], explicit_only: [codex:host-adapter, codex:host-adapter] }\n",
+     "jobs.consult.thorough.explicit_only", "twice"),
+    ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter], explicit_only: [] }\n",
+     "jobs.dialectic_reviewer", "unknown field"),
     ("version: 1\njobs:\n  dialectic_reviewer: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
      " hf:router] }\n", "jobs.dialectic_reviewer.prefer", "at most 3"),
     ("version: 1\njobs:\n  consult.thorough: { prefer: [codex:host-adapter, claude:host-adapter, antigravity:host-adapter,"
@@ -301,6 +309,14 @@ def test_describe_does_not_say_routing_ignores_the_file():
     out = _described("version: 1\njobs:\n  consult.thorough: { prefer: ['codex:host-adapter'] }\n")
     assert "job consult.thorough" in out
     assert "note:" not in out
+
+
+def test_describe_distinguishes_explicit_only_hosts_from_automatic_order():
+    out = _described("version: 1\njobs:\n  consult.thorough:\n"
+                     "    prefer: [claude:host-adapter, codex:host-adapter]\n"
+                     "    explicit_only: [claude:host-adapter]\n")
+    assert "job consult.thorough (first_answer): codex:host-adapter" in out
+    assert "explicit only: claude:host-adapter" in out
 
 
 def test_describe_names_settings_that_have_no_effect():

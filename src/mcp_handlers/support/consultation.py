@@ -183,7 +183,7 @@ def _thorough_plan(
     config = loaded.config
     job = config.jobs.get("consult.thorough")
     # Without an operator order, inventory order cannot choose a provider.
-    order = job.prefer if job is not None else tuple(_THOROUGH_HOST_ROUTES)
+    order = job.automatic_order if job is not None else tuple(_THOROUGH_HOST_ROUTES)
     walk: list[tuple[str, dict[str, str] | None]] = []
     for host_id in order:
         entry = config.hosts.get(host_id)
