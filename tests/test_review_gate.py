@@ -4828,12 +4828,12 @@ def test_muse_reserves_one_budget_family_but_no_general_credit(monkeypatch):
 
 def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
     k = "a" * 64
-    head = "a" * 40
     policy = json.loads(rg.POLICY_FILE.read_text())
     monkeypatch.setattr(rg, "git", lambda *a: json.dumps(policy))
     monkeypatch.setattr(rg, "diff_key", lambda *a: k)
 
-    def pair(*comments, families={"google"}, authors={"openai"}, changed=["feature.py"], capability=True):
+    def pair(*comments, head="a" * 40, families={"google"}, authors={"openai"},
+             changed=["feature.py"], capability=True):
         return rg.with_muse_pair(families, list(comments), k, authors, "origin/master",
                                  head, changed, capability)
 
@@ -4862,13 +4862,11 @@ def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
     assert pair(_comment(finding)) == {"google"}
     assert pair(answer) == {"google"}
     assert pair(_comment(finding), answer) == {"google", "meta"}
+    assert pair(_comment(finding), answer, head="9" * 40) == {"google"}
     newer = _muse_review(k, verdict="FINDINGS", findings=1, review_id="2" * 32)
     assert pair(_comment(finding), answer, _comment(newer)) == {"google"}
     assert pair(answer, _comment(finding)) == {"google"}
     assert pair(_comment(newer), answer) == {"google"}
-    older = _muse_review(k, verdict="FINDINGS", findings=1, head="9" * 40)
-    old_answer = _comment(_muse_review(k, verdict="FINDINGS", findings=1, head="9" * 40, disposed=True))
-    assert pair(_comment(older), old_answer, _comment(newer)) == {"google"}
     finding.model = ""
     assert pair(_comment(finding), answer) == {"google"}
     policy["second_family_paths"] = [None]
