@@ -382,13 +382,17 @@ def test_stale_timings_unlinked_on_missing_worker_file_or_failure(tmp_path: Path
 
 def test_sigterm_escalates_to_sigkill_and_does_not_hang(tmp_path: Path):
     ready_file = tmp_path / "worker_ready"
+    child_pid_file = tmp_path / "child.pid"
     stale_timings = tmp_path / "shard-timing.json"
     stale_timings.write_text('{"stale": true}\n', encoding="utf-8")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_stubborn.py").write_text(
-        "import signal, time\nfrom pathlib import Path\n"
+        "import signal, subprocess, sys, time\nfrom pathlib import Path\n"
         "def test_ignore_sigterm():\n"
         "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    child = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+        f"    Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
         f"    Path({str(ready_file)!r}).write_text('ready')\n"
         "    time.sleep(30)\n"
     )
@@ -407,11 +411,13 @@ def test_sigterm_escalates_to_sigkill_and_does_not_hang(tmp_path: Path):
         stderr=subprocess.PIPE,
         text=True,
     )
+    child_pid: int | None = None
     try:
         deadline = time.monotonic() + 10.0
         while not ready_file.exists() and proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         assert ready_file.exists(), "worker did not start"
+        child_pid = int(child_pid_file.read_text().strip())
         t0 = time.monotonic()
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=8.0)
@@ -419,10 +425,25 @@ def test_sigterm_escalates_to_sigkill_and_does_not_hang(tmp_path: Path):
         assert rc == 130
         assert elapsed < 5.0
         assert not stale_timings.exists()
+        # Descendant spawned inside the worker's process group must also be gone.
+        reap_deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= reap_deadline:
+                pytest.fail(f"worker descendant pid {child_pid} survived cancellation")
+            time.sleep(0.025)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_startup_interrupt_stops_remaining_buckets_from_spawning(tmp_path: Path, monkeypatch):

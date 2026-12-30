@@ -345,6 +345,23 @@ def _merge_timings(
         print(f"Could not save optional shard timings: {exc}", file=sys.stderr)
 
 
+def _signal_worker_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    """Signal a worker and its owned process group so descendants do not leak."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+    if proc.poll() is None:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+
+
 def run_parallel(
     raw_targets: Sequence[str],
     pytest_args: Sequence[str],
@@ -386,7 +403,7 @@ def run_parallel(
         interrupted = True
         for _, proc, _, _, _ in list(procs):
             if proc.poll() is None:
-                proc.terminate()
+                _signal_worker_group(proc, signal.SIGTERM)
 
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     prev_sigint = signal.getsignal(signal.SIGINT)
@@ -435,11 +452,12 @@ def run_parallel(
                     env=env,
                     stdout=log_handle,
                     stderr=subprocess.STDOUT,
+                    start_new_session=(os.name == "posix"),
                 )
             procs.append((idx, proc, log_path, bucket, time.monotonic()))
             if interrupted:
                 if proc.poll() is None:
-                    proc.terminate()
+                    _signal_worker_group(proc, signal.SIGTERM)
                 break
 
         pending = list(procs)
@@ -451,11 +469,11 @@ def run_parallel(
                     interrupt_deadline = time.monotonic() + INTERRUPT_GRACE_SECONDS
                     for _, proc, _, _, _ in pending:
                         if proc.poll() is None:
-                            proc.terminate()
+                            _signal_worker_group(proc, signal.SIGTERM)
                 elif time.monotonic() >= interrupt_deadline:
                     for _, proc, _, _, _ in pending:
                         if proc.poll() is None:
-                            proc.kill()
+                            _signal_worker_group(proc, signal.SIGKILL)
             still_pending = []
             for entry in pending:
                 w_idx, w_proc, w_log, w_bucket, w_started = entry
@@ -534,12 +552,16 @@ def run_parallel(
     finally:
         for _, proc, _, _, _ in procs:
             if proc.poll() is None:
-                proc.terminate()
+                _signal_worker_group(proc, signal.SIGTERM)
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    _signal_worker_group(proc, signal.SIGKILL)
                     proc.wait()
+            elif interrupted:
+                # Reap any descendant still alive in the worker's process group
+                # after the worker exited abruptly on SIGTERM/SIGKILL.
+                _signal_worker_group(proc, signal.SIGKILL)
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
         shutil.rmtree(workdir, ignore_errors=True)
