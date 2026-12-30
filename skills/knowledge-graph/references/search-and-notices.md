@@ -1,9 +1,9 @@
 # Search Ranking, Closure Caps, Appended Notes, and Change Notices
 
-Reference companion to `skills/knowledge-graph/SKILL.md`. Load when handling
-`more_results`, `archived_cold_fallback`, `imported_omitted`, `closure_class`
-edge cases, `staleness_warning`, `resolution_notes` offsets, or
-`knowledge_changes` / `gap_token`.
+Reference companion to `skills/knowledge-graph/SKILL.md` (invoke `knowledge`
+via `use_tool` on the progressive surface). Load for `more_results`,
+`archived_cold_fallback`, `imported_omitted`, `closure_class`,
+`staleness_warning`, `resolution_notes` offsets, or `knowledge_changes` / `gap_token`.
 
 ## Search Tiers, Filtering, and Newest-First Controls
 
@@ -179,15 +179,13 @@ notice is not authority.
   `notify-agent-<UUID>` tags address a row; display names and predecessor
   identities do not. Session-proven self-edits suppress self-echoing notices
   while preserving any earlier unread cross-agent notice.
-- **Acknowledging**: acknowledge only actually processed revision IDs via
-  `knowledge(action="notices", acknowledge=["<revision UUID>"])` so they stop
-  repeating. Never acknowledge unseen revisions or mute just to reduce context.
-  Reading alone replays the pointer, and an old receipt cannot erase a newer
-  revision.
-- **Muting and gaps**: `knowledge(action="notices", muted=true|false)` controls
-  automatic display. The queue retains up to 100 row pointers for 7 days. A
-  `gap_token` means rescan relevant rows, then pass that exact token to
-  `acknowledge_gap`.
+- **Acknowledging**: acknowledge only processed revision IDs via
+  `use_tool(tool_name="knowledge", arguments={"action": "notices", "acknowledge": ["<revision UUID>"]})`.
+  Never acknowledge unseen revisions or mute to reduce context; reading alone
+  replays pointers, and an old receipt cannot erase a newer revision.
+- **Muting and gaps**: `use_tool(tool_name="knowledge", arguments={"action": "notices", "muted": true|false})`
+  toggles automatic display (queue holds up to 100 pointers for 7 days). On
+  `gap_token`, rescan relevant rows, then pass that token to `acknowledge_gap`.
 - **Non-side-effecting**: notice delivery triggers no wake, background model
   call, automatic check-in, or KG status change, and omits writer attribution.
   Requires migration 074.
