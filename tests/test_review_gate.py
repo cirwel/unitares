@@ -4816,7 +4816,12 @@ def test_muse_display_preserves_review_evidence(real_floor, reviewer, model, lab
         f"Diff key `{rec.key[:12]}` · reviewer `{reviewer}`"]
     summary = rg.parse_record(body).status()[1]
     assert label in summary and reviewer in summary
-    assert (model or "muse-wonder-1.0") in summary
+    if model:
+        assert model in summary
+    after_marker = body.removeprefix(rg.render_marker(rec))
+    header = rg._RECORD_HEADER_RE.match(after_marker)
+    assert header and header["heading"] == f"CLEAN · {label}"
+    assert after_marker[header.end():].strip() == "VERDICT: CLEAN"
     assert rg.record_reviewed(rec, rg.render_body(rec, "CLEAN", _REASONED))
     assert not rg.record_reviewed(rec, body)
     assert rg.record_family(rec) is None
