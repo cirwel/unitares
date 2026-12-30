@@ -13,7 +13,7 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 from starlette.datastructures import Headers
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
-from starlette.routing import Mount
+from starlette.routing import Mount, Route
 
 from src.connection_tracker import ConnectionTrackingMiddleware
 from src.log_redaction import install_uvicorn_redaction
@@ -509,12 +509,21 @@ def make_streamable_mcp_asgi(
     auth_config: McpAuthConfig,
 ) -> AsgiCallable:
     """Build the authenticated ASGI adapter around the SDK session manager."""
+    return _StreamableMcp(session_manager, auth_config)
 
-    async def streamable_mcp_asgi(scope, receive, send) -> None:
+
+@dataclass
+class _StreamableMcp:
+    # Starlette Route treats a function as a Request -> Response endpoint,
+    # and a callable instance as an ASGI app. Both paths use this same app.
+    session_manager: Any
+    auth_config: McpAuthConfig
+
+    async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") != "http":
             return
 
-        decision = await authorize_mcp_request(scope, auth_config)
+        decision = await authorize_mcp_request(scope, self.auth_config)
         if not decision.allowed:
             assert decision.response is not None
             await decision.response(scope, receive, send)
@@ -549,7 +558,7 @@ def make_streamable_mcp_asgi(
             tokens.advertisement_mode = set_request_advertisement_mode(req_mode)
 
         try:
-            await session_manager.handle_request(scope, receive, send)
+            await self.session_manager.handle_request(scope, receive, send)
         except Exception as exc:
             logger.error("Streamable HTTP error: %s", exc, exc_info=True)
             await JSONResponse(
@@ -561,8 +570,6 @@ def make_streamable_mcp_asgi(
             )(scope, receive, send)
         finally:
             reset_transport_context(tokens)
-
-    return streamable_mcp_asgi
 
 
 def _log_transport_security(session_manager: Any, *, host: str) -> None:
@@ -687,15 +694,10 @@ def _register_application_routes(
             wave3a_added,
         )
 
-    app.routes.append(
-        Mount(
-            "/mcp",
-            app=make_streamable_mcp_asgi(
-                session_manager,
-                auth_config=auth_config,
-            ),
-        )
-    )
+    # Mount alone redirects the advertised /mcp to /mcp/ before the gate
+    # can challenge the client. Keep the mount for /mcp/ and its mode paths.
+    streamable = make_streamable_mcp_asgi(session_manager, auth_config=auth_config)
+    app.routes.extend([Route("/mcp", streamable), Mount("/mcp", app=streamable)])
     logger.info("Registered /mcp endpoint for Streamable HTTP transport")
 
     # Extensions mount after every core route, so the collision check sees them all.
@@ -748,7 +750,10 @@ def build_transport_runtime(
             else "OAuth now gates every /mcp request on the main listener",
         )
         auth_config = dataclasses.replace(auth_config, oauth_public_listener_only=False)
-    if getattr(auth_config.oauth_provider, "connector_registry", None) is not None:
+    # The same middleware checks raw resource indicators for static and
+    # dynamically registered clients, even without a managed registry.
+    if (getattr(auth_config.oauth_provider, "connector_registry", None) is not None
+            or getattr(auth_config.oauth_provider, "resource_url", None) is not None):
         from src.oauth_connector_transport import install_connector_transport
 
         install_connector_transport(app, auth_config.oauth_provider)

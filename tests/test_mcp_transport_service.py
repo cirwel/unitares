@@ -46,6 +46,69 @@ class _StubApp:
         self.middleware.append(cls)
 
 
+@pytest.mark.asyncio
+async def test_canonical_mcp_challenges_and_initializes_without_redirect(monkeypatch):
+    from mcp.server.auth.provider import AccessToken
+    from mcp.server.auth.settings import AuthSettings
+
+    from src.mcp_compat import FastMCP, mcp_httpx
+    from src.oauth_provider import GovernanceOAuthProvider
+
+    origin = "https://server.example"
+    monkeypatch.setenv("UNITARES_MCP_ALLOWED_HOSTS", "server.example")
+    monkeypatch.delenv("UNITARES_MCP_BEARER_TOKENS", raising=False)
+    monkeypatch.setattr("src.background_tasks.start_all_background_tasks", lambda **kw: None)
+    resource = origin + "/mcp"
+    provider = GovernanceOAuthProvider(resource_url=resource)
+    settings = AuthSettings(
+        issuer_url=origin, resource_server_url=resource, required_scopes=["mcp:tools"],
+        **({"validate_token_resource": True} if "validate_token_resource" in AuthSettings.model_fields else {}),
+    )
+    runtime = build_transport_runtime(
+        FastMCP(name="test", auth_server_provider=provider, auth=settings),
+        auth_config=McpAuthConfig(oauth_provider=provider, auth_settings=settings),
+        host="127.0.0.1", port=8767, reload=False, server_ready_fn=lambda: True,
+        set_server_ready=lambda: None, server_start_time=0, server_version="test",
+        server_build_sha="test",
+    )
+    httpx = mcp_httpx()
+    async with runtime.session_manager.run(), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=runtime.app), base_url=origin, follow_redirects=False,
+    ) as client:
+        metadata = origin + "/.well-known/oauth-protected-resource/mcp"
+        for path in ("/mcp", "/mcp/", "/mcp/full", "/mcp/progressive/"):
+            response = await client.post(path, json={})
+            assert response.status_code == 401
+            assert response.headers["www-authenticate"] == f'Bearer resource_metadata="{metadata}"'
+        assert (await client.get(metadata)).json()["resource"] == origin + "/mcp"
+
+        # This runtime has no managed connector registry. Static and DCR
+        # clients still need every resource checked before the SDK flattens
+        # parameters or authenticates a token request.
+        denied = await client.get("/authorize", params={"resource": [resource + "/", resource]})
+        assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+        for grant_type in ("authorization_code", "refresh_token"):
+            denied = await client.post("/token", data={"grant_type": grant_type, "resource": resource + "/"})
+            assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+
+        for name, audience in [("missing", None), ("other", resource + "/"), ("valid", resource)]:
+            provider._cache_access(AccessToken(
+                token=name, client_id="client", scopes=["mcp:tools"], resource=audience,
+            ))
+        for token in ("missing", "other"):
+            response = await client.post("/mcp", headers={"Authorization": f"Bearer {token}"}, json={})
+            assert response.status_code == 401
+        response = await client.post(
+            "/mcp", headers={"Authorization": "Bearer valid",
+                             "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                             "clientInfo": {"name": "test", "version": "1"}}},
+        )
+        assert response.status_code == 200
+        assert '"protocolVersion"' in response.text
+
+
 def test_transport_runtime_uses_supported_sansio_websocket_backend(monkeypatch):
     app = _StubApp()
     session_manager = object()
