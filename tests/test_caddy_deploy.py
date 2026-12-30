@@ -1,6 +1,7 @@
 """Run the Azure bootstrap's CLI step and resolve the actual Compose overlays offline."""
 
 import json
+import ipaddress
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +12,7 @@ from urllib.parse import quote
 
 from dotenv import dotenv_values
 import pytest
+import yaml
 
 from unitares import cli
 
@@ -18,6 +20,17 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = "deploy/azure/azuredeploy.json"
 HOST = "unitares-example.westus.cloudapp.azure.com"
 ORIGIN = "https://" + HOST
+
+
+def test_only_one_explicit_private_proxy_can_forward_client_addresses(monkeypatch):
+    from src.services.mcp_transport_service import FORWARDED_ALLOW_IPS, _main_forwarded_allow_ips
+
+    monkeypatch.delenv("UNITARES_MCP_PROXY_IP", raising=False)
+    assert _main_forwarded_allow_ips() == FORWARDED_ALLOW_IPS
+    for bad in ("*", "10.0.0.0/8", "10.0.0.1,10.0.0.2", "localhost", "127.0.0.1", "203.0.113.9", "::1"):
+        monkeypatch.setenv("UNITARES_MCP_PROXY_IP", bad)
+        with pytest.raises(ValueError, match="UNITARES_MCP_PROXY_IP"):
+            _main_forwarded_allow_ips()
 
 
 @pytest.fixture
@@ -129,7 +142,8 @@ async def verify():
         seen.append(scope["client"][0])
         await runtime.app(scope, receive, send)
     app = ProxyHeadersMiddleware(observe_client, trusted_hosts=config.forwarded_allow_ips)
-    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+    proxy = os.environ["UNITARES_MCP_PROXY_IP"]
+    transport = httpx.ASGITransport(app=app, client=(proxy, 12345))
     async with runtime.session_manager.run(), httpx.AsyncClient(
         transport=transport, base_url=origin, follow_redirects=False,
     ) as client:
@@ -145,11 +159,18 @@ async def verify():
             assert (await client.post("/auth/enroll")).status_code == 403
             assert seen[-1] == ip
         assert (await client.post("/v1/tools/call", json={})).status_code in (401, 403)
+        other = "172.30.254.4"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=(other, 12345)),
+                                     base_url=origin) as direct:
+            await direct.post("/auth/enroll", headers={"X-Forwarded-For": "192.0.2.3"})
+            assert seen[-1] == other
 
 asyncio.run(verify())
 """
+    services = yaml.safe_load(Path("docker-compose.caddy.yml").read_text())["services"]
+    proxy = services["governance-mcp"]["environment"]["UNITARES_MCP_PROXY_IP"]
     subprocess.run([sys.executable, "-c", script], cwd=ROOT, check=True, timeout=90,
-                   env={**os.environ, **dotenv_values(host)})
+                   env={**os.environ, **dotenv_values(host), "UNITARES_MCP_PROXY_IP": proxy})
 
 
 def test_compose_keeps_oauth_on_the_private_main_listener(host, monkeypatch):
@@ -162,11 +183,18 @@ def test_compose_keeps_oauth_on_the_private_main_listener(host, monkeypatch):
     proxy = services["caddy"]
     assert proxy["environment"] == {"PUBLIC_HOST": HOST}
     assert any(m["target"] == "/data" and m["type"] == "volume" for m in proxy["volumes"])
-    assert proxy["network_mode"] == "service:governance-mcp"
-    assert proxy["depends_on"]["governance-mcp"]["restart"] is True
+    assert "network_mode" not in proxy
+    assert set(proxy["networks"]) == {"ingress"}
+    app = services["governance-mcp"]
+    assert set(app["networks"]) == {"ingress", "default"}
+    subnet = ipaddress.ip_network(json.loads(resolved.stdout)["networks"]["ingress"]["ipam"]["config"][0]["subnet"])
+    peer = proxy["networks"]["ingress"]["ipv4_address"]
+    assert ipaddress.ip_address(peer) in subnet
+    assert peer == app["environment"]["UNITARES_MCP_PROXY_IP"]
+    assert peer != app["networks"]["ingress"]["ipv4_address"]
     public = {(name, p["published"]) for name, service in services.items()
               for p in service.get("ports", []) if p.get("host_ip") != "127.0.0.1"}
-    assert public == {("governance-mcp", "80"), ("governance-mcp", "443")}
+    assert public == {("caddy", "80"), ("caddy", "443")}
     mcp = services["governance-mcp"]["environment"]
     assert mcp["UNITARES_OAUTH_PUBLIC_PORT"] == ""
     assert mcp["UNITARES_OAUTH_REQUIRED"] == mcp["UNITARES_REST_STRICT"] == "1"
@@ -175,4 +203,4 @@ def test_compose_keeps_oauth_on_the_private_main_listener(host, monkeypatch):
     assert "/health/ready" in check and "/.well-known/oauth-authorization-server" in check
     assert "8767/mcp" in check and "= 401" in check
     assert proxy["depends_on"]["governance-mcp"]["condition"] == "service_healthy"
-    assert "reverse_proxy 127.0.0.1:8767" in (ROOT / "docker/Caddyfile").read_text()
+    assert "reverse_proxy governance-mcp:8767" in (ROOT / "docker/Caddyfile").read_text()

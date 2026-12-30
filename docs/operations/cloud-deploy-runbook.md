@@ -118,24 +118,24 @@ python3 -m unitares doctor --remote https://gov.example.org/mcp
 The [Caddy overlay](../../docker-compose.caddy.yml) proxies the private
 main listener, which accepts OAuth and the generated MCP bearer. Compose
 checks for OAuth metadata and a direct 401 on `/mcp` before starting Caddy.
-The proxy stores certificates in a named volume. It shares the MCP network
-namespace and connects over loopback so that Uvicorn uses the client address
-forwarded by Caddy for dashboard sign-in limits. Keep the other published
-ports on loopback. Continue with passkey enrollment and credentials as above.
+The proxy stores certificates in a named volume. Caddy and MCP restart
+independently. They share a dedicated bridge on `172.30.254.0/29`. The main
+listener accepts forwarded client addresses from loopback and Caddy's fixed
+address (`UNITARES_MCP_PROXY_IP`) so dashboard sign-in limits apply per client.
+Keep this bridge exclusive to the two services. If the subnet conflicts
+with an existing network, change the subnet and both addresses together in
+the overlay before startup. Use a private IPv4 subnet and keep the proxy IP
+reserved for Caddy. Leave all other published ports on loopback.
 
 These instructions cover fresh installations. Keep an existing tunnel's
 Compose files, profile, public listener and credentials together. Adding the
 Caddy overlay to its `.env` would disable the tunnel's listener on port 8772.
-For planned restarts use `docker compose restart governance-mcp` so Compose
-restarts Caddy too. After a container crash or a direct Docker restart, run
-`docker compose up -d --force-recreate caddy` to rejoin the MCP network
-namespace if HTTPS is down.
 
 ### Verify a hosted connector
 
 For each of Claude.ai and ChatGPT, authorize its own registered callback,
 list the tools and call a read-only tool such as `list_tools`. On a disposable
-deployment, restart the service and its proxy, let the access token expire and repeat
+deployment, restart the MCP service, let the access token expire and repeat
 the call. Check that the client refreshes without asking for consent again.
 A `doctor --with-token` initialization does not exercise hosted OAuth renewal.
 
