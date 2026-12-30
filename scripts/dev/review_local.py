@@ -162,13 +162,17 @@ def review(repo: Path, head: str, diff: str, model: str, url: str,
         raise ValueError('Process timer already in use; UNREVIEWED')
     previous = signal.signal(signal.SIGALRM, expired)
     try:
-        signal.setitimer(signal.ITIMER_REAL, remaining())
-        return _review(repo, head, diff, model, url, context, remaining, transport,
-                       transcript_path, source_context)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining())
+            return _review(repo, head, diff, model, url, context, remaining, transport,
+                           transcript_path, source_context)
+        finally:
+            # A pending alarm can still arrive during disarm. Translate it
+            # before returning a verdict, and always restore the old handler.
+            signal.setitimer(signal.ITIMER_REAL, 0)
     except _DeadlineExpired:
         raise TimeoutError('Review time budget exhausted; UNREVIEWED') from None
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
 
 

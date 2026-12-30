@@ -209,6 +209,33 @@ def test_stalled_generation_is_interrupted_and_timer_released(repo):
     assert signal.getsignal(signal.SIGALRM) == handler
 
 
+@pytest.mark.chaos
+def test_alarm_during_cleanup_is_unreviewed(repo, monkeypatch, capsys):
+    handler = signal.getsignal(signal.SIGALRM)
+    set_timer = signal.setitimer
+
+    def deliver_on_disarm(which, delay):
+        result = set_timer(which, delay)
+        if delay == 0:
+            signal.raise_signal(signal.SIGALRM)
+        return result
+
+    def completed(*args):
+        return {'done': True, 'message': {'role': 'assistant', 'content': 'VERDICT: CLEAN'}}
+
+    monkeypatch.setattr(signal, 'setitimer', deliver_on_disarm)
+    monkeypatch.setattr(local, 'main', lambda argv: local.review(
+        *repo, 'diff', 'gemma', 'http://localhost', 16384, 10, completed,
+        source_context={'file.py': 'original'}))
+    try:
+        assert local.cli([]) == 2
+        assert 'UNREVIEWED' in capsys.readouterr().err
+        assert signal.getsignal(signal.SIGALRM) == handler
+        assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+    finally:
+        signal.signal(signal.SIGALRM, handler)
+
+
 def test_unposted_completed_reviews_spend_budget_without_double_counting(tmp_path):
     import json
     for i, status in enumerate(['CLEAN', 'FINDINGS', 'UNREVIEWED', 'CLEAN']):
