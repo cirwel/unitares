@@ -27,61 +27,14 @@ venv313/
 ENV/
 env/
 
-# Runtime data
-data/.mcp_server.pid
-data/.mcp_server_http.pid
-data/.mcp_server_sse.pid
-data/.mcp_server_sse.lock
-data/.mcp_server.lock
-data/.last_active_agent
-data/.metadata.lock
-data/locks/
-data/processes/
-data/watcher/
-# Wave 3 instrument emit-failure ledger (append-only, per deployment)
-data/dialectic/
-
 # Claude Code / Cursor local state (machine-specific, never commit)
 .claude/
 .hypothesis/
-data/gov-data-preserve/
 *.log
 
 # Superpowers workflow artifacts (brainstorm/spec/plan outputs) — local only
 .local-docs/
 
-# Session history files (archived, not tracked)
-data/*history*.json
-data/*history*.csv
-data/history/
-data/claude_*.json
-data/claude_*.csv
-data/composer_*.json
-data/composer_*.csv
-data/cursor_*.json
-data/cursor_*.csv
-data/hackathon_*.json
-data/hackathon_*.csv
-data/portal_*.json
-data/portal_*.csv
-data/archive/
-
-# Agent state files (runtime data, not tracked)
-data/agents/
-
-# Knowledge layer (may contain sensitive discoveries)
-data/knowledge/
-data/knowledge_graph.json
-
-# Dialectic sessions (runtime data)
-data/dialectic_sessions/
-data/dialectic_sessions_archive/
-
-# Archives (backups, old data — all runtime)
-data/agents_archived/
-data/archives/
-data/backups/
-data/analysis/
 # Generated analysis plots (regenerable via scripts/analysis/plot_eisv_trajectories.py)
 scripts/analysis/*.png
 tests/fixtures/*
@@ -109,38 +62,6 @@ tests/fixtures/*
 !tests/fixtures/sync_state_receipt/
 !tests/fixtures/sync_state_receipt/**
 tests/data/
-data/exports/
-data/mcp_server_sse*.log
-
-# Agent metadata (contains API keys)
-data/agent_metadata.json
-data/agent_metadata.json.bak
-
-# SQLite databases (runtime data)
-data/*.db
-data/*.db-shm
-data/*.db-wal
-data/*.db-journal
-data/*.db-shm.__migrated__
-data/*.db-wal.__migrated__
-
-# Activity tracking (runtime data)
-data/activity/
-
-# Calibration backups
-data/calibration_state.json
-data/calibration_state_backup_*.json
-data/sequential_calibration_state.json
-
-# Audit logs (may contain sensitive information)
-data/audit_log.jsonl
-data/tool_usage.jsonl
-data/audit_log_archive/
-data/tool_usage_archive/
-
-# Runtime data
-data/logs/
-data/telemetry/
 
 # IDE
 .vscode/
@@ -269,13 +190,6 @@ src/data/
 # Operator-local: Schmidt proposal figures + venv
 schmidt-proposal-figures/
 
-# v7 F-hat: corpus parquets are reproducible from sql/ + DB; don't track binaries
-data/v7-fhat/corpus/
-
-# Lease-plane runtime state — written by the resident process every cycle,
-# accidentally committed via `git add -A` in PR #349 ship.
-data/lease_plane/
-
 # superpowers plugin planning artifacts
 docs/superpowers/
 
@@ -287,3 +201,29 @@ docs/superpowers/
 # by scripts/dev/skills_manifest.py). Committing it made any two PRs that
 # touched any two SKILL.md files conflict on its aggregate line (#2361/#2363).
 /skills/SKILLS_MANIFEST.sha256
+
+# Keep runtime output local by default, including names allowed above.
+# Publish only the exceptions documented in data/README.md.
+/data/**
+!/data/.gitkeep
+!/data/README.md
+!/data/agent_metadata.example.json
+!/data/v7-fhat/
+!/data/v7-fhat/params.json
+!/data/v7-fhat/ode_params.json
+!/data/v7-fhat/fit/
+!/data/v7-fhat/fit/__init__.py
+!/data/v7-fhat/fit/em.py
+!/data/v7-fhat/fit/ode.py
+!/data/v7-fhat/fit/pull_corpus.py
+!/data/v7-fhat/fit/run_fit.py
+!/data/v7-fhat/fit/test_fit.py
+!/data/v7-fhat/fit/ukf_smoother.py
+!/data/v7-fhat/sql/
+!/data/v7-fhat/sql/diagnostic_counts.sql
+!/data/v7-fhat/sql/reference_events.sql
+!/data/v7-fhat/sql/reference_outcomes.sql
+!/data/v7-fhat/sql/reference_state.sql
+!/data/v7-fhat/figures/
+!/data/v7-fhat/figures/em_convergence.pdf
+!/data/v7-fhat/figures/em_convergence.png

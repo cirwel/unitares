@@ -196,9 +196,9 @@ class TestFormatEISVDetailed:
         m = EISVMetrics(E=0.80, I=1.00, S=0.03, V=-0.07)
         result = format_eisv_detailed(m, include_user_friendly=True)
         # Each dimension uses the canonical client-visible field contract.
-        assert "observations and prior judgments" in result.lower()  # E inputs
+        assert "divergence, outcome, and work-tool observations" in result.lower()  # E inputs
         assert "calibration and consistency" in result.lower()  # I inputs
-        assert "deviations and activity" in result.lower()  # S inputs
+        assert "agent-local deviations and work-tool velocity" in result.lower()  # S inputs
         assert "observation gap" in result.lower()  # V temporal summary
         assert "positive" in result.lower() and "negative" in result.lower()
 

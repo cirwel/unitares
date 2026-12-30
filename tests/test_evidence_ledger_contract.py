@@ -38,7 +38,7 @@ def test_ledger_does_not_turn_the_december_gate_into_scientific_authority() -> N
     """
     assert "not the only post-registration read" in NORMALIZED
     assert "cannot be described as clean single-read blinding" in NORMALIZED
-    assert "remains an operational decision rule" in NORMALIZED
+    assert "was an operational decision rule" in NORMALIZED
 
 
 def test_ledger_discloses_the_interim_execution_counts() -> None:
@@ -53,7 +53,7 @@ def test_ledger_discloses_the_interim_execution_counts() -> None:
     """
     assert re.search(r"completed \d+ of \d+ executions", NORMALIZED)
     assert re.search(r"guard completed \d+ of \d+", NORMALIZED)
-    assert "must disclose the interim access and read-specific power" in NORMALIZED
+    assert "discloses the interim access and read-specific power" in NORMALIZED
 
 
 def test_ledger_preserves_earned_and_unearned_claims_side_by_side() -> None:

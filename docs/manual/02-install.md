@@ -41,6 +41,25 @@ The settings file, `settings.toml`, turns four parts on or off: `file_claims`,
 `other_models`, `check_in_scores` (EISV) and `search_by_meaning`. All four start on. A change
 counts from the next start.
 
+### File claims and edit leases
+
+Two clients on the same server can [check for concurrent work](../guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work)
+with `file_claim`. The tool appears in the initial MCP list from interface 3.9.0.
+It needs migration 088. The one-command install applies it automatically on a
+build that includes it. A fresh Docker volume runs the bundled migrations.
+For an existing server, check its migration plan before upgrading.
+The published 5.2.0 package and images predate the tool. To try unreleased changes,
+build the current source with `docker compose up -d --wait --build`.
+
+The `file_claims` setting in the one-command install controls short **edit leases**
+used by supported plugin hooks. Turning it off leaves advisory MCP claims available.
+The dashboard's **Activity** tab shows counts by default. To see paths,
+holders, reasons and expiry times, ask a connected agent to list active
+claims with `file_claim(action="check")` in its bound session. For dashboard
+details, see [operator access](03-running-the-server.md#34-the-dashboard).
+
+### Search by meaning
+
 Search by meaning can find a finding when you ask for it in other words. Its model,
 all-MiniLM-L6-v2 (about 91 MB), is downloaded once, in the background, from huggingface.co and
 the hf.co servers it points to. The model then runs on your machine: searching sends nothing off it.
@@ -50,8 +69,9 @@ word search covers the rest. To start without downloading it, run
 `UNITARES_EMBEDDING_RUNTIME=none uvx unitares` the first time, then set `search_by_meaning = false`.
 A settings file from an earlier version has no such line; add it to turn the search off.
 
-This install keeps no AGE graph between findings;
-[Docker does](03-running-the-server.md#38-parts-you-can-switch-on-or-off).
+All installs store findings and relational links (`knowledge.discovery_edges`)
+in PostgreSQL (Apache AGE is retired); [Docker adds](03-running-the-server.md#38-parts-you-can-switch-on-or-off)
+Redis, the Elixir lease plane, and optional `bge-m3`/hybrid search.
 
 To update, run `uvx unitares stop`, then `uvx --refresh unitares`.
 
@@ -79,7 +99,7 @@ make coordination-demo
 
 `docker compose up -d --wait` is the one-command install/start, database
 included. The first start downloads a few gigabytes. On a `master` checkout, add
-`--build`. The check has two agents contend for one claim and hand it over.
+`--build`. The check has two agents contend for one lease and hand it over.
 
 - MCP: `http://localhost:8767/mcp/`
 - Dashboard: `http://localhost:8767/dashboard`
@@ -130,7 +150,7 @@ or Antigravity, see [Ask another model](../guides/CONSULT.md).
 ## Next
 
 [Connect the governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle),
-so Claude Code and Codex claim a file before editing it.
+to add automatic edit leases for supported tools.
 
 ---
 

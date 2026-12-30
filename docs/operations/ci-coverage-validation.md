@@ -64,12 +64,34 @@ Each successful shard attempts to publish a separate `timings-<python>-<shard>`
 artifact for 14 days. In `shard-timing.json`, `seconds` maps file paths to
 the sum of pytest report durations, including setup and teardown.
 `session_seconds` measures the interval from plugin configuration to the
-session finish hook. To rebalance again, compare per-file medians from
+session finish hook in single-process `shard_timing.py` runs, and the outer
+parallel shard wall-clock interval across workers when merged by
+`run_shard_parallel.py`. To rebalance again, compare per-file medians from
 complete runs on the same interpreter, sum by the actual workflow selector,
 and compare the slowest totals on both versions. Check Actions job start
 times separately for runner delays. The selector never reads downloaded
 artifacts. The gate executes the selector against the full test inventory
 and deliberately tests dropping or duplicating the moved file.
+
+### In-shard worker parallelism
+
+Each `test_shard` job runs its resolved `"${targets[@]}"` through
+`scripts/ci/run_shard_parallel.py` (`--workers auto --max-workers 4`), which
+deterministically packs the shard's test files across up to four parallel
+`pytest` subprocesses on the same runner without adding GitHub Actions jobs or
+changing the matrix legs. Each worker uses its own pytest `cache_dir`,
+`SENTINEL_LOG_FILE`, `UNITARES_TEST_AGENT_STATE_ROOT` (redirecting `data/agents`
+state files and per-test ghost-file cleanup out of the shared checkout), and
+`.coverage.w<n>` data file (leaving `TMPDIR` intact so
+Unix-socket `sun_path` bounds hold), while live PostgreSQL tests continue to
+serialize across worker processes through `tests/test_db_utils.py`'s
+`/tmp/unitares-test-db-governance_test.lock` flock. After all workers finish,
+`run_shard_parallel.py` combines the worker coverage files into the shard's
+`COVERAGE_FILE` (failing closed if any worker's coverage is missing on a passing
+run) and merges per-file timings into `shard-timing.json`. Static LPT weights in
+`scripts/ci/run_shard_parallel.py` are advisory scheduling hints seeded from
+hosted CI run `52641973889`; confirm actual hosted-runner savings from
+subsequent `Tests` runs.
 
 ## Four-shard rebalance, 2026-10-20
 

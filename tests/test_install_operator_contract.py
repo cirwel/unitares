@@ -341,7 +341,6 @@ def test_reader_recovery_never_claims_schema_auto_creation() -> None:
 def test_operator_surfaces_do_not_demote_redis_to_optional_cache() -> None:
     surfaces = [
         "docs/manual/06-operating.md",
-        "docs/dev/DRIFT_LEDGER.md",
         "docs/operations/database_architecture.md",
         "requirements/full.txt",
         "src/services/runtime_queries.py",

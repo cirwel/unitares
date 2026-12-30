@@ -1076,6 +1076,18 @@ def proposal_advisory(paths: list[str] | None, base: str) -> bool:
         return False
 
 
+def _disposition_index(pending: list[Record], reply: Record) -> int | None:
+    """Match Muse by run. Preserve the existing stack order for other reviewers."""
+    for i in range(len(pending) - 1, -1, -1):
+        source = pending[i]
+        if reply.reviewer.startswith(MUSE_REVIEWER_PREFIX):
+            if _muse_disposition_matches(source, reply, reply.text):
+                return i
+        elif not source.reviewer.startswith(MUSE_REVIEWER_PREFIX):
+            return i if source.findings == reply.findings else None
+    return None
+
+
 def latest_matching(comments: list[dict], key: str,
                     native: list[Record] = ()) -> Record | None:
     """The record that decides `key`'s status. Comments arrive oldest first.
@@ -1112,12 +1124,19 @@ def latest_matching(comments: list[dict], key: str,
     found, completed, open_findings, required_full = None, None, [], None
     for rec in sorted(records, key=lambda r: timestamp(r.created_at)):
         original = None
+        cited = index = None
+        if rec.verdict == "FINDINGS" and rec.disposed:
+            muse = rec.reviewer.startswith(MUSE_REVIEWER_PREFIX)
+            cited = None if muse else _cited_native_review(rec)
+            index = None if cited else _disposition_index(open_findings, rec)
+            if index is None and muse:
+                # A duplicate or unmatched response cannot resolve another run.
+                continue
         found = rec
         if rec.verdict != "FAILED" and rec.scope != "full-required":
             completed = rec
         if rec.verdict == "FINDINGS":
             # A disposition answers ONE findings record, not every earlier one.
-            cited = _cited_native_review(rec) if rec.disposed else None
             if not rec.disposed:
                 open_findings.append(rec)
             elif cited:
@@ -1133,8 +1152,8 @@ def latest_matching(comments: list[dict], key: str,
                 # moves the head (keeping this diff key) drops it. The
                 # disposition names it, so it stays disposed and consumes
                 # nothing else.
-            elif open_findings and open_findings[-1].findings == rec.findings:
-                original = open_findings.pop()
+            elif index is not None:
+                original = open_findings.pop(index)
                 if rec.scope == "legacy" and original.scope == "fix":
                     for name in ("scope", "head", "base", "from_head", "from_key", "review_id", "original_key"):
                         setattr(rec, name, getattr(original, name))
@@ -1604,7 +1623,7 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
         # is checking its own slot. Older locks used one family for both.
         if "budget_family" in meta:
             lineage = meta["budget_family"]
-            fam = lineage if lineage in _FAMILY_TOKENS else None
+            fam = lineage if lineage in _FAMILY_TOKENS or lineage == "meta" else None
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
         if not m_head:
@@ -2243,9 +2262,18 @@ _FAMILY_TOKENS = {
     "anthropic": {"claude", "anthropic", "opus", "sonnet", "haiku"},
     # gemma: Google's open model, what a free local verifier runs.
     "google": {"antigravity", "agy", "gemini", "gemma", "google"},
-    # Recorded by hand (record --independent); no provider here runs it.
+    # Recorded via `review.sh record --independent` (no hardcoded external
+    # harness adapters); local/Ollama models stay excluded in _review_credit.
     "zhipu": {"glm", "zhipu"},
+    "xai": {"grok", "xai"},
+    "deepseek": {"deepseek"},
 }
+
+
+# Meta is author lineage, not a general review provider. Only a checked
+# full local run can supply the capability-only pairing below.
+MUSE_MODEL = "muse-glimmer-1.5:30b"
+MUSE_REVIEWER_PREFIX = "muse-local@"
 
 
 def _review_lineage(reviewer: str, model: str) -> str | None:
@@ -2270,7 +2298,8 @@ def _review_credit(reviewer: str, model: str) -> str | None:
     manual = tokens if agy else tokens | model_tokens
     if "gptoss" in manual or {"gpt", "oss"} <= manual:
         return None
-    return _review_lineage(reviewer, model)
+    family = _review_lineage(reviewer, model)
+    return None if family == "meta" else family
 
 
 def record_family(rec: Record) -> str | None:
@@ -2313,6 +2342,8 @@ def reviewer_family(reviewer: str) -> str | None:
     carries its family (e.g. "gemini-council", "gpt-5-reviewer")."""
     tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
     found = [family for family, names in _FAMILY_TOKENS.items() if tokens & names]
+    if tokens & {"muse", "llama", "meta"}:
+        found.append("meta")
     # A name that says two families ("claude-then-gpt") says none.
     return found[0] if len(found) == 1 else None
 
@@ -2395,6 +2426,97 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
             families.add(record_family(rec))
     families.discard(None)
     return families
+
+
+def muse_reviewer_for(families: set[str], authors: set[str], base: str,
+                      changed: list[str] | None, capability: bool) -> str | None:
+    """Allow one verified Meta review alongside an independent hosted pass.
+
+    Read the exact target policy without the legacy fallback to a local copy.
+    Ordinary records, anchor/fix receipts and waivers get no local credit.
+    """
+    if (not capability or not changed or not authors or "meta" in authors
+            or len(independent_families(families, authors)) != 1):
+        return None
+    try:
+        policy = json.loads(git("show", f"{base}:scripts/dev/review_policy.json"))
+    except (SystemExit, subprocess.SubprocessError, ValueError, OSError):
+        return None
+    if not isinstance(policy, dict):
+        return None
+    globs = policy.get("second_family_paths")
+    digest = policy.get("muse_glimmer_digest")
+    if (not isinstance(globs, list) or not globs
+            or not all(isinstance(g, str) and g.strip() for g in globs)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or sensitive_paths(changed, globs) or sensitive_paths(changed, WAIVER_NEVER)):
+        return None
+    return MUSE_REVIEWER_PREFIX + digest
+
+
+def _muse_disposition_matches(source: Record, reply: Record, body: str) -> bool:
+    if source.reviewer != reply.reviewer or source.findings != reply.findings:
+        return False
+    if reply.full() or reply.scope == source.scope == "full-required":
+        return (bool(reply.review_id) and reply.head == source.head and reply.base == source.base
+                and reply.review_id == source.review_id)
+    # dispose --emit cannot read the online record. Only its generated
+    # heading can identify the exact trusted run, never free-form reply text.
+    if (reply.scope != "legacy" or reply.head or reply.base or reply.review_id
+            or reply.model or not source.url):
+        return False
+    rest = RECORD_RE.sub("", body.lstrip().replace("\r\n", "\n"), count=1)
+    header = _RECORD_HEADER_RE.match(rest)
+    return bool(header and header["heading"] == f"dispositions for FINDINGS({source.findings}) — {source.url}")
+
+
+def with_muse_pair(families: set[str], comments: list[dict], key: str, authors: set[str],
+                   base: str, head: str, changed: list[str] | None, capability: bool) -> set[str]:
+    if not any(MUSE_REVIEWER_PREFIX in (c.get("body") or "") for c in comments):
+        return families
+    reviewer = muse_reviewer_for(families, authors, base, changed, capability)
+    if not reviewer:
+        return families
+    # Review comments arrive oldest first. Bind a disposition to the most
+    # recent verified run, never to all reviews with the same finding count.
+    source = None
+    passed = False
+    for comment in comments:
+        if not trusted_review_comment(comment):
+            continue
+        rec = comment_record(comment)
+        if not rec or rec.original_key or rec.key != key or rec.reviewer != reviewer:
+            continue
+        if rec.disposed:
+            if (source and source.verdict == rec.verdict == "FINDINGS"
+                    and _muse_disposition_matches(source, rec, comment["body"])
+                    and dispositions_complete(comment["body"], rec.findings)):
+                passed = True
+        elif rec.full() and rec.head == head and rec.verdict in {"CLEAN", "FINDINGS"}:
+            source = (rec if rec.model == MUSE_MODEL and re.fullmatch(r"[0-9a-f]{32}", rec.review_id)
+                      else None)
+            if source:
+                source.url = comment.get("html_url", "")
+            passed = source is not None and rec.verdict == "CLEAN"
+    return families | {"meta"} if passed else families
+
+
+def with_local_muse_pair(families: set[str], comments: list[dict], key: str, authors: set[str],
+                         base: str, pr: int, changed: list[str] | None, capability: bool) -> set[str]:
+    # Local HEAD can differ from the PR even when the diff keys agree.
+    # The author check has fetched the current PR objects. Match the remote
+    # head and decline credit on missing objects, retargets or a new diff.
+    if not capability or not any(MUSE_REVIEWER_PREFIX in (c.get("body") or "") for c in comments):
+        return families
+    try:
+        info = pr_view(pr)
+        head = info["headRefOid"]
+        if (info["state"] != "OPEN" or base != f"origin/{info['baseRefName']}"
+                or not is_capability_pr(info.get("body") or "") or diff_key(base, head) != key):
+            return families
+    except (SystemExit, subprocess.SubprocessError, OSError, KeyError, ValueError):
+        return families
+    return with_muse_pair(families, comments, key, authors, base, head, changed, capability)
 
 
 def key_review_coverage(
@@ -2523,7 +2645,7 @@ def waiver_target_paths(changed: list[str] | None, sensitive: list[str],
 
 def second_family_check(conclusion: str, desc: str, sensitive: list[str],
                         families: set[str], authors: set[str] = frozenset(),
-                        *, capability: bool = False) -> tuple[str, str]:
+                        *, capability: bool = False, muse_eligible: bool = False) -> tuple[str, str]:
     """Hold a passing check on a sensitive or capability diff until two independent families passed.
 
     Author families are excluded even when recorded on the PR, and unknown PR
@@ -2560,6 +2682,8 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     excluded = sorted(set(families) & set(authors))
     excl_note = f"; excluded author family: {', '.join(excluded)}" if excluded else ""
     eligible = eligible_families(authors, independent)
+    if muse_eligible and capability and not sensitive:
+        eligible.append(f"meta (local {MUSE_MODEL})")
     if eligible:
         tail = f"eligible to review: {', '.join(eligible)}"
     else:
@@ -2597,6 +2721,7 @@ WAIVER_DEFAULTS = {"max_changed_lines": 20, "max_per_pr": 2}
 WAIVER_MIN_REASON = 20
 # Fixed in code so a policy edit cannot add itself to the waivable set.
 WAIVER_NEVER = ("scripts/dev/review_gate.py", "scripts/dev/review_policy.json",
+                "scripts/dev/review_local.py",
                 "scripts/dev/review_providers.json",
                 "scripts/dev/review.sh", ".github/workflows/review-gate.yml")
 
@@ -3313,7 +3438,7 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
     if _CLAUDE_EPOCH_LIMIT.fullmatch(message):
         return "quota", message
     if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour|opus|sonnet|haiku|fable) )?limit|"
-                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:individual )?quota|"
+                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:(?:individual|third-party) )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
                 r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
                 message, re.I):
@@ -4614,13 +4739,14 @@ def cmd_review(args) -> int:
                         and (not m.get("key") or m.get("key") == key)
                         and (not m.get("head") or m.get("head") == head)
                     }
-                    ind_done_or_inflight = (comp_fams | inflight_other) - req_auth
+                    cur_fams = passing_families(comments, key, snap_recs) if req_two_family else set()
+                    paired = with_local_muse_pair(cur_fams, comments, key, req_auth, args.base, pr, changed, req_cap)
+                    ind_done_or_inflight = (comp_fams | paired | inflight_other) - req_auth
                     author_ok = (bool(req_auth) and req_fam not in req_auth) if req_two_family else (req_fam not in req_auth)
                     resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
                     resumable_allows = (not resumable_only) or (
                         req_two_family and existing.status()[0] == "success"
                     )
-                    cur_fams = passing_families(comments, key, snap_recs) if req_two_family else set()
                     waived = bool(
                         req_two_family and req_auth and waiver_reason_for(
                             comments, key, changed, req_waiver_paths,
@@ -4959,6 +5085,8 @@ def cmd_review(args) -> int:
                                 waiver_paths = waiver_target_paths(changed, sensitive, pr_cap)
                                 families = passing_families(comments, key, snapshot.records) if two_family else set()
                                 authors = pr_authors_or_unknown(repo, pr) if two_family else set()
+                                families = with_local_muse_pair(families, comments, key, authors, args.base,
+                                                                pr, changed, pr_cap)
                                 independent = independent_families(families, authors)
                                 inflight_current = {
                                     m.get("family") for m in active_family_locks(pr)
@@ -5219,6 +5347,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         # own model-aware family (record_family), not by a provider name.
         families.add(passed_family)
     authors = pr_authors_or_unknown(repo, pr)
+    families = with_local_muse_pair(families, comments, key, authors, base, pr, changed, capability)
     independent = independent_families(families, authors)
     if len(independent) >= 2:
         return result
@@ -5256,10 +5385,14 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
             print(f"[review] NEEDS SECOND FAMILY: this PR is classified as capability and PR author "
                   f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
         return NEEDS_SECOND_FAMILY
-    if candidates or lanes:
+    muse = muse_reviewer_for(families, authors, base, changed, capability)
+    if candidates or lanes or muse:
         runs = "; ".join([f"./scripts/dev/review.sh --fresh --reviewer {c}" for c in candidates]
                          + [f"./scripts/dev/review.sh --fresh --reviewer antigravity --agy-model {m}"
                             for m in lanes])
+        if muse:
+            command = f"unitares-github -- review local --pr {pr} --model {MUSE_MODEL} --record"
+            runs = f"{runs}; {command}" if runs else command
         next_step = f"run one of: {runs}"
     elif not eligible_families(authors, independent):
         next_step = (f"no family outside the authors ({', '.join(sorted(authors))}) is left to "
@@ -5272,7 +5405,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
           f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}. "
           "Or record an independent review under a name that carries its model family "
-          "(e.g. gemini-…, gpt-…, glm-…) with ./scripts/dev/review.sh record --independent.")
+          "(e.g. gemini-…, gpt-…, glm-…, grok-…, deepseek-…) with ./scripts/dev/review.sh record --independent.")
     return NEEDS_SECOND_FAMILY
 
 
@@ -5848,15 +5981,12 @@ def cmd_dispose(args) -> int:
 
 
 def _dispose_emit(args) -> int:
-    """`dispose --emit`: the disposition body, without gh.
+    """Render a disposition offline. Copy the count, reviewer and URL from the open record.
 
-    Offline there is no way to read the open FINDINGS record, so the caller
-    names it: its finding count, its reviewer and its URL, all as shown on the
-    PR. CI checks only the diff key, the count, and a native-review URL
-    (`_cited_native_review`); a wrong count or key leaves the findings open.
-    Any other cite, and the reviewer, are NOT verified: CI answers the latest
-    open FINDINGS record with the same count, and the check shows whatever
-    reviewer was passed. Copy both from the open record exactly.
+    CI matches the diff key and finding count. Native reviews use the cited
+    review URL. To close a Muse finding on any PR, the marker must name the
+    exact muse-local@<digest> reviewer and the generated heading must cite
+    the original comment URL. This applies even without Meta credit.
     """
     missing = [f for f in ("findings", "reviewer", "cites") if getattr(args, f, None) in (None, "")]
     if missing:
@@ -6309,6 +6439,8 @@ def cmd_sweep(args) -> int:
                 waiver_paths = waiver_target_paths(changed, sensitive, capability)
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
+                families = with_muse_pair(families, comments, key, authored_by, f"origin/{base}",
+                                          head, changed, capability)
                 if not opening and DEPENDABOT_AUTHOR not in authored_by:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
@@ -6549,7 +6681,10 @@ def cmd_ci(args) -> int:
         except SystemExit:
             if opening:
                 print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
-    held = second_family_check(conclusion, desc, sensitive, families, authors, capability=capability)
+    families = with_muse_pair(families, comments, key, authors, f"origin/{base_ref}", head, changed, capability)
+    muse = muse_reviewer_for(families, authors, f"origin/{base_ref}", changed, capability)
+    held = second_family_check(conclusion, desc, sensitive, families, authors, capability=capability,
+                               muse_eligible=bool(muse))
     if conclusion == "success" and held[0] != conclusion:
         target_paths = waiver_target_paths(changed, sensitive, capability)
         held = apply_waiver(
