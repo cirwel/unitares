@@ -62,6 +62,46 @@ def test_context_failure_never_calls_model(repo):
         local.review(path, head, 'x' * 17000, 'gemma4', 'http://localhost', 16384, 10, forbidden)
 
 
+def test_optional_source_reduced_before_full_diff(repo):
+    path, head = repo
+    diff = "start-" + "d" * 3000 + "-end"
+    seeds = {"one": "excerpt", "two": "x" * 10000}
+    chosen = local.fitting_seeds(head, diff, seeds, 16384)
+    assert chosen == {"one": "excerpt"}
+    assert diff in local.initial_messages(head, diff, chosen)[1]["content"]
+    assert local.fitting_seeds(head, diff, {"one": "x" * 10000}, 16384) == {}
+    assert len(local.fitting_seeds(head, diff, seeds, 131072)) == 2
+
+
+@pytest.mark.parametrize("failure", ["architecture", "installed", "served", "loaded", "small", "missing", "none"])
+def test_muse_checks_each_turn(monkeypatch, failure):
+    model = "muse-glimmer-1.5:30b"
+    digest = "1" * 64
+    rounds = []
+    def api(url, route, payload, timeout):
+        assert payload is None
+        bad = (route == "/api/tags" and failure == "installed" or
+               route == "/api/ps" and len(rounds) == 2 and failure == "loaded")
+        window = {"small": 8192, "missing": None}.get(failure, 131072) if len(rounds) == 2 else 131072
+        return {"models": [{"model": model, "digest": "2" * 64 if bad else digest, "context_length": window}]}
+    def chat(*args):
+        rounds.append(1)
+        return {"model": None if failure == "served" and len(rounds) == 2 else model}
+    monkeypatch.setattr(local, "api", api)
+    monkeypatch.setattr(local, "chat", chat)
+    def run():
+        send = local.muse_transport("http://localhost", model,
+                                   "other" if failure == "architecture" else "muse_glimmer", digest)
+        for _ in range(2):
+            send("http://localhost", {"model": model, "options": {"num_ctx": 131072}}, 20)
+    if failure == "none":
+        run()
+    else:
+        with pytest.raises(ValueError, match="Muse"):
+            run()
+    assert len(rounds) == (0 if failure in ("architecture", "installed") else 2)
+
+
 def test_bare_verdict_without_source_inspection_is_unreviewed(repo):
     path, head = repo
     def response(*args):

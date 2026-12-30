@@ -762,7 +762,8 @@ provenance signatures and from the branch prefix, together. A signature is a
 `UNITARES agent:` line, outside code fences and quotes. Every signature
 counts, so a PR another family followed up excludes both. Claude running in
 agy is `anthropic`. Gemma and GPT-OSS signatures identify Google and OpenAI
-authors respectively, even with local inference. An unclassified model such
+authors respectively, even with local inference. Muse and Llama identify
+Meta authors, including on sensitive changes. An unclassified model such
 as `hermes-4-70b` or `unavailable` names no family. The branch prefix adds its
 family to the signatures' and never replaces them: only `codex/`, `claude/` and `gemini/`
 name a family, and agy and Hermes run several, so `agy/`, `antigravity/` and
@@ -857,9 +858,15 @@ A manual `record` entry named `agy` or `antigravity` lacks that evidence.
 For other manual reviews, use a name identifying one family, such as
 `gemini-council`, `gpt-5-reviewer` or `claude-reviewer`. An unclassified
 name such as `council` earns no family credit. Manually named GPT-OSS
-reviews and reviews labeled local or Ollama are supplemental. Their
-findings still need a response. Supplemental reviews cannot fill a missing
-family slot, including through a follow-up. Model lineage still excludes authors.
+reviews and local reviews are supplemental by default. Their findings still
+need a response. Model lineage still excludes authors.
+
+Only a capability PR with a known diff entirely outside sensitive paths and
+the gate itself can pair one independent hosted family with a verified
+[local Muse Glimmer 1.5 30B review](local-pr-review.md#review-with-muse-glimmer).
+The gate counts Meta only for a full pass on this head with the digest pinned
+by the target branch. No author family counts. A manual record, a follow-up
+or a waiver cannot give a local reviewer this credit.
 
 GLM counts as its own family, `zhipu` (operator decision, 2026-12-23), under a
 name such as `glm-5.3`. `review.sh` does not run it: record its review with
@@ -913,8 +920,8 @@ path (a help string, a renamed symbol), the operator can run
   deliberate operator act, recorded in the waiver, never a rule the gate
   applies by itself.
 - A PR carries at most 2 waivers (`waiver.max_per_pr`), and the gate's own
-  files (`review_gate.py`, `review_policy.json`, `review_providers.json`,
-  `review.sh`, `review-gate.yml`) can never be waived, whatever the allowance.
+  files (`review_gate.py`, `review_local.py`, `review_policy.json`,
+  `review_providers.json`, `review.sh`, `review-gate.yml`) can never be waived, whatever the allowance.
 
 The gate bounds the size of the change, not its meaning: a small behavioural
 change on a sensitive path can be waived too, so read the hunks before you

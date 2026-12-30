@@ -1604,7 +1604,7 @@ def inflight_budget_rounds(rounds: CodexRounds, pr: int,
         # is checking its own slot. Older locks used one family for both.
         if "budget_family" in meta:
             lineage = meta["budget_family"]
-            fam = lineage if lineage in _FAMILY_TOKENS else None
+            fam = lineage if lineage in _FAMILY_TOKENS or lineage == "meta" else None
         m_head = str(meta.get("head") or "")
         m_key = str(meta.get("key") or "")
         if not m_head:
@@ -2248,6 +2248,12 @@ _FAMILY_TOKENS = {
 }
 
 
+# Meta is author lineage, not a general review provider. Only a checked
+# full local run can supply the capability-only pairing below.
+MUSE_MODEL = "muse-glimmer-1.5:30b"
+MUSE_REVIEWER_PREFIX = "muse-local@"
+
+
 def _review_lineage(reviewer: str, model: str) -> str | None:
     """Model family for cycle spending, including supplemental reviews."""
     tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
@@ -2270,7 +2276,8 @@ def _review_credit(reviewer: str, model: str) -> str | None:
     manual = tokens if agy else tokens | model_tokens
     if "gptoss" in manual or {"gpt", "oss"} <= manual:
         return None
-    return _review_lineage(reviewer, model)
+    family = _review_lineage(reviewer, model)
+    return None if family == "meta" else family
 
 
 def record_family(rec: Record) -> str | None:
@@ -2313,6 +2320,8 @@ def reviewer_family(reviewer: str) -> str | None:
     carries its family (e.g. "gemini-council", "gpt-5-reviewer")."""
     tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
     found = [family for family, names in _FAMILY_TOKENS.items() if tokens & names]
+    if tokens & {"muse", "llama", "meta"}:
+        found.append("meta")
     # A name that says two families ("claude-then-gpt") says none.
     return found[0] if len(found) == 1 else None
 
@@ -2329,7 +2338,8 @@ def followup_passes(rec: Record, body: str, originals: list[Record | None]) -> b
                 for r in originals))
 
 
-def passing_families(comments: list[dict], key: str, native: list[Record] = ()) -> set[str]:
+def passing_families(comments: list[dict], key: str, native: list[Record] = (), *,
+                     muse_receipt: tuple[str, str] | None = None) -> set[str]:
     """Full-review families, with independent coverage of any follow-up delta.
 
     A follow-up preserves source families; its reviewer never invents an
@@ -2390,10 +2400,57 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
                 original = originals.get((rec.reviewer, rec.findings))
                 rec.model = original.model if original else ""
             families.add(record_family(rec))
+            # Only the original review can establish which model ran. A
+            # disposition answers findings but cannot supply its own evidence.
+            if muse_receipt and rec.reviewer == muse_receipt[0]:
+                source = originals.get((rec.reviewer, rec.findings)) if rec.disposed else rec
+                if (source and source.full() and source.model == MUSE_MODEL
+                        and source.head == muse_receipt[1] and not source.original_key
+                        and re.fullmatch(r"[0-9a-f]{32}", source.review_id)):
+                    families.add("meta")
     for rec in native:
         if rec.key == key and rec.scope == "full" and rec.head and (rec.verdict == "CLEAN" or (rec.verdict == "FINDINGS" and rec.disposed)):
             families.add(record_family(rec))
     families.discard(None)
+    return families
+
+
+def muse_reviewer_for(families: set[str], authors: set[str], base: str,
+                      changed: list[str] | None, capability: bool) -> str | None:
+    """Allow one verified Meta review alongside an independent hosted pass.
+
+    Read the exact target policy without the legacy fallback to a local copy.
+    Ordinary records, anchor/fix receipts and waivers get no local credit.
+    """
+    if (not capability or not changed or not authors or "meta" in authors
+            or len(independent_families(families, authors)) != 1):
+        return None
+    try:
+        policy = json.loads(git("show", f"{base}:scripts/dev/review_policy.json"))
+    except (SystemExit, subprocess.SubprocessError, ValueError, OSError):
+        return None
+    if not isinstance(policy, dict):
+        return None
+    globs = policy.get("second_family_paths")
+    digest = policy.get("muse_glimmer_digest")
+    if (not isinstance(globs, list) or not globs
+            or not all(isinstance(g, str) and g.strip() for g in globs)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or sensitive_paths(changed, globs) or sensitive_paths(changed, WAIVER_NEVER)):
+        return None
+    return MUSE_REVIEWER_PREFIX + digest
+
+
+def with_muse_pair(families: set[str], comments: list[dict], key: str, authors: set[str],
+                   base: str, head: str, changed: list[str] | None, capability: bool) -> set[str]:
+    if not any(MUSE_REVIEWER_PREFIX in (c.get("body") or "") for c in comments):
+        return families
+    reviewer = muse_reviewer_for(families, authors, base, changed, capability)
+    if not reviewer:
+        return families
+    receipt = (reviewer, head)
+    if "meta" in passing_families(comments, key, muse_receipt=receipt):
+        return families | {"meta"}
     return families
 
 
@@ -2523,7 +2580,7 @@ def waiver_target_paths(changed: list[str] | None, sensitive: list[str],
 
 def second_family_check(conclusion: str, desc: str, sensitive: list[str],
                         families: set[str], authors: set[str] = frozenset(),
-                        *, capability: bool = False) -> tuple[str, str]:
+                        *, capability: bool = False, muse_eligible: bool = False) -> tuple[str, str]:
     """Hold a passing check on a sensitive or capability diff until two independent families passed.
 
     Author families are excluded even when recorded on the PR, and unknown PR
@@ -2560,6 +2617,8 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     excluded = sorted(set(families) & set(authors))
     excl_note = f"; excluded author family: {', '.join(excluded)}" if excluded else ""
     eligible = eligible_families(authors, independent)
+    if muse_eligible and capability and not sensitive:
+        eligible.append(f"meta (local {MUSE_MODEL})")
     if eligible:
         tail = f"eligible to review: {', '.join(eligible)}"
     else:
@@ -2597,6 +2656,7 @@ WAIVER_DEFAULTS = {"max_changed_lines": 20, "max_per_pr": 2}
 WAIVER_MIN_REASON = 20
 # Fixed in code so a policy edit cannot add itself to the waivable set.
 WAIVER_NEVER = ("scripts/dev/review_gate.py", "scripts/dev/review_policy.json",
+                "scripts/dev/review_local.py",
                 "scripts/dev/review_providers.json",
                 "scripts/dev/review.sh", ".github/workflows/review-gate.yml")
 
@@ -4614,13 +4674,14 @@ def cmd_review(args) -> int:
                         and (not m.get("key") or m.get("key") == key)
                         and (not m.get("head") or m.get("head") == head)
                     }
-                    ind_done_or_inflight = (comp_fams | inflight_other) - req_auth
+                    cur_fams = passing_families(comments, key, snap_recs) if req_two_family else set()
+                    paired = with_muse_pair(cur_fams, comments, key, req_auth, args.base, head, changed, req_cap)
+                    ind_done_or_inflight = (comp_fams | paired | inflight_other) - req_auth
                     author_ok = (bool(req_auth) and req_fam not in req_auth) if req_two_family else (req_fam not in req_auth)
                     resumable_only = bool(getattr(args, "respect_provider_cooldown", False))
                     resumable_allows = (not resumable_only) or (
                         req_two_family and existing.status()[0] == "success"
                     )
-                    cur_fams = passing_families(comments, key, snap_recs) if req_two_family else set()
                     waived = bool(
                         req_two_family and req_auth and waiver_reason_for(
                             comments, key, changed, req_waiver_paths,
@@ -4959,6 +5020,8 @@ def cmd_review(args) -> int:
                                 waiver_paths = waiver_target_paths(changed, sensitive, pr_cap)
                                 families = passing_families(comments, key, snapshot.records) if two_family else set()
                                 authors = pr_authors_or_unknown(repo, pr) if two_family else set()
+                                families = with_muse_pair(families, comments, key, authors, args.base, head,
+                                                          changed, pr_cap)
                                 independent = independent_families(families, authors)
                                 inflight_current = {
                                     m.get("family") for m in active_family_locks(pr)
@@ -5219,6 +5282,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         # own model-aware family (record_family), not by a provider name.
         families.add(passed_family)
     authors = pr_authors_or_unknown(repo, pr)
+    families = with_muse_pair(families, comments, key, authors, base, head, changed, capability)
     independent = independent_families(families, authors)
     if len(independent) >= 2:
         return result
@@ -5256,10 +5320,14 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
             print(f"[review] NEEDS SECOND FAMILY: this PR is classified as capability and PR author "
                   f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
         return NEEDS_SECOND_FAMILY
-    if candidates or lanes:
+    muse = muse_reviewer_for(families, authors, base, changed, capability)
+    if candidates or lanes or muse:
         runs = "; ".join([f"./scripts/dev/review.sh --fresh --reviewer {c}" for c in candidates]
                          + [f"./scripts/dev/review.sh --fresh --reviewer antigravity --agy-model {m}"
                             for m in lanes])
+        if muse:
+            command = f"unitares-github -- review local --pr {pr} --model {MUSE_MODEL} --record"
+            runs = f"{runs}; {command}" if runs else command
         next_step = f"run one of: {runs}"
     elif not eligible_families(authors, independent):
         next_step = (f"no family outside the authors ({', '.join(sorted(authors))}) is left to "
@@ -6309,6 +6377,8 @@ def cmd_sweep(args) -> int:
                 waiver_paths = waiver_target_paths(changed, sensitive, capability)
                 native = read_native(repo, n, key, head, comments)
                 families = passing_families(comments, key, native.records)
+                families = with_muse_pair(families, comments, key, authored_by, f"origin/{base}",
+                                          head, changed, capability)
                 if not opening and DEPENDABOT_AUTHOR not in authored_by:
                     print(f"[sweep] PR #{n}: authorship unknown on sensitive path; "
                           "skipping second-family dispatch until PR provenance identifies authors")
@@ -6549,7 +6619,10 @@ def cmd_ci(args) -> int:
         except SystemExit:
             if opening:
                 print(f"::warning::PR #{pr}: commit provenance unavailable; independent review cannot be verified.")
-    held = second_family_check(conclusion, desc, sensitive, families, authors, capability=capability)
+    families = with_muse_pair(families, comments, key, authors, f"origin/{base_ref}", head, changed, capability)
+    muse = muse_reviewer_for(families, authors, f"origin/{base_ref}", changed, capability)
+    held = second_family_check(conclusion, desc, sensitive, families, authors, capability=capability,
+                               muse_eligible=bool(muse))
     if conclusion == "success" and held[0] != conclusion:
         target_paths = waiver_target_paths(changed, sensitive, capability)
         held = apply_waiver(
