@@ -30,6 +30,9 @@ def _run(repo: Path, script: Path, *args: str, env: dict[str, str] | None = None
     target = repo / "scripts" / "ci" / script.name
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+    if script.name == "published_claims.py":
+        helper = script.with_name("install_docs.py")
+        (target.parent / helper.name).write_bytes(helper.read_bytes())
     # The drift script compares plugin bundles with the one fingerprint definition.
     manifest_tool = repo / "scripts" / "dev" / SKILLS_MANIFEST.name
     manifest_tool.parent.mkdir(parents=True, exist_ok=True)
@@ -945,7 +948,86 @@ COMPAT = "| `unitares-sdk` | `{v}` | Install with `pip install unitares-sdk=={v}
 SITE = "Python SDK {v}\n\n```bash\npython -m pip install unitares-sdk=={v}\n```\n"
 
 
+def _install_release(repo: Repo) -> None:
+    from scripts.ci import install_docs
+
+    repo.commit("promote", {
+        "VERSION": "2.0.0\n",
+        "PUBLISHED_VERSION": "2.0.0\n",
+        "src/local_install.py": (
+            '_SWITCHES = {"file_claims": _Switch(True)}\n'
+            'parser.add_argument("command", choices=("stop", "status"))\n'
+        ),
+        "src/tool_modes.py": 'PROGRESSIVE_MODE_TOOLS: set[str] = {"start_session"}\n',
+        "docker-compose.yml": '  UNITARES_KNOWLEDGE_BACKEND: ${UNITARES_KNOWLEDGE_BACKEND:-age}\n',
+        "README.md": "`uvx unitares status`\n",
+        "unitares/README.md": "`uvx unitares stop`\n",
+        "docs/install/CHOOSING_INSTALLATION.md": "`uvx unitares`\n",
+        "docs/guides/CONSULT.md": "uvx unitares starts a server. Try `force_new=true`.\n",
+        "docs/integration/MCP_CLIENTS.md": "`start_session(force_new=true)`\n",
+        install_docs.MANUAL: f"keep this\n{install_docs.BEGIN}\n{install_docs.END}\nand this\n",
+    })
+    repo.tag("v2.0.0")
+    repo.write("src/local_install.py", (
+        '_SWITCHES = {"file_claims": _Switch(True), "search_by_meaning": _Switch(True)}\n'
+        'parser.add_argument("command", choices=("stop", "status", "connect"))\n'
+    ))
+    repo.write("src/tool_modes.py", 'PROGRESSIVE_MODE_TOOLS = {"start_session", "file_claim"}\n')
+    repo.write("docker-compose.yml", (
+        '  UNITARES_KNOWLEDGE_BACKEND: ${UNITARES_KNOWLEDGE_BACKEND:-postgres}\n'
+        '  UNITARES_EMBEDDING_RUNTIME: ${UNITARES_EMBEDDING_RUNTIME:-numpy}\n'
+    ))
+    install_docs.sync(repo.path, write=True)
+
+
+def test_install_table_advances_only_on_promotion(repo: Repo, monkeypatch):
+    from scripts.ci import compat_component_rows, install_docs
+
+    _claims_repo(repo, "0.2.0", ["sdk-v0.2.0"])
+    manual = repo.path / install_docs.MANUAL
+    old = manual.read_text()
+    assert "| No | Yes |" in old and "| `unset` | `numpy` |" in old
+    assert "| Use manual commands | `uvx --from . unitares connect` |" in old
+    assert "| Unavailable | On by default." in old
+    repo.commit("prepare", {"VERSION": "3.0.0\n"})
+    repo.tag("v3.0.0")
+    install_docs.sync(repo.path)
+    assert manual.read_text() == old
+    repo.write("PUBLISHED_VERSION", "3.0.0\n")
+    failed = _run(repo.path, CLAIMS)
+    assert failed.returncode == 1 and "stale install table" in failed.stderr
+
+    # Exercise promotion without the independent SDK and plugin network requests.
+    monkeypatch.setattr(compat_component_rows, "regenerate", lambda *args: [])
+    assert compat_component_rows.main(["--root", str(repo.path), "--version", "3.0.0",
+                                       "--release-tag", "v3.0.0"]) == 0
+    updated = manual.read_text()
+    assert "| Yes | Yes |" in updated and "| `numpy` | `numpy` |" in updated
+    assert updated.startswith("keep this\n") and updated.endswith("\nand this\n")
+    install_docs.sync(repo.path, write=True)
+    assert manual.read_text() == updated
+    assert _run(repo.path, CLAIMS).returncode == 0
+
+
+@pytest.mark.parametrize(("path", "example", "error"), [
+    ("README.md", "`uvx  unitares connect`", "unsupported uvx unitares command"),
+    ("docs/install/CHOOSING_INSTALLATION.md", "`search_by_meaning = false`", "unsupported local setting"),
+    ("docs/integration/MCP_CLIENTS.md", "```bash\nuvx unitares future\n```", "unsupported uvx"),
+    ("docs/guides/CONSULT.md", "`other_models = false`", "unsupported local setting"),
+    ("unitares/README.md", "`file_claim = true`", "unsupported local setting"),
+    ("PUBLISHED_VERSION", "3.0.0", "Fetch the release tags"),
+    ("docs/manual/02-install.md", "gone", "expected one marked"),
+    ("src/local_install.py", "_SWITCHES = load_settings()", "expected a literal"),
+])
+def test_install_claims_fail_closed(repo: Repo, path: str, example: str, error: str):
+    _claims_repo(repo, "0.2.0", ["sdk-v0.2.0"])
+    repo.write(path, example)
+    result = _run(repo.path, CLAIMS)
+    assert result.returncode == 1 and error in result.stderr, result.stderr
+
+
 def _claims_repo(repo: Repo, advertised: str, tags: list[str], site: str | None = None) -> None:
+    _install_release(repo)
     repo.write("docs/COMPATIBILITY.md", COMPAT.format(v=advertised))
     repo.write("docs/public-site/index.md", SITE.format(v=site or advertised))
     repo.commit("docs: advertise the SDK", {})

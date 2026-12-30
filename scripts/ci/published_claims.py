@@ -20,6 +20,9 @@ succeeded. The scheduled `sdk-release-sync.yml` check therefore compares the
 registry directly and files a deduplicated issue on disagreement. Keeping this
 PR gate network-free avoids failing unrelated changes on a registry outage.
 
+The server install table and examples use the tag selected by PUBLISHED_VERSION.
+The comparison reads the tagged files as data and needs no registry connection.
+
 Requires tags: run it where the checkout has them (fetch-depth: 0). It fails
 rather than skips when they are missing, because "I could not check" and "the
 claim is fine" must not produce the same exit code.
@@ -34,6 +37,11 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+if __package__:
+    from . import install_docs
+else:
+    import install_docs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -93,6 +101,12 @@ def main() -> int:
         failures.append(("<surfaces disagree>", ", ".join(sorted(distinct))))
 
     if not failures:
+        try:
+            install_docs.sync(REPO_ROOT)
+        except (OSError, ValueError, SyntaxError) as exc:
+            print(f"[published-claims] {exc}", file=sys.stderr)
+            return 1
+        print("[published-claims] server install guide matches the promoted tag and source")
         return 0
 
     print()

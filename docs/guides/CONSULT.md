@@ -107,10 +107,14 @@ This uses the command-line tools you are already signed in to, on your existing
 plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
 family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
 
-**With the one-command install (`uvx unitares`)** there is nothing to set up.
-If `claude`, `codex`, `agy` or `hermes` is installed and signed in on the machine,
-`consult` can ask it. `other_models = false` in the server's `settings.toml`
-(`uvx unitares status` shows where it is while the server runs) turns this off.
+**With the one-command install (`uvx unitares`)**, check `list_inference_hosts`
+and sign in to the corresponding CLI on the server machine. Version 5.2.0
+supports `claude`, `codex` and `agy`. To consult Hermes, look for
+`hermes:host-adapter` (interface 3.11.0 or later). Hermes can connect as
+an MCP client independently of whether the server can ask it for advice.
+
+Set `other_models = false` in the server's `settings.toml`
+to disable consultations through these CLIs. `uvx unitares status` shows the file path while the server runs.
 
 **With a source install,** the server has to run directly on the
 same machine as the tools, which the Docker image does not contain. It also
