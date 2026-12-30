@@ -693,7 +693,8 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
 with one first-party model in `modelUsage`, matching canonical ID and positive
 output tokens. Antigravity requires a successful result with a concrete
 Gemini `executedModel` or `executed_model`. The installed `agy` 1.6.6 reports
-only a startup selection. Such reviews remain UNREVIEWED. Concrete partial
+only a startup selection. The sweep and reviewer suggestions skip Antigravity.
+Explicit attempts without evidence remain UNREVIEWED. Concrete partial
 findings still require resolution. Use an eligible reviewer with verifiable
 execution evidence. A publisher's signature identifies who posted the review.
 

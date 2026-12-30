@@ -3650,8 +3650,10 @@ def optional_cli_installed(provider: str) -> bool:
 def reviewer_candidates(branch: str) -> list[str]:
     """Usable reviewers, alphabetically for display, never a preference order."""
     disabled = disabled_providers()
-    usable = [p for p in PROVIDER_ORDER if p not in disabled and optional_cli_installed(p)]
-    return usable
+    # agy 1.6.6 has no execution stamp. Keep explicit probes available,
+    # but never spend automatic review attempts or recommend its lanes.
+    return [p for p in PROVIDER_ORDER
+            if p != "antigravity" and p not in disabled and optional_cli_installed(p)]
 
 
 def selected_reviewers(explicit=None) -> list[str]:
@@ -4631,7 +4633,9 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     if isolated:
         if _agy_invalid_model(text, active_log) is not None:
             agy_invalid_file.write_text("1\n")
-        # Keep the result envelope intact until publication checks its identity.
+        # Retain the envelope except when there is no answer to identify.
+        if rc == 0 and not _antigravity_text(text).strip():
+            text = ""
     # Stderr can contain diagnostics or an echoed prompt with a VERDICT.
     # Never let it stand in for a completed review, even on zero exit.
     if not text.strip() and active_log.strip():
@@ -6247,12 +6251,21 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     # findings and explicit scope requests even in partial provider JSON.
     answer = _review_answer(text, note, out_dir)
     served_model = ""
+    unverified_clean = False
     if reviewer in {"claude", "antigravity"}:
         prose, reported = _review_response(reviewer, answer)
         if note == "exit 0":
             served_model = reported
             if not served_model:
                 note = "unverified served model"
+                # A final CLEAN can list dismissed concerns. Only apply this
+                # to a completed answer, never an interrupted result.
+                if parse_verdict(prose) == ("CLEAN", 0):
+                    data = json.loads(answer)
+                    unverified_clean = (data.get("status") == "SUCCESS" if reviewer == "antigravity"
+                                        else data.get("subtype") == "success"
+                                        and data.get("terminal_reason") == "completed"
+                                        and data.get("stop_reason") == "end_turn")
             else:
                 text = prose
         # Keep interrupted plaintext findings, never the raw JSON diagnostics.
@@ -6283,7 +6296,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                                                   invalid_model=(out_dir / "agy-invalid-model.txt").exists())
             else:
                 outage = remember_unavailable(reviewer, text, note)
-        partial = partial_finding_count(answer)
+        partial = 0 if unverified_clean and not scope_declined else partial_finding_count(answer)
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
                      model=served_model, provider_outage=bool(outage and not partial),
                      requested_model=eff_agy_raw if not partial else "")
@@ -6294,8 +6307,10 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
             text = (details + "\n\nIncomplete attempt with no completed review coverage. "
                     "Findings remain open. Full review required.").strip()
         else:
-            detail = (note if note in {"unverified served model", "verdict without reasoning", "full review required: follow-up scope not confirmed"}
-                      else "provider unavailable" if outage else "incomplete review")
+            detail = ("provider unavailable" if outage else
+                      note if note in {"unverified served model", "verdict without reasoning",
+                                       "full review required: follow-up scope not confirmed"}
+                      else "incomplete review")
             heading = f"FAILED ({detail})"
             text = "No review completed. Diagnostics retained locally."
     else:

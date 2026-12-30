@@ -1474,7 +1474,8 @@ def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    # Simulate an available gateway for the routing logic independently of CLI support.
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: list(rg.PROVIDER_ORDER))
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: None)
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
     monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
@@ -3857,9 +3858,10 @@ def test_a_malformed_provider_file_warns(monkeypatch, tmp_path, capsys):
 
 def test_candidates_are_alphabetical_not_author_or_provider_preferences(monkeypatch):
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
-    assert rg.reviewer_candidates("claude/x") == ["antigravity", "claude", "codex"]
+    assert rg.reviewer_candidates("claude/x") == ["claude", "codex"]
+    assert not rg.agy_family_lanes("claude/x", set(), {"anthropic"}, [], "k")
     monkeypatch.setattr(rg, "disabled_providers", lambda: {"codex": "out"})
-    assert rg.reviewer_candidates("antigravity/x") == ["antigravity", "claude"]
+    assert rg.reviewer_candidates("antigravity/x") == ["claude"]
 
 
 def test_antigravity_is_skipped_when_agy_is_absent(monkeypatch):
@@ -5377,7 +5379,8 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(
     monkeypatch.setattr(rg, "passing_families", lambda *a: {covered})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    # Simulate an available gateway for the routing logic independently of CLI support.
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: list(rg.PROVIDER_ORDER))
     # Codex (the only native openai provider) is out; agy's GPT-OSS lane is not.
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: "quota" if p == "codex" else None)
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
@@ -5427,7 +5430,8 @@ def test_sweep_moves_on_only_when_a_review_could_not_start(monkeypatch, tmp_path
     monkeypatch.setattr(rg, "passing_families", lambda *a: {"google"})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    # Simulate an available gateway for the routing logic independently of CLI support.
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: list(rg.PROVIDER_ORDER))
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: "quota" if p == "codex" else None)
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
     monkeypatch.setattr(rg, "native_activity_running", lambda *a: False)
@@ -10515,3 +10519,44 @@ def test_duplicate_or_unstructured_execution_evidence_fails_closed():
     error = json.dumps({"type": "result", "is_error": True, "result": "Rate limit reached"})
     assert rg._review_response("claude", error) == ("", "")
     assert rg._provider_failure("claude", error, "exit 1")[0] == "quota"
+
+
+def test_live_claude_result_shape():
+    # Retained fields from the subscription CLI result for PR 3833.
+    raw = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "terminal_reason": "completed", "stop_reason": "end_turn",
+                      "modelUsage": {"claude-opus-5-5": {"canonicalModel": "claude-opus-5-5",
+                                                        "provider": "firstParty", "outputTokens": 16630}},
+                      "result": "VERDICT: FINDINGS(5)"})
+    assert rg._review_response("claude", raw) == ("VERDICT: FINDINGS(5)", "claude-opus-5-5")
+
+
+@pytest.mark.parametrize("provider", ["claude", "antigravity"])
+def test_unverified_success_does_not_reopen_dismissed_concerns(repo, monkeypatch, provider):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    msg = "[P2] Checked all callers, no defect.\nVERDICT: CLEAN"
+    data = json.loads(_envelope(provider, msg))
+    del data["modelUsage" if provider == "claude" else "executedModel"]
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (json.dumps(data), "exit 0"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == rg.UNREVIEWED
+    assert posted[0][0].verdict == "FAILED" and "unverified served model" in posted[0][1]
+
+
+def test_zero_exit_claude_error_prefers_outage_heading(repo, monkeypatch):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    error = json.dumps({"type": "result", "is_error": True, "result": "Rate limit reached"})
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (error, "exit 0"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == rg.UNREVIEWED
+    assert posted[0][0].provider_outage and "provider unavailable" in posted[0][1]
+
+
+def test_empty_agy_success_keeps_stderr_for_cooldown(monkeypatch, tmp_path):
+    _fake_agy(monkeypatch, [('{"status":"SUCCESS","response":""}', "Rate limit reached")])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert note == "diagnostic only"
+    assert rg._provider_failure("antigravity", text, note)[0] == "quota"
