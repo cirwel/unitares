@@ -138,6 +138,7 @@ class TestCollectT3ScheduledTasks:
         assert brief.cadence == "Mon 09:00"
         assert brief.next_run == "2027-01-04T16:00:00.000Z"
         assert brief.last_status is None
+        assert brief.command == []
         assert brief.workdir == str(home / "projects/unitares")
         assert "project=unitares" in brief.notes
         assert "model=gemini-4-neon" in brief.notes

@@ -1043,7 +1043,7 @@ def collect_t3_scheduled_tasks(warnings: list[str]) -> list[Automation]:
                 last_message=last_msg,
                 repo=repo_for_workdir(workdir) if workdir else None,
                 workdir=workdir,
-                command=["t3-code", "scheduled-task", tid],
+                command=[],
                 expected_outputs=infer_expected_outputs(text),
                 config_path=str(path),
                 notes=notes,
