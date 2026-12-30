@@ -631,11 +631,10 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     ID (e.g. `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`).
     Eligibility validation is separate from execution attestation: the review
     gate validates marker shape, concrete Grok model-ID eligibility, and stamp
-    consistency — it does not prove which model ran at runtime (for example,
-    the current `agy` CLI runner stamps a configured pin rather than
-    provider-reported execution, so `agy` pins do not earn new `xai` credit,
-    while existing supported `agy` Google/default, Anthropic, and hosted
-    GPT-OSS cases remain intact). For `xai`, bare hosts, family labels,
+    consistency. Historical records may contain a configured pin or default
+    route. These cannot establish which model ran. The built-in runners
+    require result evidence for new Claude and Antigravity reviews.
+    For `xai`, bare hosts, family labels,
     CLI/build tags (`grok-build`, `grok-cli/0.4.2`, `grok-family`,
     `xai-reviewer`), dotted or hyphenated placeholder/default/unverified
     suffixes, requested/default choices, and branch prefixes never earn credit
@@ -690,6 +689,14 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     printing a waive command). Bot comments are excluded; agents run `waive`
     only when explicitly instructed by the operator and never via the App.
 
+**Reviewer identity.** The Claude runner requires a completed JSON result
+with one first-party model in `modelUsage`, matching canonical ID and positive
+output tokens. Antigravity requires a successful result with a concrete
+Gemini `executedModel` or `executed_model`. The installed `agy` 1.6.6 reports
+only a startup selection. Such reviews remain UNREVIEWED. Concrete partial
+findings still require resolution. Use an eligible reviewer with verifiable
+execution evidence. A publisher's signature identifies who posted the review.
+
 **Antigravity (`agy`) as a reviewer.** Uses operator subscription login (no API
 key) when installed and explicitly chosen via `--reviewer antigravity`.
 
@@ -704,17 +711,12 @@ key) when installed and explicitly chosen via `--reviewer antigravity`.
   `--disable-slash-commands`, which disables plan mode in `agy` 1.2.11); shell
   commands denied.
 - **Models & per-model tracking:** Default is Gemini 4 Neon (High); override
-  via `--agy-model <model>` or `REVIEW_AGY_MODEL` (`default` defers to `agy`;
-  Claude models such as `claude-opus-5-5-high` and `claude-sonnet-5-5-high`
-  credit `anthropic`). Quota, `invalid_model` cooldowns, and per-diff retries
-  track per `agy` model. Unrecognized pinned Google-credit models (e.g.
-  `gemini-4-neon-high`) retry once without `--model` (recorded `model=default`);
-  rejected supplemental (Gemma/Ollama) and non-Google models take a per-model
-  `invalid_model` cooldown with no fallback. Missing families whose own
-  provider is down can use `AGY_FAMILY_MODELS` (`claude-opus-5-5-high` for
-  Anthropic, `AGY_DEFAULT_MODEL` for Google); pass 1 still uses configured
-  providers, author families are excluded, cooling/exhausted lanes are skipped,
-  mid-flight cooldowns apply, and cycle-budget refusals do not stall the sweep.
+  via `--agy-model <model>` or `REVIEW_AGY_MODEL` (`default` defers to `agy`).
+  Cooldowns and retries track the route. A failed attempt may record it as
+  `requested_model`. A rejected Google pin can retry once without `--model`.
+  Rejected supplemental and non-Google pins receive a per-model
+  `invalid_model` cooldown with no fallback. Neither the requested pin nor
+  a fallback establishes reviewer identity.
 - **Dialectic backend & privacy:** `UNITARES_DIALECTIC_REVIEWER_HOST=antigravity`
   uses its own backend (~120 KB inline prompt cap; ignores `REVIEW_AGY_MODEL`).
   Google may collect interaction data unless opted out; reviews send the diff

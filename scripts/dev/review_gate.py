@@ -803,6 +803,11 @@ class Record:
     provider_outage: bool = False  # scheduling only, never review evidence
     unverified_model: bool = False  # parser flag: invalid, empty, duplicate, or conflicting reviewer/model evidence
 
+    requested_model: str = ""  # failed Antigravity route only, never review evidence
+
+    def retry_model(self) -> str:
+        return self.requested_model or self.model
+
     def full(self) -> bool:
         return (self.scope == "full" and bool(self.head and self.base)
                 and not self.reviewer.startswith("fix-verify:"))
@@ -821,6 +826,8 @@ class Record:
 
 def render_marker(r: Record) -> str:
     model = f" model={r.model}" if r.model else ""
+    if r.requested_model and r.verdict == "FAILED" and r.reviewer == "antigravity":
+        model += f" requested_model={marker_model(r.requested_model)}"
     failure = " failure=provider" if r.provider_outage and r.verdict == "FAILED" else ""
     provenance = "".join(f" {name}={getattr(r, name)}" for name in
                          ("head", "base", "scope", "review_id", "from_head", "from_key")
@@ -862,6 +869,8 @@ def parse_record(body: str) -> Record | None:
             disposed=attrs.get("disposed") == "1",
             reviewer=attrs.get("reviewer", "unknown"),
             model=attrs.get("model", ""),
+            requested_model=(attrs.get("requested_model", "") if attrs["verdict"] == "FAILED"
+                             and attrs.get("reviewer") == "antigravity" else ""),
             provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
             unverified_model=unverified_model,
             **{name: attrs.get(name, "legacy" if name == "scope" else "")
@@ -2588,11 +2597,8 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
     is_local = bool((tokens | model_tokens) & {"ollama", "local", "gemma"})
     if credit and is_local:
         return None
-    # Multi-family hosted gateway (`agy` / `antigravity`) must stamp a
-    # well-formed model. Note: the current `agy` CLI runner stamps its
-    # configured pin rather than provider-reported execution; preserve existing
-    # supported families (`google`/default, `anthropic`, hosted `gpt-oss` ->
-    # `openai`) while never granting new `xai` credit from an unattested pin.
+    # Preserve historical agy markers. New reviews require execution
+    # evidence before publication, even for the default route.
     agy = bool(tokens & {"antigravity", "agy"})
     if agy and not raw_mod:
         return None
@@ -3844,6 +3850,15 @@ def _provider_failure(reviewer: str, text: str, note: str) -> tuple[str, str] | 
     if not lines:
         return None
     message = lines[-1].strip()
+    if reviewer == "claude" and message.startswith("{"):
+        try:
+            data = json.loads(message, object_pairs_hook=_unique_fields)
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(data, dict) or data.get("type") != "result"
+                or data.get("is_error") is not True or not isinstance(data.get("result"), str)):
+            return None
+        return _classify_diagnostic(data["result"])
     if reviewer == "antigravity" and message.startswith(("{", "AGY_ERROR:")):
         try:
             data = json.loads(message.removeprefix("AGY_ERROR:").strip())
@@ -3998,6 +4013,60 @@ def antigravity_prompt(base: str, head: str) -> str:
     return ANTIGRAVITY_PROMPT.format(base=base, head=head, suffix=AGY_CONFIG_COPY_SUFFIX)
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate result field")
+    return data
+
+
+def _review_response(reviewer: str, raw: str) -> tuple[str, str]:
+    """Extract prose and served ID from the same CLI result, never from a prompt or pin."""
+    try:
+        result = json.loads(raw, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return "", ""
+    if not isinstance(result, dict):
+        return "", ""
+    stamps = [result[k] for k in ("executedModel", "executed_model") if k in result]
+    if reviewer == "claude":
+        text = result.get("result")
+        if (result.get("type") != "result" or result.get("is_error") is not False
+                or not isinstance(text, str)):
+            return "", ""
+        usage = result.get("modelUsage")
+        if (result.get("subtype") != "success" or result.get("terminal_reason") != "completed"
+                or result.get("stop_reason") != "end_turn" or not isinstance(usage, dict)
+                or len(usage) != 1):
+            return text, ""
+        model, metrics = next(iter(usage.items()))
+        if (not isinstance(metrics, dict) or metrics.get("canonicalModel") != model
+                or metrics.get("provider") != "firstParty"
+                or type(metrics.get("outputTokens")) is not int or metrics["outputTokens"] <= 0
+                or not re.fullmatch(r"claude-[a-z]+-[0-9]+(?:-[0-9]+)*", model)):
+            return text, ""
+    elif reviewer == "antigravity":
+        text = result.get("response")
+        if not isinstance(text, str):
+            return "", ""
+        # Current agy releases report only a requested model at startup.
+        # A successful answer alone cannot identify the serving model.
+        # The family lock and author exclusions were chosen before launch.
+        if (result.get("status") != "SUCCESS" or not stamps
+                or _provider_credit(reviewer) != "google"):
+            return text, ""
+        model = stamps[0]
+        if not isinstance(model, str) or not re.fullmatch(r"gemini-[0-9]+(?:[.-][a-z0-9]+)+", model):
+            return text, ""
+    else:
+        return "", ""
+    if (set(re.split(r"[.-]", model)) & (_NON_MODEL_PREFIX_TOKENS | {"latest"})
+            or any(stamp != model for stamp in stamps)
+            or not _supplied_model_valid(reviewer, model)):
+        return text, ""
+    return text, model
+
+
 def _antigravity_text(stdout: str) -> str:
     """agy -p --output-format json prints one object; SUCCESS carries the
     answer in "response". Anything else is returned raw for classification."""
@@ -4083,7 +4152,7 @@ def _agy_invalid_model(stdout: str, stderr: str) -> str | None:
 
 
 def _effective_agy_model(out_dir: Path) -> str:
-    """Model actually used by the latest agy run in ``out_dir`` ('default' after fallback)."""
+    """Routing choice for cooldowns only. Never execution evidence."""
     try:
         recorded = (out_dir / "agy-model.txt").read_text().strip()
     except OSError:
@@ -4337,7 +4406,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         # else. The diff is a file under the checkout (.review-cache), so no
         # git command is needed; Bash(git diff:*) also allowed
         # `git diff --output=<path>`, a write anywhere.
-        cmd = ["claude", "-p", prompt,
+        cmd = ["claude", "-p", prompt, "--output-format", "json",
                "--safe-mode", "--restricted", "--strict-mcp-config",
                "--tools", "Read,Grep,Glob",
                "--allowedTools", "Read", "Grep", "Glob",
@@ -4562,11 +4631,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
     if isolated:
         if _agy_invalid_model(text, active_log) is not None:
             agy_invalid_file.write_text("1\n")
-        # Only unwrap completed answers. A response may itself quote an error.
-        if rc == 0:
-            answer = _antigravity_text(text)
-            if not answer.strip() or parse_verdict(answer):
-                text = answer
+        # Keep the result envelope intact until publication checks its identity.
     # Stderr can contain diagnostics or an echoed prompt with a VERDICT.
     # Never let it stand in for a completed review, even on zero exit.
     if not text.strip() and active_log.strip():
@@ -6181,6 +6246,18 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     # Failed attempts never establish completed coverage. Preserve concrete
     # findings and explicit scope requests even in partial provider JSON.
     answer = _review_answer(text, note, out_dir)
+    served_model = ""
+    if reviewer in {"claude", "antigravity"}:
+        prose, reported = _review_response(reviewer, answer)
+        if note == "exit 0":
+            served_model = reported
+            if not served_model:
+                note = "unverified served model"
+            else:
+                text = prose
+        # Keep interrupted plaintext findings, never the raw JSON diagnostics.
+        if prose or answer.lstrip().startswith("{"):
+            answer = prose
     scopes = re.findall(r"(?m)^SCOPE: (\w+)\s*$", partial_review_text(answer))
     explicit_refusal = bool(followup and scopes and scopes != ["FOLLOWUP"])
     parsed = parse_verdict(answer) if note == "exit 0" else None
@@ -6195,7 +6272,6 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         # Not a review: fall back to the next reviewer instead of recording it.
         parsed, note = None, "verdict without reasoning"
     eff_agy_raw = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
-    eff_agy_model = marker_model(eff_agy_raw) if reviewer == "antigravity" else ""
     with _private_output(out_dir / "review.txt") as result:
         result.write(text if parsed else f"{note}\n\n{text}")
     if parsed is None:
@@ -6209,7 +6285,8 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                 outage = remember_unavailable(reviewer, text, note)
         partial = partial_finding_count(answer)
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
-                     model=eff_agy_model, provider_outage=bool(outage and not partial))
+                     model=served_model, provider_outage=bool(outage and not partial),
+                     requested_model=eff_agy_raw if not partial else "")
         # Never send a CLI error, account detail or arbitrary exception to GitHub.
         if partial:
             heading = f"FINDINGS({partial}) (incomplete review)"
@@ -6217,7 +6294,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
             text = (details + "\n\nIncomplete attempt with no completed review coverage. "
                     "Findings remain open. Full review required.").strip()
         else:
-            detail = (note if note in {"verdict without reasoning", "full review required: follow-up scope not confirmed"}
+            detail = (note if note in {"unverified served model", "verdict without reasoning", "full review required: follow-up scope not confirmed"}
                       else "provider unavailable" if outage else "incomplete review")
             heading = f"FAILED ({detail})"
             text = "No review completed. Diagnostics retained locally."
@@ -6228,7 +6305,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                 clear_provider_cooldown(reviewer, started)
         else:
             clear_provider_cooldown(reviewer, started)
-        rec = Record(key, verdict, n, False, reviewer, model=eff_agy_model)
+        rec = Record(key, verdict, n, False, reviewer, model=served_model)
         heading = "CLEAN" if verdict == "CLEAN" else f"FINDINGS({n})"
     stamp_record(rec, args.base, "fix" if followup else "full", text,
                  argparse.Namespace(review_id=review_run_id,
@@ -6487,7 +6564,7 @@ def _already_reported(comments, rec: Record) -> bool:
     """Record a continuing account outage once per diff, provider and model."""
     for comment in reversed(comments):
         if trusted_review_comment(comment) and (prior := comment_record(comment)):
-            if (prior.key, prior.reviewer, prior.model) == (rec.key, rec.reviewer, rec.model):
+            if (prior.key, prior.reviewer, prior.retry_model()) == (rec.key, rec.reviewer, rec.retry_model()):
                 return prior.verdict == "FAILED" and _outage_record(prior, comment["body"])
     return False
 
@@ -6502,8 +6579,8 @@ def failed_runs(comments: list[dict], key: str, reviewer: str | None = None) -> 
         rec = comment_record(c)
         n += bool(rec and rec.key == key and rec.verdict == "FAILED"
                   and (reviewer is None or rec.reviewer == reviewer)
-                  and (not agy_model or not rec.model or rec.model == agy_model
-                       or (agy_google and rec.model.lower() == "default"))
+                  and (not agy_model or not rec.retry_model() or rec.retry_model() == agy_model
+                       or (agy_google and rec.retry_model().lower() == "default"))
                   and not _outage_record(rec, c["body"]))
     return n
 

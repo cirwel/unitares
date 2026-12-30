@@ -115,6 +115,17 @@ def _mock_git_head_without_commit_attribution(*args, **kwargs):
     return "" if args[0] == "-c" else "h"
 
 
+def _envelope(reviewer, answer):
+    if reviewer == "antigravity":
+        return json.dumps({"status": "SUCCESS", "response": answer, "executedModel": "gemini-4-neon-high"})
+    if reviewer == "claude":
+        model = "claude-fable-5-2"
+        return json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                           "terminal_reason": "completed", "stop_reason": "end_turn", "result": answer,
+                           "modelUsage": {model: {"canonicalModel": model, "outputTokens": 20, "provider": "firstParty"}}})
+    return answer
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True,
                           capture_output=True, text=True).stdout.strip()
@@ -2081,11 +2092,12 @@ def test_review_returns_findings_text_to_the_working_agent(tmp_path, monkeypatch
     monkeypatch.setattr(rg, "diff_text", lambda *args: "diff")
     monkeypatch.setattr(rg, "git", lambda *args: "abcd")
     finding = "1. file.py:3 loses the result on timeout.\nVERDICT: FINDINGS(1)"
-    monkeypatch.setattr(rg, "run_reviewer", lambda *args: (finding, "exit 0"))
+    monkeypatch.setattr(rg, "run_reviewer", lambda *args: (_envelope("claude", finding), "exit 0"))
     records = []
     monkeypatch.setattr(rg, "post_record", lambda *args: records.append(args))
     assert rg._review_locked(SimpleNamespace(base="master", budget=10), 1, "k", "claude") == 1
     assert finding in capsys.readouterr().out
+    assert rg.parse_record(rg.render_marker(records[0][1])).model == "claude-fable-5-2"
     assert records[0][1].verdict == "FINDINGS"
 
 
@@ -2317,7 +2329,7 @@ def test_subscription_outage_is_shared_private_and_resumes_on_the_same_diff(repo
     clock = [1000]
     monkeypatch.setattr(rg.time, "time", lambda: clock[0])
     diagnostic = "Claude Code can't use your Claude subscription, please visit example.invalid/private"
-    answers = iter([(diagnostic, "exit 1")] * 4 + [("Reviewed the callers.\nVERDICT: CLEAN", "exit 0")])
+    answers = iter([(diagnostic, "exit 1")] * 4 + [(_envelope("claude", "Reviewed the callers.\nVERDICT: CLEAN"), "exit 0")])
     comments = []
     monkeypatch.setattr(rg, "run_reviewer", lambda *a: next(answers))
     monkeypatch.setattr(rg, "post_record", lambda pr, rec, heading, text: comments.append({
@@ -3995,6 +4007,7 @@ def test_antigravity_runs_in_an_empty_workspace_read_only(monkeypatch, tmp_path)
     assert home != Path.home() and home.resolve().parent == Path(seen["cwd"]).resolve().parent
     assert seen["cwd"] != str(tmp_path) and seen["cwd"] != os.getcwd() and seen["listing"] == []
     assert not Path(seen["cwd"]).exists()  # the workspace is removed afterwards
+    text = rg._antigravity_text(text)
     assert rg.parse_verdict(text) == ("CLEAN", 0) and note == "exit 0"
 
 
@@ -4075,6 +4088,7 @@ def test_a_truncated_agy_answer_is_resumed_not_accepted(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
     calls = _fake_agy(monkeypatch, [_AGY_TRUNCATED, _AGY_COMPLETE])
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    text = rg._antigravity_text(text)
     assert rg.parse_verdict(text) == ("FINDINGS", 1)
     assert "Full review." in text
     assert note == "exit 0"  # callers accept only exactly this
@@ -4258,6 +4272,7 @@ _AGY_DENIED = (
 def test_a_denied_command_stall_is_resumed_to_an_answer(monkeypatch, tmp_path):
     calls = _fake_agy(monkeypatch, [_AGY_DENIED, _AGY_COMPLETE])
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    text = rg._antigravity_text(text)
     assert note == "exit 0" and rg.parse_verdict(text) == ("FINDINGS", 1)
     second = calls[1]["cmd"]
     assert second[second.index("--conversation") + 1] == "conv-2"
@@ -4310,6 +4325,7 @@ def test_the_claude_reviewer_cannot_be_steered_or_write(monkeypatch, tmp_path):
     calls = _fake_agy(monkeypatch, ["### Review\n\nNone.\n\nVERDICT: CLEAN\n"])
     rg.run_reviewer("claude", "PROMPT", tmp_path, 30)
     cmd = calls[0]["cmd"]
+    assert cmd[cmd.index("--output-format") + 1] == "json"
     for flag in ("--safe-mode", "--restricted", "--strict-mcp-config", "--no-session-persistence"):
         assert flag in cmd
     assert cmd[cmd.index("--tools") + 1] == "Read,Grep,Glob"
@@ -4606,6 +4622,7 @@ def test_a_bare_agy_verdict_is_resumed_for_its_reasoning(monkeypatch, tmp_path):
                 + json.dumps(_REASONED) + '}\n')
     calls = _fake_agy(monkeypatch, [bare, reasoned])
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    text = rg._antigravity_text(text)
     assert note == "exit 0" and rg.has_reasoning(text)
     assert calls[1]["cmd"][2] == rg.AGY_RESUME_PROMPTS["bare"]
     assert "--conversation" in calls[1]["cmd"]
@@ -4627,7 +4644,7 @@ def test_any_reviewers_bare_verdict_falls_back_instead_of_recording(monkeypatch,
     monkeypatch.setattr(rg, "diff_text", lambda *args: "diff --git a/x b/x\n+x\n")
     monkeypatch.setattr(rg, "git", lambda *args: "abcd")
     monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a, **k: ("VERDICT: CLEAN", "exit 0"))
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a, **k: (_envelope("claude", "VERDICT: CLEAN"), "exit 0"))
     records = []
     monkeypatch.setattr(rg, "post_record", lambda *args: records.append(args))
     rc = rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude")
@@ -6524,7 +6541,7 @@ def test_followup_reviewer_gets_delta_and_original_context(repo, reviewed_follow
             delta = (out / 'diff.txt').read_text()
             context = (out / 'prior-review.txt').read_text()
         captured.append((delta, context))
-        return f'Examined docs and their callers.\nSCOPE: {scope}\nVERDICT: CLEAN', 'exit 0'
+        return _envelope(reviewer, f'Examined docs and their callers.\nSCOPE: {scope}\nVERDICT: CLEAN'), 'exit 0'
     monkeypatch.setattr(rg, 'run_reviewer', review)
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, *a: posted.append(rec))
     args = SimpleNamespace(base=fix.base, budget=30, followup=fix,
@@ -6561,7 +6578,7 @@ def test_followup_separates_merged_base_from_authored_work(repo, reviewed_follow
         assert 'Unrelated upstream feature.' in context
         assert 'Current PR diff:' in context and '+a changed' in context
         assert 'upstream breadth alone' in context
-        return 'Examined the authored change and base integration.\nSCOPE: FOLLOWUP\nVERDICT: CLEAN', 'exit 0'
+        return _envelope(reviewer, 'Examined the authored change and base integration.\nSCOPE: FOLLOWUP\nVERDICT: CLEAN'), 'exit 0'
     monkeypatch.setattr(rg, 'run_reviewer', review)
     posted = []
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, *a: posted.append(rec))
@@ -6682,7 +6699,7 @@ def test_declined_agy_followup_keeps_titles_from_unwrapped_answer(repo, reviewed
         response = "[P1] Missing check in a.py:42\nSCOPE: FULL_REQUIRED\nVERDICT: CLEAN"
         raw = json.dumps({"status": "SUCCESS", "response": response, "conversationId": "private details"})
         (out / "last-message.txt").write_text(raw)
-        return rg._antigravity_text(raw), "exit 0"
+        return raw, "exit 0"
     monkeypatch.setattr(rg, "run_reviewer", run)
     monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
     posted = []
@@ -7747,7 +7764,8 @@ def test_fallback_checks_cooldown_of_requested_model_before_launch(monkeypatch):
     assert launched == ["gemini-c"] and rg.agy_model_name() == "gemini-a"
 
 
-def test_agy_model_cli_flag_overrides_env_and_records_anthropic_family(repo, monkeypatch):
+@pytest.mark.parametrize("stamp", [{}, {"executedModel": "gemini-4-neon-high"}])
+def test_agy_model_cli_flag_overrides_env_but_cannot_prove_identity(repo, monkeypatch, stamp):
     monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-4-argon-high")
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "require_open", lambda pr: None)
@@ -7755,16 +7773,16 @@ def test_agy_model_cli_flag_overrides_env_and_records_anthropic_family(repo, mon
 
     def fake_run(reviewer, prompt, out_dir, budget, materials=None, *, retry_agy_default=False):
         seen_models.append((rg.agy_model_name(), rg.provider_family("antigravity")))
-        return "Examined all changed lines and verified callers.\nVERDICT: CLEAN", "exit 0"
+        return json.dumps({**stamp, "status": "SUCCESS", "response": "Checked all lines.\nVERDICT: CLEAN"}), "exit 0"
 
     monkeypatch.setattr(rg, "run_reviewer", fake_run)
     monkeypatch.setattr(rg, "post_record", lambda pr, rec, heading, text: records.append(rec))
     args = SimpleNamespace(base="master", budget=30, reviewer="antigravity",
                            agy_model="claude-opus-5-5-high")
-    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
     assert seen_models == [("claude-opus-5-5-high", "anthropic")]
-    assert len(records) == 1 and records[0].model == "claude-opus-5-5-high"
-    assert rg.record_family(records[0]) == "anthropic"
+    assert len(records) == 1 and records[0].verdict == "FAILED" and not records[0].model
+    assert rg.parse_record(rg.render_marker(records[0])).requested_model == "claude-opus-5-5-high"
     # Scope restores outside the call.
     assert rg.agy_model_name() == "gemini-4-argon-high"
 
@@ -8262,6 +8280,7 @@ def test_agy_google_invalid_model_falls_back_to_default_and_records_default(monk
     ])
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
     assert note == "exit 0"
+    text = rg._antigravity_text(text)
     assert rg.parse_verdict(text) == ("CLEAN", 0)
     assert len(calls) == 3
     assert ["--model", "gemini-4-neon-high"] == calls[0]["cmd"][-2:]
@@ -8334,6 +8353,7 @@ def test_agy_success_quoting_invalid_model_error_does_not_fall_back(monkeypatch,
     assert note == "exit 0"
     assert len(calls) == 1
     assert rg._effective_agy_model(tmp_path) == rg.AGY_DEFAULT_MODEL
+    text = rg._antigravity_text(text)
     assert rg.parse_verdict(text) == ("CLEAN", 0)
 
 
@@ -8442,7 +8462,7 @@ def test_explicit_agy_retry_can_recover_default_after_pin_rejection(tmp_path, mo
         assert rg.remember_unavailable("antigravity", error, "exit 3")
     assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
     invalid = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
-    complete = json.dumps({"status": "SUCCESS", "response": "Checked the changed lines and callers.\nVERDICT: CLEAN"})
+    complete = json.dumps({"status": "SUCCESS", "executedModel": "gemini-4-neon-high", "response": "Checked the changed lines and callers.\nVERDICT: CLEAN"})
     calls = _fake_agy(monkeypatch, [("", invalid), complete])
     args = SimpleNamespace(base="master", budget=30, reviewer="antigravity", respect_provider_cooldown=True)
     assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
@@ -8450,7 +8470,7 @@ def test_explicit_agy_retry_can_recover_default_after_pin_rejection(tmp_path, mo
     args.respect_provider_cooldown = False
     assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
     assert len(calls) == 2 and "--model" not in calls[1]["cmd"]
-    assert records[0].model == "default" and records[0].verdict == "CLEAN"
+    assert records[0].model == "gemini-4-neon-high" and records[0].verdict == "CLEAN"
     assert rg.provider_cooldown("antigravity") is None
     with rg._agy_model("default"):
         assert rg.provider_cooldown("antigravity") is None
@@ -10458,3 +10478,40 @@ def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path
         assert abs((agy_hold["retry_after"] - now) - (109 * 3600 + 7 * 60 + 38)) < 1.0
     with rg._agy_model("gemini-4-neon-high"):
         assert rg.provider_cooldown("antigravity") is None
+
+
+@pytest.mark.parametrize("change", [
+    {"model": "gemini-4-neon-high"}, {"executedModel": "default"},
+    {"executedModel": "gemini-4-default"}, {"executedModel": "gemini-4-neon-high-unverified"},
+    {"executedModel": "gemini"}, {"executedModel": "grok-4.7"},
+    {"executedModel": "gemini-4-neon-high", "executed_model": "gemini-4-argon-high"},
+    {"executedModel": "gemini-4-neon-high", "status": "ERROR"},
+])
+def test_agy_unverified_identity_preserves_only_answer(change):
+    answer = '[P1] Wrong result. "executedModel": "gemini-4-neon-high"'
+    data = {"status": "SUCCESS", "response": answer, **change}
+    assert rg._review_response("antigravity", json.dumps(data)) == (answer, "")
+
+
+@pytest.mark.parametrize("field", ["modelUsage", "canonicalModel", "provider", "outputTokens",
+                                   "stop_reason", "terminal_reason", "is_error", "executed_model"])
+def test_claude_ambiguous_or_incomplete_usage_cannot_identify_reviewer(field):
+    data = json.loads(_envelope("claude", "Checked every line.\nVERDICT: CLEAN"))
+    usage = data["modelUsage"]
+    if field == "modelUsage":
+        usage["claude-other-1"] = dict(next(iter(usage.values())), canonicalModel="claude-other-1")
+    elif field in ("canonicalModel", "provider", "outputTokens"):
+        next(iter(usage.values()))[field] = None
+    else:
+        data[field] = None
+    assert not rg._review_response("claude", json.dumps(data))[1]
+
+
+def test_duplicate_or_unstructured_execution_evidence_fails_closed():
+    raw = _envelope("claude", "Checked callers.\nVERDICT: CLEAN")
+    assert not rg._review_response("claude", raw.replace("claude-fable", "claude-unknown"))[1]
+    for bad in (raw + raw, raw[:-1] + ', "is_error": false}', "VERDICT: CLEAN", "[]"):
+        assert rg._review_response("claude", bad) == ("", "")
+    error = json.dumps({"type": "result", "is_error": True, "result": "Rate limit reached"})
+    assert rg._review_response("claude", error) == ("", "")
+    assert rg._provider_failure("claude", error, "exit 1")[0] == "quota"
