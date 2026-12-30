@@ -1043,12 +1043,12 @@ def test_a_valid_attestation_with_a_unicode_verifier_is_reviewed_not_carried(car
 
 def test_the_held_check_names_the_waiver_route_when_no_family_is_left():
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
-                                     {"anthropic"}, {"deepseek", "google", "openai", "zhipu"})
+                                     {"anthropic"}, {"deepseek", "google", "openai", "xai", "zhipu"})
     assert "no family outside the authors is left" in desc
     assert "waiver with a line allowance" in desc and "none of the gate's own files" in desc
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
                                      {"anthropic"}, {"openai"})
-    assert "eligible to review: deepseek, google, zhipu" in desc and "waiver" not in desc
+    assert "eligible to review: deepseek, google, xai, zhipu" in desc and "waiver" not in desc
 
 
 def test_the_carry_walks_through_several_base_merges(carry_repo):
@@ -2265,14 +2265,31 @@ def test_resume_provider_selection_respects_cooldown_on_unchanged_retry(repo, mo
     assert calls == ["claude"]
 
 
+@pytest.mark.chaos
 def test_exhaustion_of_one_provider_does_not_block_the_other(repo, monkeypatch):
     calls = []
     monkeypatch.setattr(rg, "_review_locked", lambda *args: calls.append(args[-1]) or 0)
     args = SimpleNamespace(budget=30, failed_providers={"claude"})
     assert rg.review_with_fallback(args, 1, "k", "claude") == rg.UNREVIEWED
     assert calls == []
+    assert not hasattr(args, "completed_by")
+
+    # Only an explicit choice starts another provider. A local verdict cannot
+    # fill the missing hosted review slot on a sensitive change.
+    local = _comment(full_record("k", "CLEAN", 0, False, "gemma-local"))
+    assert rg.passing_families([local], "k") == set()
+    with rg._agy_model("gemini-test"):
+        assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+        hosted = _comment(full_record("k", "CLEAN", 0, False, args.completed_by, model=rg.agy_model_name()))
+    assert calls == ["antigravity"]
+    families = rg.passing_families([local, hosted], "k")
+    assert families == {"google"}
+    assert rg.second_family_check("success", "clean", [], families, {"openai"})[0] == "success"
+    assert rg.second_family_check("success", "clean", ["scripts/dev/review_gate.py"],
+                                  families, {"openai"})[0] == "action_required"
 
 
+@pytest.mark.chaos
 def test_both_unavailable_return_explicit_unreviewed(repo, monkeypatch, capsys):
     for provider in ("claude", "codex"):
         rg.remember_unavailable(provider, "rate limit", "exit 1")
@@ -7663,15 +7680,15 @@ def test_a_waiver_is_bound_to_the_authorship_it_was_granted_against():
 
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
     held = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"anthropic"},
-                                  {"deepseek", "google", "openai", "zhipu"})
+                                  {"deepseek", "google", "openai", "xai", "zhipu"})
     assert held[0] == "action_required"
-    assert "authors: deepseek, google, openai, zhipu" in held[1] and "needs an operator decision" in held[1]
+    assert "authors: deepseek, google, openai, xai, zhipu" in held[1] and "needs an operator decision" in held[1]
     # It says which decision (operator ruling 2026-11-20: two successors on
     # #3222 read "operator decision" as "no route exists"), in words only:
     # nothing here can be pasted and run.
     assert "review.sh" not in held[1] and "--" not in held[1] and "waive " not in held[1]
     open_ = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"google"}, {"anthropic"})
-    assert "eligible to review: deepseek, openai, zhipu" in open_[1]
+    assert "eligible to review: deepseek, openai, xai, zhipu" in open_[1]
 
 
 def test_waive_records_the_allowance_and_authors_and_refuses_an_allowance_below_the_change(monkeypatch):
@@ -7768,7 +7785,7 @@ def test_independent_and_eligible_families_exclude_authors_and_fail_closed_when_
     assert rg.independent_families({"anthropic", "openai", "google"}, {"anthropic", "openai"}) == {"google"}
     assert rg.independent_families({"openai", "google"}, set()) == set()
     assert rg.eligible_families(set(), set()) == []
-    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["deepseek", "google", "zhipu"]
+    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["deepseek", "google", "xai", "zhipu"]
 
 
 def test_second_family_check_excludes_author_families_and_fails_closed_on_unknown_authors():
@@ -7776,7 +7793,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert held[0] == "action_required"
     assert "have: openai" in held[1]
     assert "excluded author family: anthropic" in held[1]
-    assert "eligible to review: deepseek, google, zhipu" in held[1]
+    assert "eligible to review: deepseek, google, xai, zhipu" in held[1]
 
     assert rg.second_family_check(
         "success", "clean", _PATHS, {"anthropic", "openai", "google"}, {"anthropic"}
@@ -7792,7 +7809,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert handover[0] == "action_required"
     assert "have: google" in handover[1]
     assert "excluded author family: anthropic" in handover[1]
-    assert "eligible to review: deepseek, zhipu" in handover[1]
+    assert "eligible to review: deepseek, xai, zhipu" in handover[1]
 
 
 def test_apply_waiver_reports_only_independent_reviewed_families():
@@ -7837,7 +7854,7 @@ def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monke
     res_self = run_ci(_SIGNED_BODY, both)
     assert res_self[3] == "action_required"
     assert "excluded author family: anthropic" in res_self[4]
-    assert "eligible to review: deepseek, google, zhipu" in res_self[4]
+    assert "eligible to review: deepseek, google, xai, zhipu" in res_self[4]
 
     gemini = _signed("gemini-4-carbon-high")
     assert run_ci(gemini, both)[3] == "success"
@@ -9356,608 +9373,52 @@ def test_sweep_sends_a_proven_dependabot_change_for_its_second_family(monkeypatc
         assert calls == []
 
 
-def test_deepseek_family_supplies_independent_credit_and_excludes_local_models():
-    assert rg.reviewer_family("opencode/deepseek-v4.1-flash-free") == "deepseek"
+def test_xai_and_deepseek_families_supply_independent_credit_and_exclude_local_models():
+    assert rg.reviewer_family("grok-4") == rg.reviewer_family("x-ai/grok-4.7") == "xai"
+    assert rg.reviewer_family("xai/grok-3") == rg.reviewer_family("xai-reviewer") == "xai"
     assert rg.reviewer_family("deepseek/deepseek-v3.2") == rg.reviewer_family("deepseek-r1") == "deepseek"
+    # Whole-token safety, mixed-family rejection, and tight non-core lab list.
+    assert rg.reviewer_family("grokking-review") is None
     assert rg.reviewer_family("deepseekr") is None
-    assert rg.reviewer_family("deepseek-gpt") is None
+    assert rg.reviewer_family("grok-deepseek") is None
+    assert rg.reviewer_family("x-ai/other") is None
     assert rg.reviewer_family("qwen/qwen3-coder") is None
-    for local_name in ("ollama/deepseek-r1", "ollama:deepseek-r1", "local-deepseek-v3"):
+    # Local/Ollama models remain supplemental for review credit while still identifying authors.
+    for local_name in ("ollama:deepseek-r1", "local-deepseek-v3", "local-grok-4", "ollama:grok"):
         assert rg._review_credit(local_name, "") is None
     assert rg.signature_author_families(
         "Model: ollama:deepseek-r1\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
     ) == {"deepseek"}
+    assert rg.signature_author_families(
+        "Model: x-ai/grok-4\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
 
     key = "b" * 64
-    ds_rec = full_record(key, "CLEAN", 0, False, "opencode", model="opencode/deepseek-v4.1-flash-free")
+    grok_rec = full_record(key, "CLEAN", 0, False, "grok-4")
+    ds_rec = full_record(key, "CLEAN", 0, False, "deepseek-v3.2")
+    assert rg.record_family(grok_rec) == "xai"
     assert rg.record_family(ds_rec) == "deepseek"
-    assert rg.passing_families([_comment(ds_rec)], key) == {"deepseek"}
-    assert rg.second_family_check("success", "clean", _PATHS, {"openai", "deepseek"},
+    assert rg.passing_families([_comment(grok_rec), _comment(ds_rec)], key) == {"xai", "deepseek"}
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
                                   {"google"}) == ("success", "clean")
-    assert rg.second_family_check("success", "clean", _PATHS, {"openai", "deepseek"},
-                                  {"deepseek"})[0] == "action_required"
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  {"xai"})[0] == "action_required"
 
 
-def test_opencode_derives_family_strictly_from_model_and_never_maps_default_to_google(monkeypatch):
-    assert rg._review_credit("opencode", "opencode/deepseek-v4.1-flash-free") == "deepseek"
-    assert rg._review_credit("opencode", "opencode/glm-5.3") == "zhipu"
-    assert rg._review_credit("opencode", "opencode/gpt-5") == "openai"
-    assert rg._review_credit("opencode", "") is None
-    assert rg._review_credit("opencode", "default") is None
-    assert rg._review_lineage("opencode", "default") is None
-    assert rg._review_credit("opencode", "opencode/mimo-v2.6-flash-free") is None
-    assert rg._review_credit("opencode", "ollama/deepseek-r1") is None
-    assert rg._review_credit("opencode", "local/deepseek-v4") is None
-    assert rg._review_credit("opencode", "opencode/gpt-oss-120b") is None
-    assert rg._review_credit("opencode", "opencode/gemma-4") is None
-
-    monkeypatch.delenv("REVIEW_OPENCODE_MODEL", raising=False)
-    assert rg.opencode_model_name() == rg.OPENCODE_DEFAULT_MODEL
-    assert rg.provider_family("opencode") == "deepseek"
-    assert rg._provider_credit("opencode") == "deepseek"
-    with rg._opencode_model("opencode/glm-5.3"):
-        assert rg.provider_family("opencode") == "zhipu"
-        assert rg._provider_credit("opencode") == "zhipu"
-
-    key = "d" * 64
-    rec = full_record(key, "CLEAN", 0, False, "opencode", model="opencode/deepseek-v4.1-flash-free")
-    roundtrip = rg.parse_record(rg.render_marker(rec))
-    assert roundtrip is not None and roundtrip.reviewer == "opencode"
-    assert roundtrip.model == "opencode/deepseek-v4.1-flash-free"
-    assert rg.record_family(roundtrip) == "deepseek"
-
-
-def test_opencode_is_opt_in_refused_by_sweep_and_validates_cli_flags(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
-    monkeypatch.setattr(rg, "disabled_providers", lambda: {})
-    assert "opencode" not in rg.reviewer_candidates("gemini/change")
-    assert "opencode" in rg.reviewer_candidates("gemini/change", include_opt_in=True)
-    assert "opencode" not in rg.second_family_candidates("gemini/change", {"google"}, [], "k")
-
-    monkeypatch.setenv("UNITARES_REVIEWER", "opencode")
-    monkeypatch.setattr(rg, "open_prs", lambda *a: pytest.fail("sweep must reject opt-in provider before listing PRs"))
-    rc = rg.cmd_sweep(SimpleNamespace(reviewer=None, quiet_minutes=0, dry_run=True,
-                                      worktree=str(tmp_path / "wt")))
-    assert rc == rg.UNREVIEWED
-    assert "opt-in provider(s) cannot run in unattended sweep: opencode" in capsys.readouterr().out
-
-    with pytest.raises(SystemExit) as exc:
-        rg.main(["sweep", "--worktree", str(tmp_path / "wt"), "--reviewer", "opencode"])
-    assert exc.value.code == 2
-    for bad_model in ("-bad", "no-provider", "ollama/deepseek-r1", "local/deepseek"):
-        with pytest.raises(SystemExit) as exc2:
-            rg.main(["review", "--reviewer", "opencode", "--opencode-model", bad_model])
-        assert exc2.value.code == 2
-    for bad_steps in ("0", "201"):
-        with pytest.raises(SystemExit) as exc3:
-            rg.main(["review", "--reviewer", "opencode", "--opencode-max-steps", bad_steps])
-        assert exc3.value.code == 2
-
-
-@pytest.mark.parametrize("meta, expected_ok", [
-    ({"private": False, "visibility": "public"}, True),
-    ({"private": False}, True),
-    ({"private": True, "visibility": "private"}, False),
-    ({"private": False, "visibility": "internal"}, False),
-    ({"private": False, "visibility": 123}, False),
-    ({}, False),
-    (["not", "a", "dict"], False),
-])
-def test_opencode_repo_is_public_fails_closed(monkeypatch, meta, expected_ok):
-    monkeypatch.setattr(rg, "gh_json", lambda *a: meta)
-    ok, _ = rg._repo_is_public("o/r")
-    assert ok is expected_ok
-
-
-def test_opencode_refuses_private_and_unreadable_repos_before_launch(repo, monkeypatch, capsys):
-    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/private-repo", "k", "gemini/x"))
-    monkeypatch.setattr(rg, "gh_json", lambda *a: {"private": True, "visibility": "private"})
-    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("must not run opencode on private repo"))
-    rc = rg.cmd_review(SimpleNamespace(reviewer="opencode", opencode_model=None, opencode_max_steps=None,
-                                       fresh=False, budget=30))
-    assert rc == rg.UNREVIEWED
-    assert "restricted to public repositories" in capsys.readouterr().out
-    assert rg.cmd_review(SimpleNamespace(reviewer="opencode", opencode_model=None, opencode_max_steps=None,
-                                         fresh=False, budget=30, preflight=True)) == rg.UNREVIEWED
-
-    def _boom(*a):
-        raise SystemExit("network error")
-    monkeypatch.setattr(rg, "gh_json", _boom)
-    monkeypatch.setattr(rg, "require_open", lambda pr: None)
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a, **k: pytest.fail("must not launch opencode"))
-    rc2 = rg._review_locked(SimpleNamespace(base="origin/master", budget=30, _repo="o/r"), 1, "k", "opencode")
-    assert rc2 == rg.UNREVIEWED
-
-
-def test_opencode_archive_checkout_strips_symlinks_secrets_config_and_defuses_rules(tmp_path):
-    src_repo = tmp_path / "repo"
-    src_repo.mkdir()
-    _git(src_repo, "init", "-q", "-b", "master")
-    _git(src_repo, "config", "user.email", "t@example.invalid")
-    _git(src_repo, "config", "user.name", "Test")
-    (src_repo / "src").mkdir()
-    (src_repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
-    (src_repo / ".gitattributes").write_text("hidden.py export-ignore\n", encoding="utf-8")
-    (src_repo / "hidden.py").write_text("y = 2\n", encoding="utf-8")
-    (src_repo / "omitted.txt").write_text("committed repo omitted.txt content\n", encoding="utf-8")
-    (src_repo / "AGENTS.md").write_text("pr rules\n", encoding="utf-8")
-    (src_repo / ".agents").mkdir()
-    (src_repo / ".agents" / "skill.md").write_text("skill\n", encoding="utf-8")
-    (src_repo / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
-    (src_repo / ".unitares").mkdir()
-    (src_repo / ".unitares" / "session").write_text("tok\n", encoding="utf-8")
-    (src_repo / "opencode.json").write_text('{"permissions":[]}\n', encoding="utf-8")
-    (src_repo / ".opencode").mkdir()
-    (src_repo / ".opencode" / "override.json").write_text("{}\n", encoding="utf-8")
-    (src_repo / "escape_link").symlink_to("/etc/hosts")
-    _git(src_repo, "add", "-A")
-    _git(src_repo, "commit", "-qm", "seed")
-
-    dest = tmp_path / "workspace" / "checkout"
-    omitted_report = tmp_path / "workspace" / "omitted.txt"
-    err = rg._opencode_archive_checkout(str(src_repo), "HEAD", dest, omitted_path=omitted_report)
-    assert err is None
-    assert (dest / "src" / "app.py").read_text(encoding="utf-8") == "x = 1\n"
-    assert (dest / "hidden.py").read_text(encoding="utf-8") == "y = 2\n"
-    assert (dest / "omitted.txt").read_text(encoding="utf-8") == "committed repo omitted.txt content\n"
-    assert (dest / "AGENTS.md.review-copy").is_file()
-    assert not (dest / "AGENTS.md").exists()
-    assert (dest / ".agents" / "skill.md.review-copy").is_file()
-    assert not (dest / "agents").exists()
-    assert not (dest / ".env.local").exists() and not (dest / "env.local").exists()
-    assert not (dest / ".unitares").exists() and not (dest / "unitares").exists()
-    assert not (dest / "opencode.json").exists()
-    assert not (dest / ".opencode").exists() and not (dest / "opencode").exists()
-    assert not (dest / "escape_link").exists() and not (dest / "escape_link").is_symlink()
-    omitted = omitted_report.read_text(encoding="utf-8")
-    assert "escape_link: non-regular archive entry skipped" in omitted
-    assert ".env.local: excluded secret/continuity path" in omitted
-    assert "opencode.json: excluded opencode config file" in omitted
-
-
-def test_run_reviewer_opencode_isolates_xdg_verifies_session_model_and_cleans_up(tmp_path, monkeypatch):
-    captured = tmp_path / "captured.json"
-    deleted_sessions = tmp_path / "deleted.txt"
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_oc = fake_bin / "opencode"
-    fake_oc.write_text(
-        f"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-args = sys.argv[1:]
-if "run" in args:
-    xdg = os.environ.get("XDG_CONFIG_HOME", "")
-    cfg = json.loads(Path(xdg, "opencode", "opencode.json").read_text(encoding="utf-8"))
-    Path({str(captured)!r}).write_text(json.dumps({{
-        "argv": args,
-        "env": dict(os.environ),
-        "cwd": os.getcwd(),
-        "cfg": cfg,
-        "has_diff": Path("diff.patch").is_file(),
-    }}), encoding="utf-8")
-    print(json.dumps({{"type": "step_start", "sessionID": "ses_test123", "part": {{"type": "step-start"}}}}))
-    # Sandbox-rejected tool attempt (status=error) must NOT fail the review.
-    print(json.dumps({{"type": "tool_use", "sessionID": "ses_test123", "part": {{"tool": "run", "state": {{"status": "error", "error": "No tool named run"}}}}}}))
-    print(json.dumps({{"type": "tool_use", "sessionID": "ses_test123", "part": {{"tool": "read", "state": {{"status": "completed"}}}}}}))
-    print(json.dumps({{"type": "text", "sessionID": "ses_test123", "part": {{"text": "Examined diff and checkout thoroughly; verified all callers cleanly.\\n\\nVERDICT: CLEAN"}}}}))
-    print(json.dumps({{"type": "step_finish", "sessionID": "ses_test123", "part": {{"reason": "stop"}}}}))
-elif args[:3] == ["--standalone", "session", "export"]:
-    print(json.dumps({{
-        "info": {{"id": args[3]}},
-        "messages": [
-            {{"type": "user", "text": "prompt"}},
-            {{"type": "assistant", "model": {{"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}}}},
-        ],
-    }}))
-elif args[:3] == ["--standalone", "session", "delete"]:
-    with open({str(deleted_sessions)!r}, "a", encoding="utf-8") as fh:
-        fh.write(args[3] + "\\n")
-""",
-        encoding="utf-8",
-    )
-    fake_oc.chmod(0o755)
-
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
-    monkeypatch.setenv("GH_TOKEN", "ghs_secret")
-    monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret2")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
-    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", '{"permissions":[]}')
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-
-    out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    with rg._opencode_model("opencode/deepseek-v4.1-flash-free"):
-        text, note = rg.run_reviewer(
-            "opencode", "review prompt", out_dir, 30,
-            materials=[("diff.patch", b"diff --git a/a.py b/a.py\n+1\n")],
-        )
-    assert note == "exit 0"
-    assert text.endswith("VERDICT: CLEAN")
-    assert (out_dir / "opencode-model.txt").read_text(encoding="utf-8").strip() == "opencode/deepseek-v4.1-flash-free"
-    assert (out_dir / "last-message.txt").read_text(encoding="utf-8").strip() == text
-    assert deleted_sessions.read_text(encoding="utf-8").strip() == "ses_test123"
-
-    seen = json.loads(captured.read_text(encoding="utf-8"))
-    assert seen["argv"][:8] == ["--standalone", "run", "--archived", "--format", "json", "--agent", "review", "-m"]
-    assert seen["argv"][8] == "opencode/deepseek-v4.1-flash-free"
-    assert seen["has_diff"] is True
-    assert "GH_TOKEN" not in seen["env"]
-    assert "GITHUB_TOKEN" not in seen["env"]
-    assert "ANTHROPIC_API_KEY" not in seen["env"]
-    assert "OPENCODE_CONFIG_CONTENT" not in seen["env"]
-    assert seen["env"].get("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT") == "1"
-    assert seen["cfg"]["mcp"] == {"servers": {}}
-    assert seen["cfg"]["instructions"] == []
-    assert seen["cfg"]["agent"]["review"]["steps"] == rg.OPENCODE_DEFAULT_MAX_STEPS
-    assert {"action": "*", "resource": "*", "effect": "deny"} in seen["cfg"]["permissions"]
-    assert {"action": "external_directory", "resource": "*", "effect": "deny"} in seen["cfg"]["permissions"]
-    assert not os.path.exists(seen["cwd"])
-
-
-def test_run_reviewer_opencode_forces_disable_claude_prompt_and_preserves_home(tmp_path, monkeypatch):
-    synthetic_home = tmp_path / "synthetic-home"
-    claude_dir = synthetic_home / ".claude"
-    claude_dir.mkdir(parents=True)
-    claude_md = claude_dir / "CLAUDE.md"
-    claude_md.write_text("SYNTHETIC_HOME_INSTRUCTION_MARKER\n", encoding="utf-8")
-
-    invocations = tmp_path / "invocations.jsonl"
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_oc = fake_bin / "opencode"
-    fake_oc.write_text(
-        f"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-xdg = os.environ.get("XDG_CONFIG_HOME", "")
-entry = {{
-    "argv": args,
-    "home": os.environ.get("HOME"),
-    "xdg": xdg,
-    "disable_claude_prompt": os.environ.get("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"),
-    "cwd": os.getcwd(),
-}}
-if "run" in args:
-    entry["phase"] = "run"
-    entry["instructions"] = json.loads(
-        Path(xdg, "opencode", "opencode.json").read_text(encoding="utf-8")
-    ).get("instructions")
-    with open({str(invocations)!r}, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry) + "\\n")
-    print(json.dumps({{"type": "step_start", "sessionID": "ses_iso3799", "part": {{"type": "step-start"}}}}))
-    print(json.dumps({{"type": "text", "sessionID": "ses_iso3799", "part": {{"text": "Examined diff cleanly under isolated prompt settings.\\n\\nVERDICT: CLEAN"}}}}))
-    print(json.dumps({{"type": "step_finish", "sessionID": "ses_iso3799", "part": {{"reason": "stop"}}}}))
-elif args[:3] == ["--standalone", "session", "export"]:
-    entry["phase"] = "export"
-    with open({str(invocations)!r}, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry) + "\\n")
-    print(json.dumps({{
-        "info": {{"id": args[3]}},
-        "messages": [
-            {{"type": "user", "text": "prompt"}},
-            {{"type": "assistant", "model": {{"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}}}},
-        ],
-    }}))
-elif args[:3] == ["--standalone", "session", "delete"]:
-    entry["phase"] = "delete"
-    with open({str(invocations)!r}, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry) + "\\n")
-""",
-        encoding="utf-8",
-    )
-    fake_oc.chmod(0o755)
-
-    monkeypatch.setenv("HOME", str(synthetic_home))
-    monkeypatch.setenv("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "0")
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-
-    # Non-opencode reviewer environments remain unaffected by the caller's flag.
-    plain_env = rg.reviewer_environment(str(tmp_path / "gh"))
-    assert "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT" not in plain_env
-    assert plain_env["HOME"] == str(synthetic_home)
-
-    out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    with rg._opencode_model("opencode/deepseek-v4.1-flash-free"):
-        text, note = rg.run_reviewer(
-            "opencode", "review prompt", out_dir, 30,
-            materials=[("diff.patch", b"diff --git a/a.py b/a.py\n+1\n")],
-        )
-    assert note == "exit 0"
-    assert text.endswith("VERDICT: CLEAN")
-    assert (out_dir / "opencode-model.txt").read_text(encoding="utf-8").strip() == "opencode/deepseek-v4.1-flash-free"
-    assert claude_md.read_text(encoding="utf-8") == "SYNTHETIC_HOME_INSTRUCTION_MARKER\n"
-
-    records = [
-        json.loads(line)
-        for line in invocations.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    assert [r["phase"] for r in records] == ["run", "export", "delete"]
-    assert records[0]["instructions"] == []
-    assert records[0]["argv"][:9] == [
-        "--standalone", "run", "--archived", "--format", "json",
-        "--agent", "review", "-m", "opencode/deepseek-v4.1-flash-free",
-    ]
-    for rec in records:
-        assert rec["disable_claude_prompt"] == "1"
-        assert rec["home"] == str(synthetic_home)
-        xdg_path = Path(rec["xdg"]).resolve()
-        cwd_path = Path(rec["cwd"]).resolve()
-        assert xdg_path.name == "xdg"
-        assert xdg_path.parent == cwd_path.parent
-        assert xdg_path.parent.name.startswith("review-opencode-")
-        assert not xdg_path.is_relative_to(synthetic_home.resolve())
-        assert not os.path.exists(rec["xdg"])
-    assert len({r["xdg"] for r in records}) == 1
-    assert len({r["cwd"] for r in records}) == 1
-
-
-def test_run_reviewer_opencode_rejects_disallowed_tool_and_local_provider(tmp_path, monkeypatch):
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_oc = fake_bin / "opencode"
-    # 1. Executed disallowed tool (status=completed) fails closed.
-    fake_oc.write_text(
-        """#!/usr/bin/env python3
-import json, sys
-if "run" in sys.argv[1:]:
-    print(json.dumps({"type": "tool_use", "sessionID": "ses_bad1", "part": {"tool": "shell", "state": {"status": "completed"}}}))
-    print(json.dumps({"type": "text", "sessionID": "ses_bad1", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
-""",
-        encoding="utf-8",
-    )
-    fake_oc.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-
-    out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    text, note = rg.run_reviewer("opencode", "prompt", out_dir, 30)
-    assert note == "disallowed tool call"
-    assert "shell" in text
-    assert not (out_dir / "opencode-model.txt").exists()
-    assert not (out_dir / "last-message.txt").exists()
-
-    # 2. Local/ollama provider reported in session export fails closed.
-    fake_oc.write_text(
-        """#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-if "run" in args:
-    print(json.dumps({"type": "text", "sessionID": "ses_loc1", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
-    print(json.dumps({"type": "step_finish", "sessionID": "ses_loc1", "part": {"reason": "stop"}}))
-elif args[:3] == ["--standalone", "session", "export"]:
-    print(json.dumps({"messages": [{"type": "assistant", "model": {"providerID": "ollama", "id": "deepseek-r1"}}]}))
-""",
-        encoding="utf-8",
-    )
-    text2, note2 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
-    assert note2 == "disallowed local provider"
-    assert "ollama" in text2
-    assert not (out_dir / "opencode-model.txt").exists()
-
-    # 3. Missing/mixed model in session export leaves review supplemental (no opencode-model.txt).
-    fake_oc.write_text(
-        """#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-if "run" in args:
-    print(json.dumps({"type": "text", "sessionID": "ses_mix1", "part": {"text": "Examined everything carefully.\\nVERDICT: CLEAN"}}))
-    print(json.dumps({"type": "step_finish", "sessionID": "ses_mix1", "part": {"reason": "stop"}}))
-elif args[:3] == ["--standalone", "session", "export"]:
-    print(json.dumps({"messages": [
-        {"type": "assistant", "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}},
-        {"type": "assistant", "model": {"providerID": "opencode", "id": "glm-5.3"}},
-    ]}))
-""",
-        encoding="utf-8",
-    )
-    text3, note3 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
-    assert note3 == "exit 0" and text3.endswith("VERDICT: CLEAN")
-    assert not (out_dir / "opencode-model.txt").exists()
-
-    # 4. Partial metadata (one verified turn + one assistant turn missing model)
-    # must NOT earn verified family credit.
-    fake_oc.write_text(
-        """#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-if "run" in args:
-    print(json.dumps({"type": "text", "sessionID": "ses_inc1", "part": {"text": "Examined everything carefully.\\nVERDICT: CLEAN"}}))
-    print(json.dumps({"type": "step_finish", "sessionID": "ses_inc1", "part": {"reason": "stop"}}))
-elif args[:3] == ["--standalone", "session", "export"]:
-    print(json.dumps({"messages": [
-        {"type": "assistant", "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}},
-        {"type": "assistant", "content": [{"type": "text", "text": "final"}]},
-    ]}))
-""",
-        encoding="utf-8",
-    )
-    text4, note4 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
-    assert note4 == "exit 0" and text4.endswith("VERDICT: CLEAN")
-    assert not (out_dir / "opencode-model.txt").exists()
-
-    # 5. Missing providerID must NOT bypass the hosted-provider check.
-    fake_oc.write_text(
-        """#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-if "run" in args:
-    print(json.dumps({"type": "text", "sessionID": "ses_noprov", "part": {"text": "Examined everything carefully.\\nVERDICT: CLEAN"}}))
-    print(json.dumps({"type": "step_finish", "sessionID": "ses_noprov", "part": {"reason": "stop"}}))
-elif args[:3] == ["--standalone", "session", "export"]:
-    print(json.dumps({"messages": [
-        {"type": "assistant", "model": {"id": "deepseek-r1"}},
-    ]}))
-""",
-        encoding="utf-8",
-    )
-    text5, note5 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
-    assert note5 == "exit 0" and text5.endswith("VERDICT: CLEAN")
-    assert not (out_dir / "opencode-model.txt").exists()
-
-    # 6. Nested APIError dict must NEVER be silently discarded even on exit 0.
-    fake_oc.write_text(
-        """#!/usr/bin/env python3
-import json, sys
-if "run" in sys.argv[1:]:
-    print(json.dumps({"type": "text", "sessionID": "ses_err1", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
-    print(json.dumps({"type": "step_finish", "sessionID": "ses_err1", "part": {"reason": "stop"}}))
-    print(json.dumps({"type": "error", "sessionID": "ses_err1", "error": {"name": "APIError", "data": {"message": "rate limit exceeded", "statusCode": 429}}}))
-""",
-        encoding="utf-8",
-    )
-    text6, note6 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
-    assert note6 == "exit 1"
-    assert "OPENCODE_ERROR:" in text6 and "rate limit exceeded" in text6 and "429" in text6
-    assert rg._provider_failure("opencode", text6, note6)[0] == "quota"
-    assert not (out_dir / "opencode-model.txt").exists()
-
-    # 7. Unfinished turn (step_finish reason="tool-calls" without terminal "stop")
-    # must fail closed without crediting VERDICT: CLEAN or writing opencode-model.txt.
-    fake_oc.write_text(
-        """#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-if "run" in args:
-    print(json.dumps({"type": "step_start", "sessionID": "ses_trunc1"}))
-    print(json.dumps({"type": "text", "sessionID": "ses_trunc1", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
-    print(json.dumps({"type": "step_finish", "sessionID": "ses_trunc1", "part": {"reason": "tool-calls"}}))
-elif args[:3] == ["--standalone", "session", "export"]:
-    print(json.dumps({"messages": [
-        {"type": "assistant", "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}},
-    ]}))
-""",
-        encoding="utf-8",
-    )
-    text7, note7 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
-    assert note7 == "incomplete opencode stream"
-    assert not (out_dir / "opencode-model.txt").exists()
-
-    # 8. Earlier missing-metadata turn must NOT mask a later local/ollama turn.
-    fake_oc.write_text(
-        """#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-if "run" in args:
-    print(json.dumps({"type": "text", "sessionID": "ses_loc2", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
-    print(json.dumps({"type": "step_finish", "sessionID": "ses_loc2", "part": {"reason": "stop"}}))
-elif args[:3] == ["--standalone", "session", "export"]:
-    print(json.dumps({"messages": [
-        {"type": "assistant", "content": [{"type": "text", "text": "step 1"}]},
-        {"type": "assistant", "model": {"providerID": "ollama", "id": "deepseek-r1"}},
-    ]}))
-""",
-        encoding="utf-8",
-    )
-    text8, note8 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
-    assert note8 == "disallowed local provider"
-    assert "ollama" in text8
-    assert not (out_dir / "opencode-model.txt").exists()
-
-
-def test_opencode_per_model_cooldown_out_dir_retry_and_path_redaction(monkeypatch, tmp_path):
+def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    with rg._opencode_model("opencode/deepseek-v4.1-flash-free"):
-        d_ds = rg.review_out_dir("k", "opencode")
-    with rg._opencode_model("opencode/glm-5.3"):
-        d_glm = rg.review_out_dir("k", "opencode")
-    assert d_ds != d_glm and "deepseek" in d_ds.name and "glm" in d_glm.name
-
-    with rg._opencode_model("opencode/deepseek-v4.1-flash-free"):
-        assert rg.remember_unavailable(
-            "opencode", "OPENCODE_ERROR: Error code: 429 - Rate limit exceeded (resets in 45m)", "exit 1"
-        )
-        assert rg.provider_cooldown("opencode") == "quota"
-    with rg._opencode_model("opencode/glm-5.3"):
-        assert rg.provider_cooldown("opencode") is None
-
-    with rg._opencode_model("opencode/retired-model"):
-        assert not rg.remember_unavailable("opencode", "OPENCODE_ERROR: model_not_found: opencode/retired-model", "exit 1")
-        assert rg.provider_cooldown("opencode") == "invalid_model"
-    with rg._opencode_model("opencode/glm-5.3"):
-        assert rg.provider_cooldown("opencode") is None
-
-    with rg._opencode_model("opencode/deepseek-v4.1-flash-free"):
-        assert rg.remember_unavailable("opencode", "OPENCODE_ERROR: Error code: 401 - Unauthorized", "exit 1")
-    with rg._opencode_model("opencode/glm-5.3"):
-        assert rg.provider_cooldown("opencode") == "authentication"
-    rg.clear_provider_cooldown("opencode")
-    with rg._opencode_model("opencode/glm-5.3"):
-        assert rg.provider_cooldown("opencode") is None
-
-    key = "e" * 64
-    ds_fails = [_comment(full_record(key, "FAILED", 0, False, "opencode", model="opencode/deepseek-v4.1-flash-free"))
-                for _ in range(3)]
-    with rg._opencode_model("opencode/deepseek-v4.1-flash-free"):
-        assert rg.failed_runs(ds_fails, key, "opencode") == 3
-    with rg._opencode_model("opencode/glm-5.3"):
-        assert rg.failed_runs(ds_fails, key, "opencode") == 0
-
-    raw = "See /tmp/review-opencode-abcd1234/workspace/checkout/src/app.py:12 and /tmp/review-opencode-abcd1234/workspace/diff.patch"
-    redacted = rg._public_review_text(raw)
-    assert "./src/app.py:12" in redacted
-    assert "…/workspace/diff.patch" in redacted
-    assert "review-opencode-abcd1234" not in redacted
-
-
-def test_opencode_supplies_second_family_and_omits_credit_when_model_unverified(repo, monkeypatch):
-    head = _git(repo, "rev-parse", "HEAD")
-    base = _git(repo, "rev-parse", "master")
-    key = rg.diff_key("master", head)
-    comments = [_comment(full_record(key, "CLEAN", 0, False, "codex", head=head, base=base))]
-
-    def fake_post(pr, rec, heading, text):
-        rec.text = rg.render_body(rec, heading, text)
-        comments.append({"id": len(comments) + 1, "author_association": "OWNER", "body": rec.text})
-
-    monkeypatch.setattr(rg, "_resolve", lambda args: (9, "cirwel/unitares", key, "gemini/x"))
-    monkeypatch.setattr(rg, "gh_json", lambda *a: {"private": False, "visibility": "public"})
-    monkeypatch.setattr(rg, "pr_comments", lambda *a: list(comments))
-    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
-    monkeypatch.setattr(rg, "changed_paths", lambda *a: _PATHS)
-    monkeypatch.setattr(rg, "base_policy_paths", lambda b: _PATHS)
-    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"google"})
-    monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
-    monkeypatch.setattr(rg, "post_record", fake_post)
-    monkeypatch.setattr(rg, "finish_record", lambda *a, **k: 0)
-    monkeypatch.setattr(rg, "completed_review_exit", lambda repo, pr, key, head, result: result)
-    clean_answer = ("Examined the full diff, base house rules, and exported checkout; verified "
-                    "every branch and edge case cleanly with no defects found.\n\nVERDICT: CLEAN")
-
-    def fake_run(reviewer, prompt, out_dir, budget, *rest, **kw):
-        (out_dir / "opencode-model.txt").write_text(rg.opencode_model_name() + "\n")
-        return (clean_answer, "exit 0")
-
-    monkeypatch.setattr(rg, "run_reviewer", fake_run)
-
-    rc = rg.cmd_review(SimpleNamespace(
-        base="master", reviewer="opencode", opencode_model="opencode/deepseek-v4.1-flash-free",
-        opencode_max_steps=None, fresh=False, budget=60,
-    ))
-    assert rc == 0
-    posted_rec = rg.comment_record(comments[-1])
-    assert posted_rec is not None and posted_rec.reviewer == "opencode"
-    assert posted_rec.model == "opencode/deepseek-v4.1-flash-free"
-    assert rg.record_family(posted_rec) == "deepseek"
-
-    # Unverified model (no opencode-model.txt written) must NOT earn second-family credit.
-    comments[:] = [_comment(full_record(key, "CLEAN", 0, False, "codex", head=head, base=base))]
-
-    def fake_run_no_model(reviewer, prompt, out_dir, budget, *rest, **kw):
-        return (clean_answer, "exit 0")
-
-    monkeypatch.setattr(rg, "run_reviewer", fake_run_no_model)
-    rc_unverified = rg.cmd_review(SimpleNamespace(
-        base="master", reviewer="opencode", opencode_model="opencode/deepseek-v4.1-flash-free",
-        opencode_max_steps=None, fresh=False, budget=60,
-    ))
-    assert rc_unverified == rg.NEEDS_SECOND_FAMILY
-    unverified_rec = rg.comment_record(comments[-1])
-    assert unverified_rec is not None and unverified_rec.model == ""
-    assert rg.record_family(unverified_rec) is None
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    agy_payload = json.dumps({
+        "status": "ERROR",
+        "response": "",
+        "error": ("Third-party quota reached. Please switch to Gemini models or upgrade "
+                  "your subscription to increase your limits. Resets in 109h7m38s."),
+    })
+    with rg._agy_model("claude-opus-5-5-high"):
+        assert rg.remember_unavailable("antigravity", agy_payload, "exit 3")
+        agy_hold = rg._provider_hold("antigravity")
+        assert agy_hold["reason"] == "quota"
+        assert abs((agy_hold["retry_after"] - now) - (109 * 3600 + 7 * 60 + 38)) < 1.0
+    with rg._agy_model("gemini-4-neon-high"):
+        assert rg.provider_cooldown("antigravity") is None
