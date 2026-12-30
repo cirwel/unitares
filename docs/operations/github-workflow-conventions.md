@@ -792,7 +792,8 @@ during outages.
    One numbered line per finding (`1. fixed in <sha>` or `1. rebutted: <why>`).
    Copy `--reviewer` and `--cites` verbatim from the open record. CI checks the
    diff key and count, plus the `#pullrequestreview-…` URL for native reviews.
-   On every PR, closing a Muse finding requires the exact `muse-local@<digest>`
+   For hosted Muse, use the original `hosted:cli` or `hosted:t3` reviewer.
+   On every PR, closing a local Glimmer finding requires the exact `muse-local@<digest>`
    reviewer and the original review comment URL, even when the review
    cannot earn [Meta credit](local-pr-review.md#review-with-muse-glimmer).
 

@@ -889,7 +889,7 @@ def stamp_record(rec: Record, base_ref: str, scope: str, text: str, args=None,
     rec.base = base_oid or git("rev-parse", base_ref).strip()
     rec.scope = scope
     identity = rec.reviewer
-    if rec.reviewer.startswith("hosted:"):
+    if rec.reviewer in _HOSTED_MUSE_HOSTS:
         identity += ":" + rec.model
     rec.review_id = getattr(args, "review_id", None) or hashlib.sha256(
         (identity + rec.head + rec.base + text).encode()).hexdigest()
@@ -2502,8 +2502,8 @@ def _supplied_model_valid(reviewer: str, model: str) -> bool:
     raw_mod = (model or "").strip()
     if not _valid_reviewer_label(raw_rev) or not raw_mod:
         return False
-    if raw_rev.startswith("hosted:"):
-        return raw_rev in {"hosted:cli", "hosted:t3"} and raw_mod in _HOSTED_MUSE
+    if raw_rev in _HOSTED_MUSE_HOSTS:
+        return raw_mod in _HOSTED_MUSE
     tokens = set(re.split(r"[^a-z]+", raw_rev.lower()))
     if tokens & {"antigravity", "agy"}:
         if not marker_model(raw_mod) or raw_mod.startswith("-"):
@@ -2559,7 +2559,7 @@ def _marker_model_evidence_valid(
     if executed_models:
         # A hosted disposition may inherit its source model only when
         # it carries no separate execution claim.
-        if raw_rev.startswith("hosted:") and not raw_mod:
+        if raw_rev in _HOSTED_MUSE_HOSTS and not raw_mod:
             return False
         if any(not _valid_reported_model(val) for val in executed_models):
             return False
@@ -2630,6 +2630,7 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
 
 # Hosted review is attested by a trusted recorder, as for other manual reviews.
 # Never infer hosted execution from a default, a host label or author lineage.
+_HOSTED_MUSE_HOSTS = frozenset({"hosted:cli", "hosted:t3"})
 _HOSTED_MUSE = {
     "muse-wonder-1.0", "muse-wonder-1.0-contributor",
     "muse-ember-1.0", "muse-ember-1.1", "muse-spark-1.2", "muse-spark-1.3",
@@ -2649,7 +2650,7 @@ def _review_credit(reviewer: str, model: str) -> str | None:
     """Family eligible for independent review credit. Keep review status and
     author lineage (reviewer_family) separate from this decision."""
     family = _model_and_reviewer_family(reviewer, model, credit=True)
-    if (reviewer or "").startswith("hosted:"):
+    if (reviewer or "") in _HOSTED_MUSE_HOSTS:
         return "meta" if family == "meta" and model in _HOSTED_MUSE else None
     return None if family == "meta" else family
 
@@ -2693,7 +2694,8 @@ def reviewer_family(reviewer: str) -> str | None:
     is OpenAI. For ``xai``, only a concrete Grok model ID (e.g. ``grok-4.7``,
     ``x-ai/grok-4.7``, ``cursor:grok-4.7``) qualifies — never bare hosts,
     family labels, or CLI/build tags. Muse/Llama/Meta tokens identify ``meta``
-    author/cycle lineage (never ordinary review credit). An unrecognised name
+    author/cycle lineage. Only a verified hosted record or the separate
+    local pairing earns Meta credit. An unrecognised name
     (a recorded "council") counts as NO family: counting it as its own would
     let two reviews from one family satisfy the two-family rule. Record such a
     review under a name that carries its family (e.g. "gemini-council",
@@ -3140,7 +3142,11 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     eligible = eligible_families(authors, independent)
     if muse_eligible and capability and not sensitive:
         eligible.append(f"meta (local {MUSE_MODEL})")
-    if eligible:
+    if eligible == ["meta"]:
+        tail = ("eligible to review: meta via an authorized hosted Muse review. "
+                "A second-family waiver requires one independent pass, an operator decision "
+                "and a line allowance. Changes to the gate itself cannot be waived.")
+    elif eligible:
         # Present the two Meta routes as alternatives for one family slot.
         if "meta" in eligible and eligible[-1].startswith("meta ("):
             local = eligible.pop().removeprefix("meta (").removesuffix(")")
@@ -5859,8 +5865,12 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         next_step = (f"no family outside the authors ({', '.join(sorted(authors))}) is left to "
                      "review this diff; that needs an operator decision")
     else:
-        next_step = ("no other provider is eligible now (disabled, cooling down or exhausted "
+        next_step = ("no other automated provider is eligible now (disabled, cooling down or exhausted "
                      "on this diff)")
+    if "meta" in eligible_families(authors, independent):
+        next_step += (". With existing authorized access, record an independent hosted Muse "
+                      "review with --reviewer-name hosted:cli or hosted:t3 and --served-model "
+                      "from the completed turn")
     subject_phrase = (f"{sensitive[0]} is security-sensitive"
                       if sensitive else "this PR is classified as capability")
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
@@ -6326,8 +6336,8 @@ def cmd_record(args) -> int:
         raise SystemExit("review_gate: --reviewer-name must match [A-Za-z0-9_.:@/+-]+ "
                          "(it is a field in the record marker; whitespace or '>' would break it)")
     served = getattr(args, "served_model", "")
-    if served or args.reviewer_name.startswith("hosted:"):
-        if not args.reviewer_name.startswith("hosted:") or _review_credit(args.reviewer_name, served) != "meta":
+    if served or args.reviewer_name in _HOSTED_MUSE_HOSTS:
+        if args.reviewer_name not in _HOSTED_MUSE_HOSTS or _review_credit(args.reviewer_name, served) != "meta":
             raise SystemExit("review_gate: expected hosted:cli or hosted:t3 and an exact supported --served-model")
     heading = (f"{verdict if verdict == 'CLEAN' else f'FINDINGS({n})'} "
                f"(recorded, reviewed by {args.reviewer_name})")
@@ -6449,7 +6459,7 @@ def _dispose_emit(args) -> int:
     """Render a disposition offline. Copy the count, reviewer and URL from the open record.
 
     CI matches the diff key and finding count. Native reviews use the cited
-    review URL. To close a Muse finding on any PR, the marker must name the
+    review URL. To close a local Glimmer finding on any PR, the marker must name the
     exact muse-local@<digest> reviewer and the generated heading must cite
     the original comment URL. This applies even without Meta credit.
     """

@@ -5227,7 +5227,8 @@ def test_the_notice_says_when_no_provider_is_eligible(monkeypatch, capsys):
     args = SimpleNamespace(base="origin/master", branch="x/y", budget=30)
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
     out = capsys.readouterr().out
-    assert "no other provider is eligible now" in out.lower() and "record --independent" in out
+    assert "no other automated provider is eligible now" in out.lower() and "record --independent" in out
+    assert "hosted:cli" in out and "--served-model" in out
 
 
 def test_supplemental_agy_default_leaves_the_hosted_lane_available(monkeypatch, capsys):
@@ -7869,6 +7870,15 @@ def test_a_waiver_is_bound_to_the_authorship_it_was_granted_against():
                            {"google", "openai"})[0] == "success"
 
 
+def test_only_hosted_muse_left_still_explains_operator_route():
+    authors = {"anthropic", "google", "openai", "xai", "zhipu"}
+    status, desc = rg.second_family_check("success", "clean", _PATHS, {"deepseek"}, authors)
+    assert status == "action_required" and "hosted Muse" in desc
+    assert "operator decision" in desc and "waiver" in desc and "cannot be waived" in desc
+    _, empty = rg.second_family_check("success", "clean", _PATHS, set(), authors | {"deepseek"})
+    assert "requires one independent pass" in empty
+
+
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
     held = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"anthropic"},
                                   {"deepseek", "google", "meta", "openai", "xai", "zhipu"})
@@ -7994,6 +8004,10 @@ def test_hosted_muse_records_share_one_family(repo, tmp_path, capsys, monkeypatc
 ])
 def test_no_muse_credit_from_names_or_conflicting_metadata(host, model):
     assert rg.record_family(full_record("k", "CLEAN", 0, False, host, model=model)) is None
+
+
+def test_other_hosted_names_preserve_existing_manual_credit():
+    assert rg.record_family(full_record("k", "CLEAN", 0, False, "hosted:gemini-council")) == "google"
 
 
 def test_hosted_disposition_cannot_supply_or_replace_model():
