@@ -801,6 +801,7 @@ class Record:
     # In-memory provenance from proven base-merge carry; never a marker field.
     original_key: str = ""
     provider_outage: bool = False  # scheduling only, never review evidence
+    unverified_model: bool = False  # parser flag: empty/conflicting model or reviewer stamp
 
     def full(self) -> bool:
         return (self.scope == "full" and bool(self.head and self.base)
@@ -834,7 +835,27 @@ def parse_record(body: str) -> Record | None:
     m = RECORD_RE.match((body or "").lstrip())
     if not m:
         return None
-    attrs = dict(kv.split("=", 1) for kv in m.group("attrs").split() if "=" in kv)
+    attrs: dict[str, str] = {}
+    conflict_attrs: set[str] = set()
+    for kv in m.group("attrs").split():
+        if "=" not in kv:
+            continue
+        k, v = kv.split("=", 1)
+        if k in attrs and attrs[k] != v:
+            conflict_attrs.add(k)
+        attrs[k] = v
+    unverified_model = bool(
+        conflict_attrs & {"model", "reviewer", "executedModel", "executed_model"}
+        or ("model" in attrs and not attrs["model"])
+    )
+    for exec_key in ("executedModel", "executed_model"):
+        if exec_key in attrs:
+            exec_val = attrs[exec_key]
+            if (not _valid_reported_model(exec_val)
+                    or (attrs.get("model") and exec_val.casefold() != attrs["model"].casefold())
+                    or (not attrs.get("model")
+                        and _review_credit(attrs.get("reviewer", "unknown"), exec_val) is None)):
+                unverified_model = True
     try:
         return Record(
             key=attrs["key"],
@@ -844,6 +865,7 @@ def parse_record(body: str) -> Record | None:
             reviewer=attrs.get("reviewer", "unknown"),
             model=attrs.get("model", ""),
             provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
+            unverified_model=unverified_model,
             **{name: attrs.get(name, "legacy" if name == "scope" else "")
                for name in ("head", "base", "scope", "review_id", "from_head", "from_key")},
         )
@@ -2246,37 +2268,151 @@ _FAMILY_TOKENS = {
     # Recorded via `review.sh record --independent` (no hardcoded external
     # harness adapters); local/Ollama models stay excluded in _review_credit.
     "zhipu": {"glm", "zhipu"},
+    # `xai` additionally requires a concrete verified Grok model ID (see _concrete_grok_model).
     "xai": {"grok", "xai"},
     "deepseek": {"deepseek"},
 }
 
+# Concrete Grok model ID (e.g. `grok-4`, `grok-4.7`, `grok-3-mini`,
+# `grok-4-fast-reasoning`, `grok-2-vision-1212`, `grok-code-fast-1`). Rejects
+# bare lab/family/host/CLI labels (`grok`, `xai`, `grok-build`, `grok-cli/0.4.2`,
+# `grok-family`, `xai-reviewer`) and default/alias/placeholder suffixes.
+_GROK_MODEL_ID_RE = re.compile(
+    r"^grok-(?:[1-9]\d*(?:\.\d+)*|code(?:-[a-z0-9]+)*-[1-9]\d*(?:\.\d+)*)"
+    r"(?:-[a-z0-9]+(?:\.[a-z0-9]+)*)*$"
+)
+_GROK_NON_MODEL_TOKENS = frozenset({
+    "auto", "build", "cli", "connector", "council", "default", "fallback",
+    "family", "harness", "host", "latest", "none", "null", "provider",
+    "proxy", "requested", "review", "reviewer", "selected", "subagent",
+    "unavailable", "unknown", "unset", "unverified", "wrapper",
+})
+_NON_MODEL_PREFIX_TOKENS = frozenset({
+    "auto", "default", "fallback", "none", "null", "requested", "selected",
+    "unavailable", "unknown", "unset", "unverified",
+})
+_PLACEHOLDER_MODELS = frozenset({
+    "auto", "default", "none", "null", "unavailable", "unknown", "unset",
+})
+_X_AI_SEGMENT_RE = re.compile(r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])")
+
+
+def _valid_reported_model(value: object) -> str:
+    """Return a validated marker-safe non-placeholder model ID, or ''."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-") or cleaned.lower() in _PLACEHOLDER_MODELS:
+        return ""
+    return marker_model(cleaned)
+
+
+def _mentioned_families(value: str) -> set[str]:
+    """Every model family mentioned by whole alphabetic tokens in ``value``.
+
+    Used for conflict detection so even non-concrete labels (e.g. ``xai-reviewer``,
+    ``grok-build``, ``x-ai/other``) conflict with a contradictory ``model=`` stamp.
+    """
+    low = (value or "").lower()
+    tokens = set(re.split(r"[^a-z]+", low))
+    fams = {family for family, names in _FAMILY_TOKENS.items() if tokens & names}
+    if _X_AI_SEGMENT_RE.search(low):
+        fams.add("xai")
+    return fams
+
+
+def _concrete_grok_model(value: str, *, allow_local_hyphen_prefix: bool = False) -> str | None:
+    """Extract a normalized concrete Grok model ID from ``value``, or None.
+
+    Accepts exact model IDs (``grok-4.7``) and host/provider-namespaced forms
+    using ``/`` or ``:`` (``x-ai/grok-4.7``, ``xai/grok-3``, ``cursor:grok-4.7``).
+    Rejects hosts, family labels, CLI user-agents (``grok-cli/0.4.2``), build
+    tags (``grok-build``), requested/default placeholders, and multi-family names.
+    """
+    raw = (value or "").strip()
+    if not raw or raw.startswith("-") or not REVIEWER_NAME_RE.fullmatch(raw):
+        return None
+    segments = re.split(r"[/:]", raw)
+    if any(not seg or seg.startswith("-") for seg in segments):
+        return None
+    prefixes, leaf = segments[:-1], segments[-1].lower()
+    for prefix in prefixes:
+        p_low = prefix.lower()
+        if (set(re.split(r"[^a-z0-9]+", p_low)) & _NON_MODEL_PREFIX_TOKENS
+                or _GROK_MODEL_ID_RE.fullmatch(p_low)):
+            return None
+    if allow_local_hyphen_prefix:
+        for local_prefix in ("local-", "ollama-"):
+            if leaf.startswith(local_prefix):
+                leaf = leaf.removeprefix(local_prefix)
+                break
+    if not _GROK_MODEL_ID_RE.fullmatch(leaf):
+        return None
+    if any(part in _GROK_NON_MODEL_TOKENS for part in leaf.split("-")[1:]):
+        return None
+    all_tokens = set(re.split(r"[^a-z]+", raw.lower()))
+    if any(all_tokens & names for fam, names in _FAMILY_TOKENS.items() if fam != "xai"):
+        return None
+    return leaf
+
+
+def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> str | None:
+    """Resolve model family from (reviewer, model), failing closed on conflicts."""
+    raw_rev = (reviewer or "").strip()
+    raw_mod = (model or "").strip()
+    tokens = set(re.split(r"[^a-z]+", raw_rev.lower()))
+    model_tokens = set(re.split(r"[^a-z]+", raw_mod.lower()))
+    is_local = bool((tokens | model_tokens) & {"ollama", "local", "gemma"})
+    if credit and is_local:
+        return None
+    # Multi-family hosted gateway (`agy` / `antigravity`) must stamp a
+    # well-formed model so the family is always derived from what actually ran.
+    agy = bool(tokens & {"antigravity", "agy"})
+    if agy and (not marker_model(raw_mod) or raw_mod.startswith("-")):
+        return None
+    if credit:
+        # Preserve hosted GPT-OSS evidence from agy, which stamps the model.
+        manual = tokens if agy else tokens | model_tokens
+        if "gptoss" in manual or {"gpt", "oss"} <= manual:
+            return None
+    if agy:
+        return model_family(raw_mod)
+    if raw_mod:
+        if not _valid_reported_model(raw_mod):
+            return None
+        mod_fam = reviewer_family(raw_mod)
+        if not mod_fam:
+            # Preserve supplemental local/gemma cycle lineage when model is a
+            # local alias (e.g. ("gemma-local", "custom-alias")), never credit.
+            if not credit and is_local:
+                return reviewer_family(raw_rev)
+            return None
+        rev_fams = _mentioned_families(raw_rev)
+        if rev_fams and rev_fams != {mod_fam}:
+            return None
+        if mod_fam == "xai":
+            rev_grok = _concrete_grok_model(raw_rev, allow_local_hyphen_prefix=not credit)
+            mod_grok = _concrete_grok_model(raw_mod, allow_local_hyphen_prefix=not credit)
+            if rev_grok and mod_grok and rev_grok != mod_grok:
+                return None
+        return mod_fam
+    return reviewer_family(raw_rev)
+
 
 def _review_lineage(reviewer: str, model: str) -> str | None:
     """Model family for cycle spending, including supplemental reviews."""
-    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
-    return model_family(model) if tokens & {"antigravity", "agy"} else reviewer_family(reviewer)
+    return _model_and_reviewer_family(reviewer, model, credit=False)
 
 
 def _review_credit(reviewer: str, model: str) -> str | None:
     """Family eligible for independent review credit. Keep review status and
     author lineage (reviewer_family) separate from this decision."""
-    # Manual records have only a reviewer name. Local reviews and bare
-    # open-weight names remain supplemental, including as follow-up sources.
-    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
-    model_tokens = set(re.split(r"[^a-z]+", (model or "").lower()))
-    if (tokens | model_tokens) & {"ollama", "local", "gemma"}:
-        return None
-    # Preserve hosted GPT-OSS evidence from agy, which stamps the model.
-    agy = bool(tokens & {"antigravity", "agy"})
-    if agy and not marker_model(model):
-        return None
-    manual = tokens if agy else tokens | model_tokens
-    if "gptoss" in manual or {"gpt", "oss"} <= manual:
-        return None
-    return _review_lineage(reviewer, model)
+    return _model_and_reviewer_family(reviewer, model, credit=True)
 
 
 def record_family(rec: Record) -> str | None:
+    if rec.unverified_model:
+        return None
     return _review_credit(rec.reviewer, rec.model)
 
 
@@ -2310,14 +2446,21 @@ def reviewer_family(reviewer: str) -> str | None:
     """The model family behind a record's reviewer name, or None when the name
     does not say. Matched on whole tokens of the name (split on anything that
     is not a letter), so "strategy-review" is not Google and "gpt-5-reviewer"
-    is OpenAI. An unrecognised name (a recorded "council") counts as NO
-    family: counting it as its own would let two reviews from one family
-    satisfy the two-family rule. Record such a review under a name that
-    carries its family (e.g. "gemini-council", "gpt-5-reviewer")."""
-    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
-    found = [family for family, names in _FAMILY_TOKENS.items() if tokens & names]
+    is OpenAI. For ``xai``, only a concrete Grok model ID (e.g. ``grok-4.7``,
+    ``x-ai/grok-4.7``, ``cursor:grok-4.7``) qualifies — never bare hosts,
+    family labels, or CLI/build tags. An unrecognised name (a recorded
+    "council") counts as NO family: counting it as its own would let two
+    reviews from one family satisfy the two-family rule. Record such a review
+    under a name that carries its family (e.g. "gemini-council",
+    "gpt-5-reviewer", or exact "grok-4.7")."""
+    found = _mentioned_families(reviewer)
     # A name that says two families ("claude-then-gpt") says none.
-    return found[0] if len(found) == 1 else None
+    if len(found) != 1:
+        return None
+    family = next(iter(found))
+    if family == "xai":
+        return "xai" if _concrete_grok_model(reviewer, allow_local_hyphen_prefix=True) else None
+    return family
 
 
 def followup_passes(rec: Record, body: str, originals: list[Record | None]) -> bool:
@@ -2387,11 +2530,17 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
                 rec.verdict == "FINDINGS" and rec.disposed
                 and dispositions_complete(body, rec.findings)
                 and answers_a_review):
-            if rec.disposed and not rec.model:
-                # A disposition written without the model (older, or --emit)
-                # counts by the model of the review it answers.
+            if rec.disposed:
                 original = originals.get((rec.reviewer, rec.findings))
-                rec.model = original.model if original else ""
+                if original is not None:
+                    if not rec.model:
+                        # A disposition written without the model (older, or --emit)
+                        # counts by the model of the review it answers.
+                        rec.model = original.model
+                        rec.unverified_model = rec.unverified_model or original.unverified_model
+                    elif rec.model != original.model or original.unverified_model:
+                        # Never let a disposition invent or change the original review's model.
+                        rec.unverified_model = True
             families.add(record_family(rec))
     for rec in native:
         if rec.key == key and rec.scope == "full" and rec.head and (rec.verdict == "CLEAN" or (rec.verdict == "FINDINGS" and rec.disposed)):
@@ -5275,7 +5424,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
           f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}. "
           "Or record an independent review under a name that carries its model family "
-          "(e.g. gemini-…, gpt-…, glm-…, grok-…, deepseek-…) with ./scripts/dev/review.sh record --independent.")
+          "(e.g. gemini-…, gpt-…, glm-…, grok-4.7, deepseek-…) with ./scripts/dev/review.sh record --independent.")
     return NEEDS_SECOND_FAMILY
 
 

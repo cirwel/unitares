@@ -9375,26 +9375,53 @@ def test_sweep_sends_a_proven_dependabot_change_for_its_second_family(monkeypatc
 
 def test_xai_and_deepseek_families_supply_independent_credit_and_exclude_local_models():
     assert rg.reviewer_family("grok-4") == rg.reviewer_family("x-ai/grok-4.7") == "xai"
-    assert rg.reviewer_family("xai/grok-3") == rg.reviewer_family("xai-reviewer") == "xai"
+    assert rg.reviewer_family("xai/grok-3") == rg.reviewer_family("cursor:grok-4.7") == "xai"
+    assert rg.reviewer_family("grok-4-fast-reasoning") == rg.reviewer_family("grok-code-fast-1") == "xai"
     assert rg.reviewer_family("deepseek/deepseek-v3.2") == rg.reviewer_family("deepseek-r1") == "deepseek"
-    # Whole-token safety, mixed-family rejection, and tight non-core lab list.
-    assert rg.reviewer_family("grokking-review") is None
-    assert rg.reviewer_family("deepseekr") is None
-    assert rg.reviewer_family("grok-deepseek") is None
-    assert rg.reviewer_family("x-ai/other") is None
-    assert rg.reviewer_family("qwen/qwen3-coder") is None
+    # Whole-token safety, mixed-family rejection, tight non-core lab list, and
+    # concrete-model requirement for xAI (never host, family label, CLI/build tag, or prefix).
+    for non_credit in (
+        "grokking-review", "deepseekr", "grok-deepseek", "x-ai/other", "qwen/qwen3-coder",
+        "grok", "xai", "x-ai/grok", "xai/grok", "grok-build", "grok-cli/0.4.2",
+        "grok-family", "xai-reviewer", "grok-reviewer", "grok-council",
+        "grok-default", "grok-latest", "grok-4-default", "grok-4-reviewer",
+        "cursor", "cursor:grok", "cursor:xai", "cursor:auto", "cursor:composer-2.5",
+        "cursor:model-unverified", "cursor:grok-4.7-unverified", "unverified:grok-4.7",
+        "default:grok-4.7", "requested:grok-4.7", "grok-0.4.2",
+        "claude:grok-4.7", "grok-4-claude", "cursor:grok-4.7-claude",
+    ):
+        assert rg.reviewer_family(non_credit) is None, non_credit
+        assert rg._review_credit(non_credit, "") is None, non_credit
     # Local/Ollama models remain supplemental for review credit while still identifying authors.
-    for local_name in ("ollama:deepseek-r1", "local-deepseek-v3", "local-grok-4", "ollama:grok"):
-        assert rg._review_credit(local_name, "") is None
+    for local_name in (
+        "ollama:deepseek-r1", "local-deepseek-v3", "local-grok-4", "local-grok-4.7",
+        "ollama:grok", "ollama:grok-4.7", "local:grok-4.7", "ollama-grok-4.7",
+    ):
+        assert rg._review_credit(local_name, "") is None, local_name
+    assert rg._review_credit("cursor", "ollama:grok-4.7") is None
+    assert rg._review_credit("cursor", "local:grok-4.7") is None
+    assert rg._review_credit("cursor", "local-grok-4.7") is None
     assert rg.signature_author_families(
         "Model: ollama:deepseek-r1\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
     ) == {"deepseek"}
     assert rg.signature_author_families(
         "Model: x-ai/grok-4\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
     ) == {"xai"}
+    assert rg.signature_author_families(
+        "Model: grok-4.7\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+    assert rg.signature_author_families(
+        "Model: ollama:grok-4.7\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+    assert rg.signature_author_families(
+        "Model: local-grok-4\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+    # No new branch prefixes promoted.
+    for branch in ("grok/fix-1", "xai/fix-1", "deepseek/fix-1", "cursor/fix-1"):
+        assert rg.branch_author_family(branch) is None
 
     key = "b" * 64
-    grok_rec = full_record(key, "CLEAN", 0, False, "grok-4")
+    grok_rec = full_record(key, "CLEAN", 0, False, "grok-4.7")
     ds_rec = full_record(key, "CLEAN", 0, False, "deepseek-v3.2")
     assert rg.record_family(grok_rec) == "xai"
     assert rg.record_family(ds_rec) == "deepseek"
@@ -9403,6 +9430,152 @@ def test_xai_and_deepseek_families_supply_independent_credit_and_exclude_local_m
                                   {"google"}) == ("success", "clean")
     assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
                                   {"xai"})[0] == "action_required"
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  set())[0] == "action_required"
+
+
+def test_xai_verified_model_stamps_conflicts_and_record_parser_fail_closed(repo, tmp_path, monkeypatch, capsys):
+    # Provider-reported concrete Grok model IDs credit xai regardless of host.
+    assert rg._review_credit("cursor", "grok-4.7") == "xai"
+    assert rg._review_credit("cursor", "x-ai/grok-4.7") == "xai"
+    assert rg._review_credit("t3", "grok-4.7") == "xai"
+    assert rg._review_credit("cursor:grok-4.7", "") == "xai"
+    assert rg._review_credit("cursor:grok-4.7", "grok-4.7") == "xai"
+    assert rg._review_credit("cursor:grok-4.7", "x-ai/grok-4.7") == "xai"
+    assert rg._review_credit("antigravity", "x-ai/grok-4.7") == "xai"
+    assert rg._review_credit("cursor:claude-opus-5", "") == "anthropic"
+    assert rg._review_credit("cursor", "claude-opus-5") == "anthropic"
+
+    # Conflicting, invalid, absent, or non-concrete stamps fail closed.
+    for reviewer, model in (
+        ("cursor:grok-4.7", "claude-opus-5"),
+        ("grok-build", "composer-2.5"),
+        ("grok-4.7", "composer-2.5"),
+        ("cursor:grok-4.7", "grok-3"),
+        ("cursor:grok-4.7", "grok-4.7-fast"),
+        ("grok-4.7/grok-3", ""),
+        ("cursor:grok-4.7", "null"),
+        ("cursor:grok-4.7", "default"),
+        ("cursor", ""),
+        ("cursor", "null"),
+        ("cursor", "default"),
+        ("cursor", "auto"),
+        ("cursor", "grok-build"),
+        ("cursor", "grok-cli/0.4.2"),
+        ("cursor", "grok-family"),
+        ("cursor", "xai-reviewer"),
+        ("cursor", "grok-4.7 extra"),
+        ("cursor", "-grok-4.7"),
+        ("t3", ""),
+        ("t3", "null"),
+        ("t3:grok-4.7", "null"),
+        ("claude", "grok-4.7"),
+        ("x-ai/other", "claude-opus-5"),
+        ("grok-build", "claude-opus-5"),
+        ("antigravity", "grok-build"),
+        ("antigravity", "xai-reviewer"),
+        ("antigravity", "-grok-4.7"),
+    ):
+        assert rg._review_credit(reviewer, model) is None, (reviewer, model)
+
+    # Record parser round-trip and fail-closed checks on malformed/conflicting markers.
+    key = "c" * 64
+    head = "a" * 40
+    base = "b" * 40
+    good_cursor = rg.parse_record(
+        f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+        f"reviewer=cursor model=grok-4.7 head={head} base={base} scope=full -->"
+    )
+    assert good_cursor is not None and rg.record_family(good_cursor) == "xai"
+    good_manual = rg.parse_record(
+        f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+        f"reviewer=cursor:grok-4.7 head={head} base={base} scope=full -->"
+    )
+    assert good_manual is not None and rg.record_family(good_manual) == "xai"
+    good_exec = rg.parse_record(
+        f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+        f"reviewer=cursor model=grok-4.7 executedModel=grok-4.7 head={head} base={base} scope=full -->"
+    )
+    assert good_exec is not None and rg.record_family(good_exec) == "xai"
+
+    for bad_attrs in (
+        "reviewer=cursor:grok-4.7 model=claude-opus-5",
+        "reviewer=grok-build model=composer-2.5",
+        "reviewer=grok-build",
+        "reviewer=grok-cli/0.4.2",
+        "reviewer=grok-family",
+        "reviewer=xai-reviewer",
+        "reviewer=cursor:grok-4.7 model=",
+        "reviewer=cursor model=claude-opus-5 model=grok-4.7",
+        "reviewer=claude reviewer=grok-4.7",
+        "reviewer=cursor:grok-4.7 model=grok-4.7 executedModel=null",
+        "reviewer=cursor:grok-4.7 executedModel=null",
+        "reviewer=cursor:grok-4.7 executedModel=claude-opus-5",
+        "reviewer=cursor:grok-4.7 executedModel=grok-3",
+        "reviewer=cursor model=grok-4.7 executed_model=claude-opus-5",
+        "reviewer=cursor model=grok-4.7 executedModel=grok-build",
+        "reviewer=t3 model=null",
+        "reviewer=cursor",
+    ):
+        parsed = rg.parse_record(
+            f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0 "
+            f"{bad_attrs} head={head} base={base} scope=full -->"
+        )
+        assert parsed is not None, bad_attrs
+        assert rg.record_family(parsed) is None, bad_attrs
+
+    # Same model under two hosts still counts as one family.
+    same_family = [
+        _comment(full_record(key, "CLEAN", 0, False, "cursor:grok-4.7", head=head, base=base)),
+        _comment(full_record(key, "CLEAN", 0, False, "t3", model="x-ai/grok-4.7", head=head, base=base)),
+    ]
+    assert rg.passing_families(same_family, key) == {"xai"}
+    assert rg.second_family_check("success", "clean", _PATHS, rg.passing_families(same_family, key),
+                                  {"google"})[0] == "action_required"
+
+    # Disposed FINDINGS inherits original verified model, but cannot forge or override one.
+    valid_disposed = [
+        _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="grok-4.7", head=head, base=base)),
+        _comment(full_record(key, "FINDINGS", 1, True, "cursor", head=head, base=base), text="1. fixed in abc"),
+    ]
+    assert rg.passing_families(valid_disposed, key) == {"xai"}
+    forged_disposed = [
+        _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="", head=head, base=base)),
+        _comment(full_record(key, "FINDINGS", 1, True, "cursor", model="grok-4.7", head=head, base=base),
+                 text="1. fixed in abc"),
+    ]
+    assert rg.passing_families(forged_disposed, key) == set()
+    overridden_disposed = [
+        _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="claude-opus-5", head=head, base=base)),
+        _comment(full_record(key, "FINDINGS", 1, True, "cursor", model="grok-4.7", head=head, base=base),
+                 text="1. fixed in abc"),
+    ]
+    assert rg.passing_families(overridden_disposed, key) == set()
+
+    # Manual `record --independent --emit` preserves exact model IDs and rejects vague names.
+    monkeypatch.setattr(rg, "_resolve_offline", lambda a: key)
+    review_file = tmp_path / "manual-review.txt"
+    review_file.write_text(
+        "Examined the full diff, base house rules, and changed tests; verified all edge cases cleanly.\n\nVERDICT: CLEAN\n",
+        encoding="utf-8",
+    )
+    for name, expected in (
+        ("grok-4.7", "xai"),
+        ("cursor:grok-4.7", "xai"),
+        ("x-ai/grok-4.7", "xai"),
+        ("grok-build", None),
+        ("grok-cli/0.4.2", None),
+        ("grok-family", None),
+        ("xai-reviewer", None),
+    ):
+        rc = rg.cmd_record(SimpleNamespace(
+            independent=True, emit=True, file=str(review_file),
+            reviewer_name=name, base="master", scope="full",
+        ))
+        assert rc == 0, name
+        emitted = capsys.readouterr().out
+        roundtrip = rg.parse_record(emitted)
+        assert roundtrip is not None and rg.record_family(roundtrip) == expected, name
 
 
 def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path):

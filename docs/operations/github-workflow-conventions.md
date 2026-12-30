@@ -621,13 +621,20 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     need responses and lineage excludes authors, but they never fill a family
     slot, even via follow-up).
   - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
-    non-core hosted-lab families (e.g. `glm-5.3`, `grok-4`, `deepseek-v3.2`).
+    non-core hosted-lab families under verified executed model IDs (e.g.
+    `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`). `xai` counts
+    **only** from a concrete verified executed Grok model ID — never from a
+    bare host, family label, CLI/build tag (`grok-build`, `grok-cli/0.4.2`,
+    `grok-family`, `xai-reviewer`), requested/default choice, or branch prefix;
+    invalid, absent, or conflicting `reviewer`/`model` stamps (and unexecuted
+    markers such as `executedModel=null`) fail closed with no family credit.
     `review.sh` stays harness-agnostic and does not add hardcoded adapters for
     external maintainer CLIs or gateways: record reviews via
     `review.sh record --independent` with the full diff, a neutral prompt (no
-    defect/verdict hints), unedited output, and the provider-reported model
-    name. Local/Ollama-labeled runs remain supplemental. **Public content only
-    for third-party gateways — never a private repo's diff.**
+    defect/verdict hints), unedited output, and the exact attested executed
+    model ID (e.g. `grok-4.7` or `cursor:grok-4.7`). Local/Ollama-labeled runs
+    remain supplemental. **Public content only for third-party gateways — never
+    a private repo's diff.**
 - **Identifiable author & Dependabot exception:** PRs without an identifiable
   model author cannot pass on these paths. Sole exception: Dependabot
   (`dependabot_authors` in `review_gate.py`) — opened from a branch of this
