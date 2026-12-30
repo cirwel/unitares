@@ -533,9 +533,9 @@ UNITARES_REVIEWER=claude ./scripts/dev/ship.sh "fix: describe the change"
   gives an ordered fallback list filtered by availability, cooldown, retry
   budget, missing family, and author-family exclusion (1 attempt/tick).
   - **Family:** Base-model lab (`anthropic`, `openai`, `google`, `zhipu` for
-    GLM), never the host harness. Claude in `agy` = `anthropic`; Gemma =
-    `google`; GPT-OSS = `openai` (even local); unclassified (`hermes-4-70b`,
-    `unavailable`) = none.
+    GLM, `xai` for Grok, `deepseek`), never the host harness. Claude in `agy` =
+    `anthropic`; Gemma = `google`; GPT-OSS = `openai` (even local);
+    unclassified (`hermes-4-70b`, `unavailable`) = none.
   - **Author-set sources (combined):** (1) every PR body provenance signature
     (`Model:` directly followed by `UNITARES agent:`, outside fences/quotes);
     (2) branch prefix (adds, never replaces: only `codex/`, `claude/`,
@@ -620,10 +620,14 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     named GPT-OSS and local/Ollama reviews are supplemental (findings still
     need responses and lineage excludes authors, but they never fill a family
     slot, even via follow-up).
-  - **GLM (`zhipu`):** Counts as its own family (e.g. `glm-5.3`). Not run by
-    `review.sh`: record via `review.sh record --independent` with full diff,
-    neutral prompt (no defect/verdict hints), unedited output, and reported
-    model name. **Public content only — never a private repo's diff.**
+  - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
+    non-core hosted-lab families (e.g. `glm-5.3`, `grok-4`, `deepseek-v3.2`).
+    `review.sh` stays harness-agnostic and does not add hardcoded adapters for
+    external maintainer CLIs or gateways: record reviews via
+    `review.sh record --independent` with the full diff, a neutral prompt (no
+    defect/verdict hints), unedited output, and the provider-reported model
+    name. Local/Ollama-labeled runs remain supplemental. **Public content only
+    for third-party gateways — never a private repo's diff.**
 - **Identifiable author & Dependabot exception:** PRs without an identifiable
   model author cannot pass on these paths. Sole exception: Dependabot
   (`dependabot_authors` in `review_gate.py`) — opened from a branch of this
