@@ -532,10 +532,11 @@ UNITARES_REVIEWER=claude ./scripts/dev/ship.sh "fix: describe the change"
   (or all three: `--reviewer claude --reviewer codex --reviewer antigravity`)
   gives an ordered fallback list filtered by availability, cooldown, retry
   budget, missing family, and author-family exclusion (1 attempt/tick).
-  - **Family:** Base-model lab (`anthropic`, `openai`, `google`, `zhipu` for
-    GLM, `xai` for Grok, `deepseek`), never the host harness. Claude in `agy` =
-    `anthropic`; Gemma = `google`; GPT-OSS = `openai` (even local);
-    unclassified (`hermes-4-70b`, `unavailable`) = none.
+  - **Family.** Use the lab that produced the base model. Claude in `agy`
+    counts as `anthropic`, Gemma as `google`, GPT-OSS as `openai` (even local),
+    GLM as `zhipu`, Grok as `xai` and DeepSeek as `deepseek`. Muse and Llama
+    identify `meta` authors even on sensitive changes. Unclassified models
+    (`hermes-4-70b`, `unavailable`) identify no family.
   - **Author-set sources (combined):** (1) every PR body provenance signature
     (`Model:` directly followed by `UNITARES agent:`, outside fences/quotes);
     (2) branch prefix (adds, never replaces: only `codex/`, `claude/`,
@@ -617,17 +618,21 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     recorded — manual `record` named `agy`/`antigravity` earns no credit.
   - Manual review names must identify one family (`gemini-council`,
     `gpt-5-reviewer`, `claude-reviewer`); `council` gets no credit. Manually
-    named GPT-OSS and local/Ollama reviews are supplemental (findings still
-    need responses and lineage excludes authors, but they never fill a family
-    slot, even via follow-up).
-  - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
-    non-core hosted-lab families (e.g. `glm-5.3`, `grok-4`, `deepseek-v3.2`).
-    `review.sh` stays harness-agnostic and does not add hardcoded adapters for
-    external maintainer CLIs or gateways: record reviews via
-    `review.sh record --independent` with the full diff, a neutral prompt (no
-    defect/verdict hints), unedited output, and the provider-reported model
-    name. Local/Ollama-labeled runs remain supplemental. **Public content only
-    for third-party gateways — never a private repo's diff.**
+    named GPT-OSS and local reviews are supplemental by default. Findings
+    still need responses and author exclusions still apply.
+  - Only capability PRs with known paths entirely outside the sensitive list
+    and the gate itself can pair an independent hosted pass with a verified
+    [local Muse Glimmer 1.5 30B review](local-pr-review.md#review-with-muse-glimmer).
+    Meta credit requires a full pass on the current head and diff using the
+    digest pinned by the target branch. Manual records, follow-ups and
+    waivers cannot supply that credit.
+  - **Hosted GLM, Grok and DeepSeek** count as distinct families. Run these
+    reviews outside `review.sh`. Supply the full diff and a neutral prompt
+    without hints about defects or the desired verdict. Use
+    `review.sh record --independent` with the unedited output and the
+    provider-reported model name (e.g. `glm-5.3`, `grok-4`, `deepseek-v3.2`).
+    Local or Ollama runs of these models remain supplemental. **Send only
+    public content to third-party gateways. Never send a private repo's diff.**
 - **Identifiable author & Dependabot exception:** PRs without an identifiable
   model author cannot pass on these paths. Sole exception: Dependabot
   (`dependabot_authors` in `review_gate.py`) — opened from a branch of this
@@ -653,8 +658,8 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     for that diff (e.g., co-authored PR leaving one family). Max **2 waivers
     per PR** (`waiver.max_per_pr`).
   - **Never waivable** (even with `--allow-lines`): `review_gate.py`,
-    `review_policy.json`, `review_providers.json`, `review.sh`,
-    `review-gate.yml`.
+    `review_local.py`, `review_policy.json`, `review_providers.json`,
+    `review.sh`, `review-gate.yml`.
   - Gate bounds size, not semantics — inspect hunks first. Waiver comments show
     waived hunks, author families, passing family, allowance, and reason. Held
     `review` checks list passing, author, and remaining eligible families
@@ -751,8 +756,11 @@ during outages.
    ```
 
    One numbered line per finding (`1. fixed in <sha>` or `1. rebutted: <why>`).
-   CI checks diff key, count, and `#pullrequestreview-…` URL, **not**
-   `--reviewer` or other `--cites` — copy both verbatim from the open record.
+   Copy `--reviewer` and `--cites` verbatim from the open record. CI checks the
+   diff key and count, plus the `#pullrequestreview-…` URL for native reviews.
+   On every PR, closing a Muse finding requires the exact `muse-local@<digest>`
+   reviewer and the original review comment URL, even when the review
+   cannot earn [Meta credit](local-pr-review.md#review-with-muse-glimmer).
 
 Fresh same-model contexts count for ordinary code; sensitive diffs also need a
 distinct model family. Name the reviewer honestly in `--reviewer-name`.
