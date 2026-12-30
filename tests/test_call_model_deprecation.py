@@ -38,10 +38,9 @@ def test_describe_tool_carries_the_migration():
     assert block["superseded_by"] == "consult"
     assert "consult(brief=..., effort='standard')" in block["migration"]
     assert "consult(model=...)" in block["migration"]
-    # The migration names the controls that retire with the tool rather than
-    # pretending consult covers them, and states the deprecation window.
-    for knob in ("model", "temperature", "max_tokens"):
+    for knob in ("HF model selection", "temperature", "max_tokens"):
         assert knob in block["migration"]
+        assert knob in TOOL_DESCRIPTIONS["call_model"]
     assert "no earlier than 2026-12-02" in block["migration"]
 
 
