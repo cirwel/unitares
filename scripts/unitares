@@ -18,6 +18,27 @@
 set -u
 set -o pipefail
 
+_repo_root() {
+    local self
+    self=$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}") || return 1
+    dirname "$(dirname "$self")"
+}
+
+# Dispatch before reading the local session or .env. Use the launcher's copy
+# of the remote CLI, but keep the caller's working directory and private stdin.
+case "${1:-}" in
+    connect|doctor)
+        root=$(_repo_root) || exit 1
+        python=python3
+        if [[ "$root" == */libexec/app && -x "$root/../venv/bin/python" ]]; then
+            python="$root/../venv/bin/python"
+        elif [[ -x "$root/.venv/bin/python" ]]; then
+            python="$root/.venv/bin/python"
+        fi
+        exec "$python" -I "$root/unitares/remote.py" "$@"
+        ;;
+esac
+
 # --- config ------------------------------------------------------------------
 
 # Whether the operator named a URL. Without one, the default is resolved again
@@ -998,12 +1019,6 @@ cmd_reset() {
 # install of UNITARES: the stack the README's one-line install starts. They
 # refuse on anything else, so a source or launchd install is never rebuilt,
 # checked out, or migrated by accident.
-
-_repo_root() {
-    local self
-    self=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")
-    dirname "$(dirname "$self")"
-}
 
 _compose() {
     docker compose --project-directory "$(_repo_root)" "$@"
@@ -2920,6 +2935,11 @@ cmd_tui() {
 cmd_help() {
     cat <<'EOF'
 UNITARES CLI — REST wrapper for the governance MCP server
+
+Remote setup and diagnostics:
+  connect --remote HOST [--apply]   Preview or prepare a fresh cloud deployment
+  doctor --remote HTTPS_MCP_URL [--with-token] [--json]
+                                    Verify OAuth discovery and optional MCP initialization
 
 Install (Docker Compose install in this checkout):
   update [--check] [--to REF] [--yes]

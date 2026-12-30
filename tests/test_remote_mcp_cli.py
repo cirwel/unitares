@@ -279,6 +279,54 @@ def checkout(tmp_path, monkeypatch):
     return tmp_path / ".env"
 
 
+def test_shell_launcher_remote_commands(checkout, monkeypatch):
+    # A symlinked install must run its own code while preparing the caller's checkout.
+    launcher = checkout.parent / "installed unitares"
+    launcher.symlink_to(ROOT / "scripts/unitares")
+    (checkout.parent / "httpx.py").write_text("raise RuntimeError('shadowed httpx')")
+    monkeypatch.setenv("PYTHONPATH", str(checkout.parent))
+    # Remote dispatch must happen even before expanding HOME for the session cache.
+    monkeypatch.delenv("HOME", raising=False)
+
+    def run(*argv):
+        result = subprocess.run(
+            [launcher, *argv], text=True, capture_output=True, input=TOKEN + "\n", timeout=10,
+        )
+        assert TOKEN not in result.stdout + result.stderr
+        return result
+
+    preview = run("connect", "--remote=" + HOST)
+    assert preview.returncode == 0 and URL in preview.stdout
+    assert not checkout.exists()
+    assert run("connect", "--remote", HOST, "--apply").returncode == 0
+    assert dotenv_values(checkout)["CLOUDFLARE_TUNNEL_TOKEN"] == TOKEN
+    failure = run("doctor", "--remote", "http://invalid", "--json")
+    assert failure.returncode == 1 and json.loads(failure.stdout)["status"] == "failed"
+    assert run("doctor", "--with-token").returncode == 2
+    assert "--remote" in run("doctor", "--help").stdout
+
+
+@pytest.mark.parametrize("brew", [False, True])
+def test_shell_launcher_uses_packaged_python_and_can_prepare_without_httpx(tmp_path, brew):
+    root = tmp_path / ("libexec/app" if brew else "checkout")
+    interpreter = (root.parent / "venv" if brew else root / ".venv") / "bin/python"
+    interpreter.parent.mkdir(parents=True)
+    # Disable site-packages to reproduce a fresh host with only the standard library.
+    interpreter.write_text('#!/bin/sh\nexec python3 -S "$@"\n')
+    interpreter.chmod(0o755)
+    for name in ("scripts/unitares", "unitares/remote.py"):
+        (root / name).parent.mkdir(parents=True)
+        shutil.copy(ROOT / name, root / name)
+    launcher = root / "scripts/unitares"
+    preview = subprocess.run([launcher, "connect", "--remote", HOST], text=True, capture_output=True)
+    assert preview.returncode == 0 and URL in preview.stdout
+    result = subprocess.run(
+        [launcher, "doctor", "--remote", URL, "--json"], text=True, capture_output=True, timeout=5,
+    )
+    assert result.returncode == 1 and "require httpx" in json.loads(result.stdout)["detail"]
+    assert not result.stderr
+
+
 def test_setup_is_preview_by_default_and_does_not_take_over_an_existing_install(checkout, monkeypatch):
     assert _run(monkeypatch, "connect", "--remote", HOST) == 0
     assert not checkout.exists()
