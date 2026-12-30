@@ -848,14 +848,18 @@ def parse_record(body: str) -> Record | None:
         conflict_attrs & {"model", "reviewer", "executedModel", "executed_model"}
         or ("model" in attrs and not attrs["model"])
     )
+    exec_vals: list[str] = []
     for exec_key in ("executedModel", "executed_model"):
         if exec_key in attrs:
             exec_val = attrs[exec_key]
+            exec_vals.append(exec_val)
             if (not _valid_reported_model(exec_val)
-                    or (attrs.get("model") and exec_val.casefold() != attrs["model"].casefold())
+                    or (attrs.get("model") and not _models_equivalent(attrs["model"], exec_val))
                     or (not attrs.get("model")
                         and _review_credit(attrs.get("reviewer", "unknown"), exec_val) is None)):
                 unverified_model = True
+    if len(exec_vals) > 1 and any(not _models_equivalent(exec_vals[0], v) for v in exec_vals[1:]):
+        unverified_model = True
     try:
         return Record(
             key=attrs["key"],
@@ -1155,6 +1159,22 @@ def latest_matching(comments: list[dict], key: str,
                 # moves the head (keeping this diff key) drops it. The
                 # disposition names it, so it stays disposed and consumes
                 # nothing else.
+            elif rec.review_id:
+                # An explicitly linked disposition answers ONLY the open finding
+                # with that review_id, reviewer, and finding count; never fall
+                # back to a different finding on a contradictory review_id.
+                match = [
+                    i for i, o in enumerate(open_findings)
+                    if (o.review_id == rec.review_id and o.reviewer == rec.reviewer
+                        and o.findings == rec.findings)
+                ]
+                if match:
+                    original = open_findings.pop(match[-1])
+                    if original.scope == "full-required":
+                        rec.scope = original.scope
+                else:
+                    rec.disposed = False
+                    open_findings.append(rec)
             elif open_findings and open_findings[-1].findings == rec.findings:
                 original = open_findings.pop()
                 if rec.scope == "legacy" and original.scope == "fix":
@@ -2295,6 +2315,7 @@ _PLACEHOLDER_MODELS = frozenset({
     "auto", "default", "none", "null", "unavailable", "unknown", "unset",
 })
 _X_AI_SEGMENT_RE = re.compile(r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])")
+_XAI_EXPLICIT_NAMESPACES = frozenset({"x-ai", "xai"})
 
 
 def _valid_reported_model(value: object) -> str:
@@ -2305,6 +2326,62 @@ def _valid_reported_model(value: object) -> str:
     if not cleaned or cleaned.startswith("-") or cleaned.lower() in _PLACEHOLDER_MODELS:
         return ""
     return marker_model(cleaned)
+
+
+def _canonical_explicit_grok_stamp(value: str) -> str | None:
+    """Normalize bare or explicitly xAI-namespaced Grok model stamps.
+
+    Accepts ONLY ``<grok-id>``, ``x-ai/<grok-id>``, or ``xai/<grok-id>`` where
+    ``<grok-id>`` is a concrete Grok model ID (retaining local/Ollama exclusion
+    and refusing arbitrary host prefixes or overly broad aliases).
+    """
+    raw = _valid_reported_model(value)
+    if not raw or ":" in raw:
+        return None
+    tokens = set(re.split(r"[^a-z]+", raw.lower()))
+    if tokens & {"ollama", "local", "gemma"}:
+        return None
+    if "/" in raw:
+        ns, _, rest = raw.partition("/")
+        if "/" in rest or ns.lower() not in _XAI_EXPLICIT_NAMESPACES:
+            return None
+        leaf = rest
+    else:
+        leaf = raw
+    concrete = _concrete_grok_model(leaf)
+    return concrete if concrete == leaf.lower() else None
+
+
+def _models_equivalent(first: str, second: str) -> bool:
+    """Whether two model stamps name the exact same model.
+
+    Matches case-insensitively, plus equivalent bare and explicitly
+    xAI-namespaced concrete Grok IDs (``grok-4.7`` <-> ``x-ai/grok-4.7`` <->
+    ``xai/grok-4.7``). Local/Ollama stamps, arbitrary host prefixes, malformed
+    values, and version mismatches fail closed.
+    """
+    a, b = _valid_reported_model(first), _valid_reported_model(second)
+    if not a or not b:
+        return False
+    if a.casefold() == b.casefold():
+        return True
+    ca = _canonical_explicit_grok_stamp(a)
+    cb = _canonical_explicit_grok_stamp(b)
+    return bool(ca and cb and ca == cb)
+
+
+def _author_model_family(model: str) -> str | None:
+    """Conservative author-exclusion classifier for PR signatures and commit markers.
+
+    Separate from independent review credit (`_review_credit` / `reviewer_family`):
+    whole-token matching against ``_FAMILY_TOKENS`` preserves exclusion of
+    historical or non-concrete xAI/Grok labels (e.g. ``grok-family``,
+    ``grok-build``, ``xai-reviewer``) and local/Ollama models without relaxing
+    review-credit eligibility or promoting new branch prefixes.
+    """
+    tokens = set(re.split(r"[^a-z]+", (model or "").lower()))
+    found = [family for family, names in _FAMILY_TOKENS.items() if tokens & names]
+    return found[0] if len(found) == 1 else None
 
 
 def _mentioned_families(value: str) -> set[str]:
@@ -2348,7 +2425,7 @@ def _concrete_grok_model(value: str, *, allow_local_hyphen_prefix: bool = False)
                 break
     if not _GROK_MODEL_ID_RE.fullmatch(leaf):
         return None
-    if any(part in _GROK_NON_MODEL_TOKENS for part in leaf.split("-")[1:]):
+    if any(part in _GROK_NON_MODEL_TOKENS for part in re.split(r"[-.]", leaf)[1:]):
         return None
     all_tokens = set(re.split(r"[^a-z]+", raw.lower()))
     if any(all_tokens & names for fam, names in _FAMILY_TOKENS.items() if fam != "xai"):
@@ -2366,7 +2443,10 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
     if credit and is_local:
         return None
     # Multi-family hosted gateway (`agy` / `antigravity`) must stamp a
-    # well-formed model so the family is always derived from what actually ran.
+    # well-formed model. Note: the current `agy` CLI runner stamps its
+    # configured pin rather than provider-reported execution; preserve existing
+    # supported families (`google`/default, `anthropic`, hosted `gpt-oss` ->
+    # `openai`) while never granting new `xai` credit from an unattested pin.
     agy = bool(tokens & {"antigravity", "agy"})
     if agy and (not marker_model(raw_mod) or raw_mod.startswith("-")):
         return None
@@ -2376,7 +2456,10 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
         if "gptoss" in manual or {"gpt", "oss"} <= manual:
             return None
     if agy:
-        return model_family(raw_mod)
+        mod_fam = model_family(raw_mod)
+        if credit and mod_fam == "xai":
+            return None
+        return mod_fam
     if raw_mod:
         if not _valid_reported_model(raw_mod):
             return None
@@ -2475,6 +2558,72 @@ def followup_passes(rec: Record, body: str, originals: list[Record | None]) -> b
                 for r in originals))
 
 
+def _disposition_provenance_matches(rec: Record, orig: Record) -> bool:
+    """Whether ``orig`` satisfies every non-empty provenance field carried by ``rec``."""
+    if rec.scope != "legacy" and orig.scope != rec.scope:
+        return False
+    for field in ("head", "base", "from_head", "from_key"):
+        val = getattr(rec, field)
+        if val and getattr(orig, field) != val:
+            return False
+    return True
+
+
+def _match_disposed_original(
+    rec: Record,
+    preceding_originals: list[Record],
+    open_originals: list[Record],
+) -> Record | None:
+    """Bind a disposed FINDINGS record to its actual preceding original on this diff.
+
+    - Never matches an original posted after ``rec`` (no retroactive matching).
+    - When ``rec.review_id`` is present, matches ONLY a preceding original with
+      that exact ``review_id`` and compatible provenance; never falls back to a
+      different original on a contradictory or unknown ``review_id``.
+    - When ``rec.review_id`` is absent, respects non-empty provenance fields
+      and any supplied ``rec.model`` (requiring exact ``orig.model == rec.model``
+      without silently falling back to another model), preferring still-open
+      preceding originals in reverse chronological order for legacy / offline
+      ``dispose --emit`` records.
+    """
+    same_shape = [
+        orig for orig in preceding_originals
+        if orig.reviewer == rec.reviewer and orig.findings == rec.findings
+    ]
+    if rec.review_id:
+        id_matches = [
+            orig for orig in same_shape
+            if orig.review_id == rec.review_id and _disposition_provenance_matches(rec, orig)
+        ]
+        if not id_matches:
+            return None
+        open_set = {id(o) for o in open_originals}
+        for orig in reversed(id_matches):
+            if id(orig) in open_set:
+                return orig
+        return id_matches[-1]
+
+    compat_open = [
+        orig for orig in open_originals
+        if orig.reviewer == rec.reviewer and orig.findings == rec.findings
+        and _disposition_provenance_matches(rec, orig)
+    ]
+    if rec.model:
+        for orig in reversed(compat_open):
+            if orig.model == rec.model:
+                return orig
+        compat_all = [orig for orig in same_shape if _disposition_provenance_matches(rec, orig)]
+        for orig in reversed(compat_all):
+            if orig.model == rec.model:
+                return orig
+        return None
+
+    if compat_open:
+        return compat_open[-1]
+    compat_all = [orig for orig in same_shape if _disposition_provenance_matches(rec, orig)]
+    return compat_all[-1] if compat_all else None
+
+
 def passing_families(comments: list[dict], key: str, native: list[Record] = ()) -> set[str]:
     """Full-review families, with independent coverage of any follow-up delta.
 
@@ -2485,41 +2634,55 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
     trusted = [(c, comment_record(c)) for c in comments
                if trusted_review_comment(c)]
     # A disposition's reviewer field is not verified (dispose --emit takes it
-    # as given), so a disposed FINDINGS credits a family only when the review
-    # it answers, the same reviewer's open FINDINGS on this diff, is on record.
-    # (reviewer, findings) -> the original review's model (for agy records).
-    originals = {(r.reviewer, r.findings): r for _, r in trusted
-                 if r and (r.full() or r.scope == "fix")
-                 and r.key == key and r.verdict == "FINDINGS" and not r.disposed}
+    # as given), so a disposed FINDINGS credits a family only when bound to an
+    # actual preceding open FINDINGS record on this diff.
+    preceding_originals: list[Record] = []
+    open_originals: list[Record] = []
     # A native Codex review is a GitHub review, not a comment: its disposition
     # cites the review by URL (as latest_matching matches it), with its count.
     native_findings = {r.url: r.findings for r in native
                        if r.key == key and r.verdict == "FINDINGS" and r.url}
     for c, rec in trusted:
-        if rec and rec.disposed and rec.scope == "legacy":
-            original = originals.get((rec.reviewer, rec.findings))
-            if original:
-                for name in ("scope", "head", "base", "from_head", "from_key", "review_id", "original_key"):
-                    setattr(rec, name, getattr(original, name))
         body = c.get("body", "")
-        if rec is not None:
-            if rec.scope == "fix" or rec.reviewer.startswith("fix-verify:"):
-                if (rec.key == key and followup_passes(rec, body, [r for _, r in trusted])
-                        and followup_objects_valid(rec)):
+        if rec is None:
+            continue
+        if (rec.key == key and rec.verdict == "FINDINGS" and not rec.disposed
+                and (rec.full() or rec.scope == "fix")):
+            preceding_originals.append(rec)
+            open_originals.append(rec)
+            continue
+        matched_original: Record | None = None
+        if rec.key == key and rec.verdict == "FINDINGS" and rec.disposed:
+            matched_original = _match_disposed_original(
+                rec, preceding_originals, open_originals
+            )
+            if rec.scope == "legacy" and matched_original is not None:
+                for name in ("scope", "head", "base", "from_head", "from_key", "review_id", "original_key"):
+                    setattr(rec, name, getattr(matched_original, name))
+        if rec.scope == "fix" or rec.reviewer.startswith("fix-verify:"):
+            if rec.key == key and followup_objects_valid(rec):
+                if rec.verdict == "FINDINGS" and rec.disposed:
+                    if (matched_original is not None
+                            and followup_passes(rec, body, [matched_original])):
+                        model_ok = (not rec.model or rec.model == matched_original.model)
+                        if model_ok and not rec.unverified_model and not matched_original.unverified_model:
+                            open_originals[:] = [o for o in open_originals if o is not matched_original]
+                            families.update(record_family(source)
+                                            for source in followup_sources(rec, comments, native))
+                elif followup_passes(rec, body, preceding_originals):
                     families.update(record_family(source)
                                     for source in followup_sources(rec, comments, native))
-                continue
-            rec.text = body
-        native_source = next((r for r in native if rec and r.key == key and r.scope == "full" and r.head
+            continue
+        rec.text = body
+        native_source = next((r for r in native if r.key == key and r.scope == "full" and r.head
                               and r.reviewer == "codex-native" and rec.reviewer == "codex-native"
                               and ((rec.disposed and r.url == _cited_native_review(rec) and r.findings == rec.findings)
                                    or (rec.verdict == "CLEAN" and rec.scope == "full" and rec.head == r.head
                                        and r.verdict == "CLEAN"))), None)
-        if rec is None or rec.key != key or not (rec.full() or native_source):
+        if rec.key != key or not (rec.full() or native_source):
             continue
-        answers_a_review = (rec.reviewer, rec.findings) in originals
+        answers_a_review = matched_original is not None
         if not answers_a_review and rec.reviewer == "codex-native":
-            rec.text = body
             cited = _cited_native_review(rec)
             # _cited_native_review already requires the cited count to match
             # the disposition's. A cited review no longer in view (a base-only
@@ -2530,17 +2693,17 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
                 rec.verdict == "FINDINGS" and rec.disposed
                 and dispositions_complete(body, rec.findings)
                 and answers_a_review):
-            if rec.disposed:
-                original = originals.get((rec.reviewer, rec.findings))
-                if original is not None:
-                    if not rec.model:
-                        # A disposition written without the model (older, or --emit)
-                        # counts by the model of the review it answers.
-                        rec.model = original.model
-                        rec.unverified_model = rec.unverified_model or original.unverified_model
-                    elif rec.model != original.model or original.unverified_model:
-                        # Never let a disposition invent or change the original review's model.
-                        rec.unverified_model = True
+            if rec.disposed and matched_original is not None:
+                if not rec.model:
+                    # A disposition written without the model (older, or --emit)
+                    # counts by the model of the review it answers.
+                    rec.model = matched_original.model
+                    rec.unverified_model = rec.unverified_model or matched_original.unverified_model
+                elif rec.model != matched_original.model or matched_original.unverified_model:
+                    # Never let a disposition invent or change the original review's model.
+                    rec.unverified_model = True
+                if not rec.unverified_model:
+                    open_originals[:] = [o for o in open_originals if o is not matched_original]
             families.add(record_family(rec))
     for rec in native:
         if rec.key == key and rec.scope == "full" and rec.head and (rec.verdict == "CLEAN" or (rec.verdict == "FINDINGS" and rec.disposed)):
@@ -6186,7 +6349,7 @@ def signature_author_families(body: str) -> set[str]:
             continue
         match = _SIGNATURE_MODEL.match(line)
         if match and i + 1 < len(lines) and _SIGNATURE_AGENT.match(lines[i + 1]):
-            family = reviewer_family(match.group(1))
+            family = _author_model_family(match.group(1))
             if family:
                 families.add(family)
     return families
@@ -6254,7 +6417,7 @@ def commit_author_families(base: str, head: str, *, repo: str, body: str) -> set
         if coauthors.startswith("%(trailers:"):
             raise SystemExit("review_gate: Git commit trailer formatting is unavailable")
         if match := _COMMIT_SUBJECT_MODEL.search(subject):
-            if family := reviewer_family(match[1]):
+            if family := _author_model_family(match[1]):
                 families.add(family)
         addresses = [author_email]
         for trailer in coauthors.split("\x1e"):

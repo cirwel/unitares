@@ -621,15 +621,25 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     need responses and lineage excludes authors, but they never fill a family
     slot, even via follow-up).
   - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
-    non-core hosted-lab families under verified executed model IDs (e.g.
-    `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`). `xai` counts
-    **only** from a concrete verified executed Grok model ID — never from a
-    bare host, family label, CLI/build tag (`grok-build`, `grok-cli/0.4.2`,
-    `grok-family`, `xai-reviewer`), requested/default choice, or branch prefix;
-    invalid, absent, or conflicting `reviewer`/`model` stamps (and unexecuted
-    markers such as `executedModel=null`) fail closed with no family credit.
-    `review.sh` stays harness-agnostic and does not add hardcoded adapters for
-    external maintainer CLIs or gateways: record reviews via
+    non-core hosted-lab families when recorded with a concrete eligible model
+    ID (e.g. `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`).
+    Eligibility validation is separate from execution attestation: the review
+    gate validates marker shape, concrete Grok model-ID eligibility, and stamp
+    consistency — it does not prove which model ran at runtime (for example,
+    the current `agy` CLI runner stamps a configured pin rather than
+    provider-reported execution, so `agy` pins do not earn new `xai` credit,
+    while existing supported `agy` Google/default, Anthropic, and hosted
+    GPT-OSS cases remain intact). For `xai`, bare hosts, family labels,
+    CLI/build tags (`grok-build`, `grok-cli/0.4.2`, `grok-family`,
+    `xai-reviewer`), dotted or hyphenated placeholder/default/unverified
+    suffixes, requested/default choices, and branch prefixes never earn credit;
+    invalid, absent, or conflicting `reviewer`/`model`/`executedModel` stamps
+    fail closed (bare `grok-4.7` and explicit `x-ai/grok-4.7` / `xai/grok-4.7`
+    are normalized as equivalent). Author exclusion stays conservative across
+    signatures and commit markers so historical or non-concrete `grok`/`xai`
+    labels still exclude `xai` authorship without becoming eligible reviews.
+    `review.sh` stays harness-agnostic and adds no hardcoded adapters for
+    external CLIs or gateways: record reviews via
     `review.sh record --independent` with the full diff, a neutral prompt (no
     defect/verdict hints), unedited output, and the exact attested executed
     model ID (e.g. `grok-4.7` or `cursor:grok-4.7`). Local/Ollama-labeled runs
