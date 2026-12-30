@@ -755,8 +755,8 @@ budget and missing model family, and attempts only one provider per tick. It
 also skips providers from the families that wrote the PR, judging agy by the
 model it is configured to run, so a PR is read by another family than the one
 that wrote it (operator direction 2026-10-23, restated by family 2026-10-30).
-A family is the lab behind the base model (`anthropic`, `openai`, `google`),
-never the host that ran it. The gate identifies the opening authors from the PR body's
+A family is the lab behind the base model (`anthropic`, `openai`, `google`,
+`zhipu`, `deepseek`), never the host that ran it. The gate identifies the opening authors from the PR body's
 provenance signatures and from the branch prefix, together. A signature is a
 `Model:` line directly followed by its
 `UNITARES agent:` line, outside code fences and quotes. Every signature
@@ -861,12 +861,42 @@ reviews and reviews labeled local or Ollama are supplemental. Their
 findings still need a response. Supplemental reviews cannot fill a missing
 family slot, including through a follow-up. Model lineage still excludes authors.
 
-GLM counts as its own family, `zhipu` (operator decision, 2026-12-23), under a
-name such as `glm-5.3`. `review.sh` does not run it: record its review with
-`review.sh record --independent`. Give it the complete diff and a neutral prompt,
-with no hint of known defects or the verdict wanted, and record its text
-unedited. Name the model the provider reports having run. Send GLM only content
+GLM (`zhipu`, operator decision 2026-12-23) and DeepSeek (`deepseek`,
+operator direction 2026-12-24) count as classified non-core hosted-lab
+families alongside `anthropic`, `openai`, and `google` (under model/reviewer
+names such as `glm-5.3` or `opencode/deepseek-v4.1-flash-free`). Local and
+Ollama-labeled reviews remain supplemental (`None` review credit) even when
+they carry a recognized model token. You can record an independent review
+manually with `review.sh record --independent` (giving the reviewer the
+complete diff and a neutral prompt, recording its text unedited, and naming
+the model the provider reported), or run the opt-in `--reviewer opencode`
+lane on public repositories. Send third-party hosted gateways only content
 that is already public, never a private repository's diff.
+
+**Opt-in OpenCode (`--reviewer opencode`, public repos only).** When the
+`opencode` CLI is installed, `review.sh --reviewer opencode [--opencode-model
+PROVIDER/MODEL] [--opencode-max-steps N]` (or `REVIEW_OPENCODE_MODEL`, default
+`opencode/deepseek-v4.1-flash-free`, default step cap `35`) runs a strict
+read-only review via `opencode --standalone run --archived --format json
+--agent review -m <model>` inside a temporary sandbox with an isolated
+`XDG_CONFIG_HOME` (`mcp.servers: {}`, `instructions: []`, deny-by-default
+permissions widened only to `read`/`grep`/`glob`/`list` inside `workspace/`,
+`external_directory: deny`, and the allowlisted reviewer environment with
+`GH_*`/`GITHUB_*` and API keys stripped). Before launching or exporting files,
+the gate verifies via `gh api repos/{repo}` that the repository is explicitly
+public (`private: false`, `visibility: "public"`); private, internal, or
+unreadable repositories fail closed as `UNREVIEWED`. `opencode` is in
+`OPT_IN_PROVIDERS`: it is excluded from default `reviewer_candidates` and
+refused by unattended `sweep`, and local/Ollama models (`ollama/*`,
+`local/*`) are rejected upfront and fail closed if reported at runtime. The
+committed HEAD is unpacked into `workspace/checkout/` via `git archive` with
+symlinks, secret/continuity paths, and OpenCode config files excluded and
+instruction-bearing filenames defused with `.review-copy`. After completion,
+the gate queries `opencode --standalone session export <sessionID>` to verify
+the authoritative model across all assistant turns (never substituting the
+requested model: missing or mixed models remain supplemental with no family
+credit) and deletes the archived session from the local database. Rate-limit
+and invalid-model cooldowns and per-diff retry counts are tracked per model.
 
 A pull request with no identifiable model author cannot pass on these paths,
 so that removing a signature never turns a self-review into an independent
