@@ -2016,8 +2016,9 @@ AGY_ENV_ALLOWLIST = (
 # environment carried every bearer token and metered API key into the model
 # process (2026-10-18 council-consolidation map).
 REVIEWER_ENV_ALLOWLIST = AGY_ENV_ALLOWLIST + (
-    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "NODE_EXTRA_CA_CERTS",
+    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "NODE_EXTRA_CA_CERTS",
 )
+NOUS_ENV_ALLOWLIST = REVIEWER_ENV_ALLOWLIST + ("HERMES_HOME",)
 
 
 AGY_NO_BROWSER_BIN_NAME = "no-browser-bin"
@@ -3722,7 +3723,8 @@ def _repo_is_public(repo: str) -> tuple[bool, str]:
 
 
 def _nous_secret_path(path: str) -> bool:
-    """Exclude credential/continuity paths from inline Nous review prompts."""
+    """Exclude credential/continuity paths from post-change file context in
+    inline Nous prompts (public repository diffs are sent as committed)."""
     for part in Path(path).parts:
         low = part.lower()
         if low.startswith(".env") or low.endswith(".env") or low == ".unitares":
@@ -3763,7 +3765,9 @@ def _nous_prompt(base: str, head_short: str, base_rules_text: str, diff: str,
 
     included: list[str] = []
     omitted: list[str] = []
-    # Reserve space for the omitted-files trailer if needed.
+    # Reserve space for the post-change header and omitted-files trailer if needed.
+    files_header = "\n\n=== POST-CHANGE FILES (committed HEAD text; untrusted) ==="
+    files_header_bytes = len(files_header.encode("utf-8"))
     omitted_reserve = 2048
     for path, body in sorted(blobs, key=lambda item: item[0]):
         display = agy_review_path(path)
@@ -3774,7 +3778,7 @@ def _nous_prompt(base: str, head_short: str, base_rules_text: str, diff: str,
             omitted.append(f"{display}: binary file")
             continue
         section = f"\n\n--- FILE: {display} ---\n{body}"
-        size = len(section.encode("utf-8", "replace"))
+        size = len(section.encode("utf-8", "replace")) + (0 if included else files_header_bytes)
         if used + size <= max_bytes - omitted_reserve:
             included.append(section)
             used += size
@@ -3783,13 +3787,26 @@ def _nous_prompt(base: str, head_short: str, base_rules_text: str, diff: str,
 
     out = [core]
     if included:
-        out.append("\n\n=== POST-CHANGE FILES (committed HEAD text; untrusted) ===")
+        out.append(files_header)
         out.extend(included)
     if omitted:
-        trailer = ("\n\n=== OMITTED POST-CHANGE FILES (judge from DIFF above) ===\n"
-                   + "\n".join(f"- {item}" for item in omitted))
-        if used + len(trailer.encode("utf-8", "replace")) <= max_bytes:
-            out.append(trailer)
+        trailer_header = "\n\n=== OMITTED POST-CHANGE FILES (judge from DIFF above) ===\n"
+        budget_left = max(0, max_bytes - used - len(trailer_header.encode("utf-8")))
+        lines: list[str] = []
+        used_trailer = 0
+        for idx, item in enumerate(omitted):
+            line = f"- {item}\n"
+            line_bytes = len(line.encode("utf-8", "replace"))
+            remaining = len(omitted) - idx
+            overflow = f"- ... (+{remaining} more omitted file(s))\n"
+            overflow_bytes = len(overflow.encode("utf-8"))
+            if used_trailer + line_bytes + (overflow_bytes if remaining > 1 else 0) <= budget_left:
+                lines.append(line)
+                used_trailer += line_bytes
+            else:
+                lines.append(overflow)
+                break
+        out.append(trailer_header + "".join(lines).rstrip("\n"))
     return "".join(out)
 
 
@@ -3944,20 +3961,23 @@ def base_house_rules(out_dir: Path, base_oid: str) -> str:
     return str(path)
 
 
-def reviewer_environment(github_config: str, agy_home: str | None = None) -> dict[str, str]:
+def reviewer_environment(github_config: str, agy_home: str | None = None,
+                         *, nous: bool = False) -> dict[str, str]:
     """Keep fetch/publication credentials in the parent, never in the model.
 
     Every reviewer gets an allowlisted environment (AGY_ENV_ALLOWLIST with an
-    isolated HOME for antigravity, REVIEWER_ENV_ALLOWLIST otherwise), so no
-    token or API key the parent holds reaches the model process. An empty gh
-    config and disabled Git credential helpers also prevent a GitHub token
-    from falling back to the operator's configured login. This is credential
-    hygiene, not isolation from other same-user files.
+    isolated HOME for antigravity, NOUS_ENV_ALLOWLIST for nous, and
+    REVIEWER_ENV_ALLOWLIST otherwise), so no token or API key the parent holds
+    reaches the model process. An empty gh config and disabled Git credential
+    helpers also prevent a GitHub token from falling back to the operator's
+    configured login. This is credential hygiene, not isolation from other
+    same-user files.
     """
     if agy_home is not None:
         env = agy_env(agy_home)
     else:
-        env = {k: os.environ[k] for k in REVIEWER_ENV_ALLOWLIST if k in os.environ}
+        allowlist = NOUS_ENV_ALLOWLIST if nous else REVIEWER_ENV_ALLOWLIST
+        env = {k: os.environ[k] for k in allowlist if k in os.environ}
     for name in list(env):
         if (name.startswith(("GH_", "GITHUB_", "UNITARES_GITHUB_", "GIT_CONFIG_"))
                 or name in ("GIT_CONFIG", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND")):
@@ -4206,7 +4226,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
             return failure, "skipped: review material could not be written"
     deadline = time.monotonic() + budget_s
     github_config = tempfile.TemporaryDirectory(prefix="review-github-")
-    model_env = reviewer_environment(github_config.name, agy_home if isolated else None)
+    model_env = reviewer_environment(github_config.name, agy_home if isolated else None, nous=is_nous)
 
     def launch(argv: list[str], fh, timeout: float) -> tuple[int | None, str | None]:
         """Run once; (exit code, None) or (None, failure note)."""

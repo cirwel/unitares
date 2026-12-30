@@ -4471,8 +4471,9 @@ def test_claude_and_codex_reviewers_get_no_secret_from_the_parent(
 
 def test_reviewer_allowlist_extends_the_agy_list_with_cli_locations_only():
     extra = set(rg.REVIEWER_ENV_ALLOWLIST) - set(rg.AGY_ENV_ALLOWLIST)
-    assert extra == {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME", "NODE_EXTRA_CA_CERTS"}
-    assert not any(re.search(r"KEY|TOKEN|SECRET", name) for name in rg.REVIEWER_ENV_ALLOWLIST)
+    assert extra == {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "NODE_EXTRA_CA_CERTS"}
+    assert set(rg.NOUS_ENV_ALLOWLIST) - set(rg.REVIEWER_ENV_ALLOWLIST) == {"HERMES_HOME"}
+    assert not any(re.search(r"KEY|TOKEN|SECRET", name) for name in rg.NOUS_ENV_ALLOWLIST)
 
 
 def test_agy_isolated_home_links_only_the_keychain(monkeypatch, tmp_path):
@@ -9645,6 +9646,16 @@ def test_nous_prompt_defuses_config_excludes_secrets_and_refuses_truncated_diff(
     assert "binary file" in prompt
     assert "src/a.py" in prompt
     assert "src/b.py: omitted (inline prompt budget)" in prompt
+
+    # Oversized omitted-files list truncates with a summary line instead of silently dropping the trailer.
+    many_omitted = [(f"src/very_long_module_name_{i:03d}.py", "y" * 5000) for i in range(60)]
+    prompt_many = rg._nous_prompt(
+        "origin/master", "abc1234", "Base rule 1.", "diff --git a/x b/x\n+1\n",
+        many_omitted, max_bytes=4500,
+    )
+    assert prompt_many is not None
+    assert "OMITTED POST-CHANGE FILES" in prompt_many
+    assert "more omitted file(s)" in prompt_many
 
     # Oversized diff refuses rather than silently truncating.
     too_big = rg._nous_prompt(
