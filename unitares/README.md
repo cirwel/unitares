@@ -6,9 +6,9 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first (mac
 
 **Connect once per client.** UNITARES works without hooks in every client. For local MCP, use command `uvx` with the single argument `unitares`. The first client starts the server on demand. Later clients share it. For a running local server, you can instead enter `http://localhost:8767/mcp/`.
 
-Run the command below to start the server and see the dashboard address. If prompted, choose which clients to connect.
+Run the command below to start the server and see the dashboard address. If a setup prompt appears, pressing Enter or answering `y` sets up every client named in the question. To connect only some, answer `n` and run their commands below.
 
-**Already using the governance plugin in Claude Code or Codex?** Decline that prompt and skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
+**Already using the governance plugin in Claude Code or Codex?** Decline that prompt if it includes a client using the plugin. Skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
 
 ```bash
 uvx unitares

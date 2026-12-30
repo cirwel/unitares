@@ -1510,7 +1510,9 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
 _CONTESTED_PARAGRAPH_CLAIMS: list[tuple[re.Pattern, str]] = [
     (
         re.compile(r"Claude Code loads edit hooks with the plugin|Claude Code.s plugin includes hooks"
-                   r"|Antigravity and Hermes need the layer and a direct entry together", re.I),
+                   r"|Antigravity and Hermes need the layer and a direct entry together"
+                   r"|the optional plugin can block simultaneous edits"
+                   r"|connect the governance plugin(?:\]\([^)]+\))?,? to add automatic edit leases", re.I),
         "Direct MCP works without client hooks. Describe optional automation separately.",
     ),
     (
@@ -1559,7 +1561,6 @@ _CONTESTED_SKIP_FILES = {
 # skipped rather than failing, so this list can name optional surfaces.
 _CONTESTED_EXTRA_SURFACES: tuple[str, ...] = (
     "CITATION.cff",
-    "unitares/README.md",
     "pyproject.toml",
     "src/tool_modes.py",
     # Agent-facing tool descriptions, served verbatim by list_tools and

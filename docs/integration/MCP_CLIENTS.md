@@ -35,7 +35,9 @@ Nothing binds an identity or checks in for it.
 
 The [governance plugin](https://github.com/cirwel/unitares-governance-plugin#install)
 bundles skills and a local MCP connection for Claude Code and Codex. Start
-`uvx unitares` in a terminal first. Skip the setup prompt for that client.
+`uvx unitares` in a terminal first. If the setup prompt names a client using
+the plugin, answer `n`. That declines setup for the whole group. Then use the
+[manual commands](../../README.md#install) for the other clients you want.
 Older versions may also load hooks. Check the installed version before
 upgrading if you rely on automatic leases or session tracking.
 

@@ -13,8 +13,9 @@ No hooks are required. A client can also connect to a running local server
 at `http://localhost:8767/mcp/`.
 
 Using the [governance plugin](../integration/MCP_CLIENTS.md#plugins-and-skills)
-for Claude Code or Codex? Start `uvx unitares` in a terminal and skip registration
-for that client. The plugin connects to the running server.
+for Claude Code or Codex? Start `uvx unitares` in a terminal. If the setup
+prompt includes that client, answer `n` for the whole group and connect other
+clients individually. The plugin connects to the running server.
 
 The first agent starts the server and later ones share it. If UNITARES already runs on
 this machine on port 8767, however it was installed, agents join that one. If it
@@ -133,8 +134,9 @@ or Antigravity, see [Ask another model](../guides/CONSULT.md).
 
 ## Next
 
-[Connect the governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle),
-to add automatic edit leases for supported tools.
+[Connect a client over MCP](../integration/MCP_CLIENTS.md#ways-to-reach-the-server).
+For automatic leases on supported edits, enable
+[optional edit hooks](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle).
 
 ---
 

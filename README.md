@@ -47,9 +47,9 @@ A new session can look up what earlier ones found, what is still open, and how t
 
 **Connect once per client, without hooks.** Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on macOS, Linux or Windows inside WSL. For local MCP, use command `uvx` with the single argument `unitares`. The first client starts the server on demand. Later clients share it. For a running local server, you can instead enter `http://localhost:8767/mcp/`.
 
-Run the command below to start the server and see the dashboard address. If prompted, choose which clients to connect.
+Run the command below to start the server and see the dashboard address. If a setup prompt appears, pressing Enter or answering `y` sets up every client named in the question. To connect only some, answer `n` and run their commands below.
 
-**Already using the governance plugin in Claude Code or Codex?** Decline that prompt and skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
+**Already using the governance plugin in Claude Code or Codex?** Decline that prompt if it includes a client using the plugin. Skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
 
 ```bash
 uvx unitares
@@ -123,7 +123,7 @@ An agent can say its work succeeded and be wrong. UNITARES keeps what an agent c
 
 - **You own it.** UNITARES runs on your own machine or server, and you keep the record.
 - **It complements your tools.** It works alongside Git, issue trackers, handoff notes, evals, and guardrails.
-- **Advisory by default.** UNITARES records and recommends. The optional plugin can block simultaneous edits with short leases. Your agents keep their own models, tools, and loops.
+- **Advisory by default.** UNITARES records and recommends. Your agents keep their own models, tools, and loops.
 - **Early project.** It is under active development by an independent researcher. Expect rough edges, and please [open an issue](https://github.com/cirwel/unitares/issues) when something is unclear.
 
 ## Learn more
