@@ -98,7 +98,9 @@ required for rotation with no lockout window.
 
 Set `UNITARES_OAUTH_ISSUER_URL` to the public base URL. The protected resource
 defaults to `<UNITARES_OAUTH_ISSUER_URL>/mcp`; set `UNITARES_OAUTH_RESOURCE_URL`
-only if a proxy exposes `/mcp` at a different public URL.
+only if a proxy exposes `/mcp` at a different public URL. If the proxy serves
+MCP at the domain root, UNITARES publishes `https://gov.example.org/` even
+when the configured URL omits the final slash.
 
 Copy the exact server URL from **Connectors**. Both `/mcp` and `/mcp/` accept
 requests directly. OAuth advertises one URL. Any `resource` sent at sign-in,

@@ -153,6 +153,7 @@ _static_pkce_verifier: str | None = None
 if _oauth_issuer_url:
     try:
         from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+        from pydantic import AnyHttpUrl
         from src.cache.redis_client import is_redis_enabled
         from src.oauth_provider import (
             GovernanceOAuthProvider,
@@ -178,7 +179,10 @@ if _oauth_issuer_url:
         _oauth_fallback_redis = RedisOAuthStore() if is_redis_enabled() else None
         _auth_settings = AuthSettings(
             issuer_url=_oauth_issuer_url,
-            resource_server_url=_oauth_resource_url,
+            # Browsers serialize a bare origin with a root slash. SDK 2.x
+            # preserves an empty path, so canonicalize once before discovery
+            # and grant issuance. Nonempty paths keep their trailing slash.
+            resource_server_url=str(AnyHttpUrl(_oauth_resource_url)),
             required_scopes=_OAUTH_REQUIRED_SCOPES,
             # The SDK added this option after 1.x. The provider also checks
             # the audience because our custom /mcp gate calls it directly.

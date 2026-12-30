@@ -137,6 +137,33 @@ def test_authorize_rejects_implicit_head_without_changing_discovery_or_preflight
     assert preflight.headers["access-control-allow-origin"] == "*"
 
 
+def test_origin_only_resource_matches_browser_url_in_metadata_and_provider():
+    # OAuth settings are built at import time. Use a fresh interpreter so the
+    # test exercises production startup without reloading the shared server.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UNITARES_OAUTH_")}
+    env.update(UNITARES_OAUTH_ISSUER_URL="https://issuer.example",
+               UNITARES_OAUTH_RESOURCE_URL="https://server.example")
+    script = """
+from mcp.server.auth.routes import create_protected_resource_routes
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
+from src.mcp_server import _auth_settings, _oauth_provider
+
+routes = create_protected_resource_routes(
+    _auth_settings.resource_server_url, [_auth_settings.issuer_url],
+)
+metadata = TestClient(Starlette(routes=routes)).get("/.well-known/oauth-protected-resource")
+assert metadata.json()["resource"] == _oauth_provider.resource_url == "https://server.example/"
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+                   env=env, check=True, timeout=120)
+
+
 @pytest.mark.parametrize("method", ["GET", "POST"])
 def test_every_explicit_resource_must_match_the_configured_target(method):
     url = "https://server.example/mcp"
