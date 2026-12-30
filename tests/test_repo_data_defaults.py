@@ -20,18 +20,20 @@ OVERRIDES = (
     "UNITARES_LOCK_DIR",
     "UNITARES_CALIBRATION_STATE",
     "UNITARES_SEQUENTIAL_CALIBRATION_STATE",
+    "UNITARES_AGENT_STATE_DIR",
 )
 
 PROBE = """
 import json
 import src.audit_log, src.process_cleanup, src.state_locking
-import src.calibration, src.sequential_calibration
+import src.calibration, src.sequential_calibration, src.agent_monitor_state
 print(json.dumps({
     "audit": str(src.audit_log.DEFAULT_LOG_FILE),
     "pids": str(src.process_cleanup.DEFAULT_PID_DIR),
     "locks": str(src.state_locking.DEFAULT_LOCK_DIR),
     "calibration": str(src.calibration.DEFAULT_STATE_FILE),
     "sequential": str(src.sequential_calibration.DEFAULT_STATE_FILE),
+    "agent_state": str(src.agent_monitor_state.get_state_file("probe")),
 }))
 """
 
@@ -58,6 +60,7 @@ def test_unset_overrides_resolve_to_the_checkouts_data_dir():
         "locks": str(data / "locks"),
         "calibration": str(data / "calibration_state.json"),
         "sequential": str(data / "sequential_calibration_state.json"),
+        "agent_state": str(data / "agents" / "probe_state.json"),
     }
 
 
@@ -71,4 +74,5 @@ def test_overrides_replace_each_default(tmp_path):
         "locks": str(tmp_path / "UNITARES_LOCK_DIR"),
         "calibration": str(tmp_path / "UNITARES_CALIBRATION_STATE"),
         "sequential": str(tmp_path / "UNITARES_SEQUENTIAL_CALIBRATION_STATE"),
+        "agent_state": str(tmp_path / "UNITARES_AGENT_STATE_DIR" / "probe_state.json"),
     }

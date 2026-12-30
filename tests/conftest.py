@@ -564,10 +564,13 @@ def _isolate_repo_data_writers(tmp_path_factory):
     mp.setattr(sequential_calibration, "_sequential_calibration_tracker_instance", None)
 
     # Isolate agent state files (data/agents/{agent_id}_state.json) per worker
+    # (both in-process and for subprocess-spawned servers via UNITARES_AGENT_STATE_DIR)
     # so concurrent pytest workers never race on or delete each other's files.
     env_state_root = os.environ.get("UNITARES_TEST_AGENT_STATE_ROOT")
     agent_state_root = Path(env_state_root) if env_state_root else (root / "agent_state")
-    (agent_state_root / "data" / "agents").mkdir(parents=True, exist_ok=True)
+    agent_state_dir = agent_state_root / "data" / "agents"
+    agent_state_dir.mkdir(parents=True, exist_ok=True)
+    mp.setenv("UNITARES_AGENT_STATE_DIR", str(agent_state_dir))
     global _ISOLATED_AGENT_STATE_ROOT
     prev_state_root = _ISOLATED_AGENT_STATE_ROOT
     _ISOLATED_AGENT_STATE_ROOT = agent_state_root
