@@ -15,6 +15,17 @@ from scripts.eval.completion_check import (
 )
 
 
+# Keep the ID and literal argv compatible with existing explicit receipts.
+_PROFILES = {
+    "completion": (
+        ("python3", "-m", "pytest", "tests/test_completion_check.py", "-q", "--no-cov"),
+        ("scripts/eval/completion_check.py", "src/outcome_corroboration.py",
+         "pyproject.toml", "tests/conftest.py", "tests/test_completion_check.py",
+         "tests/completion_check/synthetic-task-v0.json"),
+    ),
+}
+
+
 @contextmanager
 def _receipt(check_id, write):
     """Lock one check across execution. A killed writer leaves no reusable pass."""
@@ -70,29 +81,38 @@ def _check(test, check_id, stream):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Append -- COMMAND [ARG ...] in both modes.")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="For --id, supply --file PATH ... -- COMMAND [ARG ...].")
     parser.add_argument("mode", choices=("run", "check"))
-    parser.add_argument("--id", required=True, help="one stable ID per test")
-    parser.add_argument("--file", action="append", required=True, help="relative input path, repeatable")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--id", help="one stable ID per explicit test")
+    source.add_argument("--profile", choices=_PROFILES, help="use the built-in command and inputs")
+    parser.add_argument("--file", action="append", help="relative input path, repeatable")
     argv = sys.argv[1:] if argv is None else argv
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
     if os.name != "posix":
         parser.error("local test handoff requires POSIX file locks")
-    if not _valid_local_id(args.id) or not argv[split + 1:]:
-        parser.error("provide a valid check ID and -- COMMAND [ARG ...]")
+    check_id = args.profile or args.id
+    if args.profile:
+        if args.file or split != len(argv):
+            parser.error("--profile cannot be combined with --file or --")
+        command, files = _PROFILES[args.profile]
+    else:
+        if not _valid_local_id(check_id) or not args.file or not argv[split + 1:]:
+            parser.error("provide a valid check ID, --file and -- COMMAND [ARG ...]")
+        command, files = tuple(argv[split + 1:]), tuple(args.file)
     write = args.mode == "run"
     try:
-        test = LocalTest(Path.cwd(), tuple(argv[split + 1:]), tuple(args.file))
-        with _receipt(args.id, write) as stream:
+        test = LocalTest(Path.cwd(), command, files)
+        with _receipt(check_id, write) as stream:
             if write:
-                item = test.run(args.id)
+                item = test.run(check_id)
                 json.dump(item, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
                 code = item["exit_code"]
                 return code if code >= 0 else 128 - code
-            result = _check(test, args.id, stream)
+            result = _check(test, check_id, stream)
     except (OSError, ValueError) as exc:
         print(f"test handoff unavailable: {exc}", file=sys.stderr)
         return 2
