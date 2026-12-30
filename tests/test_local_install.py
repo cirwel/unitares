@@ -1252,9 +1252,12 @@ def test_a_first_terminal_start_sets_up_the_agents_it_finds_and_says_what_to_try
     assert "UNITARES file_claim" in out and "across checkouts" in out
     assert "under Discoveries: http://127.0.0.1:7/dashboard" in out
     assert local_install._PLUGIN_URL in out
-    # Antigravity's plugin brings hooks only, so its entry stays; the plugin starts no server.
-    plugin_note = out.split("add the plugin:", 1)[1]
-    assert "Antigravity keeps its entry." in plugin_note and "agy mcp remove" not in plugin_note
+    assert "MCP tools work without hooks" in out
+    assert "on their own" not in out
+    plugin_note = out.split("governance plugin:", 1)[1]
+    assert "agy mcp remove" not in plugin_note and "opencode mcp remove" not in plugin_note
+    assert "claude mcp remove unitares -s user" in plugin_note
+    assert "codex mcp remove unitares" in plugin_note
     assert "`uvx unitares` after each restart" in out
 
 
