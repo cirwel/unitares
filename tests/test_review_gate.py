@@ -1043,12 +1043,12 @@ def test_a_valid_attestation_with_a_unicode_verifier_is_reviewed_not_carried(car
 
 def test_the_held_check_names_the_waiver_route_when_no_family_is_left():
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
-                                     {"anthropic"}, {"google", "openai", "zhipu"})
+                                     {"anthropic"}, {"deepseek", "google", "openai", "xai", "zhipu"})
     assert "no family outside the authors is left" in desc
     assert "waiver with a line allowance" in desc and "none of the gate's own files" in desc
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
                                      {"anthropic"}, {"openai"})
-    assert "eligible to review: google, zhipu" in desc and "waiver" not in desc
+    assert "eligible to review: deepseek, google, xai, zhipu" in desc and "waiver" not in desc
 
 
 def test_the_carry_walks_through_several_base_merges(carry_repo):
@@ -7812,15 +7812,15 @@ def test_a_waiver_is_bound_to_the_authorship_it_was_granted_against():
 
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
     held = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"anthropic"},
-                                  {"google", "openai", "zhipu"})
+                                  {"deepseek", "google", "openai", "xai", "zhipu"})
     assert held[0] == "action_required"
-    assert "authors: google, openai, zhipu" in held[1] and "needs an operator decision" in held[1]
+    assert "authors: deepseek, google, openai, xai, zhipu" in held[1] and "needs an operator decision" in held[1]
     # It says which decision (operator ruling 2026-11-20: two successors on
     # #3222 read "operator decision" as "no route exists"), in words only:
     # nothing here can be pasted and run.
     assert "review.sh" not in held[1] and "--" not in held[1] and "waive " not in held[1]
     open_ = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"google"}, {"anthropic"})
-    assert "eligible to review: openai" in open_[1]
+    assert "eligible to review: deepseek, openai, xai, zhipu" in open_[1]
 
 
 def test_waive_records_the_allowance_and_authors_and_refuses_an_allowance_below_the_change(monkeypatch):
@@ -7917,7 +7917,7 @@ def test_independent_and_eligible_families_exclude_authors_and_fail_closed_when_
     assert rg.independent_families({"anthropic", "openai", "google"}, {"anthropic", "openai"}) == {"google"}
     assert rg.independent_families({"openai", "google"}, set()) == set()
     assert rg.eligible_families(set(), set()) == []
-    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["google", "zhipu"]
+    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["deepseek", "google", "xai", "zhipu"]
 
 
 def test_second_family_check_excludes_author_families_and_fails_closed_on_unknown_authors():
@@ -7925,7 +7925,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert held[0] == "action_required"
     assert "have: openai" in held[1]
     assert "excluded author family: anthropic" in held[1]
-    assert "eligible to review: google, zhipu" in held[1]
+    assert "eligible to review: deepseek, google, xai, zhipu" in held[1]
 
     assert rg.second_family_check(
         "success", "clean", _PATHS, {"anthropic", "openai", "google"}, {"anthropic"}
@@ -7941,7 +7941,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert handover[0] == "action_required"
     assert "have: google" in handover[1]
     assert "excluded author family: anthropic" in handover[1]
-    assert "eligible to review: zhipu" in handover[1]
+    assert "eligible to review: deepseek, xai, zhipu" in handover[1]
 
 
 def test_apply_waiver_reports_only_independent_reviewed_families():
@@ -7986,7 +7986,7 @@ def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monke
     res_self = run_ci(_SIGNED_BODY, both)
     assert res_self[3] == "action_required"
     assert "excluded author family: anthropic" in res_self[4]
-    assert "eligible to review: google" in res_self[4]
+    assert "eligible to review: deepseek, google, xai, zhipu" in res_self[4]
 
     gemini = _signed("gemini-4-carbon-high")
     assert run_ci(gemini, both)[3] == "success"
@@ -9503,3 +9503,54 @@ def test_sweep_sends_a_proven_dependabot_change_for_its_second_family(monkeypatc
         assert len(calls) == 1 and calls[0][-4:] == ["--reviewer", "claude", "--fresh", "--respect-provider-cooldown"]
     else:
         assert calls == []
+
+
+def test_xai_and_deepseek_families_supply_independent_credit_and_exclude_local_models():
+    assert rg.reviewer_family("grok-4") == rg.reviewer_family("x-ai/grok-4.7") == "xai"
+    assert rg.reviewer_family("xai/grok-3") == rg.reviewer_family("xai-reviewer") == "xai"
+    assert rg.reviewer_family("deepseek/deepseek-v3.2") == rg.reviewer_family("deepseek-r1") == "deepseek"
+    # Whole-token safety, mixed-family rejection, and tight non-core lab list.
+    assert rg.reviewer_family("grokking-review") is None
+    assert rg.reviewer_family("deepseekr") is None
+    assert rg.reviewer_family("grok-deepseek") is None
+    assert rg.reviewer_family("x-ai/other") is None
+    assert rg.reviewer_family("qwen/qwen3-coder") is None
+    # Local/Ollama models remain supplemental for review credit while still identifying authors.
+    for local_name in ("ollama:deepseek-r1", "local-deepseek-v3", "local-grok-4", "ollama:grok"):
+        assert rg._review_credit(local_name, "") is None
+    assert rg.signature_author_families(
+        "Model: ollama:deepseek-r1\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"deepseek"}
+    assert rg.signature_author_families(
+        "Model: x-ai/grok-4\nUNITARES agent: 00000000-0000-4000-8000-000000000000"
+    ) == {"xai"}
+
+    key = "b" * 64
+    grok_rec = full_record(key, "CLEAN", 0, False, "grok-4")
+    ds_rec = full_record(key, "CLEAN", 0, False, "deepseek-v3.2")
+    assert rg.record_family(grok_rec) == "xai"
+    assert rg.record_family(ds_rec) == "deepseek"
+    assert rg.passing_families([_comment(grok_rec), _comment(ds_rec)], key) == {"xai", "deepseek"}
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  {"google"}) == ("success", "clean")
+    assert rg.second_family_check("success", "clean", _PATHS, {"xai", "deepseek"},
+                                  {"xai"})[0] == "action_required"
+
+
+def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    agy_payload = json.dumps({
+        "status": "ERROR",
+        "response": "",
+        "error": ("Third-party quota reached. Please switch to Gemini models or upgrade "
+                  "your subscription to increase your limits. Resets in 109h7m38s."),
+    })
+    with rg._agy_model("claude-opus-5-5-high"):
+        assert rg.remember_unavailable("antigravity", agy_payload, "exit 3")
+        agy_hold = rg._provider_hold("antigravity")
+        assert agy_hold["reason"] == "quota"
+        assert abs((agy_hold["retry_after"] - now) - (109 * 3600 + 7 * 60 + 38)) < 1.0
+    with rg._agy_model("gemini-4-neon-high"):
+        assert rg.provider_cooldown("antigravity") is None

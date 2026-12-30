@@ -532,11 +532,11 @@ UNITARES_REVIEWER=claude ./scripts/dev/ship.sh "fix: describe the change"
   (or all three: `--reviewer claude --reviewer codex --reviewer antigravity`)
   gives an ordered fallback list filtered by availability, cooldown, retry
   budget, missing family, and author-family exclusion (1 attempt/tick).
-  - **Family:** Base-model lab (`anthropic`, `openai`, `google`, `zhipu` for
-    GLM), never the host harness. Claude in `agy` = `anthropic`; Gemma =
-    `google`; GPT-OSS = `openai` (even local). Muse and Llama identify `meta`
-    authors even on sensitive changes. Unclassified models (`hermes-4-70b`,
-    `unavailable`) identify no family.
+  - **Family.** Use the lab that produced the base model. Claude in `agy`
+    counts as `anthropic`, Gemma as `google`, GPT-OSS as `openai` (even local),
+    GLM as `zhipu`, Grok as `xai` and DeepSeek as `deepseek`. Muse and Llama
+    identify `meta` authors even on sensitive changes. Unclassified models
+    (`hermes-4-70b`, `unavailable`) identify no family.
   - **Author-set sources (combined):** (1) every PR body provenance signature
     (`Model:` directly followed by `UNITARES agent:`, outside fences/quotes);
     (2) branch prefix (adds, never replaces: only `codex/`, `claude/`,
@@ -626,10 +626,13 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     Meta credit requires a full pass on the current head and diff using the
     digest pinned by the target branch. Manual records, follow-ups and
     waivers cannot supply that credit.
-  - **GLM (`zhipu`):** Counts as its own family (e.g. `glm-5.3`). Not run by
-    `review.sh`: record via `review.sh record --independent` with full diff,
-    neutral prompt (no defect/verdict hints), unedited output, and reported
-    model name. **Public content only — never a private repo's diff.**
+  - **Hosted GLM, Grok and DeepSeek** count as distinct families. Run these
+    reviews outside `review.sh`. Supply the full diff and a neutral prompt
+    without hints about defects or the desired verdict. Use
+    `review.sh record --independent` with the unedited output and the
+    provider-reported model name (e.g. `glm-5.3`, `grok-4`, `deepseek-v3.2`).
+    Local or Ollama runs of these models remain supplemental. **Send only
+    public content to third-party gateways. Never send a private repo's diff.**
 - **Identifiable author & Dependabot exception:** PRs without an identifiable
   model author cannot pass on these paths. Sole exception: Dependabot
   (`dependabot_authors` in `review_gate.py`) — opened from a branch of this
