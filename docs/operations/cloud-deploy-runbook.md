@@ -66,6 +66,53 @@ compared with full-text search alone:
   running the Compose stack remains the simplest default when you want Redis,
   the BEAM lease plane, and Postgres colocated on one loopback bridge.
 
+## Guided setup for a new Cloudflare Tunnel deployment
+
+Use this path on a new Linux VPS or an always-on machine with Docker
+Compose, a fresh UNITARES checkout, empty volumes and a named Cloudflare
+tunnel. If the machine sleeps, remote clients lose access until it wakes.
+For a running stack, keep its secrets and use the manual steps below.
+
+From the checkout root, preview the hostname and ingress rule. These are
+the Python package commands. With Python 3.14 and the package dependencies
+installed, `python3 -m unitares` runs the checked-out code.
+
+```bash
+python3 -m unitares connect --remote gov.example.org
+python3 -m unitares connect --remote gov.example.org --apply
+```
+
+The second command prompts privately for the tunnel token or reads one line
+from standard input. Use a clean shell so exported variables cannot override
+the file. It creates a new mode-0600 `.env` in this directory, refuses to
+replace one, and leaves services untouched. Back it up privately. The file
+selects the cloud overlay and tunnel profile, generates independent credentials
+and configures the issuer, resource, Host, Origin and dashboard passkey domain
+from the hostname. Dynamic registration and automatic approval stay off.
+
+1. In Cloudflare, route the hostname to `http://127.0.0.1:8772` with a final
+   `http_status:404` rule. Keep interactive browser challenges off the
+   machine-facing routes (`/mcp`, `/mcp/`, `/token` and `/.well-known/*`).
+   Check edge logs before changing a rule and keep any exception specific
+   to this host and affected paths. Cloudflare's
+   [Bot Fight Mode](https://developers.cloudflare.com/bots/get-started/bot-fight-mode/)
+   cannot be skipped with a custom WAF rule.
+2. Run `docker compose up -d --wait --build` from the checkout.
+3. Run `python3 -m unitares doctor --remote https://gov.example.org/mcp`.
+   It checks TLS on 443, the direct 401 challenge, the exact advertised
+   resource, the built-in issuer and S256 discovery. It follows no redirects
+   and reads no local MCP credentials. Discovery alone returns **partial**
+   (exit 2). A failed check exits 1.
+4. To verify Streamable HTTP too, repeat with `--with-token` and enter an
+   MCP bearer for this deployment at the private prompt or through stdin.
+   Only the exact URL you entered receives it, after discovery succeeds.
+   A valid initialize response exits 0. Add `--json` for machine-readable
+   results. A static bearer verifies transport only. Test OAuth sign-in and
+   renewal in the hosted client.
+5. [Enroll the first dashboard passkey](#bootstrap-the-first-dashboard-passkey),
+   then [create credentials for each connector](../integration/REMOTE_CONNECTORS.md#add-a-connector-without-restarting).
+   Copy the exact server URL and callback URL shown during setup.
+
 ## Deploy
 
 1. Provision the host; install Docker Engine with the Compose plugin.

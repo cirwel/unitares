@@ -106,3 +106,40 @@ def test_filters_to_lifecycle_event_types_only(client):
     assert "lifecycle_resumed" in types
     # And the same set as the module constant
     assert set(types) == set(_LIFECYCLE_EVENT_TYPES)
+
+
+@pytest.mark.parametrize("raw_limit", ["not-an-integer", "", "1.5", "0", "-5", "501"])
+def test_invalid_limit_returns_400(client, raw_limit):
+    mock_db = AsyncMock(return_value=[])
+    with patch("src.audit_db.query_audit_events_async", new=mock_db):
+        r = client.get("/v1/lifecycle/recent", params={"limit": raw_limit})
+    assert r.status_code == 400
+    body = r.json()
+    assert body["success"] is False
+    assert body["parameter"] == "limit"
+    assert body["events"] == []
+    mock_db.assert_not_awaited()
+
+
+@pytest.mark.parametrize("raw_hours", ["not-a-number", "", "nan", "inf", "-inf", "0", "-2", "1_0"])
+def test_invalid_hours_returns_400(client, raw_hours):
+    mock_db = AsyncMock(return_value=[])
+    with patch("src.audit_db.query_audit_events_async", new=mock_db):
+        r = client.get("/v1/lifecycle/recent", params={"hours": raw_hours})
+    assert r.status_code == 400
+    body = r.json()
+    assert body["success"] is False
+    assert body["parameter"] == "hours"
+    assert body["events"] == []
+    mock_db.assert_not_awaited()
+
+
+def test_valid_hours_and_limit_succeed(client):
+    with patch("src.audit_db.query_audit_events_async", AsyncMock(return_value=[])), \
+         patch("src.agent_metadata_model.agent_metadata", {}):
+        r = client.get("/v1/lifecycle/recent?limit=25&hours=12")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["success"] is True
+    assert body["window_hours"] == 12
+

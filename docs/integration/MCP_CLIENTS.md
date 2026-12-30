@@ -29,6 +29,7 @@ Nothing binds an identity or checks in for it.
 |---|---|---|
 | One-command install (stdio) | Any client that runs a local stdio server (Antigravity CLI, Claude Code, Codex, and others) | `uvx unitares` as the server command, or `agy mcp add unitares -- uvx unitares`, `claude mcp add unitares -- uvx unitares`, or `codex mcp add unitares -- uvx unitares`. The first agent starts the server and later ones join it ([Installation](../manual/02-install.md#on-your-own-machine)) |
 | Direct MCP | Any Streamable HTTP MCP client, with a server already running | [Config below](#direct-mcp-configuration) |
+| T3 Code | Agents in the same T3 environment or project | [Choose a command or URL, verify the connection and try a handoff](T3_CODE.md) |
 | Stdio bridge | Clients without HTTP MCP, such as Claude Desktop, with a server already running | [`mcp-remote` config below](#direct-mcp-configuration) |
 | REST | Scripts, CLIs, non-MCP clients | `POST /v1/tools/call` ([call shape](../manual/03-running-the-server.md#33-transports--three-ways-to-call-it)) |
 | Hosted connector | Claude.ai, ChatGPT, Perplexity, Cursor's hosted agents over public HTTPS | [Remote and hosted connectors](REMOTE_CONNECTORS.md): tunnel or proxy, Host allowlist, Bearer or OAuth |
@@ -38,14 +39,16 @@ Nothing binds an identity or checks in for it.
 
 | Layer | Hosts | Brings its own MCP connection | Identity | Check-ins |
 |---|---|---|---|---|
-| [Governance plugin](https://github.com/cirwel/unitares-governance-plugin#install) | Claude Code, Codex | Yes. Skip `claude mcp add` and `codex mcp add`, and start the server by typing `uvx unitares` in a terminal | The hooks prompt the agent to call `start_session` and carry its session id on later calls. They create the identity themselves only with `UNITARES_AUTO_ONBOARD=on` | Automatic at turn stop, labeled apart from a check-in the agent writes. Claude Code also checks in on edits |
+| [Governance plugin](https://github.com/cirwel/unitares-governance-plugin#install) | Claude Code, Codex | Yes. Skip `claude mcp add` and `codex mcp add`, and start the server by typing `uvx unitares` in a terminal | With hooks, the agent is prompted to call `start_session` and hooks carry its session id on later calls. They create the identity themselves only with `UNITARES_AUTO_ONBOARD=on` | With hooks, automatic at turn stop, labeled apart from a check-in the agent writes. Claude Code also checks in on edits |
 | Governance plugin | Antigravity | No. Register the endpoint as a direct entry and install the hooks with the plugin's installer ([Antigravity](https://github.com/cirwel/unitares-governance-plugin#antigravity)) | As above | As above |
 | [Portable skill package](https://github.com/cirwel/unitares-governance-plugin/blob/master/docs/chatgpt.md) | ChatGPT | No. It needs an app already registered in ChatGPT or a hosted connector | The agent calls `start_session`, following the skill ([`CODEX_START.md`](../guides/CODEX_START.md)) | The agent's own |
 | Hermes plugin ([host adapter](https://github.com/cirwel/unitares-host-adapter)) | Hermes Agent | No. It registers hooks only; add the server as a normal Hermes MCP server if the agent should call tools itself | Adapter-owned | One per turn, adapter-owned |
 | Governance proxy (host adapter) | OpenAI-compatible clients with no hooks | No. It sits in front of the model server | One identity for every request through the proxy | Proxy-owned |
 | [`unitares-sdk`](../../agents/sdk/README.md) `GovernanceAgent` | Your own long-running or scheduled agent | Yes | Runtime-owned | Runtime-owned |
 
-In Claude Code and Codex, use the plugin or your own entry, not both.
+In Claude Code and Codex, choose one connection. If you switch to the bundled
+plugin connection, remove the entry created by the setup prompt with
+`claude mcp remove unitares -s user` or `codex mcp remove unitares`.
 Antigravity and Hermes need the layer and a direct entry together.
 
 With both in Claude Code, the result depends on where your entry points
@@ -55,10 +58,14 @@ connects once and tools keep your entry's name. An entry spelled differently
 (`127.0.0.1` for `localhost`) or the `uvx unitares` command connects alongside
 it, and every tool appears twice.
 
-Claude Code and Codex plugin hooks also take per-file edit leases. Those go to a
-second port, `:8788`, not to `/mcp/`. With the one-command install the
-governance server answers file claims on that port itself; a server deployment
-runs the separate lease plane there.
+Claude Code loads edit hooks with the plugin. Codex requires
+[installing and trusting user hooks](https://github.com/cirwel/unitares-governance-plugin/blob/master/CODEX_START.md#optional-codex-hooks)
+separately for automatic leases. Antigravity uses its own hook installer.
+These hooks request per-file edit leases on port `8788`. With the one-command install the
+governance server handles edit leases on that port itself. A server deployment
+runs the separate lease plane there. Any MCP client can use the advisory
+[`file_claim` tool](../guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work)
+through the ordinary server connection.
 
 For Hermes, install the reviewed `unitares` plugin from the Hermes plugin
 catalog with `hermes plugins install unitares`

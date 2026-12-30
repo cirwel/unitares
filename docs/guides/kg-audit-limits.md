@@ -1,6 +1,11 @@
 # Reading a bounded knowledge-graph audit
 
-**Last verified:** 2026-12-28
+**Last verified:** 2026-12-30
+
+Under default progressive advertisement, `knowledge` is omitted from the 14-tool
+initial surface — invoke it via
+`use_tool(tool_name="knowledge", arguments={"action": "audit", "scope": "open", "top_n": 100, "use_model": false})`
+(direct `knowledge(...)` calls work under `UNITARES_TOOL_ADVERTISEMENT=full`).
 
 `knowledge(action="audit", scope="open", top_n=100, use_model=false)` scores
 open discoveries and returns a bounded list for human or agent triage. It does

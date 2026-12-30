@@ -32,8 +32,10 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from typing import Any, Iterator, NamedTuple
@@ -422,7 +424,8 @@ class _Switch(NamedTuple):
 # agent that happened to start it. Names in people's files: do not rename them.
 _SWITCHES = {
     "file_claims": _Switch(
-        True, "Stop two agents editing the same file at once. Their UNITARES plugin asks before each edit.",
+        True, "Enable short edit leases for supported plugin tools. They can block simultaneous edits.\n"
+        "# The file_claim tool works independently. It shares plans and never blocks an edit.",
         "UNITARES_FILE_LEASES_ENABLED", "1", "0",
     ),
     "other_models": _Switch(
@@ -585,6 +588,71 @@ def _check_pgdata_path(home: Path) -> Path:
     return pgdata
 
 
+# pixeltable_pgserver falls back to runtime_path / <10-char sha256> when pgdata
+# cannot hold a PostgreSQL Unix socket. Leaving 11 bytes for "/<10-char-hash>"
+# keeps the resulting socket directory at or below _MAX_PGDATA_BYTES.
+_PGSERVER_HASH_SUFFIX_BYTES = 11
+
+
+def _private_socket_parent_candidates() -> list[Path]:
+    """Short parent directories where a private 0700 socket dir can be created."""
+    candidates: list[Path] = []
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        runtime_path = Path(xdg_runtime)
+        try:
+            st = runtime_path.lstat()
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and not stat.S_ISLNK(st.st_mode)
+                and st.st_uid == os.geteuid()
+                and (st.st_mode & 0o077) == 0
+            ):
+                candidates.append(runtime_path)
+        except OSError:
+            pass
+    for raw in (Path(tempfile.gettempdir()), Path("/tmp")):
+        if raw not in candidates:
+            candidates.append(raw)
+    return candidates
+
+
+def _prepare_pg_socket_root(home: Path) -> tuple[Path, Path | None]:
+    """Return ``(pgdata, private_socket_root)`` for embedded PostgreSQL.
+
+    When ``home / "database"`` fits within ``_MAX_PGDATA_BYTES``, the socket
+    lives directly inside it and ``private_socket_root`` is ``None``.
+
+    When it is longer (for example under macOS ``/private/var/folders/...`` or
+    a deep ``XDG_DATA_HOME``), create an atomic owner-only (``0700``) short
+    runtime directory for ``pixeltable_pgserver`` so the socket never lands in
+    a shared world-writable temporary directory. Root refuses long paths rather
+    than letting ``pixeltable_pgserver`` chmod a fallback socket directory to
+    ``0777`` for its ``pgserver`` user.
+    """
+    pgdata = home / "database"
+    if len(os.fsencode(pgdata)) <= _MAX_PGDATA_BYTES:
+        return pgdata, None
+    if os.geteuid() == 0:
+        _check_pgdata_path(home)
+    # mkdtemp(prefix="u-") adds "/u-" + 8 random chars = 11 bytes; pgserver
+    # appends "/<10-char-hash>" = 11 bytes.
+    max_parent_bytes = _MAX_PGDATA_BYTES - _PGSERVER_HASH_SUFFIX_BYTES - 11
+    for parent in _private_socket_parent_candidates():
+        if len(os.fsencode(parent)) > max_parent_bytes or not parent.is_dir():
+            continue
+        try:
+            created = Path(tempfile.mkdtemp(prefix="u-", dir=str(parent)))
+        except OSError:
+            continue
+        if len(os.fsencode(created)) + _PGSERVER_HASH_SUFFIX_BYTES <= _MAX_PGDATA_BYTES:
+            return pgdata, created
+        with contextlib.suppress(OSError):
+            created.rmdir()
+    _check_pgdata_path(home)
+    return pgdata, None  # pragma: no cover - _check_pgdata_path always raises above
+
+
 def serve() -> int:
     """Run the database and the server until told to stop."""
     _refuse_root_where_others_have_accounts()  # Also for `unitares serve` typed by hand.
@@ -612,13 +680,19 @@ def serve() -> int:
         import pixeltable_pgserver
 
         home.chmod(0o700)
-        pgdata = _check_pgdata_path(home)
-        settings = read_settings(home)  # Before anything is started for a file that cannot be read.
-        program = install_program(home)
-        if stopping:
-            return 0
-        database = pixeltable_pgserver.get_server(pgdata)
+        # Check/prepare the socket root before read_settings or install_program
+        # so callers that must refuse (root or no short parent) fail fast
+        # without writing settings.toml or copying the program tree.
+        pgdata, private_socket_root = _prepare_pg_socket_root(home)
+        database = None
         try:
+            settings = read_settings(home)  # Before anything is started for a file that cannot be read.
+            program = install_program(home)
+            if stopping:
+                return 0
+            if private_socket_root is not None:
+                pixeltable_pgserver.PostgresServer.runtime_path = private_socket_root
+            database = pixeltable_pgserver.get_server(pgdata)
             if not stopping:
                 # A stop that arrives during this waits for it: half a migration
                 # is worse than a slow stop.
@@ -656,7 +730,10 @@ def serve() -> int:
                     child.kill()
                     child.wait()
             (home / "server.json").unlink(missing_ok=True)
-            database.cleanup()
+            if database is not None:
+                database.cleanup()
+            if private_socket_root is not None:
+                shutil.rmtree(private_socket_root, ignore_errors=True)
 
 
 def _log_tail(home: Path, lines: int = 6) -> str:
@@ -1256,6 +1333,11 @@ def _welcome(
     print("then, in another new session,")
     print('  "What notes are in unitares?"')
     print(f"Saved notes also show on the dashboard, under Discoveries: http://127.0.0.1:{port}/dashboard")
+    print()
+    print("If the server lists file_claim, try this in any connected client. No plugin needed.")
+    print('  "Use UNITARES file_claim to claim the file I plan to edit and explain why."')
+    print('  In another session, ask "List active file claims across checkouts before editing."')
+    print("Ask the first agent to release its claim when done. Activity shows counts by default.")
     if not plugin:
         print()
         print("Agents use UNITARES when you ask them to. To have them use it on their own,")

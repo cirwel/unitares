@@ -1,0 +1,1 @@
+- Updated the shared instructions in `AGENTS.md` and `CLAUDE.md` to tell agents to check and correct their own PR metadata before running `git deliver` (#3825).

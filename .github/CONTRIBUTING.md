@@ -1,6 +1,6 @@
 # Contributing to UNITARES
 
-UNITARES is a solo-developed deep-tech project in active research-and-production use. Contributions are welcome but not the primary path — most issues get worked through directly by the maintainer, and the architecture is still evolving (paper v6 → v7).
+UNITARES is a solo-developed deep-tech project in active research-and-production use. Contributions are welcome but not the primary path — most issues get worked through directly by the maintainer, and the architecture is still evolving (see [`docs/ROADMAP.md`](../docs/ROADMAP.md)).
 
 If you're considering a contribution, please **open an issue first** describing what you'd like to change. Saves both of us from wasted work on something that doesn't fit the direction.
 

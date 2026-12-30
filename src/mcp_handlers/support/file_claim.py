@@ -135,12 +135,20 @@ async def handle_claim_files(arguments: Dict[str, Any]) -> Sequence[TextContent]
             "message": "Nothing was claimed: another agent has one or more of these files.",
             "next_action": "Work on something else, wait for expires_at, or claim again with override=true if that work is finished or abandoned.",
         })
+    related = result["related"]
     return success_response({
         "claimed": True,
         "paths": paths,
         "expires_at": result["expires_at"].isoformat(),
         "overridden": [_shown(row, caller) for row in result["overridden"]],
-        "message": "Other agents can see this claim. It does not stop them from editing.",
+        **({
+            "related_claims": [_shown(row, caller) for row in related],
+            "has_more_related": result["more_related"],
+        } if related else {}),
+        "message": (
+            "Files claimed. Other agents declared the same work label. Coordinate before editing."
+            if related else "Other agents can see this claim. It does not stop them from editing."
+        ),
         "next_action": "Release when done: file_claim(action='release', paths=[...]), or all=true for every claim of this session. Claim again to extend.",
     })
 

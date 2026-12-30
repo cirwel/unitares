@@ -1,6 +1,6 @@
 # UNITARES public interface contract
 
-**Current contract:** `unitares.interface-contract.v1`, version `3.12.0`
+**Current contract:** `unitares.interface-contract.v1`, version `3.13.0`
 
 UNITARES is MCP-native, but the integration boundary is a set of capabilities,
 not one transport. Every transport negotiates the same complete catalog, while
@@ -1837,3 +1837,17 @@ knowledge(action='audit') takes optional exclude_types and exclude_tags, applied
   `surface_sha256` move. No other capability's digest moves.
 - **Client action:** none required. A client that pins digests refreshes the
   two above.
+
+## 3.13.0 (2026-12-29)
+
+`file_claim(action="claim")` with a nonempty `work` label now reports other
+agents using the same label even when absolute paths differ. A successful
+claim with matches includes `related_claims` (one example per other holder,
+up to three, using the proven check response shape) and `has_more_related`.
+Labels match exactly after trimming. They never grant exclusivity or let an
+override end another checkout's claim. Exact path conflicts are unchanged.
+
+The description now explains the unfiltered bound check. Older servers omit
+the advisory fields. Existing clients need no changes. Neither input schema
+digests nor the surface digest change because only tool prose and optional
+response fields changed.

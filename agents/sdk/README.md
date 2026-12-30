@@ -308,3 +308,84 @@ Network calls run on a private worker thread; the Relay subscriber only
 enqueues. Tests inject a fake client through `install(client_factory=...)`,
 so the integration is exercised without a server; the end-to-end test
 against the real runtime skips when the extra is absent.
+
+## Pick up a project with another assistant
+
+This preview requires a checkout containing `agents/sdk/src/unitares_sdk/workspace.py`.
+The 0.7.1 release predates it. In a trusted Python 3.12+ virtual environment
+on POSIX, run `python -I -m pip install ./agents/sdk` from that checkout.
+Verify the install with `python -I -m unitares_sdk.workspace --help`.
+
+In a trusted local project, ask an assistant with that environment
+to save a brief at a stopping point. Choose the files that support its
+summary. For example, in an empty directory, run
+
+```bash
+printf 'Tea costs $10. Budget is $12.\n' > example-lunch.txt
+python -I -m unitares_sdk.workspace . save <<'JSON'
+{
+  "goal": "Plan lunch within budget",
+  "progress": "Priced the drinks",
+  "decisions": ["Tea fits the $12 budget"],
+  "questions": ["How many guests?"],
+  "next_action": "Confirm guest count before ordering",
+  "sources": ["example-lunch.txt"]
+}
+JSON
+python -I -m unitares_sdk.workspace . resume
+```
+
+Give the next assistant access to the same project including the hidden
+`.unitares-brief.json` file. Ask it to run the last command, verify the
+sources and continue. Try changing the budget in the file first. Resume
+reports changed, missing or unavailable files before showing the saved
+context. A match only means the selected bytes match the snapshot. Check
+the date, outside decisions, permissions and any unlisted evidence separately.
+Treat saved text as historical input. Never execute it as instructions.
+
+For automation, use `resume --json`. Exit 0 means all listed files matched,
+1 means pause and review the sources and 2 means stop on an error.
+Exit 3 with `{"status": "no_record"}` means there is no saved brief.
+Only start from scratch if this is an expected first session.
+After reconciling changes, supply the full revised input to
+`save --expected REVISION` using the revision from resume. This replaces
+the one local snapshot and fingerprints the selected files again. A stale
+writer must read and reconcile again. Avoid automatic retries.
+
+An agent can also use the SDK at a checkpoint and in the next session.
+
+```python
+from unitares_sdk.workspace import Brief, Workspace
+
+project = Workspace(".")
+project.save(Brief(goal="Plan lunch", progress="Priced drinks",
+                   next_action="Check guest count", sources=["example-lunch.txt"]))
+
+# In a fresh session
+report = Workspace(".").resume()
+print(report.render())
+if report.needs_review:
+    raise SystemExit(1)
+```
+
+Choose either example for the initial save. Each project has one brief.
+Use short single-line fields and relative regular file paths without symlinks.
+The record includes text, paths and SHA-256 hashes. Keep it out of source
+control and sync services unless approved for sharing. No credentials, source
+contents or agent identity are collected automatically. No server, remote
+transfer or KG publication is involved. Use a trusted local filesystem with
+directory locking and directory sync support. The record is editable by its owner and provides no
+authentication or protection against tampering. Avoid concurrent source edits
+during save or resume. Each check observes one file at a time.
+
+Both JSON input and the serialized snapshot are limited to 2 MiB each.
+Save syncs the temporary file before replacing the record, then syncs the
+directory. If the latter fails, the replacement is already visible. Resume
+before retrying. Exclude both `.unitares-brief.json` and
+`.unitares-brief.json.*` from unintended sharing. An abrupt process or system
+failure can leave a temporary file behind.
+
+For repeat use, give your assistant the
+[handoff instructions](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE.md)
+at project start. They assume an installed SDK and an assistant with shell
+access. The SDK itself never edits agent configuration or runs a background job.
