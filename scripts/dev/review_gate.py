@@ -5885,7 +5885,9 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
         next_step += ". " + _META_ONLY_GUIDANCE.rstrip(".")
     if other := [family for family in eligible if family != "meta"]:
         next_step += (". For an independent review from " + ", ".join(other)
-                      + ", use ./scripts/dev/review.sh record --independent with the verified model ID")
+                      + ", use ./scripts/dev/review.sh record FILE --independent "
+                      "--reviewer-name <verified-model-id> with an ID that identifies the family. "
+                      "Only hosted Muse uses --served-model")
     subject_phrase = (f"{sensitive[0]} is security-sensitive"
                       if sensitive else "this PR is classified as capability")
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "

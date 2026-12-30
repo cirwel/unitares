@@ -5228,7 +5228,9 @@ def test_the_notice_says_when_no_provider_is_eligible(monkeypatch, capsys):
     args = SimpleNamespace(base="origin/master", branch="x/y", budget=30)
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
     out = capsys.readouterr().out
-    assert "no other automated provider is eligible now" in out.lower() and "record --independent" in out
+    assert "no other automated provider is eligible now" in out.lower()
+    assert "record FILE --independent --reviewer-name <verified-model-id>" in out
+    assert "Only hosted Muse uses --served-model" in out
     assert "hosted:cli" in out and "--served-model" in out
 
 
