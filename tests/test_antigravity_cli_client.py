@@ -433,8 +433,17 @@ def test_silent_auth_failed_in_cli_log_kills_agy_under_1s_without_resumes(tmp_pa
     assert host_availability.classify(result["error"])["reason"] == "auth"
     if child_pid_file.exists():
         child_pid = int(child_pid_file.read_text().strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        # On Linux, os.kill(pid, 0) succeeds briefly while init reaps a killed
+        # orphaned grandchild under multi-core load; poll briefly before failing.
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail(f"grandchild pid {child_pid} still alive after silent-auth kill")
+            time.sleep(0.025)
 
 
 @pytest.mark.parametrize("trigger_browser_shim", [False, True])

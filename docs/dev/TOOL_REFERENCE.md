@@ -173,7 +173,7 @@ Main tools for sharing work and getting feedback
 
 Record a work check-in, save a checkpoint, and run synchronous assessment; prefer sync_state for the receipt envelope.
 UNITARES_CHECKIN_ASSESSOR=none returns a checkpoint receipt with no decision or verdict; use get_governance_metrics to read or call the separate simulate_update tool to preview.
-With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (observations and prior judgments); I=Information Integrity [0,1] (calibration and consistency features); S=Entropy [0,1] (deviations and activity features); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
+With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (divergence, outcome, and work-tool observations); I=Information Integrity [0,1] (per-agent calibration and consistency features); S=Entropy [0,1] (agent-local deviations and work-tool velocity); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
 
 Record a work check-in. After admission, a fresh checkpoint is accepted before synchronous EISV assessment; checkpoint acceptance and later state persistence have separate receipts. A server run with UNITARES_CHECKIN_ASSESSOR=none runs no assessment and returns the checkpoint receipt with assessor none and no decision, metrics or verdict. A keyed replay returns the original checkpoint without repeating assessment, and an assessment failure can leave the checkpoint accepted. On an assessment-bearing response, policy_evaluation preserves the inferred recommendation, decision carries the effective action, and enforcement reports posture and applied lifecycle effects. Default observe posture leaves inferred pauses advisory; existing lifecycle holds still apply. A single-use prediction_id comes back only when you supply confidence; without one outcome_event has nothing to grade this check-in against. It binds an identity on first call, but under strict identity a server-inferred binding is refused, so pass start_session's client_session_id. Neither no-write path is a parameter of this tool: get_governance_metrics reads the verdict without writing, and the separate simulate_update tool previews one without advancing state, though it still appends an audit event. sync_state reaches this same handler and wraps the result in the digest envelope; this canonical name returns the handler's raw payload unchanged.
 
@@ -324,9 +324,9 @@ Example H5 provenance fields:
 ~~~
 
 EISV FIELD CONTRACT:
-- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of prior decision scores, controller coherence level, complexity divergence, and available outcome, continuity and tool features.
-- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed calibration-error and controller-coherence trend blend, with available outcome-score consistency, continuity and tool-variety features. The handler's calibration input is lifetime fleet strategic error.
-- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed drift, regime-transition and complexity divergence blend, with available continuity and tool features. Assessment compares this index with thresholds and a learned baseline.
+- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of complexity divergence, non-echo outcome success, and caller-bound work-tool error rate (controller decision and coherence-level self-loops and continuity_E_input are excluded by default under SN1/SH1).
+- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed blend of eligible per-agent tactical calibration accuracy, non-echo outcome-score consistency, and continuity_I_input (legacy controller coherence-trend, unique_tools_ratio, and fleet strategic bins are excluded by default under SN1/SH1).
+- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed blend of agent-local drift, complexity divergence, continuity_S_input, and caller-bound work-tool call velocity (controller regime-transition and shared fleet drift are excluded by default under SN1/SD1). Assessment compares this index with thresholds and a learned baseline.
 - V — Valence [-1, 1]: With behavioral-sensor inputs: separately EMA-smoothed raw E_obs - I_obs gap. Positive records a positive smoothed gap; negative records the reverse. Its smoothing rate differs from E and I, so it is not generally their current smoothed values subtracted.
 
 ### `get_governance_metrics`
@@ -339,7 +339,7 @@ EISV FIELD CONTRACT:
 
 Read one agent's current governance state without writing or minting; prefer check_working_state for the digest envelope.
 Requires proof sent with the call (client_session_id, X-Session-ID, or continuity_token); UNITARES_CHECKIN_ASSESSOR=none returns identity, status, write_gate, and latest checkpoint.
-With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (observations and prior judgments); I=Information Integrity [0,1] (calibration and consistency features); S=Entropy [0,1] (deviations and activity features); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
+With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (divergence, outcome, and work-tool observations); I=Information Integrity [0,1] (per-agent calibration and consistency features); S=Entropy [0,1] (agent-local deviations and work-tool velocity); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
 
 Read one agent's current governance state: it runs no cycle and mints no identity. It reads your own state only on proof sent with the call (start_session's client_session_id, an X-Session-ID header or a verified continuity_token), never a binding the server inferred; without it, or when it names no agent, the payload is an explicit 'unbound' one rather than a fresh agent. agent_id is not declared on /mcp/, which drops it, and it proves nothing about who is asking. Over REST, directly or through use_tool, it names the agent to read. Through use_tool on /mcp/ it does so unless you are bound as a different agent, which is refused (identity_mismatch); to read another agent while bound, use observe(action='agent', target_agent_id=...). On a server run with UNITARES_CHECKIN_ASSESSOR=none it returns identity, status, write_gate and the latest checkpoint instead of a state estimate. Use process_agent_update to log work and get a proceed/pause decision. check_working_state reaches this same handler and returns the digest envelope in place of this raw payload.
 
@@ -412,9 +412,9 @@ DEPENDENCIES:
 - Workflow: Call after process_agent_update to check current state
 
 EISV FIELD CONTRACT:
-- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of prior decision scores, controller coherence level, complexity divergence, and available outcome, continuity and tool features.
-- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed calibration-error and controller-coherence trend blend, with available outcome-score consistency, continuity and tool-variety features. The handler's calibration input is lifetime fleet strategic error.
-- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed drift, regime-transition and complexity divergence blend, with available continuity and tool features. Assessment compares this index with thresholds and a learned baseline.
+- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of complexity divergence, non-echo outcome success, and caller-bound work-tool error rate (controller decision and coherence-level self-loops and continuity_E_input are excluded by default under SN1/SH1).
+- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed blend of eligible per-agent tactical calibration accuracy, non-echo outcome-score consistency, and continuity_I_input (legacy controller coherence-trend, unique_tools_ratio, and fleet strategic bins are excluded by default under SN1/SH1).
+- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed blend of agent-local drift, complexity divergence, continuity_S_input, and caller-bound work-tool call velocity (controller regime-transition and shared fleet drift are excluded by default under SN1/SD1). Assessment compares this index with thresholds and a learned baseline.
 - V — Valence [-1, 1]: With behavioral-sensor inputs: separately EMA-smoothed raw E_obs - I_obs gap. Positive records a positive smoothed gap; negative records the reverse. Its smoothing rate differs from E and I, so it is not generally their current smoothed values subtracted.
 
 ### `simulate_update`
@@ -426,7 +426,7 @@ EISV FIELD CONTRACT:
 
 Simulate one governance cycle as a dry run without advancing state; to record work for real use process_agent_update.
 Still appends an auto_attest audit event; to read current state without proposing an update use check_working_state.
-With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (observations and prior judgments); I=Information Integrity [0,1] (calibration and consistency features); S=Entropy [0,1] (deviations and activity features); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
+With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (divergence, outcome, and work-tool observations); I=Information Integrity [0,1] (per-agent calibration and consistency features); S=Entropy [0,1] (agent-local deviations and work-tool velocity); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
 
 Run one governance cycle as a dry run and preview its decision and metrics from the current inputs, with no state advance. Not a no-op though: every call appends an auto_attest audit event, and dialectic conditions on a registered agent still cap complexity inside the preview. Use process_agent_update to record work for real, or check_working_state to read the current verdict without proposing an update. Coherence is tagged with coherence_source and coherence_role; legacy C(V) is controller telemetry, not a health score.
 
@@ -509,9 +509,9 @@ DEPENDENCIES:
 - Note: State is NOT modified - this is a dry run
 
 EISV FIELD CONTRACT:
-- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of prior decision scores, controller coherence level, complexity divergence, and available outcome, continuity and tool features.
-- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed calibration-error and controller-coherence trend blend, with available outcome-score consistency, continuity and tool-variety features. The handler's calibration input is lifetime fleet strategic error.
-- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed drift, regime-transition and complexity divergence blend, with available continuity and tool features. Assessment compares this index with thresholds and a learned baseline.
+- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of complexity divergence, non-echo outcome success, and caller-bound work-tool error rate (controller decision and coherence-level self-loops and continuity_E_input are excluded by default under SN1/SH1).
+- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed blend of eligible per-agent tactical calibration accuracy, non-echo outcome-score consistency, and continuity_I_input (legacy controller coherence-trend, unique_tools_ratio, and fleet strategic bins are excluded by default under SN1/SH1).
+- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed blend of agent-local drift, complexity divergence, continuity_S_input, and caller-bound work-tool call velocity (controller regime-transition and shared fleet drift are excluded by default under SN1/SD1). Assessment compares this index with thresholds and a learned baseline.
 - V — Valence [-1, 1]: With behavioral-sensor inputs: separately EMA-smoothed raw E_obs - I_obs gap. Positive records a positive smoothed gap; negative records the reverse. Its smoothing rate differs from E and I, so it is not generally their current smoothed values subtracted.
 
 ### `outcome_event`
@@ -524,7 +524,7 @@ EISV FIELD CONTRACT:
 
 Record a measurable outcome paired with the agent's snapshot to grade verdicts; prefer record_result for the digest envelope.
 UNITARES_CHECKIN_ASSESSOR=none attaches no snapshot; pass prediction_id from process_agent_update to bind confidence (self-attestation cannot override verification_source).
-With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (observations and prior judgments); I=Information Integrity [0,1] (calibration and consistency features); S=Entropy [0,1] (deviations and activity features); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
+With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (divergence, outcome, and work-tool observations); I=Information Integrity [0,1] (per-agent calibration and consistency features); S=Entropy [0,1] (agent-local deviations and work-tool velocity); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
 
 Record a measurable outcome paired with the calling agent's EISV snapshot, so verdicts can be graded against real outcomes; a server run with UNITARES_CHECKIN_ASSESSOR=none attaches no snapshot. Pass the single-use prediction_id from a process_agent_update reply to bind this to that check-in's confidence; while the binding is retained, identical retries return the canonical existing outcome, while conflicting reuse is rejected with PREDICTION_REUSE_CONFLICT and the canonical outcome ID. After the binding and canonical outcome expire together, the prediction_id can establish a new canonical submission. With neither a live prediction_id nor a confidence argument the server scrapes an earlier confidence and stamps the row calibration_excluded, so it trains nothing. A caller-supplied verification_source is downgraded to agent_reported_tool_result and provenance keys are stripped from detail, so the row is a self-attestation. record_result reaches this same handler and wraps the result in the digest envelope; this canonical name returns the handler's raw payload unchanged.
 
@@ -565,9 +565,9 @@ CURRENT CALIBRATION / PROVENANCE FIELDS:
 - response/detail corroboration metadata: corroboration_grade, evidence_weight, claim_risk, claimed_fields, verified_fields, unverified_fields. Agent-reported task_completed summaries with no independent evidence are claim_only and low-weight.
 
 EISV FIELD CONTRACT:
-- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of prior decision scores, controller coherence level, complexity divergence, and available outcome, continuity and tool features.
-- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed calibration-error and controller-coherence trend blend, with available outcome-score consistency, continuity and tool-variety features. The handler's calibration input is lifetime fleet strategic error.
-- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed drift, regime-transition and complexity divergence blend, with available continuity and tool features. Assessment compares this index with thresholds and a learned baseline.
+- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of complexity divergence, non-echo outcome success, and caller-bound work-tool error rate (controller decision and coherence-level self-loops and continuity_E_input are excluded by default under SN1/SH1).
+- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed blend of eligible per-agent tactical calibration accuracy, non-echo outcome-score consistency, and continuity_I_input (legacy controller coherence-trend, unique_tools_ratio, and fleet strategic bins are excluded by default under SN1/SH1).
+- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed blend of agent-local drift, complexity divergence, continuity_S_input, and caller-bound work-tool call velocity (controller regime-transition and shared fleet drift are excluded by default under SN1/SD1). Assessment compares this index with thresholds and a learned baseline.
 - V — Valence [-1, 1]: With behavioral-sensor inputs: separately EMA-smoothed raw E_obs - I_obs gap. Positive records a positive smoothed gap; negative records the reverse. Its smoothing rate differs from E and I, so it is not generally their current smoothed values subtracted.
 
 ### `calibration`
@@ -1279,7 +1279,7 @@ PARAMS:
 
 Analyze another agent's or the fleet's governance behavior; for your own state use get_governance_metrics.
 Actions: agent, compare, similar, anomalies, aggregate (unbound); telemetry, audit_events, outcome_evidence, bridge (require start_session binding).
-With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (observations and prior judgments); I=Information Integrity [0,1] (calibration and consistency features); S=Entropy [0,1] (deviations and activity features); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
+With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (divergence, outcome, and work-tool observations); I=Information Integrity [0,1] (per-agent calibration and consistency features); S=Entropy [0,1] (agent-local deviations and work-tool velocity); V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; positive=positive smoothed gap, negative=negative smoothed gap). Read primary_eisv_source / measurement_source for the producer; other producers share these field names.
 
 Analyze another agent's or the fleet's governance behavior. agent, compare, similar, anomalies and aggregate serve unbound callers; all but aggregate resolve from an in-memory snapshot that can lag other writers. telemetry, audit_events, outcome_evidence and bridge need a start_session binding and otherwise return a refusal shaped as success. On agent, omitting target_agent_id silently observes you when bound; anomalies writes an audit row per new finding. Use get_governance_metrics for your own state.
 
@@ -1303,9 +1303,9 @@ EXAMPLES:
 ~~~
 
 EISV FIELD CONTRACT:
-- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of prior decision scores, controller coherence level, complexity divergence, and available outcome, continuity and tool features.
-- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed calibration-error and controller-coherence trend blend, with available outcome-score consistency, continuity and tool-variety features. The handler's calibration input is lifetime fleet strategic error.
-- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed drift, regime-transition and complexity divergence blend, with available continuity and tool features. Assessment compares this index with thresholds and a learned baseline.
+- E — Energy [0, 1]: With behavioral-sensor inputs: smoothed blend of complexity divergence, non-echo outcome success, and caller-bound work-tool error rate (controller decision and coherence-level self-loops and continuity_E_input are excluded by default under SN1/SH1).
+- I — Information Integrity [0, 1]: With behavioral-sensor inputs: smoothed blend of eligible per-agent tactical calibration accuracy, non-echo outcome-score consistency, and continuity_I_input (legacy controller coherence-trend, unique_tools_ratio, and fleet strategic bins are excluded by default under SN1/SH1).
+- S — Entropy [0, 1]: With behavioral-sensor inputs: smoothed blend of agent-local drift, complexity divergence, continuity_S_input, and caller-bound work-tool call velocity (controller regime-transition and shared fleet drift are excluded by default under SN1/SD1). Assessment compares this index with thresholds and a learned baseline.
 - V — Valence [-1, 1]: With behavioral-sensor inputs: separately EMA-smoothed raw E_obs - I_obs gap. Positive records a positive smoothed gap; negative records the reverse. Its smoothing rate differs from E and I, so it is not generally their current smoothed values subtracted.
 
 | Action | Identity | Timeout (at most) | Older names |
