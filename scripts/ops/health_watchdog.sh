@@ -61,9 +61,29 @@ if [ -f "$REPO/scripts/dev/ports_catalog.py" ]; then
 fi
 
 if [ -n "$roster" ]; then
+    skip_csv=",${UNITARES_HEALTH_SKIP_PORTS:-},"
+    skip_csv="${skip_csv// /}"
     while IFS=$'\t' read -r name url accepted role; do
         [ -n "$url" ] || continue
-        [ "$role" = "governance" ] && governance_listed=1
+        if [ "$role" = "governance" ]; then
+            governance_listed=1
+        elif [ -n "${UNITARES_HEALTH_SKIP_PORTS:-}" ]; then
+            # Deployment wrappers may opt out optional governance-host services
+            # that are retired on a host via UNITARES_HEALTH_SKIP_PORTS (comma-
+            # separated ports, e.g. 8768,8770). The governance role is never
+            # skippable.
+            hostport="${url#*://}"
+            hostport="${hostport%%/*}"
+            probe_port=""
+            case "$hostport" in
+                *:*) probe_port="${hostport##*:}" ;;
+            esac
+            if [ -n "$probe_port" ]; then
+                case "$skip_csv" in
+                    *",$probe_port,"*) continue ;;
+                esac
+            fi
+        fi
         if check "$name" "$url" "$accepted"; then
             # Keyed off the registry's role marker, never off a port literal.
             # Matching the port here would be the same hand-kept coupling this

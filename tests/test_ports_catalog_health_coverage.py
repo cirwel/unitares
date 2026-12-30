@@ -278,3 +278,42 @@ def test_watchdog_external_probes_are_explicit(tmp_path):
     probes.unlink()
     subprocess.run(['bash', str(ops/WATCHDOG.name)], env=env, check=True)
     assert 'configured file is unreadable' in log.read_text()
+
+
+def test_watchdog_skip_ports_opt_out_never_skips_governance(tmp_path):
+    """UNITARES_HEALTH_SKIP_PORTS skips named optional ports, never governance."""
+    import os
+    import shutil
+
+    root = tmp_path / 'fixture'
+    ops = root / 'scripts/ops'
+    dev = root / 'scripts/dev'
+    ops.mkdir(parents=True)
+    dev.mkdir(parents=True)
+    shutil.copy2(WATCHDOG, ops / WATCHDOG.name)
+    shutil.copy2(CATALOG, dev / CATALOG.name)
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    curl = bin_dir / 'curl'
+    curl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$PROBE_TRACE"\ncase "$*" in *http_code*) printf 200;; *) printf \'{"database":{"status":"connected"}}\';; esac\n')
+    curl.chmod(0o755)
+    trace = tmp_path / 'trace'
+    log = tmp_path / 'log'
+    env = dict(
+        os.environ,
+        PATH=str(bin_dir) + ':' + os.environ['PATH'],
+        PROBE_TRACE=str(trace),
+        UNITARES_HEALTH_LOG=str(log),
+        UNITARES_PYTHON=sys.executable,
+        # 8767 is role=governance (must still be probed); 876 is a partial
+        # prefix (must not match 8768/8767); 8768 & 8770 are optional ports.
+        UNITARES_HEALTH_SKIP_PORTS='8767, 8768, 8770, 876',
+    )
+    env.pop('UNITARES_HEALTH_EXTRA_PROBES', None)
+    subprocess.run(['bash', str(ops / WATCHDOG.name)], env=env, check=True)
+    probed = trace.read_text()
+    assert ':8767/health' in probed
+    assert ':8788/health' in probed
+    assert ':8768/health' not in probed
+    assert ':8770/health' not in probed
+    assert not log.exists() or 'FAIL' not in log.read_text()
