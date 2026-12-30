@@ -32,6 +32,7 @@ source_files:
   - unitares/src/mcp_handlers/lifecycle/self_recovery.py
   - unitares/src/mcp_handlers/lifecycle/recovery_policy.py
   - unitares/src/mcp_handlers/schemas/file_claim.py
+  - unitares/src/mcp_handlers/support/file_claim.py
   - unitares/src/mcp_handlers/support/agent_auth.py
   - unitares/src/mcp_handlers/support/pause_ttl.py
   - unitares/src/agent_storage.py
@@ -54,7 +55,7 @@ source_files:
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.12.0` on 2026-12-30.
+contract `3.13.0` on 2026-12-30.
 
 1. **Keep process identity honest.** If your host has not bound this process,
    call `start_session(force_new=true)` once and reuse its `client_session_id`
@@ -241,10 +242,11 @@ workflow aliases); legacy `GOVERNANCE_TOOL_MODE` is ignored.
 - **Routine envelopes:** routine reads, write acks, fresh `start_session`, and
   routine `request_review` omit `raw_governance` (`response_shape: "routine"`).
   Never repeat `store_finding` to view its payload — each call mints a new row.
-- **File claims:** pass absolute paths to
-  `file_claim(action="claim", paths=["/abs/path"], reason="...")` before
-  multi-edit work others may touch. Advisory only; release with
-  `file_claim(action="release", all=true)`.
+- **Advisory file claims.** Before editing, check across checkouts with
+  `file_claim(action="check", client_session_id=...)` without filters.
+  For multi-edit work others may touch, claim absolute paths with
+  `file_claim(action="claim", paths=["/abs/path"], reason="...", work="org/repo#42")`.
+  The shared `work` label is optional. Check `claimed` and any `related_claims`.
 - **Active-call notices:** successful calls may return `knowledge_changes` (up
   to 3 row pointers). Read details first; acknowledge exact revision UUIDs via
   `use_tool(tool_name="knowledge", arguments={"action": "notices", "acknowledge": ["<revision-uuid>"]})`.

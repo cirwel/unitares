@@ -1,13 +1,46 @@
 # Local full PR review
 
 Ollama can review a full diff with read-only tools against a frozen PR head.
-Local reviews are supplemental. A local CLEAN result cannot fill a
-[required reviewer family](github-workflow-conventions.md#second-family-review).
-Published findings still need a response.
+A local review usually supplies advice. Published findings still need a
+response. One model can also supply a second independent family on a
+capability PR outside the [sensitive paths](github-workflow-conventions.md#second-family-review).
 
-The examples assume a checkout authorized to use the runner's GitHub CLI
-and Git fetch calls. Agents required to use `unitares-github` must use its
-supported review commands. The standalone local script calls GitHub directly.
+### Review with Muse Glimmer
+
+Use this command in a trusted checkout with the installed Ollama model.
+Omit `--record` to keep the review local.
+
+```sh
+unitares-github -- review local --pr NUMBER --model muse-glimmer-1.5:30b --record
+```
+
+The gate credits [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+as Meta when another independent hosted family passes. Both families must
+be outside the authors. The runner checks the local architecture and
+installed digest before inference. Each turn must return the exact model
+and show the approved digest and sufficient context in Ollama's loaded models.
+The runner resolves the target branch on `origin` and reads the pin from
+`scripts/dev/review_policy.json` at that commit. A tag update
+with a different digest needs a new policy review. These checks rely on
+the local Ollama service and the same trusted posters as other reviews.
+
+The gate requires a full review of the current head and diff, with a clean
+verdict or complete dispositions. A manual model name, a review of an
+earlier head or a targeted fix check cannot supply Meta coverage. An
+advisory review of selected files remains advisory.
+
+For a Muse finding, `review.sh dispose` binds the response to the original
+run ID, head and base. For [offline dispositions](github-workflow-conventions.md#recording-a-review-without-gh)
+on any PR, copy the full `muse-local@<digest>` name into `--reviewer` and the
+original review comment URL into `--cites`. The response closes findings only
+for that run. Only the latest verified full Muse review of the current head
+and diff can earn Meta credit.
+
+### Other local reviews
+
+Agents using `unitares-github` run `unitares-github -- review local` in
+the selected repository. The standalone script below calls GitHub and Git
+directly and requires authorization for both.
 
 ```sh
 scripts/dev/review-local.sh --pr NUMBER
@@ -16,7 +49,7 @@ scripts/dev/review-local.sh --pr NUMBER --second-family --record
 
 Gemma4 is the default for both configurations. The legacy `--second-family`
 flag selects `review.localSecondModel`. It changes only which model runs.
-Gemma, Qwen and other local models all follow the same supplemental review rules.
+Gemma, Qwen and other local models remain supplemental.
 
 Install Ollama and the models before running. Inference uses a local Ollama
 endpoint and accepts installed local GGUF or MLX `safetensors` models that
@@ -34,7 +67,7 @@ the runner checks the installed architecture to identify the model's lineage
 for cycle accounting. Pass `--model NAME` to override either model for one run.
 
 `--repo PATH` selects the repository without switching branches. The runner fetches
-the PR head/base, sends the complete diff, supplies source context from up to three changed files, and allows only read/search against the
+the PR head/base, sends the complete diff, supplies as many of the first three source excerpts as fit, and allows only read/search against the
 frozen head. Supplied context is labelled as runner-provided, never as model-requested tool calls. It never edits source, runs repository commands supplied by a model,
 or activates hooks/skills. Model output and provenance stay under the repository's
 common Git directory in `local-reviews/`. Source is sent only to a loopback Ollama
@@ -48,7 +81,7 @@ Generation and model-requested tools share one deadline (`--budget`, default
 posting. At expiry the runner interrupts the current call, records the local
 run as UNREVIEWED and exits 2. A late reply cannot publish a verdict.
 Context overflow, missing source context/inspection, incomplete generation, malformed output,
-and tool/time exhaustion fail as UNREVIEWED. No truncated full diff earns a pass.
+and tool/time exhaustion fail as UNREVIEWED. If no excerpt fits, the reviewer must use a read tool before returning a verdict. No truncated full diff earns a pass.
 
 Run the outage checks offline with
 `python3 -m pytest -m chaos tests/test_review_local.py tests/test_review_gate.py -q --no-cov`.
@@ -57,8 +90,10 @@ and an unavailable provider. They also check that an explicitly chosen alternate
 can finish an ordinary review while a sensitive change still needs independent coverage.
 
 Review without `--record` first when trying a new model. `--record` uses the provenance-aware gate in the runner checkout and explicitly posts
-through the canonical gate renderer, after verifying both PR head and base still
-match. Exit codes: 0 = CLEAN, 1 = FINDINGS, 2 = UNREVIEWED/error. A CLEAN exit does
+through the canonical gate renderer. Before posting, the runner rechecks the
+PR head, target branch name and its live tip, including after waiting for the
+PR lock. If any changed, rerun the review.
+Exit codes: 0 = CLEAN, 1 = FINDINGS, 2 = UNREVIEWED/error. A CLEAN exit does
 not itself assert CI green, family coverage, readiness, or authorization to merge.
 Assess findings independently and follow the normal gate/disposition workflow.
 

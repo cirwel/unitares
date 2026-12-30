@@ -68,3 +68,91 @@ transcripts. Invalid predecessor batches are logged exclusions (empty result).
 Count them separately. Invalid successor responses, including invented
 indices, count as unsuccessful. A missing answer has zero observed repeats,
 so always report errors alongside repeated work.
+
+## Rechecking a pass against the current files
+
+### From a terminal
+
+In a trusted POSIX checkout, run a test from the repository root. Give each
+test a stable, non-sensitive ID and list its inputs. For example, to check the
+completion evaluator itself, run
+
+```sh
+python3 -m scripts.dev.test_handoff run --id completion \
+  --file scripts/eval/completion_check.py --file src/outcome_corroboration.py \
+  --file pyproject.toml --file tests/conftest.py \
+  --file tests/test_completion_check.py --file tests/completion_check/synthetic-task-v0.json \
+  -- python3 -m pytest tests/test_completion_check.py -q --no-cov
+```
+
+A successor in the same checkout changes only `run` to `check`. Provide
+the expected command from trusted settings. The command after `--` is used
+for comparison only in this mode.
+
+```sh
+python3 -m scripts.dev.test_handoff check --id completion \
+  --file scripts/eval/completion_check.py --file src/outcome_corroboration.py \
+  --file pyproject.toml --file tests/conftest.py \
+  --file tests/test_completion_check.py --file tests/completion_check/synthetic-task-v0.json \
+  -- python3 -m pytest tests/test_completion_check.py -q --no-cov
+```
+
+A check prints JSON and exits 0 for a matching pass or 1 when a rerun is
+needed. Exit 2 with a diagnostic means the result was unavailable, busy or
+invalid. A run streams test output and returns the test exit code on normal
+completion. It invalidates the prior result before running, so an interrupted
+attempt cannot leave the older pass available. Stop the whole test process
+group if you must interrupt it. Killing only the wrapper can leave a test
+process running after its lock is released.
+
+Only the latest result per ID is kept in the ignored `.unitares/test-results/`
+directory. This file contains a tool result with the ID, timestamp, exit code
+and a digest on success. It omits raw arguments, file contents and output.
+Neither mode submits a server check-in. Use trusted storage. Anyone who can
+edit the file can change this advisory evidence. A matching pass says
+nothing about inputs missing from the list, executable permissions or the
+runtime environment. Keep terminal output private. Diagnostics can include
+local paths and test output goes directly to the terminal.
+
+### From Python
+
+The separate completion evaluator can compare a past test with a working tree
+even if the handoff omitted the last edit. A trusted local caller chooses the
+command and lists its source, tests, fixtures and configuration. For example,
+run this from a checkout containing `total.py` and `test_total.py`.
+
+```python
+from pathlib import Path
+import sys
+from scripts.eval.completion_check import LocalTest, evaluate_claim, parse_contract
+
+test = LocalTest(Path.cwd(), (sys.executable, "-m", "pytest", "test_total.py"),
+                 ("total.py", "test_total.py"))
+item = test.run("C1")
+```
+
+Save the returned item in the test check-in's `recent_tool_results` before the
+completion claim. At recovery, reconstruct the same local configuration from
+trusted settings without calling `run`. With the stored records in time order
+and the actual claim object from that list, evaluate the current files.
+
+```python
+checks = parse_contract({"checks": [{"id": "C1", "tool_kinds": ["test"]}]})
+report = evaluate_claim(checks, records, claim, local_tests={"C1": test})
+print(report["completion_check"]["recheck"])
+```
+
+A pass carries a SHA-256 digest of the check ID, command arguments and sorted
+relative paths with their file digests. Matching across checkout roots is
+intentional. The result includes its observation time so delayed submission
+does not move a pass past a newer failure. A mismatch, unreadable input or old
+pass without a digest requires a recheck. A recorded failure still needs a
+later pass. Omitting `local_tests` keeps historical replay independent of disk.
+
+Bind only evidence checks that accept test tool results at the
+`tool_observed` grade or below. Use distinct relative file paths. The checker normalizes redundant separators
+and dots and rejects symlinks below the chosen root. Only run trusted commands
+in a stable workspace. Recovery reads declared local
+paths and never executes a command from evidence. The digest cannot authenticate
+a report or cover undeclared dependencies, environment changes or edits reverted
+between the two snapshots. No live hook or server setting enables this option.

@@ -1,0 +1,1 @@
+- Clarified when to connect directly or use a plugin, which agents need separate hooks, and how the default edit lease service differs from advisory file claims.

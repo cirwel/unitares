@@ -44,6 +44,59 @@ from a second shell with its own `UNITARES_SESSION_FILE` and
 [Python SDK](../../agents/sdk/README.md) covers the same calls through its own
 method names and threads `client_session_id` for you.
 
+## Check for concurrent work
+
+Try this separate exercise **while both sessions are open**. Each client calls
+`start_session {"force_new":true}` once. Replace `A` and `B` below with the
+respective returned `client_session_id` values. Both clients need the same
+server with `file_claim` available. This example uses illustrative paths.
+
+Before editing, A checks the active work, then claims a file.
+
+```json
+file_claim {"action":"check","client_session_id":"A"}
+file_claim {"action":"claim","client_session_id":"A","paths":["/one/shop/src/login.py"],"reason":"Fix login timeout","work":"demo/shop#42"}
+```
+
+B is in another checkout. **Omit paths** to list active claims, including
+ones without labels. To narrow the results to this issue, check by `work` alone.
+
+```json
+file_claim {"action":"check","client_session_id":"B"}
+file_claim {"action":"check","client_session_id":"B","work":"demo/shop#42"}
+```
+
+Both checks can show A's path, holder, reason and expiry. An empty response
+only covers declared work. If `has_more` is true, the list is partial.
+Without a session, only named paths and their expiry are visible.
+
+If the agents agree to split the work, B can claim a test in its own checkout.
+
+```json
+file_claim {"action":"claim","client_session_id":"B","paths":["/two/shop/tests/test_login.py"],"reason":"Cover timeout","work":"demo/shop#42"}
+```
+
+Inspect `claimed` on each response. An exact path conflict returns
+`claimed=false` for the whole batch. Since these paths differ, B can succeed.
+From interface 3.13.0, B also sees A in `related_claims`. This shows one
+file per matching agent for up to three other agents. If `has_more_related`
+is true, check by `work` alone for a longer list. The label never reserves
+the issue.
+
+For a single file without an issue, agree on a repository name and relative
+path, such as `work="demo/shop//src/login.py"`. Each client still claims its own
+absolute path. One claim takes one exact label of up to 120 characters.
+An issue label and a file label won't match. For long paths, share a short
+issue label instead. The server cannot infer that two
+unlabelled paths share a repository or detect edits nobody declared.
+
+Each session releases its own files when done.
+
+```json
+file_claim {"action":"release","client_session_id":"A","paths":["/one/shop/src/login.py"]}
+file_claim {"action":"release","client_session_id":"B","paths":["/two/shop/tests/test_login.py"]}
+```
+
 ## Process A
 
 ### 1. Search before doing anything

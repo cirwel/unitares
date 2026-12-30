@@ -26,6 +26,11 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$PROJECT_ROOT"
 
+if [[ "${1:-}" == local ]]; then
+    shift
+    exec python3 scripts/dev/review_local.py "$@"
+fi
+
 BACKGROUND=false
 REVIEWER_TAG=""
 PREV_REVIEWER=false
