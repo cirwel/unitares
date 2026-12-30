@@ -172,6 +172,35 @@
     </div>`;
   }
 
+  function activeClaims() {
+    const { data, source } = MODEL.fileClaims || { source: "unavailable" };
+    let content;
+    if (!data) {
+      content = "Could not read file claims.";
+    } else if (data.totals) {
+      const { files, holders } = data.totals;
+      content = files
+        ? `<b>${files}</b> file${files === 1 ? "" : "s"} claimed by <b>${holders}</b> agent${holders === 1 ? "" : "s"}. Ask a connected agent to list file claims for details, or sign in via Security if configured.`
+        : "No active file claims.";
+    } else {
+      const rows = data.claims.map((c) => `
+        <div style="display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--space-3);padding:var(--space-3) 0;border-top:var(--hairline) solid var(--line)">
+          <div style="flex:2 1 220px"><b>${esc(c.holder)}</b> ${c.work ? `<span class="tag">${esc(c.work)}</span>` : ""}
+            <div>${esc(c.reason)}</div></div>
+          <span class="mono" style="flex:2 1 240px">${esc(c.path)}</span>
+          <time class="fresh" datetime="${esc(c.expires_at)}" title="${esc(new Date(c.expires_at).toLocaleString())}">until ${clock(c.expires_at)}</time>
+        </div>`).join("");
+      content = (rows || "No active file claims.") +
+        (data.has_more ? `<p>Showing the newest ${data.claims.length} claims.</p>` : "");
+    }
+    return `<section class="panel" style="padding:var(--space-5);margin-bottom:var(--space-5)">
+      <div class="panel-head"><h2>Active file claims</h2><span class="spring"></span>
+        <span class="src-badge ${esc(source)}">${esc(source)}</span></div>
+      <p class="fresh">Agents share planned edits with <code>file_claim</code>. Undeclared work is invisible here.</p>
+      <div style="overflow:auto;max-height:18rem;overflow-wrap:anywhere;font-size:var(--text-sm)">${content}</div>
+    </section>`;
+  }
+
   function render() {
     let rows = MODEL.events.slice();
     if (filter === "important") rows = rows.filter((e) => importantSev(e.severity));
@@ -183,7 +212,7 @@
       .map(([v, t]) => `<button class="theme-toggle act-f" data-f="${v}" style="${v === filter ? "border-color:var(--accent);color:var(--accent)" : ""}">${esc(t)}</button>`).join("");
 
     $("#act-mount").innerHTML =
-      continuity() + histogram() +
+      activeClaims() + continuity() + histogram() +
       `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:var(--space-3)">
          ${chips}<span class="spring"></span><span class="src-badge ${MODEL.source}">${MODEL.source}</span></div>
        <div class="panel" style="padding:var(--space-4) var(--space-5)">
@@ -192,10 +221,20 @@
     document.querySelectorAll(".act-f").forEach((b) => b.onclick = () => { filter = b.dataset.f; render(); });
   }
 
+  let generation = 0;
+  function clear() {
+    // A visit to Security can change who is allowed to see these paths.
+    generation++;
+    MODEL.fileClaims = null;
+    $("#act-mount").replaceChildren();
+  }
+
   async function load() {
-    const r = await DATA.activity();
-    MODEL = { events: r.data.events || [], buckets: r.data.buckets || [], operational: r.data.operational || null, windowMin: r.data.windowMin || 60, bucketMin: r.data.bucketMin || 5, source: r.source };
+    const current = ++generation;
+    const [r, fileClaims] = await Promise.all([DATA.activity(), DATA.fileClaims?.()]);
+    if (current !== generation) return;
+    MODEL = { fileClaims, events: r.data.events || [], buckets: r.data.buckets || [], operational: r.data.operational || null, windowMin: r.data.windowMin || 60, bucketMin: r.data.bucketMin || 5, source: r.source };
     render();
   }
-  window.Activity = { load };
+  window.Activity = { load, clear };
 })();

@@ -4795,6 +4795,191 @@ def test_passing_families_counts_trusted_passing_records_only():
     assert rg.passing_families(comments, k, native) == {"google", "openai"}
 
 
+def _muse_review(key, **kw):
+    pin = json.loads(rg.POLICY_FILE.read_text())["muse_glimmer_digest"]
+    fields = dict(verdict="CLEAN", findings=0, disposed=False,
+                  reviewer=rg.MUSE_REVIEWER_PREFIX + pin, model=rg.MUSE_MODEL,
+                  review_id="1" * 32)
+    return full_record(key, **(fields | kw))
+
+
+def test_muse_is_meta_for_authorship_only(repo):
+    for label in ("ollama/muse-glimmer-1.5:30b", "meta-models/Muse-Glimmer-1.5-30B", "llama-4"):
+        assert rg.signature_author_families(_signed(label)) == {"meta"}
+        assert rg._review_credit(label, "") is None
+    assert "meta" not in rg.eligible_families({"openai"}, set())
+    assert rg.record_family(_muse_review("k" * 64)) is None
+    assert "scripts/dev/review_local.py" in rg.WAIVER_NEVER
+    assert rg.sensitive_paths(["scripts/dev/review_local.py"])
+
+
+def test_muse_reserves_one_budget_family_but_no_general_credit(monkeypatch):
+    monkeypatch.setattr(rg, "ROUND_CAP_ENABLED", True)
+    record = _muse_review("d" * 64)
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{
+        "scope": "full", "head": record.head, "key": record.key,
+        "family": None, "budget_family": "meta", "run_id": record.review_id,
+    }])
+    reserved = rg.inflight_budget_rounds(rg.CodexRounds(), 42)
+    assert reserved.cycles[0].families == {"meta"}
+    assert rg.codex_rounds([_app_comment(record)], [], []).cycles[0].families == {"meta"}
+    assert not rg.passing_families([_app_comment(record)], record.key)
+
+
+def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
+    k = "a" * 64
+    policy = json.loads(rg.POLICY_FILE.read_text())
+    monkeypatch.setattr(rg, "git", lambda *a: json.dumps(policy))
+    monkeypatch.setattr(rg, "diff_key", lambda *a: k)
+
+    def pair(*comments, head="a" * 40, families={"google"}, authors={"openai"},
+             changed=["feature.py"], capability=True):
+        return rg.with_muse_pair(families, list(comments), k, authors, "origin/master",
+                                 head, changed, capability)
+
+    clean = _comment(_muse_review(k))
+    assert rg.muse_reviewer_for({"google"}, {"openai"}, "origin/master", ["new.py"], True)
+    hint = rg.second_family_check("success", "ok", [], {"google"}, {"openai"},
+                                  capability=True, muse_eligible=True)[1]
+    assert rg.MUSE_MODEL in hint
+    assert pair(clean) == {"google", "meta"}
+    assert pair(clean, families=set()) == set()
+    assert pair(clean, families={"openai"}) == {"openai"}
+    assert pair(clean, authors=set()) == {"google"}
+    assert pair(clean, authors={"openai", "meta"}) == {"google"}
+    assert pair(clean, capability=False) == {"google"}
+    for paths in (None, [], ["src/oauth_provider.py", "ok.py"], ["scripts/dev/review.sh"]):
+        assert pair(clean, changed=paths) == {"google"}
+    for changes in (dict(model=""), dict(model="muse-glimmer:latest"), dict(review_id=""),
+                    dict(head="b" * 40), dict(reviewer="ollama-local"), dict(scope="legacy"),
+                    dict(reviewer="muse-local@" + "0" * 64), dict(scope="full-required")):
+        assert pair(_comment(_muse_review(k, **changes))) == {"google"}
+    assert pair(_comment(_muse_review(k), association="NONE")) == {"google"}
+    assert pair(_comment(_muse_review("b" * 64))) == {"google"}
+    finding = _muse_review(k, verdict="FINDINGS", findings=1)
+    answer = _comment(_muse_review(k, verdict="FINDINGS", findings=1, disposed=True),
+                      text="1. Rebutted. The guard rejects incomplete results.")
+    assert pair(_comment(finding)) == {"google"}
+    assert pair(answer) == {"google"}
+    assert pair(_comment(finding), answer) == {"google", "meta"}
+    assert pair(_comment(finding), answer, head="9" * 40) == {"google"}
+    incomplete = _muse_review(k, verdict="FINDINGS", findings=1, disposed=True, scope="full-required")
+    assert pair(_comment(finding), _comment(incomplete)) == {"google"}
+    newer = _muse_review(k, verdict="FINDINGS", findings=1, review_id="2" * 32)
+    assert pair(_comment(finding), answer, _comment(newer)) == {"google"}
+    assert pair(answer, _comment(finding)) == {"google"}
+    assert pair(_comment(newer), answer) == {"google"}
+    finding.model = ""
+    assert pair(_comment(finding), answer) == {"google"}
+    policy["second_family_paths"] = [None]
+    assert pair(clean) == {"google"}
+    policy.clear()
+    assert pair(clean) == {"google"}
+
+
+def test_muse_offline_disposition_must_cite_the_exact_verified_run(repo, tmp_path, capsys):
+    _git(repo, "checkout", "-q", "master")
+    policy = repo / "scripts/dev/review_policy.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(rg.POLICY_FILE.read_text())
+    _git(repo, "add", "scripts")
+    _git(repo, "commit", "-qm", "pin Muse")
+    _git(repo, "checkout", "-q", "feature")
+    _pushed(repo, tmp_path)
+    key = rg.diff_key("origin/master", "HEAD")
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "origin/master")
+    source = _muse_review(key, verdict="FINDINGS", findings=1, head=head, base=base)
+    url = "https://github.com/example/repo/pull/42#issuecomment-100"
+    original = _comment(source, url=url)
+    assert rg.muse_reviewer_for({"google"}, {"openai"}, "origin/master", ["feature.py"], True) == source.reviewer
+    reply = tmp_path / "reply.txt"
+    reply.write_text("1. Rebutted. Verified with a focused test.\n")
+    assert rg.main(["dispose", str(reply), "--emit", "--findings", "1",
+                    "--reviewer", source.reviewer, "--cites", url]) == 0
+    answer = {"author_association": "OWNER", "body": capsys.readouterr().out}
+
+    def pair(*comments, target=head):
+        return rg.with_muse_pair({"google"}, list(comments), key, {"openai"}, "origin/master",
+                                 target, ["feature.py"], True)
+
+    assert pair(original, answer) == {"google", "meta"}
+    assert pair(original, dict(answer, body=answer["body"].replace("\n", "\r\n"))) == {"google", "meta"}
+    assert pair(dict(original, html_url=""), answer) == {"google"}
+    assert pair(original, answer, target="9" * 40) == {"google"}
+    assert pair(original, dict(answer, author_association="NONE")) == {"google"}
+    assert pair(original, dict(answer, body=answer["body"].replace(url, url + "0") + url)) == {"google"}
+    newer = _muse_review(key, verdict="FINDINGS", findings=1, head=head, base=base,
+                         review_id="2" * 32)
+    second = _comment(newer, url=url + "1")
+    assert pair(original, second, answer) == {"google"}
+    assert rg.latest_matching([original, second, answer], key).url == second["html_url"]
+    assert rg.latest_matching([original, second, answer, answer], key).url == second["html_url"]
+    assert rg.latest_matching([original, answer], key).status()[0] == "success"
+
+
+def test_muse_and_hosted_dispositions_do_not_consume_each_others_findings():
+    key = "d" * 64
+    muse = _comment(_muse_review(key, verdict="FINDINGS", findings=1), url="muse")
+    hosted = _comment(full_record(key, "FINDINGS", 1, False, "gemini"), url="hosted")
+    reply = _comment(_muse_review(key, verdict="FINDINGS", findings=1, disposed=True))
+    other = _comment(full_record(key, "FINDINGS", 1, True, "gemini"))
+    for reviews in ([muse, hosted], [hosted, muse]):
+        assert rg.latest_matching([*reviews, reply], key).url == "hosted"
+        assert rg.latest_matching([*reviews, other], key).url == "muse"
+        assert rg.latest_matching([*reviews, reply, other], key).status()[0] == "success"
+
+
+def test_muse_local_credit_tracks_remote_head_even_on_same_diff(monkeypatch):
+    k = "d" * 64
+    info = {"headRefOid": "b" * 40, "baseRefName": "master",
+            "state": "OPEN", "body": "Classification: capability"}
+    monkeypatch.setattr(rg, "pr_view", lambda pr: info)
+    monkeypatch.setattr(rg, "diff_key", lambda *args: k)
+    monkeypatch.setattr(rg, "git", lambda *args: rg.POLICY_FILE.read_text())
+
+    def coverage(head):
+        comments = [_comment(_muse_review(k, head=head))]
+        return rg.with_local_muse_pair({"google"}, comments, k, {"openai"},
+                                       "origin/master", 5, ["feature.py"], True)
+
+    assert coverage("a" * 40) == {"google"}
+    assert coverage("b" * 40) == {"google", "meta"}
+    info["baseRefName"] = "release"
+    assert coverage("b" * 40) == {"google"}
+
+
+@pytest.mark.parametrize("paths,commits,status", [
+    (["feature.py"], set(), "success"),
+    (["feature.py"], {"meta"}, "action_required"),
+    (["feature.py", "src/oauth_provider.py"], set(), "action_required"),
+    (None, set(), "action_required"),
+])
+def test_ci_muse_pair_uses_trusted_base(monkeypatch, paths, commits, status):
+    key = "a" * 64
+    comments = [_comment(full_record(key, "CLEAN", 0, False, "glm-5.3")), _comment(_muse_review(key))]
+    monkeypatch.setattr(rg, "gh_json", lambda *a: {
+        "state": "open", "head": {"sha": "a" * 40, "ref": "codex/feat"},
+        "base": {"ref": "release"}, "body": "Classification: capability\n" + _signed("gpt-6")})
+    def git(*args, **kw):
+        if args[0] == "show":
+            assert args[1] == "origin/release:scripts/dev/review_policy.json"
+            return rg.POLICY_FILE.read_text()
+        return ""
+    monkeypatch.setattr(rg, "git", git)
+    monkeypatch.setattr(rg, "base_merge_equivalents", lambda *a, **kw: [])
+    monkeypatch.setattr(rg, "base_policy_paths", lambda base: rg.second_family_paths())
+    monkeypatch.setattr(rg, "changed_paths", lambda *a: paths)
+    monkeypatch.setattr(rg, "commit_author_families", lambda *a, **kw: commits)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: comments)
+    monkeypatch.setattr(rg, "read_native", lambda *a: rg.NativeReview([]))
+    posted = []
+    monkeypatch.setattr(rg, "post_check", lambda *a: posted.append(a))
+    assert rg.cmd_ci(SimpleNamespace(repo="o/r", pr=42, post_status=True)) == 0
+    assert posted[0][3] == status
+
+
 def test_a_sensitive_diff_needs_two_families_before_the_check_passes():
     held = rg.second_family_check("success", "clean (antigravity)",
                                   ["src/oauth_provider.py", "x"], {"google"}, {"openai"})
@@ -10195,6 +10380,65 @@ def test_grok_build_host_requires_explicit_valid_model_stamp(repo):
     _git(repo, "commit", "-q", "-m", "fix: adjust gate [model:grok-build]")
     git_head = _git(repo, "rev-parse", "HEAD")
     assert rg.commit_author_families(git_base, git_head, repo="cirwel/unitares", body="") == {"xai"}
+
+
+def test_meta_authorship_and_no_generic_meta_credit_after_muse_merge(repo, monkeypatch):
+    # Standalone _author_model_family preserves `meta` author exclusion in signatures AND commits.
+    for label in ("ollama/muse-glimmer-1.5:30b", "meta-models/Muse-Glimmer-1.5-30B", "llama-4"):
+        assert rg.signature_author_families(_signed(label)) == {"meta"}, label
+    git_base = _git(repo, "rev-parse", "master")
+    (repo / "meta_author.txt").write_text("m1\n")
+    _git(repo, "add", "meta_author.txt")
+    _git(repo, "commit", "-q", "-m", "feat: draft [model:muse-glimmer-1.5:30b]")
+    head1 = _git(repo, "rev-parse", "HEAD")
+    assert rg.commit_author_families(git_base, head1, repo="cirwel/unitares", body="") == {"meta"}
+    (repo / "meta_author.txt").write_text("m2\n")
+    _git(repo, "commit", "-qam", "fix: tweak [model:llama-4]")
+    head2 = _git(repo, "rev-parse", "HEAD")
+    assert rg.commit_author_families(git_base, head2, repo="cirwel/unitares", body="") == {"meta"}
+
+    # Generic host/model stamps NEVER grant ordinary `meta` review credit.
+    key, head, base = "d" * 64, "a" * 40, "b" * 40
+    for rev, mod in (
+        ("cursor", rg.MUSE_MODEL),
+        ("cursor", "llama-4"),
+        ("t3", "meta-llama/llama-4"),
+        ("antigravity", "llama-4"),
+        ("cursor:llama-4", ""),
+        ("muse-reviewer", ""),
+    ):
+        assert rg._review_credit(rev, mod) is None, (rev, mod)
+        rec = full_record(key, "CLEAN", 0, False, rev, model=mod, head=head, base=base)
+        assert rg.record_family(rec) is None, (rev, mod)
+        assert rg.passing_families([_comment(rec)], key) == set(), (rev, mod)
+
+    # `with_muse_pair` stays limited to eligible non-sensitive capability PRs and valid markers.
+    policy = json.loads(rg.POLICY_FILE.read_text())
+    monkeypatch.setattr(rg, "git", lambda *a: json.dumps(policy))
+    monkeypatch.setattr(rg, "diff_key", lambda *a: key)
+    muse_ok = _comment(_muse_review(key, head=head, base=base))
+    # Ordinary sensitive / gate paths (including this PR's paths) get no Muse credit.
+    assert rg.with_muse_pair(
+        {"openai"}, [muse_ok], key, {"google"}, "origin/master",
+        head, ["scripts/dev/review_gate.py"], capability=True,
+    ) == {"openai"}
+    assert rg.with_muse_pair(
+        {"openai"}, [muse_ok], key, {"google"}, "origin/master",
+        head, ["feature.py"], capability=False,
+    ) == {"openai"}
+    # Eligible non-sensitive capability PR still pairs cleanly.
+    assert rg.with_muse_pair(
+        {"openai"}, [muse_ok], key, {"google"}, "origin/master",
+        head, ["feature.py"], capability=True,
+    ) == {"openai", "meta"}
+    # Malformed/conflicting marker metadata (e.g. executedModel=null) invalidates Muse credit too.
+    bad_muse = dict(muse_ok, body=muse_ok["body"].replace(" -->", " executedModel=null -->", 1))
+    assert bad_muse["body"] != muse_ok["body"]
+    assert rg.parse_record(bad_muse["body"]).unverified_model is True
+    assert rg.with_muse_pair(
+        {"openai"}, [bad_muse], key, {"google"}, "origin/master",
+        head, ["feature.py"], capability=True,
+    ) == {"openai"}
 
 
 def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path):
