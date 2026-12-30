@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Callable
 
@@ -36,14 +37,19 @@ def install_agent_state_isolation(
     setattr_fn(agent_monitor_state, "project_root", root)
 
     def _wrap_persisted_state(orig_fn):
+        root_str = str(root)
+
         def _wrapped(self, *args, **kwargs):
             prev = getattr(_imports, "_project_root", None)
             if prev is None or Path(prev).resolve() == real_repo_root:
+                had_root = root_str in sys.path
                 _imports._project_root = root
                 try:
                     return orig_fn(self, *args, **kwargs)
                 finally:
                     _imports._project_root = prev
+                    if not had_root:
+                        sys.path[:] = [p for p in sys.path if p != root_str]
             return orig_fn(self, *args, **kwargs)
 
         return _wrapped

@@ -64,7 +64,9 @@ Each successful shard attempts to publish a separate `timings-<python>-<shard>`
 artifact for 14 days. In `shard-timing.json`, `seconds` maps file paths to
 the sum of pytest report durations, including setup and teardown.
 `session_seconds` measures the interval from plugin configuration to the
-session finish hook. To rebalance again, compare per-file medians from
+session finish hook in single-process `shard_timing.py` runs, and the outer
+parallel shard wall-clock interval across workers when merged by
+`run_shard_parallel.py`. To rebalance again, compare per-file medians from
 complete runs on the same interpreter, sum by the actual workflow selector,
 and compare the slowest totals on both versions. Check Actions job start
 times separately for runner delays. The selector never reads downloaded

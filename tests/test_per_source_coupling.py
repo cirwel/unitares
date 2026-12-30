@@ -168,10 +168,12 @@ class TestBehavioralObsSourceDisclosure:
         that comes back from a restart unable to say what it observed.
         """
         import json
+        import sys
         from pathlib import Path
         import src._imports as _imports
 
         monkeypatch.setattr(_imports, "_project_root", tmp_path)
+        monkeypatch.setattr(sys, "path", list(sys.path))
         monkeypatch.setenv("UNITARES_SENSOR_COUPLING", "behavioral_only")
         m = UNITARESMonitor(agent_id="obs_src_persist", load_state=False)
         _run(m, "physical")

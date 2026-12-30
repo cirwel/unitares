@@ -11,21 +11,23 @@ per-worker pytest caches and sentinel logs, combines per-worker coverage into
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from typing import Mapping, Sequence
 
 
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_FILE_WEIGHT = 1.5
+INTERRUPT_GRACE_SECONDS = 5.0
 
 # Advisory per-file seconds from hosted CI Python 3.14 shard-timing artifacts
 # (run 52641973889). Used only to balance worker assignment via LPT packing;
@@ -172,12 +174,83 @@ def partition_files(
     return buckets
 
 
-def coverage_enabled(pytest_args: Sequence[str]) -> bool:
-    """Return True when pytest args request pytest-cov collection."""
-    for arg in pytest_args:
-        if arg == "--cov" or arg.startswith("--cov="):
-            return True
-    return False
+def _split_opt_string(raw: str) -> list[str]:
+    try:
+        return shlex.split(raw)
+    except ValueError:
+        return raw.split()
+
+
+def _extract_override_addopts(args: Sequence[str]) -> tuple[bool, list[str]]:
+    """Return (has_addopts_override, tokens) from -o/--override-ini flags."""
+    overridden = False
+    tokens: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        val: str | None = None
+        if arg in ("-o", "--override-ini") and i + 1 < len(args):
+            val = args[i + 1]
+            i += 2
+        elif arg.startswith("-o") and len(arg) > 2:
+            val = arg[2:]
+            i += 1
+        elif arg.startswith("--override-ini="):
+            val = arg.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+        key, sep, opt_val = val.partition("=")
+        if sep and key.strip() == "addopts":
+            overridden = True
+            tokens = _split_opt_string(opt_val)
+    return overridden, tokens
+
+
+def _pyproject_addopts(cwd: Path | None) -> list[str]:
+    if cwd is None:
+        return []
+    pyproject = cwd / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("addopts")
+    if isinstance(raw, str):
+        return _split_opt_string(raw)
+    if isinstance(raw, list):
+        return [str(item) for item in raw]
+    return []
+
+
+def coverage_enabled(
+    pytest_args: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> bool:
+    """Return True when effective pytest options request pytest-cov collection."""
+    eff_env = os.environ if env is None else env
+    addopts_env = _split_opt_string(eff_env.get("PYTEST_ADDOPTS", ""))
+    overridden_env, override_tokens_env = _extract_override_addopts(addopts_env)
+    overridden_cli, override_tokens_cli = _extract_override_addopts(pytest_args)
+
+    tokens: list[str] = []
+    if overridden_cli:
+        tokens.extend(override_tokens_cli)
+    elif overridden_env:
+        tokens.extend(override_tokens_env)
+    else:
+        tokens.extend(_pyproject_addopts(cwd))
+    tokens.extend(addopts_env)
+    tokens.extend(pytest_args)
+
+    if "--no-cov" in tokens:
+        return False
+    return any(arg == "--cov" or arg.startswith("--cov=") for arg in tokens)
 
 
 def _extract_summary_line(log_text: str) -> str:
@@ -242,6 +315,10 @@ def _merge_timings(
     destination: Path,
     wall_seconds: float,
 ) -> None:
+    try:
+        destination.unlink(missing_ok=True)
+    except OSError:
+        pass
     merged: dict[str, float] = {}
     for path in worker_timing_files:
         if not path.is_file():
@@ -283,7 +360,7 @@ def run_parallel(
     files = expand_targets(raw_targets, cwd=base)
     worker_count = resolve_worker_count(workers, max_workers, len(files))
     buckets = partition_files(files, worker_count)
-    use_cov = coverage_enabled(pytest_args)
+    use_cov = coverage_enabled(pytest_args, cwd=base)
     target_cov = (
         coverage_file
         if coverage_file is not None
@@ -307,7 +384,7 @@ def run_parallel(
     def _terminate_children(_signum: int, _frame: object) -> None:
         nonlocal interrupted
         interrupted = True
-        for _, proc, _, _, _ in procs:
+        for _, proc, _, _, _ in list(procs):
             if proc.poll() is None:
                 proc.terminate()
 
@@ -320,6 +397,8 @@ def run_parallel(
         signal.signal(signal.SIGINT, _terminate_children)
 
         for idx, bucket in enumerate(buckets):
+            if interrupted:
+                break
             log_path = workdir / f"worker-{idx}.log"
             agent_state_root = workdir / f"agent_state_w{idx}"
             agent_state_root.mkdir()
@@ -358,17 +437,44 @@ def run_parallel(
                     stderr=subprocess.STDOUT,
                 )
             procs.append((idx, proc, log_path, bucket, time.monotonic()))
+            if interrupted:
+                if proc.poll() is None:
+                    proc.terminate()
+                break
 
-        def _wait_worker(
-            entry: tuple[int, subprocess.Popen[bytes], Path, list[str], float],
-        ) -> tuple[int, int, float, int, Path]:
-            w_idx, w_proc, w_log, w_bucket, w_started = entry
-            w_rc = w_proc.wait()
-            w_elapsed = time.monotonic() - w_started
-            return w_idx, w_rc, w_elapsed, len(w_bucket), w_log
+        pending = list(procs)
+        completed: dict[int, tuple[int, int, float, int, Path]] = {}
+        interrupt_deadline: float | None = None
+        while pending:
+            if interrupted:
+                if interrupt_deadline is None:
+                    interrupt_deadline = time.monotonic() + INTERRUPT_GRACE_SECONDS
+                    for _, proc, _, _, _ in pending:
+                        if proc.poll() is None:
+                            proc.terminate()
+                elif time.monotonic() >= interrupt_deadline:
+                    for _, proc, _, _, _ in pending:
+                        if proc.poll() is None:
+                            proc.kill()
+            still_pending = []
+            for entry in pending:
+                w_idx, w_proc, w_log, w_bucket, w_started = entry
+                w_rc = w_proc.poll()
+                if w_rc is not None:
+                    completed[w_idx] = (
+                        w_idx,
+                        w_rc,
+                        time.monotonic() - w_started,
+                        len(w_bucket),
+                        w_log,
+                    )
+                else:
+                    still_pending.append(entry)
+            pending = still_pending
+            if pending:
+                time.sleep(0.05)
 
-        with ThreadPoolExecutor(max_workers=worker_count) as waiter:
-            results = list(waiter.map(_wait_worker, procs))
+        results = [completed[idx] for idx, _, _, _, _ in procs]
 
         for _, rc, _, _, _ in results:
             if rc != 0 and overall_rc == 0:
@@ -400,6 +506,11 @@ def run_parallel(
         )
 
         if interrupted:
+            if shard_timings is not None:
+                try:
+                    shard_timings.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return 130
 
         if use_cov:
@@ -410,8 +521,14 @@ def run_parallel(
                 cwd=base,
             )
 
-        if shard_timings is not None and overall_rc == 0:
-            _merge_timings(worker_timing_files, shard_timings, wall_elapsed)
+        if shard_timings is not None:
+            if overall_rc == 0:
+                _merge_timings(worker_timing_files, shard_timings, wall_elapsed)
+            else:
+                try:
+                    shard_timings.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         return overall_rc
     finally:
