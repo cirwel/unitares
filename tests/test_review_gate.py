@@ -3864,9 +3864,11 @@ def test_candidates_are_alphabetical_not_author_or_provider_preferences(monkeypa
     assert rg.reviewer_candidates("antigravity/x") == ["claude"]
 
 
-def test_antigravity_is_skipped_when_agy_is_absent(monkeypatch):
-    monkeypatch.setattr(rg, "disabled_providers", lambda: {"codex": "out"})
-    assert rg.reviewer_candidates("claude/x") == ["claude"]
+@pytest.mark.parametrize("installed", [True, False])
+def test_automatic_candidates_require_available_cli_and_served_id_support(monkeypatch, installed):
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p == "claude" or installed)
+    expected = ["claude", "codex"] if installed else ["claude"]
+    assert rg.reviewer_candidates("claude/x") == expected
 
 
 def test_fallback_after_codex_is_now_antigravity_not_claude(monkeypatch):
