@@ -73,9 +73,10 @@ An observational pause recommendation does not enter this workflow:
 2. **LLM-assisted dialectic** — when requested, a configured reviewer model supplies an
    antithesis for single-agent reflection; the default reference path supports a
    local model.
-3. **Peer dialectic** — optionally request one with `request_review` (that is,
-   `dialectic(action="request")`); a peer reviews through thesis → antithesis →
-   synthesis.
+3. **Peer dialectic** — optionally request one with `request_review` (or raw
+   `use_tool(tool_name="dialectic", arguments={"action": "request", ...})` on
+   the default progressive surface); a peer reviews through thesis → antithesis
+   → synthesis.
 
 Full protocol: [`../dev/CIRCUIT_BREAKER_DIALECTIC.md`](../dev/CIRCUIT_BREAKER_DIALECTIC.md).
 

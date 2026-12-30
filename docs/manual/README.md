@@ -32,7 +32,7 @@ remain authoritative; the host remains responsible for actions outside them.
 | **[4 · Integrating agents](04-integrating-agents.md)** | Check-in loop, identity rules, primary tools, response shapes, and policy-action handling |
 | **[5 · Reading the record](05-reading-the-signals.md)** | Findings, outcomes and their trust boundary, policy actions/recovery, and interpreting EISV honestly |
 | **[6 · Operating](06-operating.md)** | Resident agents, security posture, database ownership, tuning, updates, backups, and runbooks |
-| **[7 · Troubleshooting](07-troubleshooting.md)** | Routes to the symptom-indexed troubleshooting guide and install playbook |
+| **[7 · Troubleshooting](../guides/TROUBLESHOOTING.md)** | Symptom-indexed troubleshooting guide and recovery steps |
 
 **Fast paths:**
 - **Operator ("just make it run"):** [2 · Installation](02-install.md) → [3 · Running the server](03-running-the-server.md).
