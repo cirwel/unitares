@@ -269,6 +269,10 @@ def test_grok_user_agent_and_provenance_without_false_positives_or_review_gate_p
     finally:
         sys.modules.pop("rg_grok_check", None)
     assert rg.reviewer_family("grok-4") == "xai"
+    assert rg.reviewer_family("grok-cli/0.4.2") is None
+    assert rg.reviewer_family("grok-family") is None
+    assert rg.reviewer_family("grok-build") is None
+    assert rg.reviewer_family("xai-reviewer") is None
     assert rg.reviewer_family("grokking-python") is None
     assert rg.branch_author_family("grok/fix-1") is None
 

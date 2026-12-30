@@ -626,13 +626,36 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     Meta credit requires a full pass on the current head and diff using the
     digest pinned by the target branch. Manual records, follow-ups and
     waivers cannot supply that credit.
-  - **Hosted GLM, Grok and DeepSeek** count as distinct families. Run these
-    reviews outside `review.sh`. Supply the full diff and a neutral prompt
-    without hints about defects or the desired verdict. Use
-    `review.sh record --independent` with the unedited output and the
-    provider-reported model name (e.g. `glm-5.3`, `grok-4`, `deepseek-v3.2`).
-    Local or Ollama runs of these models remain supplemental. **Send only
-    public content to third-party gateways. Never send a private repo's diff.**
+  - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
+    non-core hosted-lab families when recorded with a concrete eligible model
+    ID (e.g. `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`).
+    Eligibility validation is separate from execution attestation: the review
+    gate validates marker shape, concrete Grok model-ID eligibility, and stamp
+    consistency — it does not prove which model ran at runtime (for example,
+    the current `agy` CLI runner stamps a configured pin rather than
+    provider-reported execution, so `agy` pins do not earn new `xai` credit,
+    while existing supported `agy` Google/default, Anthropic, and hosted
+    GPT-OSS cases remain intact). For `xai`, bare hosts, family labels,
+    CLI/build tags (`grok-build`, `grok-cli/0.4.2`, `grok-family`,
+    `xai-reviewer`), dotted or hyphenated placeholder/default/unverified
+    suffixes, requested/default choices, and branch prefixes never earn credit
+    on their own; invalid, absent, or conflicting
+    `reviewer`/`model`/`executedModel` stamps fail closed (bare `grok-4.7` and
+    explicit `x-ai/grok-4.7` / `xai/grok-4.7` are normalized as equivalent). A
+    non-concrete host or label such as `grok-build` never earns `xai` credit
+    alone, whereas an independent verified concrete `model=` stamp (for example
+    `reviewer=grok-build model=grok-4.7`) supplies the `xai` model evidence
+    regardless of host, and any invalid or conflicting `model=` fails closed
+    (including on `scope=fix` receipts). Author exclusion stays conservative across
+    signatures and commit markers so historical or non-concrete `grok`/`xai`
+    labels still exclude `xai` authorship without becoming eligible reviews.
+    `review.sh` stays harness-agnostic and adds no hardcoded adapters for
+    external CLIs or gateways: record reviews via
+    `review.sh record --independent` with the full diff, a neutral prompt (no
+    defect/verdict hints), unedited output, and the exact attested executed
+    model ID (e.g. `grok-4.7` or `cursor:grok-4.7`). Local/Ollama-labeled runs
+    remain supplemental. **Public content only for third-party gateways — never
+    a private repo's diff.**
 - **Identifiable author & Dependabot exception:** PRs without an identifiable
   model author cannot pass on these paths. Sole exception: Dependabot
   (`dependabot_authors` in `review_gate.py`) — opened from a branch of this
