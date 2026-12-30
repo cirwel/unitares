@@ -2,7 +2,10 @@
 import importlib.util
 import json
 from pathlib import Path
+import signal
 import subprocess
+import time
+from types import SimpleNamespace
 import pytest
 
 spec = importlib.util.spec_from_file_location('review_local', Path(__file__).parents[1] / 'scripts/dev/review_local.py')
@@ -155,6 +158,93 @@ def test_unavailable_seed_does_not_manufacture_source_inspection(repo):
     assert local.seed_source(path, head, ['missing.py']) == {}
 
 
+@pytest.mark.chaos
+def test_late_clean_is_unreviewed(repo, monkeypatch):
+    now = 0
+    monkeypatch.setattr(local, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def late(*args):
+        nonlocal now
+        now = 11
+        return {'done': True, 'message': {'role': 'assistant',
+                'content': 'Examined the supplied source.\nVERDICT: CLEAN'}}
+
+    with pytest.raises(TimeoutError, match='UNREVIEWED'):
+        local.review(*repo, 'diff', 'gemma', 'http://localhost', 16384, 10, late,
+                     source_context={'file.py': 'original'})
+
+
+@pytest.mark.chaos
+def test_no_more_tools_at_deadline(repo, monkeypatch):
+    now = 0
+    monkeypatch.setattr(local, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def first(*args):
+        nonlocal now
+        now = 10
+        return 'original'
+
+    monkeypatch.setattr(local, 'read_file', first)
+    monkeypatch.setattr(local, 'search', lambda *args: pytest.fail('tool started after deadline'))
+    calls = [{'function': {'name': name, 'arguments': {}}} for name in ('read_file', 'search')]
+    with pytest.raises(TimeoutError, match='UNREVIEWED'):
+        local.review(*repo, 'diff', 'gemma', 'http://localhost', 16384, 10,
+                     lambda *args: {'done': True, 'message': {'role': 'assistant', 'tool_calls': calls}})
+
+
+@pytest.mark.chaos
+def test_stalled_generation_is_interrupted_and_timer_released(repo):
+    handler = signal.getsignal(signal.SIGALRM)
+
+    def stalled(*args):
+        try:
+            time.sleep(0.5)
+        except OSError:
+            pytest.fail('a connection retry swallowed the deadline')
+        pytest.fail('transport outlived its budget')
+
+    with pytest.raises(TimeoutError, match='UNREVIEWED'):
+        local.review(*repo, 'diff', 'gemma', 'http://localhost', 16384, 0.05, stalled)
+    assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+    assert signal.getsignal(signal.SIGALRM) == handler
+
+
+@pytest.mark.chaos
+@pytest.mark.parametrize('delivery', ['handler', 'pending', 'elapsed'])
+def test_alarm_during_cleanup_is_unreviewed(repo, monkeypatch, capsys, delivery):
+    handler = signal.getsignal(signal.SIGALRM)
+    set_timer = signal.setitimer
+    now = 0
+    monkeypatch.setattr(local, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def deliver_on_disarm(which, delay):
+        nonlocal now
+        result = set_timer(which, delay)
+        if delay == 0:
+            if delivery == 'pending':
+                return (0, 0)  # Timer fired but Python hasn't handled the signal yet.
+            if delivery == 'elapsed':
+                now = 10
+            else:
+                signal.raise_signal(signal.SIGALRM)
+        return result
+
+    def completed(*args):
+        return {'done': True, 'message': {'role': 'assistant', 'content': 'VERDICT: CLEAN'}}
+
+    monkeypatch.setattr(signal, 'setitimer', deliver_on_disarm)
+    monkeypatch.setattr(local, 'main', lambda argv: local.review(
+        *repo, 'diff', 'gemma', 'http://localhost', 16384, 10, completed,
+        source_context={'file.py': 'original'}))
+    try:
+        assert local.cli([]) == 2
+        assert 'UNREVIEWED' in capsys.readouterr().err
+        assert signal.getsignal(signal.SIGALRM) == handler
+        assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+    finally:
+        signal.signal(signal.SIGALRM, handler)
+
+
 def test_unposted_completed_reviews_spend_budget_without_double_counting(tmp_path):
     import json
     for i, status in enumerate(['CLEAN', 'FINDINGS', 'UNREVIEWED', 'CLEAN']):
@@ -218,9 +308,22 @@ def test_cloud_models_are_rejected_before_source_is_sent(model, metadata):
         local.local_model_architecture(model, metadata)
 
 
-def test_validated_local_architecture_does_not_depend_on_alias():
-    assert local.local_model_architecture('custom-alias', {'details': {'format': 'gguf'},
-        'model_info': {'general.architecture': 'gemma4'}, 'capabilities': ['tools']}) == 'gemma4'
+@pytest.mark.parametrize('fmt, arch', [
+    ('gguf', 'gemma4'),
+    ('safetensors', 'gemma4'),
+    ('safetensors', 'muse_glimmer'),
+])
+def test_validated_local_architecture_does_not_depend_on_alias(fmt, arch):
+    assert local.local_model_architecture('custom-alias', {'details': {'format': fmt},
+        'model_info': {'general.architecture': arch}, 'capabilities': ['tools']}) == arch
+
+
+@pytest.mark.parametrize('fmt', [None, '', 'onnx', 'cloud'])
+def test_unsupported_local_model_format_is_rejected(fmt):
+    details = {} if fmt is None else {'format': fmt}
+    with pytest.raises(ValueError, match='GGUF or safetensors'):
+        local.local_model_architecture('custom-alias', {'details': details,
+            'model_info': {'general.architecture': 'gemma4'}, 'capabilities': ['tools']})
 
 
 def budget_receipt(tmp_path, name, **fields):
