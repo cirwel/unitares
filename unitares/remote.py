@@ -32,12 +32,15 @@ _INIT = {
 
 
 def _secret(prompt: str) -> str:
-    if not sys.stdin.isatty():
-        value = sys.stdin.readline().rstrip("\r\n")
-    else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            value = getpass.getpass(prompt)
+    try:
+        if not sys.stdin.isatty():
+            value = sys.stdin.readline().rstrip("\r\n")
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                value = getpass.getpass(prompt)
+    except UnicodeError:
+        raise RemoteError("Could not decode the token. Supply the token as plain ASCII text.") from None
     if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", value):
         raise RemoteError("A non-empty token is required. Supply just the token, without a prefix.")
     return value

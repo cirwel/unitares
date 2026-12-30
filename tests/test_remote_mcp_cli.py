@@ -36,6 +36,10 @@ def _run(monkeypatch, *args):
     return cli.main()
 
 
+def _undecodable_token():
+    return io.TextIOWrapper(io.BytesIO(TOKEN.encode() + b"\xff\n"), encoding="utf-8", errors="strict")
+
+
 @pytest.mark.parametrize("args", [[], ["connect"], ["doctor"]])
 def test_normal_help_mentions_remote_without_starting_services(monkeypatch, capsys, args):
     with pytest.raises(SystemExit) as exc:
@@ -153,6 +157,16 @@ def test_doctor_ignores_non_bearer_parameters_and_rejects_ambiguous_metadata(wir
     assert _run(monkeypatch, "doctor", "--remote", URL, "--with-token") == 1
     assert len(requests) == 1
     assert sys.stdin.tell() == 0
+
+
+def test_doctor_reports_undecodable_token_in_json(wire, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", _undecodable_token())
+    assert _run(monkeypatch, "doctor", "--remote", URL, "--with-token", "--json") == 1
+    out = capsys.readouterr()
+    report = json.loads(out.out)
+    assert report["status"] == "failed" and report["stage"] == "authenticated initialize"
+    assert "token" in report["detail"] and TOKEN not in out.out and not out.err
+    assert len(wire[0]) == 3  # Discovery only.
 
 
 @pytest.mark.parametrize("where", ["network", "prompt"])
@@ -317,6 +331,15 @@ def test_setup_rejects_bad_host_overrides_and_invalid_token(checkout, monkeypatc
     monkeypatch.delenv("UNITARES_OAUTH_AUTO_APPROVE")
     monkeypatch.setattr(sys, "stdin", io.StringIO("bad'input"))
     assert _run(monkeypatch, *args) == 1
+    assert not checkout.exists()
+
+
+def test_setup_rejects_undecodable_token_without_writing_env(checkout, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", _undecodable_token())
+    assert _run(monkeypatch, "connect", "--remote", HOST, "--apply") == 1
+    out = capsys.readouterr()
+    assert "token" in out.err and "Traceback" not in out.err
+    assert TOKEN not in out.err + out.out
     assert not checkout.exists()
 
 
