@@ -283,7 +283,8 @@ def test_shell_launcher_remote_commands(checkout, monkeypatch):
     # A symlinked install must run its own code while preparing the caller's checkout.
     launcher = checkout.parent / "installed unitares"
     launcher.symlink_to(ROOT / "scripts/unitares")
-    (checkout.parent / "httpx.py").write_text("raise RuntimeError('shadowed httpx')")
+    # All remote commands load argparse, including previews without HTTP dependencies.
+    (checkout.parent / "argparse.py").write_text("raise RuntimeError('shadowed argparse')")
     monkeypatch.setenv("PYTHONPATH", str(checkout.parent))
     # Remote dispatch must happen even before expanding HOME for the session cache.
     monkeypatch.delenv("HOME", raising=False)
