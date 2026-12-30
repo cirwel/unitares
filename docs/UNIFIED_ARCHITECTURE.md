@@ -284,9 +284,15 @@ A BEAM (Elixir/OTP) kernel for single-writer coordination and liveness on
 shared surfaces (Plexus), governed effects, and agent messaging. Port 8788,
 bearer-gated, fail-closed.
 
-- **Advisory file claims (`file_claim`):** Agents and companion host hooks claim
-  a file before editing (`src/mcp_handlers/support/file_claim.py`), backed by
-  the lease plane so cooperating sessions see or block conflicting edits.
+- **Plugin edit leases (`lease_plane.surface_leases`):** Companion host hooks
+  take short-lived per-file edit leases on the BEAM lease plane
+  (`src/lease_plane/file_claims.py`) so cooperating sessions can block
+  conflicting edits.
+- **Advisory file claims (`file_claim`):** A separate, purely declarative
+  MCP tool backed by PostgreSQL `core.file_claims`
+  (`src/mcp_handlers/support/file_claim.py`, `src/agent_file_claims.py`). A
+  `file_claim` tells other sessions that work is in progress; it blocks no
+  edit and does not acquire a lease-plane edit lease.
 - **Cross-model consultation (`consult`):** Any connected agent can put a plan,
   diff, or assumption in front of one to three other models (local by default,
   or configured Claude, Codex, and Antigravity hosts with
