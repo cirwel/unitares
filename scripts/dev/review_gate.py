@@ -3908,6 +3908,29 @@ def _safe_opencode_session_id(raw: object) -> str:
     return sid
 
 
+def _flatten_opencode_error(raw: object) -> str:
+    """Extract a non-empty diagnostic string from a nested OpenCode error payload."""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, dict):
+        status_code = raw.get("statusCode") or raw.get("status_code") or raw.get("code")
+        prefix = f"HTTP {status_code}: " if isinstance(status_code, int) else ""
+        for key in ("message", "error", "data", "detail", "name"):
+            if key in raw and raw[key] is not None:
+                inner = _flatten_opencode_error(raw[key])
+                if inner:
+                    if prefix and not inner.startswith(prefix) and str(status_code) not in inner:
+                        return f"{prefix}{inner}"
+                    return inner
+        try:
+            return f"{prefix}{json.dumps(raw, sort_keys=True)}"
+        except (TypeError, ValueError):
+            return f"{prefix}{raw}"
+    if raw is None:
+        return ""
+    return str(raw).strip()
+
+
 def _parse_opencode_json_events(stdout: str) -> dict:
     """Parse ``opencode run --format json`` JSONL events."""
     session_ids: list[str] = []
@@ -3916,6 +3939,8 @@ def _parse_opencode_json_events(stdout: str) -> dict:
     first_error: str | None = None
     step_count = 0
     saw_stop = False
+    last_finish_reason = ""
+    open_step = False
 
     for line in (stdout or "").splitlines():
         stripped = line.strip()
@@ -3932,7 +3957,9 @@ def _parse_opencode_json_events(stdout: str) -> dict:
             session_ids.append(sid)
         etype = ev.get("type")
         part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
-        if etype == "text":
+        if etype == "step_start":
+            open_step = True
+        elif etype == "text":
             chunk = part.get("text")
             if isinstance(chunk, str) and chunk.strip():
                 text_parts.append(chunk)
@@ -3946,14 +3973,16 @@ def _parse_opencode_json_events(stdout: str) -> dict:
                 disallowed_tools.append(tool_name)
         elif etype == "step_finish":
             step_count += 1
-            if str(part.get("reason") or "").strip().lower() == "stop":
+            open_step = False
+            reason = str(part.get("reason") or "").strip().lower()
+            last_finish_reason = reason
+            if reason == "stop":
                 saw_stop = True
         elif etype == "error":
-            raw_err = ev.get("error") or part.get("error") or part.get("message") or ev.get("message")
-            if isinstance(raw_err, dict):
-                raw_err = raw_err.get("message") or raw_err.get("data") or json.dumps(raw_err)
-            if isinstance(raw_err, str) and raw_err.strip() and first_error is None:
-                first_error = raw_err.strip()
+            raw_err = ev.get("error") or part.get("error") or part.get("message") or ev.get("message") or ev
+            flat = _flatten_opencode_error(raw_err) or "opencode stream error"
+            if first_error is None:
+                first_error = flat
 
     return {
         "session_ids": session_ids,
@@ -3962,6 +3991,8 @@ def _parse_opencode_json_events(stdout: str) -> dict:
         "error": first_error,
         "step_count": step_count,
         "saw_stop": saw_stop,
+        "last_finish_reason": last_finish_reason,
+        "open_step": open_step,
     }
 
 
@@ -4566,7 +4597,12 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
         if is_opencode:
             raw_stream = opencode_stream.read_text(errors="replace") if opencode_stream.exists() else ""
             parsed_oc = _parse_opencode_json_events(raw_stream)
+            oc_complete_turn = (
+                parsed_oc["last_finish_reason"] == "stop"
+                and not parsed_oc["open_step"]
+            )
             if (failure is None and rc == 0 and not parsed_oc["disallowed_tools"]
+                    and not parsed_oc["error"] and oc_complete_turn
                     and len(parsed_oc["session_ids"]) == 1 and opencode_cwd):
                 verified, oc_model_status, oc_model_detail = _verify_opencode_session_model(
                     parsed_oc["session_ids"][0], model_env, opencode_cwd
@@ -4618,6 +4654,13 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                        or f"opencode exited with status {rc if rc else 1}")
             err_line = " ".join(err_msg.split())[:500]
             return f"OPENCODE_ERROR: {err_line}", f"exit {rc if rc else 1}"
+        if parsed_oc["last_finish_reason"] != "stop" or parsed_oc["open_step"]:
+            resp = parsed_oc["response"]
+            if partial_finding_count(resp) or "SCOPE: FULL_REQUIRED" in partial_review_text(resp):
+                return resp, "incomplete opencode stream"
+            if active_log.strip():
+                return active_log, "incomplete opencode stream"
+            return "OPENCODE_ERROR: OpenCode stream ended without terminal stop", "incomplete opencode stream"
         if not parsed_oc["response"].strip():
             if active_log.strip():
                 return active_log, ("diagnostic only" if rc == 0 else f"exit {rc}")

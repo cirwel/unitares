@@ -9627,6 +9627,7 @@ import json, sys
 args = sys.argv[1:]
 if "run" in args:
     print(json.dumps({"type": "text", "sessionID": "ses_loc1", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
+    print(json.dumps({"type": "step_finish", "sessionID": "ses_loc1", "part": {"reason": "stop"}}))
 elif args[:3] == ["--standalone", "session", "export"]:
     print(json.dumps({"messages": [{"type": "assistant", "model": {"providerID": "ollama", "id": "deepseek-r1"}}]}))
 """,
@@ -9644,6 +9645,7 @@ import json, sys
 args = sys.argv[1:]
 if "run" in args:
     print(json.dumps({"type": "text", "sessionID": "ses_mix1", "part": {"text": "Examined everything carefully.\\nVERDICT: CLEAN"}}))
+    print(json.dumps({"type": "step_finish", "sessionID": "ses_mix1", "part": {"reason": "stop"}}))
 elif args[:3] == ["--standalone", "session", "export"]:
     print(json.dumps({"messages": [
         {"type": "assistant", "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}},
@@ -9664,6 +9666,7 @@ import json, sys
 args = sys.argv[1:]
 if "run" in args:
     print(json.dumps({"type": "text", "sessionID": "ses_inc1", "part": {"text": "Examined everything carefully.\\nVERDICT: CLEAN"}}))
+    print(json.dumps({"type": "step_finish", "sessionID": "ses_inc1", "part": {"reason": "stop"}}))
 elif args[:3] == ["--standalone", "session", "export"]:
     print(json.dumps({"messages": [
         {"type": "assistant", "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}},
@@ -9683,6 +9686,7 @@ import json, sys
 args = sys.argv[1:]
 if "run" in args:
     print(json.dumps({"type": "text", "sessionID": "ses_noprov", "part": {"text": "Examined everything carefully.\\nVERDICT: CLEAN"}}))
+    print(json.dumps({"type": "step_finish", "sessionID": "ses_noprov", "part": {"reason": "stop"}}))
 elif args[:3] == ["--standalone", "session", "export"]:
     print(json.dumps({"messages": [
         {"type": "assistant", "model": {"id": "deepseek-r1"}},
@@ -9692,6 +9696,44 @@ elif args[:3] == ["--standalone", "session", "export"]:
     )
     text5, note5 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
     assert note5 == "exit 0" and text5.endswith("VERDICT: CLEAN")
+    assert not (out_dir / "opencode-model.txt").exists()
+
+    # 6. Nested APIError dict must NEVER be silently discarded even on exit 0.
+    fake_oc.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+if "run" in sys.argv[1:]:
+    print(json.dumps({"type": "text", "sessionID": "ses_err1", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
+    print(json.dumps({"type": "step_finish", "sessionID": "ses_err1", "part": {"reason": "stop"}}))
+    print(json.dumps({"type": "error", "sessionID": "ses_err1", "error": {"name": "APIError", "data": {"message": "rate limit exceeded", "statusCode": 429}}}))
+""",
+        encoding="utf-8",
+    )
+    text6, note6 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
+    assert note6 == "exit 1"
+    assert "OPENCODE_ERROR:" in text6 and "rate limit exceeded" in text6 and "429" in text6
+    assert rg._provider_failure("opencode", text6, note6)[0] == "quota"
+    assert not (out_dir / "opencode-model.txt").exists()
+
+    # 7. Unfinished turn (step_finish reason="tool-calls" without terminal "stop")
+    # must fail closed without crediting VERDICT: CLEAN or writing opencode-model.txt.
+    fake_oc.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if "run" in args:
+    print(json.dumps({"type": "step_start", "sessionID": "ses_trunc1"}))
+    print(json.dumps({"type": "text", "sessionID": "ses_trunc1", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
+    print(json.dumps({"type": "step_finish", "sessionID": "ses_trunc1", "part": {"reason": "tool-calls"}}))
+elif args[:3] == ["--standalone", "session", "export"]:
+    print(json.dumps({"messages": [
+        {"type": "assistant", "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}},
+    ]}))
+""",
+        encoding="utf-8",
+    )
+    text7, note7 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
+    assert note7 == "incomplete opencode stream"
     assert not (out_dir / "opencode-model.txt").exists()
 
 
