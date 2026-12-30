@@ -210,14 +210,23 @@ def test_stalled_generation_is_interrupted_and_timer_released(repo):
 
 
 @pytest.mark.chaos
-def test_alarm_during_cleanup_is_unreviewed(repo, monkeypatch, capsys):
+@pytest.mark.parametrize('delivery', ['handler', 'pending', 'elapsed'])
+def test_alarm_during_cleanup_is_unreviewed(repo, monkeypatch, capsys, delivery):
     handler = signal.getsignal(signal.SIGALRM)
     set_timer = signal.setitimer
+    now = 0
+    monkeypatch.setattr(local, 'time', SimpleNamespace(monotonic=lambda: now))
 
     def deliver_on_disarm(which, delay):
+        nonlocal now
         result = set_timer(which, delay)
         if delay == 0:
-            signal.raise_signal(signal.SIGALRM)
+            if delivery == 'pending':
+                return (0, 0)  # Timer fired but Python hasn't handled the signal yet.
+            if delivery == 'elapsed':
+                now = 10
+            else:
+                signal.raise_signal(signal.SIGALRM)
         return result
 
     def completed(*args):

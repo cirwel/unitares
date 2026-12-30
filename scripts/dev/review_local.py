@@ -164,12 +164,16 @@ def review(repo: Path, head: str, diff: str, model: str, url: str,
     try:
         try:
             signal.setitimer(signal.ITIMER_REAL, remaining())
-            return _review(repo, head, diff, model, url, context, remaining, transport,
-                           transcript_path, source_context)
+            result = _review(repo, head, diff, model, url, context, remaining, transport,
+                             transcript_path, source_context)
         finally:
-            # A pending alarm can still arrive during disarm. Translate it
-            # before returning a verdict, and always restore the old handler.
-            signal.setitimer(signal.ITIMER_REAL, 0)
+            # Keep signal delivery and the last clock check inside the handler.
+            time_left, _ = signal.setitimer(signal.ITIMER_REAL, 0)
+            remaining()
+        # A spent one-shot timer may still be awaiting Python signal delivery.
+        if time_left == 0:
+            expired()
+        return result
     except _DeadlineExpired:
         raise TimeoutError('Review time budget exhausted; UNREVIEWED') from None
     finally:
