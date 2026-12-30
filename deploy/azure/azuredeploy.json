@@ -1,0 +1,155 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "sshPublicKey": {
+      "type": "string",
+      "metadata": {"description": "Public SSH key for the unitares account. Never paste a private key."}
+    },
+    "adminIPv4": {
+      "type": "string",
+      "metadata": {"description": "Your public IPv4 address. SSH is restricted to this single address."}
+    }
+  },
+  "variables": {
+    "name": "[concat('unitares-', uniqueString(resourceGroup().id))]",
+    "region": "[resourceGroup().location]",
+    "netApi": "2023-09-01",
+    "ip": "[resourceId('Microsoft.Network/publicIPAddresses', variables('name'))]",
+    "nic": "[resourceId('Microsoft.Network/networkInterfaces', variables('name'))]",
+    "firewall": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('name'))]",
+    "network": "[resourceId('Microsoft.Network/virtualNetworks', variables('name'))]",
+    "boot": [
+      "#!/bin/bash",
+      "set -eu",
+      "export DEBIAN_FRONTEND=noninteractive",
+      "apt-get update",
+      "apt-get install -y git docker.io docker-compose-v2 python3-httpx",
+      "systemctl enable --now docker",
+      "git clone --depth 1 --branch master https://github.com/cirwel/unitares.git /opt/unitares",
+      "cd /opt/unitares",
+      "git rev-parse HEAD",
+      "umask 077",
+      "python3 -m unitares connect --remote @HOST@ --caddy --apply",
+      "docker compose up -d --build --wait"
+    ]
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('name')]",
+      "location": "[variables('region')]",
+      "sku": {"name": "Standard"},
+      "properties": {
+        "publicIPAllocationMethod": "Static",
+        "publicIPAddressVersion": "IPv4",
+        "dnsSettings": {"domainNameLabel": "[variables('name')]"}
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('name')]",
+      "location": "[variables('region')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Web",
+            "properties": {
+              "priority": 100, "direction": "Inbound", "access": "Allow", "protocol": "Tcp",
+              "sourceAddressPrefix": "Internet", "sourcePortRange": "*",
+              "destinationAddressPrefix": "*", "destinationPortRanges": ["80", "443"]
+            }
+          },
+          {
+            "name": "Admin",
+            "properties": {
+              "priority": 110, "direction": "Inbound", "access": "Allow", "protocol": "Tcp",
+              "sourceAddressPrefix": "[concat(parameters('adminIPv4'), '/32')]", "sourcePortRange": "*",
+              "destinationAddressPrefix": "*", "destinationPortRange": "22"
+            }
+          },
+          {
+            "name": "DenyOtherInbound",
+            "properties": {
+              "priority": 120, "direction": "Inbound", "access": "Deny", "protocol": "*",
+              "sourceAddressPrefix": "*", "sourcePortRange": "*",
+              "destinationAddressPrefix": "*", "destinationPortRange": "*"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('name')]",
+      "location": "[variables('region')]",
+      "properties": {
+        "addressSpace": {"addressPrefixes": ["10.82.0.0/16"]},
+        "subnets": [{"name": "default", "properties": {"addressPrefix": "10.82.0.0/24"}}]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('name')]",
+      "location": "[variables('region')]",
+      "dependsOn": ["[variables('ip')]", "[variables('network')]", "[variables('firewall')]"],
+      "properties": {
+        "networkSecurityGroup": {"id": "[variables('firewall')]"},
+        "ipConfigurations": [{
+          "name": "primary",
+          "properties": {
+            "privateIPAllocationMethod": "Dynamic",
+            "publicIPAddress": {"id": "[variables('ip')]"},
+            "subnet": {"id": "[concat(variables('network'), '/subnets/default')]"}
+          }
+        }]
+      }
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('name')]",
+      "location": "[variables('region')]",
+      "dependsOn": ["[variables('nic')]", "[variables('ip')]"],
+      "properties": {
+        "hardwareProfile": {"vmSize": "Standard_B2s_v2"},
+        "osProfile": {
+          "computerName": "unitares",
+          "adminUsername": "unitares",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": true,
+            "ssh": {"publicKeys": [{
+              "path": "/home/unitares/.ssh/authorized_keys",
+              "keyData": "[parameters('sshPublicKey')]"
+            }]}
+          },
+          "customData": "[base64(replace(join(variables('boot'), uriComponentToString('%0A')), '@HOST@', reference(variables('ip'), variables('netApi')).dnsSettings.fqdn))]"
+        },
+        "storageProfile": {
+          "imageReference": {
+            "publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server", "version": "latest"
+          },
+          "osDisk": {
+            "createOption": "FromImage", "diskSizeGB": 64,
+            "managedDisk": {"storageAccountType": "StandardSSD_LRS"}
+          }
+        },
+        "networkProfile": {"networkInterfaces": [{"id": "[variables('nic')]"}]}
+      }
+    }
+  ],
+  "outputs": {
+    "serverURL": {
+      "type": "string",
+      "value": "[format('https://{0}/mcp', reference(variables('ip'), variables('netApi')).dnsSettings.fqdn)]"
+    },
+    "ssh": {
+      "type": "string",
+      "value": "[format('ssh unitares@{0}', reference(variables('ip'), variables('netApi')).dnsSettings.fqdn)]"
+    }
+  }
+}

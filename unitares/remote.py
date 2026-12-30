@@ -52,27 +52,35 @@ def _origin(host: str) -> str:
     return "https://" + host
 
 
-def _connect(host: str, apply: bool) -> int:
+def _connect(host: str, apply: bool, *, caddy: bool = False) -> int:
     origin = _origin(host)
     endpoint = origin + "/mcp"
-    print(f"Fresh Cloudflare Tunnel deployment for {endpoint}")
-    print(f"Route {host} to http://127.0.0.1:8772 with a final http_status:404 rule.")
+    if caddy:
+        print(f"Fresh Caddy deployment for {endpoint}")
+        print(f"Point {host} at this host and allow inbound TCP ports 80 and 443.")
+    else:
+        print(f"Fresh Cloudflare Tunnel deployment for {endpoint}")
+        print(f"Route {host} to http://127.0.0.1:8772 with a final http_status:404 rule.")
     if not apply:
         print("Preview only. From a fresh UNITARES Compose checkout with empty volumes, run")
-        print(f"  unitares connect --remote {host} --apply")
-        print("This asks for the tunnel token and creates a private .env without starting services.")
+        print(f"  unitares connect --remote {host}{' --caddy' if caddy else ''} --apply")
+        if not caddy:
+            print("This asks for the tunnel token and creates a private .env without starting services.")
+        else:
+            print("This creates a private .env without starting services.")
         return 0
 
     files = ("docker-compose.yml", "docker-compose.cloud.yml")
+    if caddy:
+        files += ("docker-compose.caddy.yml",)
     if not all(Path(name).is_file() for name in files):
-        raise RemoteError("Run from a fresh UNITARES checkout containing both Compose files.")
+        raise RemoteError("Run from a fresh UNITARES checkout containing all required Compose files.")
     if os.path.lexists(".env"):
         raise RemoteError("Refusing to overwrite .env. Follow the cloud deploy runbook for an existing stack.")
     bearer = secrets.token_hex(32)
     issuer = "unitares-" + secrets.token_hex(12)
     settings = {
         "COMPOSE_FILE": ":".join(files),
-        "COMPOSE_PROFILES": "cloudflare",
         "POSTGRES_PASSWORD": secrets.token_hex(32),
         "LEASE_PLANE_BEARER_TOKEN": secrets.token_hex(32),
         "UNITARES_LEASE_ATTESTATION_SIGNING_KEY": secrets.token_urlsafe(32),
@@ -93,20 +101,25 @@ def _connect(host: str, apply: bool) -> int:
         "UNITARES_OAUTH_ISSUER_URL": origin,
         "UNITARES_OAUTH_RESOURCE_URL": endpoint,
         "UNITARES_OAUTH_SECRET": secrets.token_hex(32),
-        "UNITARES_OAUTH_PUBLIC_PORT": "8772",
         "UNITARES_OAUTH_REQUIRED": "1",
         "UNITARES_OAUTH_DYNAMIC_REGISTRATION": "false",
         "UNITARES_OAUTH_AUTO_APPROVE": "false",
     }
     # Compose gives shell variables precedence over .env. Include inputs
     # we leave unset, such as static OAuth clients and REST credentials.
-    inputs = settings.keys() | {"CLOUDFLARE_TUNNEL_TOKEN", "COMPOSE_ENV_FILES", "COMPOSE_PATH_SEPARATOR"}
+    inputs = settings.keys() | {
+        "CLOUDFLARE_TUNNEL_TOKEN", "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_ENV_FILES",
+        "COMPOSE_PATH_SEPARATOR", "COMPOSE_PROFILES",
+    }
     for name in files:
         inputs.update(re.findall(r"\$\{([A-Z_][A-Z_0-9]*)", Path(name).read_text(encoding="utf-8")))
     overrides = inputs & os.environ.keys()
     if overrides:
         raise RemoteError("Unset exported Compose overrides first, including " + ", ".join(sorted(overrides)))
-    settings["CLOUDFLARE_TUNNEL_TOKEN"] = _secret("Cloudflare tunnel token: ")
+    if not caddy:
+        settings["COMPOSE_PROFILES"] = "cloudflare"
+        settings["UNITARES_OAUTH_PUBLIC_PORT"] = "8772"
+        settings["CLOUDFLARE_TUNNEL_TOKEN"] = _secret("Cloudflare tunnel token: ")
     # Publish only the complete file. A hard link refuses even a dangling
     # destination symlink or a competing installer that won the race.
     with tempfile.NamedTemporaryFile(mode="w", dir=".", suffix=".tmp") as stream:
@@ -285,8 +298,9 @@ def _doctor(url: str, with_token: bool, as_json: bool) -> int:
 def remote_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="unitares", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    connect = commands.add_parser("connect", allow_abbrev=False, help="Prepare a fresh Cloudflare Compose deployment.")
+    connect = commands.add_parser("connect", allow_abbrev=False, help="Prepare a fresh remote Compose deployment.")
     connect.add_argument("--remote", required=True, metavar="HOST")
+    connect.add_argument("--caddy", action="store_true", help="Use Caddy for automatic HTTPS instead of Cloudflare Tunnel.")
     connect.add_argument("--apply", action="store_true", help="Create a new .env in this checkout.")
     doctor = commands.add_parser("doctor", allow_abbrev=False, help="Verify a public UNITARES OAuth endpoint.")
     doctor.add_argument("--remote", required=True, metavar="HTTPS_MCP_URL")
@@ -296,7 +310,7 @@ def remote_main(argv: list[str]) -> int:
     if args.command == "doctor":
         return _doctor(args.remote, args.with_token, args.json)
     try:
-        return _connect(args.remote, args.apply)
+        return _connect(args.remote, args.apply, caddy=args.caddy)
     except RemoteError as exc:
         print(f"unitares: {exc}", file=sys.stderr)
     except (EOFError, OSError, getpass.GetPassWarning, KeyboardInterrupt):
