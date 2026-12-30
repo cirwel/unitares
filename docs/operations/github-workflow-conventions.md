@@ -632,10 +632,15 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     GPT-OSS cases remain intact). For `xai`, bare hosts, family labels,
     CLI/build tags (`grok-build`, `grok-cli/0.4.2`, `grok-family`,
     `xai-reviewer`), dotted or hyphenated placeholder/default/unverified
-    suffixes, requested/default choices, and branch prefixes never earn credit;
-    invalid, absent, or conflicting `reviewer`/`model`/`executedModel` stamps
-    fail closed (bare `grok-4.7` and explicit `x-ai/grok-4.7` / `xai/grok-4.7`
-    are normalized as equivalent). Author exclusion stays conservative across
+    suffixes, requested/default choices, and branch prefixes never earn credit
+    on their own; invalid, absent, or conflicting
+    `reviewer`/`model`/`executedModel` stamps fail closed (bare `grok-4.7` and
+    explicit `x-ai/grok-4.7` / `xai/grok-4.7` are normalized as equivalent). A
+    non-concrete host or label such as `grok-build` never earns `xai` credit
+    alone, whereas an independent verified concrete `model=` stamp (for example
+    `reviewer=grok-build model=grok-4.7`) supplies the `xai` model evidence
+    regardless of host, and any invalid or conflicting `model=` fails closed
+    (including on `scope=fix` receipts). Author exclusion stays conservative across
     signatures and commit markers so historical or non-concrete `grok`/`xai`
     labels still exclude `xai` authorship without becoming eligible reviews.
     `review.sh` stays harness-agnostic and adds no hardcoded adapters for

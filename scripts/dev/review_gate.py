@@ -801,7 +801,7 @@ class Record:
     # In-memory provenance from proven base-merge carry; never a marker field.
     original_key: str = ""
     provider_outage: bool = False  # scheduling only, never review evidence
-    unverified_model: bool = False  # parser flag: empty/conflicting model or reviewer stamp
+    unverified_model: bool = False  # parser flag: invalid, empty, duplicate, or conflicting reviewer/model evidence
 
     def full(self) -> bool:
         return (self.scope == "full" and bool(self.head and self.base)
@@ -836,31 +836,24 @@ def parse_record(body: str) -> Record | None:
     if not m:
         return None
     attrs: dict[str, str] = {}
-    conflict_attrs: set[str] = set()
+    duplicate_attrs: set[str] = set()
     for kv in m.group("attrs").split():
         if "=" not in kv:
             continue
         k, v = kv.split("=", 1)
-        if k in attrs and attrs[k] != v:
-            conflict_attrs.add(k)
+        if k in attrs:
+            duplicate_attrs.add(k)
         attrs[k] = v
-    unverified_model = bool(
-        conflict_attrs & {"model", "reviewer", "executedModel", "executed_model"}
-        or ("model" in attrs and not attrs["model"])
-        or not _valid_reviewer_label(attrs.get("reviewer", ""))
+    exec_vals = [attrs[k] for k in ("executedModel", "executed_model") if k in attrs]
+    unverified_model = not _marker_model_evidence_valid(
+        attrs.get("reviewer", ""),
+        attrs.get("model", ""),
+        model_attr_present="model" in attrs,
+        executed_models=exec_vals,
+        duplicate_attrs=bool(
+            duplicate_attrs & {"model", "reviewer", "executedModel", "executed_model"}
+        ),
     )
-    exec_vals: list[str] = []
-    for exec_key in ("executedModel", "executed_model"):
-        if exec_key in attrs:
-            exec_val = attrs[exec_key]
-            exec_vals.append(exec_val)
-            if (not _valid_reported_model(exec_val)
-                    or (attrs.get("model") and not _models_equivalent(attrs["model"], exec_val))
-                    or (not attrs.get("model")
-                        and _review_credit(attrs.get("reviewer", "unknown"), exec_val) is None)):
-                unverified_model = True
-    if len(exec_vals) > 1 and any(not _models_equivalent(exec_vals[0], v) for v in exec_vals[1:]):
-        unverified_model = True
     try:
         return Record(
             key=attrs["key"],
@@ -2468,6 +2461,95 @@ def _concrete_grok_model(value: str, *, allow_local_hyphen_prefix: bool = False)
     return leaf
 
 
+def _supplied_model_valid(reviewer: str, model: str) -> bool:
+    """Whether a non-empty supplied model stamp is valid and consistent with ``reviewer``.
+
+    Preserves documented Antigravity ``default`` fallback and unclassified local
+    supplemental aliases while failing closed on placeholders, malformed values,
+    non-concrete Grok labels, and reviewer/model family or Grok-version conflicts.
+    """
+    raw_rev = (reviewer or "").strip()
+    raw_mod = (model or "").strip()
+    if not _valid_reviewer_label(raw_rev) or not raw_mod:
+        return False
+    tokens = set(re.split(r"[^a-z]+", raw_rev.lower()))
+    if tokens & {"antigravity", "agy"}:
+        if not marker_model(raw_mod) or raw_mod.startswith("-"):
+            return False
+        if raw_mod.lower() == "default":
+            return True
+        if not _valid_reported_model(raw_mod):
+            return False
+        return model_family(raw_mod) is not None
+    if not _valid_reported_model(raw_mod):
+        return False
+    mod_fam = reviewer_family(raw_mod)
+    if not mod_fam:
+        rev_is_local = bool(tokens & {"ollama", "local", "gemma"})
+        return rev_is_local and not _mentioned_families(raw_mod)
+    rev_fams = _mentioned_families(raw_rev)
+    if rev_fams and rev_fams != {mod_fam}:
+        return False
+    if mod_fam == "xai":
+        rev_grok = _concrete_grok_model(raw_rev, allow_local_hyphen_prefix=True)
+        mod_grok = _concrete_grok_model(raw_mod, allow_local_hyphen_prefix=True)
+        if rev_grok and mod_grok and rev_grok != mod_grok:
+            return False
+    return True
+
+
+def _marker_model_evidence_valid(
+    reviewer: str,
+    model: str,
+    *,
+    model_attr_present: bool = False,
+    executed_models: list[str] | tuple[str, ...] = (),
+    duplicate_attrs: bool = False,
+) -> bool:
+    """Single shared validity decision for marker reviewer/model evidence.
+
+    Checks reviewer label validity, duplicate/empty model attributes, supplied
+    ``model=`` validity and consistency with ``reviewer``, and any
+    ``executedModel`` / ``executed_model`` stamps. Allows absent ``model=`` on
+    legitimate manual and supplemental records without conflating supplemental
+    follow-up verifiers with full-review family credit.
+    """
+    if duplicate_attrs:
+        return False
+    raw_rev = (reviewer or "").strip()
+    raw_mod = (model or "").strip()
+    if not _valid_reviewer_label(raw_rev):
+        return False
+    if model_attr_present and not raw_mod:
+        return False
+    if raw_mod and not _supplied_model_valid(raw_rev, raw_mod):
+        return False
+    if executed_models:
+        if any(not _valid_reported_model(val) for val in executed_models):
+            return False
+        if len(executed_models) > 1 and any(
+            not _models_equivalent(executed_models[0], val) for val in executed_models[1:]
+        ):
+            return False
+        if raw_mod:
+            if any(not _models_equivalent(raw_mod, val) for val in executed_models):
+                return False
+        else:
+            rev_credit = _review_credit(raw_rev, "")
+            for val in executed_models:
+                if not _supplied_model_valid(raw_rev, val):
+                    return False
+                if rev_credit is not None and _review_credit(raw_rev, val) != rev_credit:
+                    return False
+    return True
+
+
+def _record_model_evidence_valid(rec: Record) -> bool:
+    """Whether ``rec`` satisfies parse-time and record-level model-evidence checks."""
+    return (not rec.unverified_model
+            and _marker_model_evidence_valid(rec.reviewer, rec.model))
+
+
 def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> str | None:
     """Resolve model family from (reviewer, model), failing closed on conflicts."""
     raw_rev = (reviewer or "").strip()
@@ -2485,7 +2567,9 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
     # supported families (`google`/default, `anthropic`, hosted `gpt-oss` ->
     # `openai`) while never granting new `xai` credit from an unattested pin.
     agy = bool(tokens & {"antigravity", "agy"})
-    if agy and (not marker_model(raw_mod) or raw_mod.startswith("-")):
+    if agy and not raw_mod:
+        return None
+    if raw_mod and not _supplied_model_valid(raw_rev, raw_mod):
         return None
     if credit:
         # Preserve hosted GPT-OSS evidence from agy, which stamps the model.
@@ -2498,23 +2582,12 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
             return None
         return mod_fam
     if raw_mod:
-        if not _valid_reported_model(raw_mod):
-            return None
         mod_fam = reviewer_family(raw_mod)
         if not mod_fam:
-            # Preserve supplemental local/gemma cycle lineage when model is a
-            # local alias (e.g. ("gemma-local", "custom-alias")), never credit.
-            if not credit and is_local:
-                return reviewer_family(raw_rev)
-            return None
-        rev_fams = _mentioned_families(raw_rev)
-        if rev_fams and rev_fams != {mod_fam}:
-            return None
-        if mod_fam == "xai":
-            rev_grok = _concrete_grok_model(raw_rev, allow_local_hyphen_prefix=not credit)
-            mod_grok = _concrete_grok_model(raw_mod, allow_local_hyphen_prefix=not credit)
-            if rev_grok and mod_grok and rev_grok != mod_grok:
-                return None
+            # _supplied_model_valid allows an unclassified alias only on a local
+            # reviewer (e.g. ("gemma-local", "custom-alias")); preserve lineage
+            # only, never full-review credit.
+            return None if credit else reviewer_family(raw_rev)
         return mod_fam
     return reviewer_family(raw_rev)
 
@@ -2531,7 +2604,7 @@ def _review_credit(reviewer: str, model: str) -> str | None:
 
 
 def record_family(rec: Record) -> str | None:
-    if rec.unverified_model:
+    if not _record_model_evidence_valid(rec):
         return None
     return _review_credit(rec.reviewer, rec.model)
 
@@ -2705,13 +2778,14 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
                             not rec.model
                             or _disposition_models_equivalent(rec.reviewer, matched_original.model, rec.model)
                         )
-                        if (model_ok and _valid_reviewer_label(rec.reviewer)
-                                and not rec.unverified_model and not matched_original.unverified_model):
+                        if (model_ok
+                                and _record_model_evidence_valid(rec)
+                                and _record_model_evidence_valid(matched_original)):
                             open_originals[:] = [o for o in open_originals if o is not matched_original]
                             families.update(record_family(source)
                                             for source in followup_sources(rec, comments, native))
                 elif followup_passes(rec, body, preceding_originals):
-                    if not rec.unverified_model and _valid_reviewer_label(rec.reviewer):
+                    if _record_model_evidence_valid(rec):
                         families.update(record_family(source)
                                         for source in followup_sources(rec, comments, native))
             continue
@@ -2745,7 +2819,8 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
                       or matched_original.unverified_model):
                     # Never let a disposition invent or change the original review's model.
                     rec.unverified_model = True
-                if not rec.unverified_model:
+                if (_record_model_evidence_valid(rec)
+                        and _record_model_evidence_valid(matched_original)):
                     open_originals[:] = [o for o in open_originals if o is not matched_original]
             families.add(record_family(rec))
     for rec in native:
@@ -2794,7 +2869,7 @@ def key_review_coverage(
                     completed.add(fam)
             else:
                 blocked_revs.add(rec.reviewer)
-            if rec.scope == "fix" and followup_objects_valid(rec):
+            if rec.scope == "fix" and _record_model_evidence_valid(rec) and followup_objects_valid(rec):
                 for source in followup_sources(rec, comments, native):
                     if sfam := record_family(source):
                         completed.add(sfam)
@@ -5558,6 +5633,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     families = passing_families(comments, key, native)
     completed = getattr(args, "completed_followup", None)
     if (completed and completed.scope == "fix" and completed.key == key and completed.head == head
+            and _record_model_evidence_valid(completed)
             and followup_passes(completed, completed.text,
                                 [comment_record(c) for c in comments if trusted_review_comment(c)])
             and followup_objects_valid(completed)):
