@@ -9736,6 +9736,27 @@ elif args[:3] == ["--standalone", "session", "export"]:
     assert note7 == "incomplete opencode stream"
     assert not (out_dir / "opencode-model.txt").exists()
 
+    # 8. Earlier missing-metadata turn must NOT mask a later local/ollama turn.
+    fake_oc.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if "run" in args:
+    print(json.dumps({"type": "text", "sessionID": "ses_loc2", "part": {"text": "Examined everything.\\nVERDICT: CLEAN"}}))
+    print(json.dumps({"type": "step_finish", "sessionID": "ses_loc2", "part": {"reason": "stop"}}))
+elif args[:3] == ["--standalone", "session", "export"]:
+    print(json.dumps({"messages": [
+        {"type": "assistant", "content": [{"type": "text", "text": "step 1"}]},
+        {"type": "assistant", "model": {"providerID": "ollama", "id": "deepseek-r1"}},
+    ]}))
+""",
+        encoding="utf-8",
+    )
+    text8, note8 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
+    assert note8 == "disallowed local provider"
+    assert "ollama" in text8
+    assert not (out_dir / "opencode-model.txt").exists()
+
 
 def test_opencode_per_model_cooldown_out_dir_retry_and_path_redaction(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))

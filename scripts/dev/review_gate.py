@@ -4030,6 +4030,7 @@ def _verify_opencode_session_model(
         return "", "unavailable", "session export payload is not a JSON object"
 
     models_seen: set[tuple[str, str]] = set()
+    missing_metadata = False
     for msg in payload.get("messages") or ():
         if not isinstance(msg, dict):
             continue
@@ -4040,12 +4041,17 @@ def _verify_opencode_session_model(
         md = msg.get("model") if isinstance(msg.get("model"), dict) else {}
         provider_id = str(md.get("providerID") or info.get("providerID") or "").strip()
         model_id = str(md.get("id") or info.get("modelID") or "").strip()
-        if provider_id.lower() in OPENCODE_LOCAL_PROVIDERS:
-            return "", "local_provider", f"local provider {provider_id!r} is not eligible for review credit"
+        model_prefix = model_id.partition("/")[0].lower() if "/" in model_id else ""
+        if provider_id.lower() in OPENCODE_LOCAL_PROVIDERS or model_prefix in OPENCODE_LOCAL_PROVIDERS:
+            bad = provider_id or model_prefix
+            return "", "local_provider", f"local provider {bad!r} is not eligible for review credit"
         if not provider_id or not model_id:
-            return "", "unavailable", "assistant message missing provider or model metadata in session export"
+            missing_metadata = True
+            continue
         models_seen.add((provider_id, model_id))
 
+    if missing_metadata:
+        return "", "unavailable", "assistant message missing provider or model metadata in session export"
     if not models_seen:
         return "", "unavailable", "no assistant model recorded in session export"
     if len(models_seen) > 1:
