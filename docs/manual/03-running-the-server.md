@@ -51,12 +51,13 @@ in one place: [Connecting a client](../integration/MCP_CLIENTS.md).
 
 ## 3.4 The dashboard
 
-Open `http://127.0.0.1:8767/dashboard` (or `/` ). It reads the server's REST endpoints (and `/v1/tools/call`) with the REST auth model (a passkey session or `UNITARES_HTTP_API_TOKEN`), shows a bundled snapshot when the server does not answer, and gives operators a human view of the fleet:
+Open `http://127.0.0.1:8767/dashboard` (or `/` ). It reads the server's REST endpoints (and `/v1/tools/call`) with the REST auth model (a passkey session or `UNITARES_HTTP_API_TOKEN`), and marks unavailable live data. Offline previews can show a bundled snapshot.
 
 - **Overview** — agent-first cards (Agents checked in within the hour, Check-ins by verdict, Dialectic, Discoveries, System Health), then the latest check-in with its risk and EISV readout and a feed over any agent. A resident strip appears only when the deployment configures residents.
 - **EISV** — fleet and per-agent time-series charts.
 - **Agents** — searchable table, filterable by lifecycle, with status, metrics, trust-tier and lineage/supersession badges. The governance views are read-only; archive, resume and review requests go through the MCP tools or CLI.
-- **Discoveries / Dialectic / Activity** — knowledge-graph entries, peer-review sessions, and a live timeline of check-ins, verdicts, and lifecycle events.
+- **Discoveries / Dialectic** — knowledge-graph entries and peer-review sessions.
+- **Activity** — active file claim counts and a live timeline of check-ins, verdicts and lifecycle events. To see files, holders, reasons and expiry times, sign in with a passkey or enter a configured operator token in Security. A fresh install sets up neither credential.
 - **Risk / Security** — the risk trend over time, and passkey and dashboard-session management.
 - **Extensions** — a deployment adds its own tabs (residents, automations and the like) from `UNITARES_DASHBOARD_EXT_DIR`; see [`dashboard/EXTENSIONS.md`](../../dashboard/EXTENSIONS.md).
 - **Phase space** at `/phase` — E/I particles, basin contours, flow field, live updates.
@@ -122,7 +123,7 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 | `REDIS_URL` | Redis URL (default `redis://localhost:6379/0`) |
 | `UNITARES_TOOL_ADVERTISEMENT` | `progressive` (default, small initial `tools/list`) or `full` |
 | `UNITARES_HTTP_API_TOKEN` / `UNITARES_OPERATOR_TOKENS` | Dashboard read / operator-write tokens |
-| `UNITARES_HTTP_AGENT_TOKENS` | Per-agent scoped tokens for a remote client on `/v1/tools/call` and `/api/findings`: `<agent_uuid>:sha256:<hex digest>[:<scope1+scope2>]` entries, comma-separated. Omitted scopes default to `checkin` (`process_agent_update`); optional scopes add `outcome` (`outcome_event`), `knowledge_store` (append-only non-permanent single `knowledge(action='store')` with low/medium severity), and `findings` (`POST /api/findings`, stamping server-verified `provenance_verified=true` and `verified_actor_agent_uuid`), with strict argument allowlists on `outcome` and `knowledge_store`. Tool calls require flat top-level arguments with explicit body `client_session_id` (wrapper keys and `X-Session-ID`-only injection are refused), and `findings`-only tokens cannot invoke `/v1/tools/call`. The server stores digests, never tokens; a malformed entry disables all of them ([`src/http_agent_tokens.py`](../../src/http_agent_tokens.py)) |
+| `UNITARES_HTTP_AGENT_TOKENS` | Per-agent scoped tokens for a remote client on `/v1/tools/call` and `/api/findings`: `<agent_uuid>:sha256:<hex digest>[:<scope1+scope2>]` entries, comma-separated. Omitted scopes default to `checkin` (`process_agent_update`); optional scopes add `outcome` (`outcome_event`), `knowledge_store` (direct `/v1/tools/call` naming `knowledge` with flat top-level `action="store"` arguments, append-only non-permanent single store with low/medium severity; `use_tool` is excluded by the scoped allowlist), and `findings` (`POST /api/findings`, stamping server-verified `provenance_verified=true` and `verified_actor_agent_uuid`), with strict argument allowlists on `outcome` and `knowledge_store`. Tool calls require flat top-level arguments with explicit body `client_session_id` (wrapper keys and `X-Session-ID`-only injection are refused), and `findings`-only tokens cannot invoke `/v1/tools/call`. The server stores digests, never tokens; a malformed entry disables all of them ([`src/http_agent_tokens.py`](../../src/http_agent_tokens.py)) |
 | `UNITARES_RESIDENTS` | The named resident agent set (config, not hardcoded) |
 | `UNITARES_MODEL_BASE_URL` / `UNITARES_MODEL_ID` | OpenAI-compatible base URL (`/v1` included) and model id for `consult` and the local reviewer; the older `UNITARES_OLLAMA_BASE`, `UNITARES_OLLAMA_BASE_URL` and `UNITARES_LLM_MODEL` were removed in v3.3.0 and are ignored, so rename them ([Choose a model](02-install.md#choose-a-model-optional)) |
 
@@ -251,8 +252,8 @@ review requests are refused.
 
 You give up three things:
 
-- **Leases and agent messages.** Agents cannot claim a file or message each
-  other through the server.
+- **Leases and agent messages.** This profile omits the lease plane. Advisory
+  [file claims](02-install.md#file-claims-and-edit-leases) use PostgreSQL directly.
 - **EISV.** A check-in is recorded and returns a receipt, with no score, verdict
   or recommendation.
 - **Some continuity.** An agent that passes its `client_session_id` keeps its

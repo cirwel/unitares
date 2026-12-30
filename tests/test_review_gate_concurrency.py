@@ -805,7 +805,8 @@ def test_review_local_releases_pr_lock_during_ollama_inference(
     base = _git(repo, "rev-parse", "master")
 
     monkeypatch.setattr(rl, "gate_module", lambda: rg)
-    monkeypatch.setattr(rl, "pr_info", lambda *a: {"state": "OPEN", "headRefOid": head, "baseRefOid": base})
+    monkeypatch.setattr(rl, "pr_info", lambda *a: {
+        "state": "OPEN", "headRefOid": head, "baseRefOid": base, "baseRefName": "master"})
     monkeypatch.setattr(rl, "api", lambda *a: {
         "details": {"format": "gguf"},
         "capabilities": ["tools"],
