@@ -7,8 +7,12 @@
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), on macOS
 or Linux (on Windows, inside WSL).
 
-Any MCP client: add `uvx unitares` as a local (stdio) server command, or
-register it directly from a supported CLI:
+Using the [governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle)
+for Claude Code or Codex? Start `uvx unitares` in a terminal and skip registration
+for that client. The plugin connects to the running server.
+
+For direct MCP, add `uvx unitares` as a local (stdio) server command or
+register it from your CLI.
 
 ```bash
 agy mcp add unitares -- uvx unitares      # Antigravity CLI
@@ -16,24 +20,28 @@ claude mcp add unitares -- uvx unitares   # Claude Code
 codex mcp add unitares -- uvx unitares    # Codex
 ```
 
-The first
-agent starts the server and later ones share it. If UNITARES already runs on
+The first agent starts the server and later ones share it. If UNITARES already runs on
 this machine on port 8767, however it was installed, agents join that one. If it
 runs on another port, set `UNITARES_LOCAL_PORT` to that port in each agent's
 entry; otherwise they start a second server with its own data.
 
 | In a terminal | |
 |---|---|
-| `uvx unitares` | start it, print the dashboard address, offer to connect Claude Code, Codex, Antigravity and OpenCode, and check that an agent's command reaches it |
-| `uvx unitares connect` | start it if needed, detect installed coding agents, and offer to connect any missing ones |
+| `uvx unitares` | start the server and print the dashboard address |
+| `uvx unitares connect` | repeat the first-run offer to connect Claude Code, Codex, Antigravity and OpenCode on builds that support it. Version 5.2.0 has neither the prompt nor this command. |
 | `uvx unitares status` | show the dashboard, your data and your settings file |
 | `uvx unitares stop` | stop it and keep your data |
 
-The settings file, `settings.toml`, turns four parts on or off: `file_claims`,
-`other_models`, `check_in_scores` (EISV) and `search_by_meaning`. All four start on. A change
-counts from the next start.
+The settings in `settings.toml` default to on. Changes take effect at the next
+start. Version 5.2.0 includes `file_claims`, `other_models` and `check_in_scores`
+(EISV). Builds with local semantic search also include `search_by_meaning`.
 
 ### File claims and edit leases
+
+**Edit leases are on by default**, including in 5.2.0. The local server's
+`file_claims` setting controls this service. [Edit hooks](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle)
+request a lease before each supported edit and release it afterwards.
+Turning off leases leaves the separate advisory tool available on builds that include it.
 
 Two clients on the same server can [check for concurrent work](../guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work)
 with `file_claim`. The tool appears in the initial MCP list from interface 3.9.0.
@@ -43,8 +51,6 @@ For an existing server, check its migration plan before upgrading.
 The published 5.2.0 package and images predate the tool. To try unreleased changes,
 build the current source with `docker compose up -d --wait --build`.
 
-The `file_claims` setting in the one-command install controls short **edit leases**
-used by supported plugin hooks. Turning it off leaves advisory MCP claims available.
 The dashboard's **Activity** tab shows counts by default. To see paths,
 holders, reasons and expiry times, ask a connected agent to list active
 claims with `file_claim(action="check")` in its bound session. For dashboard
