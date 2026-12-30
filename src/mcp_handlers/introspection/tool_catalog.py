@@ -51,12 +51,7 @@ DEPRECATION_REGISTRY: Dict[str, Dict[str, str]] = {
     # diagnosis. That count does not show the controls are unwanted, since
     # nothing advertised call_model in the progressive surface.
     #
-    # Removal window (2026-10-16, decision delegated by the operator): the
-    # model, temperature and max_tokens controls retire WITH call_model.
-    # consult stays bounded, as docs/proposals/active/consult-advisory-facade-v1.md
-    # designs it (it rejects raw controls), and local model choice is
-    # operator configuration (UNITARES_MODEL_ID, which consult's standard lane
-    # resolves through default_local_model()), not a per-call knob.
+    # consult accepts local model selection. HF model selection and sampling controls retire.
     # Removal is not before 2026-12-02 (the feedback window advertised in the
     # migration notice below). #2484 removed the synthetic Energy-accounting
     # update and added event_type='inference_call' on 2026-11-03 (the #1425
@@ -69,11 +64,9 @@ DEPRECATION_REGISTRY: Dict[str, Dict[str, str]] = {
         "superseded_by": "consult",
         "migration": (
             "Use consult(brief=..., effort='standard') for a local completion; "
-            "it reaches the same ollama:local host. call_model is scheduled for "
-            "removal no earlier than 2026-12-02, and its model, temperature and "
-            "max_tokens controls go with it: consult does not take them, by "
-            "design. If you depend on one, say so with leave_note(...) before "
-            "then."
+            "select a local model with consult(model=...). call_model is scheduled "
+            "for removal no earlier than 2026-12-02. HF model selection, temperature "
+            "and max_tokens retire with it. Report dependencies with leave_note(...)."
         ),
     },
 }
