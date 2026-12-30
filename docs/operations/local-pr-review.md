@@ -35,7 +35,7 @@ on any PR, copy the full `muse-local@<digest>` name into `--reviewer` and the
 original review comment URL into `--cites`. The response closes findings only
 for that run. Only the latest verified full Glimmer review of the current
 head and diff can earn local Meta credit. Hosted Muse follows the
-[manual review rules](github-workflow-conventions.md#reviewer-selection-is-an-agent-decision).
+[manual review rules](github-workflow-conventions.md#second-family-review).
 Both routes share one Meta family.
 
 ### Other local reviews

@@ -7877,6 +7877,21 @@ def test_only_hosted_muse_left_still_explains_operator_route():
     assert "operator decision" in desc and "waiver" in desc and "cannot be waived" in desc
     _, empty = rg.second_family_check("success", "clean", _PATHS, set(), authors | {"deepseek"})
     assert "requires one independent pass" in empty
+    _, paired = rg.second_family_check("success", "clean", [], {"deepseek"}, authors,
+                                       capability=True, muse_eligible=True)
+    assert rg.MUSE_MODEL in paired and "operator decision" in paired and "waiver" in paired
+
+
+def test_manual_meta_notice_distinguishes_exhausted_families(monkeypatch, capsys):
+    authors = {"anthropic", "google", "openai", "xai", "zhipu"}
+    args = SimpleNamespace(base="origin/master", branch="x/y", budget=30)
+    for excluded in [authors, authors | {"meta"}]:
+        _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"deepseek"},
+                           candidates=(), authors=excluded)
+        assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
+        out = capsys.readouterr().out
+        assert "operator decision" in out and "cooling down" not in out
+        assert ("hosted:cli" in out) == ("meta" not in excluded)
 
 
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():

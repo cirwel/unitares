@@ -3101,6 +3101,12 @@ def waiver_target_paths(changed: list[str] | None, sensitive: list[str],
     return sensitive
 
 
+_META_ONLY_GUIDANCE = (
+    "A second-family waiver requires one independent pass, an operator decision "
+    "and a line allowance. Changes to the gate itself cannot be waived."
+)
+
+
 def second_family_check(conclusion: str, desc: str, sensitive: list[str],
                         families: set[str], authors: set[str] = frozenset(),
                         *, capability: bool = False, muse_eligible: bool = False) -> tuple[str, str]:
@@ -3140,18 +3146,19 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     excluded = sorted(set(families) & set(authors))
     excl_note = f"; excluded author family: {', '.join(excluded)}" if excluded else ""
     eligible = eligible_families(authors, independent)
+    only_meta = eligible == ["meta"]
     if muse_eligible and capability and not sensitive:
         eligible.append(f"meta (local {MUSE_MODEL})")
-    if eligible == ["meta"]:
-        tail = ("eligible to review: meta via an authorized hosted Muse review. "
-                "A second-family waiver requires one independent pass, an operator decision "
-                "and a line allowance. Changes to the gate itself cannot be waived.")
-    elif eligible:
+    if eligible:
         # Present the two Meta routes as alternatives for one family slot.
         if "meta" in eligible and eligible[-1].startswith("meta ("):
             local = eligible.pop().removeprefix("meta (").removesuffix(")")
             eligible[eligible.index("meta")] = f"meta (hosted or {local})"
+        elif only_meta:
+            eligible = ["meta via an authorized hosted Muse review"]
         tail = f"eligible to review: {', '.join(eligible)}"
+        if only_meta:
+            tail += ". " + _META_ONLY_GUIDANCE
     else:
         tail = ("no family outside the authors is left to review; needs an operator decision: "
                 "a second-family waiver with a line allowance for this diff, which the gate "
@@ -5853,6 +5860,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
                   f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
         return NEEDS_SECOND_FAMILY
     muse = muse_reviewer_for(families, authors, base, changed, capability)
+    eligible = eligible_families(authors, independent)
     if candidates or lanes or muse:
         runs = "; ".join([f"./scripts/dev/review.sh --fresh --reviewer {c}" for c in candidates]
                          + [f"./scripts/dev/review.sh --fresh --reviewer antigravity --agy-model {m}"
@@ -5861,16 +5869,20 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
             command = f"unitares-github -- review local --pr {pr} --model {MUSE_MODEL} --record"
             runs = f"{runs}; {command}" if runs else command
         next_step = f"run one of: {runs}"
-    elif not eligible_families(authors, independent):
+    elif eligible == ["meta"]:
+        next_step = "only manual hosted Muse review remains"
+    elif not eligible:
         next_step = (f"no family outside the authors ({', '.join(sorted(authors))}) is left to "
                      "review this diff; that needs an operator decision")
     else:
         next_step = ("no other automated provider is eligible now (disabled, cooling down or exhausted "
                      "on this diff)")
-    if "meta" in eligible_families(authors, independent):
+    if "meta" in eligible:
         next_step += (". With existing authorized access, record an independent hosted Muse "
                       "review with --reviewer-name hosted:cli or hosted:t3 and --served-model "
                       "from the completed turn")
+    if eligible == ["meta"]:
+        next_step += ". " + _META_ONLY_GUIDANCE.rstrip(".")
     subject_phrase = (f"{sensitive[0]} is security-sensitive"
                       if sensitive else "this PR is classified as capability")
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
