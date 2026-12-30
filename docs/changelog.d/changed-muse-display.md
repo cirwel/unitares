@@ -1,0 +1,1 @@
+- Review headings and summaries distinguish Muse Glimmer (Local) from Muse Wonder (Hosted).

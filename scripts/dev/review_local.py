@@ -494,7 +494,8 @@ def main(argv=None) -> int:
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        print(f'Local full review: {model}, PR #{args.pr}, artifacts {run}', flush=True)
+        display = f'{gate.GLIMMER_LABEL} · {model}' if model == gate.MUSE_MODEL else model
+        print(f'Local full review: {display}, PR #{args.pr}, artifacts {run}', flush=True)
         manifest = {'pr': args.pr, 'head': head, 'base': base, 'model': model,
                     'started_at': time.time(), 'cycle_grant': grant_url,
                     'context': args.context, 'budget': args.budget, 'architecture': architecture, 'review_id': review_id,

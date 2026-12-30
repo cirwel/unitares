@@ -411,15 +411,16 @@ def reviewers_of(entries: list[dict]) -> list[str]:
 
 
 def build_summary(pull: dict, entries: list[dict]) -> str:
+    names = dict.fromkeys(e["record"].muse_label() or e["record"].reviewer for e in entries)
     t = disposition_tally(entries)
     findings = sum(t.values())
     summary = (
         f"Review history PR #{pull.get('number')}: {len(entries)} round(s) "
-        f"({', '.join(reviewers_of(entries))}), {findings} finding(s): "
+        f"({', '.join(names)}), {findings} finding(s): "
         + ", ".join(f"{v} {k}" for k, v in t.items() if v)
         if findings else
         f"Review history PR #{pull.get('number')}: {len(entries)} round(s) "
-        f"({', '.join(reviewers_of(entries))}), no findings"
+        f"({', '.join(names)}), no findings"
     )
     if len(summary) > MAX_SUMMARY_CHARS:
         summary = summary[: MAX_SUMMARY_CHARS - 3].rstrip() + "..."
@@ -438,6 +439,8 @@ def _round_lines(entries: list[dict], position: int) -> list[str]:
     comment = entry["comment"]
     answer = entry["disposition_comment"]
     verdict = f"FINDINGS({record.findings})" if record.verdict == "FINDINGS" else record.verdict
+    if label := record.muse_label():
+        verdict += f" · {label}"
     lines = [
         f"round {index}: {verdict} · reviewer {record.reviewer} · diff-key {record.key[:12]}",
         f"  review-comment: {comment.get('html_url') or '(none)'} at {comment.get('created_at') or 'unknown'}",

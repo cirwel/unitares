@@ -803,19 +803,36 @@ class Record:
     provider_outage: bool = False  # scheduling only, never review evidence
     unverified_model: bool = False  # parser flag: invalid, empty, duplicate, or conflicting reviewer/model evidence
 
+    # Keep optional execution stamps for display only, outside marker and credit logic.
+    display_stamps: tuple[str, ...] = field(default=(), compare=False, repr=False)
+
     def full(self) -> bool:
         return (self.scope == "full" and bool(self.head and self.base)
                 and not self.reviewer.startswith("fix-verify:"))
 
+    def muse_label(self) -> str:
+        """Display only. Never use a friendly name as evidence of review credit."""
+        if self.unverified_model or any(m != (self.model or self.reviewer) for m in self.display_stamps):
+            return ""
+        if self.model == MUSE_MODEL and re.fullmatch(r"muse-local@[0-9a-f]{64}", self.reviewer):
+            return GLIMMER_LABEL
+        if ((self.reviewer == "muse-wonder-1.0" and self.model in ("", self.reviewer))
+                or (self.reviewer in ("hosted:cli", "hosted:t3") and self.model == "muse-wonder-1.0")):
+            return "Muse Wonder (Hosted)"
+        return ""
+
     def status(self) -> tuple[str, str]:
         if self.scope == "full-required" and (self.disposed or self.verdict == "FAILED"):
             return "pending", "UNREVIEWED: review incomplete or follow-up scope declined; run review.sh --fresh --reviewer PROVIDER"
+        label = self.muse_label()
+        suffix = f" · {label}" if label else f" ({self.reviewer})"
         if self.verdict == "CLEAN":
-            return "success", f"clean ({self.reviewer})"
+            return "success", f"clean{suffix}"
         if self.verdict == "FINDINGS" and self.disposed:
-            return "success", f"{self.findings} finding(s) disposed ({self.reviewer})"
+            return "success", f"{self.findings} finding(s) disposed{suffix}"
         if self.verdict == "FINDINGS":
-            return "pending", f"{self.findings} finding(s) need fixes or dispositions"
+            suffix = f" · {label}" if label else ""
+            return "pending", f"{self.findings} finding(s) need fixes or dispositions{suffix}"
         return "pending", f"UNREVIEWED: {self.reviewer} unavailable; no completed review"
 
 
@@ -864,6 +881,7 @@ def parse_record(body: str) -> Record | None:
             model=attrs.get("model", ""),
             provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
             unverified_model=unverified_model,
+            display_stamps=tuple(exec_vals),
             **{name: attrs.get(name, "legacy" if name == "scope" else "")
                for name in ("head", "base", "scope", "review_id", "from_head", "from_key")},
         )
@@ -2622,6 +2640,7 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
 # Meta is author lineage, not a general review provider. Only a checked
 # full local run can supply the capability-only pairing below.
 MUSE_MODEL = "muse-glimmer-1.5:30b"
+GLIMMER_LABEL = "Muse Glimmer (Local)"
 MUSE_REVIEWER_PREFIX = "muse-local@"
 
 
@@ -3122,7 +3141,7 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     excl_note = f"; excluded author family: {', '.join(excluded)}" if excluded else ""
     eligible = eligible_families(authors, independent)
     if muse_eligible and capability and not sensitive:
-        eligible.append(f"meta (local {MUSE_MODEL})")
+        eligible.append(f"meta ({GLIMMER_LABEL}, {MUSE_MODEL})")
     if eligible:
         tail = f"eligible to review: {', '.join(eligible)}"
     else:
@@ -4613,6 +4632,9 @@ def _public_review_text(text: str) -> str:
 
 def render_body(rec: Record, heading: str, text: str) -> str:
     """The exact comment body a record is posted as (and `--emit` prints)."""
+    # Keep generated labels inside the header, outside the reviewer's reasoning.
+    if not rec.disposed and rec.verdict in {"CLEAN", "FINDINGS"} and (label := rec.muse_label()):
+        heading += f" · {label}"
     body = f"{render_marker(rec)}\n### Review record — {heading}\n\n"
     body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n"
     public = _public_review_text(text)
