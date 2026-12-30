@@ -43,12 +43,15 @@ def endpoint(value: str) -> str:
     return value.rstrip('/')
 
 
+LOCAL_MODEL_FORMATS = ('gguf', 'safetensors')
+
+
 def local_model_architecture(model: str, info: dict) -> str:
     if (model.lower().endswith((':cloud', '-cloud')) or info.get('remote_host') or
             info.get('remote_model')):
         raise ValueError('Cloud-backed models are forbidden for local PR source review')
-    if info.get('details', {}).get('format') != 'gguf':
-        raise ValueError('Local review requires installed GGUF model metadata')
+    if info.get('details', {}).get('format') not in LOCAL_MODEL_FORMATS:
+        raise ValueError('Local review requires installed GGUF or safetensors model metadata')
     architecture = info.get('model_info', {}).get('general.architecture', '')
     if not architecture or 'tools' not in info.get('capabilities', []):
         raise ValueError('Installed local model must advertise architecture and tool support')

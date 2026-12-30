@@ -44,7 +44,9 @@ flag selects `review.localSecondModel`. It changes only which model runs.
 Gemma, Qwen and other local models remain supplemental.
 
 Install Ollama and the models before running. Inference uses a local Ollama
-endpoint. The following Git settings select installed models per repository.
+endpoint and accepts installed local GGUF or MLX `safetensors` models that
+advertise architecture and tool support (cloud-backed models remain rejected).
+The following Git settings select installed models per repository.
 
 ```sh
 git config review.localModel gemma4:latest
