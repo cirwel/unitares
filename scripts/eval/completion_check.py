@@ -81,7 +81,9 @@ class LocalTest:
     files: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        if not self.argv or not self.files or len(set(self.files)) != len(self.files):
+        names = tuple(Path(name).as_posix() for name in self.files)
+        object.__setattr__(self, "files", names)
+        if not self.argv or not names or len(set(names)) != len(names):
             raise CompletionCheckError("expected a command and distinct test inputs")
         for name in self.files:
             path = Path(name)
@@ -94,7 +96,11 @@ class LocalTest:
             raise CompletionCheckError("invalid local test check ID")
         inputs = []
         for name in sorted(self.files):
-            path = self.root / name
+            path = self.root
+            for part in Path(name).parts:
+                path = path / part
+                if path.is_symlink():
+                    raise OSError("symlink in local test inputs")
             if not path.is_file():
                 raise FileNotFoundError(name)
             with path.open("rb") as stream:
@@ -115,16 +121,22 @@ class LocalTest:
             "exit_code": code, "observed_at": observed_at,
         }
 
-    def matches(self, check_id: str, evidence: Evidence) -> bool:
+    def latest_pass(self, check_id: str, candidates: Sequence[Evidence]) -> Evidence | None:
+        """Find the newest qualifying local pass using one snapshot of the files."""
         try:
-            return (
-                evidence.source == "tool_result:test"
-                and evidence.tool == "local-test"
-                and evidence.passed
-                and evidence.summary == self._summary(check_id)
-            )
+            expected = self._summary(check_id)
         except OSError:
-            return False
+            return None
+        for item in reversed(candidates):
+            if (
+                item.source == "tool_result:test"
+                and item.tool == "local-test"
+                and item.passed
+                and not item.is_bad
+                and item.summary == expected
+            ):
+                return item
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,12 +545,16 @@ def _evaluate_evidence_check(
             f"evidence {best.record_id} predates change {change[1]}",
             items,
         )
-    if local_test is not None and not local_test.matches(check.id, best):
-        return CheckResult(
-            check, STALE,
-            f"{best.record_id} cannot confirm the current command and files, rerun the test",
-            items,
-        )
+    if local_test is not None:
+        eligible = [item for item in qualifying if not change or item.order > change[0]]
+        match = local_test.latest_pass(check.id, eligible)
+        if match is None:
+            return CheckResult(
+                check, STALE,
+                "no qualifying pass confirms the current command and files, rerun the test",
+                items,
+            )
+        best = match
     return CheckResult(check, MET, f"{best.record_id} grades {best.grade} ({best.weight:.2f})", items)
 
 
@@ -744,6 +760,8 @@ def evaluate_claim(
     # share its timestamp.
     claim_position = next(i for i, record in enumerate(records) if record is claim)
     records = records[: claim_position + 1]
+    if bindings:
+        _check_tool_results(records)
     evidence = collect_evidence(records, cutoff)
     results: list[CheckResult] = []
     for check in checks:

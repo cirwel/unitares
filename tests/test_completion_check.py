@@ -1034,3 +1034,54 @@ def test_reported_edit_invalidates_even_a_matching_digest(local_test):
     result = evaluate_claim(checks, records, claim, local_tests={"C1": local_test})
     assert result["checks"][0]["status"] == STALE
     assert "predates" in result["checks"][0]["why"]
+
+
+def test_input_names_are_normalized_before_deduplication_and_hashing(local_test):
+    from dataclasses import replace
+
+    with pytest.raises(CompletionCheckError):
+        replace(local_test, files=("answer.txt", "./answer.txt"))
+    alias = replace(local_test, files=("./answer.txt", "check.py"))
+    assert _recover(alias, local_test.run("C1"))["checks"][0]["status"] == MET
+
+
+@pytest.mark.parametrize("link_parent", [False, True])
+def test_input_symlinks_cannot_reuse_a_pass(local_test, tmp_path, link_parent):
+    from dataclasses import replace
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / "check.py").write_text("pass")
+    (root / "data").mkdir()
+    (root / "data/answer.txt").write_text("42")
+    test = replace(local_test, root=root, files=("data/answer.txt", "check.py"))
+    item = test.run("C1")
+    (root / "data/answer.txt").unlink()
+    if link_parent:
+        (root / "data").rmdir()
+        (root / "data").symlink_to(tmp_path, target_is_directory=True)
+    else:
+        (root / "data/answer.txt").symlink_to(tmp_path / "answer.txt")
+    assert _recover(test, item)["checks"][0]["status"] == STALE
+    with pytest.raises(OSError, match="symlink"):
+        test.run("C1")
+
+
+def test_secondary_result_does_not_hide_a_local_pass_or_revive_a_failure(local_test):
+    passed = local_test.run("C1")
+    secondary = {"kind": "test", "tool": "pytest", "summary": "[check:C1] other", "exit_code": 0}
+    assert _recover(local_test, passed, secondary)["checks"][0]["status"] == MET
+    failure = dict(secondary, exit_code=1)
+    assert not _recover(local_test, passed, failure, secondary)["completion_check"]["all_required_met"]
+
+
+def test_recovery_rejects_conflicting_outcomes_and_extra_fields(local_test):
+    from scripts.eval.completion_check import collect_evidence
+
+    item = dict(local_test.run("C1"), is_bad=True)
+    records = [_checkin_with("bad", item)]
+    evidence = collect_evidence(records, datetime.now(timezone.utc))["C1"]
+    assert evidence[0].passed and evidence[0].is_bad
+    assert local_test.latest_pass("C1", evidence) is None
+    with pytest.raises(CompletionCheckError, match="observed_command"):
+        _recover(local_test, dict(item, observed_command={"exit_code": 0}))
