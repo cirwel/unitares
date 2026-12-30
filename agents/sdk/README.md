@@ -367,9 +367,16 @@ The record includes text, paths and SHA-256 hashes. Keep it out of source
 control and sync services unless approved for sharing. No credentials, source
 contents or agent identity are collected automatically. No server, remote
 transfer or KG publication is involved. Use a trusted local filesystem with
-directory locking. The record is editable by its owner and provides no
+directory locking and directory sync support. The record is editable by its owner and provides no
 authentication or protection against tampering. Avoid concurrent source edits
-during save or resume.
+during save or resume. Each check observes one file at a time.
+
+Both JSON input and the serialized snapshot are limited to 2 MiB each.
+Save syncs the temporary file before replacing the record, then syncs the
+directory. If the latter fails, the replacement is already visible. Resume
+before retrying. Exclude both `.unitares-brief.json` and
+`.unitares-brief.json.*` from unintended sharing. An abrupt process or system
+failure can leave a temporary file behind.
 
 For repeat use, give your assistant the
 [handoff instructions](https://github.com/cirwel/unitares/blob/master/agents/sdk/WORKSPACE.md)

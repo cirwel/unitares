@@ -171,3 +171,84 @@ def test_oversize_preserves_original(tmp_path, brief, monkeypatch):
     with pytest.raises(ValueError, match="oversized"):
         project.save(brief, expected=first.revision)
     assert project.resume().snapshot == first
+
+
+def test_detect_path_replaced_during_read(tmp_path, brief, monkeypatch):
+    import hashlib
+
+    workspace = Workspace(tmp_path)
+    workspace.save(brief)
+    original = hashlib.file_digest
+
+    def replace_during_read(stream, algorithm):
+        replacement = tmp_path / "new-menu"
+        replacement.write_text("pie")
+        replacement.replace(tmp_path / "plans/menu")
+        return original(stream, algorithm)
+
+    monkeypatch.setattr(hashlib, "file_digest", replace_during_read)
+    report = workspace.resume()
+    assert report.needs_review
+    assert report.checks["plans/menu"] == "unavailable"
+    with pytest.raises(ValueError, match="source changed"):
+        workspace.save(brief, expected=report.snapshot.revision)
+
+
+def test_syncs_data_before_replacement_then_directory(tmp_path, brief, monkeypatch):
+    import stat
+
+    calls = []
+
+    def sync(fd):
+        calls.append((stat.S_ISDIR(os.fstat(fd).st_mode), (tmp_path / RECORD).exists()))
+
+    monkeypatch.setattr(os, "fsync", sync)
+    Workspace(tmp_path).save(brief)
+    assert calls == [(False, False), (True, True)]
+
+
+def test_failed_replace_leaves_no_temp(tmp_path, brief, monkeypatch):
+    workspace = Workspace(tmp_path)
+    saved = workspace.save(brief)
+    original = set(tmp_path.iterdir())
+
+    def fail(*args):
+        raise OSError("cannot replace")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="cannot replace"):
+        workspace.save(brief, expected=saved.revision)
+    assert set(tmp_path.iterdir()) == original
+    assert workspace.resume().snapshot == saved
+
+
+def test_cli_input_size_bound(tmp_path, brief, monkeypatch, capsys):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unitares_sdk import workspace
+
+    data = BytesIO(brief.model_dump_json().encode() + b" " * 4096)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=data))
+    monkeypatch.setattr(sys, "argv", ["workspace", str(tmp_path), "save"])
+    monkeypatch.setattr(workspace, "MAX_BYTES", 2048)
+    assert workspace.main() == 2
+    assert data.tell() == 2049
+    assert "oversized" in capsys.readouterr().err
+    assert not (tmp_path / RECORD).exists()
+
+
+@pytest.mark.parametrize("fail_directory", [True, False])
+def test_sync_failure_reports_publication(tmp_path, brief, monkeypatch, fail_directory):
+    import stat
+
+    def sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) == fail_directory:
+            raise OSError("sync error")
+
+    monkeypatch.setattr(os, "fsync", sync)
+    project = Workspace(tmp_path)
+    message = "brief replaced" if fail_directory else "sync error"
+    with pytest.raises(OSError, match=message):
+        project.save(brief)
+    assert (tmp_path / RECORD).exists() == fail_directory
+    assert not list(tmp_path.glob(RECORD + ".*"))

@@ -129,8 +129,15 @@ def _digest(root: Path, name: str) -> str:
     with _open(root, name) as source:
         before = os.fstat(source.fileno())
         digest = hashlib.file_digest(source, "sha256").hexdigest()
-        after = os.fstat(source.fileno())
-        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        # Editors may replace the pathname while the original fd stays valid.
+        with _open(root, name) as current:
+            after = os.fstat(current.fileno())
+        if (
+            not os.path.samestat(before, after)
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+        ):
             raise ValueError("source changed during verification")
         return digest
 
@@ -179,11 +186,19 @@ class Workspace:
             if len(data) > MAX_BYTES:
                 raise ValueError("oversized record")
             with tempfile.NamedTemporaryFile(
-                dir=self.root, delete_on_close=False
+                dir=self.root, prefix=RECORD + ".", delete_on_close=False
             ) as tmp:
                 tmp.write(data)
+                tmp.flush()
+                os.fsync(tmp.fileno())
                 tmp.close()
                 os.replace(tmp.name, self.root / RECORD)
+            try:
+                os.fsync(lock)
+            except OSError as exc:
+                raise OSError(
+                    "brief replaced but directory sync failed, resume before retrying"
+                ) from exc
             return snapshot
         finally:
             os.close(lock)
@@ -219,7 +234,10 @@ def main() -> int:
     try:
         workspace = Workspace(args.root)
         if args.command == "save":
-            brief = Brief.model_validate_json(sys.stdin.buffer.read())
+            data = sys.stdin.buffer.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                raise ValueError("oversized input")
+            brief = Brief.model_validate_json(data)
             print(workspace.save(brief, expected=args.expected).revision)
             return 0
         report = workspace.resume()
