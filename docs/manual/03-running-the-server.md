@@ -57,8 +57,8 @@ Client setup (Claude Code, Codex, Claude Desktop, others):
 ## 3.4 The dashboard
 
 Open `http://127.0.0.1:8767/dashboard` (or `/`). It reads REST endpoints (and
-`/v1/tools/call`) using a passkey session or `UNITARES_HTTP_API_TOKEN`, falling
-back to a bundled snapshot if unreachable:
+`/v1/tools/call`) using a passkey session or `UNITARES_HTTP_API_TOKEN`, and
+marks unavailable live data (offline previews can show a bundled snapshot):
 
 - **Overview** — activity cards (recent check-ins, verdicts, dialectic,
   discoveries, system health), latest check-in readout, and an agent feed; a
@@ -68,8 +68,12 @@ back to a bundled snapshot if unreachable:
 - **Agents** — searchable read-only table (lifecycle, metrics, trust tier,
   lineage/supersession); archive, resume, and review actions go through MCP or
   CLI.
-- **Discoveries / Dialectic / Activity** — knowledge graph, peer reviews, and
-  live event timeline.
+- **Discoveries / Dialectic** — knowledge-graph entries and peer-review
+  sessions.
+- **Activity** — active file claim counts and a live timeline of check-ins,
+  verdicts, and lifecycle events. To see files, holders, reasons, and expiry
+  times, sign in with a passkey or enter a configured operator token in
+  Security (a fresh install sets up neither credential).
 - **Extensions** — deployment-specific tabs loaded from
   `UNITARES_DASHBOARD_EXT_DIR` ([`dashboard/EXTENSIONS.md`](../../dashboard/EXTENSIONS.md)).
 - **Phase space (`/phase`)** — live E/I particles, basin contours, and flow
@@ -267,7 +271,9 @@ docker compose -f docker-compose.yml -f docker-compose.core.yml up -d --wait
 Add `--build` on a `master` checkout (releases through v5.0.0 disable only
 Redis and leases while leaving EISV on and refusing review requests). Trade-offs:
 
-- **No leases or agent messages** (no lease plane).
+- **No leases or agent messages** (omits the lease plane; advisory
+  [file claims](02-install.md#file-claims-and-edit-leases) still use PostgreSQL
+  directly).
 - **No EISV** (`sync_state` stores a checkpoint receipt with no score, verdict,
   or recommendation).
 - **Keyed continuity only** (passing `client_session_id` survives restarts;

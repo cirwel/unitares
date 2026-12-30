@@ -74,7 +74,6 @@ Project status & policies: [roadmap](ROADMAP.md),
   [deployment-data caveat](operations/DEPLOYMENT_DATA_CAVEAT.md).
 - **`dev/`** — developer-internal references:
   [`CANONICAL_SOURCES.md`](dev/CANONICAL_SOURCES.md) (dispute resolution),
-  [`DRIFT_LEDGER.md`](dev/DRIFT_LEDGER.md) (guard/seam index),
   [`GOVERNANCE_SENSITIVITY.md`](dev/GOVERNANCE_SENSITIVITY.md),
   [`KNOWLEDGE_GRAPH_SEMANTICS.md`](dev/KNOWLEDGE_GRAPH_SEMANTICS.md),
   [`SESSION_KEY_DERIVATION.md`](dev/SESSION_KEY_DERIVATION.md),

@@ -1,0 +1,1 @@
+- A verified local Muse Glimmer 1.5 30B review can count alongside one independent hosted reviewer for capability PRs outside sensitive paths.
