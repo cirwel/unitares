@@ -95,7 +95,7 @@ The shared record answers five questions about any piece of work:
   continuity is *declared* and assessed, never silently inherited. See
   [chapter 4](04-integrating-agents.md#42-identity-rule) and
   [`../ontology/identity.md`](../ontology/identity.md).
-- **Shared memory (knowledge graph, KG)** — a shared discovery store across all agents and sessions, so agents build on each other's findings instead of re-discovering known issues. Search it with `search_shared_memory` (no identity needed), write with `store_finding`, and revise with `update_finding`; `supersede` links require the AGE backend. Agent-facing discipline: [`../../skills/knowledge-graph/SKILL.md`](../../skills/knowledge-graph/SKILL.md).
+- **Shared memory (knowledge graph, KG)** — a shared discovery store across all agents and sessions, so agents build on each other's findings instead of re-discovering known issues. Search it with `search_shared_memory` (no identity needed), write with `store_finding`, and revise with `update_finding`; `supersede`, `related`, and `responds_to` links are stored in PostgreSQL `knowledge.discovery_edges`. Agent-facing discipline: [`../../skills/knowledge-graph/SKILL.md`](../../skills/knowledge-graph/SKILL.md).
 - **Review (dialectic)** — a structured protocol (thesis → antithesis →
   synthesis) that an agent or operator requests with `request_review`, for
   disputed work or a disputed decision. A review completes when its session resolves.

@@ -2265,14 +2265,31 @@ def test_resume_provider_selection_respects_cooldown_on_unchanged_retry(repo, mo
     assert calls == ["claude"]
 
 
+@pytest.mark.chaos
 def test_exhaustion_of_one_provider_does_not_block_the_other(repo, monkeypatch):
     calls = []
     monkeypatch.setattr(rg, "_review_locked", lambda *args: calls.append(args[-1]) or 0)
     args = SimpleNamespace(budget=30, failed_providers={"claude"})
     assert rg.review_with_fallback(args, 1, "k", "claude") == rg.UNREVIEWED
     assert calls == []
+    assert not hasattr(args, "completed_by")
+
+    # Only an explicit choice starts another provider. A local verdict cannot
+    # fill the missing hosted review slot on a sensitive change.
+    local = _comment(full_record("k", "CLEAN", 0, False, "gemma-local"))
+    assert rg.passing_families([local], "k") == set()
+    with rg._agy_model("gemini-test"):
+        assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+        hosted = _comment(full_record("k", "CLEAN", 0, False, args.completed_by, model=rg.agy_model_name()))
+    assert calls == ["antigravity"]
+    families = rg.passing_families([local, hosted], "k")
+    assert families == {"google"}
+    assert rg.second_family_check("success", "clean", [], families, {"openai"})[0] == "success"
+    assert rg.second_family_check("success", "clean", ["scripts/dev/review_gate.py"],
+                                  families, {"openai"})[0] == "action_required"
 
 
+@pytest.mark.chaos
 def test_both_unavailable_return_explicit_unreviewed(repo, monkeypatch, capsys):
     for provider in ("claude", "codex"):
         rg.remember_unavailable(provider, "rate limit", "exit 1")
