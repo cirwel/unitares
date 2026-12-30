@@ -38,11 +38,17 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
         "agy mcp add unitares -- uvx unitares",
         "claude mcp add unitares -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
-        "hermes plugins install cirwel/unitares-host-adapter",
+        "hermes plugins install unitares",
     ]
     pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
     assert pypi_blocks == blocks
     assert "## Try it" not in README
+    # Warn plugin users before interactive uvx registration and manual claude/codex mcp add.
+    for surface in (install, PYPI_README):
+        lower = surface.lower()
+        assert lower.index("decline that prompt") < lower.index("```bash\nuvx unitares")
+        assert lower.index("skip `claude mcp add`") < lower.index("claude mcp add unitares -- uvx unitares")
+    assert "Try it in two sessions:" in install
 
 
 def test_definition_and_instrument_live_on_the_product_page() -> None:
