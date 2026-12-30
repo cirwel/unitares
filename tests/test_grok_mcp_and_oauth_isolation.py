@@ -258,7 +258,8 @@ def test_grok_user_agent_and_provenance_without_false_positives_or_review_gate_p
     assert _infer_model_family("grok-cli/0.4.2") == "grok-family"
     assert _infer_model_family("grokking-python/1.0") is None
 
-    # review_gate keeps _FAMILY_TOKENS strictly at anthropic/openai/google.
+    # review_gate classifies Grok under `xai` without false positives, while
+    # keeping `grok/` unpromoted in branch_author_family.
     rg_path = Path(__file__).resolve().parents[1] / "scripts" / "dev" / "review_gate.py"
     spec = importlib.util.spec_from_file_location("rg_grok_check", rg_path)
     rg = importlib.util.module_from_spec(spec)
@@ -267,7 +268,8 @@ def test_grok_user_agent_and_provenance_without_false_positives_or_review_gate_p
         spec.loader.exec_module(rg)
     finally:
         sys.modules.pop("rg_grok_check", None)
-    assert rg.reviewer_family("grok-4") is None
+    assert rg.reviewer_family("grok-4") == "xai"
+    assert rg.reviewer_family("grokking-python") is None
     assert rg.branch_author_family("grok/fix-1") is None
 
 
