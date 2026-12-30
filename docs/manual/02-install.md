@@ -7,18 +7,14 @@
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), on macOS
 or Linux (on Windows, inside WSL).
 
-Using the [governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle)
+Connect each client once over MCP. Use command `uvx` with the single
+argument `unitares`, or choose your [client's command](../../README.md#install).
+No hooks are required. A client can also connect to a running local server
+at `http://localhost:8767/mcp/`.
+
+Using the [governance plugin](../integration/MCP_CLIENTS.md#plugins-and-skills)
 for Claude Code or Codex? Start `uvx unitares` in a terminal and skip registration
 for that client. The plugin connects to the running server.
-
-For direct MCP, add `uvx unitares` as a local (stdio) server command or
-register it from your CLI.
-
-```bash
-agy mcp add unitares -- uvx unitares      # Antigravity CLI
-claude mcp add unitares -- uvx unitares   # Claude Code
-codex mcp add unitares -- uvx unitares    # Codex
-```
 
 The first agent starts the server and later ones share it. If UNITARES already runs on
 this machine on port 8767, however it was installed, agents join that one. If it
@@ -38,8 +34,8 @@ start. Version 5.2.0 includes `file_claims`, `other_models` and `check_in_scores
 
 ### File claims and edit leases
 
-**Edit leases are on by default**, including in 5.2.0. The local server's
-`file_claims` setting controls this service. [Edit hooks](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle)
+**The server offers edit leases by default**, including in 5.2.0. The local server's
+`file_claims` setting controls this service. [Optional edit hooks](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle)
 request a lease before each supported edit and release it afterwards.
 Turning off leases leaves the separate advisory tool available on builds that include it.
 
