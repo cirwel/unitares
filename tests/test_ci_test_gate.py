@@ -79,7 +79,9 @@ def test_github_full_test_jobs_cover_every_test_file() -> None:
         "shard: [tests-a-d, tests-e-k, tests-l-r, tests-s-z-and-agents]" in shard_job
     )
     assert '--health-cmd "pg_isready -U postgres"' in shard_job
-    assert 'python -m pytest "${targets[@]}" -q -ra' in shard_job
+    assert "python scripts/ci/run_shard_parallel.py" in shard_job
+    assert '--targets "${targets[@]}" --' in shard_job
+    assert '-q -ra "${covargs[@]}"' in shard_job
     assert "--cov=src --cov=agents/sdk/src/unitares_sdk --cov=agents" in shard_job
 
     _assert_shard_partition(yaml.safe_load(workflow), PROJECT_ROOT)

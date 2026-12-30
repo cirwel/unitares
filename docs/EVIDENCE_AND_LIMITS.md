@@ -192,20 +192,20 @@ standing AUC ceiling.
 After the frozen cutoff, recurring automation exposed live discrimination
 output: the ablation watchdog completed 42 of 51 executions and the dogfood
 guard completed 43 of 52. Those jobs are paused. The
-[2026-12-01 gate](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md)
-remains an operational decision rule, but it is not the only post-registration
-read and cannot be described as clean single-read blinding; its report must
-disclose the interim access and read-specific power.
+[registered stop-rule gate](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md)
+(originally scheduled for 2026-12-01) was an operational decision rule, not the
+only post-registration read, and cannot be described as clean single-read
+blinding; its report discloses the interim access and read-specific power.
 
 The read was amended on 2026-10-15, before any read in its registered units had
-run. It now admits only data recorded before `2026-10-15T13:45Z`, a boundary set
+run, to admit only data recorded before `2026-10-15T13:45Z`, a boundary set
 no later than the first deployment of a change to the live EISV update path; that
 change deployed about 30 minutes afterwards. The
 [stop rule's instrument-change record](proposals/registered/eisv-outcome-grounding-stop-rule-v0.md#amendment-2026-10-15-data-boundary-at-the-first-instrument-change)
-documents both times. The 2026-12-01 result must therefore be described as **amended after
-interim exposure**, not as an untouched confirmatory read. Fewer outcomes are
-eligible as a result. The cluster threshold is not lowered, so a shortfall
-closes the read as inconclusive, not as a measured null.
+documents both times. The read must therefore be described as **amended after
+interim exposure**, not as an untouched confirmatory read. Fewer outcomes were
+eligible as a result, while the cluster threshold stayed unchanged so a
+shortfall would close the read as inconclusive rather than as a measured null.
 
 The read ran on 2026-11-03, after a second, run-date amendment, and took that
 branch. The registered fixture rule removed 4,649 of the 4,876 trusted

@@ -44,26 +44,27 @@ EISV_DIMENSIONS: Dict[str, Dict[str, str]] = {
         "label": "Energy",
         "range": "[0, 1]",
         "description": (
-            "With behavioral-sensor inputs: smoothed blend of prior decision scores, controller "
-            "coherence level, complexity divergence, and available outcome, "
-            "continuity and tool features."
+            "With behavioral-sensor inputs: smoothed blend of complexity divergence, "
+            "non-echo outcome success, and caller-bound work-tool error rate "
+            "(controller decision and coherence-level self-loops and continuity_E_input "
+            "are excluded by default under SN1/SH1)."
         ),
         "user_friendly": (
-            "Weighted observations and prior judgments over time on the behavioral "
-            "sensor path. Read the source tag for other producers."
+            "Weighted divergence, outcome, and work-tool observations over time "
+            "on the behavioral sensor path. Read the source tag for other producers."
         ),
     },
     "I": {
         "label": "Information Integrity",
         "range": "[0, 1]",
         "description": (
-            "With behavioral-sensor inputs: smoothed calibration-error and controller-coherence "
-            "trend blend, with available outcome-score consistency, continuity "
-            "and tool-variety features. The handler's calibration input is "
-            "lifetime fleet strategic error."
+            "With behavioral-sensor inputs: smoothed blend of eligible per-agent "
+            "tactical calibration accuracy, non-echo outcome-score consistency, and "
+            "continuity_I_input (legacy controller coherence-trend, unique_tools_ratio, "
+            "and fleet strategic bins are excluded by default under SN1/SH1)."
         ),
         "user_friendly": (
-            "Calibration and consistency features over time on the behavioral "
+            "Per-agent calibration and consistency features over time on the behavioral "
             "sensor path. Outcome-score consistency measures variation, not success."
         ),
     },
@@ -71,13 +72,15 @@ EISV_DIMENSIONS: Dict[str, Dict[str, str]] = {
         "label": "Entropy",
         "range": "[0, 1]",
         "description": (
-            "With behavioral-sensor inputs: smoothed drift, regime-transition and complexity "
-            "divergence blend, with available continuity and tool features. "
-            "Assessment compares this index with thresholds and a learned baseline."
+            "With behavioral-sensor inputs: smoothed blend of agent-local drift, "
+            "complexity divergence, continuity_S_input, and caller-bound work-tool "
+            "call velocity (controller regime-transition and shared fleet drift are "
+            "excluded by default under SN1/SD1). Assessment compares this index with "
+            "thresholds and a learned baseline."
         ),
         "user_friendly": (
-            "Deviations and activity features over time with behavioral-sensor inputs. "
-            "The raw index and its deviation from your baseline are distinct."
+            "Agent-local deviations and work-tool velocity over time with behavioral-sensor "
+            "inputs. The raw index and its deviation from your baseline are distinct."
         ),
     },
     "V": {
@@ -102,9 +105,9 @@ EISV_DIMENSIONS: Dict[str, Dict[str, str]] = {
 }
 
 EISV_INLINE_SUMMARY = (
-    "With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (observations and prior judgments); "
-    "I=Information Integrity [0,1] (calibration and consistency features); "
-    "S=Entropy [0,1] (deviations and activity features); "
+    "With behavioral-sensor inputs, EISV fields: E=Energy [0,1] (divergence, outcome, and work-tool observations); "
+    "I=Information Integrity [0,1] (per-agent calibration and consistency features); "
+    "S=Entropy [0,1] (agent-local deviations and work-tool velocity); "
     "V=Valence [-1,1] (separate EMA of raw E_obs-I_obs; "
     "positive=positive smoothed gap, negative=negative smoothed gap). "
     "Read primary_eisv_source / measurement_source for the producer; "
@@ -432,19 +435,19 @@ _BEHAVIORAL_VERDICTS = frozenset({"safe", "caution", "high-risk"})
 _STOP_ACTIONS = frozenset({"pause", "reject"})
 
 _NON_STOP_HIGH_RISK_NEXT_ACTION = (
-    "The decision was {action}, so this check-in does not block. A reading this "
-    "high can still pause a later check-in; keep scope tight and sync_state only "
-    "at a meaningful milestone when you also hold a judgment the substrate "
-    "cannot infer."
+    "The decision was {action}, so this check-in does not block. "
+    "Under enforce, a reading this high can still pause a later check-in; keep "
+    "scope tight and sync_state only at a meaningful milestone when you also "
+    "hold a judgment the substrate cannot infer."
 )
 
 # The agent was resumed after a pause and has not checked in since: no
 # check-in decided anything, so the text must not claim a decision.
 _RESUMED_HIGH_RISK_NEXT_ACTION = (
     "The agent was resumed and nothing blocks it now. This reading predates "
-    "the resume and can still pause a later check-in; keep scope tight and "
-    "sync_state only at a meaningful milestone when you also hold a judgment "
-    "the substrate cannot infer."
+    "the resume and under enforce can still pause a later check-in; keep scope "
+    "tight and sync_state only at a meaningful milestone when you also hold a "
+    "judgment the substrate cannot infer."
 )
 
 # Active, checked in before, but no decision is held in this server process:
@@ -452,9 +455,10 @@ _RESUMED_HIGH_RISK_NEXT_ACTION = (
 # only what the status establishes.
 _NOT_PAUSED_HIGH_RISK_NEXT_ACTION = (
     "The agent is not paused and nothing blocks it now. No decision since "
-    "this reading is recorded, and a reading this high can still pause a "
-    "later check-in; keep scope tight and sync_state only at a meaningful "
-    "milestone when you also hold a judgment the substrate cannot infer."
+    "this reading is recorded, and "
+    "under enforce a reading this high can still pause a later check-in; keep "
+    "scope tight and sync_state only at a meaningful milestone when you also "
+    "hold a judgment the substrate cannot infer."
 )
 
 # The same three cases under the default observe posture, where a recommended
