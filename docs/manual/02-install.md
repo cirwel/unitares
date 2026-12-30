@@ -61,8 +61,9 @@ word search covers the rest. To start without downloading it, run
 `UNITARES_EMBEDDING_RUNTIME=none uvx unitares` the first time, then set `search_by_meaning = false`.
 A settings file from an earlier version has no such line; add it to turn the search off.
 
-This install keeps no AGE graph between findings;
-[Docker does](03-running-the-server.md#38-parts-you-can-switch-on-or-off).
+All installs store findings and relational links (`knowledge.discovery_edges`)
+in PostgreSQL (Apache AGE is retired); [Docker adds](03-running-the-server.md#38-parts-you-can-switch-on-or-off)
+Redis, the Elixir lease plane, and optional `bge-m3`/hybrid search.
 
 To update, run `uvx unitares stop`, then `uvx --refresh unitares`.
 
