@@ -94,6 +94,7 @@ Plain MCP gives your agent UNITARES tools when you ask for them. Plugins and ada
 | Claude Code or Codex | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) — connects automatically (skip `mcp add`), installs skills, and adds per-edit leases for supported tools |
 | Antigravity | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) hook installer paired with `agy mcp add` above — adds skills and per-edit leases for supported tools |
 | Hermes Agent | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) (`hermes plugins install unitares`; add UNITARES as a Hermes MCP server for direct tool calls) |
+| T3 Code | [Connect UNITARES and check an earlier decision across threads](docs/integration/T3_CODE.md) |
 | ChatGPT, OpenAI-compatible, or other MCP clients | [MCP setup](docs/integration/MCP_CLIENTS.md) (hosted connectors and the host-adapter governance proxy) |
 | Your own Python agent | [Python SDK](agents/sdk/README.md) (`pip install unitares-sdk`) |
 
@@ -141,8 +142,7 @@ An agent can say its work succeeded and be wrong. UNITARES keeps what an agent c
 ## Citation and license
 
 Kenny Wang ([ORCID 0009-0006-7544-2374](https://orcid.org/0009-0006-7544-2374)),
-CIRWEL Systems. See [`CITATION.cff`](CITATION.cff) for the versioned software
-citation:
+CIRWEL Systems. See [`CITATION.cff`](CITATION.cff) for the versioned software citation:
 
 ```bibtex
 @software{wang2026unitares,
