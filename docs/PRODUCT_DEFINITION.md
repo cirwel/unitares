@@ -110,8 +110,12 @@ a new process:
 
 Search, findings, structured review, outcome recording, and coordination leases
 operate directly; agents are guided to call `sync_state` only at meaningful
-milestones when holding a judgment the substrate cannot infer, while EISV
-evaluates every successful fresh check-in (including hook or adapter check-ins). Check-ins return an EISV behavioral state estimate and preserve the policy
+milestones when holding a judgment the substrate cannot infer, while by default
+EISV evaluates every successful fresh check-in (including hook or adapter
+check-ins). An operator can already turn check-in scoring off at runtime with
+`UNITARES_CHECKIN_ASSESSOR=none` (used by the opt-in core Compose profile or
+`check_in_scores = false` in a local install, recording the checkpoint with no
+assessment), distinct from the pending optional-module extraction. When enabled, check-ins return an EISV behavioral state estimate and preserve the policy
 engine's raw recommendation under `policy_evaluation`. The default
 `UNITARES_POLICY_ACTUATION=observe` posture projects a recommended pause into
 non-coercive guidance: it creates no lifecycle hold and blocks no write.

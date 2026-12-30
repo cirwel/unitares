@@ -56,8 +56,8 @@ def test_counts_all_phases_and_omits_failed_sessions(tmp_path, capsys):
 def test_timing_artifacts_are_separate_from_the_required_coverage_inputs():
     workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())
     steps = workflow["jobs"]["test_shard"]["steps"]
-    run = next(s["run"] for s in steps if 'pytest "${targets[@]}"' in s.get("run", ""))
-    assert '-p scripts.ci.shard_timing --shard-timings="$RUNNER_TEMP/shard-timing.json"' in run
+    run = next(s["run"] for s in steps if 'run_shard_parallel.py' in s.get("run", ""))
+    assert '--shard-timings="$RUNNER_TEMP/shard-timing.json"' in run
     upload = next(s for s in steps if s["name"] == "Upload file timings")
     assert upload.get("if") is None
     assert upload["continue-on-error"] is True

@@ -27,12 +27,16 @@ questions the record answers. This document maps them onto the system:
 | What happened? | [Outcomes](#outcomes) |
 | What can a successor recover? | Reads across those layers ([reconstruction](CAPABILITIES_AND_DEPLOYMENT.md#start-with-the-core-workflow)) |
 
-EISV is one instrument inside the kernel, not its definition: each check-in
-returns a behavioral state estimate and preserves an inferred policy
-recommendation. The recommendation is observational by default; only explicit
+EISV is one instrument inside the kernel, not its definition: by default, each
+successful fresh check-in runs EISV synchronously, returning a behavioral state
+estimate and preserving an inferred policy recommendation. An operator can
+already turn check-in scoring off at runtime via `UNITARES_CHECKIN_ASSESSOR=none`
+(the opt-in core Compose profile or `check_in_scores = false` in local installs;
+`src/checkin_assessor.py`), distinct from the pending optional-module
+extraction. The recommendation is observational by default; only explicit
 operator configuration gives it lifecycle authority. EISV continues to run in
-that posture, maintaining state history and contributing to assessment and
-guidance. [EISV_COMPUTATION.md](EISV_COMPUTATION.md#role-runtime-and-evidence)
+that posture when enabled, maintaining state history and contributing to
+assessment and guidance. [EISV_COMPUTATION.md](EISV_COMPUTATION.md#role-runtime-and-evidence)
 owns the instrument's role, runtime status and evidence.
 
 ## Layered architecture
@@ -274,12 +278,27 @@ sets no cooldown. [STOP_PATHS.md](STOP_PATHS.md) lists every stop path.
 
 **Assessment failure is fail-open.** If the assessment pipeline itself errors (DB/Redis outage, internal bug — distinct from the BEAM proxy, which fails open to in-process Python), the check-in handler returns an error response with **no `verdict`/`action` field** — it does not synthesize a `pause`. The agent proceeds. This is intentional for an advisory, non-guardrail system: fail-*closed* would let a transient infra blip mass-pause the whole fleet, and the anyio/asyncpg/Redis latency class (see *asyncpg, Redis and the anyio scheduler* under Database Architecture) makes that a live risk. The normal pause gates (CIRS / void / coherence / high-risk / low-basin) are unaffected; this covers only the case where no verdict could be computed at all. See the design comment at `src/mcp_handlers/core.py` (`process_agent_update` handler).
 
-## Coordination: the lease plane
+## Coordination: the lease plane and cross-model consultation
 
 A BEAM (Elixir/OTP) kernel for single-writer coordination and liveness on
 shared surfaces (Plexus), governed effects, and agent messaging. Port 8788,
 bearer-gated, fail-closed.
 
+- **Plugin edit leases (`lease_plane.surface_leases`):** Companion host hooks
+  take short-lived per-file edit leases on the BEAM lease plane
+  (`src/lease_plane/file_claims.py`) so cooperating sessions can block
+  conflicting edits.
+- **Advisory file claims (`file_claim`):** A separate, purely declarative
+  MCP tool backed by PostgreSQL `core.file_claims`
+  (`src/mcp_handlers/support/file_claim.py`, `src/agent_file_claims.py`). A
+  `file_claim` tells other sessions that work is in progress; it blocks no
+  edit and does not acquire a lease-plane edit lease.
+- **Cross-model consultation (`consult`):** Any connected agent can put a plan,
+  diff, or assumption in front of one to three other models (local by default,
+  or configured Claude, Codex, and Antigravity hosts with
+  `privacy="cloud_allowed"`). Answers are logged as advice, separate from
+  governed dialectic review ([guide](guides/CONSULT.md),
+  `src/mcp_handlers/support/consultation.py`).
 - **Modules:** `lease_plane.*`, the `dispatch_beam` client; runbook in [`operations/lease-plane-operator-runbook.md`](operations/lease-plane-operator-runbook.md).
 - **Maturity: PARTIAL** — advisory-first rollout; Wave 3a read-only cutovers live; Wave 3 proper is committed and open with no active implementation (see [`proposals/active/beam-wave-3-handler-dispatch.md`](proposals/active/beam-wave-3-handler-dispatch.md)).
 
@@ -423,6 +442,6 @@ The deployment defaults are listed under [Security defaults](#interfaces-and-tra
 
 ## What's in flight
 
-Current priorities are in [`ROADMAP.md`](ROADMAP.md). Shipping RFCs and their status (Built / Active / Parked) are indexed in [`proposals/active/README.md`](proposals/active/README.md); the identity ontology and its RFCs start at [`ontology/README.md`](ontology/README.md). The paper is [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159)); how v7 was positioned is recorded in [`ontology/paper-positioning.md`](ontology/paper-positioning.md).
+Current priorities are in [`ROADMAP.md`](ROADMAP.md). Shipping RFCs and their status (Built / Active / Parked) are indexed in [`proposals/active/README.md`](proposals/active/README.md); the identity ontology and its RFCs start at [`ontology/README.md`](ontology/README.md). The companion EISV dynamics and calibration paper (Feb–Apr 2026 deployment) is [`unitares-paper-v6`](https://github.com/cirwel/unitares-paper-v6) (DOI [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159)); it describes the EISV state-estimation model rather than the full accountability kernel documented here. How v7 was originally positioned is recorded in [`ontology/paper-positioning.md`](ontology/paper-positioning.md).
 
 If runtime code and this doc disagree, runtime wins. Disputes resolve against [`dev/CANONICAL_SOURCES.md`](dev/CANONICAL_SOURCES.md).

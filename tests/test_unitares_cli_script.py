@@ -114,8 +114,18 @@ def mcp_test_server(tmp_path_factory):
     # line-by-line by get_usage_stats and dominates CLI test wall-clock.
     env["UNITARES_TOOL_USAGE_LOG"] = str(state_dir / "tool_usage.jsonl")
 
+    # Isolate both agent_monitor_state and UNITARESMonitor persistence inside
+    # the sacrificial server subprocess so it never writes into <repo>/data/agents.
+    bootstrap = (
+        "import runpy, sys; from pathlib import Path; "
+        "from tests.helpers.agent_state_isolation import install_agent_state_isolation; "
+        "install_agent_state_isolation(Path(sys.argv[1])); "
+        "sys.argv = sys.argv[2:]; "
+        "runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
     proc = subprocess.Popen(
-        [sys.executable, str(REPO_ROOT / "src" / "mcp_server.py"),
+        [sys.executable, "-c", bootstrap, str(state_dir),
+         str(REPO_ROOT / "src" / "mcp_server.py"),
          "--port", str(port), "--force"],
         env=env,
         cwd=str(REPO_ROOT),

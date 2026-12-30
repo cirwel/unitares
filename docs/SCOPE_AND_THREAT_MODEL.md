@@ -65,11 +65,13 @@ such as test pass/fail, exit codes, tool results, CI labels, or operator review
 through `record_result()`. When those records come from a trusted client or
 external integration, they give calibration a stronger anchor than the agent's
 own narrative. Confidence paired with the outcome it predicted can expose a
-calibration mismatch. Its effect on I depends on the calibration producer: the
-live check-in handler uses lifetime fleet strategic bins, while the monitor
-fallback uses tactical overconfidence. I also blends controller and consistency
-features; it is not an accuracy reading for the current claim or just this
-agent. The [computation reference](EISV_COMPUTATION.md#step-1--observations-srcbehavioral_sensorpy)
+calibration mismatch. Under the default per-agent calibration posture
+(`UNITARES_PER_AGENT_I_CALIBRATION=1`), the live behavioral sensor uses
+eligible per-agent tactical calibration rather than the retired fleet-wide
+strategic bins (restored only if `UNITARES_PER_AGENT_I_CALIBRATION=0`), and
+holds I unread under `HU1` when neither per-agent verification nor outcome
+supply exists. I also blends outcome-consistency and continuity features; it is
+not an accuracy reading for the current claim. The [computation reference](EISV_COMPUTATION.md#step-1--observations-srcbehavioral_sensorpy)
 defines those inputs and their scope.
 
 The generic API does not make an agent-authored outcome cryptographically true.
@@ -137,15 +139,17 @@ State lives in PostgreSQL. **Behavioral assessment owns the
 post-cold-start risk assessment**, using fixed thresholds and, after warmup,
 self-relative comparisons ([`src/behavioral_assessment.py`](../src/behavioral_assessment.py)).
 The coupled ODE state in `governance_core/` also feeds final structural basin,
-void and coherence checks and later behavioral observations. Prior policy
-responses enter the behavioral sensor's decision history, so later readings can
-reflect those responses. The [computation reference](EISV_COMPUTATION.md)
+void and coherence checks; under the default `SN1` posture
+(`UNITARES_NEUTRALIZE_SENSOR_SELF_LOOPS=1`), prior policy decisions and legacy
+ODE coherence no longer feed back into behavioral E/I/S observations unless
+`SN1` is disabled. The [computation reference](EISV_COMPUTATION.md)
 separates the observations, assessment and final policy inputs. The ODE's
 research derivation is in
 [Paper v6](https://github.com/cirwel/unitares-paper-v6); its DOI,
 [10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159), identifies
-a public preprint. Reliability, faithfulness under intervention, and
-calibration work are tracked in the [roadmap](ROADMAP.md).
+a public preprint covering the Feb–Apr 2026 EISV dynamics and calibration
+model rather than the full accountability kernel. Reliability, faithfulness
+under intervention, and calibration work are tracked in the [roadmap](ROADMAP.md).
 
 ## What anchors the signal
 
@@ -203,8 +207,9 @@ identical traces, while an overclaiming control that reports 90% confidence
 produces a 0.65 calibration error
 and lower I. That control establishes sensitivity to the supplied mismatch in
 this fixture; it does not establish that the live handler detects overclaiming
-or hidden capability in general. Its calibration input differs from the
-handler's fleet-scoped producer described above.
+or hidden capability in general. The fixture exercises tactical calibration
+directly on synthetic inputs, whereas the live handler applies per-agent
+eligibility gates and outcome-supply windows before calibration enters I.
 
 When every supplied observation is identical, hidden capability is not
 identifiable from that trace. Distinguishing it requires independent capability
