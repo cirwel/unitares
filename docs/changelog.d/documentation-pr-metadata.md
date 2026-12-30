@@ -1,0 +1,1 @@
+- The delivery agent now checks and corrects local PR metadata before submitting a draft. The same detection record requirements apply.
