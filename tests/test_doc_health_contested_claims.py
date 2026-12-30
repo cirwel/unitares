@@ -351,6 +351,24 @@ def test_allows_the_canonical_sentence_and_the_paper_title(
     assert warnings == []
 
 
+@pytest.mark.parametrize("claim", [
+    "Claude Code loads edit hooks with the plugin.",
+    "The optional plugin can block simultaneous edits with short leases.",
+    "[Connect the governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle),\n"
+    "to add automatic edit leases for supported tools.",
+])
+def test_package_readme_reports_each_stale_hook_claim_once(tmp_path, monkeypatch, doc_health, claim):
+    monkeypatch.setattr(doc_health, "REPO_ROOT", tmp_path)
+    doc = tmp_path / "unitares" / "README.md"
+    doc.parent.mkdir()
+    doc.write_text(claim)
+
+    warnings = doc_health.check_contested_claims(doc_health.collect_md_files())
+
+    assert len(warnings) == 1
+    assert "unitares/README.md:1:" in warnings[0]
+
+
 def test_non_markdown_surfaces_are_scanned(tmp_path, monkeypatch, doc_health):
     """CITATION.cff is not .md, so collect_md_files() never reaches it.
 

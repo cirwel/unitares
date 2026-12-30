@@ -35,10 +35,11 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
     blocks = [part.split("```", 1)[0].strip() for part in install.split("```bash\n")[1:]]
     assert blocks == [
         "uvx unitares",
-        "agy mcp add unitares -- uvx unitares",
-        "claude mcp add unitares -- uvx unitares",
+        "agy mcp add unitares uvx unitares",
+        "claude mcp add unitares --scope user -- uvx unitares",
         "codex mcp add unitares -- uvx unitares",
-        "hermes plugins install unitares",
+        "hermes mcp add unitares --command uvx --args unitares",
+        "opencode mcp add --global unitares -- uvx unitares",
     ]
     pypi_blocks = [part.split("```", 1)[0].strip() for part in PYPI_README.split("```bash\n")[1:]]
     assert pypi_blocks == blocks
@@ -46,8 +47,13 @@ def test_readme_commands_are_copyable_and_offer_one_install() -> None:
     # Warn plugin users before interactive uvx registration and manual claude/codex mcp add.
     for surface in (install, PYPI_README):
         lower = surface.lower()
+        assert "without hooks" in lower and "http://localhost:8767/mcp/" in lower
+        # The installer offers one yes/no choice for the whole group.
+        assert "every client named in the question" in lower and "answer `n`" in lower
+        assert "hermes plugins install" not in lower
+        assert "install_agy_hooks" not in lower and "install_codex_hooks" not in lower
         assert lower.index("decline that prompt") < lower.index("```bash\nuvx unitares")
-        assert lower.index("skip `claude mcp add`") < lower.index("claude mcp add unitares -- uvx unitares")
+        assert lower.index("skip `claude mcp add`") < lower.index("claude mcp add unitares --scope user -- uvx unitares")
     assert "Try it in two sessions:" in install
 
 
