@@ -847,6 +847,7 @@ def parse_record(body: str) -> Record | None:
     unverified_model = bool(
         conflict_attrs & {"model", "reviewer", "executedModel", "executed_model"}
         or ("model" in attrs and not attrs["model"])
+        or not _valid_reviewer_label(attrs.get("reviewer", ""))
     )
     exec_vals: list[str] = []
     for exec_key in ("executedModel", "executed_model"):
@@ -2314,8 +2315,24 @@ _NON_MODEL_PREFIX_TOKENS = frozenset({
 _PLACEHOLDER_MODELS = frozenset({
     "auto", "default", "none", "null", "unavailable", "unknown", "unset",
 })
+_PLACEHOLDER_REVIEWERS = _PLACEHOLDER_MODELS | frozenset({"unverified"})
 _X_AI_SEGMENT_RE = re.compile(r"(?:^|[^a-z0-9])x-ai(?:$|[^a-z0-9])")
 _XAI_EXPLICIT_NAMESPACES = frozenset({"x-ai", "xai"})
+
+
+def _valid_reviewer_label(value: object) -> bool:
+    """Whether ``value`` is a real marker-safe reviewer label, not empty/invalid/placeholder."""
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-") or not REVIEWER_NAME_RE.fullmatch(cleaned):
+        return False
+    segments = [seg.lower() for seg in re.split(r"[/:]", cleaned)]
+    if any(not seg or seg.startswith("-") for seg in segments):
+        return False
+    if segments[-1] in _PLACEHOLDER_REVIEWERS or all(seg in _PLACEHOLDER_REVIEWERS for seg in segments):
+        return False
+    return True
 
 
 def _valid_reported_model(value: object) -> str:
@@ -2368,6 +2385,24 @@ def _models_equivalent(first: str, second: str) -> bool:
     ca = _canonical_explicit_grok_stamp(a)
     cb = _canonical_explicit_grok_stamp(b)
     return bool(ca and cb and ca == cb)
+
+
+def _disposition_models_equivalent(reviewer: str, orig_model: str, disp_model: str) -> bool:
+    """Whether a disposition's explicit ``model=`` matches its original review's ``model=``.
+
+    Uses ``_models_equivalent`` so bare and explicit xAI-namespaced concrete
+    Grok IDs (``grok-4.7`` <-> ``x-ai/grok-4.7`` <-> ``xai/grok-4.7``) match
+    both ways, while preserving Antigravity's exact ``default`` fallback pin.
+    Never promotes empty, malformed, conflicting, local, or unverified stamps.
+    """
+    raw_orig = (orig_model or "").strip()
+    raw_disp = (disp_model or "").strip()
+    if not raw_orig or not raw_disp:
+        return False
+    tokens = set(re.split(r"[^a-z]+", (reviewer or "").lower()))
+    if (tokens & {"antigravity", "agy"}) and raw_orig.lower() == "default" and raw_disp.lower() == "default":
+        return True
+    return _models_equivalent(raw_orig, raw_disp)
 
 
 def _author_model_family(model: str) -> str | None:
@@ -2437,6 +2472,8 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
     """Resolve model family from (reviewer, model), failing closed on conflicts."""
     raw_rev = (reviewer or "").strip()
     raw_mod = (model or "").strip()
+    if not _valid_reviewer_label(raw_rev):
+        return None
     tokens = set(re.split(r"[^a-z]+", raw_rev.lower()))
     model_tokens = set(re.split(r"[^a-z]+", raw_mod.lower()))
     is_local = bool((tokens | model_tokens) & {"ollama", "local", "gemma"})
@@ -2610,11 +2647,11 @@ def _match_disposed_original(
     ]
     if rec.model:
         for orig in reversed(compat_open):
-            if orig.model == rec.model:
+            if _disposition_models_equivalent(rec.reviewer, orig.model, rec.model):
                 return orig
         compat_all = [orig for orig in same_shape if _disposition_provenance_matches(rec, orig)]
         for orig in reversed(compat_all):
-            if orig.model == rec.model:
+            if _disposition_models_equivalent(rec.reviewer, orig.model, rec.model):
                 return orig
         return None
 
@@ -2664,14 +2701,19 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
                 if rec.verdict == "FINDINGS" and rec.disposed:
                     if (matched_original is not None
                             and followup_passes(rec, body, [matched_original])):
-                        model_ok = (not rec.model or rec.model == matched_original.model)
-                        if model_ok and not rec.unverified_model and not matched_original.unverified_model:
+                        model_ok = (
+                            not rec.model
+                            or _disposition_models_equivalent(rec.reviewer, matched_original.model, rec.model)
+                        )
+                        if (model_ok and _valid_reviewer_label(rec.reviewer)
+                                and not rec.unverified_model and not matched_original.unverified_model):
                             open_originals[:] = [o for o in open_originals if o is not matched_original]
                             families.update(record_family(source)
                                             for source in followup_sources(rec, comments, native))
                 elif followup_passes(rec, body, preceding_originals):
-                    families.update(record_family(source)
-                                    for source in followup_sources(rec, comments, native))
+                    if not rec.unverified_model and _valid_reviewer_label(rec.reviewer):
+                        families.update(record_family(source)
+                                        for source in followup_sources(rec, comments, native))
             continue
         rec.text = body
         native_source = next((r for r in native if r.key == key and r.scope == "full" and r.head
@@ -2699,7 +2741,8 @@ def passing_families(comments: list[dict], key: str, native: list[Record] = ()) 
                     # counts by the model of the review it answers.
                     rec.model = matched_original.model
                     rec.unverified_model = rec.unverified_model or matched_original.unverified_model
-                elif rec.model != matched_original.model or matched_original.unverified_model:
+                elif (not _disposition_models_equivalent(rec.reviewer, matched_original.model, rec.model)
+                      or matched_original.unverified_model):
                     # Never let a disposition invent or change the original review's model.
                     rec.unverified_model = True
                 if not rec.unverified_model:

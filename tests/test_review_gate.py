@@ -9767,6 +9767,191 @@ def test_mixed_author_signatures_and_commit_markers_conservatively_exclude_xai(r
         assert rg.branch_author_family(branch) is None
 
 
+def test_missing_empty_invalid_or_placeholder_reviewer_never_earns_credit(reviewed_followup):
+    key = "e" * 64
+    head = "a" * 40
+    base = "b" * 40
+    reasoning = (
+        "Examined the full diff, base house rules, and changed files; verified all paths "
+        "cleanly with no actionable defects found.\n\nVERDICT: CLEAN\n"
+    )
+
+    def _clean_comment(reviewer_attr: str, model: str) -> dict:
+        rev_part = f" {reviewer_attr}" if reviewer_attr else ""
+        return {
+            "id": 910,
+            "author_association": "OWNER",
+            "body": (
+                f"<!-- unitares-review v1 key={key} verdict=CLEAN findings=0 disposed=0"
+                f"{rev_part} model={model} head={head} base={base} scope=full -->\n"
+                "### Review record — CLEAN\n\n"
+                f"Diff key `{key[:12]}` · reviewer `cursor`\n\n{reasoning}"
+            ),
+        }
+
+    # Missing, empty, placeholder, or invalid reviewer attrs fail closed for EVERY model family.
+    for model in ("grok-4.7", "claude-opus-5", "gpt-5.4"):
+        for rev_attr in (
+            "",  # missing reviewer attr altogether
+            "reviewer=",
+            "reviewer=unknown",
+            "reviewer=null",
+            "reviewer=none",
+            "reviewer=default",
+            "reviewer=auto",
+            "reviewer=unavailable",
+            "reviewer=unset",
+            "reviewer=unverified",
+            "reviewer=-cursor",
+            "reviewer=cursor:unknown",
+            "reviewer=cursor:null",
+            "reviewer=cursor:default",
+        ):
+            c = _clean_comment(rev_attr, model)
+            parsed = rg.parse_record(c["body"])
+            assert parsed is not None, (rev_attr, model)
+            assert rg.record_family(parsed) is None, (rev_attr, model)
+            assert rg.passing_families([c], key) == set(), (rev_attr, model)
+
+    # Direct _review_credit calls also reject empty, placeholder, or invalid reviewer labels.
+    for bad_rev in ("", "unknown", "null", "none", "default", "auto", "unavailable",
+                    "unset", "unverified", "-cursor", "bad reviewer", "cursor:null"):
+        assert rg._review_credit(bad_rev, "grok-4.7") is None, bad_rev
+        assert rg._review_credit(bad_rev, "claude-opus-5") is None, bad_rev
+
+    # Legitimate host + concrete model, exact manual names, and supported agy cases still pass.
+    assert rg.passing_families([_clean_comment("reviewer=cursor", "grok-4.7")], key) == {"xai"}
+    assert rg.passing_families([_clean_comment("reviewer=cursor", "claude-opus-5")], key) == {"anthropic"}
+    assert rg.passing_families([_clean_comment("reviewer=antigravity", "default")], key) == {"google"}
+
+    # Legacy FAILED record without a reviewer attr still parses cleanly for outage/failure handling.
+    legacy_failed = rg.parse_record(
+        f"<!-- unitares-review v1 key={key} verdict=FAILED findings=0 disposed=0 -->\n"
+        "No review completed.\n"
+    )
+    assert legacy_failed is not None and legacy_failed.verdict == "FAILED"
+    assert legacy_failed.reviewer == "unknown" and rg.record_family(legacy_failed) is None
+
+    # Same rule applies to scope=fix follow-up receipts: missing/placeholder reviewer earns nothing.
+    base_comments, fix = reviewed_followup
+    for bad_rev_attr in ("", "reviewer=", "reviewer=unknown", "reviewer=null"):
+        rev_part = f" {bad_rev_attr}" if bad_rev_attr else ""
+        forged_fix = {
+            "id": 911,
+            "author_association": "OWNER",
+            "body": (
+                f"<!-- unitares-review v1 key={fix.key} verdict=CLEAN findings=0 disposed=0"
+                f"{rev_part} head={fix.head} base={fix.base} scope=fix "
+                f"from_head={fix.from_head} from_key={fix.from_key} -->\n"
+                "### Review record — CLEAN\n\n"
+                f"Diff key `{fix.key[:12]}` · reviewer `cursor`\n\n{reasoning}"
+            ),
+        }
+        assert rg.passing_families(base_comments + [forged_fix], fix.key) == set(), bad_rev_attr
+
+
+def test_dispositions_normalize_equivalent_grok_namespaces_and_preserve_agy_default(reviewed_followup):
+    key = "f" * 64
+    head = "a" * 40
+    base = "b" * 40
+
+    # Equivalent bare <-> explicit x-ai/ and xai/ concrete Grok stamps work both ways,
+    # both with matching review_id and ID-less.
+    for orig_model, disp_model in (
+        ("grok-4.7", "x-ai/grok-4.7"),
+        ("grok-4.7", "xai/grok-4.7"),
+        ("x-ai/grok-4.7", "grok-4.7"),
+        ("xai/grok-4.7", "grok-4.7"),
+        ("x-ai/grok-4.7", "xai/grok-4.7"),
+    ):
+        for rid in ("rev-grok-eq", ""):
+            orig = _comment(full_record(
+                key, "FINDINGS", 1, False, "cursor",
+                model=orig_model, head=head, base=base, review_id=rid,
+            ))
+            disp = _comment(full_record(
+                key, "FINDINGS", 1, True, "cursor",
+                model=disp_model, head=head, base=base, review_id=rid,
+            ), text="1. fixed in abc")
+            assert rg.passing_families([orig, disp], key) == {"xai"}, (orig_model, disp_model, rid)
+
+    # Version disagreement (e.g. grok-4.6), local/Ollama, broad alias, malformed, or placeholder fail closed.
+    for bad_disp_model in (
+        "grok-4.6", "x-ai/grok-4.6", "claude-opus-5", "ollama:grok-4.7",
+        "local/grok-4.7", "openrouter/grok-4.7", "cursor/grok-4.7",
+        "default", "null", "grok-4-fast.unverified",
+    ):
+        for rid in ("rev-grok-bad", ""):
+            orig = _comment(full_record(
+                key, "FINDINGS", 1, False, "cursor",
+                model="grok-4.7", head=head, base=base, review_id=rid,
+            ))
+            disp = _comment(full_record(
+                key, "FINDINGS", 1, True, "cursor",
+                model=bad_disp_model, head=head, base=base, review_id=rid,
+            ), text="1. fixed in abc")
+            assert rg.passing_families([orig, disp], key) == set(), (bad_disp_model, rid)
+
+    # Model-less legacy disposition still inherits original's verified model.
+    orig_grok = _comment(full_record(
+        key, "FINDINGS", 1, False, "cursor",
+        model="grok-4.7", head=head, base=base, review_id="rev-legacy-inherit",
+    ))
+    legacy_disp = _comment(rg.Record(key, "FINDINGS", 1, True, "cursor"), text="1. fixed in abc")
+    assert rg.passing_families([orig_grok, legacy_disp], key) == {"xai"}
+
+    # Real agy `default` pin stays compatible in dispositions (with and without review_id),
+    # while non-agy `default` never earns credit.
+    for rid in ("rev-agy-default", ""):
+        orig_agy = _comment(full_record(
+            key, "FINDINGS", 1, False, "antigravity",
+            model="default", head=head, base=base, review_id=rid,
+        ))
+        disp_agy = _comment(full_record(
+            key, "FINDINGS", 1, True, "antigravity",
+            model="default", head=head, base=base, review_id=rid,
+        ), text="1. fixed in abc")
+        assert rg.passing_families([orig_agy, disp_agy], key) == {"google"}, rid
+        disp_agy_mismatch = _comment(full_record(
+            key, "FINDINGS", 1, True, "antigravity",
+            model="gemini-4-neon-high", head=head, base=base, review_id=rid,
+        ), text="1. fixed in abc")
+        assert rg.passing_families([orig_agy, disp_agy_mismatch], key) == set(), rid
+
+    non_agy_default = [
+        _comment(full_record(key, "FINDINGS", 1, False, "cursor", model="default", head=head, base=base)),
+        _comment(full_record(key, "FINDINGS", 1, True, "cursor", model="default", head=head, base=base),
+                 text="1. fixed in abc"),
+    ]
+    assert rg.passing_families(non_agy_default, key) == set()
+
+    # Equivalent Grok namespaces also work on scope=fix follow-up dispositions,
+    # while version disagreement on scope=fix fails closed.
+    base_comments, fix = reviewed_followup
+    fix_orig = rg.Record(
+        fix.key, "FINDINGS", 1, False, "cursor", model="grok-4.7",
+        head=fix.head, base=fix.base, scope="fix", review_id="rev-fix-grok",
+        from_head=fix.from_head, from_key=fix.from_key,
+    )
+    fix_disp_eq = rg.Record(
+        fix.key, "FINDINGS", 1, True, "cursor", model="x-ai/grok-4.7",
+        head=fix.head, base=fix.base, scope="fix", review_id="rev-fix-grok",
+        from_head=fix.from_head, from_key=fix.from_key,
+    )
+    fix_disp_bad = rg.Record(
+        fix.key, "FINDINGS", 1, True, "cursor", model="grok-4.6",
+        head=fix.head, base=fix.base, scope="fix", review_id="rev-fix-grok",
+        from_head=fix.from_head, from_key=fix.from_key,
+    )
+    orig_c = _comment(fix_orig, text="[P2] README.md:1 minor note")
+    assert rg.passing_families(
+        base_comments + [orig_c, _comment(fix_disp_eq, text="1. rebutted: confirmed")], fix.key
+    ) == {"openai", "anthropic"}
+    assert rg.passing_families(
+        base_comments + [orig_c, _comment(fix_disp_bad, text="1. rebutted: confirmed")], fix.key
+    ) == set()
+
+
 def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     now = 1_800_000_000.0
