@@ -33,6 +33,7 @@ from .helpers import (
     _invalidate_agent_cache,
     _is_test_agent,
     _recovery_target,
+    _response_lock,
     _resume_with_persistence,
     require_owner_or_operator,
 )
@@ -183,29 +184,30 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
         "timestamp": now_iso,
     }
 
-    observed = _cached_lifecycle(meta)
-    try:
-        if not await agent_storage.transition_response_state(
-            agent_uuid, transition="complete", lifecycle_event=event_entry,
-        ):
+    async with _response_lock(agent_uuid):
+        observed = _cached_lifecycle(meta)
+        try:
+            if not await agent_storage.transition_response_state(
+                agent_uuid, transition="complete", lifecycle_event=event_entry,
+            ):
+                return [error_response(
+                    "Cannot complete a response in the current lifecycle state.",
+                    error_code="AGENT_NOT_COMPLETABLE", error_category="state_error",
+                )]
+        except Exception as e:
+            logger.warning(f"PostgreSQL status update failed: {e}", exc_info=True)
             return [error_response(
-                "Cannot complete a response in the current lifecycle state.",
-                error_code="AGENT_NOT_COMPLETABLE", error_category="state_error",
+                f"Failed to mark response complete for '{agent_id}': persistence error",
+                error_code="PERSIST_FAILED",
+                error_category="system_error",
+                details={"agent_id": agent_id, "cause": str(e)},
             )]
-    except Exception as e:
-        logger.warning(f"PostgreSQL status update failed: {e}", exc_info=True)
-        return [error_response(
-            f"Failed to mark response complete for '{agent_id}': persistence error",
-            error_code="PERSIST_FAILED",
-            error_category="system_error",
-            details={"agent_id": agent_id, "cause": str(e)},
-        )]
 
-    if _cached_lifecycle(meta) == observed:
-        meta.status = "waiting_input"
-        meta.last_response_at = now_iso
-        meta.response_completed = True
-        meta.add_lifecycle_event("response_completed", event_details)
+        if _cached_lifecycle(meta) == observed:
+            meta.status = "waiting_input"
+            meta.last_response_at = now_iso
+            meta.response_completed = True
+            meta.add_lifecycle_event("response_completed", event_details)
     await _invalidate_agent_cache(agent_uuid)
 
     # MAINTENANCE PROMPT: Surface open discoveries from this session

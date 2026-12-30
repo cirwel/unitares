@@ -550,8 +550,11 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
         "Keep this checkpoint acknowledgement as evidence; "
         "no new assessment or policy decision is supplied."
     )
-    if receipt is None and source.get("error_code") == "CHECKPOINT_REFUSED":
-        next_action = _one_line(source.get("error"), limit=500) or "Check the lifecycle state before retrying."
+    if receipt is None and source.get("success") is False:
+        if source.get("error_code") == "CHECKPOINT_KEY_CONFLICT":
+            next_action = "Retry with the original content and key, or use a new key for a new check-in."
+        else:
+            next_action = _one_line(source.get("error"), limit=500) or "Check the failure before retrying."
     if _receipt_requested(arguments, None):
         envelope = {
             "success": source.get("success", True) is True,

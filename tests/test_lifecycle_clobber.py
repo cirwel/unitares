@@ -16,6 +16,9 @@ These tests assert the handlers persist runtime state via
 agent_storage.persist_runtime_state() so values survive force-reload.
 """
 
+import asyncio
+import json
+
 import pytest
 from tests.lifecycle_auth import operator_caller, no_operator, bound_caller
 import sys
@@ -107,6 +110,51 @@ class TestResumeAgentPersistsRuntimeState:
 
 
 class TestMarkResponseCompletePersistsRuntimeState:
+    @pytest.mark.asyncio
+    async def test_resume_cannot_publish_ahead_of_an_earlier_completion(self):
+        from src.mcp_handlers.lifecycle.operations import handle_mark_response_complete, handle_resume_agent
+
+        meta = make_agent_meta(status="active")
+        server = _server_with_agent(meta)
+        committed, release = asyncio.Event(), asyncio.Event()
+        graph = AsyncMock()
+        graph.query.return_value = []
+
+        async def transition(agent_id, *, transition, **kwargs):
+            assert agent_id == AGENT_ID
+            if transition == "complete":
+                # The database has committed the wait, but its caller has not
+                # yet returned from the database connection context.
+                committed.set()
+                await release.wait()
+                return "active"
+            assert transition == "resume"
+            return "waiting_input"
+
+        with (
+            patch_agent_storage() as storage,
+            patch_lifecycle_server(server, require_registered=(AGENT_ID, None)),
+            patch("src.mcp_handlers.lifecycle.operations.resolve_agent_uuid", return_value=AGENT_ID),
+            patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True),
+            patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=graph)),
+            patch("src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", AsyncMock()),
+            patch("src.mcp_handlers.lifecycle.operations._invalidate_agent_cache", AsyncMock()),
+        ):
+            storage.transition_response_state = transition
+            async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+                completion = tasks.create_task(handle_mark_response_complete({"agent_id": AGENT_ID}))
+                await committed.wait()
+                # Start the resume before returning control to the completing task.
+                asyncio.get_running_loop().call_soon(release.set)
+                resumed = await handle_resume_agent({"agent_id": AGENT_ID})
+
+        assert json.loads(completion.result()[0].text)["success"]
+        assert json.loads(resumed[0].text)["previous_status"] == "waiting_input"
+        assert meta.status == "active" and meta.response_completed is False
+        assert [call.args[0] for call in meta.add_lifecycle_event.call_args_list] == [
+            "response_completed", "resumed",
+        ]
+
     @pytest.mark.asyncio
     async def test_mark_complete_persists_response_fields(self):
         meta = make_agent_meta(status="active")

@@ -686,14 +686,17 @@ class TestSelfRecoveryReviewEdgeCases:
 
     @pytest.mark.asyncio
     async def test_recovery_pg_update_failure(self, server):
-        """Lines 1551-1552: PG update failure doesn't block recovery success."""
+        """A logged reflection remains evidence even when the resume fails."""
         meta = make_agent_meta(status="paused")
         server.agent_metadata = {"agent-1": meta}
         server.get_or_create_monitor.return_value = make_monitor(coherence=0.8, I=0.3, S=0.5)
 
-        with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
-             patch("src.mcp_handlers.lifecycle.handlers.agent_storage") as mock_storage, \
-             patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
+        with (
+            patch_lifecycle_server(server, require_registered=("agent-1", None)),
+            patch_agent_storage() as mock_storage,
+            patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True),
+            patch("src.mcp_handlers.knowledge.handlers.store_discovery_internal", new_callable=AsyncMock) as store,
+        ):
             mock_storage.transition_response_state = AsyncMock(side_effect=RuntimeError("PG down"))
             mock_storage.persist_runtime_state = AsyncMock()
             from src.mcp_handlers.lifecycle.handlers import handle_self_recovery_review
@@ -702,8 +705,11 @@ class TestSelfRecoveryReviewEdgeCases:
                 "reflection": "I reflected deeply on what went wrong here",
             })
             data = _parse(result)
-            assert data["success"] is True
-            assert data["action"] == "resumed"
+            store.assert_awaited_once()
+            mock_storage.transition_response_state.assert_awaited_once()
+            assert data["success"] is False and data["error_code"] == "PERSIST_FAILED"
+            assert data["reflection_logged"] is True and meta.status == "paused"
+            meta.add_lifecycle_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_recovery_agent_not_found_in_metadata(self, server):
