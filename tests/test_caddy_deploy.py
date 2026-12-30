@@ -60,7 +60,10 @@ def test_caddy_preview_and_failures_leave_host_untouched(host, monkeypatch, caps
 def test_template_bootstrap_and_caddy_contract(host, monkeypatch, capsys):
     template = json.loads((ROOT / TEMPLATE).read_text())
     resources = {r["type"].split("/")[-1]: r["properties"] for r in template["resources"]}
-    assert set(template["parameters"]) == {"sshPublicKey", "adminIPv4"}
+    assert set(template["parameters"]) == {"sshPublicKey", "adminIPv4", "vmSize"}
+    size = template["parameters"]["vmSize"]
+    assert size["defaultValue"] in size["allowedValues"]
+    assert resources["virtualMachines"]["hardwareProfile"]["vmSize"] == "[parameters('vmSize')]"
     vm = resources["virtualMachines"]["osProfile"]
     assert vm["linuxConfiguration"]["disablePasswordAuthentication"] is True
     assert "dnsSettings.fqdn" in vm["customData"] and "dnsSettings.fqdn" in template["outputs"]["serverURL"]["value"]
@@ -100,6 +103,7 @@ def test_generated_settings_serve_discovery_and_protect_the_main_listener(host, 
 import asyncio
 import os
 from unittest.mock import patch
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from src import mcp_server as server
 from src.mcp_compat import mcp_httpx
 from src.services.mcp_transport_service import McpAuthConfig, build_transport_runtime
@@ -118,7 +122,14 @@ async def verify():
         )
     httpx = mcp_httpx()
     origin = os.environ["UNITARES_OAUTH_ISSUER_URL"]
-    transport = httpx.ASGITransport(app=runtime.app, client=("172.18.0.5", 12345))
+    config = runtime.server.config
+    assert config.proxy_headers
+    seen = []
+    async def observe_client(scope, receive, send):
+        seen.append(scope["client"][0])
+        await runtime.app(scope, receive, send)
+    app = ProxyHeadersMiddleware(observe_client, trusted_hosts=config.forwarded_allow_ips)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
     async with runtime.session_manager.run(), httpx.AsyncClient(
         transport=transport, base_url=origin, follow_redirects=False,
     ) as client:
@@ -129,7 +140,10 @@ async def verify():
             assert origin + "/.well-known/oauth-protected-resource/mcp" in response.headers["www-authenticate"]
         metadata = await client.get("/.well-known/oauth-protected-resource/mcp")
         assert metadata.json()["resource"] == origin + "/mcp"
-        assert (await client.post("/auth/enroll")).status_code == 403
+        for ip in ("192.0.2.1", "192.0.2.2"):
+            client.headers["X-Forwarded-For"] = ip
+            assert (await client.post("/auth/enroll")).status_code == 403
+            assert seen[-1] == ip
         assert (await client.post("/v1/tools/call", json={})).status_code in (401, 403)
 
 asyncio.run(verify())
@@ -148,10 +162,11 @@ def test_compose_keeps_oauth_on_the_private_main_listener(host, monkeypatch):
     proxy = services["caddy"]
     assert proxy["environment"] == {"PUBLIC_HOST": HOST}
     assert any(m["target"] == "/data" and m["type"] == "volume" for m in proxy["volumes"])
-    assert {p["published"] for p in proxy["ports"]} == {"80", "443"}
-    for name, service in services.items():
-        if name != "caddy":
-            assert all(p["host_ip"] == "127.0.0.1" for p in service.get("ports", []))
+    assert proxy["network_mode"] == "service:governance-mcp"
+    assert proxy["depends_on"]["governance-mcp"]["restart"] is True
+    public = {(name, p["published"]) for name, service in services.items()
+              for p in service.get("ports", []) if p.get("host_ip") != "127.0.0.1"}
+    assert public == {("governance-mcp", "80"), ("governance-mcp", "443")}
     mcp = services["governance-mcp"]["environment"]
     assert mcp["UNITARES_OAUTH_PUBLIC_PORT"] == ""
     assert mcp["UNITARES_OAUTH_REQUIRED"] == mcp["UNITARES_REST_STRICT"] == "1"
@@ -160,4 +175,4 @@ def test_compose_keeps_oauth_on_the_private_main_listener(host, monkeypatch):
     assert "/health/ready" in check and "/.well-known/oauth-authorization-server" in check
     assert "8767/mcp" in check and "= 401" in check
     assert proxy["depends_on"]["governance-mcp"]["condition"] == "service_healthy"
-    assert "reverse_proxy governance-mcp:8767" in (ROOT / "docker/Caddyfile").read_text()
+    assert "reverse_proxy 127.0.0.1:8767" in (ROOT / "docker/Caddyfile").read_text()

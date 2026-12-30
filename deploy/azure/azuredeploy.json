@@ -9,6 +9,12 @@
     "adminIPv4": {
       "type": "string",
       "metadata": {"description": "Your public IPv4 address. SSH is restricted to this single address."}
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_B2s_v2",
+      "allowedValues": ["Standard_B2s_v2", "Standard_D2s_v5"],
+      "metadata": {"description": "Choose a size available in the resource group's region. Check its price before deploying."}
     }
   },
   "variables": {
@@ -116,7 +122,7 @@
       "location": "[variables('region')]",
       "dependsOn": ["[variables('nic')]", "[variables('ip')]"],
       "properties": {
-        "hardwareProfile": {"vmSize": "Standard_B2s_v2"},
+        "hardwareProfile": {"vmSize": "[parameters('vmSize')]"},
         "osProfile": {
           "computerName": "unitares",
           "adminUsername": "unitares",

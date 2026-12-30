@@ -3,5 +3,5 @@
 }
 
 {$PUBLIC_HOST} {
-	reverse_proxy governance-mcp:8767
+	reverse_proxy 127.0.0.1:8767
 }

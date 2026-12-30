@@ -3,6 +3,10 @@
 # Caddy once discovery and the direct MCP challenge are available as well.
 services:
   governance-mcp:
+    # Caddy shares this network namespace. Only Caddy listens on these ports.
+    ports:
+      - "80:80"
+      - "443:443"
     healthcheck:
       test:
         - CMD-SHELL
@@ -21,12 +25,12 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    # Uvicorn accepts the proxy's forwarded client IP only over loopback.
+    network_mode: "service:governance-mcp"
     depends_on:
       governance-mcp:
         condition: service_healthy
-    ports:
-      - "80:80"
-      - "443:443"
+        restart: true
     environment:
       PUBLIC_HOST: ${UNITARES_DASHBOARD_RP_ID:?Missing public hostname}
     volumes:

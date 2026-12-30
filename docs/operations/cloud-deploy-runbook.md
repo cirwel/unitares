@@ -73,9 +73,10 @@ compared with full-text search alone:
 [Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fcirwel%2Funitares%2Fmaster%2Fdeploy%2Fazure%2Fazuredeploy.json)
 
 This [template](../../deploy/azure/azuredeploy.json) creates **billable resources**.
-Review the price of a Standard_B2s_v2 VM, 64 GB disk, public IPv4 address and
-network traffic before confirming. Use an empty resource group in a region
-with capacity for that VM. Enter your **public** SSH key and your current
+Review the price of the VM, 64 GB disk, public IPv4 address and network
+traffic before confirming. Use an empty resource group. Choose Standard_B2s_v2
+or Standard_D2s_v5 based on availability and price in the selected region.
+Enter your **public** SSH key and your current
 public IPv4 address. Only that address can reach SSH. Update the Admin rule
 if your address changes. The only other inbound ports are TCP 80 and 443.
 
@@ -117,17 +118,24 @@ python3 -m unitares doctor --remote https://gov.example.org/mcp
 The [Caddy overlay](../../docker-compose.caddy.yml) proxies the private
 main listener, which accepts OAuth and the generated MCP bearer. Compose
 checks for OAuth metadata and a direct 401 on `/mcp` before starting Caddy.
-The proxy stores certificates in a named volume. Dashboard sign-ins share a
-rate limit because the server sees Caddy's bridge address for all clients.
-Keep the other published service ports on loopback. Continue with passkey
-enrollment and connector credentials as above. For a running installation,
-preserve the existing credentials and follow the manual cutover steps.
+The proxy stores certificates in a named volume. It shares the MCP network
+namespace and connects over loopback so that Uvicorn uses the client address
+forwarded by Caddy for dashboard sign-in limits. Keep the other published
+ports on loopback. Continue with passkey enrollment and credentials as above.
+
+These instructions cover fresh installations. Keep an existing tunnel's
+Compose files, profile, public listener and credentials together. Adding the
+Caddy overlay to its `.env` would disable the tunnel's listener on port 8772.
+For planned restarts use `docker compose restart governance-mcp` so Compose
+restarts Caddy too. After a container crash or a direct Docker restart, run
+`docker compose up -d --force-recreate caddy` to rejoin the MCP network
+namespace if HTTPS is down.
 
 ### Verify a hosted connector
 
 For each of Claude.ai and ChatGPT, authorize its own registered callback,
 list the tools and call a read-only tool such as `list_tools`. On a disposable
-deployment, restart the MCP service, let the access token expire and repeat
+deployment, restart the service and its proxy, let the access token expire and repeat
 the call. Check that the client refreshes without asking for consent again.
 A `doctor --with-token` initialization does not exercise hosted OAuth renewal.
 
