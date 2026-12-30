@@ -31,7 +31,7 @@ AI coding agents — Claude Code, Codex, Antigravity, Gemini CLI, Hermes, or cus
 UNITARES is a server you run yourself. Your agents write to it and read from it, whichever tool or model they use.
 
 - **Shared findings.** Agents save what they found and the evidence for it. When a finding turns out wrong, it links forward to its correction, so later sessions find the right one.
-- **File claims.** Any connected agent can announce planned edits and check who else is working on them. Claims are advisory. The dashboard’s **Activity** tab shows counts by default. The optional [plugin](#connect-your-agent) also takes short edit leases that can block simultaneous writes in supported tools.
+- **File claims.** On [servers with `file_claim`](docs/manual/02-install.md#file-claims-and-edit-leases), agents can [announce planned edits and see who else is working on a file](docs/guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work). Claims never block edits. For automatic conflict checks, use [edit leases](#connect-your-agent).
 - **Reviews that last.** Objections and unresolved review conditions stay attached to the work across restarts.
 - **Second opinions.** Before committing to a plan, an agent can [ask a different model](#ask-another-model) what is wrong with it.
 - **Results on record.** Test, build and task results are stored with the work they belong to, under the agent process that reported them.
@@ -45,54 +45,54 @@ A new session can look up what earlier ones found, what is still open, and how t
 
 ## Install
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first (macOS, Linux, or Windows inside WSL) — no Python setup needed.
+**Start one server and connect each agent once.** Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on macOS, Linux or Windows inside WSL. Run the command below to start UNITARES and see the dashboard address.
 
-Run `uvx unitares` in a terminal to start the server, print the dashboard address, and (on first run; later via `uvx unitares connect`) offer to connect installed CLIs (Claude Code, Codex, Antigravity, OpenCode). **Planning to use the [plugin](#connect-your-agent) for Claude Code or Codex?** Decline that prompt — or remove an existing entry with `claude mcp remove unitares -s user` / `codex mcp remove unitares` — and skip `claude mcp add` / `codex mcp add` below, since the plugin connects them itself and adding both lists every tool twice. (In any local stdio MCP client, `uvx unitares` also works as the server command, where the first agent starts the server and later ones share it.)
+The server includes file leases by default. Automatic checks before edits need [hooks in each agent](#connect-your-agent).
+
+- **For shared findings and reviews**, connect over MCP. No plugin is required. Accept the setup prompt if it appears, or choose your agent's command below.
+- **Using the [governance plugin](#connect-your-agent) for Claude Code or Codex?** Decline that prompt and skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
 
 ```bash
 uvx unitares
 ```
 
-Or connect one CLI by hand:
+<details><summary>Manual setup — choose just the command for your agent</summary>
 
-Antigravity CLI (also kept alongside the plugin's hook installer):
+For direct MCP, choose Antigravity (`agy`), Claude Code or Codex below. In another local MCP client, set the stdio server command to `uvx unitares`. The first client starts the server if needed, and later clients share it.
 
 ```bash
 agy mcp add unitares -- uvx unitares
 ```
 
-Claude Code (MCP only, without the plugin):
-
 ```bash
 claude mcp add unitares -- uvx unitares
 ```
-
-Codex (MCP only, without the plugin):
 
 ```bash
 codex mcp add unitares -- uvx unitares
 ```
 
-Hermes Agent (hooks plugin — start `uvx unitares` first, set `UNITARES_MCP_URL=http://localhost:8767/mcp/` when prompted, and add UNITARES as a Hermes MCP server for direct tool calls):
+For Hermes Agent, install its hooks and enter `http://localhost:8767/mcp/` when asked for `UNITARES_MCP_URL`. Add UNITARES as a Hermes MCP server for direct tool calls.
 
 ```bash
 hermes plugins install unitares
 ```
 
-**Try it in two sessions:** with MCP connected, ask one new agent session *"Save a note in UNITARES: hello from session one."* In another session, ask *"What notes are in UNITARES?"* — or open the dashboard address `uvx unitares` printed. Agents only call UNITARES when you ask unless you add a [plugin](#connect-your-agent) or point them at the [lifecycle skill](skills/governance-lifecycle/SKILL.md).
+</details>
 
-**Try file claims without a plugin.** First [check that your server offers `file_claim`](docs/manual/02-install.md#file-claims-and-edit-leases). Have both agents start their own sessions on that server with `start_session`. Ask one to claim a file and explain why. Ask the other to list active claims without specifying paths, then have the first release its claim. The [two-session walkthrough](docs/guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work) shows how this works across checkouts.
+**Try it in two sessions:** ask one new agent session *"Save a note in UNITARES saying hello from session one."* In another session, ask *"What notes are in UNITARES?"* You can also open the dashboard address `uvx unitares` printed.
 
-Everything stays in one folder on your machine. The first start downloads a small search model (~91 MB, for finding notes only) in the background ([how to turn it off](docs/manual/02-install.md)). `uvx unitares status` shows your data and settings paths while the server runs; `uvx unitares stop` stops it and keeps your data. Plugins do not start the server, so type `uvx unitares` in a terminal again after a reboot. The [install guide](docs/manual/02-install.md) covers settings, updates, and server deployments (including Docker).
+`uvx unitares status` shows where your data and settings live. `uvx unitares stop` stops the server and keeps your data. Plugins do not start the server, so run `uvx unitares` again after a reboot if you rely on a plugin connection. See the [install guide](docs/manual/02-install.md) for search downloads, updates and Docker.
 
 ## Connect your agent
 
-Plain MCP gives your agent UNITARES tools when you ask for them. Plugins and adapters can add automatic session hooks, skills and edit leases for supported tools.
+**How edit leases work.** A hook asks UNITARES for a short lease before a supported edit and releases it afterwards. If another session holds the lease, the hook blocks the edit. Plain MCP connections and shell commands skip this check. By default, edits go ahead if the lease service is unreachable.
 
 | You use | Start here |
 |---|---|
-| Claude Code or Codex | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) — connects automatically (skip `mcp add`), installs skills, and adds per-edit leases for supported tools |
-| Antigravity | [`unitares-governance-plugin`](https://github.com/cirwel/unitares-governance-plugin) hook installer paired with `agy mcp add` above — adds skills and per-edit leases for supported tools |
+| Claude Code | The [governance plugin](https://github.com/cirwel/unitares-governance-plugin#claude-code) includes MCP, skills and edit hooks. |
+| Codex | The [governance plugin](https://github.com/cirwel/unitares-governance-plugin#codex) includes MCP and skills. For automatic leases on `apply_patch`, [install and trust the optional Codex hooks](https://github.com/cirwel/unitares-governance-plugin/blob/master/CODEX_START.md#optional-codex-hooks). |
+| Antigravity | Keep your `agy mcp add` connection and [install the Antigravity hooks](https://github.com/cirwel/unitares-governance-plugin#antigravity) for automatic leases. |
 | Hermes Agent | [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) (`hermes plugins install unitares`; add UNITARES as a Hermes MCP server for direct tool calls) |
 | T3 Code | [Connect UNITARES and check an earlier decision across threads](docs/integration/T3_CODE.md) |
 | ChatGPT, OpenAI-compatible, or other MCP clients | [MCP setup](docs/integration/MCP_CLIENTS.md) (hosted connectors and the host-adapter governance proxy) |
@@ -115,7 +115,7 @@ A different model may catch what yours missed. Ask your agent to *"consult anoth
 An agent can say its work succeeded and be wrong. UNITARES keeps what an agent claims apart from what was checked externally.
 
 - **A claim stays a claim.** When an agent reports its own task or test result, the record marks it as a self-report and gives it lower evidence weight, even with references attached. Higher grades are for results the server observed itself or received from outside the agent (such as CI or a human), and an agent cannot upgrade its own grade.
-- **Every write has an author.** Agents start a session before writing (the plugin prompts for this), and by default the server refuses a write it cannot tie to a session identity.
+- **Every write has an author.** Agents start a session before writing, and by default the server refuses a write it cannot tie to a session identity.
 - **Self-rated drift is not scored.** When an agent logs a milestone check-in, UNITARES scores the check-in separately from how far off-track the agent claims it has drifted — that self-rating is noted for context, not fed into the score.
 
 [Scope and threat model](docs/SCOPE_AND_THREAT_MODEL.md) says what this does and does not protect against.
