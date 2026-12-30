@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -137,26 +138,57 @@ def chat(url: str, payload: dict, timeout: float) -> dict:
     return api(url, '/api/chat', payload, timeout)
 
 
+class _DeadlineExpired(Exception):
+    """Stay outside OSError so socket address retries cannot swallow the alarm."""
+
+
 def review(repo: Path, head: str, diff: str, model: str, url: str,
-           context: int, budget: int, transport=chat, transcript_path: Path | None = None, source_context: dict | None = None) -> tuple[str, list, dict]:
+           context: int, budget: float, transport=chat, transcript_path: Path | None = None,
+           source_context: dict | None = None) -> tuple[str, list, dict]:
+    deadline = time.monotonic() + budget
+
+    def expired(*_):
+        raise _DeadlineExpired
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            expired()
+        return seconds
+
+    # This POSIX CLI runs one review on the main thread. Socket timeouts only
+    # bound inactivity. Interrupt trickling responses and blocking Git tools too.
+    if signal.getitimer(signal.ITIMER_REAL)[0]:
+        raise ValueError('Process timer already in use; UNREVIEWED')
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining())
+        return _review(repo, head, diff, model, url, context, remaining, transport,
+                       transcript_path, source_context)
+    except _DeadlineExpired:
+        raise TimeoutError('Review time budget exhausted; UNREVIEWED') from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _review(repo, head, diff, model, url, context, remaining, transport,
+            transcript_path, source_context):
     # A UTF-8 byte per token is intentionally conservative, including tool JSON and output.
     messages = [{'role': 'system', 'content': PROMPT},
                 {'role': 'user', 'content': f'PR head: {head}\nComplete diff:\n{diff}'}]
     if source_context:
         messages[1]['content'] += '\n\nRead-only source context supplied by the runner (not model-requested tool calls):\n' + '\n\n'.join(source_context.values())
-    deadline = time.monotonic() + budget
     reads = len(source_context or {})
     seen_calls: dict[str, int] = {}
     last = {}
     for _ in range(40):
         if len(json.dumps(messages).encode()) + 8192 > context:
             raise ValueError('Context budget exhausted; review is UNREVIEWED (no truncation)')
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ValueError('Review time budget exhausted; UNREVIEWED')
         response = transport(url, {'model': model, 'messages': messages, 'tools': TOOLS,
                              'stream': False, 'options': {'num_ctx': context,
-                             'temperature': 0.1, 'num_predict': 4096}}, remaining)
+                             'temperature': 0.1, 'num_predict': 4096}}, remaining())
+        remaining()
         if not response.get('done') or response.get('done_reason') not in (None, 'stop'):
             raise ValueError('Incomplete or token-limited model response; UNREVIEWED')
         message = response['message']
@@ -174,8 +206,10 @@ def review(repo: Path, head: str, diff: str, model: str, url: str,
                     messages.append({'role': 'user', 'content': 'Review incomplete: use read_file to inspect relevant surrounding source before a verdict.'})
                     continue
                 raise ValueError('Reviewer did not inspect surrounding source; UNREVIEWED')
+            remaining()
             return message.get('content', ''), messages, last
         for call in calls:
+            remaining()
             function = call['function']
             name, arguments = function['name'], function['arguments']
             signature = json.dumps({'name': name, 'arguments': arguments}, sort_keys=True)
@@ -260,7 +294,8 @@ def main(argv=None) -> int:
     parser.add_argument('--second-family', action='store_true',
                         help='Use the supplemental reviewer configured by review.localSecondModel')
     parser.add_argument('--context', type=int, help='Default: 131072 on this 128 GiB host')
-    parser.add_argument('--budget', type=int, default=1800, help='Total seconds, including generation')
+    parser.add_argument('--budget', type=int, default=1800,
+                        help='Total seconds for generation and model-requested tools (1-3600)')
     parser.add_argument('--record', action='store_true', help='Post a canonical full-review record')
     parser.add_argument('--review-cycle-grant', type=int, metavar='COMMENT_ID',
                         help='Consume a user-authored grant for one additional review cycle')
