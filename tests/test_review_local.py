@@ -80,6 +80,44 @@ def test_muse_pin_uses_fetched_base_not_local_checkout(repo):
         local.muse_pin(path, "HEAD")
 
 
+def test_local_review_uses_live_target_even_when_pr_base_is_stale(repo, monkeypatch):
+    path, original = repo
+    def git(*args):
+        return local.command("git", *args, cwd=path).strip()
+
+    git("remote", "add", "origin", str(path))
+    branch = "release/next"
+    policy = path / "scripts/dev/review_policy.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(json.dumps({"muse_glimmer_digest": "1" * 64}))
+    git("add", "scripts")
+    git("commit", "-m", "pin model")
+    git("branch", branch)
+    git("branch", "backup/refs/heads/" + branch, original)
+    snapshot = git("rev-parse", "HEAD")
+    info = {"state": "OPEN", "baseRefName": branch, "baseRefOid": original,
+            "headRefOid": original}
+    command = local.command
+    monkeypatch.setattr(local, "command", lambda *a, **kw:
+                        json.dumps(info) if a[0] == "gh" else command(*a, **kw))
+    initial = local.pr_info(path, 42)
+    assert initial["baseRefOid"] == snapshot
+    assert local.muse_pin(path, initial["baseRefOid"]) == "1" * 64
+    local.assert_current(initial, local.pr_info(path, 42))
+
+    # A changed policy need not change the PR's diff key.
+    policy.write_text(json.dumps({"muse_glimmer_digest": "2" * 64}))
+    git("commit", "-m", "rotate pin", "--", "scripts")
+    git("update-ref", "refs/heads/" + branch, "HEAD", snapshot)
+    current = local.pr_info(path, 42)
+    assert local.muse_pin(path, current["baseRefOid"]) == "2" * 64
+    with pytest.raises(ValueError, match="rerun"):
+        local.assert_current(initial, current)
+    git("branch", "-d", branch)
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        local.pr_info(path, 42)
+
+
 def test_optional_source_reduced_before_full_diff(repo):
     path, head = repo
     diff = "start-" + "d" * 3000 + "-end"
@@ -150,9 +188,9 @@ def test_successful_tool_review_has_source_and_transcript(repo):
     assert 'SECRET' not in str(transcript)
 
 
-@pytest.mark.parametrize('changed', ['headRefOid', 'baseRefOid', 'state'])
+@pytest.mark.parametrize('changed', ['headRefOid', 'baseRefOid', 'baseRefName', 'state'])
 def test_recording_rejects_stale_or_closed_pr(changed):
-    initial = {'headRefOid': 'head', 'baseRefOid': 'base', 'state': 'OPEN'}
+    initial = {'headRefOid': 'head', 'baseRefOid': 'base', 'baseRefName': 'master', 'state': 'OPEN'}
     current = dict(initial)
     current[changed] = 'changed'
     with pytest.raises(ValueError, match='rerun'):
@@ -340,7 +378,7 @@ def test_cli_missing_local_objects_reports_unreviewed(repo, monkeypatch, capsys,
     monkeypatch.setattr(gate, 'pr_rounds', lambda *a: gate.CodexRounds())
     monkeypatch.setattr(local, 'gate_module', lambda: gate)
     monkeypatch.setattr(local, 'pr_info', lambda *a: {
-        'state': 'OPEN', 'headRefOid': head, 'baseRefOid': head})
+        'state': 'OPEN', 'headRefOid': head, 'baseRefOid': head, 'baseRefName': 'master'})
     monkeypatch.setattr(local, 'api', lambda *a: {
         'details': {'format': 'gguf'}, 'capabilities': ['tools'],
         'model_info': {'general.architecture': 'gemma4', 'gemma4.context_length': 131072}})

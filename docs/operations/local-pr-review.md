@@ -18,8 +18,9 @@ The gate credits [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-
 as Meta when another independent hosted family passes. Both families must
 be outside the authors. The runner checks the local architecture and
 installed digest before inference. Each turn must return the exact model
-and show the approved digest and sufficient context in Ollama's loaded models. The trusted target
-branch pins that digest in `scripts/dev/review_policy.json`. A tag update
+and show the approved digest and sufficient context in Ollama's loaded models.
+The runner resolves the target branch on `origin` and reads the pin from
+`scripts/dev/review_policy.json` at that commit. A tag update
 with a different digest needs a new policy review. These checks rely on
 the local Ollama service and the same trusted posters as other reviews.
 
@@ -27,6 +28,12 @@ The gate requires a full review of the current head and diff, with a clean
 verdict or complete dispositions. A manual model name, a review of an
 earlier head or a targeted fix check cannot supply Meta coverage. An
 advisory review of selected files remains advisory.
+
+For a Muse finding, `review.sh dispose` binds the response to the original
+run ID, head and base. With [offline dispositions](github-workflow-conventions.md#recording-a-review-without-gh),
+pass the exact review comment URL to `--cites`. The gate matches the generated
+heading to the latest verified Muse run for this head and diff. A response
+to an earlier run cannot clear a newer finding for Meta credit.
 
 ### Other local reviews
 
@@ -82,8 +89,10 @@ and an unavailable provider. They also check that an explicitly chosen alternate
 can finish an ordinary review while a sensitive change still needs independent coverage.
 
 Review without `--record` first when trying a new model. `--record` uses the provenance-aware gate in the runner checkout and explicitly posts
-through the canonical gate renderer, after verifying both PR head and base still
-match. Exit codes: 0 = CLEAN, 1 = FINDINGS, 2 = UNREVIEWED/error. A CLEAN exit does
+through the canonical gate renderer. Before posting, the runner rechecks the
+PR head, target branch name and its live tip, including after waiting for the
+PR lock. If any changed, rerun the review.
+Exit codes: 0 = CLEAN, 1 = FINDINGS, 2 = UNREVIEWED/error. A CLEAN exit does
 not itself assert CI green, family coverage, readiness, or authorization to merge.
 Assess findings independently and follow the normal gate/disposition workflow.
 

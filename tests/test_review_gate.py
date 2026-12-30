@@ -4863,6 +4863,8 @@ def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
     assert pair(answer) == {"google"}
     assert pair(_comment(finding), answer) == {"google", "meta"}
     assert pair(_comment(finding), answer, head="9" * 40) == {"google"}
+    incomplete = _muse_review(k, verdict="FINDINGS", findings=1, disposed=True, scope="full-required")
+    assert pair(_comment(finding), _comment(incomplete)) == {"google"}
     newer = _muse_review(k, verdict="FINDINGS", findings=1, review_id="2" * 32)
     assert pair(_comment(finding), answer, _comment(newer)) == {"google"}
     assert pair(answer, _comment(finding)) == {"google"}
@@ -4873,6 +4875,59 @@ def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
     assert pair(clean) == {"google"}
     policy.clear()
     assert pair(clean) == {"google"}
+
+
+def test_muse_offline_disposition_must_cite_the_exact_verified_run(repo, tmp_path, capsys):
+    _git(repo, "checkout", "-q", "master")
+    policy = repo / "scripts/dev/review_policy.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(rg.POLICY_FILE.read_text())
+    _git(repo, "add", "scripts")
+    _git(repo, "commit", "-qm", "pin Muse")
+    _git(repo, "checkout", "-q", "feature")
+    _pushed(repo, tmp_path)
+    key = rg.diff_key("origin/master", "HEAD")
+    head = _git(repo, "rev-parse", "HEAD")
+    base = _git(repo, "rev-parse", "origin/master")
+    source = _muse_review(key, verdict="FINDINGS", findings=1, head=head, base=base)
+    url = "https://github.com/example/repo/pull/42#issuecomment-100"
+    original = _comment(source, url=url)
+    assert rg.muse_reviewer_for({"google"}, {"openai"}, "origin/master", ["feature.py"], True) == source.reviewer
+    reply = tmp_path / "reply.txt"
+    reply.write_text("1. Rebutted. Verified with a focused test.\n")
+    assert rg.main(["dispose", str(reply), "--emit", "--findings", "1",
+                    "--reviewer", source.reviewer, "--cites", url]) == 0
+    answer = {"author_association": "OWNER", "body": capsys.readouterr().out}
+
+    def pair(*comments, target=head):
+        return rg.with_muse_pair({"google"}, list(comments), key, {"openai"}, "origin/master",
+                                 target, ["feature.py"], True)
+
+    assert pair(original, answer) == {"google", "meta"}
+    assert pair(original, dict(answer, body=answer["body"].replace("\n", "\r\n"))) == {"google", "meta"}
+    assert pair(dict(original, html_url=""), answer) == {"google"}
+    assert pair(original, answer, target="9" * 40) == {"google"}
+    assert pair(original, dict(answer, author_association="NONE")) == {"google"}
+    assert pair(original, dict(answer, body=answer["body"].replace(url, url + "0") + url)) == {"google"}
+    newer = _muse_review(key, verdict="FINDINGS", findings=1, head=head, base=base,
+                         review_id="2" * 32)
+    second = _comment(newer, url=url + "1")
+    assert pair(original, second, answer) == {"google"}
+    assert rg.latest_matching([original, second, answer], key).url == second["html_url"]
+    assert rg.latest_matching([original, second, answer, answer], key).url == second["html_url"]
+    assert rg.latest_matching([original, answer], key).status()[0] == "success"
+
+
+def test_muse_and_hosted_dispositions_do_not_consume_each_others_findings():
+    key = "d" * 64
+    muse = _comment(_muse_review(key, verdict="FINDINGS", findings=1), url="muse")
+    hosted = _comment(full_record(key, "FINDINGS", 1, False, "gemini"), url="hosted")
+    reply = _comment(_muse_review(key, verdict="FINDINGS", findings=1, disposed=True))
+    other = _comment(full_record(key, "FINDINGS", 1, True, "gemini"))
+    for reviews in ([muse, hosted], [hosted, muse]):
+        assert rg.latest_matching([*reviews, reply], key).url == "hosted"
+        assert rg.latest_matching([*reviews, other], key).url == "muse"
+        assert rg.latest_matching([*reviews, reply, other], key).status()[0] == "success"
 
 
 def test_muse_local_credit_tracks_remote_head_even_on_same_diff(monkeypatch):

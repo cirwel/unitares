@@ -1076,6 +1076,18 @@ def proposal_advisory(paths: list[str] | None, base: str) -> bool:
         return False
 
 
+def _disposition_index(pending: list[Record], reply: Record) -> int | None:
+    """Match Muse by run. Preserve the existing stack order for other reviewers."""
+    for i in range(len(pending) - 1, -1, -1):
+        source = pending[i]
+        if reply.reviewer.startswith(MUSE_REVIEWER_PREFIX):
+            if _muse_disposition_matches(source, reply, reply.text):
+                return i
+        elif not source.reviewer.startswith(MUSE_REVIEWER_PREFIX):
+            return i if source.findings == reply.findings else None
+    return None
+
+
 def latest_matching(comments: list[dict], key: str,
                     native: list[Record] = ()) -> Record | None:
     """The record that decides `key`'s status. Comments arrive oldest first.
@@ -1112,12 +1124,19 @@ def latest_matching(comments: list[dict], key: str,
     found, completed, open_findings, required_full = None, None, [], None
     for rec in sorted(records, key=lambda r: timestamp(r.created_at)):
         original = None
+        cited = index = None
+        if rec.verdict == "FINDINGS" and rec.disposed:
+            muse = rec.reviewer.startswith(MUSE_REVIEWER_PREFIX)
+            cited = None if muse else _cited_native_review(rec)
+            index = None if cited else _disposition_index(open_findings, rec)
+            if index is None and muse:
+                # A duplicate or unmatched response cannot resolve another run.
+                continue
         found = rec
         if rec.verdict != "FAILED" and rec.scope != "full-required":
             completed = rec
         if rec.verdict == "FINDINGS":
             # A disposition answers ONE findings record, not every earlier one.
-            cited = _cited_native_review(rec) if rec.disposed else None
             if not rec.disposed:
                 open_findings.append(rec)
             elif cited:
@@ -1133,8 +1152,8 @@ def latest_matching(comments: list[dict], key: str,
                 # moves the head (keeping this diff key) drops it. The
                 # disposition names it, so it stays disposed and consumes
                 # nothing else.
-            elif open_findings and open_findings[-1].findings == rec.findings:
-                original = open_findings.pop()
+            elif index is not None:
+                original = open_findings.pop(index)
                 if rec.scope == "legacy" and original.scope == "fix":
                     for name in ("scope", "head", "base", "from_head", "from_key", "review_id", "original_key"):
                         setattr(rec, name, getattr(original, name))
@@ -2435,6 +2454,22 @@ def muse_reviewer_for(families: set[str], authors: set[str], base: str,
     return MUSE_REVIEWER_PREFIX + digest
 
 
+def _muse_disposition_matches(source: Record, reply: Record, body: str) -> bool:
+    if source.reviewer != reply.reviewer or source.findings != reply.findings:
+        return False
+    if reply.full() or reply.scope == source.scope == "full-required":
+        return (bool(reply.review_id) and reply.head == source.head and reply.base == source.base
+                and reply.review_id == source.review_id)
+    # dispose --emit cannot read the online record. Only its generated
+    # heading can identify the exact trusted run, never free-form reply text.
+    if (reply.scope != "legacy" or reply.head or reply.base or reply.review_id
+            or reply.model or not source.url):
+        return False
+    rest = RECORD_RE.sub("", body.lstrip().replace("\r\n", "\n"), count=1)
+    header = _RECORD_HEADER_RE.match(rest)
+    return bool(header and header["heading"] == f"dispositions for FINDINGS({source.findings}) — {source.url}")
+
+
 def with_muse_pair(families: set[str], comments: list[dict], key: str, authors: set[str],
                    base: str, head: str, changed: list[str] | None, capability: bool) -> set[str]:
     if not any(MUSE_REVIEWER_PREFIX in (c.get("body") or "") for c in comments):
@@ -2450,18 +2485,18 @@ def with_muse_pair(families: set[str], comments: list[dict], key: str, authors: 
         if not trusted_review_comment(comment):
             continue
         rec = comment_record(comment)
-        if (not rec or not rec.full() or rec.original_key or rec.key != key
-                or rec.reviewer != reviewer or rec.head != head):
+        if not rec or rec.original_key or rec.key != key or rec.reviewer != reviewer:
             continue
         if rec.disposed:
             if (source and source.verdict == rec.verdict == "FINDINGS"
-                    and source.review_id == rec.review_id and source.base == rec.base
-                    and source.findings == rec.findings
+                    and _muse_disposition_matches(source, rec, comment["body"])
                     and dispositions_complete(comment["body"], rec.findings)):
                 passed = True
-        elif rec.verdict in {"CLEAN", "FINDINGS"}:
+        elif rec.full() and rec.head == head and rec.verdict in {"CLEAN", "FINDINGS"}:
             source = (rec if rec.model == MUSE_MODEL and re.fullmatch(r"[0-9a-f]{32}", rec.review_id)
                       else None)
+            if source:
+                source.url = comment.get("html_url", "")
             passed = source is not None and rec.verdict == "CLEAN"
     return families | {"meta"} if passed else families
 

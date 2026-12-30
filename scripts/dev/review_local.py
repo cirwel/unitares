@@ -329,13 +329,29 @@ def gate_module():
 
 
 def pr_info(repo: Path, number: int) -> dict:
-    return json.loads(command('gh', 'pr', 'view', str(number), '--json',
-                             'number,state,headRefOid,baseRefOid,baseRefName,title', cwd=repo))
+    info = json.loads(command('gh', 'pr', 'view', str(number), '--json',
+                              'number,state,headRefOid,baseRefName,title', cwd=repo))
+    if info['state'] == 'OPEN':
+        # A PR's reported base SHA may lag the named branch. Resolve it once
+        # per snapshot so policy, diff and receipt all use the same commit.
+        branch = info.get('baseRefName')
+        if not isinstance(branch, str) or not branch:
+            raise ValueError('Missing PR target branch')
+        ref = f'refs/heads/{branch}'
+        command('git', 'check-ref-format', ref, cwd=repo)
+        tips = command('git', 'ls-remote', '--refs', '--exit-code', 'origin', ref, cwd=repo)
+        # ls-remote can also match a suffix of a longer ref.
+        matches = [oid for oid, _, name in (line.partition('\t') for line in tips.splitlines())
+                   if name == ref]
+        if len(matches) != 1 or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', matches[0]):
+            raise ValueError('Could not resolve the live PR target branch')
+        info['baseRefOid'] = matches[0]
+    return info
 
 
 def assert_current(initial: dict, current: dict):
     if current['state'] != 'OPEN' or any(initial[k] != current[k] for k in
-                                        ('headRefOid', 'baseRefOid')):
+                                        ('headRefOid', 'baseRefName', 'baseRefOid')):
         raise ValueError('PR head/base changed or PR closed; rerun before recording')
 
 
