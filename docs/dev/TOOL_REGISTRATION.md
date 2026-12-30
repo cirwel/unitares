@@ -323,7 +323,7 @@ trims advertised prose while `describe_tool` serves full Pydantic descriptions:
 
 | Env var | Values | Default | Effect |
 |---|---|---|---|
-| `UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS` | `brief` / `full` / `off` | `brief` | Controls catalog, `describe_tool`, and `src/alias_schema.py` prose (`off` replaces legacy `UNITARES_TOOL_SCHEMA_STRIP_FIELD_DESCRIPTIONS=1`) |
+| `UNITARES_TOOL_SCHEMA_FIELD_DESCRIPTIONS` | `brief` / `full` / `off` | `brief` | Controls advertised catalog and `src/alias_schema.py` prose while canonical `describe_tool` preserves full Pydantic descriptions (`off` replaces legacy `UNITARES_TOOL_SCHEMA_STRIP_FIELD_DESCRIPTIONS=1`) |
 | `UNITARES_TOOL_SCHEMA_BRIEF_BUDGET` | integer chars | `140` | Per-field character cap |
 | `UNITARES_TOOL_SCHEMA_PROPERTY_TITLES` | `strip` / `keep` | `strip` | Strips Pydantic-generated `title` nodes per listing (`apply_property_title_mode`) |
 | `UNITARES_TOOL_SCHEMA_NULL_DEFAULTS` | `keep` / `strip` | `keep` | Keeps `default: null` metadata by default (`apply_null_default_mode`); `strip` saves ~4% bytes |
