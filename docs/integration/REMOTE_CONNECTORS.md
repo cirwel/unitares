@@ -55,8 +55,8 @@ and keep only one configured to avoid duplicate tools.
 
 ## Remote connectors (hosted Claude.ai, Perplexity, etc.)
 
-A hosted connector reaches `/mcp/` over public HTTPS (reverse proxy or
-Cloudflare tunnel, e.g. `https://gov.example.org/mcp/`). Configure both
+A hosted connector reaches `/mcp` over public HTTPS (reverse proxy or
+Cloudflare tunnel, e.g. `https://gov.example.org/mcp`). Configure both
 server-side gates or connections fail before any tool runs.
 
 ### 1. Host and Origin allowlist (DNS-rebinding protection)
@@ -98,7 +98,20 @@ required for rotation with no lockout window.
 
 Set `UNITARES_OAUTH_ISSUER_URL` to the public base URL. The protected resource
 defaults to `<UNITARES_OAUTH_ISSUER_URL>/mcp`; set `UNITARES_OAUTH_RESOURCE_URL`
-only if a proxy exposes `/mcp` at a different public URL.
+only if a proxy exposes `/mcp` at a different public URL. If the proxy serves
+MCP at the domain root, UNITARES publishes `https://gov.example.org/` even
+when the configured URL omits the final slash.
+
+Copy the exact server URL from **Connectors**. Both `/mcp` and `/mcp/` accept
+requests directly. OAuth advertises one URL. Any `resource` sent at sign-in,
+code exchange or refresh must match it exactly, including the trailing slash.
+If omitted at sign-in, it defaults to the configured URL. Refresh preserves
+the original resource across token rotations and, with persistent storage,
+restarts.
+
+**Upgrading an existing connector** — Sign in again if the public URL changed
+or your refresh token predates resource binding. Keep the client ID and secret.
+Resource binding requires no new database migration.
 
 > **Prerequisite:** Apply `db/postgres/migrations/090_durable_runtime_state.sql`
 > (`core.oauth_state`) before deploying so registrations and tokens persist via
@@ -228,7 +241,7 @@ peer address, or forwarding headers). In split mode:
 Restart after changing any setting, then verify:
 
 ```bash
-curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
+curl -i https://gov.example.org/mcp -H 'Accept: text/event-stream'
 # 401 -> auth gate active (expected without a bearer/OAuth token)
 # 421 -> Host missing from UNITARES_MCP_ALLOWED_HOSTS
 # 403 -> Origin rejected by UNITARES_MCP_ALLOWED_ORIGINS
@@ -256,9 +269,9 @@ the doctor shell so it reaches the `Host` check; on an OAuth-only host, verify
 
 **Lockout traps and break-glass rules:**
 
-- **421 looks green on `/health`:** DNS-rebinding checks `Host` on `/mcp/` only
-  (`/health` and custom routes stay `200`). Add both `host` and `host:port` (or
-  `host:*`) to `UNITARES_MCP_ALLOWED_HOSTS`.
+- **A healthy server can still return 421.** DNS-rebinding protection checks
+  `Host` on `/mcp`, `/mcp/` and the MCP mode paths. `/health` can still return
+  `200`. Add both `host` and `host:port` (or `host:*`) to `UNITARES_MCP_ALLOWED_HOSTS`.
 - **Keep a bearer break-glass:** `UNITARES_MCP_BEARER_TOKENS` is independent of
   OAuth and reopens `/mcp` even if OAuth fails to start.
 - **No loopback or UDS bypass on `/mcp`:** `check_mcp_bearer` authenticates

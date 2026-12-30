@@ -69,6 +69,7 @@ class RefreshTokenEntry:
     #: Read by the SDK's token handler on every refresh grant; without it the
     #: grant raised AttributeError (HTTP 500) and no connector could refresh.
     expires_at: int | None = None
+    resource: str | None = None
 
     def is_expired(self, ttl: int = 604800) -> bool:
         return time.time() > self.created_at + ttl
@@ -369,7 +370,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
         max_refresh_tokens_total: int = DEFAULT_MAX_REFRESH_TOKENS_TOTAL,
         max_consumed_refresh_per_client: int = DEFAULT_MAX_CONSUMED_REFRESH_PER_CLIENT,
         max_consumed_refresh: int = DEFAULT_MAX_CONSUMED_REFRESH,
+        resource_url: str | None = None,
     ):
+        self.resource_url = resource_url
         self._secret = secret or secrets.token_hex(32)
         self._auth_code_secret = hmac.new(
             self._secret.encode(), secrets.token_bytes(32), hashlib.sha256
@@ -569,7 +572,9 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
             "redirect_uri_provided_explicitly": params.redirect_uri_provided_explicitly,
             "created_at": now,
             "expires_at": now + self._auth_code_ttl,
-            "resource": str(params.resource) if params.resource is not None else None,
+            # A client omitting the indicator requests this server's sole
+            # resource. Never infer an audience for an already-issued token.
+            "resource": str(params.resource) if params.resource is not None else self.resource_url,
         }
         encoded = base64.urlsafe_b64encode(
             json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
@@ -732,6 +737,7 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 "client_id": entry.client_id,
                 "scopes": list(entry.scopes),
                 "created_at": entry.created_at,
+                "resource": entry.resource,
             }),
             ttl,
         )
@@ -761,12 +767,13 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
         # A client that just got a token is in use; keep its registration.
         await self._persist_client(client)
 
-    def _new_refresh(self, token: str, client_id: str, scopes: list[str]) -> RefreshTokenEntry:
+    def _new_refresh(self, token: str, access: AccessToken) -> RefreshTokenEntry:
         now = time.time()
         return RefreshTokenEntry(
             token=token,
-            client_id=client_id,
-            scopes=scopes,
+            client_id=access.client_id,
+            scopes=access.scopes,
+            resource=access.resource,
             created_at=now,
             expires_at=int(now + self._refresh_token_ttl),
         )
@@ -893,9 +900,15 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                 time.time() + PENDING_CLIENT_TTL
             )
 
+    def _matches_resource(self, resource: str | None) -> bool:
+        """Only a provider without a configured audience accepts unbound grants."""
+        return self.resource_url is None or resource == self.resource_url
+
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams,
     ) -> str:
+        if params.resource is not None and not self._matches_resource(params.resource):
+            raise AuthorizeError(error="invalid_request", error_description="Unknown MCP resource")
         managed = managed_client_id(client.client_id or "")
         if managed and await self.managed_connector(client.client_id) is None:
             raise AuthorizeError(error="unauthorized_client", error_description="connector is disabled or unavailable")
@@ -931,6 +944,8 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthCodeEntry,
     ) -> OAuthToken:
+        if not self._matches_resource(authorization_code.resource):
+            raise TokenError(error="invalid_grant", error_description="Wrong MCP resource")
         # Claim the code before minting anything, as exchange_refresh_token
         # claims its token: load_authorization_code only reads, so two
         # requests carrying the same code could both pass it. Whichever pops
@@ -954,9 +969,7 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
             resource=authorization_code.resource,
         )
 
-        refresh = self._new_refresh(
-            refresh_token_str, client.client_id, authorization_code.scopes or ["mcp:tools"]
-        )
+        refresh = self._new_refresh(refresh_token_str, access)
         await self._issued(
             client,
             access,
@@ -1006,12 +1019,15 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                         scopes=list(data.get("scopes") or []),
                         created_at=created,
                         expires_at=int(created + self._refresh_token_ttl),
+                        resource=data.get("resource"),
                     )
                 except (ValueError, KeyError, TypeError):
                     return None
         if entry is None:
             return None
         if entry.client_id != client.client_id:
+            return None
+        if not self._matches_resource(entry.resource):
             return None
         if entry.is_expired(self._refresh_token_ttl) or await self._revoked_after(entry):
             self._refresh_tokens.pop(refresh_token, None)
@@ -1032,6 +1048,8 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
         refresh_token: RefreshTokenEntry,
         scopes: list[str],
     ) -> OAuthToken:
+        if not self._matches_resource(refresh_token.resource):
+            raise TokenError(error="invalid_grant", error_description="Wrong MCP resource")
         # Claim before any await: load_refresh_token awaits the store, so two
         # requests with the same token can both pass it. Only the one that
         # records the digest as consumed proceeds; the other gets invalid_grant.
@@ -1068,11 +1086,10 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
             client_id=client.client_id,
             scopes=effective_scopes,
             expires_at=expires_at,
+            resource=refresh_token.resource,
         )
 
-        refresh = self._new_refresh(
-            new_refresh_str, client.client_id, effective_scopes
-        )
+        refresh = self._new_refresh(new_refresh_str, access)
         await self._issued(
             client,
             access,
@@ -1103,6 +1120,8 @@ class GovernanceOAuthProvider(OAuthAuthorizationServerProvider):
                     return None
                 self._cache_access(entry)
         if entry is None:
+            return None
+        if not self._matches_resource(entry.resource):
             return None
         if entry.expires_at and entry.expires_at < int(time.time()):
             self._access_tokens.pop(token, None)
