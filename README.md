@@ -14,7 +14,7 @@ One shared record for your AI coding agents: what each one found, what is still 
 [![Tests](https://github.com/cirwel/unitares/actions/workflows/tests.yml/badge.svg)](https://github.com/cirwel/unitares/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/python-3.14+-5C544A?style=flat-square&labelColor=1A1612)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/license-Apache_2.0-5C544A?style=flat-square&labelColor=1A1612)](LICENSE)
-[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.19647159-7A1F1F?style=flat-square&labelColor=1A1612)](https://doi.org/10.5281/zenodo.19647159) [![Glama score](https://glama.ai/mcp/servers/cirwel/unitares/badges/score.svg)](https://glama.ai/mcp/servers/cirwel/unitares)
+[![Glama score](https://glama.ai/mcp/servers/cirwel/unitares/badges/score.svg)](https://glama.ai/mcp/servers/cirwel/unitares)
 
 </div>
 
@@ -131,22 +131,27 @@ Agents can read the [lifecycle skill](skills/governance-lifecycle/SKILL.md) to l
 | Run a deployment | [Operator manual](docs/manual/README.md) |
 | See it without installing | [Overview](https://cirwel.github.io/unitares/) · [Recorded example](https://cirwel.github.io/unitares/demo.html) · [Case study](https://cirwel.github.io/unitares/decision-retrieval.html) |
 | See how check-ins are scored | [EISV](docs/EISV_COMPUTATION.md#role-runtime-and-evidence) · [What it does and does not measure](docs/ontology/eisv-proprioception-contract.md) |
-| Check the evidence | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](docs/REVIEWER_GUIDE.md) · [Paper](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
+| Check the evidence | [Evidence and limits](docs/EVIDENCE_AND_LIMITS.md) · [Reviewer Guide](docs/REVIEWER_GUIDE.md) · [Paper (v6, EISV dynamics)](https://doi.org/10.5281/zenodo.19647159) · [Public dataset](https://huggingface.co/datasets/hikewa/unitares-eisv-trajectories) |
 | Contribute | [Contributing](.github/CONTRIBUTING.md) · [Development guide](AGENTS.md) · [Contributions to other projects](docs/PRODUCT_DEFINITION.md#contributions-to-other-projects) |
 | Everything else | [Documentation index](docs/README.md) |
 
 ## Citation and license
 
 Kenny Wang ([ORCID 0009-0006-7544-2374](https://orcid.org/0009-0006-7544-2374)),
-CIRWEL Systems. See [`CITATION.cff`](CITATION.cff) for the versioned citation.
+CIRWEL Systems. See [`CITATION.cff`](CITATION.cff) for the versioned software
+citation:
 
 ```bibtex
-@misc{wang2026unitares,
+@software{wang2026unitares,
   author = {Wang, Kenny},
-  title  = {{UNITARES}: Information-Theoretic Governance of Heterogeneous Agent Fleets},
+  title  = {{UNITARES}: Accountability infrastructure for long-running AI agents},
   year   = {2026},
-  doi    = {10.5281/zenodo.19647159}
+  url    = {https://github.com/cirwel/unitares}
 }
 ```
+
+For the companion v6 paper on the Feb–Apr 2026 EISV state-estimation study
+(not a specification of the full system), cite DOI
+[10.5281/zenodo.19647159](https://doi.org/10.5281/zenodo.19647159).
 
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
