@@ -1,7 +1,7 @@
 """Run the Azure bootstrap's CLI step and resolve the actual Compose overlays offline."""
 
-import json
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -117,7 +117,7 @@ import asyncio
 import os
 from unittest.mock import patch
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-from src import mcp_server as server
+from src import dashboard_auth, mcp_server as server
 from src.mcp_compat import mcp_httpx
 from src.services.mcp_transport_service import McpAuthConfig, build_transport_runtime
 
@@ -158,6 +158,9 @@ async def verify():
             client.headers["X-Forwarded-For"] = ip
             assert (await client.post("/auth/enroll")).status_code == 403
             assert seen[-1] == ip
+            with patch.object(dashboard_auth, "_active_credential_count", return_value=0):
+                assert (await client.post("/auth/webauthn/options")).status_code == 409
+            assert len(dashboard_auth._options_rate_buckets[ip]) == 1
         assert (await client.post("/v1/tools/call", json={})).status_code in (401, 403)
         other = "172.30.254.4"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=(other, 12345)),

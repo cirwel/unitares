@@ -158,10 +158,10 @@ def test_transport_runtime_uses_supported_sansio_websocket_backend(monkeypatch):
     assert runtime.public_server is None
 
 
-def test_transport_runtime_adds_a_loopback_public_listener(monkeypatch):
-    """The public OAuth listener binds loopback only and trusts forwarded
-    headers exactly as the main listener does, so REST gates behind it keep
-    seeing the caller's address."""
+@pytest.mark.parametrize("proxy_ip", ["", "172.30.254.2"])
+def test_transport_runtime_adds_a_loopback_public_listener(monkeypatch, proxy_ip):
+    """Only the main listener accepts the explicitly configured bridge proxy."""
+    monkeypatch.setenv("UNITARES_MCP_PROXY_IP", proxy_ip)
     monkeypatch.setattr(
         "src.background_tasks.start_all_background_tasks", lambda **_kwargs: None
     )
@@ -199,12 +199,13 @@ def test_transport_runtime_adds_a_loopback_public_listener(monkeypatch):
         assert cfg.host == "127.0.0.1"
         assert cfg.port == runtime.public_socket.getsockname()[1] != 0
         assert cfg.proxy_headers is True
-        assert cfg.forwarded_allow_ips == runtime.server.config.forwarded_allow_ips
         # Both listeners apply X-Forwarded-For from every loopback form the REST
         # trusted-network check trusts (tests/test_trusted_networks.py).
         from src.services.mcp_transport_service import FORWARDED_ALLOW_IPS
 
-        assert runtime.server.config.forwarded_allow_ips == FORWARDED_ALLOW_IPS
+        assert cfg.forwarded_allow_ips == FORWARDED_ALLOW_IPS
+        extra = f",{proxy_ip}" if proxy_ip else ""
+        assert runtime.server.config.forwarded_allow_ips == FORWARDED_ALLOW_IPS + extra
     finally:
         runtime.public_socket.close()
 
