@@ -9479,6 +9479,7 @@ def test_opencode_archive_checkout_strips_symlinks_secrets_config_and_defuses_ru
     (src_repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
     (src_repo / ".gitattributes").write_text("hidden.py export-ignore\n", encoding="utf-8")
     (src_repo / "hidden.py").write_text("y = 2\n", encoding="utf-8")
+    (src_repo / "omitted.txt").write_text("committed repo omitted.txt content\n", encoding="utf-8")
     (src_repo / "AGENTS.md").write_text("pr rules\n", encoding="utf-8")
     (src_repo / ".agents").mkdir()
     (src_repo / ".agents" / "skill.md").write_text("skill\n", encoding="utf-8")
@@ -9492,11 +9493,13 @@ def test_opencode_archive_checkout_strips_symlinks_secrets_config_and_defuses_ru
     _git(src_repo, "add", "-A")
     _git(src_repo, "commit", "-qm", "seed")
 
-    dest = tmp_path / "exported"
-    err = rg._opencode_archive_checkout(str(src_repo), "HEAD", dest)
+    dest = tmp_path / "workspace" / "checkout"
+    omitted_report = tmp_path / "workspace" / "omitted.txt"
+    err = rg._opencode_archive_checkout(str(src_repo), "HEAD", dest, omitted_path=omitted_report)
     assert err is None
     assert (dest / "src" / "app.py").read_text(encoding="utf-8") == "x = 1\n"
     assert (dest / "hidden.py").read_text(encoding="utf-8") == "y = 2\n"
+    assert (dest / "omitted.txt").read_text(encoding="utf-8") == "committed repo omitted.txt content\n"
     assert (dest / "AGENTS.md.review-copy").is_file()
     assert not (dest / "AGENTS.md").exists()
     assert (dest / ".agents" / "skill.md.review-copy").is_file()
@@ -9506,7 +9509,7 @@ def test_opencode_archive_checkout_strips_symlinks_secrets_config_and_defuses_ru
     assert not (dest / "opencode.json").exists()
     assert not (dest / ".opencode").exists() and not (dest / "opencode").exists()
     assert not (dest / "escape_link").exists() and not (dest / "escape_link").is_symlink()
-    omitted = (dest / "omitted.txt").read_text(encoding="utf-8")
+    omitted = omitted_report.read_text(encoding="utf-8")
     assert "escape_link: non-regular archive entry skipped" in omitted
     assert ".env.local: excluded secret/continuity path" in omitted
     assert "opencode.json: excluded opencode config file" in omitted
@@ -9671,6 +9674,24 @@ elif args[:3] == ["--standalone", "session", "export"]:
     )
     text4, note4 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
     assert note4 == "exit 0" and text4.endswith("VERDICT: CLEAN")
+    assert not (out_dir / "opencode-model.txt").exists()
+
+    # 5. Missing providerID must NOT bypass the hosted-provider check.
+    fake_oc.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if "run" in args:
+    print(json.dumps({"type": "text", "sessionID": "ses_noprov", "part": {"text": "Examined everything carefully.\\nVERDICT: CLEAN"}}))
+elif args[:3] == ["--standalone", "session", "export"]:
+    print(json.dumps({"messages": [
+        {"type": "assistant", "model": {"id": "deepseek-r1"}},
+    ]}))
+""",
+        encoding="utf-8",
+    )
+    text5, note5 = rg.run_reviewer("opencode", "prompt", out_dir, 30)
+    assert note5 == "exit 0" and text5.endswith("VERDICT: CLEAN")
     assert not (out_dir / "opencode-model.txt").exists()
 
 
