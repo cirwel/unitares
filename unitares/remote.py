@@ -12,6 +12,7 @@ import secrets
 import sys
 import tempfile
 import time
+from urllib.request import parse_http_list
 import warnings
 
 import httpx
@@ -119,7 +120,7 @@ def _connect(host: str, apply: bool) -> int:
     return 0
 
 
-def _status(response: httpx.Response, expected: int) -> None:
+def _status(response: httpx.Response, expected: int, *, authenticated: bool = False) -> None:
     status = response.status_code
     if status == expected:
         return
@@ -129,6 +130,8 @@ def _status(response: httpx.Response, expected: int) -> None:
         hint = "Check UNITARES_MCP_ALLOWED_HOSTS and the forwarded Host."
     elif status == 403:
         hint = "Check the Origin allowlist and edge access or bot challenges."
+    elif status == 401 and not authenticated:
+        hint = "OAuth discovery must be public. Check edge and server access rules for /.well-known/*."
     elif status == 401:
         hint = "The credential was rejected. Sign in again."
     elif status == 503:
@@ -138,6 +141,26 @@ def _status(response: httpx.Response, expected: int) -> None:
     else:
         hint = "Check the public tunnel and server logs."
     raise RemoteError(f"HTTP {status}. {hint}")
+
+
+def _metadata_url(headers: httpx.Headers) -> str:
+    """Find one metadata URL among Bearer challenges (RFC 9110 §11.6.1)."""
+    # HTTPX joins repeated headers with commas. Split outside quoted strings
+    # only. A name=value item continues the preceding challenge.
+    bearer = False
+    pointers = []
+    for item in parse_http_list(headers.get("www-authenticate", "")):
+        if not item:
+            continue
+        if not re.match(r"[^= \t]+[ \t]*=", item):
+            scheme, _, item = item.partition(" ")
+            bearer = scheme.lower() == "bearer"
+        name, _, value = item.partition("=")
+        if bearer and name.strip().lower() == "resource_metadata":
+            pointers.append(value.strip())
+    if len(pointers) != 1 or not (match := re.fullmatch(r'"([^"]+)"', pointers[0])):
+        raise RemoteError("Expected a Bearer challenge with a single resource_metadata URL.")
+    return match[1]
 
 
 def _parse(body: bytes) -> dict:
@@ -152,7 +175,7 @@ def _parse(body: bytes) -> dict:
 
 def _document(response: httpx.Response, *, initialize: bool = False) -> dict:
     """Bound discovery documents and stop at the first initialize response."""
-    _status(response, 200)
+    _status(response, 200, authenticated=initialize)
     media = response.headers.get("content-type", "").split(";")[0].strip().lower()
     event_stream = initialize and media == "text/event-stream"
     if not event_stream and media != "application/json":
@@ -196,18 +219,15 @@ def _doctor(url: str, with_token: bool, as_json: bool) -> int:
                           headers={"Accept-Encoding": "identity"}) as client:
             with client.stream("POST", url, json=_INIT, headers=headers) as response:
                 _status(response, 401)
-                challenge = response.headers.get("www-authenticate", "")
-                pointers = re.findall(r'(?:^|,)[ \t]*resource_metadata="([^"]+)"(?=,|$)', challenge[7:], re.I)
-                if not challenge.lower().startswith("bearer ") or len(pointers) != 1:
-                    raise RemoteError("Expected a Bearer challenge with a resource_metadata URL.")
+                pointer = _metadata_url(response.headers)
             checks.append(stage)
             stage = "protected resource metadata"
             well_known = origin + "/.well-known/oauth-protected-resource"
             # Both routes reach the same server. Fetch its advertised
             # metadata before diagnosing an exact resource spelling mismatch.
-            if pointers[0] not in (well_known, well_known + "/mcp", well_known + "/mcp/"):
+            if pointer not in (well_known, well_known + "/mcp", well_known + "/mcp/"):
                 raise RemoteError("Expected the advertised metadata URL on this HTTPS origin.")
-            with client.stream("GET", pointers[0]) as response:
+            with client.stream("GET", pointer) as response:
                 metadata = _document(response)
             if metadata.get("resource") != url:
                 raise RemoteError("Resource differs from the pasted URL. Check UNITARES_OAUTH_RESOURCE_URL and trailing slash.")
@@ -244,6 +264,8 @@ def _doctor(url: str, with_token: bool, as_json: bool) -> int:
                 status, detail = "partial", "Discovery passed. Run again with --with-token to verify initialize."
     except RemoteError as exc:
         detail = str(exc)
+    except KeyboardInterrupt:
+        status, detail = "failed", "Remote check interrupted."
     except (EOFError, getpass.GetPassWarning):
         detail = "Could not read a token privately."
     except (httpx.HTTPError, OSError):
@@ -268,10 +290,10 @@ def remote_main(argv: list[str]) -> int:
     doctor.add_argument("--with-token", action="store_true", help="Read a token privately or from stdin after discovery.")
     doctor.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    try:
-        if args.command == "connect":
-            return _connect(args.remote, args.apply)
+    if args.command == "doctor":
         return _doctor(args.remote, args.with_token, args.json)
+    try:
+        return _connect(args.remote, args.apply)
     except RemoteError as exc:
         print(f"unitares: {exc}", file=sys.stderr)
     except (EOFError, OSError, getpass.GetPassWarning, KeyboardInterrupt):

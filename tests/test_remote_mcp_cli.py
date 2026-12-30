@@ -31,6 +31,7 @@ REPLY = {
 
 
 def _run(monkeypatch, *args):
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setattr(sys, "argv", ["unitares", *args])
     return cli.main()
 
@@ -44,6 +45,40 @@ def test_normal_help_mentions_remote_without_starting_services(monkeypatch, caps
     assert "unitares doctor" in out and "--remote HTTPS_MCP_URL" in out
     if args != ["doctor"]:
         assert "connect --remote" in out
+
+
+@pytest.mark.parametrize("args", [[], ["--json"], ["--with-token"], [URL]])
+def test_doctor_without_a_target_shows_remote_usage_when_no_local_doctor(monkeypatch, capsys, args):
+    from src import local_install
+
+    monkeypatch.delattr(local_install, "doctor", raising=False)
+    monkeypatch.setattr(local_install, "cli_main", lambda: pytest.fail("entered local installer"))
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, "doctor", *args)
+    assert exc.value.code == 2
+    assert "unitares doctor" in capsys.readouterr().err
+
+
+def test_local_doctor_and_its_help_remain_available_when_installed(monkeypatch, capsys):
+    from src import local_install
+
+    def local_main():
+        print("local diagnostics")
+        return 0
+
+    monkeypatch.setattr(local_install, "doctor", lambda: None, raising=False)
+    monkeypatch.setattr(local_install, "cli_main", local_main)
+    assert _run(monkeypatch, "doctor", "--json") == 0
+    assert _run(monkeypatch, "doctor", "--help") == 0
+    out = capsys.readouterr().out
+    assert out.count("local diagnostics") == 2
+    assert "doctor --remote" in out
+    assert _run(monkeypatch, "doctor", "--remote", "http://localhost/mcp") == 1
+    assert "local diagnostics" not in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, "doctor", "--with-token")
+    assert exc.value.code == 2
+    assert "--remote" in capsys.readouterr().err
 
 
 @pytest.fixture
@@ -65,7 +100,7 @@ def wire(monkeypatch, tmp_path):
     def respond(request):
         requests.append(request)
         response = steps.pop(0)
-        if isinstance(response, Exception):
+        if isinstance(response, BaseException):
             raise response
         return response
 
@@ -90,6 +125,53 @@ def test_remote_doctor_unauthenticated_is_partial(wire, monkeypatch, capsys):
     assert report["status"] == "partial"
     assert [str(r.url) for r in requests] == [URL, PRM, ISSUER]
     assert sys.stdin.tell() == 0
+
+
+@pytest.mark.parametrize("challenges", [
+    [f'Bearer resource_metadata="{PRM}" , scope="mcp"'],
+    ['Bearer realm="unitares"', f'Bearer resource_metadata="{PRM}"'],
+    ['Basic realm="proxy"', f'bEaReR   RESOURCE_METADATA = "{PRM}"'],
+    [f'Basic realm="a, b", Bearer realm="mcp", resource_metadata="{PRM}"'],
+    [f'Bearer realm="a, b", resource_metadata="{PRM}", Basic realm="other"'],
+])
+def test_doctor_finds_bearer_metadata_across_challenges(wire, monkeypatch, challenges):
+    requests, steps = wire
+    steps[0] = httpx.Response(401, headers=[("WWW-Authenticate", value) for value in challenges])
+    assert _run(monkeypatch, "doctor", "--remote", URL) == 2
+    assert [str(r.url) for r in requests] == [URL, PRM, ISSUER]
+
+
+@pytest.mark.parametrize("challenge", [
+    f'Bearer realm="a", Basic realm="b", resource_metadata="{PRM}"',
+    f'Bearer realm="a, resource_metadata=\\"{PRM}\\""',
+    f'Bearer resource_metadata="{PRM}", resource_metadata="{PRM}"',
+    f'Bearer resource_metadata="{PRM}", Bearer resource_metadata="{PRM}/"',
+])
+def test_doctor_ignores_non_bearer_parameters_and_rejects_ambiguous_metadata(wire, monkeypatch, challenge):
+    requests, steps = wire
+    steps[0] = httpx.Response(401, headers={"WWW-Authenticate": challenge})
+    assert _run(monkeypatch, "doctor", "--remote", URL, "--with-token") == 1
+    assert len(requests) == 1
+    assert sys.stdin.tell() == 0
+
+
+@pytest.mark.parametrize("where", ["network", "prompt"])
+def test_interrupted_doctor_reports_stage_in_json(wire, monkeypatch, capsys, where):
+    requests, steps = wire
+    if where == "network":
+        steps[0] = KeyboardInterrupt()
+    else:
+        def interrupt(_prompt):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(remote, "_secret", interrupt)
+    assert _run(monkeypatch, "doctor", "--remote", URL, "--with-token", "--json") == 1
+    out = capsys.readouterr()
+    report = json.loads(out.out)
+    assert report["status"] == "failed" and "interrupted" in report["detail"].lower()
+    assert report["stage"] == ("TLS and OAuth challenge" if where == "network" else "authenticated initialize")
+    assert len(requests) == (1 if where == "network" else 3)
+    assert not out.err and ".env" not in out.out and TOKEN not in out.out
 
 
 @pytest.mark.parametrize(("pasted", "advertised"), [("/mcp", "/mcp/"), ("/mcp/", "/mcp")])
@@ -144,6 +226,8 @@ def test_bad_endpoints_rejected_before_contact(wire, monkeypatch, capsys, url):
         'Bearer resource_metadata="https://other.example/inspect"'}), "origin"),
     (0, httpx.Response(403), "Origin"),
     (0, httpx.Response(200), "protected endpoint"),
+    (1, httpx.Response(401), "public"),
+    (2, httpx.Response(401), "public"),
     (1, httpx.Response(200, json={"resource": URL + "/"}), "trailing slash"),
     (1, httpx.Response(200, json={"resource": URL, "authorization_servers": ["https://other.example"]}), "issuer"),
     (1, httpx.Response(200, text=TOKEN), "HTML"),
