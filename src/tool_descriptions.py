@@ -212,9 +212,9 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "Deprecated since 2026-10-16: use consult(effort='standard'), which "
         "reaches the same local host. "
         "Still callable until its removal, no earlier than 2026-12-02. Its "
-        "model, temperature and max_tokens controls for HTTP hosts go with "
-        "it (consult does not take them, by design; delegate_inference keeps "
-        "model for a CLI host); if you depend on one, say so with leave_note "
+        "temperature and max_tokens controls retire with it. Use consult(model=...) "
+        "for a local model or delegate_inference for a CLI model. If you "
+        "depend on sampling controls, say so with leave_note "
         "before then. "
         "One synchronous advisory completion on the local Ollama lane or the "
         "Hugging Face router, returning tool evidence, never a governed review "
@@ -258,8 +258,8 @@ _INFERENCE_DESCRIPTION_OVERRIDES = {
         "governance update."
     ),
     "consult": (
-        "Ask 1-3 models about pasted text; supplied only the brief unless you "
-        "pass project_dir (advisory; on-record: request_review).\n\n"
+        "Ask a local model (model=...) or peers (host_id/host_ids, privacy='cloud_allowed') "
+        "for advice. Brief only unless you add project_dir.\n\n"
         "Send a brief, get back advisory model evidence, never a governed "
         "verdict. Paste the diff, text and any source excerpts into the "
         "brief. project_dir also lets Claude or Codex read one project the "
