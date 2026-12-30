@@ -85,6 +85,19 @@ tell UNITARES which model to use:
 - **Homebrew install:** put the same two settings in
   `$(brew --prefix)/etc/unitares/native.env` and restart the server.
 
+To let agents choose a local model in one call, set
+`UNITARES_CONSULT_MODEL_HINTS=gemma4:latest,qwen3.8:27b` in the server
+environment using IDs from your own installation. Restart and refresh the
+client tool list. The first three distinct valid IDs appear as examples in
+the `model` description when field descriptions are enabled. Use up to 48
+ASCII letters, digits, dots, underscores, colons or hyphens per ID, starting
+with a letter or digit. Only name models you want all clients to see.
+
+By default no examples are published. Registration never queries the model
+server for hints. Examples neither select a default nor restrict model choice.
+If an example becomes stale, pick a served ID from the `MODEL_NOT_SERVED`
+response or check `list_inference_hosts`.
+
 Other servers, and which addresses count as local, are in
 [Choose a model](../manual/02-install.md#choose-a-model-optional).
 
