@@ -2243,8 +2243,11 @@ _FAMILY_TOKENS = {
     "anthropic": {"claude", "anthropic", "opus", "sonnet", "haiku"},
     # gemma: Google's open model, what a free local verifier runs.
     "google": {"antigravity", "agy", "gemini", "gemma", "google"},
-    # Recorded by hand (record --independent); no provider here runs it.
+    # Recorded via `review.sh record --independent` (no hardcoded external
+    # harness adapters); local/Ollama models stay excluded in _review_credit.
     "zhipu": {"glm", "zhipu"},
+    "xai": {"grok", "xai"},
+    "deepseek": {"deepseek"},
 }
 
 
@@ -3313,7 +3316,7 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
     if _CLAUDE_EPOCH_LIMIT.fullmatch(message):
         return "quota", message
     if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour|opus|sonnet|haiku|fable) )?limit|"
-                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:individual )?quota|"
+                r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:(?:individual|third-party) )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
                 r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
                 message, re.I):
@@ -5272,7 +5275,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
           f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}. "
           "Or record an independent review under a name that carries its model family "
-          "(e.g. gemini-…, gpt-…, glm-…) with ./scripts/dev/review.sh record --independent.")
+          "(e.g. gemini-…, gpt-…, glm-…, grok-…, deepseek-…) with ./scripts/dev/review.sh record --independent.")
     return NEEDS_SECOND_FAMILY
 
 
