@@ -2,8 +2,8 @@
 
 Reference companion to `skills/governance-lifecycle/SKILL.md`. Load when
 inspecting `response_shape`, `raw_governance_hint`, `checkpoint`,
-`state_persistence`, `PREDICTION_REUSE_CONFLICT`, `calibration_excluded`, or
-`review_suggested`.
+`state_persistence`, `epistemic_class`, `PREDICTION_REUSE_CONFLICT`,
+`calibration_excluded`, or `review_suggested`.
 
 ## Response Shapes and `raw_governance_hint`
 
@@ -14,8 +14,9 @@ on `check_working_state`, `response_mode="full"` elsewhere, except as noted for
 finding writes):
 
 - **Plain fresh `start_session`**: returns `response_shape: "routine"` and omits
-  the onboard record (pass `response_mode="full"` on the mint to keep it). On a
-  thread earlier sessions occupied, `state_summary` carries
+  the onboard record (pass `response_mode="full"` on the mint to keep it). The
+  envelope lifts `agent_uuid`, `client_session_id`, and `rebind.continuity_token`.
+  On a thread earlier sessions occupied, `state_summary` carries
   `episode_fork_kind: "sibling_locus"` and the earlier node's `predecessor_uuid`,
   and `next_action` notes that co-location is not lineage. A named mint keeps
   its `resident_registration` verdict at top level in compact form (`status`,
@@ -69,6 +70,19 @@ finding writes):
     repeat `store_finding` just to see its payload — every call mints a new row.
 - **`sync_state` memory suggestions**: `sync_state` does not retrieve shared
   memory unless `include_memory_suggestions=true` is explicit.
+
+## Epistemic Classes (`epistemic_class`)
+
+| class | who wrote it | means |
+|---|---|---|
+| `agent_report` | **you**, deliberately | you are stating something about your own work |
+| `substrate_interpretation` | a hook, from turn/tool shape | the substrate describing what it observed you do |
+| `substrate_observation` | host evidence (tool receipts, liveness) | a process fact; never state estimates, progress, or intent |
+| `prediction` | a forward-looking estimate | not an observation of the present |
+| `synthetic` | lazy onboarding bootstrap | initialization, not a check-in |
+
+Do not echo a hook's `substrate_interpretation` as an `agent_report`; only
+`agent_report` speaks in your voice.
 
 ## Check-in Excerpts, Cold Start, and Typed Refusals
 

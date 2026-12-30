@@ -308,9 +308,22 @@ def test_cloud_models_are_rejected_before_source_is_sent(model, metadata):
         local.local_model_architecture(model, metadata)
 
 
-def test_validated_local_architecture_does_not_depend_on_alias():
-    assert local.local_model_architecture('custom-alias', {'details': {'format': 'gguf'},
-        'model_info': {'general.architecture': 'gemma4'}, 'capabilities': ['tools']}) == 'gemma4'
+@pytest.mark.parametrize('fmt, arch', [
+    ('gguf', 'gemma4'),
+    ('safetensors', 'gemma4'),
+    ('safetensors', 'muse_glimmer'),
+])
+def test_validated_local_architecture_does_not_depend_on_alias(fmt, arch):
+    assert local.local_model_architecture('custom-alias', {'details': {'format': fmt},
+        'model_info': {'general.architecture': arch}, 'capabilities': ['tools']}) == arch
+
+
+@pytest.mark.parametrize('fmt', [None, '', 'onnx', 'cloud'])
+def test_unsupported_local_model_format_is_rejected(fmt):
+    details = {} if fmt is None else {'format': fmt}
+    with pytest.raises(ValueError, match='GGUF or safetensors'):
+        local.local_model_architecture('custom-alias', {'details': details,
+            'model_info': {'general.architecture': 'gemma4'}, 'capabilities': ['tools']})
 
 
 def budget_receipt(tmp_path, name, **fields):
