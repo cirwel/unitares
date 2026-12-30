@@ -852,6 +852,206 @@ def collect_claude_tasks(warnings: list[str]) -> list[Automation]:
     return results
 
 
+_T3_WEEKDAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+
+_T3_STATUS: dict[str, str | None] = {
+    "never": None,
+    "": None,
+    "ok": "ok",
+    "succeeded": "ok",
+    "success": "ok",
+    "completed": "ok",
+    "failed": "failed",
+    "error": "failed",
+    "running": "running",
+    "queued": "running",
+    "pending": "running",
+}
+
+
+def _format_t3_schedule(raw: str | None) -> str:
+    if not raw:
+        return ""
+    try:
+        data = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return str(raw)
+    if not isinstance(data, dict):
+        return str(raw)
+    kind = str(data.get("type") or "").strip().lower()
+    if kind == "fixed_time":
+        time_of_day = str(data.get("timeOfDay") or "").strip()
+        weekdays = data.get("weekdays")
+        if isinstance(weekdays, list) and weekdays:
+            labels = [
+                _T3_WEEKDAYS[d]
+                for d in weekdays
+                if isinstance(d, int) and 0 <= d < len(_T3_WEEKDAYS)
+            ]
+            if labels:
+                return f"{','.join(labels)} {time_of_day}".strip()
+        return f"daily {time_of_day}".strip()
+    if kind == "interval":
+        every_ms = data.get("everyMs")
+        if isinstance(every_ms, (int, float)) and every_ms > 0:
+            ms = int(every_ms)
+            if ms % 3_600_000 == 0:
+                return f"every {ms // 3_600_000}h"
+            if ms % 60_000 == 0:
+                return f"every {ms // 60_000}m"
+            return f"every {max(1, ms // 1000)}s"
+        return "interval"
+    if kind == "once":
+        run_at = str(data.get("runAt") or "").strip()
+        return f"once {run_at}".strip()
+    if kind == "webhook":
+        return "webhook"
+    return kind
+
+
+def collect_t3_scheduled_tasks(warnings: list[str]) -> list[Automation]:
+    """Read scheduled tasks from T3 Code's local SQLite store (read-only).
+
+    Only safe metadata columns are queried; webhook tokens/secrets are never
+    selected or emitted.
+    """
+    results: list[Automation] = []
+    path = HOME / ".t3/userdata/statev2.sqlite"
+    if not path.exists():
+        return results
+    try:
+        import sqlite3
+
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "scheduled_tasks" not in tables:
+                return results
+            if "projection_projects" in tables:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        st.task_id,
+                        st.title,
+                        st.prompt,
+                        st.enabled,
+                        st.schedule_json,
+                        st.model_selection_json,
+                        st.next_run_at,
+                        st.last_run_at,
+                        st.last_run_status,
+                        st.last_run_error,
+                        st.run_count,
+                        p.workspace_root,
+                        p.title
+                    FROM scheduled_tasks st
+                    LEFT JOIN projection_projects p ON p.project_id = st.project_id
+                    ORDER BY st.task_id
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        task_id,
+                        title,
+                        prompt,
+                        enabled,
+                        schedule_json,
+                        model_selection_json,
+                        next_run_at,
+                        last_run_at,
+                        last_run_status,
+                        last_run_error,
+                        run_count,
+                        NULL,
+                        NULL
+                    FROM scheduled_tasks
+                    ORDER BY task_id
+                    """
+                ).fetchall()
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"t3-code: could not read {short_path(path)}: {exc}")
+        return results
+
+    for (
+        task_id,
+        title,
+        prompt,
+        enabled,
+        schedule_json,
+        model_selection_json,
+        next_run_at,
+        last_run_at,
+        last_run_status,
+        last_run_error,
+        run_count,
+        workspace_root,
+        project_title,
+    ) in rows:
+        tid = str(task_id or "unknown")
+        name = str(title or tid)
+        is_enabled = bool(enabled)
+        workdir = str(workspace_root) if workspace_root else None
+        model_sel: dict[str, Any] = {}
+        if model_selection_json:
+            try:
+                parsed = json.loads(model_selection_json)
+                if isinstance(parsed, dict):
+                    model_sel = parsed
+            except (TypeError, json.JSONDecodeError):
+                pass
+        runner = str(model_sel.get("instanceId") or "").strip() or "t3-code"
+        model_name = str(model_sel.get("model") or "").strip()
+        raw_status = str(last_run_status or "").strip().lower()
+        mapped_status = _T3_STATUS[raw_status] if raw_status in _T3_STATUS else raw_status
+        last_msg = (
+            str(last_run_error).strip().splitlines()[0]
+            if last_run_error and str(last_run_error).strip()
+            else None
+        )
+        notes: list[str] = []
+        if project_title:
+            notes.append(f"project={project_title}")
+        if model_name:
+            notes.append(f"model={model_name}")
+        if isinstance(run_count, int):
+            notes.append(f"runs={run_count}")
+        text = " ".join([tid, name, str(prompt or "")])
+        kind = infer_kind(name, default="") or infer_kind(text)
+        results.append(
+            Automation(
+                id=stable_id("t3-code", tid),
+                name=name,
+                source="t3-code",
+                kind=kind,
+                scheduler="t3-scheduled-task",
+                runner=runner,
+                status="active" if is_enabled else "disabled",
+                cadence=_format_t3_schedule(schedule_json),
+                next_run=str(next_run_at) if (is_enabled and next_run_at) else None,
+                last_run=str(last_run_at) if last_run_at else None,
+                last_status=mapped_status,
+                last_message=last_msg,
+                repo=repo_for_workdir(workdir) if workdir else None,
+                workdir=workdir,
+                command=["t3-code", "scheduled-task", tid],
+                expected_outputs=infer_expected_outputs(text),
+                config_path=str(path),
+                notes=notes,
+            )
+        )
+    return results
+
+
 def workflow_trigger_summary(text: str) -> str:
     triggers: list[str] = []
     for key in ("schedule", "workflow_dispatch", "pull_request", "push", "issues", "issue_comment"):
@@ -1741,6 +1941,7 @@ def collect_all(projects_root: Path) -> dict[str, Any]:
         collect_remote_host,
         collect_codex,
         collect_hermes,
+        collect_t3_scheduled_tasks,
         collect_claude_tasks,
         collect_claude_hooks,
         collect_external,
@@ -1906,7 +2107,7 @@ def print_table(report: dict[str, Any], include_all: bool) -> None:
     print("scheduled/local highlights:")
     rows = report["automations"] if include_all else [
         item for item in report["automations"]
-        if item["source"] in {"launchd", "codex", "hermes", "crontab"}
+        if item["source"] in {"launchd", "codex", "hermes", "crontab", "t3-code"}
     ]
     for item in rows:
         cadence = item.get("cadence") or "-"
