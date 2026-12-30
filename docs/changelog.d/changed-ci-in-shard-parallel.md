@@ -1,0 +1,1 @@
+- **ci(tests):** parallelize pytest execution inside each existing `test_shard` runner (`scripts/ci/run_shard_parallel.py`, up to 4 workers with LPT packing, isolated caches, combined coverage, and merged shard timings) to cut per-PR CI wall time without adding Actions runners or skipping tests.
