@@ -1079,8 +1079,8 @@ def test_recovery_rejects_conflicting_outcomes_and_extra_fields(local_test):
     from scripts.eval.completion_check import collect_evidence
 
     item = dict(local_test.run("C1"), is_bad=True)
-    records = [_checkin_with("bad", item)]
-    evidence = collect_evidence(records, datetime.now(timezone.utc))["C1"]
+    records = [dict(_checkin_with("bad", item), at=item["observed_at"])]
+    evidence = collect_evidence(records, datetime.fromisoformat(item["observed_at"]))["C1"]
     assert evidence[0].passed and evidence[0].is_bad
     assert local_test.latest_pass("C1", evidence) is None
     with pytest.raises(CompletionCheckError, match="observed_command"):
