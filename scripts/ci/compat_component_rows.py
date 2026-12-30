@@ -179,10 +179,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=REPO_ROOT)
     args = parser.parse_args(argv)
     try:
-        done = regenerate(args.root, args.version, args.release_tag)
         if (args.root / "PUBLISHED_VERSION").read_text().strip() != args.version:
             raise ValueError("install table requires PUBLISHED_VERSION to match the promotion")
-        install_docs.sync(args.root, write=True)
+        manual = install_docs.render(args.root)
+        done = regenerate(args.root, args.version, args.release_tag)
+        (args.root / install_docs.MANUAL).write_text(manual)
         done.append(f"install guide refreshed for {args.release_tag}")
     except (ValueError, OSError, SyntaxError, subprocess.CalledProcessError) as exc:
         print(f"[compat-component-rows] {exc}", file=sys.stderr)

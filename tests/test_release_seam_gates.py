@@ -1026,6 +1026,35 @@ def test_install_claims_fail_closed(repo: Repo, path: str, example: str, error: 
     assert result.returncode == 1 and error in result.stderr, result.stderr
 
 
+@pytest.mark.parametrize("example", [
+    "`uvx unitares stop && uvx unitares connect`\n",
+    "```bash\nuvx unitares status; uvx unitares future\n```\n",
+])
+def test_chained_command_error_names_real_line_below_table(repo: Repo, example: str):
+    from scripts.ci import install_docs
+
+    _claims_repo(repo, "0.2.0", ["sdk-v0.2.0"])
+    manual = repo.path / install_docs.MANUAL
+    previous = manual.read_text()
+    manual.write_text(previous + example)
+    line = len(previous.splitlines()) + (2 if example.startswith("```") else 1)
+    result = _run(repo.path, CLAIMS)
+    assert result.returncode == 1
+    assert f"{install_docs.MANUAL}:{line}: unsupported uvx" in result.stderr
+
+
+@pytest.mark.parametrize("pin", ["1.0.0", "3.0.0"])
+def test_invalid_pin_stops_before_registry_queries_or_edits(repo: Repo, monkeypatch, pin: str):
+    from scripts.ci import compat_component_rows
+
+    _install_release(repo)
+    repo.write("PUBLISHED_VERSION", pin + "\n")
+    monkeypatch.setattr(compat_component_rows, "regenerate",
+                        lambda *args: pytest.fail("started updating pins before validation"))
+    assert compat_component_rows.main(["--root", str(repo.path), "--version", "3.0.0",
+                                       "--release-tag", "v3.0.0"]) == 1
+
+
 def _claims_repo(repo: Repo, advertised: str, tags: list[str], site: str | None = None) -> None:
     _install_release(repo)
     repo.write("docs/COMPATIBILITY.md", COMPAT.format(v=advertised))

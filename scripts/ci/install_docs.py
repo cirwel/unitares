@@ -122,15 +122,16 @@ def _examples(path: str, text: str, info: Features) -> None:
             continue
         snippets = [line] if fenced else re.findall(r"`([^`]+)`", line)
         for example in snippets:
-            command = re.search(r"\buvx\s+(?:--refresh\s+)?unitares\s+([a-z][\w-]*)", example)
-            if command and command[1] not in info.commands:
-                raise ValueError(f"{path}:{n}: unsupported uvx unitares command {command[1]!r}")
+            for cmd in re.findall(r"\buvx\s+(?:--refresh\s+)?unitares\s+([a-z][\w-]*)", example):
+                if cmd not in info.commands:
+                    raise ValueError(f"{path}:{n}: unsupported uvx unitares command {cmd!r}")
             setting = re.match(r"\s*([a-z]\w*)\s*=\s*(?:true|false)\b", example)
             if setting and setting[1] != "force_new" and setting[1] not in info.switches:
                 raise ValueError(f"{path}:{n}: unsupported local setting {setting[1]!r}")
 
 
-def sync(root: Path, *, write: bool = False) -> None:
+def render(root: Path) -> str:
+    """Validate examples and render the whole manual before promotion writes any files."""
     version = (root / "PUBLISHED_VERSION").read_text().strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError(f"invalid PUBLISHED_VERSION {version!r}")
@@ -152,10 +153,12 @@ def sync(root: Path, *, write: bool = False) -> None:
     manual = root / MANUAL
     text = manual.read_text()
     before, _, tail = text.partition(BEGIN)
-    _, _, after = tail.partition(END)
+    previous, _, after = tail.partition(END)
     if text.count(BEGIN) != 1 or text.count(END) != 1 or END not in tail:
         raise ValueError(f"{MANUAL}: expected one marked install features table")
 
+    # Preserve error line numbers below the generated section.
+    outside_table = before + "\n" * previous.count("\n") + after
     # The package README is built from its own tree. Public quickstarts must work
     # with the promoted release as well as the next one.
     for path in (
@@ -165,7 +168,7 @@ def sync(root: Path, *, write: bool = False) -> None:
         "docs/integration/MCP_CLIENTS.md",
         "docs/guides/CONSULT.md",
     ):
-        prose = before + "\n" + after if path == MANUAL else (root / path).read_text()
+        prose = outside_table if path == MANUAL else (root / path).read_text()
         _examples(path, prose, published)
         _examples(path, prose, source)
     _examples("unitares/README.md", (root / "unitares/README.md").read_text(), source)
@@ -177,8 +180,13 @@ def sync(root: Path, *, write: bool = False) -> None:
         "|---|---|---|",
     ]
     table.extend(f"| {key} | {value} | {current[key]} |" for key, value in released.items())
-    expected = before + "\n".join([*table, END]) + after
-    if text != expected:
+    return before + "\n".join([*table, END]) + after
+
+
+def sync(root: Path, *, write: bool = False) -> None:
+    expected = render(root)
+    manual = root / MANUAL
+    if manual.read_text() != expected:
         if not write:
             raise ValueError(
                 f"{MANUAL}: stale install table. Run python3 scripts/ci/install_docs.py --write"
