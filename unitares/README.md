@@ -4,42 +4,49 @@ One shared record for the AI coding agents on your machine: what each one found,
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first (macOS, Linux, or Windows inside WSL) — no Python setup needed.
 
-Run `uvx unitares` in a terminal to start the server, print the dashboard address, and (on first run; later via `uvx unitares connect`) offer to connect Claude Code, Codex, Antigravity, or OpenCode. Planning to use the [governance plugin](https://github.com/cirwel/unitares-governance-plugin) for Claude Code or Codex? Decline that prompt (or remove an existing entry with `claude mcp remove unitares -s user` / `codex mcp remove unitares`) and skip `claude mcp add` / `codex mcp add` below, since the plugin connects them itself. (In any local stdio MCP client, `uvx unitares` also works as the server command, where the first agent starts the server and later ones share it.)
+**Connect once per client.** UNITARES works without hooks in every client. For local MCP, use command `uvx` with the single argument `unitares`. The first client starts the server on demand. Later clients share it. For a running local server, you can instead enter `http://localhost:8767/mcp/`.
+
+Run the command below to start the server and see the dashboard address. If a setup prompt appears, pressing Enter or answering `y` sets up every client named in the question. To connect only some, answer `n` and run their commands below.
+
+**Already using the governance plugin in Claude Code or Codex?** Decline that prompt if it includes a client using the plugin. Skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
 
 ```bash
 uvx unitares
 ```
 
-Or connect one CLI by hand:
-
-Antigravity CLI (also kept alongside the plugin's hook installer):
+<details><summary>Manual setup — run only the command for your client</summary>
 
 ```bash
-agy mcp add unitares -- uvx unitares
+agy mcp add unitares uvx unitares
 ```
-
-Claude Code (MCP only, without the plugin):
 
 ```bash
-claude mcp add unitares -- uvx unitares
+claude mcp add unitares --scope user -- uvx unitares
 ```
-
-Codex (MCP only, without the plugin):
 
 ```bash
 codex mcp add unitares -- uvx unitares
 ```
 
-Hermes Agent (hooks plugin via [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) — start `uvx unitares` first, set `UNITARES_MCP_URL=http://localhost:8767/mcp/` when prompted, and add UNITARES as a Hermes MCP server for direct tool calls):
+```bash
+hermes mcp add unitares --command uvx --args unitares
+```
 
 ```bash
-hermes plugins install unitares
+opencode mcp add --global unitares -- uvx unitares
 ```
+
+</details>
 
 Try it: with MCP connected, ask one new agent session *"Save a note in UNITARES: hello from session one."* In another session, ask *"What notes are in UNITARES?"* `uvx unitares status` shows your data and settings paths while the server runs, and `uvx unitares stop` stops it and keeps your data.
 
+**Try two agents.** On a server that lists `file_claim`, ask one to use `file_claim` to announce a planned edit and give its reason. Ask the other to list active claims across checkouts before editing. Release the claim when done. The dashboard shows counts under Activity by default. Operators can see paths, holders and reasons.
+
+File claims are advisory. Automatic checks before edits require [optional client hooks](https://github.com/cirwel/unitares#connect-your-agent). The Claude Code and Codex plugins connect to an existing server, so start `uvx unitares` again after a reboot if you use their bundled connection.
+
+- [Two-session example](https://github.com/cirwel/unitares/blob/master/docs/guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work)
 - [Documentation and source](https://github.com/cirwel/unitares)
-- [Plugin that stops two agents editing the same file](https://github.com/cirwel/unitares-governance-plugin)
+- [Plugin for supported coding hosts](https://github.com/cirwel/unitares-governance-plugin)
 - [What is and is not shown to work](https://github.com/cirwel/unitares/blob/master/docs/EVIDENCE_AND_LIMITS.md)
 
 An early project by an independent researcher, under the Apache License 2.0.

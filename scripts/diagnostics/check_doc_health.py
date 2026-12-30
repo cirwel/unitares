@@ -1508,6 +1508,18 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
 # lines is still caught. Use this list only for rules that need no same-line
 # qualifier.
 _CONTESTED_PARAGRAPH_CLAIMS: list[tuple[re.Pattern, str]] = [
+    (
+        re.compile(r"Claude Code loads edit hooks with the plugin|Claude Code.s plugin includes hooks"
+                   r"|Antigravity and Hermes need the layer and a direct entry together"
+                   r"|the optional plugin can block simultaneous edits"
+                   r"|connect the governance plugin(?:\]\([^)]+\))?,? to add automatic edit leases", re.I),
+        "Direct MCP works without client hooks. Describe optional automation separately.",
+    ),
+    (
+        re.compile(r"blocks an edit to a file that another cooperating session has claimed"
+                   r"|Agents cannot claim a file or message each other through the server", re.I),
+        "MCP file claims are advisory and independent of the plugin's edit leases.",
+    ),
     # #3436 made the loop cooldown advisory under observe; it refuses
     # check-ins only under enforce. Stale forms, singular or plural: a
     # cooldown "outside this policy", "independent of" it, an "independent

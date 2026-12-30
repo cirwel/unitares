@@ -368,6 +368,7 @@ def test_the_settings_file_explains_itself_and_starts_with_the_defaults(tmp_path
     }
     text = local_install.settings_file(tmp_path).read_text(encoding="utf-8")
     assert "unitares stop" in text
+    assert "edit leases" in text and "file_claim tool works independently" in text
     # Everything in it is a comment or one of the switches, each explained just above.
     lines = text.splitlines()
     switches = [number for number, line in enumerate(lines) if line and not line.startswith("#")]
@@ -786,6 +787,29 @@ async def test_two_agents_share_one_server_from_nothing(short_home):
                 assert saved["success"] is True
                 found = await call(second, "search_shared_memory", {"query": "login test port"})
                 assert "shares a port" in json.dumps(found)
+                # Plain MCP, two checkouts, no plugin or edit lease. An unlabelled
+                # claim is discoverable even before the second agent knows a path.
+                tools = {t.name: t for t in (await second.list_tools()).tools}
+                assert "without paths" in tools["file_claim"].description
+                second_id = (await call(second, "start_session", {"force_new": True}))["client_session_id"]
+                assert second_id != session_id
+                a = {"client_session_id": session_id, "action": "claim",
+                     "paths": ["/one/login.py"], "reason": "fix port collision"}
+                assert (await call(first, "file_claim", a))["claimed"]
+                listing = await call(second, "file_claim", {"client_session_id": second_id})
+                assert listing["claims"][0]["reason"] == a["reason"]
+                assert listing["claims"][0]["yours"] is False
+                work = "demo/shop//login.py"
+                assert (await call(first, "file_claim", {**a, "work": work}))["claimed"]
+                other = await call(second, "file_claim", {
+                    **a, "client_session_id": second_id, "paths": ["/two/login.py"], "work": work,
+                })
+                assert other["claimed"] and other["related_claims"][0]["path"] == "/one/login.py"
+                for client, sid in ((first, session_id), (second, second_id)):
+                    released = await call(client, "file_claim", {
+                        "action": "release", "all": True, "client_session_id": sid,
+                    })
+                    assert len(released["released"]) == 1
                 claims = env["UNITARES_LEASE_PLANE_HTTP_PORT"]
                 assert [await asyncio.to_thread(_claim, claims, holder) for holder in (1, 2, 1)] == [200, 409, 200]
         leaving = subprocess.Popen(
@@ -1225,11 +1249,15 @@ def test_a_first_terminal_start_sets_up_the_agents_it_finds_and_says_what_to_try
     assert "Checked: `uvx unitares` reaches this server, as an agent starts it.\n" in out
     assert "were not checked here" not in out  # Both were set up just now.
     assert '"What notes are in unitares?"' in out
+    assert "UNITARES file_claim" in out and "across checkouts" in out
     assert "under Discoveries: http://127.0.0.1:7/dashboard" in out
     assert local_install._PLUGIN_URL in out
-    # Antigravity's plugin brings hooks only, so its entry stays; the plugin starts no server.
-    plugin_note = out.split("add the plugin:", 1)[1]
-    assert "Antigravity keeps its entry." in plugin_note and "agy mcp remove" not in plugin_note
+    assert "MCP tools work without hooks" in out
+    assert "on their own" not in out
+    plugin_note = out.split("governance plugin:", 1)[1]
+    assert "agy mcp remove" not in plugin_note and "opencode mcp remove" not in plugin_note
+    assert "claude mcp remove unitares -s user" in plugin_note
+    assert "codex mcp remove unitares" in plugin_note
     assert "`uvx unitares` after each restart" in out
 
 
@@ -1246,7 +1274,7 @@ def test_later_terminal_starts_show_only_what_still_needs_doing(tmp_path, monkey
     out = capsys.readouterr().out
     assert "Claude Code  not set up" in out and "Codex        set up" in out
     assert f"To set up by hand:\n  claude mcp add unitares --scope user -- {tmp_path / 'bin' / 'uvx'} unitares\n" in out
-    for said_once in ("Checked:", "Try it", local_install._PLUGIN_URL):
+    for said_once in ("Checked:", "Try it", "UNITARES file_claim", local_install._PLUGIN_URL):
         assert said_once not in out
 
     # A check that fails is said every time.

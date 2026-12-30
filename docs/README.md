@@ -70,6 +70,7 @@ Project status & policies: [roadmap](ROADMAP.md),
   [Operator runbook](operations/OPERATOR_RUNBOOK.md),
   [port registry](operations/DEFINITIVE_PORTS.md),
   [database architecture](operations/database_architecture.md),
+  [offline record export](operations/OFFLINE_EXPORT.md),
   [deployment-data caveat](operations/DEPLOYMENT_DATA_CAVEAT.md).
 - **`dev/`** — developer-internal references:
   [`CANONICAL_SOURCES.md`](dev/CANONICAL_SOURCES.md) (dispute resolution),

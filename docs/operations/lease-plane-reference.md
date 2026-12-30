@@ -997,7 +997,7 @@ migration 026's error text and the application moduledoc point to it.
 ### File claims without BEAM
 
 On a single install with the embedded private database, the Python governance
-server answers on `127.0.0.1:8788` itself, for file claims only
+server answers on `127.0.0.1:8788` itself, for edit leases only
 (`src/lease_plane/file_claims.py`). It starts only if the port is free and
 differs from the main port. `UNITARES_FILE_LEASES_ENABLED` set to `0`, `false` or
 `off` turns it off. It uses the same tables, replies and bearer variable, plus a

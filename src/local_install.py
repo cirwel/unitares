@@ -424,7 +424,8 @@ class _Switch(NamedTuple):
 # agent that happened to start it. Names in people's files: do not rename them.
 _SWITCHES = {
     "file_claims": _Switch(
-        True, "Stop two agents editing the same file at once. Their UNITARES plugin asks before each edit.",
+        True, "Offer short edit leases. Automatic checks before edits require optional client hooks.\n"
+        "# The file_claim tool works independently. It shares plans and never blocks an edit.",
         "UNITARES_FILE_LEASES_ENABLED", "1", "0",
     ),
     "other_models": _Switch(
@@ -1332,14 +1333,18 @@ def _welcome(
     print("then, in another new session,")
     print('  "What notes are in unitares?"')
     print(f"Saved notes also show on the dashboard, under Discoveries: http://127.0.0.1:{port}/dashboard")
+    print()
+    print("If the server lists file_claim, try this in any connected client. No plugin needed.")
+    print('  "Use UNITARES file_claim to claim the file I plan to edit and explain why."')
+    print('  In another session, ask "List active file claims across checkouts before editing."')
+    print("Ask the first agent to release its claim when done. Activity shows counts by default.")
     if not plugin:
         print()
-        print("Agents use UNITARES when you ask them to. To have them use it on their own,")
-        print(f"add the plugin: {_PLUGIN_URL}")
-        print("In Claude Code and Codex it brings its own connection, so once it is in, remove the")
-        print("entry set up here (`claude mcp remove unitares -s user`, `codex mcp remove unitares`),")
-        print("or every tool shows twice. The plugin does not start the server: after that, type")
-        print("`uvx unitares` after each restart. Antigravity keeps its entry. OpenCode does too.")
+        print("MCP tools work without hooks. For optional skills in Claude Code or Codex,")
+        print(f"see the governance plugin: {_PLUGIN_URL}")
+        print("Use one connection per client. If you switch to the plugin's connection, remove")
+        print("the entry set up here (`claude mcp remove unitares -s user`, `codex mcp remove unitares`).")
+        print("The plugin needs a running server. Start `uvx unitares` after each restart.")
 
 
 def _installed_version() -> str:
