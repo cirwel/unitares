@@ -173,7 +173,8 @@ def _main_forwarded_allow_ips() -> str:
         raise ValueError("UNITARES_MCP_PROXY_IP requires one RFC 1918 IPv4 address") from None
     if not any(peer in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
         raise ValueError("UNITARES_MCP_PROXY_IP requires one RFC 1918 IPv4 address")
-    return f"{FORWARDED_ALLOW_IPS},{peer}"
+    # A dual-stack socket can report this same IPv4 peer as an IPv6 address.
+    return f"{FORWARDED_ALLOW_IPS},{peer},::ffff:{peer}/128"
 
 
 class LowercaseWebSocketHeaders:
@@ -822,9 +823,8 @@ def build_transport_runtime(
     )
     public_server = None
     if public_socket is not None:
-        # Loopback only: the tunnel connector runs on this host. Same proxy
-        # header trust as the main listener, so REST/dashboard gates keep
-        # seeing the caller's forwarded address, not the connector's.
+        # The tunnel connector runs on loopback. Only the main listener
+        # also accepts forwarded headers from the configured bridge proxy.
         public_server = _follower_server_class()(
             main_server,
             uvicorn.Config(

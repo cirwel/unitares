@@ -8,7 +8,7 @@
     },
     "adminIPv4": {
       "type": "string",
-      "metadata": {"description": "Your public IPv4 address. SSH is restricted to this single address."}
+      "metadata": {"description": "Your public IPv4 address, with or without /32. SSH is restricted to this single address."}
     },
     "vmSize": {
       "type": "string",
@@ -18,6 +18,7 @@
     }
   },
   "variables": {
+    "adminAddress": "[trim(parameters('adminIPv4'))]",
     "name": "[concat('unitares-', uniqueString(resourceGroup().id))]",
     "region": "[resourceGroup().location]",
     "netApi": "2023-09-01",
@@ -72,7 +73,8 @@
             "name": "Admin",
             "properties": {
               "priority": 110, "direction": "Inbound", "access": "Allow", "protocol": "Tcp",
-              "sourceAddressPrefix": "[concat(parameters('adminIPv4'), '/32')]", "sourcePortRange": "*",
+              "sourceAddressPrefix": "[if(endsWith(variables('adminAddress'), '/32'), variables('adminAddress'), concat(variables('adminAddress'), '/32'))]",
+              "sourcePortRange": "*",
               "destinationAddressPrefix": "*", "destinationPortRange": "22"
             }
           },

@@ -30,8 +30,9 @@ services:
       ingress:
         ipv4_address: *proxy_ip
     ports:
-      - "80:80"
-      - "443:443"
+      # Docker's IPv6-to-IPv4 proxy would hide the client address from Caddy.
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
     depends_on:
       governance-mcp:
         condition: service_healthy

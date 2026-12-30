@@ -76,8 +76,8 @@ This [template](../../deploy/azure/azuredeploy.json) creates **billable resource
 Review the price of the VM, 64 GB disk, public IPv4 address and network
 traffic before confirming. Use an empty resource group. Choose Standard_B2s_v2
 or Standard_D2s_v5 based on availability and price in the selected region.
-Enter your **public** SSH key and your current
-public IPv4 address. Only that address can reach SSH. Update the Admin rule
+Enter your **public** SSH key and your current public IPv4 address, with or
+without `/32`. Only that address can reach SSH. Update the Admin rule
 if your address changes. The only other inbound ports are TCP 80 and 443.
 
 The Ubuntu VM builds the current `master` source at first boot. Use the manual
@@ -104,9 +104,12 @@ The VM generates credentials locally and stores them in a root-only
 ### Use an existing Linux host with Caddy
 
 Start with an empty host, Docker Compose, the checkout and Python dependencies.
-Point a public DNS name at the machine and open TCP 80 and 443. From the
-checkout root, run the preview, then create the private configuration and start
-the stack.
+Point a DNS A record directly at the machine's public IPv4 address and open
+TCP 80 and 443. This overlay publishes IPv4 only. Leave out the AAAA record
+and any upstream proxy so Caddy sees each client's address for sign-in limits.
+
+From the checkout root, run the preview, then create the private configuration
+and start the stack.
 
 ```bash
 python3 -m unitares connect --remote gov.example.org --caddy

@@ -58,6 +58,7 @@ def test_caddy_preview_and_failures_leave_host_untouched(host, monkeypatch, caps
     assert run(monkeypatch, "--remote", HOST, "--caddy") == 0
     preview = capsys.readouterr().out
     assert ORIGIN + "/mcp" in preview and "--caddy --apply" in preview
+    assert "IPv4" in preview and "A record only" in preview
     assert "tunnel token" not in preview
     args = ["--remote", HOST, "--caddy", "--apply"]
     assert run(monkeypatch, "--remote", HOST + "/mcp", "--caddy", "--apply") == 1
@@ -83,7 +84,12 @@ def test_template_bootstrap_and_caddy_contract(host, monkeypatch, capsys):
     rules = resources["networkSecurityGroups"]["securityRules"]
     web, ssh, deny = (r["properties"] for r in rules)
     assert web["destinationPortRanges"] == ["80", "443"]
-    assert ssh["destinationPortRange"] == "22" and "'/32'" in ssh["sourceAddressPrefix"]
+    assert ssh["destinationPortRange"] == "22"
+    assert template["variables"]["adminAddress"] == "[trim(parameters('adminIPv4'))]"
+    assert ssh["sourceAddressPrefix"] == (
+        "[if(endsWith(variables('adminAddress'), '/32'), variables('adminAddress'), "
+        "concat(variables('adminAddress'), '/32'))]"
+    )
     assert deny["access"] == "Deny" and deny["destinationPortRange"] == "*"
     assert web["priority"] < ssh["priority"] < deny["priority"] < 65000
     boot = "\n".join(template["variables"]["boot"]).replace("@HOST@", HOST)
@@ -195,9 +201,9 @@ def test_compose_keeps_oauth_on_the_private_main_listener(host, monkeypatch):
     assert ipaddress.ip_address(peer) in subnet
     assert peer == app["environment"]["UNITARES_MCP_PROXY_IP"]
     assert peer != app["networks"]["ingress"]["ipv4_address"]
-    public = {(name, p["published"]) for name, service in services.items()
+    public = {(name, p.get("host_ip"), p["published"]) for name, service in services.items()
               for p in service.get("ports", []) if p.get("host_ip") != "127.0.0.1"}
-    assert public == {("caddy", "80"), ("caddy", "443")}
+    assert public == {("caddy", "0.0.0.0", "80"), ("caddy", "0.0.0.0", "443")}
     mcp = services["governance-mcp"]["environment"]
     assert mcp["UNITARES_OAUTH_PUBLIC_PORT"] == ""
     assert mcp["UNITARES_OAUTH_REQUIRED"] == mcp["UNITARES_REST_STRICT"] == "1"

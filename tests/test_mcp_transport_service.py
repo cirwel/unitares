@@ -204,10 +204,34 @@ def test_transport_runtime_adds_a_loopback_public_listener(monkeypatch, proxy_ip
         from src.services.mcp_transport_service import FORWARDED_ALLOW_IPS
 
         assert cfg.forwarded_allow_ips == FORWARDED_ALLOW_IPS
-        extra = f",{proxy_ip}" if proxy_ip else ""
+        extra = f",{proxy_ip},::ffff:{proxy_ip}/128" if proxy_ip else ""
         assert runtime.server.config.forwarded_allow_ips == FORWARDED_ALLOW_IPS + extra
     finally:
         runtime.public_socket.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer, trusted", [
+    ("172.30.254.2", True),
+    ("::ffff:172.30.254.2", True),
+    ("::ffff:ac1e:fe02", True),
+    ("172.30.254.4", False),
+    ("::ffff:172.30.254.4", False),
+])
+async def test_main_proxy_headers_follow_only_the_configured_peer(monkeypatch, peer, trusted):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    from src.services.mcp_transport_service import _main_forwarded_allow_ips
+
+    monkeypatch.setenv("UNITARES_MCP_PROXY_IP", "172.30.254.2")
+    app = AsyncMock()
+    middleware = ProxyHeadersMiddleware(app, trusted_hosts=_main_forwarded_allow_ips())
+    scope = _scope((b"x-forwarded-for", b"192.0.2.1"), (b"x-forwarded-proto", b"https"))
+    scope.update(client=(peer, 12345), scheme="http")
+    await middleware(scope, None, None)
+    received = app.await_args.args[0]
+    assert received["client"][0] == ("192.0.2.1" if trusted else peer)
+    assert received["scheme"] == ("https" if trusted else "http")
 
 
 def test_an_unbound_public_listener_falls_back_to_gating_every_request(monkeypatch):

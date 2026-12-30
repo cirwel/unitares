@@ -57,7 +57,8 @@ def _connect(host: str, apply: bool, *, caddy: bool = False) -> int:
     endpoint = origin + "/mcp"
     if caddy:
         print(f"Fresh Caddy deployment for {endpoint}")
-        print(f"Point {host} at this host and allow inbound TCP ports 80 and 443.")
+        print(f"Point {host} directly at this host's public IPv4 address with an A record only.")
+        print("Allow inbound TCP ports 80 and 443.")
     else:
         print(f"Fresh Cloudflare Tunnel deployment for {endpoint}")
         print(f"Route {host} to http://127.0.0.1:8772 with a final http_status:404 rule.")
