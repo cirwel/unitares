@@ -310,21 +310,15 @@ async def update_agent(
     return True
 
 
-async def set_response_waiting(
-    agent_id: str, *, waiting: bool, lifecycle_event: dict[str, Any],
-) -> bool:
-    """Persist response state, both lifecycle statuses and the event together."""
+async def transition_response_state(
+    agent_id: str, *, transition: str, lifecycle_event: dict[str, Any],
+    expected_pause_token: str | None = None,
+) -> str | None:
+    """Persist one guarded transition and return its previous status, or None if refused."""
     await _ensure_db_ready()
     return await get_db().transition_response_state(
-        agent_id, transition="complete" if waiting else "resume", lifecycle_event=lifecycle_event,
-    )
-
-
-async def clear_active_loop(agent_id: str, *, lifecycle_event: dict[str, Any]) -> bool:
-    """Clear loop markers only while both durable lifecycle rows are active."""
-    await _ensure_db_ready()
-    return await get_db().transition_response_state(
-        agent_id, transition="unstick", lifecycle_event=lifecycle_event,
+        agent_id, transition=transition, lifecycle_event=lifecycle_event,
+        expected_pause_token=expected_pause_token,
     )
 
 

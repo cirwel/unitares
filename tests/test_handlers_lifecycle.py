@@ -404,7 +404,7 @@ class TestMarkResponseComplete:
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
             result = await handle_mark_response_complete({"agent_id": "agent-1"})
             assert json.loads(result[0].text)["success"] is False
-            storage.set_response_waiting.assert_not_called()
+            storage.transition_response_state.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_mark_complete_success(self, mock_mcp_server):
@@ -416,7 +416,7 @@ class TestMarkResponseComplete:
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
 
-            mock_storage.set_response_waiting = AsyncMock(return_value=True)
+            mock_storage.transition_response_state = AsyncMock(return_value="active")
 
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({"agent_id": "agent-1"})
@@ -437,7 +437,7 @@ class TestMarkResponseComplete:
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.knowledge_graph.get_knowledge_graph", new_callable=AsyncMock, side_effect=Exception("no graph")):
 
-            mock_storage.set_response_waiting = AsyncMock(return_value=True)
+            mock_storage.transition_response_state = AsyncMock(return_value="active")
 
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({"agent_id": "agent-1", "summary": "Finished refactoring"})

@@ -23,13 +23,16 @@ from ..error_helpers import (
 )
 from ..decorators import mcp_tool
 from ..support.coerce import safe_float, resolve_agent_uuid
+from ..support.pause_ttl import WAITING_INPUT_GUIDANCE
 from src.logging_utils import get_logger
 from config.governance_config import GovernanceConfig
 
 from .helpers import (
     _archive_one_agent,
+    _cached_lifecycle,
     _invalidate_agent_cache,
     _is_test_agent,
+    _recovery_target,
     _resume_with_persistence,
     require_owner_or_operator,
 )
@@ -96,14 +99,15 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
                 recovery=paused_refusal_recovery(meta, agent_uuid),
             )]
 
-    # Allow resuming paused/waiting_input agents AND "unsticking" active agents
-    # Stuck agents are typically still "active" but caught in a timeout/loop
-    is_stuck_unstick = meta.status == "active" and arguments.get("unstick", False)
-    # Another worker may have completed the response since this cache loaded.
-    # An ordinary resume can only succeed from a durable wait, even if the
-    # cache still says active. Never treat that as permission to unstick.
-    resume_wait = meta.status == "waiting_input" or (meta.status == "active" and not is_stuck_unstick)
-    if meta.status != "paused" and not (resume_wait or is_stuck_unstick):
+    if meta.status == "paused":
+        target = _recovery_target(meta)
+    elif meta.status == "active" and arguments.get("unstick", False):
+        target = ("unstick", None)
+    elif meta.status in ("active", "waiting_input"):
+        # The cache may predate completion. An ordinary owner resume
+        # still requires a durable wait and can never lift a pause.
+        target = ("resume", None)
+    else:
         return [error_response(
             f"Agent '{agent_id}' is '{meta.status}', not resumable (must be paused or waiting_input)",
             error_code="AGENT_NOT_RESUMABLE",
@@ -117,25 +121,21 @@ async def handle_resume_agent(arguments: Dict[str, Any]) -> Sequence[TextContent
         )]
 
     reason = arguments.get("reason", "Resumed from dashboard")
-    previous_status = "waiting_input" if resume_wait else meta.status
-    event_name = "resumed" if not is_stuck_unstick else "unstuck"
-    persist_error = await _resume_with_persistence(
+    event_name = "unstuck" if target[0] == "unstick" else "resumed"
+    previous_status, persist_error = await _resume_with_persistence(
         meta,
         agent_uuid=agent_uuid,
         event_name=event_name,
         reason=reason,
         error_response_id=agent_id,
         error_action="resume",
-        resume_wait=resume_wait,
+        target=target,
         cache_agent_id=agent_id,
         storage_module=agent_storage,
     )
     if persist_error:
         return persist_error
-    logger.debug(
-        "PostgreSQL: %s agent",
-        "Unstuck" if is_stuck_unstick else "Resumed",
-    )
+    logger.debug("PostgreSQL: %s agent", event_name.capitalize())
 
     response_payload = {
         "success": True,
@@ -183,9 +183,10 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
         "timestamp": now_iso,
     }
 
+    observed = _cached_lifecycle(meta)
     try:
-        if not await agent_storage.set_response_waiting(
-            agent_uuid, waiting=True, lifecycle_event=event_entry,
+        if not await agent_storage.transition_response_state(
+            agent_uuid, transition="complete", lifecycle_event=event_entry,
         ):
             return [error_response(
                 "Cannot complete a response in the current lifecycle state.",
@@ -200,11 +201,11 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
             details={"agent_id": agent_id, "cause": str(e)},
         )]
 
-    # Persist succeeded — now mutate in-memory state.
-    meta.status = "waiting_input"
-    meta.last_response_at = now_iso
-    meta.response_completed = True
-    meta.add_lifecycle_event("response_completed", event_details)
+    if _cached_lifecycle(meta) == observed:
+        meta.status = "waiting_input"
+        meta.last_response_at = now_iso
+        meta.response_completed = True
+        meta.add_lifecycle_event("response_completed", event_details)
     await _invalidate_agent_cache(agent_uuid)
 
     # MAINTENANCE PROMPT: Surface open discoveries from this session
@@ -250,9 +251,9 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
         "message": "Response completion marked",
         "agent_id": agent_id,
         "status": "waiting_input",
-        "last_response_at": meta.last_response_at,
+        "last_response_at": now_iso,
         "response_completed": True,
-        "next_action": "When work continues, call agent(action='resume') before sync_state.",
+        "next_action": WAITING_INPUT_GUIDANCE,
     }
 
     # Add maintenance prompt if there are open discoveries
@@ -358,6 +359,7 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
             recovery={"valid_statuses": list(_REVIEW_RECOVERABLE_STATUSES)},
         )]
 
+    target = _recovery_target(meta)
     # Mark recovery attempt before safety checks so loop detector grants a 120s
     # grace period even if this review attempt fails (agent not yet safe to resume).
     # Persist first — agent_loop_detection reads meta.recovery_attempt_at, and any
@@ -540,10 +542,10 @@ async def handle_self_recovery_review(arguments: Dict[str, Any]) -> Sequence[Tex
             f"Self-recovery ({recovery_basis}): {reflection[:50]}... "
             f"Conditions: {proposed_conditions}"
         )
-        persist_error = await _resume_with_persistence(
+        _, persist_error = await _resume_with_persistence(
             meta, agent_uuid=agent_uuid, event_name="resumed", reason=resume_reason,
             error_response_id=agent_id, error_action="resume",
-            reflection_logged=reflection_logged, storage_module=agent_storage,
+            target=target, reflection_logged=reflection_logged, storage_module=agent_storage,
         )
         if persist_error:
             return persist_error

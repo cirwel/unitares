@@ -128,6 +128,18 @@ async def manual_archive_liveness_signals(
     return signals
 
 
+def _recovery_target(meta) -> tuple[str, str | None]:
+    """Snapshot the pause before awaiting a safety reading or logging a reflection."""
+    if meta is not None and meta.status == "paused":
+        return "resume_paused", meta.paused_at
+    return "recover", None
+
+
+def _cached_lifecycle(meta) -> tuple:
+    """Fields a concurrent pause, completion or archival can change while we await storage."""
+    return meta.status, getattr(meta, "paused_at", None), getattr(meta, "last_response_at", None)
+
+
 async def _resume_with_persistence(
     meta,
     *,
@@ -138,47 +150,39 @@ async def _resume_with_persistence(
     error_action: str,
     cache_agent_id: Optional[str] = None,
     details_key: str = "agent_id",
-    resume_wait: bool = False,
+    target: tuple[str, str | None],
     reflection_logged: Optional[bool] = None,
     storage_module=agent_storage,
-) -> Optional[Sequence[TextContent]]:
-    """Apply the canonical persist-first resume pattern.
-
-    Returns an error response sequence on persistence failure, or None on
-    success. In-memory metadata is mutated only after PostgreSQL writes and
-    cache invalidation complete, preventing the P011 DB/memory drift class from
-    reappearing across resume handlers.
-    """
+) -> tuple[str | None, Optional[Sequence[TextContent]]]:
+    """Return the durable previous status or a refusal, updating cache only after commit."""
     event_entry = {
         "event": event_name,
         "reason": reason,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    was_waiting = resume_wait or meta.status == "waiting_input"
+    transition, pause_token = target
+    observed = _cached_lifecycle(meta)
+    error_details: dict[str, str | bool] = {details_key: error_response_id}
+    if reflection_logged is not None:
+        error_details["reflection_logged"] = reflection_logged
     try:
-        if was_waiting or meta.status == "active":
-            # A cached active status grants no authority to lift a newer hold.
-            if was_waiting:
-                applied = await storage_module.set_response_waiting(
-                    agent_uuid, waiting=False, lifecycle_event=event_entry,
-                )
-            else:
-                applied = await storage_module.clear_active_loop(agent_uuid, lifecycle_event=event_entry)
-            if not applied:
-                return [error_response(
-                    "Cannot resume this agent. Check the current lifecycle state.",
-                    error_code="AGENT_NOT_RESUMABLE", error_category="state_error",
-                )]
-        else:
-            await storage_module.update_agent(agent_uuid, status="active")
-            await storage_module.persist_runtime_state(
-                agent_uuid,
-                paused_at=None,
-                loop_detected_at=None,
-                loop_cooldown_until=None,
-                append_lifecycle_event=event_entry,
-            )
-        await _invalidate_agent_cache(cache_agent_id or agent_uuid)
+        previous = await storage_module.transition_response_state(
+            agent_uuid, transition=transition, lifecycle_event=event_entry,
+            expected_pause_token=pause_token,
+        )
+        if not previous:
+            return None, [error_response(
+                "Cannot resume this agent. Check the current lifecycle state.",
+                error_code="AGENT_NOT_RESUMABLE", error_category="state_error",
+                details=error_details,
+                recovery={
+                    "action": (
+                        f"Check agent(action='get', agent_id='{agent_uuid}'). If the reported "
+                        "state conflicts with this refusal, ask the operator to compare the "
+                        "durable agent and identity records and check for holds before retrying."
+                    ),
+                },
+            )]
     except Exception as e:
         logger.warning(
             "PostgreSQL update failed for %s: %s",
@@ -186,23 +190,23 @@ async def _resume_with_persistence(
             e,
             exc_info=True,
         )
-        return [error_response(
+        return None, [error_response(
             f"Failed to {error_action} agent '{error_response_id}': persistence error",
             error_code="PERSIST_FAILED",
             error_category="system_error",
-            details={
-                details_key: error_response_id, "cause": str(e),
-                **({"reflection_logged": reflection_logged} if reflection_logged is not None else {}),
-            },
+            details={**error_details, "cause": str(e)},
         )]
 
-    meta.status = "active"
-    if was_waiting:
-        meta.response_completed = False
-    meta.paused_at = None
-    clear_loop_detector_state(meta)
-    meta.add_lifecycle_event(event_name, reason)
-    return None
+    # A newer lifecycle event can publish locally before the commit returns.
+    if _cached_lifecycle(meta) == observed:
+        meta.status = "active"
+        if previous in ("waiting_input", "paused"):
+            meta.response_completed = False
+        meta.paused_at = None
+        clear_loop_detector_state(meta)
+        meta.add_lifecycle_event(event_name, reason)
+    await _invalidate_agent_cache(cache_agent_id or agent_uuid)
+    return previous, None
 
 
 async def _archive_one_agent(

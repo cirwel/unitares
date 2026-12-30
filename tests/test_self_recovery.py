@@ -584,7 +584,7 @@ class TestQuickResume:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.set_response_waiting", return_value=True,
+            "src.agent_storage.transition_response_state", return_value="waiting_input",
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -616,7 +616,7 @@ class TestQuickResume:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.set_response_waiting", return_value=True,
+            "src.agent_storage.transition_response_state", return_value="waiting_input",
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -731,11 +731,8 @@ class TestQuickResume:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            new_callable=AsyncMock,
-        ) as mock_update, patch(
-            "src.agent_storage.set_response_waiting", return_value=True,
-        ) as mock_wait, patch(
+            "src.agent_storage.transition_response_state", return_value=status,
+        ) as transition, patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
         ) as mock_persist:
@@ -750,37 +747,26 @@ class TestQuickResume:
             attempt_call = mock_persist.await_args_list[0]
             assert attempt_call.args[0] == "test-uuid"
             assert attempt_call.kwargs["recovery_attempt_at"]
-            if status == "waiting_input":
-                mock_update.assert_not_awaited()
-                mock_persist.assert_awaited_once()
-                mock_wait.assert_awaited_once()
-                assert mock_wait.await_args.args == ("test-uuid",)
-                assert mock_wait.await_args.kwargs["waiting"] is False
-                event = mock_wait.await_args.kwargs["lifecycle_event"]
-                assert mock_server.agent_metadata.get("test-uuid").response_completed is False
-            else:
-                mock_wait.assert_not_awaited()
-                mock_update.assert_awaited_once_with("test-uuid", status="active")
-                assert mock_persist.await_count == 2
-                call = mock_persist.await_args_list[-1]
-                assert call.args[0] == "test-uuid"
-                assert call.kwargs["paused_at"] is None
-                assert call.kwargs["loop_detected_at"] is None
-                assert call.kwargs["loop_cooldown_until"] is None
-                event = call.kwargs["append_lifecycle_event"]
+            mock_persist.assert_awaited_once()
+            transition.assert_awaited_once()
+            assert transition.await_args.args == ("test-uuid",)
+            kwargs = transition.await_args.kwargs
+            assert kwargs["transition"] == ("resume_paused" if status == "paused" else "recover")
+            assert mock_server.agent_metadata.get("test-uuid").response_completed is False
+            event = kwargs["lifecycle_event"]
             assert event["event"] == "quick_resumed"
             assert "soak passed" in event["reason"]
             assert "timestamp" in event
 
     @pytest.mark.asyncio
     async def test_quick_resume_persist_failure_returns_persist_failed(self):
-        """If update_agent raises, handler returns PERSIST_FAILED and meta is
+        """If the transition raises, handler returns PERSIST_FAILED and meta is
         NOT mutated to active — prevents in-memory/DB divergence."""
         from src.mcp_handlers.lifecycle.self_recovery import handle_quick_resume
         mock_server = self._make_mock_server(status="paused")
         meta = mock_server.agent_metadata.get("test-uuid")
 
-        update_agent_mock = AsyncMock(side_effect=RuntimeError("db down"))
+        transition_mock = AsyncMock(side_effect=RuntimeError("db down"))
 
         with patch(
             "src.mcp_handlers.lifecycle.self_recovery.require_registered_agent",
@@ -796,8 +782,8 @@ class TestQuickResume:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            update_agent_mock,
+            "src.agent_storage.transition_response_state",
+            transition_mock,
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -880,8 +866,8 @@ class TestOperatorResumeAgent:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            new_callable=AsyncMock,
+            "src.agent_storage.transition_response_state",
+            return_value="paused",
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -914,8 +900,8 @@ class TestOperatorResumeAgent:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            new_callable=AsyncMock,
+            "src.agent_storage.transition_response_state",
+            return_value="paused",
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -972,8 +958,8 @@ class TestOperatorResumeAgent:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            new_callable=AsyncMock,
+            "src.agent_storage.transition_response_state",
+            return_value="paused",
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -1066,8 +1052,8 @@ class TestOperatorResumeAgent:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            new_callable=AsyncMock,
+            "src.agent_storage.transition_response_state",
+            return_value="paused",
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -1106,8 +1092,8 @@ class TestOperatorResumeAgent:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            new_callable=AsyncMock,
+            "src.agent_storage.transition_response_state",
+            return_value="paused",
         ) as mock_update, patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
@@ -1121,15 +1107,12 @@ class TestOperatorResumeAgent:
             data = text.get("data", text)
             assert data.get("success") is True
 
-            mock_update.assert_awaited_once_with("target-uuid", status="active")
-            mock_persist.assert_awaited_once()
-            # First positional arg is the agent UUID; the rest are kwargs.
-            call = mock_persist.await_args
-            assert call.args[0] == "target-uuid"
-            assert call.kwargs["paused_at"] is None
-            assert call.kwargs["loop_detected_at"] is None
-            assert call.kwargs["loop_cooldown_until"] is None
-            event = call.kwargs["append_lifecycle_event"]
+            mock_update.assert_awaited_once()
+            mock_persist.assert_not_awaited()
+            call = mock_update.await_args
+            assert call.args == ("target-uuid",)
+            assert call.kwargs["transition"] == "resume_paused"
+            event = call.kwargs["lifecycle_event"]
             assert event["event"] == "operator_resumed"
             assert "caller-uuid" in event["reason"]
             assert "Stuck agent recovery" in event["reason"]
@@ -1137,13 +1120,13 @@ class TestOperatorResumeAgent:
 
     @pytest.mark.asyncio
     async def test_operator_resume_persist_failure_returns_persist_failed(self):
-        """If update_agent raises, handler returns PERSIST_FAILED and target_meta
+        """If the transition raises, handler returns PERSIST_FAILED and target_meta
         is NOT mutated to active — prevents in-memory/DB divergence."""
         from src.mcp_handlers.lifecycle.self_recovery import handle_operator_resume_agent
         mock_server = self._make_mock_server(target_status="paused")
         target_meta = mock_server.agent_metadata.get("target-uuid")
 
-        update_agent_mock = AsyncMock(side_effect=RuntimeError("db down"))
+        transition_mock = AsyncMock(side_effect=RuntimeError("db down"))
 
         with patch(
             "src.mcp_handlers.lifecycle.self_recovery.require_registered_agent",
@@ -1156,8 +1139,8 @@ class TestOperatorResumeAgent:
             new_callable=AsyncMock,
             create=True,
         ), patch(
-            "src.agent_storage.update_agent",
-            update_agent_mock,
+            "src.agent_storage.transition_response_state",
+            transition_mock,
         ), patch(
             "src.agent_storage.persist_runtime_state",
             new_callable=AsyncMock,
