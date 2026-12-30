@@ -9,9 +9,12 @@ capability PR outside the [sensitive paths](github-workflow-conventions.md#secon
 
 **Muse Glimmer (Local)** runs through Ollama as `muse-glimmer-1.5:30b`.
 **Muse Wonder (Hosted)** runs through a subscription via the CLI or T3.
-For Wonder, record the served ID (for example, `muse-wonder-1.0`) and
-execution host. Both are Meta models. A display label grants no review
-credit, and the two models cannot supply two independent families.
+When the provider confirms `muse-wonder-1.0`, use the matching host in
+the independent review record. For example, for a CLI review use
+`unitares-github -- review record review.txt --independent --reviewer-name muse-wonder-1.0@hosted-cli`.
+For T3, use `muse-wonder-1.0@hosted-t3`. These names declare where
+the review ran. A bare ID leaves the host unspecified. Both models
+belong to Meta. Labels grant no credit toward independent review.
 
 Use this command in a trusted checkout with the installed Ollama model.
 Omit `--record` to keep the review local.

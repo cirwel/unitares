@@ -230,12 +230,15 @@ def one_disposed_pr(data: Path, number: int = 7) -> None:
 
 
 def test_history_labels_muse_without_changing_reviewer_tags():
-    raw = "muse-wonder-1.0"
+    raw = "muse-wonder-1.0@hosted-cli"
     rec = gate.Record("a" * 64, "CLEAN", 0, False, raw)
     entries = [{"record": rec, "comment": {}, "disposition_comment": None}]
-    assert "Muse Wonder (Hosted)" in producer.build_summary({"number": 1}, entries)
+    other = "muse-wonder-1.0@hosted-t3"
+    entries.append({"record": gate.Record("b" * 64, "CLEAN", 0, False, other)})
+    summary = producer.build_summary({"number": 1}, entries)
+    assert "Muse Wonder (Hosted)" in summary and raw in summary and other in summary
     assert "Muse Wonder (Hosted)" in producer._round_lines(entries, 0)[0]
-    assert producer.reviewers_of(entries) == [raw]
+    assert producer.reviewers_of(entries) == [raw, other]
 
 
 def test_history_is_stored_resolved_under_apply(env):

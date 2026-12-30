@@ -411,7 +411,7 @@ def reviewers_of(entries: list[dict]) -> list[str]:
 
 
 def build_summary(pull: dict, entries: list[dict]) -> str:
-    names = dict.fromkeys(e["record"].muse_label() or e["record"].reviewer for e in entries)
+    names = dict.fromkeys(e["record"].display_reviewer() for e in entries)
     t = disposition_tally(entries)
     findings = sum(t.values())
     summary = (

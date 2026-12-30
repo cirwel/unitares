@@ -811,27 +811,37 @@ class Record:
                 and not self.reviewer.startswith("fix-verify:"))
 
     def muse_label(self) -> str:
-        """Display only. Never use a friendly name as evidence of review credit."""
-        if self.unverified_model or any(m != (self.model or self.reviewer) for m in self.display_stamps):
+        """Display only. Manual host names are declarations, never proof of credit."""
+        if self.unverified_model:
             return ""
-        if self.model == MUSE_MODEL and re.fullmatch(r"muse-local@[0-9a-f]{64}", self.reviewer):
-            return GLIMMER_LABEL
-        if ((self.reviewer == "muse-wonder-1.0" and self.model in ("", self.reviewer))
-                or (self.reviewer in ("hosted:cli", "hosted:t3") and self.model == "muse-wonder-1.0")):
-            return "Muse Wonder (Hosted)"
-        return ""
+        if self.reviewer in {"muse-wonder-1.0@hosted-cli", "muse-wonder-1.0@hosted-t3"}:
+            model, label = "muse-wonder-1.0", "Muse Wonder (Hosted)"
+        elif self.model == MUSE_MODEL and re.fullmatch(r"muse-local@[0-9a-f]{64}", self.reviewer):
+            model, label = MUSE_MODEL, GLIMMER_LABEL
+        else:
+            return ""
+        if (self.model and self.model != model) or any(m != model for m in self.display_stamps):
+            return ""
+        return label
+
+    def display_reviewer(self) -> str:
+        label = self.muse_label()
+        if not label:
+            return self.reviewer
+        model = f" · {self.model}" if self.model and self.model not in self.reviewer else ""
+        return f"{label}{model} · {self.reviewer}"
 
     def status(self) -> tuple[str, str]:
         if self.scope == "full-required" and (self.disposed or self.verdict == "FAILED"):
             return "pending", "UNREVIEWED: review incomplete or follow-up scope declined; run review.sh --fresh --reviewer PROVIDER"
-        label = self.muse_label()
-        suffix = f" · {label}" if label else f" ({self.reviewer})"
+        name = self.display_reviewer()
+        suffix = f" · {name}" if name != self.reviewer else f" ({name})"
         if self.verdict == "CLEAN":
             return "success", f"clean{suffix}"
         if self.verdict == "FINDINGS" and self.disposed:
             return "success", f"{self.findings} finding(s) disposed{suffix}"
         if self.verdict == "FINDINGS":
-            suffix = f" · {label}" if label else ""
+            suffix = f" · {name}" if name != self.reviewer else ""
             return "pending", f"{self.findings} finding(s) need fixes or dispositions{suffix}"
         return "pending", f"UNREVIEWED: {self.reviewer} unavailable; no completed review"
 
