@@ -96,6 +96,14 @@ def _write_metadata_snapshot_json_sync() -> None:
 _LOAD_PAGE_SIZE = 5000
 
 
+def _resets_detector(event: dict) -> bool:
+    # Dialectic and response resumes share the name "resumed", but only
+    # response transitions clear history. Safety-net releases predate the flag.
+    return event.get("detector_reset") is True or event.get("event") in (
+        "safety_net_resumed", "unstuck", "quick_resumed", "operator_resumed",
+    )
+
+
 def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
     """Build the in-memory ``AgentMetadata`` for one ``AgentRecord``.
 
@@ -139,12 +147,12 @@ def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
         loop_detected_at=agent.metadata.get("loop_detected_at"),
         loop_cooldown_until=agent.metadata.get("loop_cooldown_until"),
     )
-    # Older safety-net releases left their pre-pause detector window in
+    # A delayed increment can leave a pre-reset detector window in
     # storage. Trim it on both cold and individual reads, before Redis fill.
     if meta.recent_update_timestamps:
         release = next((
             event for event in reversed(meta.lifecycle_events)
-            if isinstance(event, dict) and event.get("event") == "safety_net_resumed"
+            if isinstance(event, dict) and _resets_detector(event)
         ), None)
         released = _time(release.get("timestamp")) if release else None
         if released:
@@ -468,6 +476,17 @@ class _Lifecycle:
     loop: tuple
     last_event: dict | None
 
+    def rebase(self, previous: _Lifecycle, installed: _Lifecycle) -> _Lifecycle:
+        """Only fields carried over from the live object can still be local changes."""
+        status = (installed.status, installed.paused_at, installed.archived_at)
+        if status == (previous.status, previous.paused_at, previous.archived_at):
+            status = (self.status, self.paused_at, self.archived_at)
+        return _Lifecycle(
+            *status,
+            self.loop if previous.loop == installed.loop else installed.loop,
+            self.last_event if previous.last_event == installed.last_event else installed.last_event,
+        )
+
     @classmethod
     def capture(cls, meta: AgentMetadata) -> _Lifecycle:
         events = getattr(meta, "lifecycle_events", None)
@@ -505,7 +524,7 @@ class CommittedUpdate:
             value and value > stamp for value in (
                 _time(recent[-1]) if recent else None,
                 max((_time(event.get("timestamp")) or stamp for event in events
-                     if event.get("event") == "safety_net_resumed"), default=None),
+                     if _resets_detector(event)), default=None),
             )
         ):
             return
@@ -522,12 +541,29 @@ class CommittedUpdate:
         self.apply(current)
 
 
+@dataclass(frozen=True)
+class _StatusMirror:
+    status: str
+    at: datetime
+    reactivated: bool = False
+
+    def supersedes(self, loaded: AgentMetadata) -> bool:
+        row_time = _time(getattr(loaded, "_registry_updated_at", None))
+        if row_time is not None and self.at <= row_time:
+            return False
+        if self.reactivated:
+            return loaded.status in ("archived", "active")
+        return self.status in ("archived", "deleted") or (
+            self.status == "active" and loaded.status == "archived" and loaded.paused_at is None
+        )
+
+
 @dataclass
 class _Refresh:
     before: dict[str, _Lifecycle]
     updates: dict[str, CommittedUpdate] = field(default_factory=dict)
     transitions: dict[str, list[_Change]] = field(default_factory=dict)
-    mirrored: dict[str, tuple[str, datetime]] = field(default_factory=dict)
+    mirrored: dict[str, _StatusMirror] = field(default_factory=dict)
     # A committed release can precede even the first usable cache entry.
     # Index by the consumed generation so a different hold cannot be lifted.
     reconciled: dict[tuple[str, str], tuple[dict, list] | None] = field(default_factory=dict)
@@ -561,8 +597,22 @@ def keep_recovery_attempt(target: AgentMetadata, attempt: str | None) -> None:
 
 def _predates_response(meta: AgentMetadata, changes: list[_Change]) -> bool:
     """Never supersede a recorded commit or a hold the transition did not consume."""
-    if changes[-1][0] in meta.lifecycle_events:
+    event, (kind, token) = changes[-1]
+    if event in meta.lifecycle_events:
         return False
+    if kind == "pause":
+        # Only a committed, strictly newer generation may displace a
+        # different hold. Never replay a pause already followed by release.
+        if meta.status not in ("active", "waiting_input", "paused"):
+            return False
+        stamp = _time(token)
+        if meta.status == "paused" or meta.paused_at is not None:
+            held = _time(meta.paused_at)
+            return bool(stamp and held and stamp > held)
+        if meta.lifecycle_events:
+            latest = _time(meta.lifecycle_events[-1].get("timestamp"))
+            return bool(stamp and latest and stamp > latest)
+        return True
     if meta.status == "paused" or (meta.status == "active" and meta.paused_at is not None):
         return any(
             kind in ("resume_paused", "release_pause") and token == meta.paused_at
@@ -575,6 +625,16 @@ def _note_transition(agent_id: str, meta: AgentMetadata, change: _Change) -> Non
     observe_metadata_fill(agent_id, meta)
     for refresh in list(_refresh_changes.values()):
         refresh.transitions.setdefault(agent_id, []).append(change)
+
+
+def accept_committed_pause(agent_id: str, meta: AgentMetadata, event: dict) -> bool:
+    """Order a new circuit-breaker generation against completed and pending reads."""
+    token = event["timestamp"]
+    change = (event, ("pause", token))
+    if meta.paused_at not in (None, token) and not _predates_response(meta, [change]):
+        return False
+    _note_transition(agent_id, meta, change)
+    return True
 
 
 def _clear_pause(meta: AgentMetadata) -> None:
@@ -665,18 +725,9 @@ def _after(events: list[dict], marker: dict | None) -> list[dict]:
     return events
 
 
-def _mirror_is_newer(loaded: AgentMetadata, mirror: tuple[str, datetime]) -> bool:
-    row_time = _time(getattr(loaded, "_registry_updated_at", None))
-    if row_time is not None and mirror[1] <= row_time:
-        return False
-    return mirror[0] in ("archived", "deleted") or (
-        mirror[0] == "active" and loaded.status == "archived" and loaded.paused_at is None
-    )
-
-
 def _merge_lifecycle(
     loaded: AgentMetadata, live: AgentMetadata, before: _Lifecycle, changes: list[_Change],
-    *, mirrored: tuple[str, datetime] | None = None,
+    *, mirrored: _StatusMirror | None = None,
 ) -> None:
     keep_recovery_attempt(loaded, getattr(live, "recovery_attempt_at", None))
     now = _Lifecycle.capture(live)
@@ -695,9 +746,9 @@ def _merge_lifecycle(
     # Archive and delete writes have no response event. Only use a
     # confirmed mirror, never an optimistic status edit, to lift an archive.
     mirrored_after_read = (
-        mirrored is not None and _mirror_is_newer(loaded, mirrored)
-        and (mirrored[0] == now.status or (
-            mirrored[0] == "active" and now.status in ("waiting_input", "paused")
+        mirrored is not None and mirrored.supersedes(loaded)
+        and (mirrored.status == now.status or (
+            mirrored.status == "active" and now.status in ("waiting_input", "paused")
         ))
     )
     if not mirrored_after_read:
@@ -739,7 +790,7 @@ def _merge_lifecycle(
         loaded.status = live.status
         loaded.paused_at = live.paused_at
         loaded.archived_at = live.archived_at
-        if any(kind != "release_pause" for _, (kind, _) in pending):
+        if any(kind not in ("release_pause", "pause") for _, (kind, _) in pending):
             loaded.response_completed = live.response_completed
         if any(kind == "release_pause" for _, (kind, _) in pending):
             loaded.loop_detected_at, loaded.loop_cooldown_until = now.loop[:2]
@@ -747,7 +798,7 @@ def _merge_lifecycle(
                 loaded.dialectic_conditions = live.dialectic_conditions
 
     reset = any(
-        kind not in ("complete", "release_pause") or event["event"] == "safety_net_resumed"
+        kind not in ("complete", "release_pause", "pause") or _resets_detector(event)
         for event, (kind, _) in pending
     )
     if reset or now.loop != before.loop:
@@ -810,22 +861,33 @@ async def load_metadata_async(force: bool = False) -> None:
         for agent_id, mirror in refresh.mirrored.items():
             # A committed write can precede even the first cache entry.
             loaded = result.get(agent_id)
-            if agent_id not in agent_metadata and loaded and _mirror_is_newer(loaded, mirror):
-                loaded.status = mirror[0]
+            if loaded is None or not mirror.supersedes(loaded):
+                continue
+            if mirror.reactivated:
+                # The archive transaction verified or removed any stale token.
+                loaded.paused_at = None
+            if agent_id not in agent_metadata:
+                loaded.status = mirror.status
                 if loaded.status == "active":
                     loaded.archived_at = None
         # Apply an exact-token repair before merging changes that followed it.
         for (agent_id, consumed), release in refresh.reconciled.items():
             loaded = result.get(agent_id)
-            if loaded and loaded.status in ("active", "paused") and loaded.paused_at == consumed:
+            if not loaded or loaded.status not in ("active", "paused"):
+                continue
+            if loaded.paused_at == consumed:
                 _clear_pause(loaded)
-                if release is not None:
-                    event, conditions = release
+            elif loaded.status != "active" or loaded.paused_at is not None:
+                continue
+            if release is not None:
+                # The read and the cache can both predate the pause. The
+                # condition tail commits even if there is no token to clear.
+                event, conditions = release
+                if event not in loaded.lifecycle_events:
                     loaded.dialectic_conditions = conditions
-                    if event not in loaded.lifecycle_events:
-                        # Hydration must not broadcast a second lifecycle event.
-                        loaded.lifecycle_events.append(event)
-                        loaded.lifecycle_events = loaded.lifecycle_events[-AgentMetadata.MAX_LIFECYCLE_EVENTS:]
+                    # Hydration must not broadcast a second lifecycle event.
+                    loaded.lifecycle_events.append(event)
+                    loaded.lifecycle_events = loaded.lifecycle_events[-AgentMetadata.MAX_LIFECYCLE_EVENTS:]
         for agent_id, before in list(refresh.before.items()):
             live, loaded = agent_metadata.get(agent_id), result.get(agent_id)
             if live is not None and loaded is not None:
@@ -856,8 +918,12 @@ async def load_metadata_async(force: bool = False) -> None:
             # A registry fill is not a local transition for a later read.
             for key, meta in result.items():
                 previous = agent_metadata.get(key)
-                if previous is None or other.before.get(key) == _Lifecycle.capture(previous):
-                    other.before[key] = _Lifecycle.capture(meta)
+                baseline = other.before.get(key)
+                installed = _Lifecycle.capture(meta)
+                other.before[key] = (
+                    baseline.rebase(_Lifecycle.capture(previous), installed)
+                    if previous is not None and baseline is not None else installed
+                )
         # CRITICAL: Use .clear()/.update() to preserve the dict reference
         # across all modules that imported agent_metadata. No await separates
         # the three calls, so no reader sees a partial cache.
@@ -1091,7 +1157,7 @@ def register_minted_agent_in_dict(
     return True
 
 
-def mirror_status_to_dict(agent_uuid: str, status: str) -> bool:
+def mirror_status_to_dict(agent_uuid: str, status: str, *, reactivated: bool = False) -> bool:
     """Mirror a `core.identities.status` write into the in-memory dict.
 
     S21-b §3: `db.update_identity_status` writes only PG. Without this
@@ -1107,10 +1173,14 @@ def mirror_status_to_dict(agent_uuid: str, status: str) -> bool:
     # edit. The committed write, not that baseline, proves reactivation.
     if status in ("archived", "deleted", "active"):
         for refresh in list(_refresh_changes.values()):
-            refresh.mirrored[agent_uuid] = (status, now)
+            refresh.mirrored[agent_uuid] = _StatusMirror(status, now, reactivated)
     meta = agent_metadata.get(agent_uuid)
     if meta is None:
         return False
+    if reactivated:
+        if meta.status not in ("archived", "active"):
+            return False
+        meta.paused_at = None
     meta.status = status
     if status == "active":
         meta.archived_at = None

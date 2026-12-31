@@ -3079,7 +3079,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                             raise RuntimeError("Could not reactivate the archived agent")
                         from src.agent_metadata_persistence import mirror_status_to_dict
 
-                        mirror_status_to_dict(agent_uuid, "active")
+                        mirror_status_to_dict(agent_uuid, "active", reactivated=True)
                         try:
                             from src.cache import get_metadata_cache
                             await asyncio.wait_for(get_metadata_cache().invalidate(agent_uuid), timeout=1.0)
@@ -3095,7 +3095,8 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                         _was_archived = True
                     except ArchivedPausePending:
                         return error_response(
-                            "The archived identity still has a durable pause. Ask the operator to reconcile it before resuming.",
+                            "Cannot verify that the archived pause ended. Ask the operator to follow "
+                            "docs/operations/archived-pause-recovery.md before retrying.",
                             recovery={"reason": "archived_pause_pending"},
                         )
                     except Exception as e:

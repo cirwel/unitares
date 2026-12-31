@@ -15,6 +15,28 @@ class ArchivedPausePending(RuntimeError):
     """An archived identity still carries an unresolved durable pause."""
 
 
+def _archived_pause_resolved(token: str, events: Any) -> bool:
+    """Require the latest recorded pause to match, followed by its release."""
+    if not token.strip():
+        return False
+    if isinstance(events, str):
+        events = json.loads(events)
+    if not isinstance(events, list):
+        return False
+    released = False
+    for event in reversed(events):
+        if not isinstance(event, dict):
+            return False
+        kind = event.get("event")
+        if kind == "paused":
+            return released and event.get("timestamp") == token
+        if kind in ("resumed", "operator_resumed", "quick_resumed", "safety_net_resumed", "pause_auto_expired"):
+            if event.get("pause_token", token) != token:
+                return False
+            released = True
+    return False
+
+
 class CheckpointIdentityRefused(ValueError):
     """A new checkpoint cannot be accepted under this durable lifecycle state."""
 
@@ -257,31 +279,35 @@ class IdentityMixin:
             return [self._row_to_identity(r) for r in rows]
 
     async def reactivate_archived_agent(self, agent_id: str) -> bool:
-        """Reactivate both status copies only while the proved archive still holds."""
+        """Lock the proved identity archive, including a partial agent-row write."""
         async with self.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
                     """
-                    SELECT a.id, i.metadata->>'paused_at' AS pause_token FROM core.agents a
+                    SELECT a.id, i.metadata->>'paused_at' AS pause_token,
+                           i.metadata->'lifecycle_events' AS events
+                      FROM core.agents a
                     JOIN core.identities i ON i.agent_id = a.id
-                    WHERE a.id = $1 AND a.status = 'archived' AND i.status = 'archived'
+                    WHERE a.id = $1 AND a.status IN ('archived', 'active') AND i.status = 'archived'
                     FOR UPDATE OF a, i
                     """,
                     agent_id,
                 )
                 if row is None:
                     return False
-                if row.get("pause_token") is not None:
+                token = row.get("pause_token")
+                if token is not None and not _archived_pause_resolved(token, row.get("events")):
                     raise ArchivedPausePending(agent_id)
                 agent = await conn.execute(
                     """UPDATE core.agents SET status = 'active', archived_at = NULL, updated_at = now()
-                       WHERE id = $1 AND status = 'archived'""",
+                       WHERE id = $1 AND status IN ('archived', 'active')""",
                     agent_id,
                 )
                 if agent != "UPDATE 1":
                     raise RuntimeError("Archived agent reactivation failed")
                 identity = await conn.execute(
-                    """UPDATE core.identities SET status = 'active', disabled_at = NULL, updated_at = now()
+                    """UPDATE core.identities SET status = 'active', disabled_at = NULL,
+                              metadata = metadata - 'paused_at', updated_at = now()
                        WHERE agent_id = $1 AND status = 'archived'""",
                     agent_id,
                 )

@@ -944,7 +944,10 @@ class TestCircuitBreakerPersistsRuntimeState:
     """The pause actuator publishes status, token and event atomically."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("timing", ["before_commit", "after_commit", "later_reset", "later_update", "later_completion"])
+    @pytest.mark.parametrize("timing", [
+        "before_commit", "after_commit", "later_reset", "later_update", "later_completion",
+        "older_pause", "newer_pause", "early_older_pause",
+    ])
     async def test_refresh_during_update_increment(self, monkeypatch, timing):
         from src import agent_loop_detection as ald, agent_metadata_persistence as persistence
         from src.agent_metadata_model import AgentMetadata
@@ -954,6 +957,10 @@ class TestCircuitBreakerPersistsRuntimeState:
         live = AgentMetadata(AGENT_ID, "active", old, old, total_updates=1)
         live.add_recent_update(old, "guide")
         page = AgentMetadata(AGENT_ID, "active", old, old, total_updates=1)
+        pause = timing in ("older_pause", "newer_pause", "early_older_pause")
+        if pause:
+            page.status, page.paused_at = "paused", later if timing == "newer_pause" else old
+            page.lifecycle_events.append({"event": "paused", "timestamp": page.paused_at})
         if timing == "later_reset":
             page.lifecycle_events.append({"event": "safety_net_resumed", "timestamp": later})
         if timing == "later_completion":
@@ -975,13 +982,18 @@ class TestCircuitBreakerPersistsRuntimeState:
             nonlocal refresh
             refresh = asyncio.create_task(persistence.load_metadata_async(force=True))
             await ready.wait()
-            if timing == "before_commit":
+            if timing in ("before_commit", "early_older_pause"):
                 publish.set()
                 await refresh
             return 2
 
         db = MagicMock(increment_update_count=AsyncMock(side_effect=increment))
-        assessment = MagicMock(result={"decision": {"action": "proceed"}}, monitor=make_monitor())
+        action = "pause" if pause else "proceed"
+        pause_write = AsyncMock(return_value={"applied": True})
+        monkeypatch.setattr("src.agent_storage.pause_agent_with_token", pause_write)
+        monkeypatch.setattr(persistence._model, "_emit_lifecycle_event", MagicMock())
+        monkeypatch.setenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "0")
+        assessment = MagicMock(result={"decision": {"action": action}}, monitor=make_monitor())
         monkeypatch.setattr("src.eisv.adapter.assess_eisv", AsyncMock(return_value=assessment))
         monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
         monkeypatch.setattr(ald, "save_monitor_state_async", AsyncMock())
@@ -991,7 +1003,7 @@ class TestCircuitBreakerPersistsRuntimeState:
         monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
         monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", hydrate)
         try:
-            await ald.execute_admitted_update_async(ald._UpdateAdmission(AGENT_ID, "observe"), {})
+            await ald.execute_admitted_update_async(ald._UpdateAdmission(AGENT_ID, "enforce" if pause else "observe"), {})
         finally:
             publish.set()
             if refresh:
@@ -999,7 +1011,12 @@ class TestCircuitBreakerPersistsRuntimeState:
         await asyncio.sleep(0)
         assert cache[AGENT_ID] is page
         assert hydrate.await_args.args[0][AGENT_ID] is page
-        if timing == "later_reset":
+        if pause:
+            event = pause_write.await_args.kwargs["lifecycle_event"]
+            expected = later if timing == "newer_pause" else event["timestamp"]
+            assert (page.status, page.paused_at) == ("paused", expected)
+            assert page.lifecycle_events.count(event) == int(timing != "newer_pause")
+        elif timing == "later_reset":
             assert page.recent_update_timestamps == page.recent_decisions == []
         elif timing == "later_update":
             assert (page.last_update, page.total_updates) == (later, 3)

@@ -423,7 +423,7 @@ class TestUpdateAgent:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("results", [(), ("UPDATE 0",), ("UPDATE 1", "UPDATE 0"), ("UPDATE 1", "UPDATE 1")])
-    async def test_reactivation_requires_both_archived_rows(self, results):
+    async def test_reactivation_requires_both_writes(self, results):
         db, conn, transaction = _mock_transactional_db(
             row={"id": "agent-1"} if results else None, execute_results=results,
         )
@@ -436,7 +436,7 @@ class TestUpdateAgent:
             assert transaction.exit_exc_type is None
         query = conn.fetchrow.await_args.args[0]
         assert "FOR UPDATE OF a, i" in query
-        assert "a.status = 'archived'" in query and "i.status = 'archived'" in query
+        assert "i.status = 'archived'" in query
         assert "paused_at" in query
         assert conn.execute.await_count == len(results)
         if len(results) == 2:
@@ -444,10 +444,45 @@ class TestUpdateAgent:
             assert "disabled_at = NULL" in conn.execute.await_args_list[1].args[0]
 
     @pytest.mark.asyncio
-    async def test_reactivation_reports_archived_pause_without_writing(self):
+    async def test_reactivation_accepts_archived_identity_with_active_agent(self):
+        db, conn, _ = _mock_transactional_db(
+            row={"id": "agent-1", "status": "active"}, execute_results=("UPDATE 1", "UPDATE 1"),
+        )
+        assert await db.reactivate_archived_agent("agent-1")
+        # The SELECT and the guarded write must both allow a partial archive.
+        assert "a.status IN ('archived', 'active')" in conn.fetchrow.await_args.args[0]
+        assert "status IN ('archived', 'active')" in conn.execute.await_args_list[0].args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("release", ["resumed", "pause_auto_expired", "safety_net_resumed"])
+    async def test_reactivation_repairs_resolved_pause(self, release):
+        token = "2026-01-01T00:00:00Z"
+        events = [
+            {"event": "paused", "timestamp": token},
+            {"event": release, "timestamp": "2026-01-01T00:01:00Z"},
+        ]
+        db, conn, _ = _mock_transactional_db(
+            row={"id": "agent-1", "pause_token": token, "events": json.dumps(events)},
+            execute_results=("UPDATE 1", "UPDATE 1"),
+        )
+        assert await db.reactivate_archived_agent("agent-1")
+        assert "lifecycle_events" in conn.fetchrow.await_args.args[0]
+        assert "metadata - 'paused_at'" in conn.execute.await_args_list[1].args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("events", [
+        [],
+        [{"event": "resumed"}],
+        [{"event": "paused", "timestamp": "old"}, {"event": "resumed"}],
+        [{"event": "paused", "timestamp": "held"}, {"event": "stuck_detected"}],
+        [{"event": "paused", "timestamp": "held"}, {"event": "resumed"},
+         {"event": "paused", "timestamp": "newer"}],
+        [{"event": "paused", "timestamp": "held"}, {"event": "pause_auto_expired", "pause_token": "old"}],
+    ])
+    async def test_reactivation_reports_archived_pause_without_writing(self, events):
         from src.db.mixins.identity import ArchivedPausePending
 
-        db, conn, _ = _mock_transactional_db(row={"id": "agent-1", "pause_token": "held"})
+        db, conn, _ = _mock_transactional_db(row={"id": "agent-1", "pause_token": "held", "events": events})
         with pytest.raises(ArchivedPausePending):
             await db.reactivate_archived_agent("agent-1")
         conn.execute.assert_not_awaited()

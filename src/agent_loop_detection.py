@@ -23,7 +23,9 @@ from src.agent_metadata_model import agent_metadata
 from src import eisv_instrument
 from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_state_async
 from src.agent_identity_auth import verify_agent_ownership
-from src.agent_metadata_persistence import CommittedUpdate, load_metadata_async, publish_pause_release
+from src.agent_metadata_persistence import (
+    CommittedUpdate, accept_committed_pause, load_metadata_async, publish_pause_release,
+)
 from src.perf_monitor import record_ms as _perf_record_ms
 from src.loop_rules import LoopWindow, evaluate_loop_rules, to_utc
 from src.mcp_handlers.lifecycle.recovery_policy import read_risk_authority, render_risk
@@ -745,10 +747,11 @@ async def execute_admitted_update_async(
                 publish = publish and latest is current
                 current = latest
             meta = current
-            publish = (
-                publish and meta.status in ("active", "waiting_input", "paused")
-                and meta.paused_at in (None, cache_pause_token)
-            )
+            publish = publish and meta.status in ("active", "waiting_input", "paused")
+            if publish and durable_pause_applied and not reused_pause_generation:
+                publish = accept_committed_pause(agent_id, meta, pause_event)
+            else:
+                publish = publish and meta.paused_at in (None, cache_pause_token)
             if publish:
                 meta_state = getattr(meta, "__dict__", {})
                 ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")

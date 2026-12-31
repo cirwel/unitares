@@ -4038,7 +4038,7 @@ class TestHandleOnboardV2:
         from src.mcp_handlers.identity.handlers import handle_onboard_v2
 
         test_uuid = str(uuid.uuid4())
-        archived = SimpleNamespace(status="archived", archived_at="earlier")
+        archived = SimpleNamespace(status="archived", archived_at="earlier", paused_at="resolved")
         patch_onboard_deps.agent_metadata[test_uuid] = archived
         patch_onboard_deps.load_metadata_async = AsyncMock()
         monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
@@ -4070,7 +4070,9 @@ class TestHandleOnboardV2:
         assert data.get("auto_resumed") is True
         assert data.get("previous_status") == "archived"
         assert "reactivated" in data.get("welcome", "").lower()
-        assert refresh.mirrored[test_uuid][0] == "active"
+        assert archived.paused_at is None
+        assert refresh.mirrored[test_uuid].status == "active"
+        assert refresh.mirrored[test_uuid].reactivated
         assert (archived.status, archived.archived_at) == ("active", None)
 
     @pytest.mark.asyncio

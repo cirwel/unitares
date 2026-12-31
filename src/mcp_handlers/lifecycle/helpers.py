@@ -170,6 +170,7 @@ async def _resume_with_persistence(
     """Return the durable previous status or a refusal, updating cache only after commit."""
     event_entry = {
         "event": event_name,
+        "detector_reset": True,
         "reason": reason,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -220,7 +221,7 @@ async def _resume_with_persistence(
                 meta.response_completed = False
             meta.paused_at = None
             clear_loop_detector_state(meta)
-            meta.add_lifecycle_event(event_name, reason, timestamp=event_entry["timestamp"])
+            meta.add_lifecycle_event(event_name, reason, timestamp=event_entry["timestamp"], detector_reset=True)
     await _invalidate_agent_cache(cache_agent_id or agent_uuid)
     return previous, None
 
