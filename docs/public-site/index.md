@@ -77,12 +77,12 @@ What each UNITARES term means, defined by the question it answers.
 
 ### Releases
 
-- [server v5.2.0](https://github.com/cirwel/unitares/releases/tag/v5.2.0)
+- [server v6.0.0](https://github.com/cirwel/unitares/releases/tag/v6.0.0)
 - [Server on PyPI](https://pypi.org/project/unitares/): `uvx unitares`
-- [Python SDK 0.7.2](https://pypi.org/project/unitares-sdk/0.7.2/):
-  `pip install unitares-sdk==0.7.2`
+- [Python SDK 0.7.3](https://pypi.org/project/unitares-sdk/0.7.3/):
+  `pip install unitares-sdk==0.7.3`
 - [Container](https://github.com/cirwel/unitares/pkgs/container/unitares):
-  `ghcr.io/cirwel/unitares:v5.2.0`
+  `ghcr.io/cirwel/unitares:v6.0.0`
 - [Compatibility matrix](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md)
 
 </div>
