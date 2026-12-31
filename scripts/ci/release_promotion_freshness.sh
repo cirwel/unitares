@@ -106,9 +106,9 @@ fi
 
 if [ "$mode" = "promote" ]; then
   : "${PRIOR_LATEST:?PRIOR_LATEST is required for promotion}"
-  [[ "$PRIOR_LATEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "Invalid pre-approval latest digest: $PRIOR_LATEST"
+  [[ "$PRIOR_LATEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "Invalid pre-promotion latest digest: $PRIOR_LATEST"
   if [ "$current_latest" != "$PRIOR_LATEST" ] && [ "$current_latest" != "$DIGEST" ]; then
-    die "latest changed during approval from $PRIOR_LATEST to $current_latest; refusing to overwrite it."
+    die "latest changed since verification from $PRIOR_LATEST to $current_latest; refusing to overwrite it."
   fi
 elif [ "$current_latest" != "$DIGEST" ]; then
   die "latest now serves $current_latest, not verified digest $DIGEST; refusing a stale pin."

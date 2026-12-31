@@ -1,1 +1,0 @@
-- **Remote MCP** now answers directly at `/mcp` and preserves the configured OAuth resource through token refresh and restart. Connectors using older refresh tokens must sign in again once.

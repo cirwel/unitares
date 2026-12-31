@@ -8,10 +8,10 @@ artifact in another.
 
 | Artifact | Current version | Role and compatibility |
 |---|---:|---|
-| UNITARES server | `v5.2.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
-| Published server/container | `v5.2.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 51235607839](https://github.com/cirwel/unitares/actions/runs/51235607839). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v5.2.0). |
-| `unitares-governance` plugin | `v0.4.76` | Carries the skills bundle for server `v5.1.1`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.76`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.76) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
-| `unitares-sdk` | `0.7.2` | Published Python client for resident and custom integrations. `sdk-v0.7.1` is the newest SDK tag in server `v5.2.0`. Install the newer SDK from PyPI with `pip install unitares-sdk==0.7.2`. See the [changelog](CHANGELOG.md). |
+| UNITARES server | `v6.0.0` | Source version string. Master may carry further unreleased changes, collected as fragments in `docs/changelog.d/` until the next release. Source delivery alone does not establish artifact availability. |
+| Published server/container | `v6.0.0` | Verified release. The tag, its published release page, the server and lease-plane images for linux/amd64 and linux/arm64, their SPDX SBOMs, and provenance bound to the tag's source commit were verified before GHCR `latest` moved to this release in [Promote Release run 52933835417](https://github.com/cirwel/unitares/actions/runs/52933835417). What changed and how to upgrade: [release notes](https://github.com/cirwel/unitares/releases/tag/v6.0.0). |
+| `unitares-governance` plugin | `v0.4.114` | Carries the skills bundle for server `v6.0.0`, whose changelog entry names it as the bundle carrier (`plugin-bundle-recut: v0.4.114`). The plugin's [release notes](https://github.com/cirwel/unitares-governance-plugin/releases/tag/v0.4.114) record the mirrored commit and the file-by-file comparison. This is bundle parity, not a new end-to-end host test. The previously recorded host baseline is Claude Code 2.1.220+ and Codex CLI 0.146.0+. |
+| `unitares-sdk` | `0.7.3` | Published Python client for resident and custom integrations. `sdk-v0.7.3` is the newest SDK tag in server `v6.0.0`, and PyPI serves it. Install it with `pip install unitares-sdk==0.7.3`; use a server Git tag only when deliberately testing an unreleased SDK build. What changed: [changelog](CHANGELOG.md). |
 | `unitares-host-adapter` | `0.3` alpha | Separately released host bindings; capabilities vary by host and remain pre-stable. |
 | Paper / reproducibility kit | paper `v6.9.3`, kit `v6.8.1-repro` | Research and evaluation artifacts, not runtime dependencies or server compatibility numbers. |
 
@@ -47,12 +47,33 @@ commands, so uninstalling the old distribution second removes those commands.
 - **Bug reports & release verification:** Include all component versions in integration problem reports, not only the server version. See [`operations/RELEASE_PROCESS.md`](operations/RELEASE_PROCESS.md) for the checks keeping this table aligned with published artifacts.
 
 **Release compatibility notes** — full change logs live in
-[CHANGELOG.md](CHANGELOG.md) (`5.x`),
+[CHANGELOG.md](CHANGELOG.md) (`6.x`),
 [the `v5.2.0` tag changelog](https://github.com/cirwel/unitares/blob/v5.2.0/docs/CHANGELOG.md)
-(`3.0.0`–`4.1.0`), and
+(`3.0.0`–`5.2.0`), and
 [`releases/archive/CHANGELOG-pre-3.0.md`](releases/archive/CHANGELOG-pre-3.0.md)
 (`2.22.1` and earlier).
 
+- v6.0.0 moves interface contract `3.3.0` → `3.13.0` in additive minors
+  (3.7.0 is the diagnostic-read security exception below), adds DB migrations
+  087–090 and 092 (apply them before starting the upgraded server), and keeps
+  Python support (`3.14+` / SDK `3.12+`). On upgrade:
+  - Apache AGE is retired; the server needs only `pgcrypto` and `pg_trgm`.
+    On an existing AGE install, `unitares update` backs up and migrates, then
+    stops before the image switch until the operator drops the `age`
+    extension and its preload as `db/postgres/README.md` shows.
+    `UNITARES_KNOWLEDGE_BACKEND=age` is accepted as an alias for `postgres`
+    for this release only (#3759).
+  - Governed `file_write` accepts only directories listed in
+    `UNITARES_GOVERNED_EFFECT_FILE_WRITE_ROOTS`, empty by default (#3642).
+  - OAuth state and provider cooldowns move from Redis to PostgreSQL
+    (migration 090), and remote connectors holding older refresh tokens sign
+    in again once (#3755, #3792).
+  - Install snippets name the MCP server entry `unitares`; the governance
+    plugin keeps `unitares-governance`, and governance plugin `v0.4.114`
+    ships this release's skills bundle.
+  - Python SDK `0.7.3`, tagged with this release, checks the pull requests a
+    Workspace brief lists; a brief that lists them is unreadable by `0.7.2`
+    (#3841).
 - Python SDK `0.7.2` ([source](https://github.com/cirwel/unitares/tree/sdk-v0.7.2/agents/sdk))
   adds the [Workspace API](https://github.com/cirwel/unitares/blob/sdk-v0.7.2/agents/sdk/WORKSPACE.md)
   for saving a local project brief and checking linked files on resume. Compared

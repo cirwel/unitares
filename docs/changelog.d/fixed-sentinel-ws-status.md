@@ -1,1 +1,0 @@
-- **sentinel:** the resident now reads its `/ws/eisv` consumer's own state when it writes its check-in. Nothing passed that state before, so every check-in said `WS: DISCONNECTED` and carried the reduced confidence (0.70) and raised complexity that go with it, whatever the socket was doing.

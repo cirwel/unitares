@@ -1,1 +1,0 @@
-- **Remote MCP** gained `unitares connect --remote HOST` for a fresh Cloudflare Tunnel Compose installation and `unitares doctor --remote URL` for OAuth discovery and optional authenticated initialization.

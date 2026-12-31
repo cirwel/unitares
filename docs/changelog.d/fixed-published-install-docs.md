@@ -1,1 +1,0 @@
-- The install guide now compares the promoted release with current source. Release checks verify local settings, commands, advisory file claims and search defaults, and promotion refreshes the table.
