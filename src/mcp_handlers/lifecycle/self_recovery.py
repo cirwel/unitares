@@ -42,6 +42,7 @@ from ..utils import (
 from ..decorators import mcp_tool
 from ..support.coerce import safe_float, resolve_agent_uuid
 from .helpers import (
+    _recovery_target,
     _resume_with_persistence,
     clear_loop_detector_state,  # noqa: F401 — re-exported for legacy imports from this module
 )
@@ -589,6 +590,7 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
     # Mark recovery attempt so loop detector grants a 120s grace period.
     # Set before safety checks so even failed attempts suppress Pattern 2/5/6.
     meta_early = mcp_server.agent_metadata.get(agent_uuid)
+    target = _recovery_target(meta_early)
     if meta_early:
         recovery_attempt_at = datetime.now(timezone.utc).isoformat()
         try:
@@ -638,7 +640,20 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
             recovery={"valid_statuses": valid_statuses}
         )]
     
-    # Log to knowledge graph
+    event_details = f"Quick resume: {reason}"
+    previous_status, persist_error = await _resume_with_persistence(
+        meta,
+        agent_uuid=agent_uuid,
+        event_name="quick_resumed",
+        reason=event_details,
+        error_response_id=agent_id,
+        error_action="quick_resume",
+        target=target, storage_module=agent_storage,
+    )
+    if persist_error:
+        return persist_error
+
+    # Only a committed resume belongs in the success audit.
     try:
         from ..knowledge.handlers import store_discovery_internal
         await store_discovery_internal(
@@ -657,20 +672,6 @@ async def handle_quick_resume(arguments: Dict[str, Any]) -> Sequence[TextContent
         )
     except Exception as e:
         logger.warning(f"Failed to log quick_resume: {e}")
-    
-    previous_status = meta.status
-    event_details = f"Quick resume: {reason}"
-    persist_error = await _resume_with_persistence(
-        meta,
-        agent_uuid=agent_uuid,
-        event_name="quick_resumed",
-        reason=event_details,
-        error_response_id=agent_id,
-        error_action="quick_resume",
-        storage_module=agent_storage,
-    )
-    if persist_error:
-        return persist_error
 
     if no_assessor:
         return success_response({
@@ -859,6 +860,7 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
         return [error_response(f"Target agent '{target_agent_id}' not found")]
     
     no_assessor = not assessor_enabled()
+    target = _recovery_target(target_meta)
     if no_assessor and target_meta.status not in _OPERATOR_RESUMABLE_STATUSES:
         # With no assessor no reading limits the resume, so status does. An
         # archived agent comes back only through its own proof-carrying
@@ -888,7 +890,21 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
             return refusal
         target_reading = {"target_metrics": target_metrics}
 
-    # Log to knowledge graph
+    event_details = f"Resumed by operator {caller_uuid}: {reason}"
+    previous_status, persist_error = await _resume_with_persistence(
+        target_meta,
+        agent_uuid=target_agent_id,
+        event_name="operator_resumed",
+        reason=event_details,
+        error_response_id=target_agent_id,
+        error_action="operator_resume",
+        details_key="target_agent_id",
+        target=target, storage_module=agent_storage,
+    )
+    if persist_error:
+        return persist_error
+
+    # Only a committed resume belongs in the success audit.
     try:
         from ..knowledge.handlers import store_discovery_internal
         await store_discovery_internal(
@@ -908,24 +924,11 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
             source="operator_resume",
             extra_provenance={"target_agent_id": target_agent_id},
         )
+        audit_note = "This intervention has been logged to the knowledge graph"
     except Exception as e:
+        audit_note = "Agent resumed, but logging the intervention to the knowledge graph failed."
         logger.warning(f"Failed to log operator intervention: {e}")
-    
-    previous_status = target_meta.status
-    event_details = f"Resumed by operator {caller_uuid}: {reason}"
-    persist_error = await _resume_with_persistence(
-        target_meta,
-        agent_uuid=target_agent_id,
-        event_name="operator_resumed",
-        reason=event_details,
-        error_response_id=target_agent_id,
-        error_action="operator_resume",
-        details_key="target_agent_id",
-        storage_module=agent_storage,
-    )
-    if persist_error:
-        return persist_error
-    
+
     return success_response({
         "success": True,
         "action": "operator_resume",
@@ -939,5 +942,5 @@ async def handle_operator_resume_agent(arguments: Dict[str, Any]) -> Sequence[Te
             {"assessor": "none"} if no_assessor
             else {"target_metrics": target_metrics, "recovery_policy": policy}
         ),
-        "audit_note": "This intervention has been logged to the knowledge graph",
+        "audit_note": audit_note,
     })

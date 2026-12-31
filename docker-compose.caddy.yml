@@ -1,0 +1,57 @@
+# Layer over docker-compose.yml and docker-compose.cloud.yml on a fresh host.
+# The main listener accepts OAuth and the generated MCP bearer. Only start
+# Caddy once discovery and the direct MCP challenge are available as well.
+services:
+  governance-mcp:
+    networks:
+      default: {}
+      ingress:
+        ipv4_address: 172.30.254.3
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS http://127.0.0.1:8767/health/ready -o /dev/null &&
+          test "$$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8767/.well-known/oauth-authorization-server)" = 200 &&
+          test "$$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8767/mcp)" = 401
+    environment:
+      UNITARES_MCP_PROXY_IP: &proxy_ip "172.30.254.2"
+      UNITARES_OAUTH_PUBLIC_PORT: ""
+      UNITARES_OAUTH_REQUIRED: "1"
+      UNITARES_REST_STRICT: "1"
+      UNITARES_OAUTH_ISSUER_URL: ${UNITARES_OAUTH_ISSUER_URL:?Generate .env with connect --remote HOST --caddy --apply}
+      UNITARES_OAUTH_SECRET: ${UNITARES_OAUTH_SECRET:?Missing OAuth secret}
+      UNITARES_MCP_BEARER_TOKENS: ${UNITARES_MCP_BEARER_TOKENS:?Missing MCP credentials}
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    networks:
+      ingress:
+        ipv4_address: *proxy_ip
+    ports:
+      # Docker's IPv6-to-IPv4 proxy would hide the client address from Caddy.
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
+    depends_on:
+      governance-mcp:
+        condition: service_healthy
+    environment:
+      PUBLIC_HOST: ${UNITARES_DASHBOARD_RP_ID:?Missing public hostname}
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  ingress:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.254.0/29
+
+volumes:
+  caddy-data:
+  caddy-config:

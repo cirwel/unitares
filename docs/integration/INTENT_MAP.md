@@ -1,43 +1,43 @@
 # Intent map: which tool for which need
 
-**Status: draft for maintainer reaction (2026-10-10).** Not an adopted policy.
-Tool names and parameters were checked against the live catalog
-(`list_tools(lite=false)`, `describe_tool`) and the handler source on that
-date; where a claim rests on source, the file is named. If this page and the
-catalog disagree, the catalog wins and this page is stale.
+The live catalog (`list_tools(lite=false)` and `describe_tool`) takes
+precedence if the deployed server differs from this guide.
 
 This page is organized by what an agent wants to do, not by how the server
-implements it. Overlaps, gaps and a proposed check for new tools live in the
+implements it. Overlaps, gaps and the addition check live in the
 companion [audit](INTENT_MAP_AUDIT.md). [Recipes](#recipes) below give exact
 calls for common tasks. The authoritative per-tool reference is the generated
 [`dev/TOOL_REFERENCE.md`](../dev/TOOL_REFERENCE.md); the versioned contract is
 [`INTERFACE_CONTRACT.md`](../INTERFACE_CONTRACT.md).
 
-**Reaching a tool.** The initial tools/list is progressive
+**Reaching a tool.** The default tools/list is progressive
 (`PROGRESSIVE_MODE_TOOLS` in `src/tool_modes.py`). Below, *(hidden)* marks a
 tool outside that set: find it with `list_tools`, read its schema with
 `describe_tool`, then call it as `use_tool(tool_name=..., arguments={...})`.
 The server would dispatch it directly, but most MCP clients will not call a
-name they were never given a schema for.
+name they were never given a schema for. A client that already defers loading
+schemas can use `/mcp/full/` for direct discovery. Both routes negotiate the
+same catalog through `list_tools(lite=true)`.
 
 ## By need
 
 | Need | Start here | Alternatives, and when |
 |---|---|---|
 | Find your way around | `list_tools` (lite for names, `lite=false` for descriptions) | `describe_tool` for one schema; `use_tool` to call a hidden tool; `skills` *(hidden)* for the server-authored guides |
-| Establish identity | `start_session(force_new=true)`; keep `client_session_id` | `onboard` *(hidden)* is the same tool underneath. `parent_agent_id` + `spawn_reason="explicit"` only for a real handoff from a finished predecessor; `"subagent"` for a dispatched subagent |
+| Establish identity | `start_session(force_new=true)`; keep *client_session_id* | `onboard` *(hidden)* is the same tool underneath. *parent_agent_id* + `spawn_reason="explicit"` only for a real handoff from a finished predecessor; `"subagent"` for a dispatched subagent |
 | Inspect identity and lineage | `identity(client_session_id=...)` | `bind_session` *(hidden)* to attach a transport session onboarded elsewhere; `list_process_bindings`, `get_trajectory_status`, `verify_trajectory_identity` *(hidden, advanced)* for shared-identity and drift diagnostics |
-| Record a work check-in | `sync_state` (pass `confidence` to get a `prediction_id`) | `process_agent_update` *(hidden)* is the canonical name; `simulate_update` *(hidden)* previews without advancing state; `mark_response_complete` *(hidden)* marks waiting-for-input with no cycle; `record_progress_pulse` *(hidden)* is a bare liveness row |
+| Record a work check-in | `sync_state` (pass *confidence* to get a *prediction_id*) | `process_agent_update` *(hidden)* is the canonical name; `simulate_update` *(hidden)* previews without advancing state; `mark_response_complete` *(hidden)* marks waiting-for-input with no cycle; `record_progress_pulse` *(hidden)* is a bare liveness row |
 | Read your own state | `check_working_state` | `get_governance_metrics` *(hidden)* is the canonical name; `get_thresholds` *(hidden)* for the thresholds in force |
 | Record an outcome against a check-in | `record_result(prediction_id=...)` | `outcome_event` *(hidden)* is the canonical name; `outcome_correlation` *(hidden)* reads your own outcomes against EISV; `calibration` *(hidden)* reads or repairs the shared confidence model |
-| Search shared memory | `search_shared_memory` (works before `start_session`) | `knowledge(action="search")` and `search_knowledge_graph` *(both hidden)* reach the same handler; `knowledge` also has `get`, `list`, `details`, `stats` |
+| Search shared memory | `search_shared_memory` (works before `start_session`) | `knowledge(action="search")` and `search_knowledge_graph` *(both hidden)* reach the same handler; `knowledge` also has *get*, *list*, *details*, *stats* |
 | Write a finding | `store_finding` (search first) | `leave_note` *(hidden)* for a quick note, sharing `knowledge(action="note")`'s handler |
 | Revise a finding | `update_finding` *(hidden)* | `knowledge(action="update" \| "supersede" \| "promote")` *(hidden)* |
-| Notice changes to relevant findings | `knowledge_changes` on the next successful proved call | `knowledge(action="notices")` *(hidden)* reads/replays the bounded inbox; acknowledge exact revision UUIDs or mute. No wake or predecessor-inbox inheritance; requires migration 074. |
-| Ask another model for advice | `consult` | see [Model calls](#model-calls) |
-| Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (`get`, `list`, `thesis`, `antithesis`, `synthesis`, `reassign`); operators use `reconcile_effect` only when a terminal decision's runtime effect needs inspection or repair |
-| Lift a pause on yourself | `self_recovery` (`check`, then `quick` or `review`) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
-| Find concurrent work before editing | `file_claim` (`check`, `claim`, `release`) | With a bound session, omit paths to list declarations across checkouts. Use the same `work` label to see related claims. Only separate edit leases can block edits. |
+| Notice changes to relevant findings | *knowledge_changes* on the next successful proved call | `knowledge(action="notices")` *(hidden)* reads/replays the bounded inbox; acknowledge exact revision UUIDs or mute. No wake or predecessor-inbox inheritance; requires migration 074. |
+| Ask another model for advice | `consult` | Use `delegate_inference` only for CLI controls such as a custom timeout. Legacy `call_model` is deprecated. Both are hidden. See [Model calls](#model-calls). |
+| Check which model hosts can answer | `list_inference_hosts` *(hidden)* | Use `describe_inference_host` *(hidden)* for one host's supported calls and constraints. |
+| Get a governed, on-record review | `request_review` (one call can reach a verdict) | `dialectic` *(hidden)* to read or advance a session (*get*, *list*, *thesis*, *antithesis*, *synthesis*, *reassign*); operators use *reconcile_effect* only when a terminal decision's runtime effect needs inspection or repair |
+| Lift a pause on yourself | `self_recovery` (*check*, then *quick* or *review*) | `request_review` / `dialectic` when self-recovery is refused; `operator_resume_agent` *(hidden)* needs an operator token |
+| Find concurrent work before editing | `file_claim` (*check*, *claim*, *release*) | With a bound session, omit paths to list declarations across checkouts. Use the same *work* label to see related claims. Only separate edit leases can block edits. |
 | Coordinate with live agents | `cirs_protocol` *(hidden)* | in-memory, process-local buffers; anything durable goes to `store_finding`. For files, use `file_claim` |
 | Look at other agents or the fleet | `observe` *(hidden)* | `agent(action="list" \| "get")`, `dashboard`, `detect_stuck_agents`, `export` *(all hidden)* |
 | Operate the server | `health_check` *(hidden)* | `admin`, `get_workspace_health`, `config`, `set_thresholds`, `archive_orphan_agents`, `archive_old_test_agents` *(all hidden; several need operator authority)* |

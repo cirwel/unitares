@@ -6,8 +6,10 @@ package reached a registry. `VERSION` identifies the source tree;
 `PUBLISHED_VERSION` identifies the most recent server release whose tag,
 release page, and container were verified. Public install pins follow
 `PUBLISHED_VERSION`, so a source-version bump cannot advertise missing artifacts.
-The root README carries no pin: its install command reads `PUBLISHED_VERSION`
-from master at install time, so merging the publication PR updates it.
+The README's `uvx unitares` resolves the package from PyPI. Its description
+comes from `unitares/README.md` at the release tag. A merged README edit
+reaches PyPI with the next publication. Check the installed version if the
+registry or a local cache still serves the previous release.
 Merging a change under `docs/public-site/` does deploy GitHub Pages; it does
 not publish a server tag or container.
 
@@ -135,7 +137,12 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    at the verified multi-arch index digest without rebuilding, and the `pin` job
    pushes branch `publish/vX.Y.Z` updating `PUBLISHED_VERSION`, install pins, and
    `docs/COMPATIBILITY.md` rows (`compat_published_row.py` and
-   `compat_component_rows.py`).
+   `compat_component_rows.py`). The latter also regenerates the
+   [install table](../manual/02-install.md#what-your-version-supports) from
+   the promoted tag and current checkout. With tags available, run
+   `python3 scripts/ci/install_docs.py --write` after changing a default.
+   `python3 scripts/ci/published_claims.py` checks the table and copyable
+   commands and settings offline in Release Seams.
 9. **[Releasing agent] Open and merge the `publish/vX.Y.Z` pin PR.**
    Open the PR from `publish/vX.Y.Z` (using the command in the `Promote Release`
    run summary or `--after-merge` output), run independent review, and merge it
