@@ -19,7 +19,9 @@
 -- there and reads the first one's committed version: version order is commit
 -- order. The version locks are taken last, at commit, and always in agent_id
 -- order, so they form no cycle with each other or with the agents and
--- identities row locks writers already hold. A reader joins the row in the
+-- identities row locks writers already hold. That holds only while the
+-- constraints stay deferred: SET CONSTRAINTS ... IMMEDIATE would take these
+-- locks mid-transaction, so runtime code and migrations must not use it. A reader joins the row in the
 -- same statement, so the version it sees is the version of the row state it
 -- sees. A missing row reads as 0. Deleting only an identity row bumps its
 -- agent's version. Deleting an agent removes its version row in the same

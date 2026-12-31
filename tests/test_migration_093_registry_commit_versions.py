@@ -41,6 +41,22 @@ def test_migration_093_triggers_are_deferred_and_rerunnable():
     assert "REFERENCES core.agents" not in sql  # no cascade lock outside agent_id order
 
 
+def test_no_runtime_code_or_migration_forces_immediate_constraints():
+    """SET CONSTRAINTS ... IMMEDIATE takes version-row locks mid-transaction.
+
+    Migration 093's no-deadlock guarantee holds only while its bump runs at
+    COMMIT; a writer that forces immediate constraints can deadlock with
+    another writer of the same agent. Tests on a single connection may use it.
+    """
+    offenders = []
+    for root in ("src", "agents", "scripts", "db"):
+        for path in (ROOT / root).rglob("*"):
+            if path.suffix in {".py", ".sql", ".sh"} and path.is_file():
+                if re.search(r"SET\s+CONSTRAINTS", path.read_text(encoding="utf-8", errors="ignore"), re.IGNORECASE):
+                    offenders.append(str(path.relative_to(ROOT)))
+    assert not offenders, offenders
+
+
 def test_migration_093_uses_zero_postgres_extensions():
     bundled = local_install._bundled_sql(MIGRATION)
     code_only = "\n".join(line.split("--")[0] for line in bundled.splitlines())

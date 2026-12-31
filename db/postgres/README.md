@@ -213,7 +213,7 @@ python scripts/migration/reembed_corpus.py --rebuild --dry-run
 - `core.dialectic_messages` - Dialectic session messages (thesis/antithesis/synthesis)
 - `core.identities` - Identity registry (api_key_hash, lineage via parent_agent_id/spawn_reason, status, metadata), one row per `core.agents` row
 - `core.discovery_embeddings` - 384d MiniLM embeddings (`vector(384)` when `pgvector` is installed, else `real[]`)
-- `core.registry_versions` - Commit-ordered per-agent version of `core.agents` + `core.identities` (migration 093). Order registry rows by `version`, read in the same statement as the row; `updated_at` is the transaction start time and cannot order commits. A migration that writes these tables and then alters them in one transaction must first run `SET CONSTRAINTS ALL IMMEDIATE`, or PostgreSQL refuses the `ALTER` while the deferred version triggers are pending.
+- `core.registry_versions` - Commit-ordered per-agent version of `core.agents` + `core.identities` (migration 093). Order registry rows by `version`, read in the same statement as the row; `updated_at` is the transaction start time and cannot order commits. PostgreSQL refuses an `ALTER` of these tables while deferred version triggers are pending, so a migration that both alters and writes them must run the `ALTER` first, or in its own transaction. Never use `SET CONSTRAINTS ... IMMEDIATE` for this outside a single-connection test. It moves the version-row locks into the statement, where they can deadlock with concurrent writers (`tests/test_migration_093_registry_commit_versions.py` fails if runtime code or a migration uses it).
 - `core.schema_migrations` - Schema version tracking
 
 ### Knowledge Schema (knowledge schema)
