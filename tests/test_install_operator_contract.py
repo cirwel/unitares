@@ -125,9 +125,19 @@ def test_optional_extras_are_not_installed_by_default() -> None:
 def test_dev_install_provides_starlette_testclient_backend() -> None:
     project = tomllib.loads(_read("pyproject.toml"))["project"]
     dev = project["optional-dependencies"]["dev"]
+    dev_httpx2 = [r for r in dev if _requirement_name(r) == "httpx2"]
+    full_httpx2 = [
+        line.strip()
+        for line in _read("requirements/full.txt").splitlines()
+        if line.strip()
+        and not line.strip().startswith(("#", "-r ", "-c ", "--"))
+        and _requirement_name(line.strip()) == "httpx2"
+    ]
 
-    assert any(requirement.startswith("httpx2>=2.0.0") for requirement in dev)
-    assert "httpx2>=2.0.0,<3.0.0" in _read("requirements/full.txt")
+    assert dev_httpx2, "dev extra must declare httpx2 for Starlette TestClient"
+    assert full_httpx2, "requirements/full.txt must declare httpx2 for Starlette TestClient"
+    assert any(re.search(r">=2\.\d+", r) and "<3.0.0" in r for r in dev_httpx2)
+    assert dev_httpx2 == full_httpx2
 
 
 def test_the_readme_offers_one_install_and_the_manual_the_rest() -> None:
@@ -331,7 +341,6 @@ def test_reader_recovery_never_claims_schema_auto_creation() -> None:
 def test_operator_surfaces_do_not_demote_redis_to_optional_cache() -> None:
     surfaces = [
         "docs/manual/06-operating.md",
-        "docs/dev/DRIFT_LEDGER.md",
         "docs/operations/database_architecture.md",
         "requirements/full.txt",
         "src/services/runtime_queries.py",

@@ -4,7 +4,7 @@ description: >
   Compatibility umbrella skill for UNITARES, accountability infrastructure for
   long-running AI agents. Use this as the entrypoint when you need the overall
   model and route into the split governance skills.
-last_verified: "2026-11-05"
+last_verified: "2026-12-30"
 freshness_days: 35
 source_files:
   - unitares/docs/EISV_COMPUTATION.md
@@ -14,22 +14,15 @@ source_files:
   - unitares/src/mcp_handlers/identity/handlers.py
   - unitares/src/mcp_handlers/tool_stability.py
   - unitares/src/mcp_handlers/middleware/envelope_step.py
-  # Added 2026-09-14: strict identity refusal and its no-handler-execution
-  # guarantee live here; resolver failure can still perform bookkeeping.
   - unitares/src/mcp_handlers/middleware/identity_step.py
   - unitares/src/monitor_metrics.py
-  # Added 2026-09-07 on re-verification: the claims about the default surface,
-  # the token TTL, lineage reasons, and coherence provenance live here.
   - unitares/src/tool_modes.py
-  # Added 2026-09-21: the compact-vs-rich list_tools response split lives here.
   - unitares/src/mcp_handlers/introspection/tool_introspection.py
   - unitares/src/mcp_handlers/identity/session.py
   - unitares/src/mcp_handlers/schemas/identity.py
   - unitares/src/identity/lineage_semantics.py
   - unitares/src/coherence_provenance.py
   - unitares/src/mcp_handlers/lifecycle/recovery_policy.py
-  # Added 2026-09-08: this skill now states that advertised parameter
-  # descriptions are abridged and that describe_tool returns the full text.
   - unitares/src/schema_brief.py
   - unitares/skills/governance-lifecycle/SKILL.md
   - unitares/skills/governance-fundamentals/SKILL.md
@@ -170,19 +163,20 @@ maturity. Pass
 lands. Use raw `process_agent_update()` when you need the unwrapped handler
 response.
 
-If the call is refused for identity, the response is the typed refusal rather
-than the envelope: no `next_action`, but `status`, `hint`, `next_step`,
-`safe_options`, `do_not` and `refused: true`. It carries `success: true`, so
-detect it by `refused`, `status` or `rollout_flag`, not by `success is False`. The target tool handler
-did not run. Treat that as a no-handler-execution receipt, not a blanket
-no-write receipt: resolver-failure paths may already have performed
-identity-resolution bookkeeping.
+Check `refused: true` before `success` on the tool result. Raw refusals
+can omit `success`. Wrapped refusals can carry `success: true`, including
+a harness onboarding decline. Stop, read `status` and `hint`, and follow
+`next_step`, `safe_options` and `do_not` when supplied. Never automatically
+mint a replacement. A dispatch refusal skips the target handler, though
+the resolver may have recorded identity bookkeeping.
 
 ## Knowledge Layer
 
 The governance system is coupled to the **knowledge graph**. Use
 `search_shared_memory()` before duplicating work, `store_finding()` for durable
-discoveries/root causes/corrections, and `update_finding()` to close the loop.
+discoveries/root causes/corrections, and
+`use_tool(tool_name="update_finding", arguments={...})` (omitted from the
+default 14-tool progressive listing) to close the loop.
 Task/tool/test outcomes belong in `record_result()`, not in the finding store.
 
 ## Split Skills

@@ -241,8 +241,22 @@
     if (!rows.length) return "";
     // Four decimals: a typical step is under 0.001, so two hide the movement.
     const fmt = (x) => (x == null ? "—" : Number(x).toFixed(4));
-    // A held number is the last reading, not a steady one. Say which it is.
+    // Distinguish ODE fallback priors, never-read placeholders, stale carries,
+    // and recent held readings so priors/placeholders never masquerade as fresh measurements.
     const heldNote = (r, label) => {
+      if (label === "Coh") return "";
+      const readings = r.axisReadings;
+      if (readings && readings.axes && readings.axes[label]) {
+        const entry = readings.axes[label];
+        const status = entry.status;
+        const age = entry.checkins_since_read;
+        if (status === "prior") return "ODE prior";
+        if (status === "never_read") return "never read";
+        if (status === "stale") return age != null ? `stale ${age} check-in${age === 1 ? "" : "s"}` : "stale";
+        if (status === "held") return age == null ? "never read" : `held ${age} check-in${age === 1 ? "" : "s"}`;
+        return "";
+      }
+      if (r.eisvSource === "ode_fallback") return "ODE prior";
       const held = r.heldAxes;
       if (!held || !Object.prototype.hasOwnProperty.call(held, label)) return "";
       return held[label] == null ? "never read" : `held ${held[label]} check-in${held[label] === 1 ? "" : "s"}`;
@@ -341,23 +355,87 @@
       detail: `Estimator: ${primary || "unrecorded"} · consumed source: ${input || "unrecorded"}${legacy ? " (legacy inference)" : ""}` };
   }
 
+  function pointAxisUnscored(point, dimension) {
+    if (dimension === "coherence") return false;
+    if (DATA && typeof DATA.isUnscoredBehavioralAxis === "function") {
+      return DATA.isUnscoredBehavioralAxis(point, dimension);
+    }
+    const readings = point && point.axis_readings;
+    if (!readings || readings.shown_from !== "behavioral" || !readings.axes) return false;
+    const unscored = (ax) => {
+      const entry = readings.axes[ax];
+      return !!(entry && (entry.status === "never_read" || entry.status === "stale"));
+    };
+    return dimension === "V" ? (unscored("V") || unscored("E") || unscored("I")) : unscored(dimension);
+  }
+
+  function hasCompositionShift(point) {
+    const inf = point && point.inflection;
+    return !!(inf && Array.isArray(inf.causes) && inf.causes.includes("composition_shift"));
+  }
+
   function trajectoryDatasets(dimension, label, color) {
     const producers = trajPoints.map((point) => trajectoryProducer(point, dimension));
-    const lanes = new Map(producers.map((producer) => [producer.key, producer]));
+    const lanes = new Map();
+    producers.forEach((producer, index) => {
+      if (!pointAxisUnscored(trajPoints[index], dimension)) {
+        lanes.set(producer.key, producer);
+      }
+    });
     const segmentField = dimension === "coherence" ? "coherence" : "eisv";
     const segmentAt = (index) => (trajPoints[index].chart_segments || {})[segmentField];
-    return Array.from(lanes.values()).map((lane) => ds(`${label} · ${lane.label}`,
-      trajPoints.map((point, index) => producers[index].key === lane.key && Number.isFinite(point[dimension]) ? point[dimension] : null), color, {
-        fill: false, tension: 0, spanGaps: false, showLine: lane.known,
-        pointRadius: 2.5, pointHoverRadius: 4,
-        pointStyle: lane.known ? (lane.label === "ODE startup" ? "triangle" : "circle") : "crossRot",
-        borderDash: dimension === "coherence" || lane.label === "ODE startup" ? [5, 4] : [],
-        // Adjacent plotted points can hide a different source in the sampled
-        // history. Older servers without run IDs get points, never invented
-        // continuity. Explicit nulls also break paths (spanGaps=false).
-        segment: { borderColor: (ctx) => Number.isInteger(segmentAt(ctx.p0DataIndex))
-          && segmentAt(ctx.p0DataIndex) === segmentAt(ctx.p1DataIndex) ? color : "transparent" },
+    const anyShift = trajPoints.some(hasCompositionShift);
+    return Array.from(lanes.values()).map((lane) => {
+      const baseStyle = lane.known ? (lane.label === "ODE startup" ? "triangle" : "circle") : "crossRot";
+      const pointStyle = anyShift && lane.known && lane.label !== "ODE startup"
+        ? trajPoints.map((pt) => hasCompositionShift(pt) ? "rect" : baseStyle)
+        : baseStyle;
+      return ds(`${label} · ${lane.label}`,
+        trajPoints.map((point, index) => (
+          producers[index].key === lane.key
+          && !pointAxisUnscored(point, dimension)
+          && Number.isFinite(point[dimension])
+            ? point[dimension]
+            : null
+        )), color, {
+          fill: false, tension: 0, spanGaps: false, showLine: lane.known,
+          pointRadius: 2.5, pointHoverRadius: 4,
+          pointStyle,
+          borderDash: dimension === "coherence" || lane.label === "ODE startup" ? [5, 4] : [],
+          // Adjacent plotted points can hide a different source in the sampled
+          // history. Older servers without run IDs get points, never invented
+          // continuity. Explicit nulls also break paths (spanGaps=false).
+          segment: { borderColor: (ctx) => Number.isInteger(segmentAt(ctx.p0DataIndex))
+            && segmentAt(ctx.p0DataIndex) === segmentAt(ctx.p1DataIndex) ? color : "transparent" },
+        });
+    });
+  }
+
+  function statedConfidenceDatasets() {
+    const hasStated = trajPoints.some((p) => p && p.stated_confidence && typeof p.stated_confidence.value === "number");
+    if (!hasStated) return [];
+    const ink = cssVar("--accent") || cssVar("--ink") || "#e2e8f0";
+    const muted = cssVar("--muted") || "#94a3b8";
+    const out = [
+      ds("Stated confidence (unscored)", trajPoints.map((p) => {
+        const sc = p && p.stated_confidence;
+        return sc && typeof sc.value === "number" && Number.isFinite(sc.value) ? sc.value : null;
+      }), ink, {
+        fill: false, tension: 0, spanGaps: false, showLine: false,
+        pointRadius: 4, pointHoverRadius: 5.5, pointStyle: "rectRot",
+      }),
+    ];
+    const hasRef = trajPoints.some((p) => p && p.stated_confidence && typeof p.stated_confidence.reference === "number");
+    if (hasRef) {
+      out.push(ds("Stated confidence median", trajPoints.map((p) => {
+        const sc = p && p.stated_confidence;
+        return sc && typeof sc.reference === "number" && Number.isFinite(sc.reference) ? sc.reference : null;
+      }), muted, {
+        fill: false, tension: 0, spanGaps: true, showLine: true,
+        borderDash: [2, 3], borderWidth: 1.2, pointRadius: 0,
       }));
+    }
+    return out;
   }
 
   function innovationDatasets(dimension, label, color) {
@@ -383,6 +461,90 @@
       }));
   }
 
+  function formatTermShift(map) {
+    if (!map || typeof map !== "object") return "";
+    return Object.keys(map).filter((ax) => Array.isArray(map[ax]) && map[ax].length)
+      .map((ax) => `${ax}[${map[ax].join(", ")}]`).join(", ");
+  }
+
+  function pointInflectionLines(point) {
+    const lines = [];
+    const t = (point && point.telemetry) || {};
+    const raw = t.behavioral_raw_observation;
+    if (t.primary_source === "behavioral" && raw && typeof raw === "object") {
+      const parts = ["E", "I", "S"].filter((ax) => typeof raw[ax] === "number" && Number.isFinite(raw[ax]))
+        .map((ax) => `${ax}=${raw[ax].toFixed(3)}`);
+      if (parts.length) lines.push(`Raw behavioral obs: ${parts.join(" · ")}`);
+    }
+    const readings = point && point.axis_readings;
+    if (readings && readings.axes && typeof readings.axes === "object") {
+      const tags = ["E", "I", "S", "V"].map((ax) => {
+        const entry = readings.axes[ax];
+        if (!entry) return null;
+        if (entry.status === "held" && entry.checkins_since_read != null) return `${ax}:held(${entry.checkins_since_read})`;
+        return `${ax}:${entry.status}`;
+      }).filter(Boolean);
+      if (tags.length) lines.push(`Axis status: ${tags.join(" · ")}`);
+    }
+    const inf = point && point.inflection;
+    if (inf && Array.isArray(inf.causes)) {
+      if (inf.causes.includes("source_switch") && inf.source_change) {
+        lines.push(`Inflection: source switch (${inf.source_change.from} → ${inf.source_change.to})`);
+      }
+      if (inf.causes.includes("instrument_change") && inf.instrument_change) {
+        lines.push(`Inflection: instrument ${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"}`);
+      }
+      if (inf.causes.includes("composition_shift")) {
+        const added = formatTermShift(inf.added_terms);
+        const dropped = formatTermShift(inf.dropped_terms);
+        const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
+        lines.push(`Inflection: term composition shift (${parts || "active weights changed"})`);
+      } else if (inf.causes.includes("held_carry")) {
+        lines.push("Inflection: held carry (no new base reading on this check-in)");
+      }
+    }
+    const gapInf = point && point.sampled_interval_inflection;
+    if (gapInf && Array.isArray(gapInf.causes) && gapInf.causes.length) {
+      const skipped = gapInf.skipped_observations || 1;
+      if (gapInf.causes.includes("source_switch") && gapInf.source_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): source switch (${gapInf.source_change.from} → ${gapInf.source_change.to})`);
+      } else if (gapInf.causes.includes("source_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): unplotted source excursion`);
+      } else if (gapInf.causes.includes("unplotted_source_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded source transition`);
+      }
+      if (gapInf.causes.includes("instrument_change") && gapInf.instrument_change) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): instrument ${gapInf.instrument_change.from || "unrecorded"} → ${gapInf.instrument_change.to || "unrecorded"}`);
+      } else if (gapInf.causes.includes("instrument_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): unplotted instrument excursion`);
+      } else if (gapInf.causes.includes("unplotted_instrument_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded instrument transition`);
+      }
+      if (gapInf.causes.includes("composition_shift")) {
+        const added = formatTermShift(gapInf.added_terms);
+        const dropped = formatTermShift(gapInf.dropped_terms);
+        const parts = [added ? `+${added}` : "", dropped ? `−${dropped}` : ""].filter(Boolean).join("; ");
+        lines.push(`Prior sampled gap (${skipped} unplotted): composition shift (${parts || "active weights changed"})`);
+      } else if (gapInf.causes.includes("composition_excursion")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): transient composition shift and return`);
+      } else if (gapInf.causes.includes("unplotted_composition_transition")) {
+        lines.push(`Prior sampled gap (${skipped} unplotted): recorded composition transition`);
+      }
+    }
+    const sc = point && point.stated_confidence;
+    if (sc && typeof sc === "object") {
+      if (typeof sc.value === "number") {
+        const refPart = typeof sc.reference === "number"
+          ? ` (median ${sc.reference.toFixed(2)}, Δ${sc.deviation >= 0 ? "+" : ""}${Number(sc.deviation || 0).toFixed(2)}, n=${sc.statements || "?"})`
+          : (sc.statements ? ` (n=${sc.statements}, <3 for median)` : "");
+        lines.push(`Stated confidence (unscored): ${sc.value.toFixed(2)}${refPart}`);
+      } else if (typeof sc.reference === "number") {
+        lines.push(`Stated confidence: not stated (trailing median ${sc.reference.toFixed(2)}, n=${sc.statements || "?"})`);
+      }
+    }
+    return lines;
+  }
+
   function trajectoryOptions(y) {
     const options = baseOptions(y);
     options.plugins.tooltip.callbacks = {
@@ -398,7 +560,7 @@
         } else {
           lines.push(trajectoryProducer(point, "coherence").detail);
         }
-        return lines;
+        return lines.concat(pointInflectionLines(point));
       },
     };
     return options;
@@ -432,6 +594,7 @@
       ...trajectoryDatasets("E", "Energy", E),
       ...trajectoryDatasets("I", "Integrity", I),
       ...trajectoryDatasets("coherence", "Coherence", C),
+      ...statedConfidenceDatasets(),
     ];
     const lowerDatasets = isInn ? [
       ...innovationDatasets("S", "ΔS", S),
@@ -530,6 +693,95 @@
     return `${(seconds / 86400).toFixed(seconds % 86400 ? 1 : 0)}d`;
   }
 
+  function inflectionTapeHTML() {
+    if (!trajPoints.length) return "";
+    const events = [];
+    const spanMs = trajPoints.length > 1
+      ? (Date.parse(trajPoints[trajPoints.length - 1].t) - Date.parse(trajPoints[0].t))
+      : 0;
+    const wideSpan = !(Number.isFinite(spanMs) && spanMs >= 0 && spanMs <= 1.5 * 864e5 && trajPoints.length > 1);
+    trajPoints.forEach((pt) => {
+      const gap = pt && pt.sampled_interval_inflection;
+      const gapCauses = (gap && Array.isArray(gap.causes)) ? gap.causes : [];
+      if (gapCauses.length) {
+        const aStamp = fmtT(gap.after_t, wideSpan) || gap.after_t || "—";
+        const bStamp = fmtT(gap.through_t, wideSpan) || gap.through_t || "—";
+        const gapStamp = aStamp === bStamp ? `${aStamp} (gap)` : `${aStamp}–${bStamp}`;
+        const gapTitle = `Sampled interval (${gap.skipped_observations || 1} unplotted observation(s) after ${gap.after_t || "?"} through ${gap.through_t || "?"})`;
+        const skippedNote = `${gap.skipped_observations || 1} unplotted obs`;
+        if (gapCauses.includes("source_switch") && gap.source_change) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap switch", detail: `${gap.source_change.from} → ${gap.source_change.to} (${skippedNote})` });
+        } else if (gapCauses.includes("source_excursion")) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap excursion", detail: `source changed and returned within ${skippedNote}` });
+        } else if (gapCauses.includes("unplotted_source_transition")) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap transition", detail: `recorded source changed within ${skippedNote}` });
+        }
+        if (gapCauses.includes("instrument_change") && gap.instrument_change) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap instrument", detail: `${gap.instrument_change.from || "unrecorded"} → ${gap.instrument_change.to || "unrecorded"} (${skippedNote})` });
+        } else if (gapCauses.includes("instrument_excursion")) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap instrument", detail: `instrument changed and returned within ${skippedNote}` });
+        } else if (gapCauses.includes("unplotted_instrument_transition")) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap instrument", detail: `recorded instrument changed within ${skippedNote}` });
+        }
+        if (gapCauses.includes("composition_shift")) {
+          const added = formatTermShift(gap.added_terms);
+          const dropped = formatTermShift(gap.dropped_terms);
+          const parts = [added ? `added ${added}` : "", dropped ? `expired/dropped ${dropped}` : ""].filter(Boolean).join("; ");
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap shift", detail: `${parts || "observed base terms changed"} (${skippedNote}, SN1 renormalization)` });
+        } else if (gapCauses.includes("composition_excursion")) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap shift", detail: `observed base terms changed and returned within ${skippedNote} (SN1 renormalization)` });
+        } else if (gapCauses.includes("unplotted_composition_transition")) {
+          events.push({ stamp: gapStamp, t: gapTitle, kind: "sampled-gap shift", detail: `observed base terms changed within ${skippedNote} (SN1 renormalization)` });
+        }
+      }
+      const inf = pt && pt.inflection;
+      const causes = (inf && Array.isArray(inf.causes)) ? inf.causes : [];
+      const stamp = fmtT(pt.t, wideSpan) || pt.t || "—";
+      if (causes.includes("source_switch") && inf.source_change) {
+        events.push({ stamp, t: pt.t, kind: "source switch", detail: `${inf.source_change.from} → ${inf.source_change.to} (regime change, not behavioral drift)` });
+      }
+      if (causes.includes("instrument_change") && inf.instrument_change) {
+        const boundaryLabel = inf.instrument_change.across_unrecorded
+          ? "instrument boundary across unstamped observation"
+          : "instrument boundary";
+        events.push({ stamp, t: pt.t, kind: "instrument change", detail: `${inf.instrument_change.from || "unrecorded"} → ${inf.instrument_change.to || "unrecorded"} (${boundaryLabel})` });
+      }
+      if (causes.includes("composition_shift")) {
+        const added = formatTermShift(inf.added_terms);
+        const dropped = formatTermShift(inf.dropped_terms);
+        const parts = [added ? `added ${added}` : "", dropped ? `expired/dropped ${dropped}` : ""].filter(Boolean).join("; ");
+        events.push({ stamp, t: pt.t, kind: "composition shift", detail: `${parts || "observed base terms changed"} (SN1 weight renormalization)` });
+      }
+      const sc = pt && pt.stated_confidence;
+      if (sc && typeof sc.value === "number") {
+        const dev = typeof sc.deviation === "number"
+          ? ` vs median ${sc.reference.toFixed(2)} (${sc.deviation >= 0 ? "+" : ""}${sc.deviation.toFixed(2)}, n=${sc.statements})`
+          : (sc.statements ? ` (statement #${sc.statements})` : "");
+        events.push({ stamp, t: pt.t, kind: "stated confidence", detail: `${sc.value.toFixed(2)}${dev} · unscored first-person trace` });
+      }
+      const innPairs = ["E", "I", "S", "V"]
+        .map((ax) => [ax, behavioralInnovationAt(pt, ax)])
+        .filter((pair) => pair[1] !== null && Math.abs(pair[1]) >= 0.04);
+      if (innPairs.length) {
+        const summary = innPairs.map(([ax, val]) => `Δ${ax} ${val >= 0 ? "+" : ""}${val.toFixed(3)}`).join(" · ");
+        events.push({ stamp, t: pt.t, kind: "observation impulse", detail: `${summary} (pre-EMA innovation)` });
+      }
+    });
+    if (!events.length) return "";
+    const shown = events.slice(-8);
+    const items = shown.map((ev) =>
+      `<div style="display:flex;gap:var(--space-2);flex-wrap:wrap;padding:4px 0;border-top:1px solid var(--line-2);font-family:var(--font-mono);font-size:var(--text-xs)">
+        <span style="color:var(--muted);min-width:52px" title="${esc(ev.t || "")}">${esc(ev.stamp)}</span>
+        <span class="tag" style="padding:0 6px">${esc(ev.kind)}</span>
+        <span style="color:var(--ink-2)">${esc(ev.detail)}</span>
+      </div>`
+    ).join("");
+    return `<div id="eisv-inflection-tape" style="margin-top:var(--space-3)">
+      <div class="eyebrow" style="margin-bottom:4px">Inflection tape · ${shown.length}${events.length > shown.length ? ` of ${events.length}` : ""} recent cause-tagged event${shown.length === 1 ? "" : "s"}</div>
+      ${items}
+    </div>`;
+  }
+
   function trajectoryContextHTML() {
     if (!trajContext || typeof trajContext !== "object") {
       return '<p class="sub">Clock-time trajectory context is unrecorded for this source.</p>';
@@ -623,6 +875,7 @@
   // Whether Fleet readings has a row that opens a trajectory. It lists only
   // configured residents, so an install with none has nothing to click, and
   // the prompt must not point at a grid that is not there.
+  const hasConfiguredResidents = () => (MODEL.residents || []).some((r) => r && r.id);
   const pickable = () => (MODEL.residents || []).some((r) => r && r.id && r.eisv && r.eisv.E != null);
 
   function selectableAgents() {
@@ -676,8 +929,9 @@
 
   function currentIdleMode() {
     const hasRes = pickable();
+    const hasCfg = hasConfiguredResidents();
     const hasRec = (MODEL.recentAgents || []).some((a) => a && a.id);
-    return `${hasRes ? 1 : 0}:${hasRec ? 1 : 0}`;
+    return `${hasRes ? 1 : 0}:${hasCfg ? 1 : 0}:${hasRec ? 1 : 0}`;
   }
 
   function syncPickerOptionsInPlace() {
@@ -699,13 +953,16 @@
         <span class="spring"></span>${controls}<span class="fresh">${sub}</span>${trajSource ? sourceBadge(trajSource) : ""}</div>`;
     const note = (txt) => `<p style="color:var(--muted);font-size:var(--text-sm);margin:0">${txt}</p>`;
     const hasRecent = (MODEL.recentAgents || []).some((a) => a && a.id);
+    const hasCfgRes = hasConfiguredResidents();
     lastIdleMode = selectedId ? null : currentIdleMode();
     let inner;
     if (!selectedId) inner = pickable()
       ? headHTML("click a row above") + note("Select a row in Fleet readings" + (hasRecent ? " or pick a recently active agent" : "") + " to see that agent's own EISV observation history.")
-      : hasRecent
-        ? headHTML("pick a recent agent") + note("No residents are configured; pick a recently active agent above to see its own EISV observation history.")
-        : headHTML("no agent selected") + note("Fleet readings lists the residents this deployment configures, and there are none, so there is no row to pick here. The Risk tab's picker opens the check-in history of any recently active agent.");
+      : hasCfgRes
+        ? headHTML("pick an agent") + note("Configured residents have no current Fleet readings row yet; pick an agent above to see its own EISV observation history.")
+        : hasRecent
+          ? headHTML("pick a recent agent") + note("No residents are configured; pick a recently active agent above to see its own EISV observation history.")
+          : headHTML("no agent selected") + note("Fleet readings lists the residents this deployment configures, and there are none, so there is no row to pick here. The Risk tab's picker opens the check-in history of any recently active agent.");
     else if (trajLoading) inner = headHTML("loading…") + note("Loading trajectory…");
     else if (!trajPoints.length) inner = headHTML("no history") + note("No observation history available" + (trajSource === "snapshot" ? " offline." : "."));
     else {
@@ -722,6 +979,7 @@
         `<p class="sub">${caption}</p>${innNotice}
          <div style="height:250px"><canvas id="eisv-traj-upper"></canvas></div>
          <div style="height:170px;margin-top:var(--space-3)"><canvas id="eisv-traj-lower"></canvas></div>
+         ${inflectionTapeHTML()}
          ${trajectoryContextHTML()}`;
     }
     if (selectedId && !trajLoading) inner += `<div style="margin-top:var(--space-4)"><button id="eisv-inspect-latest" class="theme-toggle" aria-expanded="false" aria-controls="eisv-observation-inspector">Inspect latest observation</button><div id="eisv-observation-inspector" style="margin-top:var(--space-3)"></div></div>`;

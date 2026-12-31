@@ -250,8 +250,8 @@ class KnowledgeGraphMixin:
                     id, agent_id, type, summary, details, tags, severity, status,
                     references_files, related_to, response_to_id, response_type,
                     provenance, provenance_chain, created_at, epoch,
-                    closure_class, closure_evidence
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                    closure_class, closure_evidence, confidence
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
             """
             upsert_sql = insert_sql + """
                 ON CONFLICT (id) DO UPDATE SET
@@ -259,9 +259,13 @@ class KnowledgeGraphMixin:
                     details = EXCLUDED.details,
                     tags = EXCLUDED.tags,
                     status = EXCLUDED.status,
+                    related_to = EXCLUDED.related_to,
+                    response_to_id = EXCLUDED.response_to_id,
+                    response_type = EXCLUDED.response_type,
                     provenance_chain = EXCLUDED.provenance_chain,
                     closure_class = EXCLUDED.closure_class,
                     closure_evidence = EXCLUDED.closure_evidence,
+                    confidence = EXCLUDED.confidence,
                     updated_at = now()
             """
             insert_only_sql = insert_sql + """
@@ -289,10 +293,129 @@ class KnowledgeGraphMixin:
                 # store it; the upsert follows status, as above.
                 getattr(discovery, 'closure_class', None),
                 closure_evidence_to_json(getattr(discovery, 'closure_evidence', None)),
+                getattr(discovery, 'confidence', None),
             )
             from src.knowledge_notices import proven_recipient, set_notice_actor
 
             actor = proven_recipient()
+
+            async def _sync_tags_and_edges() -> None:
+                tags_list = list(discovery.tags or [])
+                if not must_be_new:
+                    if tags_list:
+                        await conn.execute(
+                            """
+                            DELETE FROM knowledge.discovery_tags
+                            WHERE discovery_id = $1 AND NOT (tag = ANY($2::text[]))
+                            """,
+                            discovery.id,
+                            tags_list,
+                        )
+                    else:
+                        await conn.execute(
+                            "DELETE FROM knowledge.discovery_tags WHERE discovery_id = $1",
+                            discovery.id,
+                        )
+                if tags_list:
+                    await conn.executemany(
+                        """
+                        INSERT INTO knowledge.discovery_tags (discovery_id, tag)
+                        VALUES ($1, $2)
+                        ON CONFLICT (discovery_id, tag) DO NOTHING
+                        """,
+                        [(discovery.id, tag) for tag in tags_list],
+                    )
+
+                related_targets = [
+                    rid for rid in (discovery.related_to or [])
+                    if rid and rid != discovery.id
+                ]
+                if not must_be_new:
+                    # Prune only removed related edges so retained manually curated
+                    # edges keep their explicit weight and metadata.
+                    if related_targets:
+                        await conn.execute(
+                            """
+                            DELETE FROM knowledge.discovery_edges
+                            WHERE src_id = $1
+                              AND edge_type = 'related'
+                              AND NOT (dst_id = ANY($2::text[]))
+                            """,
+                            discovery.id,
+                            related_targets,
+                        )
+                    else:
+                        await conn.execute(
+                            """
+                            DELETE FROM knowledge.discovery_edges
+                            WHERE src_id = $1 AND edge_type = 'related'
+                            """,
+                            discovery.id,
+                        )
+                    if response_to_id:
+                        await conn.execute(
+                            """
+                            DELETE FROM knowledge.discovery_edges
+                            WHERE src_id = $1
+                              AND edge_type = 'responds_to'
+                              AND dst_id <> $2
+                            """,
+                            discovery.id,
+                            response_to_id,
+                        )
+                    else:
+                        await conn.execute(
+                            """
+                            DELETE FROM knowledge.discovery_edges
+                            WHERE src_id = $1 AND edge_type = 'responds_to'
+                            """,
+                            discovery.id,
+                        )
+
+                candidate_dsts = list({*related_targets, *([response_to_id] if response_to_id else [])})
+                if candidate_dsts:
+                    existing = await conn.fetch(
+                        "SELECT id FROM knowledge.discoveries WHERE id = ANY($1::text[])",
+                        candidate_dsts,
+                    )
+                    existing_set = {r["id"] for r in existing}
+                    if response_to_id and response_to_id in existing_set:
+                        await conn.execute(
+                            """
+                            INSERT INTO knowledge.discovery_edges (
+                                src_id, dst_id, edge_type, response_type, weight,
+                                created_at, created_by, metadata
+                            ) VALUES ($1, $2, 'responds_to', $3, 1.0, $4, $5, NULL)
+                            ON CONFLICT (src_id, dst_id, edge_type) DO UPDATE SET
+                                response_type = EXCLUDED.response_type
+                            """,
+                            discovery.id,
+                            response_to_id,
+                            response_type,
+                            created_at,
+                            discovery.agent_id,
+                        )
+                    related_rows = [
+                        (
+                            discovery.id,
+                            related_id,
+                            created_at,
+                            discovery.agent_id,
+                        )
+                        for related_id in related_targets
+                        if related_id in existing_set
+                    ]
+                    if related_rows:
+                        await conn.executemany(
+                            """
+                            INSERT INTO knowledge.discovery_edges (
+                                src_id, dst_id, edge_type, response_type, weight,
+                                created_at, created_by, metadata
+                            ) VALUES ($1, $2, 'related', NULL, 1.0, $3, $4, NULL)
+                            ON CONFLICT (src_id, dst_id, edge_type) DO NOTHING
+                            """,
+                            related_rows,
+                        )
 
             async def _run_write() -> None:
                 if must_be_new:
@@ -303,12 +426,11 @@ class KnowledgeGraphMixin:
                         raise DiscoveryIdCollision(discovery.id)
                 else:
                     await conn.execute(upsert_sql, *args)
+                await _sync_tags_and_edges()
 
-            if actor:
-                async with conn.transaction():
+            async with conn.transaction():
+                if actor:
                     await set_notice_actor(conn, actor)
-                    await _run_write()
-            else:
                 await _run_write()
 
     async def kg_query(
@@ -953,10 +1075,37 @@ class KnowledgeGraphMixin:
                     WHERE id = $2
                 """, status, discovery_id)
 
-            if actor:
-                async with conn.transaction():
-                    await set_notice_actor(conn, actor)
+            async def _retire_supersedes_on_reopen() -> None:
+                await conn.execute(
+                    """
+                    UPDATE knowledge.discovery_edges
+                    SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                        'inactive_on_reopen', true,
+                        'reopened_at', now()::text,
+                        'reopened_by', COALESCE($2::text, 'unknown')
+                    )
+                    WHERE dst_id = $1
+                      AND edge_type = 'supersedes'
+                      AND NOT COALESCE((metadata->>'inactive_on_reopen')::boolean, false)
+                    """,
+                    discovery_id,
+                    actor,
+                )
+
+            if actor or status == "open":
+                if hasattr(conn, "transaction"):
+                    async with conn.transaction():
+                        if status == "open":
+                            await acquire_supersedes_advisory_lock(conn)
+                        if actor:
+                            await set_notice_actor(conn, actor)
+                        result = await _run_status_update()
+                        if status == "open" and "UPDATE 1" in result:
+                            await _retire_supersedes_on_reopen()
+                else:
                     result = await _run_status_update()
+                    if status == "open" and "UPDATE 1" in result:
+                        await _retire_supersedes_on_reopen()
             else:
                 result = await _run_status_update()
             return "UPDATE 1" in result
@@ -964,7 +1113,7 @@ class KnowledgeGraphMixin:
     def _row_to_discovery_dict(self, row) -> Dict[str, Any]:
         """Convert a database row to discovery dict."""
         d = dict(row)
-        for ts_field in ['created_at', 'updated_at', 'resolved_at']:
+        for ts_field in ['created_at', 'updated_at', 'resolved_at', 'archived_at']:
             if d.get(ts_field) and hasattr(d[ts_field], 'isoformat'):
                 d[ts_field] = d[ts_field].isoformat()
         if 'created_at' in d:
@@ -1040,11 +1189,14 @@ class KnowledgeGraphMixin:
             """
             WITH RECURSIVE chain(id) AS (
                 SELECT dst_id FROM knowledge.discovery_edges
-                WHERE src_id = $1 AND edge_type = 'supersedes'
+                WHERE src_id = $1
+                  AND edge_type = 'supersedes'
+                  AND NOT COALESCE((metadata->>'inactive_on_reopen')::boolean, false)
                 UNION
                 SELECT e.dst_id FROM knowledge.discovery_edges e
                 JOIN chain c ON e.src_id = c.id
                 WHERE e.edge_type = 'supersedes'
+                  AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
             )
             SELECT 1 FROM chain WHERE id = $2 LIMIT 1
             """,
@@ -1062,7 +1214,10 @@ class KnowledgeGraphMixin:
             INSERT INTO knowledge.discovery_edges (
                 src_id, dst_id, edge_type, response_type, weight, created_by
             ) VALUES ($1, $2, 'supersedes', 'supersedes', 1.0, $3)
-            ON CONFLICT (src_id, dst_id, edge_type) DO NOTHING
+            ON CONFLICT (src_id, dst_id, edge_type) DO UPDATE
+            SET metadata = COALESCE(knowledge.discovery_edges.metadata, '{}'::jsonb) - 'inactive_on_reopen',
+                created_by = COALESCE(EXCLUDED.created_by, knowledge.discovery_edges.created_by)
+            WHERE COALESCE((knowledge.discovery_edges.metadata->>'inactive_on_reopen')::boolean, false)
             """,
             new_id,
             old_id,
@@ -1133,6 +1288,10 @@ class KnowledgeGraphMixin:
                     if key in effective_updates:
                         params.append(effective_updates[key])
                         set_parts.append(f"{key} = ${len(params)}")
+                if "provenance" in effective_updates:
+                    prov_val = effective_updates["provenance"]
+                    params.append(json.dumps(prov_val) if prov_val is not None else None)
+                    set_parts.append(f"provenance = ${len(params)}::jsonb")
                 if "updated_at" in effective_updates:
                     val = effective_updates["updated_at"]
                     if isinstance(val, str):
@@ -1151,7 +1310,7 @@ class KnowledgeGraphMixin:
                         await set_notice_actor(conn, actor)
                     row = await conn.fetchrow(
                         f"UPDATE knowledge.discoveries SET {', '.join(set_parts)} "
-                        "WHERE id = $1 RETURNING id, status, resolved_at, updated_at, severity, type, summary, details, tags, closure_class, closure_evidence",
+                        "WHERE id = $1 RETURNING id, status, resolved_at, updated_at, severity, type, summary, details, tags, closure_class, closure_evidence, provenance",
                         *params,
                     )
                     if row is not None:
@@ -1174,32 +1333,448 @@ class KnowledgeGraphMixin:
             out["notes_problem"] = notes_problem
         return out
 
+    async def kg_resolve_supersession(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve supersession chains to active terminal leaves with conflict/dead-end metadata.
+
+        Fetches the reachable active ``supersedes`` subgraph via a single-column
+        ``WITH RECURSIVE reach(node_id)`` CTE (``UNION``-deduplicated so every
+        reachable vertex and edge is scanned once in ``O(V_sub + E_sub)`` SQL
+        work, avoiding quadratic reachability pairs on long chains or layered
+        diamonds), then runs reverse-Kahn sink peeling in Python (``O(V_sub +
+        E_sub)``) to detect cycle-reaching nodes without path blowup. Orders
+        active replacements newest-first with a deterministic ``(node_ts,
+        edge_ts, id)`` tie-breaker.
+        """
+        if not discovery_ids:
+            return {}
+        from collections import deque
+
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                WITH RECURSIVE reach(node_id) AS (
+                    SELECT unnest($1::text[])
+                    UNION
+                    SELECT e.src_id
+                    FROM reach r
+                    JOIN knowledge.discovery_edges e
+                      ON e.dst_id = r.node_id
+                     AND e.edge_type = 'supersedes'
+                     AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
+                )
+                SELECT
+                    e.dst_id AS u,
+                    e.src_id AS v,
+                    e.created_at AS edge_created_at,
+                    d.id AS node_exists,
+                    COALESCE(d.status, 'open') AS status,
+                    d.closure_class AS closure_class,
+                    d.created_at AS node_created_at
+                FROM reach r
+                JOIN knowledge.discovery_edges e
+                  ON e.dst_id = r.node_id
+                 AND e.edge_type = 'supersedes'
+                 AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
+                LEFT JOIN knowledge.discoveries d
+                  ON d.id = e.src_id
+                """,
+                discovery_ids,
+            )
+
+        if not rows:
+            return {}
+
+        def _ts_key(val: Any) -> str:
+            if val is None:
+                return ""
+            return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+        out_adj: Dict[str, set[str]] = {}
+        rev_adj: Dict[str, set[str]] = {}
+        vertices: set[str] = set()
+        node_info: Dict[str, Dict[str, Any]] = {}
+        max_in_edge_ts: Dict[str, str] = {}
+
+        for row in rows:
+            u = str(row["u"]) if row["u"] else ""
+            v = str(row["v"]) if row["v"] else ""
+            if not u or not v:
+                continue
+            vertices.add(u)
+            vertices.add(v)
+            out_adj.setdefault(u, set()).add(v)
+            rev_adj.setdefault(v, set()).add(u)
+            e_ts = _ts_key(row["edge_created_at"])
+            if e_ts >= max_in_edge_ts.get(v, ""):
+                max_in_edge_ts[v] = e_ts
+            if v not in node_info:
+                node_info[v] = {
+                    "node_exists": row["node_exists"],
+                    "status": str(row["status"] or "open"),
+                    "closure_class": str(row["closure_class"] or ""),
+                    "node_ts": _ts_key(row["node_created_at"]),
+                }
+
+        # Reverse Kahn's sink peeling: `v in acyclic` iff `v` cannot reach any cycle.
+        rem_out: Dict[str, int] = {x: len(out_adj.get(x, ())) for x in vertices}
+        peel_q: deque[str] = deque(x for x, deg in rem_out.items() if deg == 0)
+        acyclic: set[str] = set()
+        while peel_q:
+            sink = peel_q.popleft()
+            acyclic.add(sink)
+            for pred in rev_adj.get(sink, ()):
+                rem_out[pred] -= 1
+                if rem_out[pred] == 0:
+                    peel_q.append(pred)
+
+        invalid_classes = {"obsolete", "duplicate", "not_reproducible"}
+        out: Dict[str, Dict[str, Any]] = {}
+        for root in dict.fromkeys(str(d) for d in discovery_ids if d):
+            direct_neighbors = out_adj.get(root)
+            if not direct_neighbors:
+                continue
+            active_scores: Dict[str, tuple[str, str, str]] = {}
+            contested_scores: Dict[str, tuple[str, str, str]] = {}
+            direct_scores: Dict[str, tuple[str, str, str]] = {}
+            leaf_timestamps: Dict[str, str] = {}
+            truncated = root not in acyclic
+
+            for d_curr in direct_neighbors:
+                if d_curr == root:
+                    truncated = True
+                    continue
+                d_meta = node_info.get(d_curr) or {}
+                d_node_ts = d_meta.get("node_ts") or ""
+                d_edge_ts = max_in_edge_ts.get(d_curr, "")
+                direct_scores[d_curr] = (d_node_ts or d_edge_ts, d_edge_ts, d_curr)
+
+            visited: set[str] = set()
+            bfs: deque[str] = deque(direct_neighbors)
+            while bfs:
+                curr = bfs.popleft()
+                if curr in visited:
+                    continue
+                visited.add(curr)
+                if curr == root or curr not in acyclic:
+                    truncated = True
+                further = out_adj.get(curr)
+                if further:
+                    for nxt in further:
+                        if nxt not in visited:
+                            bfs.append(nxt)
+                    continue
+                meta = node_info.get(curr)
+                if not meta or meta["node_exists"] is None or curr == root:
+                    continue
+                node_ts = meta["node_ts"]
+                edge_ts = max_in_edge_ts.get(curr, "")
+                score = (node_ts or edge_ts, edge_ts, curr)
+                leaf_timestamps[curr] = node_ts or edge_ts
+                status = meta["status"]
+                closure_class = meta["closure_class"]
+                if status == "disputed":
+                    contested_scores[curr] = score
+                elif status in ("superseded", "wont_fix") or closure_class in invalid_classes:
+                    continue
+                else:
+                    active_scores[curr] = score
+
+            active = [
+                cid
+                for cid, _sc in sorted(active_scores.items(), key=lambda kv: kv[1], reverse=True)
+            ]
+            contested = [
+                cid
+                for cid, _sc in sorted(contested_scores.items(), key=lambda kv: kv[1], reverse=True)
+                if cid not in active_scores
+            ]
+            direct = [
+                cid
+                for cid, _sc in sorted(direct_scores.items(), key=lambda kv: kv[1], reverse=True)
+            ]
+            out[root] = {
+                "active": active,
+                "contested": contested,
+                "direct": direct,
+                "leaf_timestamps": leaf_timestamps,
+                "had_edges": True,
+                "truncated": truncated,
+            }
+        return out
+
     async def kg_get_superseded_by(
         self,
         discovery_ids: List[str],
     ) -> Dict[str, List[str]]:
-        """Map each discovery id to replacement ids that supersede it."""
+        """Map each discovery id to active terminal replacement ids, newest first."""
+        resolved = await self.kg_resolve_supersession(discovery_ids)
+        return {
+            did: list(info["active"])
+            for did, info in resolved.items()
+            if info.get("active")
+        }
+
+    async def kg_resolve_corrections(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Resolve direct corrections of each discovery, newest first.
+
+        Does NOT collapse correction-of-correction reply chains (a nested
+        correction may retract the first correction rather than replace the
+        parent), but DOES follow ``supersedes`` edges when a correction was
+        itself superseded by an updated finding. Filters out corrections closed
+        with ``closure_class`` in ``('obsolete', 'duplicate', 'not_reproducible')``
+        or ``status = 'wont_fix'``, separates ``disputed`` corrections into
+        ``contested``, and checks stored ``target_claim_sha256`` hashes against
+        the parent's current primary claim content.
+        """
         if not discovery_ids:
             return {}
+        from src.knowledge_graph import compute_claim_content_sha256
+
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT dst_id, src_id
-                FROM knowledge.discovery_edges
-                WHERE dst_id = ANY($1::text[]) AND edge_type = 'supersedes'
-                ORDER BY created_at ASC, src_id ASC
+                SELECT
+                    c.response_to_id,
+                    c.id,
+                    COALESCE(c.status, 'open') AS status,
+                    c.closure_class AS closure_class,
+                    c.created_at AS created_at,
+                    c.provenance AS provenance,
+                    EXISTS (
+                        SELECT 1
+                        FROM knowledge.discovery_edges e
+                        WHERE e.dst_id = c.id
+                          AND e.edge_type = 'supersedes'
+                          AND NOT COALESCE((e.metadata->>'inactive_on_reopen')::boolean, false)
+                    ) AS has_supersedes_edge,
+                    p.summary AS parent_summary,
+                    p.details AS parent_details,
+                    p.provenance AS parent_provenance
+                FROM knowledge.discoveries c
+                LEFT JOIN knowledge.discoveries p ON p.id = c.response_to_id
+                WHERE c.response_to_id = ANY($1::text[])
+                  AND c.response_type IN ('correction', 'supersedes')
+                  AND c.id <> c.response_to_id
+                ORDER BY c.created_at DESC, c.id DESC
                 """,
                 discovery_ids,
             )
-        out: Dict[str, List[str]] = {}
+
+        invalid_classes = {"obsolete", "duplicate", "not_reproducible"}
+
+        def _corr_ts(val: Any) -> str:
+            if val is None:
+                return ""
+            return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+        superseded_corr_ids = list(
+            dict.fromkeys(
+                str(r["id"])
+                for r in rows
+                if r.get("id")
+                and bool(r.get("has_supersedes_edge"))
+                and str(r.get("status") or "open") not in ("disputed", "wont_fix")
+                and str(r.get("closure_class") or "") not in invalid_classes
+            )
+        )
+        sup_map: Dict[str, Dict[str, Any]] = (
+            await self.kg_resolve_supersession(superseded_corr_ids)
+            if superseded_corr_ids
+            else {}
+        )
+
+        def _extract_target_sha(raw_prov: Any) -> Optional[str]:
+            if isinstance(raw_prov, str):
+                try:
+                    raw_prov = json.loads(raw_prov)
+                except Exception:
+                    raw_prov = None
+            if isinstance(raw_prov, dict):
+                val = raw_prov.get("target_claim_sha256")
+                if isinstance(val, str) and val:
+                    return val
+            return None
+
+        direct_target_sha_by_pair: Dict[tuple[str, str], Optional[str]] = {}
+        seen_row_ids: set[str] = set()
         for row in rows:
-            dst = row["dst_id"]
-            src = row["src_id"]
-            if dst and src:
-                bucket = out.setdefault(dst, [])
-                if src not in bucket:
-                    bucket.append(src)
-        return out
+            rid = str(row["id"]) if row.get("id") else ""
+            r_target = str(row["response_to_id"]) if row.get("response_to_id") else ""
+            if rid:
+                seen_row_ids.add(rid)
+                if r_target:
+                    direct_target_sha_by_pair[(rid, r_target)] = _extract_target_sha(
+                        row.get("provenance")
+                    )
+
+        missing_rep_ids = list(
+            dict.fromkeys(
+                str(rep_id)
+                for info in sup_map.values()
+                for rep_id in (info.get("active") or [])
+                if rep_id and str(rep_id) not in seen_row_ids
+            )
+        )
+        if missing_rep_ids:
+            async with self.acquire() as conn:
+                rep_rows = await conn.fetch(
+                    """
+                    SELECT id, response_to_id, provenance
+                    FROM knowledge.discoveries
+                    WHERE id = ANY($1::text[])
+                    """,
+                    missing_rep_ids,
+                )
+            for rr in rep_rows:
+                rid = str(rr["id"]) if rr.get("id") else ""
+                r_target = str(rr["response_to_id"]) if rr.get("response_to_id") else ""
+                if rid and r_target:
+                    direct_target_sha_by_pair[(rid, r_target)] = _extract_target_sha(
+                        rr.get("provenance")
+                    )
+
+        parent_hashes: Dict[str, Optional[str]] = {}
+        out: Dict[str, Dict[str, Any]] = {}
+
+        for row in rows:
+            parent_id = row["response_to_id"]
+            corr_id = str(row["id"]) if row.get("id") else ""
+            if not parent_id or not corr_id or corr_id == parent_id:
+                continue
+            bucket = out.setdefault(
+                parent_id,
+                {
+                    "active_scores": {},
+                    "contested_scores": {},
+                    "active_target_shas": {},
+                    "truncated": False,
+                },
+            )
+            if parent_id not in parent_hashes:
+                p_sum = row.get("parent_summary")
+                p_det = row.get("parent_details")
+                p_prov = row.get("parent_provenance")
+                if isinstance(p_prov, str):
+                    try:
+                        p_prov = json.loads(p_prov)
+                    except Exception:
+                        p_prov = None
+                parent_hashes[parent_id] = (
+                    compute_claim_content_sha256(
+                        p_sum,
+                        p_det,
+                        p_prov if isinstance(p_prov, dict) else None,
+                    )
+                    if (p_sum is not None or p_det is not None)
+                    else None
+                )
+
+            recorded_target_sha = direct_target_sha_by_pair.get((corr_id, str(parent_id)))
+
+            status = str(row.get("status") or "open")
+            closure_class = str(row.get("closure_class") or "")
+            row_ts = _corr_ts(row.get("created_at"))
+
+            if status == "disputed":
+                score = (row_ts, corr_id)
+                prev = bucket["contested_scores"].get(corr_id)
+                if prev is None or score > prev:
+                    bucket["contested_scores"][corr_id] = score
+            elif status == "wont_fix" or closure_class in invalid_classes:
+                continue
+            elif bool(row.get("has_supersedes_edge")):
+                sup_info = sup_map.get(corr_id) or {}
+                if sup_info.get("truncated"):
+                    bucket["truncated"] = True
+                leaf_ts_map = sup_info.get("leaf_timestamps") or {}
+                for rep_id in sup_info.get("active") or []:
+                    rep_str = str(rep_id)
+                    if rep_str != parent_id:
+                        score = (str(leaf_ts_map.get(rep_id) or row_ts), rep_str)
+                        prev = bucket["active_scores"].get(rep_str)
+                        if prev is None or score > prev:
+                            bucket["active_scores"][rep_str] = score
+                        rep_own_sha = direct_target_sha_by_pair.get((rep_str, str(parent_id)))
+                        eff_sha = rep_own_sha if rep_own_sha else recorded_target_sha
+                        if eff_sha and (rep_own_sha or rep_str not in bucket["active_target_shas"]):
+                            bucket["active_target_shas"][rep_str] = eff_sha
+                for crep_id in sup_info.get("contested") or []:
+                    if crep_id != parent_id:
+                        score = (str(leaf_ts_map.get(crep_id) or row_ts), str(crep_id))
+                        prev = bucket["contested_scores"].get(crep_id)
+                        if prev is None or score > prev:
+                            bucket["contested_scores"][crep_id] = score
+            elif status == "superseded":
+                continue
+            else:
+                score = (row_ts, corr_id)
+                prev = bucket["active_scores"].get(corr_id)
+                if prev is None or score > prev:
+                    bucket["active_scores"][corr_id] = score
+                if recorded_target_sha:
+                    bucket["active_target_shas"][corr_id] = recorded_target_sha
+
+        result: Dict[str, Dict[str, Any]] = {}
+        for parent_id, bucket in out.items():
+            active = [
+                cid
+                for cid, _sc in sorted(
+                    bucket["active_scores"].items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )
+            ]
+            contested = [
+                cid
+                for cid, _sc in sorted(
+                    bucket["contested_scores"].items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )
+                if cid not in bucket["active_scores"]
+            ]
+            current_sha = parent_hashes.get(parent_id)
+            target_modified = False
+            has_matching_hash = False
+            if current_sha is not None:
+                for cid in active:
+                    eff_sha = bucket["active_target_shas"].get(cid)
+                    if eff_sha:
+                        if eff_sha != current_sha:
+                            target_modified = True
+                        else:
+                            has_matching_hash = True
+            target_state: Optional[str] = None
+            if target_modified:
+                target_state = "modified_since_correction"
+            elif has_matching_hash:
+                target_state = "unchanged"
+            if active or contested or bucket["truncated"]:
+                result[parent_id] = {
+                    "active": active,
+                    "contested": contested,
+                    "target_state": target_state,
+                    "truncated": bucket["truncated"],
+                }
+        return result
+
+    async def kg_get_corrected_by(
+        self,
+        discovery_ids: List[str],
+    ) -> Dict[str, List[str]]:
+        """Map each discovery id to active entries stored as a correction of it, newest first."""
+        resolved = await self.kg_resolve_corrections(discovery_ids)
+        return {
+            did: list(info["active"])
+            for did, info in resolved.items()
+            if info.get("active")
+        }
 
     async def kg_list_supersedes_with_targets(self) -> List[Dict[str, Any]]:
         """List SQL supersession edges alongside canonical older-target fields."""
@@ -1323,6 +1898,315 @@ class KnowledgeGraphMixin:
                     """
                 )
             )
+
+    async def kg_ids_matching(
+        self,
+        *,
+        agent_id: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        created_after: Optional[datetime] = None,
+        created_before: Optional[datetime] = None,
+        filters: Optional[Dict[str, Any]] = None,
+    ) -> set[str]:
+        """Ids that pass the row filters of a semantic search; any tag matches."""
+        filters = filters or {}
+        params: List[Any] = []
+        where: List[str] = []
+        for condition, value in (
+            ("tags && ${}", tags),
+            ("created_at > ${}", created_after),
+            ("created_at < ${}", created_before),
+            ("agent_id = ${}", agent_id),
+            ("type = ${}", filters.get("type")),
+            ("severity = ${}", filters.get("severity")),
+            ("status = ${}", filters.get("status")),
+        ):
+            if value is not None and value != "":
+                params.append(value)
+                where.append(condition.format(len(params)))
+        if not filters.get("status"):
+            where += [
+                f"status IS DISTINCT FROM '{status}'"
+                for status in ("archived", "cold") if filters.get(f"exclude_{status}")
+            ]
+        sql = "SELECT id FROM knowledge.discoveries" + (" WHERE " + " AND ".join(where) if where else "")
+        async with self.acquire() as conn:
+            return {row["id"] for row in await conn.fetch(sql, *params)}
+
+    async def kg_link_counts(self, discovery_ids: List[str]) -> List[Any]:
+        """Per id: findings relating to it, replying to it and replacing it."""
+        async with self.acquire() as conn:
+            return await conn.fetch(
+                """
+                SELECT t.id,
+                  (SELECT count(*) FROM knowledge.discoveries o WHERE t.id = ANY(o.related_to)) AS related,
+                  (SELECT count(*) FROM knowledge.discoveries r WHERE r.response_to_id = t.id) AS responds,
+                  CASE
+                    WHEN COALESCE(d.status, 'open') = 'open' THEN 0
+                    ELSE (SELECT count(*) FROM knowledge.discovery_edges s
+                      WHERE s.dst_id = t.id
+                        AND s.edge_type = 'supersedes'
+                        AND NOT COALESCE((s.metadata->>'inactive_on_reopen')::boolean, false))
+                  END AS superseded
+                FROM unnest($1::text[]) AS t(id)
+                LEFT JOIN knowledge.discoveries d ON d.id = t.id
+                """,
+                discovery_ids,
+            )
+
+    async def kg_text_revision(self, discovery_id: str) -> Optional[Any]:
+        """A finding's text and the time of the edit that made it so, read together."""
+        async with self.acquire() as conn:
+            return await conn.fetchrow(
+                """
+                SELECT summary, details, COALESCE(updated_at, created_at) AS revision
+                FROM knowledge.discoveries WHERE id = $1
+                """,
+                discovery_id,
+            )
+
+    async def kg_prefix_suggestions(
+        self,
+        prefix: str,
+        limit: int = 5,
+    ) -> List[str]:
+        """Return discovery IDs starting with ``prefix`` (literal match, no LIKE wildcards)."""
+        if not prefix:
+            return []
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id
+                FROM knowledge.discoveries
+                WHERE starts_with(id, $1)
+                ORDER BY id ASC
+                LIMIT $2
+                """,
+                prefix,
+                max(1, min(int(limit), 20)),
+            )
+        return [str(r["id"]) for r in rows if r.get("id")]
+
+    async def kg_query_knowledge_flow(self, limit: int = 25) -> List[Dict[str, Any]]:
+        """Return top directed cross-agent (builder, source, links) pairs from canonical SQL."""
+        sql = """
+            WITH directed_links AS (
+                SELECT src_id, dst_id
+                FROM knowledge.discovery_edges
+                WHERE edge_type = 'related'
+                UNION
+                SELECT d.id AS src_id, rel AS dst_id
+                FROM knowledge.discoveries d
+                CROSS JOIN LATERAL unnest(COALESCE(d.related_to, ARRAY[]::text[])) AS rel
+                WHERE rel IS NOT NULL AND rel <> '' AND rel <> d.id
+            )
+            SELECT
+                src.agent_id AS builder,
+                dst.agent_id AS source,
+                COUNT(*)::bigint AS links
+            FROM directed_links l
+            JOIN knowledge.discoveries src ON src.id = l.src_id
+            JOIN knowledge.discoveries dst ON dst.id = l.dst_id
+            WHERE src.agent_id IS NOT NULL
+              AND dst.agent_id IS NOT NULL
+              AND src.agent_id <> dst.agent_id
+            GROUP BY src.agent_id, dst.agent_id
+            ORDER BY links DESC, src.agent_id ASC, dst.agent_id ASC
+            LIMIT $1
+        """
+        async with self.acquire() as conn:
+            rows = await conn.fetch(sql, max(1, min(int(limit), 100)))
+        return [dict(r) for r in rows]
+
+    async def kg_tags_with_discoveries(self) -> List[Dict[str, Any]]:
+        """Return all (tag_name, discovery_id) pairs from canonical SQL discoveries."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT expanded.tag AS tag_name, d.id AS discovery_id
+                FROM knowledge.discoveries d
+                CROSS JOIN LATERAL unnest(COALESCE(d.tags, ARRAY[]::text[])) AS expanded(tag)
+                WHERE expanded.tag IS NOT NULL AND expanded.tag <> ''
+                """
+            )
+        return [dict(r) for r in rows]
+
+    async def kg_link_discoveries_sql(
+        self,
+        edges: List[Dict[str, str]],
+        *,
+        weight: float = 1.0,
+        reason: Optional[str] = None,
+    ) -> int:
+        """Persist manual ``related`` edges and ``related_to`` array links atomically."""
+        if not edges:
+            return 0
+        edge_meta = json.dumps({"reason": reason}) if reason else None
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                for edge in edges:
+                    await conn.execute(
+                        """
+                        INSERT INTO knowledge.discovery_edges (
+                            src_id, dst_id, edge_type, response_type, weight, metadata
+                        ) VALUES ($1, $2, 'related', NULL, $3, $4::jsonb)
+                        ON CONFLICT (src_id, dst_id, edge_type) DO UPDATE SET
+                            weight = EXCLUDED.weight,
+                            metadata = COALESCE(EXCLUDED.metadata, knowledge.discovery_edges.metadata)
+                        """,
+                        edge["from"],
+                        edge["to"],
+                        weight,
+                        edge_meta,
+                    )
+                    await conn.execute(
+                        """
+                        UPDATE knowledge.discoveries
+                        SET related_to = array_append(COALESCE(related_to, ARRAY[]::text[]), $2)
+                        WHERE id = $1
+                          AND NOT ($2 = ANY(COALESCE(related_to, ARRAY[]::text[])))
+                        """,
+                        edge["from"],
+                        edge["to"],
+                    )
+        return len(edges)
+
+    async def kg_list_concept_ids(self) -> List[str]:
+        """Return all persisted concept IDs from ``knowledge.concepts``."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch("SELECT concept_id FROM knowledge.concepts")
+        return [r["concept_id"] for r in rows]
+
+    async def kg_delete_concepts(self, concept_ids: List[str]) -> List[str]:
+        """Delete stale concepts by ID (cascades membership and relation edges)."""
+        if not concept_ids:
+            return []
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                "DELETE FROM knowledge.concepts WHERE concept_id = ANY($1::text[]) RETURNING concept_id",
+                concept_ids,
+            )
+        return [r["concept_id"] for r in rows]
+
+    async def kg_upsert_concept_and_members(
+        self,
+        concept_id: str,
+        label: str,
+        source_tags: List[str],
+        discovery_ids: List[str],
+    ) -> int:
+        """Atomically upsert one concept row and replace its membership links."""
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO knowledge.concepts (concept_id, label, source_tags, updated_at)
+                    VALUES ($1, $2, $3, now())
+                    ON CONFLICT (concept_id) DO UPDATE SET
+                        label = EXCLUDED.label,
+                        source_tags = EXCLUDED.source_tags,
+                        updated_at = now()
+                    """,
+                    concept_id,
+                    label,
+                    list(source_tags),
+                )
+                await conn.execute(
+                    "DELETE FROM knowledge.discovery_concepts WHERE concept_id = $1",
+                    concept_id,
+                )
+                if discovery_ids:
+                    await conn.executemany(
+                        """
+                        INSERT INTO knowledge.discovery_concepts (discovery_id, concept_id)
+                        VALUES ($1, $2)
+                        ON CONFLICT (discovery_id, concept_id) DO NOTHING
+                        """,
+                        [(disc_id, concept_id) for disc_id in discovery_ids],
+                    )
+        return len(discovery_ids)
+
+    async def kg_replace_concept_relations(
+        self,
+        concept_ids: List[str],
+        relations: List[tuple[str, str, float]],
+    ) -> int:
+        """Atomically replace all pairwise concept relations for ``concept_ids``."""
+        if not concept_ids:
+            return 0
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    DELETE FROM knowledge.concept_relations
+                    WHERE src_concept_id = ANY($1::text[]) OR dst_concept_id = ANY($1::text[])
+                    """,
+                    concept_ids,
+                )
+                if relations:
+                    await conn.executemany(
+                        """
+                        INSERT INTO knowledge.concept_relations (
+                            src_concept_id, dst_concept_id, strength, updated_at
+                        ) VALUES ($1, $2, $3, now())
+                        ON CONFLICT (src_concept_id, dst_concept_id) DO UPDATE SET
+                            strength = EXCLUDED.strength,
+                            updated_at = now()
+                        """,
+                        relations,
+                    )
+        return len(relations)
+
+    async def kg_clear_concept_relations(self, concept_ids: List[str]) -> None:
+        """Delete existing relations involving any of ``concept_ids``."""
+        if not concept_ids:
+            return
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                DELETE FROM knowledge.concept_relations
+                WHERE src_concept_id = ANY($1::text[]) OR dst_concept_id = ANY($1::text[])
+                """,
+                concept_ids,
+            )
+
+    async def kg_upsert_concept_relation(
+        self,
+        src_concept_id: str,
+        dst_concept_id: str,
+        strength: float,
+    ) -> None:
+        """Upsert a pairwise concept relation strength."""
+        async with self.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO knowledge.concept_relations (
+                    src_concept_id, dst_concept_id, strength, updated_at
+                ) VALUES ($1, $2, $3, now())
+                ON CONFLICT (src_concept_id, dst_concept_id) DO UPDATE SET
+                    strength = EXCLUDED.strength,
+                    updated_at = now()
+                """,
+                src_concept_id,
+                dst_concept_id,
+                strength,
+            )
+
+    async def kg_ids_needing_vector(self, model_name: str, *, after: str, limit: int) -> List[str]:
+        """Ids past ``after`` without this model's vector of their current revision."""
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT d.id
+                FROM knowledge.discoveries d
+                LEFT JOIN core.discovery_embeddings e ON e.discovery_id = d.id AND e.model_name = $1
+                WHERE d.id > $2
+                  AND (e.discovery_id IS NULL OR e.updated_at IS DISTINCT FROM COALESCE(d.updated_at, d.created_at))
+                ORDER BY d.id LIMIT $3
+                """,
+                model_name, after, limit,
+            )
+        return [row["id"] for row in rows]
 
     async def kg_backfill_supersedes_edges(
         self,

@@ -96,7 +96,8 @@ not inferred.
     "policy_applied": false,
     "confidence_reported": 0,
     "confidence_effective": 0,
-    "confidence_dampened": false
+    "confidence_dampened": false,
+    "confidence_statement_source": "stated"
   }
 }
 ```
@@ -120,7 +121,10 @@ present only when the server computed the behavioral sensor on that check-in.
 No policy reads them.
 
 `self_report` records what the agent stated on the check-in: its confidence as
-reported and as used after identity-assurance dampening. It is measurement-only.
+reported, as used after identity-assurance dampening, and
+`confidence_statement_source` (`"stated"`, `"capped"`, `"defaulted"` when a
+relay default supplied the numeric value rather than the caller, or
+`"not_stated"` when confidence was omitted). It is measurement-only.
 It exists so a calibration referent can pair stated confidence with outcomes
 something else verified; before it, confidence survived only on self-reported
 outcome rows, too sparse to pair (contract ledger row 48). `null` means the
@@ -153,13 +157,15 @@ cannot show. It is `null` when the sensor produced no component record. It is
 measurement-only: it changes no E/I/S/V value and policy never reads it. The
 compact summary carries the mean as `unobserved_share`.
 
-`derivation.calibration_signal` distinguishes the currently deployed,
-lifetime fleet aggregate from an additive agent-scoped candidate. New
-attributed outcome pairs carry UTC activity timestamps, and the candidate
-requires five samples in a bin plus activity within seven days. Legacy fleet
-bins have no timestamps, so their freshness is explicitly unknown. The
-candidate is shadow telemetry only and does not change I, policy, or
-enforcement.
+`derivation.calibration_signal` records both the legacy fleet strategic
+aggregate and the per-agent calibration signal. Under the default `SN1`
+posture (`UNITARES_PER_AGENT_I_CALIBRATION=1`), eligible per-agent tactical
+calibration feeds `I` (while unread `I` holds under `HU1`), and the legacy
+fleet aggregate is retained for provenance only unless
+`UNITARES_PER_AGENT_I_CALIBRATION=0` restores it. New attributed outcome pairs
+carry UTC activity timestamps, and per-agent calibration applies its freshness
+and sample eligibility gates; legacy fleet bins have no timestamps, so their
+freshness is explicitly unknown.
 
 ### Submitted afferents
 

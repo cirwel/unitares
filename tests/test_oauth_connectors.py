@@ -124,6 +124,93 @@ def test_supplied_pkce_is_preserved_and_wrong_verifier_rejected():
     assert exchange(client, auth_code, code_verifier=verifier).status_code == 200
 
 
+def test_authorize_rejects_implicit_head_without_changing_discovery_or_preflight():
+    client = client_app(provider(Registry()))
+    response = client.head("/authorize", follow_redirects=False)
+    assert response.status_code == 405
+    assert {method.strip() for method in response.headers["allow"].split(",")} == {"GET", "POST"}
+    assert client.head("/.well-known/oauth-authorization-server").status_code == 200
+    preflight = client.options("/token", headers={
+        "Origin": "https://client.example", "Access-Control-Request-Method": "POST",
+    })
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == "*"
+
+
+def test_origin_only_resource_matches_browser_url_in_metadata_and_provider():
+    # OAuth settings are built at import time. Use a fresh interpreter so the
+    # test exercises production startup without reloading the shared server.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UNITARES_OAUTH_")}
+    env.update(UNITARES_OAUTH_ISSUER_URL="https://issuer.example",
+               UNITARES_OAUTH_RESOURCE_URL="https://server.example")
+    script = """
+from mcp.server.auth.routes import create_protected_resource_routes
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
+from src.mcp_server import _auth_settings, _oauth_provider
+
+routes = create_protected_resource_routes(
+    _auth_settings.resource_server_url, [_auth_settings.issuer_url],
+)
+metadata = TestClient(Starlette(routes=routes)).get("/.well-known/oauth-protected-resource")
+assert metadata.json()["resource"] == _oauth_provider.resource_url == "https://server.example/"
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+                   env=env, check=True, timeout=120)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_every_explicit_resource_must_match_the_configured_target(method):
+    url = "https://server.example/mcp"
+    client = client_app(GovernanceOAuthProvider(connector_registry=Registry(), resource_url=url))
+    fields = {"client_id": ID, "redirect_uri": CALLBACK, "response_type": "code"}
+    for bad in ("", url + "/", "https://other.example/mcp", [url + "/", url]):
+        fields["resource"] = bad
+        args = {"params": fields} if method == "GET" else {"data": fields}
+        response = client.request(method, "/authorize", **args, follow_redirects=False)
+        assert response.status_code == 400
+        assert response.json()["error"] == "invalid_target"
+
+
+def test_wrong_token_target_does_not_consume_code_or_refresh_grant():
+    url = "https://server.example/mcp"
+    p = GovernanceOAuthProvider(connector_registry=Registry(), resource_url=url)
+    client = client_app(p)
+    grant = code(client, resource=url)
+    denied = exchange(client, grant, resource=url + "/")
+    assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+    tokens = exchange(client, grant, resource=url).json()
+    fields = {"client_id": ID, "client_secret": SECRET, "grant_type": "refresh_token",
+              "refresh_token": tokens["refresh_token"]}
+    denied = client.post("/token", data={**fields, "resource": "https://other.example/mcp"},
+                         headers={"Origin": "https://client.example"})
+    assert denied.status_code == 400 and denied.json()["error"] == "invalid_target"
+    assert denied.headers["access-control-allow-origin"] == "*"
+    rotated = client.post("/token", data=fields).json()
+    assert asyncio.run(p.load_access_token(rotated["access_token"])).resource == url
+
+
+def test_legacy_multipart_grants_obey_the_same_resource_check():
+    from src.oauth_provider import build_static_client
+
+    url = "https://server.example/mcp"
+    p = GovernanceOAuthProvider(resource_url=url, connector_registry=Registry(),
+        static_clients=[build_static_client("legacy", "legacy-secret", [CALLBACK])])
+    client = client_app(p)
+    fields = {"client_id": "legacy", "client_secret": "legacy-secret",
+              "grant_type": "refresh_token", "refresh_token": "unknown"}
+    for target, error in [(url + "/", "invalid_target"), (url, "invalid_grant")]:
+        response = client.post("/token", files={
+            key: (None, value) for key, value in {**fields, "resource": target}.items()
+        })
+        assert response.status_code == 400 and response.json()["error"] == error
+
+
 @pytest.mark.asyncio
 async def test_managed_fallback_challenge_is_bound_to_server_secret():
     registry = Registry()
@@ -814,6 +901,12 @@ def test_connectors_route_distinguishes_oauth_startup_failure_from_unconfigured(
     r_unconfigured = TestClient(unconfigured_app).get("/auth/connectors", headers=headers)
     assert r_unconfigured.status_code == 503
     assert "OAuth is not configured on this server" in r_unconfigured.json()["error"]
+    # The link must name a setup page that exists in this repository.
+    from pathlib import Path
+
+    assert r_unconfigured.json()["setup_url"] == routes._SETUP_URL
+    assert routes._SETUP_URL.endswith("/" + routes._SETUP_DOC)
+    assert (Path(__file__).resolve().parents[1] / routes._SETUP_DOC).is_file()
 
     failed_app = Starlette()
     _register_application_routes(
@@ -830,5 +923,58 @@ def test_connectors_route_distinguishes_oauth_startup_failure_from_unconfigured(
     assert r_failed.status_code == 503
     err = r_failed.json()["error"]
     assert "OAuth startup failed on this server" in err
+    assert r_failed.json()["setup_url"] == routes._SETUP_URL
     assert "not configured" not in err
     assert "unitares_connector_" not in err
+
+
+def test_dashboard_shows_the_setup_link_from_a_failed_connector_request(tmp_path):
+    """Run the dashboard's own request and message code under Node with a 503 reply."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    root = Path(__file__).resolve().parents[1] / "dashboard" / "redesign"
+    script = r"""
+const fs = require("fs");
+const [dataPath, sectionPath, setupUrl] = process.argv.slice(2);
+const status = { textContent: "", className: "", children: [],
+  append(...parts) { this.children.push(...parts); } };
+const stub = () => ({ textContent: "", className: "", hidden: false, disabled: false, value: "",
+  addEventListener() {}, replaceChildren() {}, querySelectorAll() { return []; }, append() {} });
+const nodes = { "connector-status": status };
+global.document = {
+  getElementById: (id) => nodes[id] || (nodes[id] = stub()),
+  createElement: () => ({}), addEventListener() {}, querySelectorAll() { return []; },
+};
+global.window = global;
+global.addEventListener = () => {};
+global.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+global.sessionStorage = global.localStorage;
+global.location = { hash: "#connectors", search: "", origin: "http://127.0.0.1:8767", pathname: "/dashboard", href: "http://127.0.0.1:8767/dashboard" };
+global.history = { replaceState() {} };
+global.fetch = async () => ({ ok: false, status: 503,
+  json: async () => ({ error: "OAuth is not configured on this server.", setup_url: setupUrl }) });
+(0, eval)(fs.readFileSync(dataPath, "utf8"));
+(0, eval)(fs.readFileSync(sectionPath, "utf8"));
+const section = global.Connectors || global.ConnectorsSection;
+Promise.resolve(section.load()).then(() => {
+  const link = status.children.find((part) => part && part.href);
+  console.log(JSON.stringify({ text: status.textContent, href: link && link.href, rel: link && link.rel }));
+});
+"""
+    harness = tmp_path / "harness.js"
+    harness.write_text(script, encoding="utf-8")
+    out = subprocess.run(
+        [node, str(harness), str(root / "data.js"), str(root / "sections" / "connectors.js"), routes._SETUP_URL],
+        capture_output=True, text=True, timeout=30, check=True,
+    )
+    shown = json.loads(out.stdout.strip().splitlines()[-1])
+    assert "OAuth is not configured" in shown["text"]
+    assert shown["href"] == routes._SETUP_URL
+    assert shown["rel"] == "noopener noreferrer"
+

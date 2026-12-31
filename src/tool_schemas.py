@@ -8,6 +8,7 @@ Descriptions live in tool_descriptions.py to keep this file compact.
 import os
 import importlib
 import inspect
+import re
 from typing import Any
 
 from mcp.types import Tool
@@ -57,6 +58,7 @@ def _load_pydantic_schemas():
         "src.mcp_handlers.schemas.admin",
         "src.mcp_handlers.schemas.dashboard",
         "src.mcp_handlers.schemas.skills",  # S15-a
+        "src.mcp_handlers.schemas.file_claim",
         # progress_flat was missing from this list until 2026-08-29, so
         # record_progress_pulse fell through to the auto-discovery branch below
         # and advertised an empty stub schema even though the handler validates
@@ -195,12 +197,13 @@ def _validate_consolidated_tool_order(
 
 
 def first_line(s: str | None) -> str:
-    """The first non-empty line of a description, stripped.
+    """The first non-empty line (the routing line) of a description, stripped.
 
-    This is the description ``tools/list`` serves under the default short
-    verbosity, and since 2026-09-12 also the one full ``list_tools`` and the
-    compact ``describe_tool`` view serve for an advertised name. The lite
-    ``list_tools`` handshake is names-only.
+    Under the default short verbosity, ``tools/list`` serves the full summary
+    paragraph (Line 1 routing line plus optional compact Block 2 cues); full
+    ``list_tools`` and compact ``describe_tool`` serve this first line so every
+    discovery surface opens with the same routing line. The lite ``list_tools``
+    handshake is names-only.
     """
     if not s:
         return ""
@@ -268,6 +271,18 @@ def _hide_auto_injected_identity(schema: Any) -> Any:
     return schema
 
 
+def _consult_model_hints() -> str:
+    """Comma-separated local model examples published to all MCP clients (up to three)."""
+    hints = []
+    for item in os.getenv("UNITARES_CONSULT_MODEL_HINTS", "").split(","):
+        name = item.strip()
+        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,47}", name) and name not in hints:
+            hints.append(name)
+            if len(hints) == 3:
+                break
+    return ", ".join(hints)
+
+
 def advertised_input_schema(
     tool_name: str,
     schema: Any,
@@ -307,6 +322,13 @@ def advertised_input_schema(
     if tool_name in _HIDE_IDENTITY_PARAMS_TOOLS:
         schema = _hide_auto_injected_identity(schema)
     schema = apply_field_description_mode(schema, field_descriptions, budget=budget)
+    # Only publish operator-selected examples. Registration must work offline
+    # and tool descriptions can reach clients outside the local machine.
+    if tool_name == "consult" and isinstance(schema, dict):
+        model = schema.get("properties", {}).get("model")
+        if isinstance(model, dict) and "description" in model:
+            if hints := _consult_model_hints():
+                model["description"] += f" Local examples: {hints}."
     schema = apply_property_title_mode(
         schema, resolve_property_title_mode(property_titles)
     )
@@ -346,7 +368,7 @@ def get_tool_definitions(
     field_description_mode = resolve_field_description_mode(field_descriptions)
     brief_budget = resolve_brief_budget()
 
-    from src.tool_descriptions import TOOL_DESCRIPTIONS
+    from src.tool_descriptions import TOOL_DESCRIPTIONS, TOOL_SUMMARIES, split_description
 
     schemas = get_pydantic_schemas()
     _validate_consolidated_tool_order(schemas)
@@ -387,7 +409,7 @@ def get_tool_definitions(
             if getattr(td, "hidden", False):
                 continue
 
-            desc = getattr(td, "description", None) or f"Tool: {tn}"
+            desc = TOOL_DESCRIPTIONS.get(tn) or getattr(td, "description", None) or f"Tool: {tn}"
 
             if getattr(td, "deprecated", False):
                 superseded_by = getattr(td, "superseded_by", None)
@@ -430,7 +452,10 @@ def get_tool_definitions(
             ),
         )
         if verbosity == "short":
-            t.description = first_line(t.description)
+            if t.name in TOOL_SUMMARIES and not (t.description or "").startswith("[DEPRECATED"):
+                t.description = TOOL_SUMMARIES[t.name]
+            else:
+                t.description = split_description(t.description)[0] or first_line(t.description)
         # The machine-readable half of the same statement the description
         # makes in prose (src/tool_annotations.py). Both Tool() sites above
         # funnel through this loop, so stdio, REST and the FastMCP registrar

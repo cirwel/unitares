@@ -1,0 +1,29 @@
+{
+  "schema": "unitares.skill_attestation.v1",
+  "skill": "unitares-dashboard",
+  "verified_at": "2026-12-25T09:33:16Z",
+  "verified_date": "2026-12-25",
+  "verifier": "Antigravity (gemini-4-carbon-high): re-checked dashboard inflection tape instrument/legacy provenance handling and idle resident wording",
+  "source_digests": {
+    "unitares/dashboard/EXTENSIONS.md": "4716d2889f87ef55",
+    "unitares/dashboard/redesign/app.html": "52a9be42aa316eb1",
+    "unitares/dashboard/redesign/data.js": "058eb900a7085c4d",
+    "unitares/dashboard/redesign/sections/connectors.js": "541c5fa3dba14b3d",
+    "unitares/dashboard/redesign/sections/eisv.js": "ab8fbe1c7531c7b4",
+    "unitares/dashboard/redesign/sections/knowledge-flow.js": "c8f60496ac6b245f",
+    "unitares/dashboard/redesign/sections/risk.js": "612efbee4272b06b",
+    "unitares/dashboard/redesign/snapshot.js": "663fcf8dede3b3db",
+    "unitares/dashboard/redesign/tokens.css": "ffad3d92c1033924",
+    "unitares/dashboard/redesign/ws.js": "5cf2d3484b008032",
+    "unitares/src/dashboard_auth.py": "2fd0963dc806f921",
+    "unitares/src/http_routes/connectors.py": "4397034d3c844dc7",
+    "unitares/src/http_routes/dashboard.py": "3d127da722a97b53",
+    "unitares/src/http_routes/telemetry.py": "59bd561d51e5fbe8"
+  },
+  "skill_digest": "70e1890f000043df",
+  "superseded_digests": {
+    "unitares/dashboard/redesign/sections/eisv.js": [
+      "00f401ae22dbced1"
+    ]
+  }
+}

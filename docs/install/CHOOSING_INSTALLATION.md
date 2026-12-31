@@ -1,14 +1,15 @@
 # Choose one primary UNITARES installation
 
-An installation consists of the server, coordination lease plane, database,
-cache, and their configuration. Choose one primary installation per machine
+The one-command install starts a local server with its own PostgreSQL
+database and file lease service. The Docker stack adds Redis and a separate
+lease service. Choose one primary installation per machine
 and connect clients to its endpoint. Installing a second copy does not migrate
 the first copy's data or switch its clients.
 
 ## Available paths
 
 - **One command, recommended on your own machine:** `uvx unitares`, on macOS or
-  Linux. It brings its own database. Follow the
+  Linux (including WSL). Follow the
   [installation manual](../manual/02-install.md#on-your-own-machine).
 - **Homebrew preview, for Apple Silicon desktop Macs:** the published
   [cirwel/unitares tap](https://github.com/cirwel/homebrew-unitares) installs the
@@ -35,11 +36,12 @@ schema when they were already stopped). Formula hooks never migrate the database
 The tap still builds from source and does not publish bottles, so it remains a
 preview. Choose the path whose operating procedure fits your host.
 
-Installation method and optional capabilities are separate choices. Semantic
-search needs embeddings; model-assisted consultation needs a configured model.
-Neither capability appears merely by changing Docker to Homebrew. The manual's
-[capability table](../manual/03-running-the-server.md#38-parts-you-can-switch-on-or-off)
-names the defaults and the explicit setup for each feature.
+Search defaults depend on the **version** as well as the installation method.
+[Compare the promoted release with current source](../manual/02-install.md#what-your-version-supports)
+before configuring local or Docker search. For Homebrew, check the installed
+formula and its `native.env`. Upgrades keep existing settings. The search model
+cannot answer consultations. [Choose a model](../manual/02-install.md#choose-a-model-optional)
+for that separately.
 
 ## Before creating another installation
 

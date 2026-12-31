@@ -58,7 +58,9 @@ def test_history_export_location():
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"{test_agent_id}_history_{timestamp}.json"
     
-    history_dir = project_root / "data" / "history"
+    from src import agent_monitor_state as ams
+
+    history_dir = Path(ams.project_root) / "data" / "history"
     history_dir.mkdir(parents=True, exist_ok=True)
     
     history_file = history_dir / filename
@@ -103,13 +105,15 @@ def test_state_file_migration():
     """Test automatic migration from old location"""
     print("Testing state file migration...")
     
+    from src import agent_monitor_state as ams
     from src.agent_state import get_state_file
     
     test_agent_id = "test_migration"
     
     # Create file in old location
-    old_path = project_root / "data" / f"{test_agent_id}_state.json"
-    new_path = project_root / "data" / "agents" / f"{test_agent_id}_state.json"
+    state_root = Path(ams.project_root)
+    old_path = state_root / "data" / f"{test_agent_id}_state.json"
+    new_path = state_root / "data" / "agents" / f"{test_agent_id}_state.json"
     
     # Clean up first
     if new_path.exists():

@@ -54,6 +54,7 @@ def telemetry(monkeypatch):
 async def test_described_admin_telemetry_matches_bound_call(
     tool_name, window_hours, include_calibration, bound_caller, telemetry,
 ):
+    from src.interface_contract import get_public_tool_definitions
     from src.mcp_handlers.introspection.tool_introspection import handle_describe_tool
     from src.mcp_handlers.middleware.params_step import (
         inject_identity,
@@ -62,7 +63,8 @@ async def test_described_admin_telemetry_matches_bound_call(
     )
     from src.services.tool_dispatch_service import run_tool_dispatch_pipeline
 
-    described = parse_result(await handle_describe_tool({"tool_name": "admin", "lite": True}))
+    described = parse_result(await handle_describe_tool({"tool_name": "admin", "lite": False}))
+    wire_admin = next(t for t in get_public_tool_definitions("full") if t.name == "admin")
     arguments = {"action": "telemetry"} if tool_name == "admin" else {}
     if window_hours is not None:
         arguments["window_hours"] = window_hours
@@ -109,8 +111,9 @@ async def test_described_admin_telemetry_matches_bound_call(
         assert "bins" not in data["calibration"]
         assert calibration["coverage"]["status"] == "not_requested"
 
-    # The description clients actually receive must teach the scopes above.
-    description = described["description"]
-    assert "bound caller's skip rate and confidence" in description
-    assert "calibration is excluded unless include_calibration=true" in description
-    assert "fleet-wide cumulative state, not a window_hours slice" in description
+    # Both the advertised wire summary and full describe_tool must teach the scopes above
+    # (describe_tool(lite=True) carries only the <=140-char Line 1 routing line).
+    for description in (wire_admin.description or "", described["tool"]["description"]):
+        assert "bound caller's skip rate and confidence" in description
+        assert "calibration is excluded unless include_calibration=true" in description
+        assert "fleet-wide cumulative state, not a window_hours slice" in description

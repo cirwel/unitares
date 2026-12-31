@@ -555,6 +555,7 @@ async def _call_local_tool(
     )
     from src.mcp_handlers.decorators import resolve_canonical_action_and_source
     from src.services.tool_usage_recorder import (
+        is_inferred_identity_refusal,
         resolve_audit_agent_id,
         resolve_dispatch_bound_agent_id,
     )
@@ -635,10 +636,15 @@ async def _call_local_tool(
         caller_id = resolve_dispatch_bound_agent_id(arguments) or resolve_audit_agent_id(None)
         if result is not None:
             success, error_type = classify_tool_result(result)
-            final_caller = resolve_minted_agent_id(name, caller_id, result)
+            if is_inferred_identity_refusal(error_type):
+                final_caller = None
+                recorded_agent_id = None
+            else:
+                final_caller = resolve_minted_agent_id(name, caller_id, result)
+                recorded_agent_id = resolve_minted_agent_id(name, agent_id, result)
             if not nested_delegated:
                 record_tool_usage(tool_name=name,
-                                  agent_id=resolve_minted_agent_id(name, agent_id, result),
+                                  agent_id=recorded_agent_id,
                                   success=success,
                                   error_type=error_type, latency_ms=latency_ms,
                                   session_id=session_id, payload=usage_payload,
@@ -775,6 +781,16 @@ async def main():
             create_tracked_task(substrate_claims_refresh(), name="substrate_claims_refresh")
         except Exception as e:
             logger.warning(f"Could not start the substrate claims refresh: {e}", exc_info=True)
+
+        try:
+            from src.background_tasks import create_tracked_task, tactical_prediction_cleanup_task
+
+            create_tracked_task(
+                tactical_prediction_cleanup_task(interval_hours=6.0),
+                name="tactical_prediction_cleanup",
+            )
+        except Exception as e:
+            logger.warning(f"Could not start tactical prediction cleanup: {e}", exc_info=True)
 
         try:
             await load_metadata_async()

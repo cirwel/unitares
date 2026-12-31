@@ -1,0 +1,1 @@
+- **README:** a short section says that agents' reports are graded, not trusted: self-reported results stay claims, a write the server cannot tie to a registered agent is refused by default, and an agent's own drift rating does not enter its score.

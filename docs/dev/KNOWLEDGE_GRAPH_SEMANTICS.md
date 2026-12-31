@@ -21,10 +21,11 @@ builds on it. All actions route through the consolidated `knowledge(...)` tool
    `knowledge_read` event.
 3. **B responds** — `knowledge(action="store", discovery_type="note",
    response_to={"discovery_id": ..., "response_type": "answer"},
-   summary=...)` → a new discovery linked back via `response_to_id`. Traversing
-   the chain (`details` with `include_response_chain=true`) requires the AGE
-   backend (`UNITARES_KNOWLEDGE_BACKEND=age`, the compose default); on the
-   `postgres` backend only the relational `response_to_id` link exists.
+   summary=...)` → a new discovery linked back via `response_to_id` and
+   `knowledge.discovery_edges` (`edge_type='responds_to'`). Traversing the chain
+   (`details` with `include_response_chain=true`) runs directly on the unified
+   PostgreSQL backend (`UNITARES_KNOWLEDGE_BACKEND=postgres`, no Apache AGE
+   required).
 
 > Write discipline (see the shared agent contract, `AGENTS.md` / `CLAUDE.md`,
 > "Strict Identity"): **search before writing.**
@@ -44,9 +45,12 @@ knowledge(action="details", discovery_id="...", response_mode="lean")
 
 `compact` trims repeated caller identity metadata while retaining the ordinary
 discovery diagnostics. `lean` is a genuinely smaller search shape: each result
-keeps only id, one-line summary, type/status/severity, bounded tags, lifecycle
-warnings, and one relevance score. Detail previews, score maps, writer identity,
-and discovery provenance stay behind `compact`/`full` or a targeted details read.
+keeps only id, one-line summary, type/status/severity, bounded tags, writer
+attribution (`by`, `writer`, `_agent_id`), lifecycle/trust signals
+(`superseded_by`, `replacement_state`, `corrected_by`, `closure_class`,
+`closure_standard`, `verification_stale`, `annotations_incomplete`), and one
+relevance score. Detail previews, score maps, and full discovery provenance
+stay behind `compact`/`full` or a targeted details read.
 
 Search content has three retrieval tiers, surfaced in every search response as
 `discovery_retrieval_options`:
@@ -124,15 +128,42 @@ validate membership only, not the transition. Treat the lifecycle as advisory.
 - `response_to_id` + `response_type` — relational parent link for dialectic
   chains. Response types: `extend`, `question`, `disagree`, `support`,
   `answer`, `follow_up`, `correction`, `elaboration`, `supersedes`.
-- `discovery_edges` — graph edges (AGE backend only).
+  A `correction` or `supersedes` reply leaves the parent's status alone, so
+  search, listings, exports and details report active corrections on the parent
+  as `corrected_by` (newest first). If a correction was itself superseded via
+  `knowledge.discovery_edges`, resolution follows its `supersedes` chain to the
+  active replacement; it does not collapse nested `correction` replies (which
+  may retract rather than refine an earlier correction). Corrections closed with
+  `closure_class` in `{obsolete, duplicate, not_reproducible}` or
+  `status="wont_fix"` are excluded; `disputed` corrections surface under
+  `contested_corrections`. New corrections stamp `target_claim_sha256` against
+  the parent's primary claim text so later in-place parent edits surface
+  `correction_target_state="modified_since_correction"`.
+- `knowledge.discovery_edges` — canonical PostgreSQL edge table storing
+  `related`, `responds_to`, and `supersedes` edges.
 - **supersession** — marks the old row `status="superseded"` and records a
-  `supersedes` edge to the successor. Via store (`supersedes=<old_id>`) the old
-  row's status is set to `superseded` automatically; via update
-  (`superseded_by=<new_id>`) the caller must also pass `status="superseded"`.
-  On both paths the edge recording is best-effort and depends on the AGE
-  backend being active. The `knowledge(action="supersede")` action requires the AGE
-  backend and refuses otherwise; there the edge is the primary effect and the
-  status flip is best-effort.
+  `supersedes` edge to the successor in `knowledge.discovery_edges`. Via store
+  (`supersedes=<old_id>`) and `knowledge(action="supersede")` the edge and status
+  flip are written in PostgreSQL; via update (`superseded_by=<new_id>`) the
+  caller must also pass `status="superseded"`. Reopening a row (`status="open"`)
+  clears its closure pair and soft-retires incoming `supersedes` edges in place
+  (`metadata.inactive_on_reopen = true`, recording `reopened_at` and
+  `reopened_by` under the supersession advisory lock so edge provenance is
+  preserved). On read, `superseded_by` fetches the reachable active
+  `supersedes` subgraph via a single-column `reach(node_id)` CTE (`O(V_sub +
+  E_sub)`) and runs reverse-Kahn sink peeling in Python (`O(V_sub + E_sub)`
+  cycle detection) to resolve active terminal replacements ordered
+  newest-first, setting `replacement_state` (`single`, `multiple` with
+  `active_replacements`, `contested` with `contested_replacements`,
+  `no_active_successor`, `unlinked`, or `incomplete`). When lookup times out,
+  errors, or encounters a cycle, affected rows and the response carry
+  `annotations_incomplete=true` instead of silently appearing clean.
+- **verified closures** — if a later edit mutates the claim text (`summary` or
+  `details`, ignoring only server-formatted ISO-timestamped `Resolution notes`
+  appends) of an already-`fix_verified` row without re-verifying, the pre-edit
+  claim's `verified_claim_sha256` is preserved in `closure_evidence` and reads
+  surface `verification_stale=true`
+  (`verification_state="claim_modified_after_verification"`).
 
 ## Usage / read auditing
 

@@ -119,14 +119,21 @@
     const response = await fetch(path, Object.assign({}, options, { headers, credentials: "same-origin", cache: "no-store" }));
     let body;
     try { body = await response.json(); } catch { body = null; }
-    if (!response.ok || !body) throw new Error((body && body.error) || "Connector request failed. Try again.");
+    if (!response.ok || !body) {
+      const failure = new Error((body && body.error) || "Connector request failed. Try again.");
+      if (body && typeof body.setup_url === "string") failure.setupUrl = body.setup_url;
+      throw failure;
+    }
     return body;
   }
 
   async function callTool(name, args) {
     const body = JSON.stringify({ name, arguments: args || {} });
+    const headers = { "Content-Type": "application/json" };
+    const op = name === "detect_stuck_agents" && operatorToken();
+    if (op) headers["X-Unitares-Operator"] = op;
     const j = await authFetch("/v1/tools/call", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body,
+      method: "POST", headers, body,
     });
     return j.result !== undefined ? j.result : j;
   }
@@ -139,6 +146,9 @@
   async function withFallback(liveFn, snapFn) {
     try {
       const v = await liveFn();
+      if (v && v.error_code === "DIAGNOSTICS_RESTRICTED") {
+        return { source: "unavailable", data: null, restricted: true };
+      }
       if (v == null) throw new Error("empty");
       return { source: "live", data: v };
     } catch {
@@ -171,9 +181,27 @@
       (event && event.metrics && event.metrics.primary_eisv_source) || "unknown";
   }
 
+  function isUnscoredBehavioralAxis(eventOrReadings, axis) {
+    const readings = eventOrReadings && eventOrReadings.axis_readings
+      ? eventOrReadings.axis_readings
+      : eventOrReadings;
+    if (!readings || typeof readings !== "object" || readings.shown_from !== "behavioral") {
+      return false;
+    }
+    const axes = readings.axes;
+    if (!axes || typeof axes !== "object") return false;
+    const unscored = (dim) => {
+      const entry = axes[dim];
+      return !!(entry && typeof entry === "object" && (entry.status === "never_read" || entry.status === "stale"));
+    };
+    if (axis === "V") return unscored("V") || unscored("E") || unscored("I");
+    return unscored(axis);
+  }
+
   // Fleet-average raw eisv_update events into 1-min buckets (last 20), with an
   // optional source filter. "all" remains available for continuity but is
-  // labeled mixed in the view; a named lane never averages across instruments.
+  // labeled mixed in the view; a named lane never averages across instruments,
+  // and never_read/stale behavioral placeholders are excluded per axis.
   function bucketEisv(evs, source) {
     const buckets = {};
     (evs || []).forEach((e) => {
@@ -182,9 +210,12 @@
       if (ts.length < 16) return;
       const k = ts.slice(11, 16);
       const m = e.eisv || e || {};
-      (buckets[k] || (buckets[k] = [])).push({ E: m.E, I: m.I, S: m.S, V: m.V, C: e.coherence, R: e.risk });
+      const val = (ax) => isUnscoredBehavioralAxis(e, ax) ? null : m[ax];
+      (buckets[k] || (buckets[k] = [])).push({
+        E: val("E"), I: val("I"), S: val("S"), V: val("V"), C: e.coherence, R: e.risk,
+      });
     });
-    const avg = (xs, f) => { const v = xs.map((x) => x[f]).filter((n) => typeof n === "number"); return v.length ? v.reduce((a, n) => a + n, 0) / v.length : null; };
+    const avg = (xs, f) => { const v = xs.map((x) => x[f]).filter((n) => typeof n === "number" && Number.isFinite(n)); return v.length ? v.reduce((a, n) => a + n, 0) / v.length : null; };
     return Object.keys(buckets).sort().slice(-20).map((t) => {
       const xs = buckets[t];
       return { t, E: avg(xs, "E"), I: avg(xs, "I"), S: avg(xs, "S"), V: avg(xs, "V"), C: avg(xs, "C"), R: avg(xs, "R") };
@@ -193,7 +224,8 @@
 
   // Event-weighted summaries grouped by the consumed measurement source. This
   // table is intentionally source-separated: no value in one lane incorporates
-  // a physical/behavioral/fallback observation from another lane.
+  // a physical/behavioral/fallback observation from another lane, nor averages
+  // never_read/stale behavioral placeholder defaults into scored lane means.
   function summarizeEisvSources(evs) {
     const lanes = {};
     (evs || []).forEach((event) => {
@@ -207,6 +239,7 @@
       });
       lane.events += 1;
       ["E", "I", "S", "V"].forEach((key) => {
+        if (isUnscoredBehavioralAxis(event, key)) return;
         if (typeof m[key] === "number" && Number.isFinite(m[key])) lane.values[key].push(m[key]);
       });
       if (typeof telemetry.behavioral_confidence === "number" && Number.isFinite(telemetry.behavioral_confidence)) lane.confidence.push(telemetry.behavioral_confidence);
@@ -251,6 +284,7 @@
     snapshotFallback: SNAPSHOT_FALLBACK,
     bucketEisv,
     eisvMeasurementSource,
+    isUnscoredBehavioralAxis,
     summarizeEisvSources,
 
     // ── THE resident-liveness predicate ──────────────────────────────────────
@@ -287,8 +321,10 @@
         if (!j || !j.residents) return null;
         return j.residents.map((r) => ({
           id: r.agent_id, name: r.label, status: r.status, coherence: r.coherence, risk: r.risk_score,
-          verdict: r.verdict, eisv: r.eisv, heldAxes: r.held_axes || null, silence: r.silence_seconds,
-          silenceThreshold: r.silence_threshold_seconds, event_driven: r.event_driven === true,
+          verdict: r.verdict, eisv: r.eisv, heldAxes: r.held_axes || null,
+          eisvSource: r.eisv_source || null, axisReadings: r.axis_readings || null,
+          silence: r.silence_seconds, silenceThreshold: r.silence_threshold_seconds,
+          event_driven: r.event_driven === true,
         }));
       }, () => S().residents);
     },
@@ -611,6 +647,22 @@
       }, () => null);
     },
 
+    async fileClaims() {
+      return withFallback(async () => {
+        const op = operatorToken();
+        const result = await authFetch("/v1/file-claims", {
+          cache: "no-store", headers: op ? { "X-Unitares-Operator": op } : {},
+        });
+        if (result && Array.isArray(result.claims) && result.claims.every((c) =>
+          c && typeof c.path === "string" && typeof c.holder === "string" &&
+          typeof c.reason === "string" && Number.isFinite(Date.parse(c.expires_at))
+        )) return { claims: result.claims, has_more: result.has_more === true };
+        const totals = result && result.totals;
+        if (totals && Number.isInteger(totals.files) && Number.isInteger(totals.holders)) return { totals };
+        return null;
+      }, () => S().fileClaims || null);
+    },
+
     async activity() {
       return withFallback(async () => {
         const [ev, act, runtime] = await Promise.all([
@@ -869,13 +921,12 @@
       );
     },
 
-    // Stuck detections on their own (one tool call). The Overview card gets its
-    // copy inside the coordinated stats() batch; the Agents pane calls this so a
-    // stuck row can name its REASON instead of a generic stale-observation tag.
+    // The Agents pane joins each detection to its row by public agent ID.
     // Read-only: auto_recover defaults false server-side.
     async stuckAgents() {
       return withFallback(async () => {
         const r = await callTool("detect_stuck_agents", {});
+        if (r && r.error_code === "DIAGNOSTICS_RESTRICTED") return r;
         if (!r || !Array.isArray(r.stuck_agents)) return null;
         return r.stuck_agents.map(mapStuck);
       }, () => (S().stats && S().stats.stuckList) || []);

@@ -804,6 +804,76 @@ UNDECLARED_DESTINATION_PROVENANCE = "undeclared_provenance"
 FOREIGN_STABLE_SESSION_ID = "foreign_stable_session_id"
 
 
+def oauth_bare_key_disallowed(session_key: Optional[str]) -> bool:
+    """True when bare ``oauth:<client_id>`` must never persist, bind, or resume.
+
+    An OAuth client_id names a shared application/connector principal rather
+    than a per-chat session. Under ``STRICT_IDENTITY_REQUIRED=true`` (the
+    default), persisting or resuming a durable binding on bare
+    ``oauth:<client_id>`` can never authorize a write and only creates a
+    cross-chat / cross-harness zombie identity trap.
+    """
+    if not isinstance(session_key, str) or not session_key.startswith("oauth:"):
+        return False
+    from ..identity_bootstrap import is_strict_identity_required
+
+    return is_strict_identity_required()
+
+
+def attach_oauth_bind_ip_ua(
+    session_id: Optional[str],
+    client_info: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Record the caller's IP:UA fingerprint inside ``core.sessions.client_info``
+    when persisting or rebinding a bare ``oauth:<client_id>`` row (non-strict
+    deployments).
+
+    PATH 2 selects the fresher timestamped fingerprint between
+    ``SessionRecord.client_info`` and the ``core.session_bindings`` mirror, so
+    cross-UA OAuth hijack rejection works for newly persisted and proven-rebound
+    rows even when Redis is evicted and ``UNITARES_SESSION_MIRROR_SHADOW`` is
+    disabled. Pre-existing rows created before this change carry no
+    ``bind_ip_ua`` until rebound or rotated.
+    """
+    if isinstance(session_id, str) and session_id.startswith("oauth:"):
+        try:
+            from datetime import datetime, timezone
+            from ..context import get_session_signals
+            signals = get_session_signals()
+            bind_fp = getattr(signals, "ip_ua_fingerprint", None) if signals else None
+            if bind_fp and "bind_ip_ua" not in client_info:
+                client_info["bind_ip_ua"] = bind_fp
+                client_info["bind_ip_ua_at"] = datetime.now(timezone.utc).isoformat()
+        except Exception:
+            pass
+    return client_info
+
+
+async def maybe_refresh_oauth_bind_ip_ua(
+    db: Any,
+    session_id: Optional[str],
+    identity_id: Any,
+    client_info: Dict[str, Any],
+) -> None:
+    """Refresh ``client_info.bind_ip_ua`` on an active same-identity bare
+    ``oauth:*`` row after a proven rebind (e.g. UA upgrade via continuity_token),
+    since ``create_session`` leaves active unexpired rows unchanged."""
+    bind_fp = client_info.get("bind_ip_ua") if isinstance(client_info, dict) else None
+    if not (isinstance(session_id, str) and session_id.startswith("oauth:") and bind_fp):
+        return
+    refresh = getattr(db, "refresh_session_bind_fingerprint", None)
+    if not callable(refresh):
+        return
+    try:
+        import inspect
+
+        res = refresh(session_id, identity_id, bind_fp)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as e:
+        logger.debug(f"[OAUTH_BIND_FP] refresh skipped: {e}")
+
+
 def bind_destination_refusal(
     agent_uuid: str,
     session_key: Optional[str],
@@ -852,7 +922,20 @@ def bind_destination_refusal(
         return key_source
     if session_key and session_key.startswith("agent-"):
         return FOREIGN_STABLE_SESSION_ID
+    if session_key and session_key.startswith("oauth:"):
+        if key_source != "oauth_client_id" or oauth_bare_key_disallowed(session_key):
+            return "oauth_shared_principal"
     return None
+
+
+async def refresh_onboard_pin_ttl(candidate: str) -> None:
+    """Renew an onboard pin's sliding TTL after an exempt call is admitted."""
+    if not candidate:
+        return
+    try:
+        await lookup_onboard_pin(candidate, refresh_ttl=True)
+    except Exception:
+        pass
 
 
 async def derive_session_key(
@@ -860,6 +943,7 @@ async def derive_session_key(
     arguments: Optional[Dict[str, Any]] = None,
     *,
     stamp: bool = True,
+    refresh_pin_ttl: bool = True,
 ) -> str:
     """Resolve a session key from transport signals and call arguments.
 
@@ -877,7 +961,9 @@ async def derive_session_key(
     leaving ``proof_origin`` unset, which ``updates/phases.py`` passes through
     by design.
     """
-    key, _ = await derive_session_key_with_source(signals, arguments, stamp=stamp)
+    key, _ = await derive_session_key_with_source(
+        signals, arguments, stamp=stamp, refresh_pin_ttl=refresh_pin_ttl
+    )
     return key
 
 
@@ -886,6 +972,7 @@ async def derive_session_key_with_source(
     arguments: Optional[Dict[str, Any]] = None,
     *,
     stamp: bool = True,
+    refresh_pin_ttl: bool = True,
 ) -> "tuple[str, Optional[str]]":
     """Resolve a session key AND report which ladder source won.
 
@@ -909,7 +996,11 @@ async def derive_session_key_with_source(
     arguments = arguments or {}
     sink: Dict[str, Any] = {}
     resolved = await _derive_session_key_impl(
-        signals, arguments, stamp=stamp, sink=sink
+        signals,
+        arguments,
+        stamp=stamp,
+        sink=sink,
+        refresh_pin_ttl=refresh_pin_ttl,
     )
     source = sink.get("source")
     try:
@@ -1008,6 +1099,7 @@ async def _derive_session_key_impl(
     *,
     stamp: bool = True,
     sink: Optional[Dict[str, Any]] = None,
+    refresh_pin_ttl: bool = True,
 ) -> str:
     """Single source of truth for session key derivation.
 
@@ -1144,8 +1236,20 @@ async def _derive_session_key_impl(
     # 2. Explicit from arguments
     if arguments.get("client_session_id"):
         explicit = normalize_client_session_id_argument(arguments)
+        from .credential_issuance import is_inferred_session_key
+        from ..context import get_csid_transport_injected
         if not explicit:
             logger.warning("[SECURITY] Ignoring invalid client_session_id")
+        elif not get_csid_transport_injected() and is_inferred_session_key(explicit):
+            # Shared/inferred key shapes (oauth:<client>, IP:ua6, ua:...,
+            # stdio:...) identify a connector or network slot, never a
+            # caller-proven session. Popping and ignoring them prevents a caller
+            # from laundering oauth:<client> into caller_asserted proof or
+            # defeating #945 / S13 checks that read arguments["client_session_id"].
+            logger.warning(
+                "[SECURITY] Ignoring caller-supplied inferred key shape in client_session_id"
+            )
+            arguments.pop("client_session_id", None)
         else:
             # agent-{uuid} IDs are globally unique by construction — skip model-
             # family scoping.  Appending ":claude" creates a key mismatch between
@@ -1176,8 +1280,12 @@ async def _derive_session_key_impl(
 
     # 4. Explicit HTTP session header (stable, no pin needed)
     if signals and signals.x_session_id:
-        _mark("x_session_id")
-        return signals.x_session_id
+        from .credential_issuance import is_inferred_session_key
+        if is_inferred_session_key(signals.x_session_id):
+            logger.warning("[SECURITY] Ignoring inferred key shape in X-Session-ID header")
+        else:
+            _mark("x_session_id")
+            return signals.x_session_id
 
     # 5. OAuth client identity (shared client principal; check recent onboard pin first)
     if signals and signals.oauth_client_id:
@@ -1191,19 +1299,28 @@ async def _derive_session_key_impl(
             include_unscoped_fallback=not bool(hint or model),
         )
         for candidate in oauth_candidates:
-            pinned = await lookup_onboard_pin(candidate, refresh_ttl=stamp)
+            pinned = await lookup_onboard_pin(
+                candidate, refresh_ttl=(stamp and refresh_pin_ttl)
+            )
             if pinned:
                 _mark("pinned_onboard_session")
                 if stamp:
                     _mark_pin_scope(candidate, signals.oauth_client_id, hint, model, signals.user_agent)
+                    if not refresh_pin_ttl:
+                        from ..context import set_deferred_pin_refresh_candidate
+                        set_deferred_pin_refresh_candidate(candidate)
                 return pinned
         _mark("oauth_client_id")
         return signals.oauth_client_id
 
     # 6. Explicit client ID header
     if signals and signals.x_client_id:
-        _mark("x_client_id")
-        return signals.x_client_id
+        from .credential_issuance import is_inferred_session_key
+        if is_inferred_session_key(signals.x_client_id):
+            logger.warning("[SECURITY] Ignoring inferred key shape in X-Client-Id header")
+        else:
+            _mark("x_client_id")
+            return signals.x_client_id
 
     # 7. IP:UA fingerprint with integrated pin lookup
     if signals and signals.ip_ua_fingerprint:
@@ -1225,11 +1342,16 @@ async def _derive_session_key_impl(
                 # the pin to decide something about itself; it must not keep a
                 # slot alive. Refreshing here would let a caller that merely
                 # LOOKED at a foreign pin extend its 30-minute sliding window.
-                pinned = await lookup_onboard_pin(candidate, refresh_ttl=stamp)
+                pinned = await lookup_onboard_pin(
+                    candidate, refresh_ttl=(stamp and refresh_pin_ttl)
+                )
                 if pinned:
                     _mark("pinned_onboard_session")
                     if stamp:
                         _mark_pin_scope(candidate, base_fp, hint, model, signals.user_agent)
+                        if not refresh_pin_ttl:
+                            from ..context import set_deferred_pin_refresh_candidate
+                            set_deferred_pin_refresh_candidate(candidate)
                     # S13: emit passive observation event distinct from the
                     # active-alert identity_hijack_suspected. Caller may still
                     # have proof signals; this fires regardless to build the

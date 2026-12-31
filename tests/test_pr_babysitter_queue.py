@@ -103,9 +103,15 @@ if [ "$1" = "api" ]; then
       cat "$d/status_$sha.json" 2>/dev/null || echo '{"state":"pending","statuses":[]}'
       exit 0 ;;
     */commits/*)
-      # A later read in the same tick may see master moved (base_moved).
-      if [ -f "$d/base_moved" ] && [ -f "$d/base_read_once" ]; then cat "$d/base_moved"; else cat "$d/base_date"; fi
-      : > "$d/base_read_once"
+      case "$*" in
+        *--jq*)
+          # A later read in the same tick may see master moved (base_moved).
+          if [ -f "$d/base_moved" ] && [ -f "$d/base_read_once" ]; then cat "$d/base_moved"; else cat "$d/base_date"; fi
+          : > "$d/base_read_once" ;;
+        *)
+          sha="${2##*/commits/}"
+          printf '{"sha":"%s","parents":[{"sha":"parent_%s"}]}\n' "$sha" "$sha" ;;
+      esac
       exit 0 ;;
   esac
 fi
@@ -846,9 +852,10 @@ def test_without_the_refusal_exit_a_wrapper_refusal_is_an_ordinary_failed_arm(tm
     assert _arm_refusals(tmp_path) == []
 
 
-# A required check can be absent from a head altogether: CodeQL default setup
-# does not start `Analyze (...)` on a head Dependabot pushed itself. The fleet
-# runner passes the branch's required checks as FLEET_QUEUE_REQUIRED_CHECKS.
+# A required check can be absent from a head altogether — for example,
+# `Analyze (...)` when a branch predates the repository's CodeQL workflow or
+# its `pull_request` trigger did not run. The fleet runner passes the branch's
+# required checks as FLEET_QUEUE_REQUIRED_CHECKS.
 REQUIRED = json.dumps(["test", "Analyze (actions)", "Analyze (python)", "license/cla"])
 GENERIC_REFUSAL = (
     "not armed: the queue's pre-arm checks have refused this head 12 times, so the PRs behind it are no"
@@ -886,7 +893,8 @@ def test_a_required_check_that_never_started_is_named_at_the_grace_tick(tmp_path
     assert "<!-- pr-queue-notice required-check-absent sha1 -->" in notices[0]
     assert "required checks `Analyze (actions)`, `Analyze (python)` never started on this head" in notices[0]
     assert "`test`" not in notices[0] and "license/cla" not in notices[0]
-    assert "CodeQL default setup does not start its analysis" in notices[0]
+    assert "CodeQL analysis starts on this head" in notices[0]
+    assert "CodeQL default setup" not in notices[0]
     assert "`gh pr update-branch`" in notices[0]
     assert "remove and re-add `approved-to-merge` once checks pass" in notices[0]
     _, obs = _read_obs(obs_file)
@@ -1126,7 +1134,7 @@ def test_a_script_armed_pr_failed_on_a_stale_head_is_disarmed_and_updated(tmp_pa
         arms={3: 20},
     )
     # Script-armed and BEHIND: disarmed at once and updated (never armed across a new head).
-    assert calls == ["pr merge 3 -R o/r --disable-auto", "pr update-branch 3 -R o/r"]
+    assert calls == ["pr merge 3 -R o/r --disable-auto", "api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3"]
 
 
 def test_a_hand_armed_conflicting_pr_is_disarmed(tmp_path: Path) -> None:
@@ -1247,7 +1255,7 @@ def test_grace_counts_from_the_arming_when_that_is_later(tmp_path: Path) -> None
 
 def test_behind_holder_is_updated_once_both_have_sat_idle(tmp_path: Path) -> None:
     calls, _ = _run(tmp_path, [_pr(3, labels=(LABEL, "operator-armed"), armed_min_ago=30, state="BEHIND"), _pr(4)], base_idle_min=20)
-    assert calls == ["pr update-branch 3 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3"]
 
 
 def test_a_long_hold_is_logged(tmp_path: Path) -> None:
@@ -1436,7 +1444,7 @@ def test_gh_list_failure_does_nothing(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     mutations = [c for c in (d / "calls.log").read_text().splitlines()
-                 if c.startswith(("pr merge", "pr edit", "pr comment", "pr update-branch", "run rerun"))]
+                 if c.startswith(("pr merge", "pr edit", "pr comment", "pr update-branch", "api -X PUT", "run rerun"))]
     assert mutations == []
 
 
@@ -1534,10 +1542,10 @@ def test_safety_holds_do_not_depend_on_the_review_gate(tmp_path: Path, case: str
         prs, expected = [_pr(1)], []
         env["PR_QUEUE_SENSITIVITY_MANIFEST"] = str(tmp_path / "gone.tsv")
     elif case == "behind":  # updated first, never armed on the stale head
-        prs, expected = [_pr(1, state="BEHIND")], ["pr update-branch 1 -R o/r"]
+        prs, expected = [_pr(1, state="BEHIND")], ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=sha1"]
     else:  # a queue arm seen BEHIND is disarmed before the update
         prs = [_pr(3, armed_min_ago=30, state="BEHIND")]
-        expected = ["pr merge 3 -R o/r --disable-auto", "pr update-branch 3 -R o/r"]
+        expected = ["pr merge 3 -R o/r --disable-auto", "api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3"]
         kw = {"base_idle_min": 0, "arms": {3: 30}}
     calls, _ = _run(tmp_path, prs, **kw, **env)
     assert calls == expected
@@ -1585,13 +1593,13 @@ def test_a_behind_head_of_queue_is_updated_unarmed_and_keeps_its_place(tmp_path:
     # Arming first would leave auto-merge on across a head nothing has checked.
     calls, out = _run(tmp_path, [_pr(1, state="BEHIND"), _pr(2, state="BLOCKED")],
                       timelines={1: _timeline(12), 2: _timeline(8)})
-    assert calls == ["pr update-branch 1 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=sha1"]
     assert "#1 updating before arming" in out
 
 
 def test_failed_on_a_behind_head_is_updated_for_a_fresh_run(tmp_path: Path) -> None:
     calls, _ = _run(tmp_path, [_pr(9, state="BEHIND", checks=[_check("test", "FAILURE")])])
-    assert calls == ["pr update-branch 9 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=sha9"]
 
 
 def test_retried_failed_on_a_behind_head_stays_skipped_so_later_prs_proceed(tmp_path: Path) -> None:
@@ -1615,7 +1623,7 @@ def test_retried_behind_head_whose_checks_passed_still_updates(tmp_path: Path) -
         tmp_path,
         [_pr(9, state="BEHIND", labels=(LABEL, RETRIED), checks=[_check("smoke", "SUCCESS")])],
     )
-    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+    assert calls == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=sha9"]
 
 
 def test_head_change_after_retried_head_clears_stale_marker_and_recovers(tmp_path: Path) -> None:
@@ -1638,7 +1646,7 @@ def test_head_change_after_retried_head_clears_stale_marker_and_recovers(tmp_pat
         timelines={9: tl},
         compares=compares,
     )
-    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=bbb"]
 
 
 def test_preexisting_retried_label_records_head_and_clears_on_advance(tmp_path: Path) -> None:
@@ -1660,13 +1668,13 @@ def test_preexisting_retried_label_records_head_and_clears_on_advance(tmp_path: 
         timelines={9: tl},
         compares=compares,
     )
-    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "pr update-branch 9 -R o/r"]
+    assert calls2 == [f"pr edit 9 -R o/r --remove-label {RETRIED}", "api -X PUT repos/o/r/pulls/9/update-branch -f expected_head_sha=bbb"]
 
 
 def test_a_failed_update_is_retried_next_tick(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(1, state="BEHIND"), _pr(2, state="BLOCKED")],
                       timelines={1: _timeline(12), 2: _timeline(8)}, fail=("update-branch",))
-    assert calls == ["pr update-branch 1 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=sha1"]
     assert "retried next tick" in out
 
 
@@ -1675,7 +1683,7 @@ def test_update_then_revalidate_then_arm(tmp_path: Path) -> None:
     # Tick 1: behind, so it is updated, not armed.
     calls, _ = _run(tmp_path, [_pr(1, head="aaa", state="BEHIND")], timelines={1: tl},
                     compares={"aaa": CHANGE_A})
-    assert calls == ["pr update-branch 1 -R o/r"]
+    assert calls == ["api -X PUT repos/o/r/pulls/1/update-branch -f expected_head_sha=aaa"]
     # Tick 2: the update moved the head; review is being re-evaluated. Hold.
     calls, out = _run(tmp_path, [_pr(1, head="bbb", review=None)], timelines={1: tl},
                       compares={"aaa": CHANGE_A, "bbb": CHANGE_A_REBASED})
@@ -1689,7 +1697,7 @@ def test_update_then_revalidate_then_arm(tmp_path: Path) -> None:
 
 def test_a_script_armed_holder_left_behind_is_disarmed_before_updating(tmp_path: Path) -> None:
     calls, out = _run(tmp_path, [_pr(3, armed_min_ago=30, state="BEHIND")], base_idle_min=20, arms={3: 30})
-    assert calls == ["pr merge 3 -R o/r --disable-auto", "pr update-branch 3 -R o/r"]
+    assert calls == ["pr merge 3 -R o/r --disable-auto", "api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3"]
     assert "disarming to update" in out
 
 
@@ -1842,7 +1850,10 @@ def test_a_script_armed_pr_is_disarmed_the_moment_it_is_seen_behind(tmp_path: Pa
     # No grace: GitHub's updater can move the head within a minute, and the
     # arm must not outlive the head it validated.
     calls, _ = _run(tmp_path, [_pr(3, armed_min_ago=30, state="BEHIND")], base_idle_min=0, arms={3: 30})
-    assert calls == ["pr merge 3 -R o/r --disable-auto", "pr update-branch 3 -R o/r"]
+    assert calls == [
+        "pr merge 3 -R o/r --disable-auto",
+        "api -X PUT repos/o/r/pulls/3/update-branch -f expected_head_sha=sha3",
+    ]
 
 
 def test_an_operator_armed_pr_just_behind_is_left_inside_the_grace(tmp_path: Path) -> None:
@@ -2708,6 +2719,27 @@ def test_an_old_declaration_nobody_pinned_must_be_renewed(tmp_path: Path) -> Non
     assert "was never pinned" in out
 
 
+def _review_cap_check(tmp_path: Path, body: str, *, sha: str = "sha1", pr_num: int = 1,
+                      capability: bool = True, conclusion: str = "success",
+                      title: str = "clean (codex, antigravity)") -> None:
+    import hashlib
+    body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    marker = f"<!-- unitares-review-check body_sha256={body_sha} capability={'1' if capability else '0'} -->"
+    d = tmp_path / "gh"
+    d.mkdir(exist_ok=True)
+    (d / f"checkruns_{sha}.json").write_text(json.dumps({
+        "check_runs": [{
+            "name": "review",
+            "external_id": f"unitares-review:{pr_num}:{sha}",
+            "status": "completed",
+            "conclusion": conclusion,
+            "started_at": "2026-01-01T00:00:00Z",
+            "completed_at": "2026-01-01T00:01:00Z",
+            "output": {"title": title, "summary": f"{title}\n\n{marker}"},
+        }]
+    }))
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -2717,6 +2749,7 @@ def test_an_old_declaration_nobody_pinned_must_be_renewed(tmp_path: Path) -> Non
 )
 def test_a_capability_draft_on_a_two_family_path_is_promoted(tmp_path: Path, body: str) -> None:
     _review_policy(tmp_path, "f")
+    _review_cap_check(tmp_path, body)
     calls, _ = _run(tmp_path, [_declared(body=body)], timelines={1: _declaration()})
     assert calls == PROMOTE
 
@@ -2727,10 +2760,11 @@ def test_a_capability_draft_outside_two_family_paths_or_waived_is_not_promoted(t
     assert "outside two-family review paths" in out
 
     _review_policy(tmp_path, "f")
-    _review_title(
+    _review_cap_check(
         tmp_path,
-        "second family waived by the operator (2 changed line(s) on f; have: openai): tiny",
+        "Classification: capability",
         sha="sha1",
+        title="second family waived by the operator (2 changed line(s) on f; have: openai): tiny",
     )
     calls, out = _run(tmp_path, [_declared(body="Classification: capability")], timelines={1: _declaration()})
     assert calls == []
@@ -3721,3 +3755,241 @@ def test_observations_maps_unreadable_compare_and_counts_owner_activity_events(t
     assert by_pr[5]["category"] == "needs_owner"
     assert by_pr[5]["adoptable_candidate"] is False
     assert by_pr[5]["reason_key"] == "unpinned"
+
+
+def test_declared_draft_defers_review_request_until_smoke_passes(tmp_path: Path) -> None:
+    # A draft whose `smoke` check is still running (using GitHub's GraphQL
+    # conclusion=None shape) or not yet reported must not burn a shared-host
+    # review slot before fast lint/freshness checks pass.
+    pending_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[
+            _check("smoke", None, status="IN_PROGRESS"),
+            _check("test", None, status="QUEUED"),
+        ],
+    )
+    calls, out = _run(tmp_path, [pending_smoke], timelines={1: _declaration()})
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=PENDING)" in out
+
+    # Production fleet config passes `smoke` via FLEET_QUEUE_REQUIRED_CHECKS (JSON
+    # array) with PR_QUEUE_REQUIRED_CHECKS empty: an empty rollup on a fresh push
+    # still defers review-requested because smoke=MISSING.
+    missing_smoke = _declared(labels=(READY,), review="NEUTRAL", checks=[])
+    calls, out = _run(
+        tmp_path,
+        [missing_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["dashboard", "smoke", "test (3.12)"]',
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=MISSING)" in out
+
+    # PR_QUEUE_REQUIRED_CHECKS="smoke" also defers on empty rollup.
+    calls, out = _run(
+        tmp_path,
+        [missing_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="smoke",
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (smoke=MISSING)" in out
+
+    # Non-smoke enrolled repos (e.g. fleet-ops, unitares-host-adapter) without
+    # `smoke` in required checks or rollup still request review immediately.
+    calls, _ = _run(
+        tmp_path,
+        [_declared(labels=(READY,), review="NEUTRAL", checks=[_check("test", None, status="IN_PROGRESS")])],
+        timelines={1: _declaration()},
+        PR_QUEUE_REQUIRED_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["test", "review"]',
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # Missing second family (`review=ACTION_REQUIRED`) also defers review-requested
+    # while `smoke` is pending, while still posting the declared-review notice.
+    ar_pending_smoke = _declared(
+        labels=(READY,),
+        review="ACTION_REQUIRED",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, out = _run(
+        tmp_path,
+        [ar_pending_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_NOTIFY="1",
+    )
+    notices = _notices(calls)
+    assert len(notices) == 1 and "declared-review" in notices[0]
+    assert [c for c in calls if c not in notices] == []
+    assert "deferring review-requested until preflight passes (smoke=PENDING)" in out
+
+    # Once `smoke` passes, request review immediately even while slower tests still run.
+    green_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("test", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(tmp_path, [green_smoke], timelines={1: _declaration()})
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+
+def test_review_preflight_checks_env_override_and_opt_out(tmp_path: Path) -> None:
+    # Explicit empty PR_QUEUE_REVIEW_PREFLIGHT_CHECKS disables the automatic smoke wait.
+    pending_smoke = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(
+        tmp_path,
+        [pending_smoke],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="",
+        FLEET_QUEUE_REQUIRED_CHECKS='["smoke"]',
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # Custom preflight checks defer until every named check concludes SUCCESS.
+    waiting_validate = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("validate", None, status="IN_PROGRESS")],
+    )
+    calls, out = _run(
+        tmp_path,
+        [waiting_validate],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="smoke validate",
+    )
+    assert calls == []
+    assert "deferring review-requested until preflight passes (validate=PENDING)" in out
+
+    ready_both = _declared(
+        labels=(READY,),
+        review="NEUTRAL",
+        checks=[_check("smoke"), _check("validate")],
+    )
+    calls, _ = _run(
+        tmp_path,
+        [ready_both],
+        timelines={1: _declaration()},
+        PR_QUEUE_REVIEW_PREFLIGHT_CHECKS="smoke validate",
+    )
+    assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+
+def test_queued_prs_do_not_defer_review_request_and_cannot_deadlock_recovery(tmp_path: Path) -> None:
+    # Step 4 (queued ready PRs) stays ungated by review preflight: ready PRs
+    # are already swept without `review-requested`, and deferring on a failed
+    # `smoke` in Step 4 would deadlock queued `review=ACTION_REQUIRED` / `BEHIND`
+    # PRs before their rerun/update recovery paths run.
+    _review_policy(tmp_path, "src/identity/*")
+    for checks in (
+        [_check("smoke", "FAILURE"), _check("review", "ACTION_REQUIRED", run=5)],
+        [_check("smoke", "FAILURE"), _check("review", "NEUTRAL", run=5)],
+    ):
+        pr_queued = _pr(1, head="aaa", state="BEHIND", review=None, checks=checks)
+        calls, _ = _run(
+            tmp_path,
+            [pr_queued],
+            compares={"aaa": AUTH},
+            PR_QUEUE_REQUIRED_CHECKS="",
+            FLEET_QUEUE_REQUIRED_CHECKS='["smoke", "test (3.12)"]',
+        )
+        assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+
+    # A declared draft that ALREADY carries `review-requested` (e.g. from a prior
+    # head) keeps its label untouched while waiting for checks on the new head.
+    already_labelled = _declared(
+        labels=(READY, REQUESTED),
+        review="NEUTRAL",
+        checks=[_check("smoke", None, status="IN_PROGRESS")],
+    )
+    calls, _ = _run(tmp_path, [already_labelled], timelines={1: _declaration()})
+    assert calls == []
+
+
+@pytest.mark.parametrize("review", ["NEUTRAL", None])
+def test_unlisted_capability_pr_is_not_armed_without_passing_review(tmp_path: Path, review: str | None) -> None:
+    checks = [] if review is None else [_check("review", review, run=5)]
+    pr = _pr(1, head="aaa", body="Adds a tool.\n\nClassification: capability\n", review=None, checks=checks)
+    calls, out = _run(tmp_path, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls if "--auto" in c]
+    assert "required on a capability PR" in out
+    if review == "NEUTRAL":
+        assert calls == [f"pr edit 1 -R o/r --add-label {REQUESTED}"]
+    else:
+        assert calls == []
+
+
+def test_unlisted_pr_reclassified_to_capability_mid_tick_is_not_armed(tmp_path: Path) -> None:
+    # Snapshot shows `Classification: fix` with a passing review (single-family
+    # on a fix PR), while the live pre-arm read shows `Classification: capability`.
+    pr = _pr(1, head="aaa", body="Fixes bug.\n\nClassification: fix\n", review="SUCCESS")
+    (tmp_path / "gh").mkdir()
+    (tmp_path / "gh" / "prs_live.json").write_text(
+        json.dumps([{**pr, "body": "Adds a tool.\n\nClassification: capability\n"}])
+    )
+    calls, out = _run(tmp_path, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls if "--auto" in c]
+    assert "#1 became classified as capability since this tick began" in out
+
+
+def test_capability_pr_requires_review_check_matching_current_body_before_arming(tmp_path: Path) -> None:
+    cap_body = "Adds a tool.\n\nClassification: capability\n"
+    fix_body = "Fixes bug.\n\nClassification: fix\n"
+    pr = _pr(1, head="aaa", body=cap_body, review="SUCCESS")
+
+    # 1. Reclassified fix -> capability BEFORE the tick's initial snapshot:
+    # review=SUCCESS on the head only evaluated the old `fix` body (capability=0),
+    # so the queue must NOT arm it even though snapshot and live bodies match.
+    d_stale = tmp_path / "stale_fix_review"
+    d_stale.mkdir()
+    _review_cap_check(d_stale, fix_body, sha="aaa", capability=False)
+    calls_stale, out_stale = _run(d_stale, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls_stale if "--auto" in c]
+    assert "has not yet evaluated the current capability PR body" in out_stale
+
+    # 2. Already-armed PR reclassified to capability with stale fix review is disarmed.
+    d_armed = tmp_path / "armed_stale"
+    d_armed.mkdir()
+    _review_cap_check(d_armed, fix_body, sha="aaa", capability=False)
+    pr_armed = _pr(1, head="aaa", body=cap_body, review="SUCCESS", armed_min_ago=10)
+    calls_armed, out_armed = _run(d_armed, [pr_armed], compares={"aaa": PLAIN}, arms={1: 10}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert calls_armed and calls_armed[0] == "pr merge 1 -R o/r --disable-auto"
+    assert "has not yet evaluated the current capability PR body" in out_armed
+
+    # 3. Body edit on a capability PR mid-tick defers arming even when snapshot check matched.
+    d1 = tmp_path / "edited"
+    (d1 / "gh").mkdir(parents=True)
+    _review_cap_check(d1, cap_body, sha="aaa", capability=True)
+    (d1 / "gh" / "prs_live.json").write_text(
+        json.dumps([{**pr, "body": cap_body + "\nEdited mid-tick.\n"}])
+    )
+    calls, out = _run(d1, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert not [c for c in calls if "--auto" in c]
+    assert "#1 body changed on a capability PR since this tick began" in out
+
+    # 4. Unchanged capability PR whose review check evaluated THIS body under capability=1 arms.
+    d2 = tmp_path / "unchanged"
+    d2.mkdir()
+    _review_cap_check(d2, cap_body, sha="aaa", capability=True)
+    calls_ok, _ = _run(d2, [pr], compares={"aaa": PLAIN}, PR_QUEUE_REQUIRED_CHECKS="")
+    assert any("--auto" in c for c in calls_ok)
+
+
+def test_capability_body_marker_format_matches_review_gate() -> None:
+    import sys
+    repo_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo_root / "scripts" / "dev"))
+    import review_gate as rg
+    body = "Adds a tool.\n\nClassification: capability\n"
+    marker = rg.review_check_body_marker(body, capability=True)
+    script = (repo_root / "scripts" / "ops" / "pr-babysitter.sh").read_text()
+    assert 'marker="<!-- unitares-review-check body_sha256=${body_sha} capability=1 -->"' in script
+    assert marker.startswith("<!-- unitares-review-check body_sha256=")
+    assert marker.endswith(" capability=1 -->")
+

@@ -441,6 +441,31 @@ def _resolve_response_mode(raw_mode: Any, response_data: dict) -> str:
     return "compact"
 
 
+def resolve_checkin_response_mode(
+    arguments: Any,
+    response_data: dict,
+    *,
+    meta: Any = None,
+) -> str:
+    """Resolve the effective response_mode for a check-in payload.
+
+    Priority: per-call > agent pref > env var > alias default (sync_state:
+    receipt, #3435) > auto.
+    """
+    args = arguments if isinstance(arguments, dict) else {}
+    agent_verbosity_pref = None
+    if meta and hasattr(meta, "preferences") and meta.preferences:
+        agent_verbosity_pref = meta.preferences.get("verbosity")
+    raw_response_mode = (
+        caller_response_mode(args)
+        or agent_verbosity_pref
+        or os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE")
+        or args.get(ALIAS_RESPONSE_MODE_KEY)
+        or "auto"
+    )
+    return _resolve_response_mode(raw_response_mode, response_data)
+
+
 def _emit_mirror_signal_records(
     response_data: dict,
     response_mode: str,
@@ -546,14 +571,9 @@ def format_response(
 
     # Priority: per-call > agent pref > env var > alias default (sync_state:
     # receipt, #3435) > auto.
-    raw_response_mode = (
-        caller_response_mode(arguments) or
-        agent_verbosity_pref or
-        os.getenv("UNITARES_PROCESS_UPDATE_RESPONSE_MODE") or
-        arguments.get(ALIAS_RESPONSE_MODE_KEY) or
-        "auto"
+    response_mode = resolve_checkin_response_mode(
+        arguments, response_data, meta=meta
     )
-    response_mode = _resolve_response_mode(raw_response_mode, response_data)
 
     using_default_mode = not arguments.get("response_mode") and not agent_verbosity_pref
 
@@ -577,8 +597,14 @@ def format_response(
     if review_nudge is not None:
         response_data["review_suggested"] = review_nudge
 
-    # Full mode: no filtering
+    # Full mode: no filtering, but keep held_axes parity with filtered modes
+    # so callers inspecting full payloads also see held/never-read markers.
     if response_mode == "full":
+        from src.reading_coverage import held_axes_for_response
+
+        held = held_axes_for_response(response_data)
+        if held:
+            response_data["held_axes"] = held
         return response_data
 
     # MIRROR MODE: Actionable self-awareness signals
@@ -658,8 +684,36 @@ def _format_standard(response_data: dict, task_type: str, saved_trust_tier: Any 
     coherence = float(metrics.get("coherence", 0.5))
     risk_score = metrics.get("risk_score")
 
+    # Do not feed never-read or stale behavioral placeholders (e.g. I=0.50) into
+    # state basin/mode interpretation; fall back to ODE diagnostics per axis.
+    from src.reading_coverage import axis_readings_for_response
+
+    readings = axis_readings_for_response(response_data)
+    ode_metrics = metrics.get("ode") if isinstance(metrics.get("ode"), dict) else {}
+    unscored_axes: set[str] = set()
+    if isinstance(readings, dict) and readings.get("shown_from") == "behavioral":
+        axes_map = readings.get("axes") if isinstance(readings.get("axes"), dict) else {}
+        unscored_axes = {
+            axis
+            for axis, info in axes_map.items()
+            if isinstance(info, dict) and info.get("status") in {"never_read", "stale"}
+        }
+
+    def _interp_axis(axis: str, published: float, fallback_default: float) -> float:
+        if axis not in unscored_axes:
+            return published
+        ode_val = ode_metrics.get(axis)
+        if isinstance(ode_val, (int, float)) and not isinstance(ode_val, bool):
+            return float(ode_val)
+        return fallback_default
+
     temp_state = GovernanceState()
-    temp_state.unitaires_state = State(E=E, I=I, S=S, V=V)
+    temp_state.unitaires_state = State(
+        E=_interp_axis("E", E, 0.7),
+        I=_interp_axis("I", I, 0.8),
+        S=_interp_axis("S", S, 0.1),
+        V=_interp_axis("V", V, 0.0),
+    )
     temp_state.unitaires_theta = Theta(C1=DEFAULT_THETA.C1, eta1=DEFAULT_THETA.eta1)
     temp_state.coherence = coherence
     temp_state.decision_history = response_data.get("history", {}).get("decision_history", [])
@@ -1002,7 +1056,7 @@ def _format_mirror(response_data: dict, saved_trust_tier: Any, meta: Any = None)
         mirror_signals.append(coverage_line(reading_coverage))
 
     # 8b. Source change: the published vector switched between behavioral
-    # readings and the legacy estimator since the previous check-in.
+    # readings and the legacy estimator since the vector was last shown.
     from src.reading_coverage import axis_readings_for_response, source_change_line
     source_line = source_change_line(axis_readings_for_response(response_data))
     if source_line:

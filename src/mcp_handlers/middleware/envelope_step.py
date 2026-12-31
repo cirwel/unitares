@@ -422,8 +422,35 @@ def _append_more_results(
             continue
         row: Dict[str, Any] = {"discovery_id": discovery_id}
         row.update(
-            _lift(item, "type", "status", "retrieval_tier", "imported_memory", "resolution_notes")
+            _lift(
+                item,
+                "type",
+                "status",
+                "retrieval_tier",
+                "imported_memory",
+                "closure_class",
+                "closure_standard",
+                "verification_stale",
+                "verification_state",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
+                "resolution_notes",
+            )
         )
+        successor = item.get("superseded_by")
+        if isinstance(successor, list):
+            successor = successor[0] if successor else None
+        if successor:
+            row["superseded_by"] = str(successor)
+        # "open" alone would present a corrected row as current.
+        corrections = item.get("corrected_by")
+        if isinstance(corrections, list) and corrections:
+            row["corrected_by"] = str(corrections[0])
         # Who wrote it, as a label only: one line per row has no room for the
         # writer line or the identity, which the record's details read gives.
         by = item.get("by")
@@ -498,6 +525,15 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "verification_stale",
+                "verification_state",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
                 "open_latest_note",
                 "resolution_notes",
             )
@@ -511,6 +547,10 @@ def _memory_suggestions(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]
                 successor = successor[0] if successor else None
             if successor:
                 suggestion["superseded_by"] = str(successor)
+            # Same rule for a row a later entry corrected but did not replace.
+            corrections = item.get("corrected_by")
+            if isinstance(corrections, list) and corrections:
+                suggestion["corrected_by"] = str(corrections[0])
             discovery_id = item.get("discovery_id") or item.get("id")
             if discovery_id is not None:
                 suggestion["discovery_id"] = discovery_id
@@ -1667,6 +1707,7 @@ def build_experience_envelope(
             "operator_used",
             "low_confidence",
             "search_degraded",
+            "annotations_incomplete",
             "tag_filter_dropped",
             # Present only when a queryless listing left imported memory out;
             # the hint names the two ways to read that lane.
@@ -1971,6 +2012,8 @@ def build_experience_envelope(
         "resolution_notes_hint",
         "search_degraded",
         "search_degraded_message",
+        "annotations_incomplete",
+        "annotations_incomplete_reason",
         "knowledge_surfacing_degraded",
     ):
         value = source_payload.get(key)
@@ -2166,12 +2209,21 @@ async def _apply_experience_envelope(name: str, arguments: Dict[str, Any], ctx, 
         invoked = getattr(ctx, "original_name", None)
         if not invoked or not is_experience_alias(invoked):
             return result
+        # The review alias can carry an explicit router action. A read
+        # is a session result, never an acknowledgement of a new review.
+        if invoked == "request_review" and arguments.get("action") in ("list", "get"):
+            return result
 
         if not (isinstance(result, (list, tuple)) and result and hasattr(result[0], "text")):
             return result
         payload = json.loads(result[0].text)
         if not isinstance(payload, dict):
             return result
+        # A receipt_only answer is already small, and its assessment status is
+        # what was asked for. The envelope would drop that status, and would
+        # tell a caller whose check-in was not found to keep its receipt.
+        if name == "process_agent_update" and payload.get("receipt_only") is True:
+            return _refusal_with_friendly_tool(payload, invoked, result)
         checkpoint_error = (
             name == "process_agent_update"
             and "checkpoint" in _harvest_payload(payload)

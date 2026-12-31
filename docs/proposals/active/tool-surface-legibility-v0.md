@@ -1,11 +1,15 @@
 # Tool-surface legibility v0 — what an agent sees at selection time
 
-Status: Built (partial). The routing-line checker
-(`scripts/dev/check_tool_descriptions.py`, report-only unless `--strict`) and
-the inference and shared-memory routing lines shipped (#2680, #2685, merged
-2026-10-06). Not built: the `summary`/`detail` split in
-`tool_descriptions.json` and the session-start orientation map.
+Status: Implemented (server-side). The routing-line checker
+(`scripts/dev/check_tool_descriptions.py --strict`, 0/51 violations), the
+`summary`/`detail` split across `tool_descriptions.py` /
+`tool_descriptions.json` / `tool_stability.py` / `describe_tool`, and the
+`SESSION_START_ORIENTATION_MAP` constant (`src/tool_descriptions.py`) are
+built and pinned in tests. Cross-repo follow-up: render
+`SESSION_START_ORIENTATION_MAP` from `unitares-governance-plugin`'s
+`hooks/session-start`.
 Date: 2026-08-29
+Updated: 2026-12-25
 
 ## Problem
 
@@ -116,9 +120,35 @@ mechanism that reliably lands — a zero measures what was injected. Shape:
 > `list_tools` shows the rest.
 
 The injection point is the gov-plugin's `hooks/session-start` (the plugin owns
-the hook lifecycle), so the text ships here as a server-side constant or doc
-the plugin renders — a cross-repo follow-up, sequenced after the routing lines
-exist so the map and the wire agree.
+the hook lifecycle). The server-side constant and helper now ship as
+`SESSION_START_ORIENTATION_MAP` / `render_session_start_orientation_map()` in
+`src/tool_descriptions.py`, pinned against live progressive advertised tools in
+`tests/test_check_tool_descriptions.py`; host plugins can render it directly as
+a cross-repo follow-up.
+
+## Implementation status (2026-12-25)
+
+- **§1 Description contract & `summary`/`detail` split:** Implemented across
+  `src/tool_descriptions.py`, `src/tool_descriptions.json`,
+  `src/tool_schemas.py`, `src/tool_registration.py`,
+  `src/mcp_handlers/tool_stability.py`, and
+  `src/mcp_handlers/introspection/tool_introspection.py`. Advertised wire
+  descriptions carry Line 1 (<= 140 chars, imperative verb) plus compact Block
+  2 cues with zero dated policy IDs; full policy history, anti-patterns, and
+  reference blocks remain served by `describe_tool(tool_name=..., lite=False)`.
+  `python3 scripts/dev/check_tool_descriptions.py --strict` exits 0 (`0/51`
+  violations) and is pinned by `tests/test_check_tool_descriptions.py`.
+- **§2 Routing lines for ambiguous clusters:** Implemented across inference
+  (`consult`, `request_review`, `delegate_inference`, `call_model`,
+  `list_inference_hosts`, `describe_inference_host`) and shared-memory
+  (`store_finding`, `update_finding`, `search_shared_memory`, `leave_note`,
+  `knowledge`) surfaces. `consult` and `request_review` use the clean
+  non-council, "supplied only the brief" terminology.
+- **§3 Session-start orientation map:** Shipped server-side as
+  `SESSION_START_ORIENTATION_MAP` / `render_session_start_orientation_map()` in
+  `src/tool_descriptions.py` (10 lines, zero private vocabulary, pinned to
+  live progressive tools). Wiring into `unitares-governance-plugin`'s
+  `hooks/session-start` remains a cross-repo follow-up.
 
 ## Non-goals
 

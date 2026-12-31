@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "unitares"
 version = "5.2.0"
-description = "UNITARES single-operator federation kernel: agent identity, claims and evidence, review, outcomes, and reconstruction over MCP"
+description = "Accountability infrastructure for long-running AI agents: one shared MCP record for findings, edit leases, and cross-model review"
 readme = "unitares/README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]

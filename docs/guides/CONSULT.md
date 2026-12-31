@@ -49,8 +49,8 @@ have the agent make the call:
 
 What to expect:
 
-- **The other model sees only what you paste.** It cannot open your files, so
-  put the diff or the text in `brief` (up to 32,000 characters).
+- **The other model is given only what you paste,** unless you let it read a
+  project (below). Put the diff or the text in `brief` (up to 32,000 characters).
 - **Your text stays on local models unless the call says otherwise.** An outside
   model is used only with `privacy="cloud_allowed"`.
 - **Answers stay separate.** When you ask several models, nothing merges or
@@ -85,18 +85,36 @@ tell UNITARES which model to use:
 - **Homebrew install:** put the same two settings in
   `$(brew --prefix)/etc/unitares/native.env` and restart the server.
 
+To let agents choose a local model in one call, set
+`UNITARES_CONSULT_MODEL_HINTS=gemma4:latest,qwen3.8:27b` in the server
+environment using IDs from your own installation. Restart and refresh the
+client tool list. The first three distinct valid IDs appear as examples in
+the `model` description when field descriptions are enabled. Use up to 48
+ASCII letters, digits, dots, underscores, colons or hyphens per ID, starting
+with a letter or digit. Only name models you want all clients to see.
+
+By default no examples are published. Registration never queries the model
+server for hints. Examples neither select a default nor restrict model choice.
+If an example becomes stale, pick a served ID from the `MODEL_NOT_SERVED`
+response or check `list_inference_hosts`.
+
 Other servers, and which addresses count as local, are in
 [Choose a model](../manual/02-install.md#choose-a-model-optional).
 
-### Claude, Codex and Antigravity
+### Claude, Codex, Antigravity and Hermes
 
 This uses the command-line tools you are already signed in to, on your existing
-plans.
+plans (including Hermes Agent backed by Nous Portal `z-ai/glm-5.3`, the `zhipu`
+family, configurable via `UNITARES_HERMES_PROVIDER` and `UNITARES_HERMES_MODEL`).
 
-**With the one-command install (`uvx unitares`)** there is nothing to set up.
-If `claude`, `codex` or `agy` is installed and signed in on the machine,
-`consult` can ask it. `other_models = false` in the server's `settings.toml`
-(`uvx unitares status` shows where it is while the server runs) turns this off.
+**With the one-command install (`uvx unitares`)**, check `list_inference_hosts`
+and sign in to the corresponding CLI on the server machine. Version 5.2.0
+supports `claude`, `codex` and `agy`. To consult Hermes, look for
+`hermes:host-adapter` (interface 3.11.0 or later). Hermes can connect as
+an MCP client independently of whether the server can ask it for advice.
+
+Set `other_models = false` in the server's `settings.toml`
+to disable consultations through these CLIs. `uvx unitares status` shows the file path while the server runs.
 
 **With a source install,** the server has to run directly on the
 same machine as the tools, which the Docker image does not contain. It also
@@ -131,6 +149,44 @@ collects their answers. You need [Elixir](https://elixir-lang.org/install.html).
 
 4. Ask your agent to run `list_inference_hosts`. Each tool it can reach shows
    `available: true`.
+
+### Let Claude or Codex read a project
+
+Off until you list the projects. In the file `UNITARES_INFERENCE_HOSTS_FILE`
+names, add the top directory of each git checkout:
+
+```yaml
+version: 1
+projects:
+  - /Users/you/projects/my-app
+```
+
+Then restart the agent orchestrator, which must run with
+[launch profiles](../operations/inference-hosts-reference.md#launch-profiles).
+An agent opts in per call:
+
+```
+consult(brief="...", purpose="critique", host_id="codex:host-adapter",
+        privacy="cloud_allowed", project_dir="/Users/you/projects/my-app")
+```
+
+- **It covers the whole project.** Any file in it can go to the model's provider,
+  including untracked ones. `.git`, `.env` files and `.unitares` are blocked at
+  any depth; a password in an ordinary file is not. List only projects you would share.
+- **It covers that project only.** Listing the main checkout also covers its git
+  working copies, so a branch can be read where it is checked out. Listing one
+  working copy covers just that one. Nothing can be changed.
+- **Only callers on the server's machine can use it,** not remote connectors. A
+  relay that adds no forwarding header, such as an SSH tunnel or a default nginx
+  `proxy_pass`, looks local. A stdio bridge must forward to a running server.
+- **Not under `/tmp` or `/var/tmp`.** Hosts are never given those.
+- **No git history.** Paste the diff if the question is about a change. A project
+  that contains a bare repository or a separate git directory is refused.
+- **Antigravity and Hermes cannot read a project.** Asked alongside the others in
+  `host_ids`, they answer from the brief.
+
+Each consultation's audit record says whether the host had the `brief` or a
+`project`, and which one. A call in which no host was started says `brief`.
 
 If you call `consult` with `effort="thorough"` and name no host, the server
 picks for you and skips models from the caller's own company. With more than one

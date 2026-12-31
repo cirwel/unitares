@@ -279,7 +279,7 @@ class ConsultResult(_GovModel):
     governed verdict. A refusal raises GovernanceToolRefused in call_tool and
     never reaches this model.
 
-    A council (``host_ids``) has no top-level ``advice``: each host's answer,
+    A consult of several models (``host_ids``) has no top-level ``advice``: each host's answer,
     consultation id and record are in ``members``, and ``answered`` of
     ``asked`` hosts replied (``status`` partial when some did not).
     """

@@ -10,12 +10,14 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import uuid
 
 import pytest
 import pytest_asyncio
 
 from src.checkpoints import CheckpointConflict, CheckpointProvenance
+from src.db.mixins.agent import AgentMixin
 from src.db.mixins.checkpoint import CheckpointMixin
 from src.db.mixins.identity import IdentityMixin, CheckpointIdentityRefused
 from tests.test_db_utils import TEST_DB_URL, can_connect_to_test_db, ensure_test_database_schema
@@ -69,7 +71,7 @@ class ConnectionProxy:
         return getattr(self.conn, name)
 
 
-class Backend(CheckpointMixin, IdentityMixin):
+class Backend(CheckpointMixin, IdentityMixin, AgentMixin):
     def __init__(self, *, lose_ack=False, fail_outbox=False, timestamp=None,
                  stream_inserted=None, release_stream=None):
         self.lose_ack, self.fail_outbox, self.timestamp = lose_ack, fail_outbox, timestamp
@@ -108,6 +110,7 @@ async def identities():
             "DELETE FROM assessment.checkpoint_deliveries WHERE checkpoint_id IN "
             "(SELECT checkpoint_id FROM core.checkpoints WHERE identity_id = ANY($1::bigint[]))", ids,
         )
+        await conn.execute("DELETE FROM core.tactical_predictions WHERE agent_id = ANY($1::text[])", agents)
         await conn.execute("DELETE FROM core.checkpoint_outbox WHERE identity_id = ANY($1::bigint[])", ids)
         await conn.execute(
             "UPDATE core.checkpoint_streams SET last_seq = 0, last_checkpoint_id = NULL WHERE identity_id = ANY($1::bigint[])", ids,
@@ -138,6 +141,249 @@ async def counts(identity_id):
         ))
     finally:
         await conn.close()
+
+
+async def response_state(db, agent):
+    async with db.acquire() as conn:
+        return tuple(await conn.fetchrow(
+            """SELECT a.status, i.status, (i.metadata->>'response_completed')::boolean,
+                      i.metadata->'lifecycle_events'->-1->>'event'
+                 FROM core.agents a JOIN core.identities i ON a.id = i.agent_id
+                WHERE a.id = $1""", agent,
+        ))
+
+
+async def test_complete_resume_and_check_in_again(identities, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.mcp_handlers.lifecycle.operations import handle_mark_response_complete, handle_resume_agent
+    from src.services.checkpoint_service import CheckpointBoundaryStop, accept_checkpoint_only
+    from tests.helpers import make_agent_meta, make_mock_server, patch_lifecycle_server
+    from tests.lifecycle_auth import bound_caller, no_operator
+
+    db, identity = Backend(), identities[0]
+    agent = identity[0]
+    async with db.acquire() as conn:
+        await conn.execute("UPDATE core.agents SET label=id WHERE id=$1", agent)
+    monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    graph = AsyncMock()
+    graph.query.return_value = []
+    monkeypatch.setattr("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=graph))
+    server = make_mock_server()
+    server.agent_metadata = {agent: make_agent_meta(status="active")}
+    first = await accept(db, identity)
+    with patch_lifecycle_server(server, require_registered=(agent, None)), bound_caller(agent), no_operator():
+        result = await handle_mark_response_complete({"agent_id": agent})
+        completion = json.loads(result[0].text)
+        assert completion["success"], result
+        assert "agent(action='resume')" in completion["next_action"]
+        assert await response_state(db, agent) == ("waiting_input", "waiting_input", True, "response_completed")
+        assert await db.find_agent_by_label(agent) == agent
+        assert (await accept(db, identity)).replayed
+        with pytest.raises(CheckpointBoundaryStop, match="agent.*resume") as stop:
+            await accept_checkpoint_only(_no_assessor_ctx(identity))
+        assert stop.value.code == "CHECKPOINT_REFUSED"
+        assert (await counts(identity[1]))["last_seq"] == 1
+        # Resume from a second worker whose cache predates completion.
+        server.agent_metadata[agent] = make_agent_meta(status="active")
+        result = await handle_resume_agent({"agent_id": agent})
+        assert json.loads(result[0].text)["previous_status"] == "waiting_input", result
+        assert await response_state(db, agent) == ("active", "active", False, "resumed")
+        assert server.agent_metadata[agent].response_completed is False
+        second = await accept(db, identity, key="new")
+        assert second.seq == 2 and second.prev_checkpoint_id == first.checkpoint_id
+
+
+@pytest.mark.parametrize("cached,durable,token,allowed", [
+    ("active", "waiting_input", None, True),
+    ("paused", "waiting_input", None, False),
+    ("paused", "paused", "later", False),
+    ("paused", "paused", "original", True),
+    ("paused", "archived", None, False),
+    ("active", "paused", "original", False),
+])
+async def test_recovery_checks_the_locked_status_and_pause_generation(
+    identities, monkeypatch, cached, durable, token, allowed,
+):
+    from src.mcp_handlers.lifecycle.helpers import _recovery_target, _resume_with_persistence
+    from tests.helpers import make_agent_meta
+
+    db, agent = Backend(), identities[0][0]
+    monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
+    meta = make_agent_meta(status=cached, paused_at="original" if cached == "paused" else None)
+    fields = {"response_completed": durable == "waiting_input", "paused_at": token}
+    async with db.acquire() as conn:
+        await conn.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent, durable)
+        await conn.execute(
+            "UPDATE core.identities SET status=$2, metadata=$3::jsonb WHERE agent_id=$1",
+            agent, durable, json.dumps(fields),
+        )
+        before = await response_state(db, agent)
+        target = _recovery_target(meta)
+        if token == "later":
+            # Even an in-process re-pause during assessment must survive.
+            meta.paused_at = token
+        previous, error = await _resume_with_persistence(
+            meta, agent_uuid=agent, event_name="quick_resumed", reason="test", target=target,
+            error_response_id=agent, error_action="quick_resume",
+        )
+        after = await response_state(db, agent)
+        stored = json.loads(await conn.fetchval("SELECT metadata FROM core.identities WHERE agent_id=$1", agent))
+    if allowed:
+        assert previous == durable and error is None
+        assert after == ("active", "active", False, "quick_resumed")
+        assert meta.status == "active" and stored.get("paused_at") is None
+    else:
+        assert previous is None and json.loads(error[0].text)["error_code"] == "AGENT_NOT_RESUMABLE"
+        assert after == before and stored == fields
+        assert meta.status == cached
+
+
+@pytest.mark.parametrize("status", ["waiting_input", "paused", "archived"])
+@pytest.mark.parametrize("changed", [False, True])
+async def test_keyed_retry_racing_lifecycle_change_rechecks_receipt(identities, status, changed):
+    identity = identities[0]
+    writer = Backend()
+
+    class Retry(Backend):
+        async def lock_active_checkpoint_identity(self, conn, agent_id):
+            # Deterministic interleaving after the first lookup missed.
+            self.original = await accept(writer, identity)
+            if status == "waiting_input":
+                assert await writer.transition_response_state(
+                    agent_id, transition="complete", lifecycle_event={"timestamp": "now"},
+                )
+            else:
+                async with writer.acquire() as other, other.transaction():
+                    await other.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent_id, status)
+                    await other.execute("UPDATE core.identities SET status=$2 WHERE agent_id=$1", agent_id, status)
+            return await super().lock_active_checkpoint_identity(conn, agent_id)
+
+    retry = Retry()
+    if changed:
+        with pytest.raises(CheckpointConflict):
+            await accept(retry, identity, payload=b"changed")
+    else:
+        receipt = await accept(retry, identity)
+        assert receipt.replayed and receipt.checkpoint_id == retry.original.checkpoint_id
+    with pytest.raises(CheckpointIdentityRefused, match="identity_not_active"):
+        await accept(writer, identity, key="new")
+    assert await counts(identity[1]) == {"checkpoints": 1, "events": 1, "last_seq": 1}
+
+
+@pytest.mark.parametrize("state", ["active", "paused", "archived", "waiting_input", "split", "token", "disabled"])
+async def test_owner_unstick_requires_durable_active_state(identities, monkeypatch, state):
+    from src.mcp_handlers.lifecycle.operations import handle_resume_agent
+    from tests.helpers import make_agent_meta, make_mock_server, patch_lifecycle_server
+    from tests.lifecycle_auth import bound_caller, no_operator
+
+    db, agent = Backend(), identities[0][0]
+    monkeypatch.setattr("src.agent_storage.get_db", lambda: db)
+    monkeypatch.setattr("src.db.get_db", lambda: db)
+    server = make_mock_server()
+    meta = make_agent_meta(status="active")
+    server.agent_metadata = {agent: meta}
+    status = state if state in ("paused", "archived", "waiting_input") else "active"
+    metadata = {"loop_detected_at": "old", "loop_cooldown_until": "later", "last_response_at": "prior"}
+    metadata.update(recent_update_timestamps=["prior"], recent_decisions=["pause"])
+    if state in ("paused", "token"):
+        metadata["paused_at"] = "held"
+    async with db.acquire() as conn:
+        await conn.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent, status)
+        await conn.execute(
+            """UPDATE core.identities SET status=$2, metadata=$3::jsonb,
+                      disabled_at=CASE WHEN $4 THEN now() END WHERE agent_id=$1""",
+            agent, "paused" if state == "split" else status, json.dumps(metadata), state == "disabled",
+        )
+        before = await response_state(db, agent)
+        with patch_lifecycle_server(server, require_registered=(agent, None)), bound_caller(agent), no_operator():
+            result = await handle_resume_agent({"agent_id": agent, "unstick": True})
+        body = json.loads(result[0].text)
+        row = await conn.fetchrow("SELECT metadata, disabled_at FROM core.identities WHERE agent_id=$1", agent)
+        stored = json.loads(row["metadata"])
+        if state == "active":
+            assert body["success"], body
+            assert await response_state(db, agent) == ("active", "active", None, "unstuck")
+            assert stored["loop_detected_at"] is stored["loop_cooldown_until"] is None
+            assert stored["last_response_at"] == "prior"
+            assert stored["recent_update_timestamps"] == stored["recent_decisions"] == []
+        else:
+            assert body.get("error_code") == "AGENT_NOT_RESUMABLE", body
+            assert await response_state(db, agent) == before
+            assert stored == metadata
+            assert (row["disabled_at"] is not None) == (state == "disabled")
+            meta.add_lifecycle_event.assert_not_called()
+
+
+async def test_partial_response_write_rolls_back(identities, monkeypatch):
+    db, agent = Backend(), identities[0][0]
+    execute = ConnectionProxy.execute
+
+    async def miss_identity(self, sql, *args):
+        if "UPDATE core.identities" in sql:
+            return "UPDATE 0"
+        return await execute(self, sql, *args)
+
+    monkeypatch.setattr(ConnectionProxy, "execute", miss_identity)
+    with pytest.raises(RuntimeError, match="Incomplete response"):
+        await db.transition_response_state(
+            agent, transition="complete", lifecycle_event={"event": "response_completed", "timestamp": "now"},
+        )
+    assert await response_state(db, agent) == ("active", "active", None, None)
+
+
+@pytest.mark.parametrize("agent_status,identity_status", [
+    ("paused", "paused"), ("archived", "archived"), ("active", "paused"),
+    ("active", "waiting_input"), ("waiting_input", "active"),
+])
+async def test_response_cannot_overwrite_other_lifecycle_states(identities, agent_status, identity_status):
+    db, agent = Backend(), identities[0][0]
+    async with db.acquire() as conn:
+        await conn.execute("UPDATE core.agents SET status=$2 WHERE id=$1", agent, agent_status)
+        await conn.execute("UPDATE core.identities SET status=$2 WHERE agent_id=$1", agent, identity_status)
+    for transition in ("complete", "resume", "unstick"):
+        assert not await db.transition_response_state(agent, transition=transition, lifecycle_event={"timestamp": "now"})
+    assert await response_state(db, agent) == (agent_status, identity_status, None, None)
+
+
+@pytest.mark.parametrize("exclude", ["pause", "archived", "disabled", "no_completion"])
+async def test_migration_repairs_only_completed_waits(identities, exclude):
+    sql = (Path(__file__).parents[2] / "db/postgres/migrations/092_agent_waiting_input.sql").read_text()
+    # Exercise the real migration body inside a rollback-only transaction.
+    body = sql.split("BEGIN;", 1)[1].rsplit("COMMIT;", 1)[0]
+    completed, held = (item[0] for item in identities)
+    async with Backend().acquire() as conn:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            # Recreate the pre-092 constraint without validating unrelated
+            # fixtures on the shared database. The transaction rolls back.
+            await conn.execute("""
+                ALTER TABLE core.agents DROP CONSTRAINT agents_status_check,
+                ADD CONSTRAINT agents_status_check
+                    CHECK (status IN ('active', 'paused', 'archived')) NOT VALID
+            """)
+            await conn.execute(
+                """UPDATE core.identities SET status='waiting_input',
+                       metadata='{"response_completed":true}'::jsonb
+                     WHERE agent_id IN ($1, $2)""", completed, held,
+            )
+            if exclude == "pause":
+                await conn.execute("""UPDATE core.identities SET metadata=metadata ||
+                    '{"paused_at":"protected"}'::jsonb WHERE agent_id=$1""", held)
+            elif exclude == "archived":
+                await conn.execute("UPDATE core.agents SET archived_at=now() WHERE id=$1", held)
+            elif exclude == "disabled":
+                await conn.execute("UPDATE core.identities SET disabled_at=now() WHERE agent_id=$1", held)
+            else:
+                await conn.execute("UPDATE core.identities SET metadata='{}' WHERE agent_id=$1", held)
+            await conn.execute(body)
+            await conn.execute(body)
+            assert await conn.fetchval("SELECT status FROM core.agents WHERE id=$1", completed) == "waiting_input"
+            assert await conn.fetchval("SELECT status FROM core.agents WHERE id=$1", held) == "active"
+        finally:
+            await tx.rollback()
 
 
 async def test_zero_assessors_accepts_and_retains_only_approved_material(identities):
@@ -431,6 +677,29 @@ async def full_counts(identity_id):
         await conn.close()
 
 
+async def test_assessment_status_reads_each_recorded_state_and_writes_nothing(identities):
+    receipt = await accept(Backend(), identities[0])
+    read = lambda: Backend().get_checkpoint_assessment_status(  # noqa: E731
+        checkpoint_id=receipt.checkpoint_id, assessor="fixture",
+    )
+    # Accepted, and no assessment was ever claimed.
+    assert await read() is None
+    owner = await Backend().claim_checkpoint_assessment(checkpoint_id=receipt.checkpoint_id, assessor="fixture")
+    assert await read() == "started"
+    # Reading is not claiming: the owner's claim is untouched and still finishes.
+    assert await read() == "started"
+    assert await Backend().finish_checkpoint_assessment(
+        checkpoint_id=receipt.checkpoint_id, assessor="fixture",
+        claim_token=owner.claim_token, status="completed",
+    )
+    assert await read() == "completed"
+    # Another assessor's delivery is a different row.
+    assert await Backend().get_checkpoint_assessment_status(
+        checkpoint_id=receipt.checkpoint_id, assessor="someone-else",
+    ) is None
+    assert await counts(identities[0][1]) == {"checkpoints": 1, "events": 1, "last_seq": 1}
+
+
 @pytest.fixture
 def no_assessor_storage(monkeypatch):
     """Real PostgreSQL acceptance; admission and agent resolution are stubbed."""
@@ -505,7 +774,8 @@ async def test_no_assessor_checkin_commits_the_checkpoint_and_nothing_else(ident
     assert after["last_activity_at"] >= accounting["last_activity_at"]
 
 
-async def test_no_assessor_checkin_keeps_the_lifecycle_gate(identities, no_assessor_storage):
+@pytest.mark.parametrize("identity_status", ["paused", "waiting_input"])
+async def test_no_assessor_checkin_keeps_the_lifecycle_gate(identities, no_assessor_storage, identity_status):
     from src.mcp_handlers.updates.phases import execute_locked_checkpoint_only
     from src.services.checkpoint_service import CheckpointBoundaryStop
 
@@ -513,13 +783,16 @@ async def test_no_assessor_checkin_keeps_the_lifecycle_gate(identities, no_asses
     try:
         async with conn.transaction():
             await conn.execute("UPDATE core.agents SET status='paused' WHERE id=$1", identities[0][0])
-            await conn.execute("UPDATE core.identities SET status='paused' WHERE identity_id=$1", identities[0][1])
+            await conn.execute("UPDATE core.identities SET status=$2 WHERE identity_id=$1", identities[0][1], identity_status)
     finally:
         await conn.close()
     ctx = _no_assessor_ctx(identities[0])
     with pytest.raises(CheckpointBoundaryStop) as stop:
         await execute_locked_checkpoint_only(ctx)
     assert stop.value.code == "CHECKPOINT_REFUSED"
+    if identity_status == "waiting_input":
+        assert "operator" in str(stop.value) and "disagree" in str(stop.value)
+        assert "agent(action='resume')" not in str(stop.value)
     assert await full_counts(identities[0][1]) == {
         "checkpoints": 0, "events": 0, "deliveries": 0, "state_rows": 0,
     }

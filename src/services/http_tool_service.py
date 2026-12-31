@@ -40,14 +40,34 @@ from src.services.runtime_queries import get_governance_metrics_data, get_health
 from src.services.tool_usage_recorder import (
     build_tool_usage_payload,
     classify_tool_result,
+    is_inferred_identity_refusal,
     record_tool_usage,
     resolve_audit_agent_id,
     resolve_minted_agent_id,
 )
+from src.tool_call_sets import call_set
 from src.wave3a_beam_proxy import proxy_to_beam
-from src.wave3a_routing import get_route as wave3a_get_route
+from src.wave3a_routing import get_route as wave3a_get_route, probe_supports_call
 
 ToolHandler = Callable[[Dict[str, Any]], Awaitable[Any]]
+
+_REST_PROBE_CALLS = call_set(
+    "rest.probe_arguments",
+    tools={"health_check", "describe_tool"},
+    actions={("admin", "server_info")},
+)
+
+# Narrow legacy non-UUID name-reference pass-through: ONLY handlers that
+# enforce their own unbound/unproven-agent_id rules (knowledge, leave_note,
+# process_agent_update) may inspect a non-UUID agent_id without a resolved
+# context binding. Allowing a blanket pass-through for all other tools let
+# an unbound REST caller pass ``{"agent_id": "foo"}`` into admin,
+# calibration, dashboard, delegate_inference, and other handlers that never
+# call require_registered_agent.
+_LEGACY_UNBOUND_NAME_CALLS = call_set(
+    "rest.legacy_unbound_name",
+    tools=("process_agent_update", "knowledge", "leave_note"),
+)
 
 
 # Envelope keys that are transport metadata — stripped before handing the
@@ -101,16 +121,35 @@ async def execute_nested_http_tool(
     """Execute a gateway target through the REST prebind boundary again."""
     from src.http_routes import access
     from src.mcp_handlers.context import (
+        clear_continuity_token_invalid,
         get_context_client_session_id,
         get_csid_injected_source,
         get_csid_transport_injected,
+        get_deferred_pin_refresh_candidate,
+        get_session_proof_origin,
+        get_session_resolution_source,
         get_session_signals,
+        reset_caller_proof_exemption,
+        reset_continuity_token_invalid,
+        reset_credential_proof_uuid,
         reset_csid_injected_source,
         reset_csid_transport_injected,
+        reset_deferred_pin_refresh_candidate,
         reset_session_context,
+        reset_session_proof_origin,
+        reset_session_resolution_source,
+        reset_unbound_resolution,
+        reset_verified_token_proof_uuid,
+        set_caller_proof_exemption,
+        set_credential_proof_uuid,
         set_csid_injected_source,
         set_csid_transport_injected,
+        set_deferred_pin_refresh_candidate,
         set_session_context,
+        set_session_proof_origin,
+        set_session_resolution_source,
+        set_unbound_resolution,
+        set_verified_token_proof_uuid,
     )
 
     nested = dict(arguments or {})
@@ -125,7 +164,7 @@ async def execute_nested_http_tool(
 
     # A nested explicit session is caller input just like a direct REST body.
     # An inherited session retains the outer route's injected/proven status,
-    # and the header it was derived from, if any.
+    # proof_origin, and the header it was derived from, if any.
     inherited_injected = get_csid_transport_injected()
     csid_token = set_csid_transport_injected(
         False if explicit_session else inherited_injected
@@ -133,6 +172,20 @@ async def execute_nested_http_tool(
     source_token = set_csid_injected_source(
         None if explicit_session else get_csid_injected_source()
     )
+    proof_token = set_session_proof_origin(
+        None if explicit_session else get_session_proof_origin()
+    )
+    resolution_source_token = set_session_resolution_source(
+        None if explicit_session else get_session_resolution_source()
+    )
+    deferred_pin_token = set_deferred_pin_refresh_candidate(
+        None if explicit_session else get_deferred_pin_refresh_candidate()
+    )
+    exemption_token = set_caller_proof_exemption(None)
+    credential_proof_token = set_credential_proof_uuid(None)
+    verified_token_proof_token = set_verified_token_proof_uuid(None)
+    token_invalid_token = clear_continuity_token_invalid()
+    unbound_res_token = set_unbound_resolution(None)
     context_token = set_session_context(
         session_key=session_id,
         client_session_id=session_id,
@@ -197,6 +250,14 @@ async def execute_nested_http_tool(
         return await execute_http_tool(tool_name, nested)
     finally:
         reset_session_context(context_token)
+        reset_unbound_resolution(unbound_res_token)
+        reset_continuity_token_invalid(token_invalid_token)
+        reset_caller_proof_exemption(exemption_token)
+        reset_deferred_pin_refresh_candidate(deferred_pin_token)
+        reset_verified_token_proof_uuid(verified_token_proof_token)
+        reset_credential_proof_uuid(credential_proof_token)
+        reset_session_resolution_source(resolution_source_token)
+        reset_session_proof_origin(proof_token)
         reset_csid_injected_source(source_token)
         reset_csid_transport_injected(csid_token)
 
@@ -239,6 +300,14 @@ async def _execute_http_get_governance_metrics(arguments: Dict[str, Any]) -> Any
 
 
 async def _execute_http_health_check(arguments: Dict[str, Any]) -> Any:
+    from src.diagnostic_visibility import can_read_diagnostics
+
+    if not can_read_diagnostics():
+        # Do not run deep checks (or expose their exception strings) on
+        # behalf of an unbound caller. The MCP handler reads the cache.
+        from src.mcp_handlers.admin.handlers import handle_health_check
+
+        return await handle_health_check(arguments)
     return await get_health_check_data(arguments)
 
 
@@ -351,7 +420,7 @@ def _strict_identity_refusal_or_none(
             return None
     except Exception:
         pass
-    if tool_name != "consult" and all(
+    if _LEGACY_UNBOUND_NAME_CALLS.matches(tool_name, views[-1]) and all(
         isinstance(view, dict) and view.get("agent_id") for view in views
     ):
         from src.http_routes.access import looks_like_uuid
@@ -408,6 +477,67 @@ def _strict_identity_refusal_or_none(
     )
 
 
+async def _inferred_binding_refusal_or_none(
+    tool_name: str, arguments: Dict[str, Any]
+) -> Optional[dict]:
+    """Centralized strict-identity gate for server-inferred REST bindings.
+
+    Symmetric with ``enforce_caller_proven_identity`` on /mcp/ — both invoke
+    ``identity_bootstrap.inferred_binding_gate_refusal`` so the policy table
+    and refusal shape stay single-sourced across transports. Keeps
+    ``_strict_identity_refusal_or_none`` synchronous for existing callers.
+    """
+    try:
+        from src.mcp_handlers.context import (
+            clear_context_agent_id,
+            get_context_resolved_agent_id,
+        )
+
+        bound_agent_id = get_context_resolved_agent_id()
+    except Exception:
+        return None
+    if not bound_agent_id:
+        return None
+
+    from src.mcp_handlers.identity_bootstrap import inferred_binding_gate_refusal
+
+    refusal = await inferred_binding_gate_refusal(
+        tool_name,
+        arguments,
+        bound_agent_id=bound_agent_id,
+        transport_surface="rest_tool_call",
+    )
+    if refusal is not None:
+        logger.info(
+            "[HTTP] STRICT refusing %s on server-inferred binding "
+            "(policy=%s, source=%s)",
+            tool_name,
+            (refusal.get("surface_context") or {}).get("policy_class"),
+            (refusal.get("surface_context") or {}).get("session_resolution_source"),
+        )
+        clear_context_agent_id()
+    return refusal
+
+
+def _http_probe_arguments(tool_name: str, arguments: dict) -> dict | None:
+    """Separate REST transport metadata from the request the probe understands."""
+    if not _REST_PROBE_CALLS.matches(tool_name, arguments):
+        return arguments
+
+    from src.diagnostic_visibility import can_read_diagnostics
+    from src.mcp_handlers.context import get_csid_transport_injected
+
+    # Privileged REST health reads run live checks, never the snapshot probe.
+    if tool_name == "health_check" and can_read_diagnostics():
+        return None
+    probe = arguments.copy()
+    if get_csid_transport_injected() or not probe.get("client_session_id"):
+        probe.pop("client_session_id", None)
+    probe.pop("client_hint", None)
+    probe.pop("model_type", None)
+    return probe
+
+
 async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
     """Execute a tool for the HTTP API.
 
@@ -454,6 +584,8 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         # (every 3a-routed tool is pre_onboard and passes anyway); load-
         # bearing the day a `required` tool routes to BEAM.
         refusal = _strict_identity_refusal_or_none(tool_name, arguments)
+        if refusal is None:
+            refusal = await _inferred_binding_refusal_or_none(tool_name, arguments)
         if refusal is not None:
             latency_ms = int((time.monotonic() - t0) * 1000)
             # A typed refusal is NOT a tool success. Recording success=True
@@ -477,11 +609,12 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         # the existing Python path — same fallback semantics as the MCP
         # wrapper at ``src/mcp_server.py::get_tool_wrapper``.
         beam_url = wave3a_get_route(tool_name)
-        if beam_url is not None:
+        probe_args = _http_probe_arguments(tool_name, arguments) if beam_url is not None else None
+        if probe_args is not None and probe_supports_call(tool_name, probe_args):
             proxy_result = await proxy_to_beam(
                 tool_name=tool_name,
                 beam_url=beam_url,
-                kwargs=arguments,
+                kwargs=probe_args,
             )
             if proxy_result.ok:
                 latency_ms = int((time.monotonic() - t0) * 1000)
@@ -507,7 +640,12 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         async def _nested_invoker(target_name, target_arguments):
             nonlocal nested_delegated
             nested_delegated = True
-            return await execute_nested_http_tool(target_name, target_arguments)
+            from src.services.checkin_intake_notices import with_notices
+
+            return await with_notices(
+                target_name, target_arguments,
+                lambda: execute_nested_http_tool(target_name, target_arguments),
+            )
 
         invoker_token = set_nested_tool_invoker(_nested_invoker)
         if handler is not None:
@@ -518,11 +656,18 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
             latency_ms = int((time.monotonic() - t0) * 1000)
             success, error_type = classify_tool_result(result)
             if not nested_delegated:
-                caller_id = resolve_minted_agent_id(
-                    tool_name, resolve_audit_agent_id(None), result
-                )
+                if is_inferred_identity_refusal(error_type):
+                    caller_id = None
+                    recorded_agent_id = None
+                else:
+                    caller_id = resolve_minted_agent_id(
+                        tool_name, resolve_audit_agent_id(None), result
+                    )
+                    recorded_agent_id = resolve_minted_agent_id(
+                        tool_name, agent_id, result
+                    )
                 record_tool_usage(tool_name=tool_name,
-                                  agent_id=resolve_minted_agent_id(tool_name, agent_id, result),
+                                  agent_id=recorded_agent_id,
                                   success=success, error_type=error_type,
                                   latency_ms=latency_ms, session_id=session_id,
                                   payload=usage_payload,
@@ -536,11 +681,18 @@ async def execute_http_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
         latency_ms = int((time.monotonic() - t0) * 1000)
         success, error_type = classify_tool_result(result)
         if not nested_delegated:
-            caller_id = resolve_minted_agent_id(
-                tool_name, resolve_audit_agent_id(None), result
-            )
+            if is_inferred_identity_refusal(error_type):
+                caller_id = None
+                recorded_agent_id = None
+            else:
+                caller_id = resolve_minted_agent_id(
+                    tool_name, resolve_audit_agent_id(None), result
+                )
+                recorded_agent_id = resolve_minted_agent_id(
+                    tool_name, agent_id, result
+                )
             record_tool_usage(tool_name=tool_name,
-                              agent_id=resolve_minted_agent_id(tool_name, agent_id, result),
+                              agent_id=recorded_agent_id,
                               success=success, error_type=error_type,
                               latency_ms=latency_ms, session_id=session_id,
                               payload=usage_payload,

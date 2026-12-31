@@ -259,6 +259,11 @@ def check_quickstart_gate(repo_root: Path, prev_tag: str | None) -> tuple[bool, 
         text=True,
         check=False,
     )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"git log failed while checking quickstart gate for {rev_range} (exit {proc.returncode}): {err}"
+        )
     commits = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     return bool(commits), commits
 
@@ -274,7 +279,160 @@ def detect_migrations_since(repo_root: Path, prev_tag: str | None, head: str = "
         text=True,
         check=False,
     )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"git diff failed while detecting migrations for {prev_tag}..{head} (exit {proc.returncode}): {err}"
+        )
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _tag_exists(repo_root: Path, tag: str) -> bool:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _working_tree_dirty(repo_root: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"git status failed (exit {proc.returncode}): {err}")
+    return bool(proc.stdout.strip())
+
+
+def estimate_attestation_prune_count(
+    repo_root: Path,
+    keep: int = 3,
+    projects_root: Path | None = None,
+) -> int:
+    """Count skill attestation files that `check-skill-freshness.sh --prune <keep>` would delete.
+
+    Delegates directly to `scripts.client._check_freshness.plan_prune_attestations` so
+    protected current-text vouchers and active transition carriers are respected.
+    """
+    att_root = repo_root / "skills" / ".attestations"
+    if not att_root.is_dir():
+        return 0
+    resolved_projects = projects_root or resolve_projects_root(repo_root)
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from scripts.client._check_freshness import plan_prune_attestations
+
+    removable, _retained, _carrying = plan_prune_attestations(
+        str(repo_root), str(resolved_projects), keep
+    )
+    return len(removable)
+
+
+def release_status(
+    repo_root: Path,
+    *,
+    cadence_commits: int = 50,
+    cadence_days: int = 14,
+    prune_keep: int = 3,
+    prune_split_threshold: int = 250,
+    today: str | None = None,
+) -> dict:
+    """Read-only release readiness report for operators and scheduled release trains."""
+    today_date = date.fromisoformat(today) if today else date.today()
+    version = read_current_version(repo_root)
+    published_path = repo_root / "PUBLISHED_VERSION"
+    published_version = (
+        published_path.read_text(encoding="utf-8").strip()
+        if published_path.exists()
+        else None
+    )
+    prev_tag = previous_release_tag(repo_root)
+    untagged_version_bump = bool(prev_tag) and not _tag_exists(repo_root, f"v{version}")
+
+    commits_since_tag = 0
+    days_since_tag: int | None = None
+    if prev_tag:
+        count_proc = subprocess.run(
+            ["git", "rev-list", "--count", "--first-parent", f"{prev_tag}..HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if count_proc.returncode != 0:
+            err = (count_proc.stderr or count_proc.stdout or "").strip()
+            raise RuntimeError(f"git rev-list failed for {prev_tag}..HEAD: {err}")
+        commits_since_tag = int(count_proc.stdout.strip() or "0")
+
+        date_proc = subprocess.run(
+            ["git", "log", "-1", "--format=%cs", prev_tag],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if date_proc.returncode == 0 and date_proc.stdout.strip():
+            tag_date = date.fromisoformat(date_proc.stdout.strip())
+            days_since_tag = (today_date - tag_date).days
+
+    frag_dir = repo_root / "docs" / "changelog.d"
+    fragments = (
+        sorted(
+            p.name
+            for p in frag_dir.iterdir()
+            if p.is_file() and p.suffix == ".md" and p.name != "README.md"
+        )
+        if frag_dir.is_dir()
+        else []
+    )
+    has_breaking = any(name.startswith("breaking-") for name in fragments)
+    has_added = any(name.startswith("added-") for name in fragments)
+    suggested_part = "major" if has_breaking else ("minor" if has_added else "patch")
+
+    needs_quickstart, quickstart_commits = check_quickstart_gate(repo_root, prev_tag)
+    migrations = detect_migrations_since(repo_root, prev_tag)
+    prune_count = estimate_attestation_prune_count(repo_root, keep=prune_keep)
+    dirty = _working_tree_dirty(repo_root)
+
+    in_flight = untagged_version_bump or (
+        published_version is not None and version != published_version
+    )
+    ready_for_cadence = (
+        not in_flight
+        and commits_since_tag > 0
+        and (
+            commits_since_tag >= cadence_commits
+            or (days_since_tag is not None and days_since_tag >= cadence_days)
+            or has_breaking
+        )
+    )
+    return {
+        "version": version,
+        "published_version": published_version,
+        "latest_tag": prev_tag,
+        "in_flight_release": in_flight,
+        "untagged_version_bump": untagged_version_bump,
+        "dirty_working_tree": dirty,
+        "commits_since_tag": commits_since_tag,
+        "days_since_tag": days_since_tag,
+        "changelog_fragments": len(fragments),
+        "has_breaking_fragment": has_breaking,
+        "migrations_since_tag": migrations,
+        "needs_quickstart": needs_quickstart,
+        "quickstart_commit_count": len(quickstart_commits),
+        "attestation_prune_count": prune_count,
+        "needs_split_prune_pr": prune_count > prune_split_threshold,
+        "suggested_part": suggested_part,
+        "ready_for_cadence": ready_for_cadence,
+    }
 
 
 def _read_tracked(repo_root: Path, rel: str, rev: str | None) -> str:
@@ -440,13 +598,35 @@ def prepare_release(
     release_date: str,
     output_dir: Path | None = None,
     dry_run: bool = False,
+    *,
+    require_clean: bool = False,
+    allow_untagged_bump: bool = False,
 ) -> dict:
     date.fromisoformat(release_date)
+    if require_clean and _working_tree_dirty(repo_root):
+        raise RuntimeError(
+            "Working tree has uncommitted tracked changes; commit, stash, or use a clean worktree "
+            "before running release preparation."
+        )
     out_dir = (output_dir or default_output_dir(repo_root)).resolve()
     projects_root = resolve_projects_root(repo_root)
     prev_tag = previous_release_tag(repo_root)
     old_version = read_current_version(repo_root)
+    if (
+        not allow_untagged_bump
+        and prev_tag is not None
+        and not _tag_exists(repo_root, f"v{old_version}")
+    ):
+        raise RuntimeError(
+            f"VERSION ({old_version}) has no git tag v{old_version} (latest tag is {prev_tag}); "
+            "refusing to double-bump an already-prepared release. Finish/tag the in-flight release "
+            "or pass --allow-untagged-bump to override."
+        )
     new_version = bump_semver(old_version, part)
+    # Run read-only git range checks before mutating any tracked files so git errors
+    # never leave a partially bumped working tree.
+    needs_quickstart, quickstart_commits = check_quickstart_gate(repo_root, prev_tag)
+    migrations = detect_migrations_since(repo_root, prev_tag)
 
     snapshot = _snapshot_tree(repo_root)
     try:
@@ -539,9 +719,7 @@ def prepare_release(
         if dry_run:
             _restore_tree(snapshot)
 
-    # 6. Check range-scoped quickstart gate
-    needs_quickstart, quickstart_commits = check_quickstart_gate(repo_root, prev_tag)
-    migrations = detect_migrations_since(repo_root, prev_tag)
+    # 6. Extract release changelog section
     changelog_section = extract_changelog_section(stamped_changelog, new_version)
 
     # 7. Write artifacts to output_dir
@@ -751,9 +929,9 @@ def format_after_merge(version: str, sha: str, notes_file: Path | None = None) -
         f"```bash\n"
         f"unitares-github -- gh workflow run promote-release.yml -f tag={tag}\n"
         f"```\n\n"
-        f"Promote Release moves `latest` and pushes `publish/{tag}` on its own once its\n"
-        f"checks pass; no one approves it.\n\n"
-        f"## 5. Releasing Agent — Open and merge the automated pin PR (`publish/{tag}`)\n"
+        f"## 5. Operator — Approve the `release-promotion` environment in GitHub UI\n"
+        f"https://github.com/cirwel/unitares/actions/workflows/promote-release.yml\n\n"
+        f"## 6. Releasing Agent — Open and merge the automated pin PR (`publish/{tag}`)\n"
         f"Run the `gh pr create --base master --head publish/{tag} ...` command printed in the\n"
         f"`Promote Release` workflow run summary (which embeds the verified index digest and\n"
         f"run evidence link), appending the required provenance footer (`Model:` and\n"
@@ -797,6 +975,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Preview release preparation without mutating tracked files.",
     )
     parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Print a read-only JSON release readiness report without mutating files.",
+    )
+    parser.add_argument(
+        "--require-clean",
+        action="store_true",
+        help="Refuse to run release preparation if tracked files have uncommitted edits.",
+    )
+    parser.add_argument(
+        "--allow-untagged-bump",
+        action="store_true",
+        help="Allow bumping VERSION even when v<VERSION> is not yet tagged.",
+    )
+    parser.add_argument(
         "--after-merge",
         action="store_true",
         help="Print the post-merge operator and agent command sequence.",
@@ -824,6 +1017,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     repo_root = args.root.resolve()
+
+    if args.status:
+        try:
+            report = release_status(repo_root, today=args.date)
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"prepare_release: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(report, indent=2))
+        return 0
 
     if args.check_ghcr:
         version = (args.version or read_current_version(repo_root)).lstrip("v")
@@ -864,6 +1066,8 @@ def main(argv: list[str] | None = None) -> int:
             release_date=args.date,
             output_dir=args.output_dir,
             dry_run=args.dry_run,
+            require_clean=args.require_clean,
+            allow_untagged_bump=args.allow_untagged_bump,
         )
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"prepare_release: {exc}", file=sys.stderr)

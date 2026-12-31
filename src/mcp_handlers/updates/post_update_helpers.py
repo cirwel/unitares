@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Dict, Optional
 
 from src import agent_storage
@@ -58,6 +59,52 @@ def _derive_outcome(evidence: dict) -> tuple:
     if kind == "tool_call" and is_bad:
         return ("tool_rejected", is_bad)
     return ("task_failed" if is_bad else "task_completed", is_bad)
+
+
+async def _persist_tactical_prediction_durable(
+    *,
+    agent_id: str,
+    prediction_id: Optional[str],
+    confidence: Optional[float],
+    decision_action: Optional[str] = None,
+    checkpoint_id: Optional[str] = None,
+    ttl_seconds: float = 3600.0,
+    created_at_epoch: Optional[float] = None,
+    prediction_role: str = "advertised",
+    evidence_row_index: Optional[int] = None,
+) -> bool:
+    """Best-effort durable write to ``core.tactical_predictions``."""
+    if not agent_id or not prediction_id or confidence is None:
+        return False
+    try:
+        from src.db import get_db
+
+        db = get_db()
+        recorder = getattr(db, "record_tactical_prediction", None) if db is not None else None
+        if not callable(recorder):
+            return False
+        maybe_coro = recorder(
+            prediction_id=str(prediction_id),
+            agent_id=str(agent_id),
+            confidence=float(confidence),
+            decision_action=decision_action,
+            checkpoint_id=str(checkpoint_id) if checkpoint_id is not None else None,
+            ttl_seconds=float(ttl_seconds),
+            created_at_epoch=created_at_epoch,
+            prediction_role=prediction_role,
+            evidence_row_index=evidence_row_index,
+        )
+        if inspect.isawaitable(maybe_coro):
+            return bool(await maybe_coro)
+        return False
+    except Exception as exc:
+        logger.warning(
+            "Durable tactical prediction persist skipped for %s/%s: %s",
+            agent_id,
+            prediction_id,
+            exc,
+        )
+        return False
 
 
 def _prediction_id_for_phase5_evidence(ctx: UpdateContext, evidence: dict) -> str | None:
@@ -158,10 +205,25 @@ def _self_report_record(ctx) -> dict:
         reported = float(raw) if raw is not None else None
     except (TypeError, ValueError):
         reported = None
+    stated_cls = getattr(ctx, "stated_confidence", None)
+    if isinstance(stated_cls, dict) and isinstance(stated_cls.get("source"), str):
+        statement_source = stated_cls["source"]
+    elif reported is None:
+        statement_source = "not_stated"
+    else:
+        from src.stated_confidence import DEFAULTED_SOURCES
+
+        raw_source = (ctx.arguments or {}).get("confidence_source")
+        statement_source = (
+            "defaulted"
+            if isinstance(raw_source, str) and raw_source in DEFAULTED_SOURCES
+            else ("capped" if getattr(ctx, "confidence_dampened", False) else "stated")
+        )
     return {
         "confidence_reported": reported,
         "confidence_effective": ctx.confidence,
         "confidence_dampened": bool(getattr(ctx, "confidence_dampened", False)),
+        "confidence_statement_source": statement_source,
     }
 
 async def _track_thread_identity(ctx: "UpdateContext") -> bool:

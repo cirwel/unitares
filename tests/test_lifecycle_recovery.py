@@ -48,7 +48,7 @@ class TestSelfRecoveryReview:
         with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
              patch_agent_storage() as mock_storage, \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
-            mock_storage.update_agent = AsyncMock()
+            mock_storage.transition_response_state = AsyncMock(return_value="paused")
             mock_storage.persist_runtime_state = AsyncMock()
             from src.mcp_handlers.lifecycle.handlers import handle_self_recovery_review
             result = await handle_self_recovery_review({
@@ -75,7 +75,7 @@ class TestSelfRecoveryReview:
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.mcp_handlers.knowledge.handlers.store_discovery_internal",
                    new_callable=AsyncMock) as mock_store:
-            mock_storage.update_agent = AsyncMock()
+            mock_storage.transition_response_state = AsyncMock(return_value="paused")
             mock_storage.persist_runtime_state = AsyncMock()
             from src.mcp_handlers.lifecycle.handlers import handle_self_recovery_review
             await handle_self_recovery_review({
@@ -174,7 +174,7 @@ class TestSelfRecoveryReview:
             mock_storage.get_latest_agent_state = AsyncMock(
                 return_value=latest_state
             )
-            mock_storage.update_agent = AsyncMock()
+            mock_storage.transition_response_state = AsyncMock(return_value="paused")
             mock_storage.persist_runtime_state = AsyncMock()
 
             from src.mcp_handlers.lifecycle.handlers import handle_self_recovery_review
@@ -197,9 +197,9 @@ class TestSelfRecoveryReview:
         ] is True
         assert data["metrics"]["risk_score"] == pytest.approx(0.79)
         assert meta.status == "active"
-        mock_storage.update_agent.assert_awaited_once_with(
-            "agent-1", status="active"
-        )
+        mock_storage.transition_response_state.assert_awaited_once()
+        assert mock_storage.transition_response_state.await_args.args == ("agent-1",)
+        assert mock_storage.transition_response_state.await_args.kwargs["transition"] == "resume_paused"
 
     @pytest.mark.asyncio
     async def test_reviewed_recovery_storage_failure_fails_closed_without_leaking(
@@ -339,7 +339,7 @@ class TestSelfRecoveryReview:
 
     @pytest.mark.asyncio
     async def test_recovery_persist_failure_does_not_mutate_meta(self, server):
-        """If update_agent raises in the safe branch, meta must NOT be mutated to active."""
+        """If the transition raises in the safe branch, meta must NOT be mutated to active."""
         meta = make_agent_meta(status="paused", paused_at="2026-01-01T00:00:00+00:00")
         server.agent_metadata = {"agent-1": meta}
         server.get_or_create_monitor.return_value = make_monitor(coherence=0.8, I=0.3, S=0.5)
@@ -349,7 +349,7 @@ class TestSelfRecoveryReview:
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch("src.mcp_handlers.knowledge.handlers.store_discovery_internal",
                    new_callable=AsyncMock):
-            mock_storage.update_agent = AsyncMock(side_effect=RuntimeError("DB offline"))
+            mock_storage.transition_response_state = AsyncMock(side_effect=RuntimeError("DB offline"))
             mock_storage.persist_runtime_state = AsyncMock()
             from src.mcp_handlers.lifecycle.handlers import handle_self_recovery_review
             result = await handle_self_recovery_review({
@@ -366,6 +366,7 @@ class TestSelfRecoveryReview:
 # handle_detect_stuck_agents
 # ============================================================================
 
+@pytest.mark.usefixtures("resolved_diagnostic_reader")
 class TestDetectStuckAgents:
 
     @pytest.fixture
@@ -685,15 +686,18 @@ class TestSelfRecoveryReviewEdgeCases:
 
     @pytest.mark.asyncio
     async def test_recovery_pg_update_failure(self, server):
-        """Lines 1551-1552: PG update failure doesn't block recovery success."""
+        """A logged reflection remains evidence even when the resume fails."""
         meta = make_agent_meta(status="paused")
         server.agent_metadata = {"agent-1": meta}
         server.get_or_create_monitor.return_value = make_monitor(coherence=0.8, I=0.3, S=0.5)
 
-        with patch_lifecycle_server(server, require_registered=("agent-1", None)), \
-             patch("src.mcp_handlers.lifecycle.handlers.agent_storage") as mock_storage, \
-             patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True):
-            mock_storage.update_agent = AsyncMock(side_effect=RuntimeError("PG down"))
+        with (
+            patch_lifecycle_server(server, require_registered=("agent-1", None)),
+            patch_agent_storage() as mock_storage,
+            patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True),
+            patch("src.mcp_handlers.knowledge.handlers.store_discovery_internal", new_callable=AsyncMock) as store,
+        ):
+            mock_storage.transition_response_state = AsyncMock(side_effect=RuntimeError("PG down"))
             mock_storage.persist_runtime_state = AsyncMock()
             from src.mcp_handlers.lifecycle.handlers import handle_self_recovery_review
             result = await handle_self_recovery_review({
@@ -701,8 +705,11 @@ class TestSelfRecoveryReviewEdgeCases:
                 "reflection": "I reflected deeply on what went wrong here",
             })
             data = _parse(result)
-            assert data["success"] is True
-            assert data["action"] == "resumed"
+            store.assert_awaited_once()
+            mock_storage.transition_response_state.assert_awaited_once()
+            assert data["success"] is False and data["error_code"] == "PERSIST_FAILED"
+            assert data["reflection_logged"] is True and meta.status == "paused"
+            meta.add_lifecycle_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_recovery_agent_not_found_in_metadata(self, server):

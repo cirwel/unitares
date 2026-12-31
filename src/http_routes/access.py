@@ -21,9 +21,11 @@ from starlette.responses import JSONResponse
 
 
 from src.logging_utils import get_logger
+from src.tool_call_sets import call_set
 from src.trusted_networks import (  # noqa: F401  (extra_trusted_networks is re-exported)
     BUILTIN_TRUSTED_NETWORKS,
     extra_trusted_networks,
+    from_this_machine,
     is_trusted_address,
 )
 from src.mcp_listen_config import (
@@ -94,6 +96,7 @@ def _build_http_session_signals(request):
         transport="uds" if peer_pid is not None else "rest",
         peer_pid=peer_pid,
         unitares_operator_token=request.headers.get("x-unitares-operator"),
+        same_machine=from_this_machine(getattr(request, "scope", None) or {}),
     )
 
 # ---------------------------------------------------------------------------
@@ -112,15 +115,15 @@ _TRUSTED_NETWORKS = list(BUILTIN_TRUSTED_NETWORKS)
 def _is_trusted_network(request) -> bool:
     """Check if request originates from a trusted network.
 
-    Reads ``request.client``: the TCP peer, except when that peer is a
-    loopback address listed in ``FORWARDED_ALLOW_IPS``
+    Reads ``request.client``: the TCP peer, except when that peer is on
+    loopback or is the exact main-listener proxy in ``UNITARES_MCP_PROXY_IP``
     (``src/services/mcp_transport_service.py``) and sent X-Forwarded-For,
     where uvicorn has already replaced it with the caller named there. That
     rewrite is what stops a same-host reverse proxy that sets the header from
     passing its callers through on its own loopback address, so the list must
     cover every loopback address trusted here. It does not help a forwarder
-    that sets no header (socat, an SSH tunnel), nor a proxy on a trusted
-    non-loopback address, whose X-Forwarded-For is ignored: their callers ride
+    that sets no header (socat, an SSH tunnel), nor an unlisted proxy on a
+    trusted network, whose X-Forwarded-For is ignored: their callers ride
     the forwarder's own trust. Front those with UNITARES_REST_STRICT or a
     bearer. A request on the
     public OAuth listener is never trusted: that socket exists to carry the
@@ -402,7 +405,9 @@ def _check_ws_auth(websocket, *, http_api_token: str | None) -> bool:
     return False
 
 
-def _check_http_auth(request, *, http_api_token: str | None) -> bool:
+def _check_http_auth(
+    request, *, http_api_token: str | None, allow_trusted_network: bool = True
+) -> bool:
     """Bearer token auth for HTTP endpoints.
 
     Strict mode — selected by ``UNITARES_REST_STRICT``, which defaults to
@@ -443,7 +448,7 @@ def _check_http_auth(request, *, http_api_token: str | None) -> bool:
     # Legacy / local posture: trusted network -> bearer -> validated session.
     # A foreign browser page loses the network bypass but can still present
     # a bearer or session below.
-    if _is_trusted_network(request) and not _foreign_browser_request(request):
+    if allow_trusted_network and _is_trusted_network(request) and not _foreign_browser_request(request):
         return True
     auth = request.headers.get("authorization") or request.headers.get("Authorization")
     token = _bearer_from_header(auth)
@@ -523,7 +528,9 @@ def _check_ws_read_auth(websocket, *, http_api_token: str | None) -> bool:
     return _read_only_token_valid(token)
 
 
-async def _extract_client_session_id(request) -> tuple[str, bool]:
+async def _extract_client_session_id(
+    request, *, refresh_pin_ttl: bool = True
+) -> tuple[str, bool]:
     """
     Stable per-client session id for HTTP callers, plus whether the CALLER
     actually asserted it.
@@ -556,7 +563,10 @@ async def _extract_client_session_id(request) -> tuple[str, bool]:
     x_session_id = signals.x_session_id
     ip_ua_fp = signals.ip_ua_fingerprint
 
-    result = await derive_session_key(signals)
+    if refresh_pin_ttl:
+        result = await derive_session_key(signals)
+    else:
+        result = await derive_session_key(signals, refresh_pin_ttl=False)
     is_caller_asserted = get_session_proof_origin() == "caller_asserted"
 
     # If derive_session_key returned the raw IP:UA fingerprint (no pin found),
@@ -583,11 +593,15 @@ _HTTP_PREBIND_SKIP_TOOLS = {
     "identity",
     "onboard",
     "bind_session",
-    "health_check",
+    # Diagnostic reads use the standard pre_onboard read path so an
+    # explicitly supplied session can resolve on REST as it does on MCP.
     "list_tools",
-    "get_server_info",
     "describe_tool",
     "debug_request_context",
+    # These are not public tool names. Do not attach an inferred caller
+    # to their refusal. The registered admin actions still resolve proof.
+    "get_connection_status",
+    "server_info",
 }
 
 
@@ -713,9 +727,10 @@ async def _explicit_bind_corroboration(arguments: dict) -> str:
             )
 
         if not get_csid_transport_injected() and not is_canonical_prefix_form:
+            from src.mcp_handlers.identity.credential_issuance import is_inferred_session_key
             from src.mcp_handlers.identity.handlers import resolve_session_identity
 
-            if normalized:
+            if normalized and not is_inferred_session_key(normalized):
                 try:
                     resolved = await asyncio.wait_for(
                         resolve_session_identity(normalized, persist=False, resume=True),
@@ -821,9 +836,23 @@ async def _bind_explicit_http_agent(arguments: dict) -> str | None:
         # identity_required refusal.
         return None
 
-    from src.mcp_handlers.context import update_context_agent_id
+    from src.mcp_handlers.context import (
+        get_csid_injected_source,
+        set_credential_proof_uuid,
+        set_session_proof_origin,
+        set_session_resolution_source,
+        update_context_agent_id,
+    )
 
     update_context_agent_id(explicit_agent_id)
+    set_session_proof_origin("caller_asserted")
+    if corroboration == "token":
+        set_session_resolution_source("continuity_token")
+        set_credential_proof_uuid(explicit_agent_id)
+    else:
+        set_session_resolution_source(
+            get_csid_injected_source() or "explicit_client_session_id"
+        )
     return explicit_agent_id
 
 
@@ -843,6 +872,8 @@ def _preserve_explicit_target(arguments: dict, resolved_uuid: str) -> None:
     """
     if not arguments.get("agent_id"):
         arguments["agent_id"] = resolved_uuid
+        from src.mcp_handlers.context import mark_agent_id_middleware_injected
+        mark_agent_id_middleware_injected(True)
 
 
 async def _resolve_http_operator(arguments: dict, signals) -> str | None:
@@ -940,6 +971,9 @@ async def _touch_http_session_activity(
     session_key: str,
     agent_uuid: str,
 ) -> None:
+    from src.mcp_handlers.identity.session import oauth_bare_key_disallowed
+    if oauth_bare_key_disallowed(session_key):
+        return
     for attempt in range(2):
         try:
             from src.db import get_db
@@ -1016,23 +1050,45 @@ async def _resolve_http_session_binding(
     # normalizes to nothing (blank, whitespace, symbols only) is dropped by
     # the derivation and never looked up, so it is not "an id that names no
     # identity"; the caller gets the no-id recovery, as for an omitted one.
-    from src.mcp_handlers.identity_bootstrap import caller_sent_usable_session_id
+    from src.mcp_handlers.identity_bootstrap import (
+        caller_sent_usable_session_id,
+        centralized_inferred_gate_policy,
+        is_strict_identity_required,
+        is_unproven_for_centralized_gate,
+        resolve_caller_proof_exemption,
+    )
 
     caller_sent_session_id = caller_sent_usable_session_id(arguments)
+    _centralized_policy = (
+        centralized_inferred_gate_policy(tool_name, arguments)
+        if is_strict_identity_required()
+        else None
+    )
     # The derivation stamps the source that won. Clear the slot first so the
     # value read below is this derivation's, never one left by the
-    # transport's own derivation in _inject_http_client_session.
+    # transport's own derivation in _inject_http_client_session. Also clear any
+    # request-scoped exemption memo so each prebind computes a fresh decision.
+    from src.mcp_handlers.context import (
+        set_caller_proof_exemption,
+        set_verified_token_proof_uuid,
+    )
+
     set_session_resolution_source(None)
-    session_key = await derive_session_key(signals, arguments)
+    set_caller_proof_exemption(None)
+    set_verified_token_proof_uuid(None)
+    if _centralized_policy is not None:
+        session_key = await derive_session_key(
+            signals, arguments, refresh_pin_ttl=False
+        )
+    else:
+        session_key = await derive_session_key(signals, arguments)
     derived_source = get_session_resolution_source()
     token_agent_uuid = proven_token_agent_uuid(
         arguments.get("continuity_token"), route="path2_8_http"
     )
     proof_read = False
     if not token_agent_uuid:
-        from src.mcp_handlers.decorators import get_call_identity_requirement
-
-        if get_call_identity_requirement(tool_name, arguments) == "pre_onboard":
+        if _requires_http_read_proof(tool_name, arguments):
             # The REST form of the MCP middleware's rule (#945 section 1): a
             # pre_onboard read short-circuits only when the caller transmitted
             # proof of its own process session in this request. That is a
@@ -1086,14 +1142,29 @@ async def _resolve_http_session_binding(
                 return None
             proof_read = True
 
-    resolved = await resolve_session_identity(
-        session_key,
-        persist=False,
-        model_type=arguments.get("model_type"),
-        client_hint=arguments.get("client_hint"),
-        resume=True,
-        token_agent_uuid=token_agent_uuid,
+    _suppress_resolver_refresh = (
+        _centralized_policy is not None
+        and is_unproven_for_centralized_gate()
     )
+    if _suppress_resolver_refresh:
+        resolved = await resolve_session_identity(
+            session_key,
+            persist=False,
+            model_type=arguments.get("model_type"),
+            client_hint=arguments.get("client_hint"),
+            resume=True,
+            token_agent_uuid=token_agent_uuid,
+            refresh_activity=False,
+        )
+    else:
+        resolved = await resolve_session_identity(
+            session_key,
+            persist=False,
+            model_type=arguments.get("model_type"),
+            client_hint=arguments.get("client_hint"),
+            resume=True,
+            token_agent_uuid=token_agent_uuid,
+        )
     # A resolver refusal can still carry the UUID it refused (for example,
     # ``_substrate_http_reject``).  That UUID is diagnostic context, not a
     # usable binding.  Treat every refusal/error shape as terminal here just
@@ -1123,6 +1194,15 @@ async def _resolve_http_session_binding(
         )
         return None
 
+    # Proof for a different UUID can identify the caller on a
+    # cross-agent read, but cannot corroborate an explicit diagnostic claim.
+    claimed = arguments.get("agent_id")
+    if (
+        _looks_like_uuid(claimed) and claimed != agent_uuid
+        and tool_name != "use_tool"  # Nested targets run their own prebind.
+        and _is_http_diagnostic_call(tool_name, arguments)
+    ):
+        return None
     update_context_agent_id(agent_uuid)
     if proof_read:
         # A proof-bearing pre_onboard read learns WHO is calling (the context
@@ -1137,13 +1217,92 @@ async def _resolve_http_session_binding(
     # Third and last prebind path, same rule (see _preserve_explicit_target):
     # a resumed session binding identifies the caller, not the target.
     _preserve_explicit_target(arguments, agent_uuid)
-    _cache_http_resolution(consult, resolved, agent_uuid, session_key)
-    await _touch_http_session_activity(session_key, agent_uuid)
+    # Admission-gated renewal: for strict centralized-gate calls, if PATH 1/2
+    # or PATH 2.8 upgraded the binding to caller-proven, apply deferred
+    # resolver session renewal and proceed; otherwise renew pin TTL, resolver
+    # activity, sticky cache, and PG session activity ONLY when the single
+    # request-scoped exemption decision admits the call. handler_owned calls
+    # retain normal renewal unchanged.
+    _skip_inferred_renewal = False
+    if _centralized_policy is not None:
+        if not is_unproven_for_centralized_gate(agent_uuid):
+            if _suppress_resolver_refresh:
+                from src.mcp_handlers.identity.resolution import (
+                    refresh_resolved_session_activity,
+                )
+
+                await refresh_resolved_session_activity(
+                    session_key,
+                    agent_uuid=agent_uuid,
+                    display_agent_id=resolved.get("agent_id"),
+                    from_postgres=(resolved.get("source") == "postgres"),
+                    trajectory_required=bool(
+                        resolved.get("trajectory_checked", False)
+                    ),
+                )
+        elif _centralized_policy == "reject_no_exempt":
+            _skip_inferred_renewal = True
+        else:
+            _exempt_admitted = await resolve_caller_proof_exemption(agent_uuid)
+            if _exempt_admitted:
+                from src.mcp_handlers.context import get_deferred_pin_refresh_candidate
+                from src.mcp_handlers.identity.resolution import (
+                    refresh_resolved_session_activity,
+                )
+                from src.mcp_handlers.identity.session import refresh_onboard_pin_ttl
+
+                _deferred_pin = get_deferred_pin_refresh_candidate()
+                if _deferred_pin:
+                    await refresh_onboard_pin_ttl(_deferred_pin)
+                if _suppress_resolver_refresh:
+                    await refresh_resolved_session_activity(
+                        session_key,
+                        agent_uuid=agent_uuid,
+                        display_agent_id=resolved.get("agent_id"),
+                        from_postgres=(resolved.get("source") == "postgres"),
+                        trajectory_required=bool(
+                            resolved.get("trajectory_checked", False)
+                        ),
+                    )
+            else:
+                _skip_inferred_renewal = True
+
+    if not _skip_inferred_renewal:
+        _cache_http_resolution(consult, resolved, agent_uuid, session_key)
+        await _touch_http_session_activity(session_key, agent_uuid)
     return agent_uuid
 
 
 # How many ``kwargs`` wrappers dispatch actually unwraps on this path.
 _DISPATCH_UNWRAP_DEPTH = 2
+
+
+def _http_dispatch_views(arguments: dict):
+    """Argument views reachable by the REST runner and fallback middleware."""
+    from src.mcp_handlers.middleware.params_step import unwrapped_views
+
+    return unwrapped_views(arguments, _DISPATCH_UNWRAP_DEPTH) if "kwargs" in arguments else (arguments,)
+
+
+_DIAGNOSTIC_CALLS = call_set(
+    "rest.diagnostic_credentials",
+    tools={"health_check", "detect_stuck_agents", "use_tool"},
+    actions={("admin", "server_info"), ("admin", "connections")},
+)
+
+
+def _is_http_diagnostic_call(tool_name: str, arguments: dict) -> bool:
+    return any(_DIAGNOSTIC_CALLS.matches(tool_name, view) for view in _http_dispatch_views(arguments))
+
+
+def _requires_http_read_proof(tool_name: str, arguments: dict) -> bool:
+    """Protect every reachable read from sticky and inferred bindings."""
+    from src.mcp_handlers.decorators import get_call_identity_requirement
+
+    return any(
+        get_call_identity_requirement(tool_name, view) == "pre_onboard"
+        for view in _http_dispatch_views(arguments)
+    )
 
 
 async def _resolve_http_bound_agent(
@@ -1224,15 +1383,29 @@ async def _resolve_http_bound_agent(
             return await _resolve_http_bound_caller(arguments, signals, tool_name)
         finally:
             arguments.pop("agent_id", None)
+            from src.mcp_handlers.context import mark_agent_id_middleware_injected
+            mark_agent_id_middleware_injected(False)
     return await _resolve_http_bound_caller(arguments, signals, tool_name)
 
 
 async def _resolve_http_bound_caller(
     arguments: dict, signals, tool_name: str,
 ) -> str | None:
-    from src.mcp_handlers.decorators import get_call_identity_requirement
+    from src.mcp_handlers.context import get_csid_injected_source
+    from src.mcp_handlers.identity.session import transport_session_is_read_proof
 
-    explicit_agent_id = await _bind_explicit_http_agent(arguments)
+    # Explicit corroboration runs before the read gate below. Apply the
+    # same header rule to diagnostic reads without discarding token proof.
+    source = get_csid_injected_source()
+    claim = arguments
+    if (
+        source is not None
+        and not transport_session_is_read_proof(source)
+        and _is_http_diagnostic_call(tool_name, arguments)
+    ):
+        claim = arguments.copy()
+        claim.pop("client_session_id", None)
+    explicit_agent_id = await _bind_explicit_http_agent(claim)
     if explicit_agent_id:
         return explicit_agent_id
 
@@ -1253,7 +1426,7 @@ async def _resolve_http_bound_caller(
     # session binding below writes no sticky entry for a pre_onboard read.
     # Writes are unchanged: their sticky binding is server_inferred, which
     # the strict write gate refuses unless the agent is substrate-earned.
-    if get_call_identity_requirement(tool_name, arguments) == "pre_onboard":
+    if _requires_http_read_proof(tool_name, arguments):
         consult = None
     else:
         cached_agent_id, consult = await _consult_http_sticky_binding(

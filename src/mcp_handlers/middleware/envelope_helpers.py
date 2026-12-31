@@ -546,6 +546,15 @@ def _no_assessor_fields(source) -> Dict[str, Any]:
 
 def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
     """A small acknowledgement with no current-state inference, even in full mode."""
+    next_action = (
+        "Keep this checkpoint acknowledgement as evidence; "
+        "no new assessment or policy decision is supplied."
+    )
+    if receipt is None and source.get("success") is False:
+        if source.get("error_code") == "CHECKPOINT_KEY_CONFLICT":
+            next_action = "Retry with the original content and key, or use a new key for a new check-in."
+        else:
+            next_action = _one_line(source.get("error"), limit=500) or "Check the failure before retrying."
     if _receipt_requested(arguments, None):
         envelope = {
             "success": source.get("success", True) is True,
@@ -553,10 +562,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
             "schema": SYNC_RECEIPT_SCHEMA,
             # A receipt-only reply's guidance, not the routine cadence: it is
             # what keeps a replay from reading as a new assessment.
-            "next_action": (
-                "Keep this checkpoint acknowledgement as evidence; "
-                "no new assessment or policy decision is supplied."
-            ),
+            "next_action": next_action,
         }
         envelope.update(_no_assessor_fields(source))
         compact_checkpoint = _receipt_checkpoint(receipt)
@@ -577,10 +583,7 @@ def _checkpoint_only_envelope(friendly_name, source, receipt, arguments):
     envelope = {
         "success": source.get("success", True) is True,
         "tool": friendly_name,
-        "next_action": (
-            "Keep this checkpoint acknowledgement as evidence; "
-            "no new assessment or policy decision is supplied."
-        ),
+        "next_action": next_action,
     }
     envelope.update(_no_assessor_fields(source))
     if receipt is not None:
@@ -2558,11 +2561,21 @@ def _truncate_search_projection(
             for key in (
                 "status",
                 "superseded_by",
+                "replacement_state",
+                "active_replacements",
+                "contested_replacements",
+                "corrected_by",
+                "active_corrections",
+                "contested_corrections",
+                "correction_target_state",
+                "annotations_incomplete",
                 "last_activity_days",
                 "last_written_on",
                 "imported_memory",
                 "closure_class",
                 "closure_standard",
+                "verification_stale",
+                "verification_state",
                 "resolution_notes",
             ):
                 value = item.get(key)

@@ -5,7 +5,7 @@ Extracted from admin.py for maintainability.
 """
 
 import json
-from typing import Dict, Any, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 from mcp.types import TextContent
 from src.mcp_compat import get_tool_input_schema
 from ..utils import success_response, error_response
@@ -581,7 +581,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             {"name": t["name"]}
             for t in tools_list
         ]
-        # Sort by workflow order (onboard first) or usage if progressive enabled
+        # Keep explicit usage ranking when available, otherwise lead with workflow names.
         if progressive and usage_data:
             # Re-order lite tools by usage (they're already filtered from tools_list which was ordered)
             lite_tools_dict = {t["name"]: t for t in lite_tools}
@@ -590,8 +590,7 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         else:
             # Default workflow order
             order = [
-                "start_session", "sync_state", "check_working_state",
-                "search_shared_memory", "record_result", "consult", "request_review",
+                *AGENT_WORKFLOW_ALIASES, "consult",
                 "onboard", "identity", "process_agent_update",
                 "get_governance_metrics", "list_tools", "describe_tool",
                 "agent", "knowledge", "dialectic", "health_check",
@@ -764,12 +763,12 @@ async def handle_list_tools(arguments: Dict[str, Any]) -> Sequence[TextContent]:
             "for_new_agents": [
                 {
                     "category": "identity",
-                    "tools": ["onboard", "identity"],
+                    "tools": ["start_session", "identity"],
                     "why": "Create your identity and get started"
                 },
                 {
                     "category": "core",
-                    "tools": ["process_agent_update", "get_governance_metrics"],
+                    "tools": ["sync_state", "check_working_state"],
                     "why": "Share your work and check your state"
                 }
             ],
@@ -1054,6 +1053,7 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     from src.services.tool_usage_recorder import (
         build_tool_usage_payload,
         classify_tool_result,
+        is_inferred_identity_refusal,
         record_tool_usage,
         resolve_audit_agent_id,
         resolve_dispatch_bound_agent_id,
@@ -1100,8 +1100,12 @@ async def handle_use_tool(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         )]
 
     success, error_type = classify_tool_result(result)
-    actor = resolve_minted_agent_id(target, nested.get("agent_id"), result)
-    final_caller = resolve_minted_agent_id(target, caller_id, result)
+    if is_inferred_identity_refusal(error_type):
+        actor = None
+        final_caller = None
+    else:
+        actor = resolve_minted_agent_id(target, nested.get("agent_id"), result)
+        final_caller = resolve_minted_agent_id(target, caller_id, result)
     record_tool_usage(
         tool_name=target,
         agent_id=actor,
@@ -1141,14 +1145,12 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
         # The schema default (DescribeToolParams.lite=False, the advertised
         # contract) decides on every validated Python route; this matches it
         # for in-process callers, which pass lite explicitly for the short
-        # form. Exception: with WAVE_3A_DESCRIBE_TOOL_ON_BEAM on, the wrappers
-        # hand raw arguments to BEAM, whose Wave 3a probe passes lite=True, so
-        # an unqualified call is served short there (pre-existing; the
-        # probe's pinned parity bytes depend on it).
+        # form. Only explicit, unfiltered lite reads can use the Wave 3a
+        # probe. The default and action-specific views run here.
         lite = arguments.get("lite", False)
 
         from ..tool_stability import (
-            expand_description_pointers,
+            alias_full_description,
             get_tool_stability,
             resolve_tool_alias,
         )
@@ -1216,7 +1218,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
 
             definition = get_tool_definition(tool_name)
             if definition is not None:
-                description = definition.description or TOOL_DESCRIPTIONS.get(tool_name) or f"Tool: {tool_name}"
+                description = TOOL_DESCRIPTIONS.get(tool_name) or definition.description or f"Tool: {tool_name}"
                 tool_schema = {
                     "type": "object",
                     "properties": {},
@@ -1276,7 +1278,7 @@ async def handle_describe_tool(arguments: Dict[str, Any]) -> Sequence[TextConten
             # advertised one.
             description = (
                 tool_catalog.TOOL_DESCRIPTION_OVERRIDES.get(requested_tool_name)
-                or expand_description_pointers(alias_info.migration_note)
+                or alias_full_description(alias_info)
                 or description
             )
             if requested_tool_name not in tool_catalog.TOOL_DESCRIPTION_OVERRIDES:

@@ -100,9 +100,6 @@ NOT_IDENTITIES: dict[str, str] = {
     "src/evaluation/resident_validation/model.py":
         '"steward" is a ROLE in VALID_ROLES (dogfood_probe/steward/builder/'
         'reviewer), unrelated to the agent of that name',
-    "src/watcher_state_reader.py":
-        "legacy filesystem path component (data/watcher) read only for "
-        "migration off the pre-#595 location",
 }
 
 # Real couplings that exist today and are NOT yet fixed. These are REPORTED on

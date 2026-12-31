@@ -139,6 +139,7 @@ from .search_helpers import (
     _parse_search_timestamp,
     _parse_half_life,
     _validate_search_backend,  # noqa: F401
+    how_to_enable_semantic,
     _retrieve_fts_candidates,  # noqa: F401
     _retrieve_substring_candidates,  # noqa: F401
     _within_window,  # noqa: F401
@@ -167,6 +168,7 @@ from .search_helpers import (
     _archived_cold_widening,  # noqa: F401
     _bounded_supersession_lookup,  # noqa: F401
     _bounded_writer_facts,
+    _annotate_corrections,
     _annotate_supersession,
     _apply_archived_cold_tier,
     _candidate_matches_semantic_fallback,  # noqa: F401
@@ -238,7 +240,13 @@ def _lean_discovery_detail_record(
     elif "details" in disc:
         lean_disc["details"] = disc["details"]
 
-    if lean_disc.get("status") in _CLOSING_STATUSES and "closure_class" not in lean_disc:
+    if (
+        (
+            lean_disc.get("status") in _CLOSING_STATUSES
+            or (lean_disc.get("status") in {"archived", "cold"} and bool(disc.get("resolved_at")))
+        )
+        and "closure_class" not in lean_disc
+    ):
         lean_disc["closure_standard"] = "undeclared"
     return lean_disc
 
@@ -254,7 +262,13 @@ def _lean_details_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         lean_out["success"] = payload["success"]
     lean_out["discovery"] = _lean_discovery_detail_record(disc, is_chain_item=False)
 
-    for key in ("details", "pagination", "resolution_notes_hint", "_param_coercions"):
+    for key in (
+        "details",
+        "pagination",
+        "resolution_notes_hint",
+        "annotations_incomplete",
+        "_param_coercions",
+    ):
         if payload.get(key) is not None or (key == "details" and key in payload):
             lean_out[key] = payload[key]
 
@@ -468,7 +482,14 @@ def _parse_single_store_request(
     is_anonymous_writer: bool,
 ) -> _KnowledgeStoreRequest:
     """Validate the fields needed before opening the graph backend."""
-    discovery_type = _normalize_discovery_type(arguments.get("discovery_type", "note"))
+    # params_step.model_dump() materializes omitted Optional fields as None, so
+    # .get("discovery_type", "note") returns None rather than the advertised
+    # default. Treat a missing or null type as note; invalid values still fail
+    # the enum check below.
+    raw_discovery_type = arguments.get("discovery_type")
+    if raw_discovery_type is None:
+        raw_discovery_type = "note"
+    discovery_type = _normalize_discovery_type(raw_discovery_type)
     if discovery_type not in VALID_DISCOVERY_TYPES:
         raise _StoreResponseError(
             _invalid_enum_response(
@@ -771,13 +792,18 @@ def _select_search_modes(
         state.use_semantic = has_semantic
         if not has_semantic:
             state.semantic_skipped_reason = (
-                f"backend {backend_label} has no semantic_search (set UNITARES_KNOWLEDGE_BACKEND=age to enable)"
+                f"backend {backend_label} has no semantic_search ({how_to_enable_semantic()} to enable)"
             )
 
     state.hybrid_path = request.search_mode_requested == "hybrid" or (
         request.search_mode_requested == "auto" and state.hybrid_on and state.use_semantic and has_fts
     )
-    if state.hybrid_path and request.search_mode_requested == "auto" and request.query_term_count > 12:
+    if (
+        state.hybrid_path
+        and request.search_mode_requested == "auto"
+        and request.query_term_count > 12
+        and getattr(state.graph, "fuses_long_queries", False) is not True
+    ):
         state.hybrid_path = False
         state.hybrid_skipped_reason = (
             f"auto hybrid skipped for {request.query_term_count}-term query "
@@ -1100,7 +1126,8 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
         include_details=include_details,
         writer_facts=writer_facts,
     )
-    await _annotate_supersession(discoveries, state.graph, deadline=state.deadline)
+    sup_incomplete = await _annotate_supersession(discoveries, state.graph, deadline=state.deadline)
+    corr_incomplete = await _annotate_corrections(discoveries, state.graph, deadline=state.deadline)
 
     response = _base_search_response(
         state,
@@ -1108,6 +1135,12 @@ async def _execute_knowledge_search(state: _KnowledgeSearchState) -> dict[str, A
         auto_details=auto_details,
         include_details=include_details,
     )
+    if sup_incomplete or corr_incomplete:
+        response["annotations_incomplete"] = True
+        response["annotations_incomplete_reason"] = (
+            "Supersession or correction lookup did not complete for all rows; "
+            "open details before treating unannotated findings as current."
+        )
     _attach_search_diagnostics(response, state)
     _attach_empty_search_guidance(response, state)
     _attach_search_usage_hints(
@@ -1245,19 +1278,32 @@ async def handle_get_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[Text
                 d_dict["session_id_at_write"] = audit_reference(session_at_write)
             if include_details and full_dict.get("details"):
                 d_dict["details"] = full_dict.get("details")
+            if full_dict.get("closure_class") is not None:
+                d_dict["closure_class"] = full_dict["closure_class"]
+            elif (
+                d_dict.get("status") in _CLOSING_STATUSES
+                or (d_dict.get("status") in {"archived", "cold"} and bool(full_dict.get("resolved_at")))
+            ):
+                d_dict["closure_standard"] = "undeclared"
+            for verify_key in ("verification_stale", "verification_state"):
+                if full_dict.get(verify_key) is not None:
+                    d_dict[verify_key] = full_dict[verify_key]
             d_dict["_agent_id"] = d.agent_id
             annotate_resolution_notes(d_dict, d)
             annotate_imported_read(d_dict, d)
             discovery_list.append(d_dict)
 
         # Agent-facing trust flag (same as search): mark superseded rows.
-        await _annotate_supersession(discovery_list, graph)
+        sup_incomplete = await _annotate_supersession(discovery_list, graph)
+        corr_incomplete = await _annotate_corrections(discovery_list, graph)
 
         response_data = {
             "agent": agent_display,
             "discoveries": discovery_list,
             "count": len(discoveries)
         }
+        if sup_incomplete or corr_incomplete:
+            response_data["annotations_incomplete"] = True
         add_resolution_notes_hint(response_data)
 
         # Visibility hints (v2.5.0+)
@@ -1517,11 +1563,35 @@ async def handle_get_discovery_details(arguments: Dict[str, Any]) -> Sequence[Te
         annotate_resolution_notes(response["discovery"], discovery)
         add_resolution_notes_hint(response)
 
+        disc_payload = response["discovery"]
+        if (
+            disc_payload.get("closure_class") is None
+            and (
+                disc_payload.get("status") in _CLOSING_STATUSES
+                or (
+                    disc_payload.get("status") in {"archived", "cold"}
+                    and bool(disc_payload.get("resolved_at"))
+                )
+            )
+        ):
+            disc_payload["closure_standard"] = "undeclared"
+
         # This is the route a search digest's open_one hint points at, so a
-        # superseded record has to name its replacement here too; the stored
-        # row carries no successor column, only the AGE SUPERSEDES edge.
-        if response["discovery"].get("status") == "superseded":
-            await _annotate_supersession([response["discovery"]], graph)
+        # superseded record has to name its replacement here too.
+        sup_incomplete = False
+        corr_incomplete = False
+        if disc_payload.get("status") == "superseded":
+            sup_incomplete = await _annotate_supersession([disc_payload], graph)
+        if (
+            disc_payload.get("status") != "superseded"
+            or (
+                not disc_payload.get("superseded_by")
+                and not disc_payload.get("annotations_incomplete")
+            )
+        ):
+            corr_incomplete = await _annotate_corrections([disc_payload], graph)
+        if sup_incomplete or corr_incomplete:
+            response["annotations_incomplete"] = True
 
         # Response chain traversal (Dec 2025 - restores get_response_chain_graph functionality)
         include_chain = arguments.get("include_response_chain", False)
@@ -1586,7 +1656,7 @@ async def handle_get_discovery_details(arguments: Dict[str, Any]) -> Sequence[Te
                 # Backend doesn't support chain traversal
                 response["response_chain"] = {
                     "error": "Response chain traversal not supported by current backend",
-                    "note": "Use AGE backend (UNITARES_KNOWLEDGE_BACKEND=age) for full graph features"
+                    "note": "Configure the PostgreSQL knowledge backend for response chain traversal"
                 }
 
         await _broadcast_knowledge_read(

@@ -119,8 +119,9 @@ def configure():
     os.environ.update(
         PATH='/opt/unitares/bin:/opt/elixir/bin:/usr/lib/postgresql/18/bin:'+os.environ['PATH'],
         HOME='/data/unitares', MIX_ENV='prod', ERL_FLAGS='+S 2:2',
-        DB_BACKEND='postgres', DB_POSTGRES_URL=url, DB_AGE_GRAPH='governance_graph',
+        DB_BACKEND='postgres', DB_POSTGRES_URL=url,
         UNITARES_KNOWLEDGE_BACKEND=os.getenv('UNITARES_KNOWLEDGE_BACKEND', 'postgres'),
+        UNITARES_EMBEDDING_RUNTIME=os.getenv('UNITARES_EMBEDDING_RUNTIME', 'numpy'),
         UNITARES_DIALECTIC_BACKEND='postgres', REDIS_URL='redis://127.0.0.1:6379/0',
         UNITARES_LEASE_PLANE_DATABASE_URL=url,
         LEASE_PLANE_BASE_URL='http://127.0.0.1:8788', UNITARES_LEASE_PLANE_URL='http://127.0.0.1:8788',

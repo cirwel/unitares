@@ -664,6 +664,7 @@ class TestHandleRequestDialecticReview:
         assert data["success"] is True
         assert data.get("skipped") is True
         assert "waiting_input" in data.get("reason", "")
+        assert "agent(action='resume')" in data["recommendation"]
 
     @pytest.mark.asyncio
     async def test_duplicate_session_prevented(

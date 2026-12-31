@@ -9,9 +9,12 @@ from functools import wraps
 from typing import Dict, Any, Sequence, Optional
 from mcp.types import TextContent
 from datetime import datetime, timezone, timedelta
+import asyncio
 import hashlib
 import inspect
+import json
 import os
+import re
 import secrets
 import threading
 
@@ -36,6 +39,7 @@ from src.knowledge_authority import (
     assess_authority,
 )
 from src.mcp_handlers.knowledge.limits import (
+    MAX_CLOSURE_EVIDENCE_BYTES,
     MAX_DETAILS_LEN,
     MAX_SUMMARY_LEN,
     SUMMARY_TRUNCATION_MARKER,
@@ -98,6 +102,7 @@ from .validation_helpers import (
     _split_note_text,
     _infer_note_severity,
     _supersede_notes_block_details,
+    _supersede_notes_updates,
     _utc_now_iso,
 )
 
@@ -1116,12 +1121,42 @@ async def _capture_store_provenance(arguments: Dict[str, Any], agent_id: str) ->
     return _tag_src(provenance, "explicit_store"), provenance_chain
 
 
+async def _stamp_target_claim_sha256_on_provenance(
+    graph: Any,
+    response_to: Optional[ResponseTo],
+    provenance: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Record parent claim SHA-256 on correction/supersedes replies across store, batch, and note paths."""
+    if response_to is None or response_to.response_type not in ("correction", "supersedes"):
+        return provenance
+    try:
+        parent_node = await graph.get_discovery(response_to.discovery_id)
+    except Exception:
+        parent_node = None
+    if not isinstance(parent_node, DiscoveryNode):
+        return provenance
+    from src.knowledge_graph import compute_claim_content_sha256
+
+    updated = dict(provenance or {})
+    updated["target_claim_sha256"] = compute_claim_content_sha256(
+        parent_node.summary,
+        parent_node.details,
+        parent_node.provenance if isinstance(parent_node.provenance, dict) else None,
+    )
+    return updated
+
+
 async def _build_store_discovery(state: _KnowledgeStoreState) -> None:
     request = state.request
     arguments = request.arguments
     state.response_to = _parse_store_response_to(arguments)
     state.severity = _parse_store_severity(arguments)
     state.provenance, state.provenance_chain = await _capture_store_provenance(arguments, request.agent_id)
+    state.provenance = await _stamp_target_claim_sha256_on_provenance(
+        state.graph,
+        state.response_to,
+        state.provenance,
+    )
     state.discovery = DiscoveryNode(
         id=_new_discovery_id(),
         agent_id=request.agent_id,
@@ -1132,7 +1167,7 @@ async def _build_store_discovery(state: _KnowledgeStoreState) -> None:
         severity=state.severity,
         status=arguments.get("status") or "open",
         response_to=state.response_to,
-        references_files=arguments.get("related_files", []),
+        references_files=arguments.get("related_files") or [],
         provenance=state.provenance,
         provenance_chain=state.provenance_chain,
         confidence=_parse_store_confidence(arguments),
@@ -1360,6 +1395,375 @@ def _build_update_response(
     )
 
 
+_AUDIT_PRIOR_TEXT_CAP = 16 * 1024
+_AUDIT_PRIOR_SUMMARY_CAP = MAX_SUMMARY_LEN + len(SUMMARY_TRUNCATION_MARKER)
+# Allow the full write-validated MAX_CLOSURE_EVIDENCE_BYTES (8 KiB) plus margin
+# for [REDACTED]/csid: expansions so valid closure_evidence is kept intact on reopen.
+_AUDIT_CLOSURE_EVIDENCE_CAP = MAX_CLOSURE_EVIDENCE_BYTES + 2048
+_KNOWLEDGE_UPDATE_AUDIT_TIMEOUT_S = 0.5
+_AUDIT_SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+_REDUCED_VISIBILITY_STATUSES = frozenset({"archived", "cold", "superseded"})
+# Match anywhere in text without word boundaries (same contract as
+# src/agent_metadata_redaction.py:65) so underscore-adjacent bearer IDs redact.
+_KEYED_SESSION_ID_SPAN_RE = re.compile(
+    r"agent-[0-9a-f]{8}-[0-9a-f]{3}-[a-z2-7]{20}"
+)
+# Match terminal secret key names aligned with src/report_excerpt.py:_SECRET_NAME:
+# singular `token` so `max_tokens`/`total_tokens` stay untouched, optional plural
+# on all other secret nouns (`passwords`, `api_keys`, `client_secrets`, etc.).
+_SECRET_MAPPING_KEY_RE = re.compile(
+    r"(?:token|(?:secret|password|passwd|credential"
+    r"|(?:api|private|access|secret|client|signing)[_-]?key"
+    r"|session[_-]?(?:key|id))s?)$",
+    re.IGNORECASE,
+)
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _scrub_audit_text(text: str, *, cap: Optional[int] = None) -> tuple[str, bool]:
+    """Scrub credentials, armor, and keyed session IDs across full text before slicing.
+
+    Discovery text is already write-bounded (<= 96 KiB), and
+    ``scrub_credentials_with_counts`` is linear in its input, so scrubbing the
+    complete string before slicing avoids splitting a token or private-key block
+    across a scan-window boundary.
+    """
+    was_redacted = False
+
+    def _replace_csid(match: re.Match) -> str:
+        nonlocal was_redacted
+        token = match.group(0)
+        ref = audit_reference(token)
+        if ref != token:
+            was_redacted = True
+            return ref or "[REDACTED]"
+        return token
+
+    cleaned = _KEYED_SESSION_ID_SPAN_RE.sub(_replace_csid, text)
+    try:
+        from src.report_excerpt import scrub_credentials_with_counts
+
+        scrubbed, counts = scrub_credentials_with_counts(cleaned)
+        if counts:
+            was_redacted = True
+    except Exception:
+        scrubbed = cleaned
+
+    if cap is None or len(scrubbed) <= cap:
+        return scrubbed, was_redacted
+    return scrubbed[:cap], was_redacted
+
+
+def _scrub_audit_value(value: Any) -> tuple[Any, bool]:
+    """Recursively scrub credentials from bounded metadata values (tags, closure_evidence)."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value, False
+    if isinstance(value, str):
+        return _scrub_audit_text(value, cap=_AUDIT_CLOSURE_EVIDENCE_CAP)
+    if isinstance(value, list):
+        items = []
+        any_redacted = False
+        for item in value:
+            cleaned, red = _scrub_audit_value(item)
+            items.append(cleaned)
+            any_redacted = any_redacted or red
+        encoded = json.dumps(items, ensure_ascii=False)
+        if len(encoded) > _AUDIT_CLOSURE_EVIDENCE_CAP:
+            return {
+                "_truncated": True,
+                "scrubbed_sha256": _sha256_hex(encoded),
+            }, any_redacted
+        return items, any_redacted
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        any_redacted = False
+        for k, v in value.items():
+            raw_key = str(k)
+            key_str, k_red = _scrub_audit_text(raw_key, cap=128)
+            if _SECRET_MAPPING_KEY_RE.search(raw_key.strip()):
+                if v in (None, "", [], {}) or isinstance(v, bool):
+                    val_clean = v
+                    v_red = False
+                elif v == "[REDACTED]":
+                    val_clean = "[REDACTED]"
+                    v_red = False
+                else:
+                    val_clean = "[REDACTED]"
+                    v_red = True
+            else:
+                val_clean, v_red = _scrub_audit_value(v)
+            out[key_str] = val_clean
+            any_redacted = any_redacted or k_red or v_red
+        encoded = json.dumps(out, ensure_ascii=False)
+        if len(encoded) > _AUDIT_CLOSURE_EVIDENCE_CAP:
+            return {
+                "_truncated": True,
+                "scrubbed_sha256": _sha256_hex(encoded),
+            }, any_redacted
+        return out, any_redacted
+    return _scrub_audit_text(str(value), cap=_AUDIT_CLOSURE_EVIDENCE_CAP)
+
+
+def _build_knowledge_update_audit_payload(
+    request: _KnowledgeUpdateRequest,
+    *,
+    discovery: DiscoveryNode,
+    updates: Dict[str, Any],
+    editor_agent_id: Optional[str],
+    supersession_warning: Optional[str] = None,
+    runtime_provenance: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a best-effort, credential-scrubbed audit receipt for ``knowledge(action='update')``.
+
+    ``knowledge.discoveries`` updates mutate ``summary``, ``details``,
+    ``severity``, ``type``, ``tags`` and ``status`` in place, while change
+    notices retain only field names for seven days.  Capturing pre-edit values
+    from the pre-update read snapshot preserves visibility into owner edits,
+    severity downgrades, and archival transitions without duplicating unchanged
+    ``details`` bodies on routine ``resolution_notes`` closures.  Whenever prior
+    or new text contains a scrubbable credential, its plain SHA-256 is withheld
+    (``None``) so neither a single row nor joining consecutive rows can act as
+    an offline secret-guessing oracle.  Because the snapshot is read prior to
+    storage ``update_discovery``, concurrent writers can race on ``prior_values``.
+    """
+    changed_fields: list[str] = []
+    prior_values: Dict[str, Any] = {}
+    new_values: Dict[str, Any] = {}
+    digests: Dict[str, Any] = {}
+
+    summary_replaced = False
+    details_replaced = False
+    notes_appended = False
+    prior_text_redacted = False
+
+    if "summary" in updates:
+        old_summary = discovery.summary or ""
+        new_summary = str(updates["summary"])
+        if old_summary != new_summary:
+            changed_fields.append("summary")
+            summary_replaced = True
+            scrubbed_summary, redacted = _scrub_audit_text(
+                old_summary, cap=_AUDIT_PRIOR_SUMMARY_CAP
+            )
+            _, new_summary_redacted = _scrub_audit_text(new_summary)
+            prior_text_redacted = prior_text_redacted or redacted
+            prior_values["summary"] = scrubbed_summary
+            digests["prior_summary_sha256"] = (
+                None if redacted else _sha256_hex(old_summary)
+            )
+            digests["new_summary_sha256"] = (
+                None if new_summary_redacted else _sha256_hex(new_summary)
+            )
+
+    if "details" in updates:
+        old_details = discovery.details or ""
+        new_details = str(updates["details"])
+        if old_details != new_details:
+            changed_fields.append("details")
+            scrubbed_full_old, old_redacted = _scrub_audit_text(old_details)
+            _, new_details_redacted = _scrub_audit_text(new_details)
+            digests["prior_details_sha256"] = (
+                None if old_redacted else _sha256_hex(old_details)
+            )
+            digests["prior_details_len"] = len(old_details)
+            digests["new_details_sha256"] = (
+                None if new_details_redacted else _sha256_hex(new_details)
+            )
+            digests["new_details_len"] = len(new_details)
+            if request.resolution_note is not None:
+                notes_appended = True
+                digests["appended_note_len"] = len(str(request.resolution_note))
+            if request.details is not None:
+                details_replaced = True
+                prior_values["details"] = scrubbed_full_old[:_AUDIT_PRIOR_TEXT_CAP]
+                digests["prior_details_truncated"] = (
+                    len(scrubbed_full_old) > _AUDIT_PRIOR_TEXT_CAP
+                )
+            if old_redacted:
+                prior_text_redacted = True
+
+    if "severity" in updates:
+        old_severity = discovery.severity
+        new_severity = updates["severity"]
+        if old_severity != new_severity:
+            changed_fields.append("severity")
+            prior_values["severity"] = old_severity
+            new_values["severity"] = new_severity
+
+    if "type" in updates:
+        old_type = discovery.type
+        new_type = updates["type"]
+        if old_type != new_type:
+            changed_fields.append("type")
+            prior_values["type"] = old_type
+            new_values["type"] = new_type
+
+    if "tags" in updates:
+        old_tags = normalize_tags(discovery.tags or [])
+        new_tags = normalize_tags(updates["tags"])
+        if old_tags != new_tags:
+            changed_fields.append("tags")
+            scrubbed_old_tags, old_tags_red = _scrub_audit_value(old_tags)
+            scrubbed_new_tags, _ = _scrub_audit_value(new_tags)
+            prior_text_redacted = prior_text_redacted or old_tags_red
+            prior_values["tags"] = scrubbed_old_tags
+            new_values["tags"] = scrubbed_new_tags
+
+    for field_name in (
+        "status",
+        "resolved_at",
+        "closure_class",
+        "closure_evidence",
+    ):
+        if field_name in updates:
+            old_value = getattr(discovery, field_name, None)
+            new_value = updates[field_name]
+            if old_value != new_value:
+                changed_fields.append(field_name)
+                if field_name == "closure_evidence":
+                    scrubbed_old_ce, old_ce_red = _scrub_audit_value(old_value)
+                    scrubbed_new_ce, _ = _scrub_audit_value(new_value)
+                    prior_text_redacted = prior_text_redacted or old_ce_red
+                    prior_values[field_name] = scrubbed_old_ce
+                    new_values[field_name] = scrubbed_new_ce
+                else:
+                    prior_values[field_name] = old_value
+                    new_values[field_name] = new_value
+
+    supersession_edge_recorded: Optional[bool] = None
+    if request.superseded_by:
+        supersession_edge_recorded = supersession_warning is None
+        if supersession_edge_recorded:
+            changed_fields.append("superseded_by")
+            new_values["superseded_by"] = str(request.superseded_by)
+
+    old_sev_rank = _AUDIT_SEVERITY_RANK.get(
+        str(discovery.severity or "").lower(), -1
+    )
+    new_sev_rank = _AUDIT_SEVERITY_RANK.get(
+        str(updates.get("severity") or "").lower(), -1
+    )
+    severity_lowered = bool(
+        "severity" in changed_fields
+        and old_sev_rank >= 0
+        and new_sev_rank >= 0
+        and new_sev_rank < old_sev_rank
+    )
+
+    old_status = str(discovery.status or "open").lower()
+    new_status = str(updates.get("status") or old_status).lower()
+    visibility_reduced = bool(
+        (
+            "status" in changed_fields
+            and old_status not in _REDUCED_VISIBILITY_STATUSES
+            and new_status in _REDUCED_VISIBILITY_STATUSES
+        )
+        or supersession_edge_recorded is True
+    )
+
+    content_replaced = bool(summary_replaced or details_replaced)
+    payload: Dict[str, Any] = {
+        "discovery_id": request.discovery_id,
+        "owner_agent_id": discovery.agent_id,
+        "editor_agent_id": editor_agent_id,
+        "owner_self_edit": bool(
+            discovery.agent_id and editor_agent_id == discovery.agent_id
+        ),
+        "changed_fields": changed_fields,
+        "noop": len(changed_fields) == 0,
+        "content_replaced": content_replaced,
+        "notes_appended": notes_appended,
+        "notes_appended_only": bool(notes_appended and not content_replaced),
+        "prior_text_redacted": prior_text_redacted,
+        "severity_lowered": severity_lowered,
+        "visibility_reduced": visibility_reduced,
+        "prior_values": prior_values,
+        "new_values": new_values,
+    }
+    if request.superseded_by:
+        payload["superseded_by_requested"] = str(request.superseded_by)
+        payload["supersession_edge_recorded"] = bool(supersession_edge_recorded)
+    if digests:
+        payload["digests"] = digests
+    if supersession_warning:
+        payload["supersession_warning"] = supersession_warning
+    if runtime_provenance is not None:
+        payload["runtime_provenance"] = runtime_provenance
+    return payload
+
+
+async def _record_knowledge_update_audit(
+    request: _KnowledgeUpdateRequest,
+    *,
+    discovery: DiscoveryNode,
+    updates: Dict[str, Any],
+    editor_agent_id: Optional[str],
+    supersession_warning: Optional[str] = None,
+) -> None:
+    """Best-effort append of ``knowledge_update`` to ``audit.events``.
+
+    Synchronous payload scrubbing/construction and asynchronous persistence run
+    inside one outer fail-open exception guard, and the database insert itself
+    is bounded by ``_KNOWLEDGE_UPDATE_AUDIT_TIMEOUT_S`` so an audit error or
+    database stall cannot report failure on an already-committed graph mutation.
+    """
+    try:
+        runtime_provenance: Optional[Dict[str, Any]] = None
+        session_id: Optional[str] = None
+        try:
+            from ..context import get_context_client_session_id, get_session_signals
+            from src.model_harness_provenance import build_runtime_provenance
+
+            runtime_provenance = build_runtime_provenance(
+                request.arguments, signals=get_session_signals()
+            )
+            session_id = get_context_client_session_id()
+        except Exception as exc:
+            logger.debug("knowledge_update provenance capture skipped: %s", exc)
+
+        if not session_id and isinstance(request.arguments, dict):
+            raw_sid = request.arguments.get("client_session_id")
+            if isinstance(raw_sid, str) and raw_sid:
+                session_id = raw_sid
+
+        payload = _build_knowledge_update_audit_payload(
+            request,
+            discovery=discovery,
+            updates=updates,
+            editor_agent_id=editor_agent_id,
+            supersession_warning=supersession_warning,
+            runtime_provenance=runtime_provenance,
+        )
+        from src.audit_db import append_audit_event_async
+
+        ok = await asyncio.wait_for(
+            append_audit_event_async(
+                {
+                    "event_type": "knowledge_update",
+                    "agent_id": editor_agent_id,
+                    "session_id": session_id,
+                    "confidence": 1.0,
+                    "details": payload,
+                }
+            ),
+            timeout=_KNOWLEDGE_UPDATE_AUDIT_TIMEOUT_S,
+        )
+        if not ok:
+            logger.warning(
+                "[KNOWLEDGE] knowledge_update audit row returned False for %s",
+                request.discovery_id,
+            )
+    except Exception as exc:
+        logger.warning(
+            "[KNOWLEDGE] failed to append knowledge_update audit row for %s: %s",
+            getattr(request, "discovery_id", "<unknown>"),
+            exc,
+        )
+
+
 async def _execute_discovery_update(
     request: _KnowledgeUpdateRequest, graph: Any
 ) -> Sequence[TextContent]:
@@ -1401,6 +1805,13 @@ async def _execute_discovery_update(
             new_id=str(request.superseded_by),
             old_id=request.discovery_id,
         )
+    await _record_knowledge_update_audit(
+        request,
+        discovery=discovery,
+        updates=updates,
+        editor_agent_id=agent_id,
+        supersession_warning=supersession_warning,
+    )
     refreshed = await graph.get_discovery(request.discovery_id)
     return _build_update_response(
         request,
@@ -1570,6 +1981,11 @@ async def _persist_batch_discovery(
 ) -> dict[str, Any]:
     """Apply graph-side enrichment, authorization, and persistence."""
     discovery = prepared.discovery
+    discovery.provenance = await _stamp_target_claim_sha256_on_provenance(
+        graph,
+        discovery.response_to,
+        discovery.provenance,
+    )
     _annotate_knowledge_confidence_authority(discovery)
 
     if _auto_link_requested(disc_data.get("auto_link_related")):
@@ -1778,6 +2194,11 @@ async def _persist_note_discovery(
     graph: Any, note: DiscoveryNode, agent_id: str
 ) -> None:
     """Link, store, and broadcast one prepared note."""
+    note.provenance = await _stamp_target_claim_sha256_on_provenance(
+        graph,
+        note.response_to,
+        note.provenance,
+    )
     if note.tags:
         similar = await graph.find_similar(note, limit=3)
         note.related_to = [item.id for item in similar]
@@ -2092,6 +2513,12 @@ def _locked_row_to_discovery_node(
     """Build the subset of DiscoveryNode fields needed for note authorization/append."""
     if not isinstance(row, dict):
         return None
+    raw_prov = row.get("provenance")
+    if isinstance(raw_prov, str):
+        try:
+            raw_prov = json.loads(raw_prov)
+        except Exception:
+            raw_prov = None
     return DiscoveryNode(
         id=str(row.get("id") or old_id),
         agent_id=str(row.get("agent_id") or ""),
@@ -2101,17 +2528,18 @@ def _locked_row_to_discovery_node(
         tags=list(row.get("tags") or []),
         severity=row.get("severity"),
         status=str(row.get("status") or "open"),
+        provenance=raw_prov if isinstance(raw_prov, dict) else None,
     )
 
 
-def _supersede_flip_details_from_node(
+def _supersede_flip_updates_from_node(
     request: _KnowledgeUpdateRequest,
     latest: Optional[DiscoveryNode],
     old_id: str,
     *,
     inferred_exempt: Optional[bool],
-) -> tuple[Optional[str], Optional[str]]:
-    """Compute (details, problem) for ``latest`` without releasing row/advisory locks."""
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Compute (notes_updates, problem) for ``latest`` without releasing row/advisory locks."""
     if latest is None:
         return None, f"'{old_id}' could not be read again before the flip."
     try:
@@ -2124,7 +2552,7 @@ def _supersede_flip_details_from_node(
             "ran, and only its owner may add notes to it now."
         )
     try:
-        return _supersede_notes_block_details(request, latest), None
+        return _supersede_notes_updates(request, latest), None
     except _UpdateResponseError:
         return None, (
             f"The details of '{old_id}' grew while the supersede ran and no "
@@ -2132,24 +2560,36 @@ def _supersede_flip_details_from_node(
         )
 
 
+def _supersede_flip_details_from_node(
+    request: _KnowledgeUpdateRequest,
+    latest: Optional[DiscoveryNode],
+    old_id: str,
+    *,
+    inferred_exempt: Optional[bool],
+) -> tuple[Optional[str], Optional[str]]:
+    """Compute (details, problem) for ``latest`` without releasing row/advisory locks."""
+    upd, problem = _supersede_flip_updates_from_node(
+        request, latest, old_id, inferred_exempt=inferred_exempt
+    )
+    return (upd.get("details") if isinstance(upd, dict) else None), problem
+
+
+async def _supersede_flip_updates(
+    graph: Any, request: _KnowledgeUpdateRequest, old_id: str
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    latest = await graph.get_discovery(old_id)
+    inferred_exempt = await _inferred_writer_exempt()
+    return _supersede_flip_updates_from_node(
+        request, latest, old_id, inferred_exempt=inferred_exempt
+    )
+
+
 async def _supersede_flip_details(
     graph: Any, request: _KnowledgeUpdateRequest, old_id: str
 ) -> tuple[Optional[str], Optional[str]]:
-    """(details, problem) for the flip, from a fresh read of the older finding.
-
-    Read after the edge is created and just before the flip, so the window
-    in which a concurrent edit can be overwritten is the read-then-write gap
-    an update has, not that gap plus the edge work. The bound and the owner
-    rule are checked again on the fresh read: if the details grew past the
-    bound meanwhile, the finding was raised to high or critical and the
-    caller is not its owner, or the finding is gone, the flip goes ahead
-    without notes and ``problem`` says why.
-    """
-    latest = await graph.get_discovery(old_id)
-    inferred_exempt = await _inferred_writer_exempt()
-    return _supersede_flip_details_from_node(
-        request, latest, old_id, inferred_exempt=inferred_exempt
-    )
+    """(details, problem) for the flip, from a fresh read of the older finding."""
+    upd, problem = await _supersede_flip_updates(graph, request, old_id)
+    return (upd.get("details") if isinstance(upd, dict) else None), problem
 
 
 async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[TextContent]:
@@ -2216,14 +2656,17 @@ async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[Tex
                 ) -> tuple[dict[str, Any], Optional[str]]:
                     next_flip = dict(flip)
                     latest_node = _locked_row_to_discovery_node(str(old_id), locked_row)
-                    details, problem = _supersede_flip_details_from_node(
+                    notes_upd, problem = _supersede_flip_updates_from_node(
                         notes_request,
                         latest_node,
                         str(old_id),
                         inferred_exempt=inferred_exempt,
                     )
-                    if details is not None:
-                        next_flip["details"] = details
+                    if isinstance(notes_upd, dict):
+                        if "details" in notes_upd:
+                            next_flip["details"] = notes_upd["details"]
+                        if "provenance" in notes_upd:
+                            next_flip["provenance"] = notes_upd["provenance"]
                     return next_flip, problem
 
                 result = await atomic_fn(
@@ -2249,11 +2692,14 @@ async def _handle_supersede_discovery(arguments: Dict[str, Any]) -> Sequence[Tex
             flipped = False
             if result.get("success"):
                 if notes_request is not None:
-                    details, notes_problem = await _supersede_flip_details(
+                    notes_upd, notes_problem = await _supersede_flip_updates(
                         graph, notes_request, str(old_id)
                     )
-                    if details is not None:
-                        flip["details"] = details
+                    if isinstance(notes_upd, dict):
+                        if "details" in notes_upd:
+                            flip["details"] = notes_upd["details"]
+                        if "provenance" in notes_upd:
+                            flip["provenance"] = notes_upd["provenance"]
                 try:
                     flipped = await graph.update_discovery(old_id, flip)
                     details_updated = bool(flipped and "details" in flip)
@@ -2515,6 +2961,10 @@ async def _handle_promote_memory_claim(
         return [error_response(f"Failed to promote memory claim: {str(exc)}")]
 
 
+# src/mcp_handlers/serialization.py keeps this many entries of a list.
+_SERIALIZED_LIST_MAX = 100
+
+
 async def _handle_audit_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     """Audit knowledge graph for staleness and health.
 
@@ -2525,6 +2975,8 @@ async def _handle_audit_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[T
         scope: "open" (default), "all", "by_agent"
         top_n: Number of stale entries to return (default: 10)
         use_model: If true, ask the local model to assess relevance (default: false)
+        exclude_types: Entry types to leave out of top_stale (counts unaffected)
+        exclude_tags: Tags to leave out of top_stale; * matches within a tag
 
     Returns audit report with bucket counts and top stale entries.
     """
@@ -2539,13 +2991,26 @@ async def _handle_audit_knowledge_graph(arguments: Dict[str, Any]) -> Sequence[T
         use_model = use_model.lower() in ("true", "1", "yes")
 
     try:
-        from src.knowledge_graph_lifecycle import run_kg_audit
-        result = await run_kg_audit(
-            scope=scope,
-            top_n=top_n,
-            use_model=use_model,
-            agent_id=arguments.get("agent_id"),
-        )
+        from src.knowledge_graph_lifecycle import AuditExclusionError, run_kg_audit
+        try:
+            result = await run_kg_audit(
+                scope=scope,
+                top_n=top_n,
+                use_model=use_model,
+                agent_id=arguments.get("agent_id"),
+                exclude_types=arguments.get("exclude_types"),
+                exclude_tags=arguments.get("exclude_tags"),
+            )
+        except AuditExclusionError as exc:
+            # Refused, not repaired: an exclusion the server shortened or
+            # guessed at would report as applied while it was not.
+            return [error_response(f"Invalid audit exclusion: {exc}")]
+        # The response serializer keeps the first 100 entries of any list, so
+        # a longer top_stale is cut again after run_kg_audit made its own cut.
+        if isinstance(result.get("top_stale"), list) and "top_stale_matching_total" in result:
+            result["top_stale_truncated"] = result["top_stale_matching_total"] > min(
+                len(result["top_stale"]), _SERIALIZED_LIST_MAX
+            )
         return success_response({
             "message": f"KG audit complete ({scope} scope, {result['total_audited']} entries)",
             "audit": result,

@@ -23,7 +23,7 @@ Highest to lowest (`_derive_session_key_impl` docstring is the source of truth):
 | 2 | `client_session_id` | explicit caller-provided proof string | strong, explicit |
 | 3 | `mcp_session_id` | MCP protocol `mcp-session-id` header | stable per protocol session |
 | 4 | `x_session_id` | `X-Session-ID` HTTP header | stable, client-chosen |
-| 5 | `oauth_client_id` + pin | `oauth:CLIENT_ID` from the Bearer token, checking any recent onboard pin first | per OAuth client (shared across chats; pinned to recent onboard when live) |
+| 5 | `oauth_client_id` + pin | `oauth:CLIENT_ID` from the Bearer token, checking any recent onboard pin first | per OAuth client (application principal, not a durable strict-mode session; pinned to recent onboard when live) |
 | 6 | `x_client_id` | `X-Client-Id` / `X-MCP-Client-Id` header | stable-ish |
 | 7 | `ip_ua_fingerprint` + pin | `IP:MD5(UA)[:6]`, then a Redis onboard-pin lookup | **unstable** — derived, needs a pin |
 | 8 | contextvars fallback | ambient request context | backward-compat only |
@@ -54,15 +54,54 @@ derivation ignores both.
 - **`caller_asserted`** — the caller *transmitted a proof in this request*:
   `continuity_token`, `mcp_session_id`, `x_session_id`, `x_client_id` (the
   `_CALLER_ASSERTED_SOURCES` set), plus an explicit `client_session_id`
-  **only if it was not transport-injected**.
+  **only if it was not transport-injected and is not an inferred key shape**
+  (`oauth:*`, `IP:ua6`, `ua:*`, `stdio:*` are ignored as caller-supplied
+  `client_session_id` values so shared principals cannot be laundered into
+  caller-asserted proof).
+  - **Connection-scoped `mcp_session_id` on the centralized strict gate:**
+    `derive_session_key` keeps `mcp_session_id` in `_CALLER_ASSERTED_SOURCES`
+    so handler-owned check-ins (`process_agent_update`) and knowledge writes
+    preserve cold `Mcp-Session-Id` compatibility for stateful MCP clients.
+    Because `Mcp-Session-Id` is shared across subagents riding one MCP
+    connection (and decays to `server_inferred` on warm sticky-cache hits),
+    the centralized strict gate (`identity_bootstrap.is_unproven_for_centralized_gate`
+    / `inferred_binding_gate_refusal`, enforced on all other
+    `requires_identity="required"` tools on both `/mcp/` and REST) treats bare
+    `mcp_session_id` as unproven across both cold and warm states unless
+    corroborated by a verified `continuity_token`. Clients calling
+    centralized-gate tools (for example `config(action='set')`, `outcome_event`,
+    `dialectic`, `admin`) over a stateful MCP connection carrying
+    `Mcp-Session-Id` must send `client_session_id` or `continuity_token` (or
+    `X-Unitares-Operator` on operator/admin surfaces); `X-Session-ID` only
+    satisfies derivation when `Mcp-Session-Id` is absent because tier 3
+    outranks tier 4.
 - **`server_inferred`** — everything the server *derived* or inferred from a
   shared transport/client credential rather than a per-session proof:
   `oauth_client_id` (an OAuth application principal shared across chats under
-  that connector), the IP/UA fingerprint, the pin lookup, the contextvar/stdio
+  that connector — never persisted to or resumed from durable session stores
+  under `STRICT_IDENTITY_REQUIRED=true`), the IP/UA fingerprint, the pin lookup, the contextvar/stdio
   fallbacks, an invalid token, and a `client_session_id` the transport injected
   on the caller's behalf. These can resolve a session for a write in non-strict
-  deployments, but must not satisfy strict for one (a substrate-earned agent
-  aside), and they never answer a pre-onboard read.
+  deployments, and never answer a pre-onboard read. Under strict identity:
+  - Handler-owned check-ins (`process_agent_update`) and gated/high-severity
+    knowledge writes (`knowledge` `store`/`update` at `high`/`critical`
+    severity, plus `cleanup`, `synthesize`, `supersede`, `promote`, `audit`)
+    refuse non-exempt `server_inferred` bindings unless
+    `is_exempt_from_caller_proof` holds for a substrate-earned resident.
+    Low/medium-severity knowledge writes (`leave_note`,
+    `knowledge(action='note')`, and low/medium `store`/`update`) instead
+    substitute an anonymous `anonkg_*` writer identity for non-exempt inferred
+    bindings so the write is stored without attributing it to the inferred
+    agent.
+  - Centralized-gate required tools default fail-closed to `reject_no_exempt`
+    (unconditional refusal with **no** substrate-earned exemption — covering
+    operator, admin, config, calibration, lifecycle, dialectic, export,
+    observe, dashboard, and external-egress surfaces). Only the narrow
+    resident-routine allowlist (`_INFERRED_BINDING_RESIDENT_EXEMPT_TOOLS`:
+    `outcome_event`, `record_progress_pulse`, `mark_response_complete`,
+    `get_trajectory_status`, `verify_trajectory_identity`,
+    `outcome_correlation`, `simulate_update`) admits an unproven binding when
+    `resolve_caller_proof_exemption` confirms a substrate-earned resident.
 
 Why the injected-CSID carve-out matters: on REST
 (`http_routes/tools._inject_http_client_session`), a body with no
@@ -97,7 +136,10 @@ wrapper's own inject branch is unreachable there).
 
 ## One-line summary
 
-`derive_session_key` picks the strongest *present* signal; `proof_origin`
-then decides whether that signal is strong enough to **write**. Writes require
-a proof the caller actually transmitted; a pre-onboard read without one runs
-unbound rather than showing an inferred binding's state.
+`derive_session_key` picks the strongest *present* signal; `proof_origin` (and
+on centralized-gate required tools, `is_unproven_for_centralized_gate`, which
+also rejects uncorroborated connection-scoped `mcp_session_id`) then decides
+whether that signal is strong enough for a required call. Required calls need
+explicit per-process proof (with substrate-resident exemption narrowed to
+handler-owned paths and the resident-routine allowlist); a pre-onboard read
+without proof runs unbound rather than showing an inferred binding's state.

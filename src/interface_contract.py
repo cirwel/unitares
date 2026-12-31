@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from typing import Any, Iterable
 
@@ -343,7 +344,20 @@ INTERFACE_CONTRACT_SCHEMA = "unitares.interface-contract.v1"
 # 3.2.0 (2026-12-06): record_result and the harness outcome reply say what calibration did with the outcome: calibration_admission is queued, recorded, not_admitted or failed, with calibration_admission_reasons for a refusal.
 # 3.3.0 (2026-12-20): Operators may run check-ins with no assessor (UNITARES_CHECKIN_ASSESSOR=none, which only the opt-in core Compose profile sets): sync_state returns the checkpoint receipt with assessor none and no verdict, risk or policy action, check_working_state reports identity and the latest checkpoint, and assessor-only tools answer ASSESSOR_DISABLED; the default eisv assessor and every existing reply are unchanged.
 # 3.4.0 (2026-12-22): Routine tool replies carry a short caller_model_observation (caller UUID, model identifier, exactness, verification, observed_at and scope); identity and check_working_state still return the whole block.
-INTERFACE_CONTRACT_VERSION = "3.4.0"
+# 3.5.0 (2026-12-23): a consult or council that was answered carries guidance.coverage saying its hosts were supplied only the brief; the council's standing note no longer says members answered when none did.
+# 3.6.0 (2026-12-24): consult's text calls the hosts it asks models, not council members; wire names are unchanged
+# 3.7.0 (2026-12-26): As in 2.5.0, a minor security exception tightens access
+# while keeping 3.x clients compatible. Health and process details, fleet scans
+# and connection identity require proof. Unproven callers get summaries or a
+# refusal. Check refused before success. request_review preserves list and get
+# reads and rejects unsupported or conflicting selectors.
+# 3.8.0 (2026-12-26): process_agent_update and sync_state take receipt_only, which reports whether a check-in was already accepted and accepts nothing.
+# 3.9.0 (2026-12-26): file_claim lets an agent say which files it is working on (claim, release, check). Claims inform other agents and block no edit; the tool is in the default tools/list.
+# 3.10.0 (2026-12-27): consult gains optional project_dir, which lets the claude and codex hosts read one operator-listed project; off until the operator lists one. A failed attempt carries a closed reason.
+# 3.11.0 (2026-12-28): Add hermes:host-adapter (Hermes Agent, zhipu family / Nous Portal GLM-5.3) to consult, delegate_inference, and list_inference_hosts.
+# 3.12.0 (2026-12-28): knowledge(action='audit') takes optional exclude_types and exclude_tags, applied before top_stale is cut to top_n, and its reply adds top_stale_matching_total, top_stale_truncated and top_stale_exclusions; bucket counts are unchanged.
+# 3.13.0 (2026-12-29): file_claim reports other agents using the same work label across checkouts. Each agent can still claim its own files.
+INTERFACE_CONTRACT_VERSION = "3.13.0"
 LIFECYCLE_ENVELOPE_SCHEMA = "unitares.lifecycle-envelope.v1"
 SUPPORTED_MCP_SPECIFIER = ">=1.26.0,<3.0.0"
 FEDERATION_LIFECYCLE_CAPABILITIES = (
@@ -380,7 +394,7 @@ def build_alias_tool_definition(
 ) -> Tool:
     """Build the public Tool definition for one workflow alias."""
 
-    from src.mcp_handlers.tool_stability import resolve_tool_alias
+    from src.mcp_handlers.tool_stability import alias_full_description, resolve_tool_alias
     from src.tool_schemas import get_tool_definitions
 
     actual_name, alias = resolve_tool_alias(alias_name)
@@ -403,7 +417,11 @@ def build_alias_tool_definition(
         schema,
         inject_action=bool(alias.inject_action),
     )
-    description = alias.migration_note or f"Alias for {actual_name}"
+    verbosity = os.getenv("UNITARES_TOOL_SCHEMA_VERBOSITY", "short").strip().lower()
+    if verbosity == "short":
+        description = alias.migration_note or f"Alias for {actual_name}"
+    else:
+        description = alias_full_description(alias) or f"Alias for {actual_name}"
     # An alias is annotated in its own right rather than inheriting the
     # implementation tool's hints: it narrows the schema, and a router alias
     # pins one action, so its side effects are a subset of what the router as a
@@ -665,6 +683,15 @@ def build_interface_contract(mode: str = "full") -> dict[str, Any]:
             "lifecycle": {
                 "schema": LIFECYCLE_ENVELOPE_SCHEMA,
                 "capabilities": list(FEDERATION_LIFECYCLE_CAPABILITIES),
+                # Check this before success. The SDK deliberately receives
+                # a non-error result to prevent a retry that mints an identity.
+                "refusal_envelope": {
+                    "required": ["refused", "status", "tool"],
+                    "constants": {"refused": True},
+                    "takes_precedence_over": "success",
+                    "success_may_be_omitted": True,
+                    "retry_with_mint": False,
+                },
                 "success_envelope": {
                     "required": list(LIFECYCLE_SUCCESS_REQUIRED_FIELDS),
                     "constants": {"success": True},
