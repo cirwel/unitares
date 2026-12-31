@@ -186,15 +186,19 @@ manual auto-merge arming.
     credentials). Leave the PR unchanged if origin or scope is ambiguous.
     - <a id="standing-grant"></a>**Standing grant** (operator decision
       2026-12-04, KG `2026-12-04T07:57:27.124026+00:00`): an agent-authored PR
-      with no live owner and no operator veto (a `no-adopt` label, or an
-      approval or readiness label the operator removed) carries a verified grant
-      of branch writing, readiness and queue entry, without a per-PR
-      instruction, once it is stuck (conflicting, failing a required check
-      after the queue's one automatic rerun, behind its base, or its owner
-      session confirmed ended, never from a failed lookup) or its owner has been
-      quiet `>=48h`. It never grants a waiver or deployment. Claim the PR
-      surface, re-verify eligibility, then follow **Before acting**, citing this
-      grant as the source.
+      with no live owner (an owner quiet `>=48h` is not live) and no operator
+      veto carries a verified grant of branch writing, readiness and queue
+      entry, without a per-PR instruction, once it is stuck (conflicting,
+      failing a required check after the queue's one automatic rerun, or behind
+      its base), its owner has been quiet `>=48h`, or its owner session has
+      confirmed ended (never from a failed lookup) after the PR reached review
+      (a review record exists or `ready-when-validated` is set). A draft that
+      never reached review waits the 48h. A veto is a `no-adopt` label, an
+      operator reservation in the title or body, or an approval or readiness
+      label removed and left off other than by the queue's own promotion or
+      renewal; when unsure who removed it, leave the PR. It never grants a
+      waiver or deployment. Claim the PR surface, re-verify eligibility, then
+      follow **Before acting**, citing this grant as the source.
     - Grants name the successor by UNITARES agent UUID and specify
       **separately** whether branch writing, readiness, and queue entry are
       authorized; one scope never implies another. A restart that declares its
@@ -224,9 +228,13 @@ manual auto-merge arming.
     a recorded GLM `zhipu` review or [operator waiver](#second-family-review)).
     A cross-family successor takes delivery only (readiness, queue label,
     dispositions, PR text — no commits, which would also void its own review)
-    and writes no code. Without asking the operator, it may dispatch one fresh
-    agent with a verified model from the PR's author family to write and commit
-    the fixes on that PR only.
+    and writes no code. If it holds branch writing (its own grant or the
+    [standing grant](#standing-grant)), it may dispatch, without asking the
+    operator, one fresh agent with a verified model from the PR's author
+    family, given the findings but never a patch, to write, commit and push the
+    fixes on that PR only under that grant. A session other than the dispatcher
+    reviews the new head. (The operator approved this dispatch on 2026-12-31;
+    agent-advisory, KG `2026-12-31T06:58:58.603949+00:00`.)
     If a cross-family commit is unavoidable, warn on the PR first so the waiver
     is requested once and early.
   - **Author-set computation & stacks:** Keep every contributor's signature in
@@ -252,9 +260,10 @@ manual auto-merge arming.
   If the owner replies on the PR, stop and hand it back.
 - <a id="declared-readiness"></a>**Agent-declared & conditional readiness
   (`ready-when-validated`):** Readiness is agent-declared, never
-  operator-inferred (ask silent owners via the project channel; silence, age,
-  and green checks alone never transfer ownership; only the
-  [standing grant](#standing-grant)'s conditions do).
+  operator-inferred (ask silent owners via the project channel). Silence, age
+  and green checks never transfer ownership by themselves; the
+  [standing grant](#standing-grant) sets the only conditions under which a
+  quiet or ended owner's PR passes to a successor.
   - When ending a session before CI/review finish, the delivery owner (opening
     owner, completed adopter, or named successor holding both readiness and
     queue-entry authority) may label a draft outside
