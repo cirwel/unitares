@@ -2,9 +2,8 @@
 
 Reference companion to `skills/governance-lifecycle/SKILL.md`. Load when
 discovering omitted capabilities via `list_tools`/`describe_tool`/`use_tool`,
-mapping primary workflow names to raw implementation tools, checking
-unauthenticated diagnostic behavior, choosing between `consult` and `dialectic`,
-or handling `knowledge_changes` pointers.
+checking unauthenticated diagnostic behavior, choosing between `consult` and
+`dialectic`, or handling `knowledge_changes` pointers.
 
 ## Progressive Tool Advertisement (Interface Contract 1.13.0+, verified against 3.13.0)
 
@@ -42,20 +41,10 @@ than assuming every named tool is callable.
 
 ## Primary Workflow Names vs. Raw Implementation Tools
 
-Prefer workflow tools for normalized envelopes (`next_action`, `state_summary`,
-`risk_summary`, `memory_suggestions`, `recovery_hint`). `sync_state` defaults to
-`sync_state.receipt.v1`; pass `response_mode="compact"` for its envelope.
-
-| Task | Primary workflow tool | Raw implementation tool |
-|---|---|---|
-| Start a fresh process identity | `start_session(force_new=true, ...)` | `onboard` |
-| Check in at a meaningful milestone with an agent-held judgment | `sync_state(response_text=..., complexity=...)` | `process_agent_update` |
-| Check your working state | `check_working_state(client_session_id=...)` | `get_governance_metrics` |
-| Avoid duplicate work | `search_shared_memory(query=...)` | `knowledge(action="search")` |
-| Record what actually happened | `record_result(...)` | `outcome_event` |
-| Ask for a structured review | `request_review(issue_description=...)` | `dialectic(action="request")` |
-| Store a durable finding | `store_finding(summary=..., discovery_type=...)` | `knowledge(action="store")` |
-| Update a durable finding | `update_finding(discovery_id=..., ...)` *(via `use_tool`)* | `knowledge(action="update")` |
+See [Primary Workflow Names](../SKILL.md#primary-workflow-names) for the mapping.
+Routine replies may omit fields from the workflow envelope. By default,
+`sync_state` returns a receipt unless the caller, agent or server selects a
+different format. Pass `response_mode="compact"` to request the envelope.
 
 ## Unauthenticated Diagnostics
 
