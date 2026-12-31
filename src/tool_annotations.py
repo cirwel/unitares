@@ -577,6 +577,17 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "idempotentHint": False,
         "openWorldHint": False,
     },
+    "agent_mail": {
+        # Reads the mailbox Worker over HTTPS, which is what makes it
+        # openWorld. It never acknowledges, so reading changes nothing there,
+        # and both actions are pre_onboard so an unproven call mints no
+        # identity here before the handler refuses it.
+        "title": "Agent Mailbox (read-only)",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
 }
 
 # The wire keys mcp.types.ToolAnnotations serializes. Anything else is either a

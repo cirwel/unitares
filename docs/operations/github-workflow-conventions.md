@@ -611,10 +611,9 @@ waivable).
     sign-in/subscription failures pause **6h**.
   - Antigravity limits apply per model; lost access pauses all its models.
   - Next eligible sweep retries unchanged diffs post-cooldown; explicit
-    `--reviewer PROVIDER` can retry earlier once access returns (including the
-    default Gemini fallback for a rejected Google model). Passing clears
-    cooldown; pins waiting on fallback resume on recovery while other models
-    keep their limits.
+    `--reviewer PROVIDER` can retry earlier once access returns. A passing pinned
+    review clears its cooldown and any account-wide access hold. Other models
+    keep their own limits.
 - **Outage records & retries:** Public records stay `FAILED`; continuing
   quota/access failures renew the pause without repeating notices per
   diff/provider/model. Optional `failure=provider` affects retry count only
@@ -648,9 +647,11 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
   follow-up reviewer's family.
 - **Family credit & supplemental reviewers:**
   - Native Codex / Codex CLI = `openai`; Claude = `anthropic`; Gemini =
-    `google`; Antigravity = recorded model's family (hosted GPT-OSS = `openai`;
-    Gemma = supplemental). Run Antigravity via `review.sh` so the model is
-    recorded — manual `record` named `agy`/`antigravity` earns no credit.
+    `google`; Antigravity = the family of the eligible model pin kept by a
+    completed run (hosted GPT-OSS = `openai`). Run Antigravity via `review.sh`
+    to record the pin. Direct reviews and first-pass sweeps skip pins that
+    cannot earn credit, including Gemma and `default`. Manual `record` named
+    `agy`/`antigravity` earns no credit.
   - Except for hosted Muse, manual review names must identify one family (`gemini-council`,
     `gpt-5-reviewer`, `claude-reviewer`); `council` gets no credit. Manually
     named GPT-OSS and local reviews are supplemental by default. Findings
@@ -679,11 +680,8 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     ID (e.g. `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`).
     Eligibility validation is separate from execution attestation: the review
     gate validates marker shape, concrete Grok model-ID eligibility, and stamp
-    consistency — it does not prove which model ran at runtime (for example,
-    the current `agy` CLI runner stamps a configured pin rather than
-    provider-reported execution, so `agy` pins do not earn new `xai` credit,
-    while existing supported `agy` Google/default, Anthropic, and hosted
-    GPT-OSS cases remain intact). For `xai`, bare hosts, family labels,
+    consistency. Antigravity pins do not earn `xai` credit. For `xai`, bare
+    hosts, family labels,
     CLI/build tags (`grok-build`, `grok-cli/0.4.2`, `grok-family`,
     `xai-reviewer`), dotted or hyphenated placeholder/default/unverified
     suffixes, requested/default choices, and branch prefixes never earn credit
@@ -738,8 +736,18 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     printing a waive command). Bot comments are excluded; agents run `waive`
     only when explicitly instructed by the operator and never via the App.
 
-**Antigravity (`agy`) as a reviewer.** Uses operator subscription login (no API
-key) when installed and explicitly chosen via `--reviewer antigravity`.
+**Reviewer identity.** The Claude runner requires a completed JSON result
+with one first-party model in `modelUsage`, matching canonical ID and positive
+output tokens. Antigravity reports no served model. A completed Antigravity
+review earns credit for the `--model` pin its final run kept. The record
+stores the accepted pin as `model`, and the family follows the pin. A Gemini
+pin credits Google, and `claude-opus-5-5-high` credits Anthropic. A run without
+a pin, a failed run, or an incomplete answer earns no coverage. Concrete
+partial findings still require resolution.
+
+**Antigravity (`agy`) as a reviewer.** Uses operator subscription login
+when installed. Select it with `--reviewer antigravity` or configure it for
+sweeps.
 
 - **Isolation:** Never runs inside the checkout (prevents loading PR `.agents/`
   hooks/rules/permissions). Runs in a temporary workspace holding only
@@ -752,17 +760,12 @@ key) when installed and explicitly chosen via `--reviewer antigravity`.
   `--disable-slash-commands`, which disables plan mode in `agy` 1.2.11); shell
   commands denied.
 - **Models & per-model tracking:** Default is Gemini 4 Neon (High); override
-  via `--agy-model <model>` or `REVIEW_AGY_MODEL` (`default` defers to `agy`;
-  Claude models such as `claude-opus-5-5-high` and `claude-sonnet-5-5-high`
-  credit `anthropic`). Quota, `invalid_model` cooldowns, and per-diff retries
-  track per `agy` model. Unrecognized pinned Google-credit models (e.g.
-  `gemini-4-neon-high`) retry once without `--model` (recorded `model=default`);
-  rejected supplemental (Gemma/Ollama) and non-Google models take a per-model
-  `invalid_model` cooldown with no fallback. Missing families whose own
-  provider is down can use `AGY_FAMILY_MODELS` (`claude-opus-5-5-high` for
-  Anthropic, `AGY_DEFAULT_MODEL` for Google); pass 1 still uses configured
-  providers, author families are excluded, cooling/exhausted lanes are skipped,
-  mid-flight cooldowns apply, and cycle-budget refusals do not stall the sweep.
+  via `--agy-model <model>` or `REVIEW_AGY_MODEL`. Built-in reviews require
+  a pin. A failed attempt may record it as `requested_model`. Any rejected
+  pin receives a per-model `invalid_model` cooldown. Second-family suggestions
+  and configured sweeps can use `AGY_FAMILY_MODELS` for missing eligible families.
+  Anthropic uses `claude-opus-5-5-high` and Google uses `AGY_DEFAULT_MODEL`.
+  Author families are excluded and cooling or exhausted lanes are skipped.
 - **Dialectic backend & privacy:** `UNITARES_DIALECTIC_REVIEWER_HOST=antigravity`
   uses its own backend (~120 KB inline prompt cap; ignores `REVIEW_AGY_MODEL`).
   Google may collect interaction data unless opted out; reviews send the diff

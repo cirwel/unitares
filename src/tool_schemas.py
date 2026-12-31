@@ -59,6 +59,7 @@ def _load_pydantic_schemas():
         "src.mcp_handlers.schemas.dashboard",
         "src.mcp_handlers.schemas.skills",  # S15-a
         "src.mcp_handlers.schemas.file_claim",
+        "src.mcp_handlers.schemas.agent_mail",
         # progress_flat was missing from this list until 2026-08-29, so
         # record_progress_pulse fell through to the auto-discovery branch below
         # and advertised an empty stub schema even though the handler validates

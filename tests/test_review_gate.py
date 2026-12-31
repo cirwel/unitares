@@ -67,6 +67,7 @@ def full_record(*args, **kwargs):
 def no_cloud_reads(monkeypatch, tmp_path):
     """Unit commands must not contact GitHub; native fixtures opt in explicitly."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(rg, "_agy_auth_lock_path", lambda: str(tmp_path / "agy-auth.lock"))
     monkeypatch.delenv("UNITARES_REVIEWER", raising=False)
     monkeypatch.setattr(rg, "_CARRY_BASES", {})
     monkeypatch.setattr(rg, "read_native", lambda *args: rg.NativeReview([]))
@@ -113,6 +114,17 @@ def _not_a_sensitive_diff(monkeypatch):
 
 def _mock_git_head_without_commit_attribution(*args, **kwargs):
     return "" if args[0] == "-c" else "h"
+
+
+def _envelope(reviewer, answer):
+    if reviewer == "antigravity":
+        return json.dumps({"status": "SUCCESS", "response": answer})
+    if reviewer == "claude":
+        model = "claude-fable-5-2"
+        return json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                           "terminal_reason": "completed", "stop_reason": "end_turn", "result": answer,
+                           "modelUsage": {model: {"canonicalModel": model, "outputTokens": 20, "provider": "firstParty"}}})
+    return answer
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1463,7 +1475,8 @@ def _author_sweep(monkeypatch, tmp_path, branch, choices, agy_model=None, body="
     monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
     monkeypatch.setattr(rg, "current_record", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    # Simulate an available gateway for the routing logic independently of CLI support.
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: list(rg.PROVIDER_ORDER))
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: None)
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
     monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
@@ -1724,8 +1737,8 @@ def test_pr_fields_carries_the_body():
 
 
 def test_an_unknown_author_family_excludes_no_reviewer(monkeypatch, tmp_path):
-    # Neither side known: agy runs an unclassified model on a contributor branch.
-    calls = _author_sweep(monkeypatch, tmp_path, "kenny/x", ["antigravity"], agy_model="mystery-model")
+    calls = _author_sweep(monkeypatch, tmp_path, "kenny/x", ["antigravity"],
+                          agy_model=rg.AGY_FAMILY_MODELS["google"])
     assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "antigravity"
 
 
@@ -2081,11 +2094,12 @@ def test_review_returns_findings_text_to_the_working_agent(tmp_path, monkeypatch
     monkeypatch.setattr(rg, "diff_text", lambda *args: "diff")
     monkeypatch.setattr(rg, "git", lambda *args: "abcd")
     finding = "1. file.py:3 loses the result on timeout.\nVERDICT: FINDINGS(1)"
-    monkeypatch.setattr(rg, "run_reviewer", lambda *args: (finding, "exit 0"))
+    monkeypatch.setattr(rg, "run_reviewer", lambda *args: (_envelope("claude", finding), "exit 0"))
     records = []
     monkeypatch.setattr(rg, "post_record", lambda *args: records.append(args))
     assert rg._review_locked(SimpleNamespace(base="master", budget=10), 1, "k", "claude") == 1
     assert finding in capsys.readouterr().out
+    assert rg.parse_record(rg.render_marker(records[0][1])).model == "claude-fable-5-2"
     assert records[0][1].verdict == "FINDINGS"
 
 
@@ -2317,7 +2331,7 @@ def test_subscription_outage_is_shared_private_and_resumes_on_the_same_diff(repo
     clock = [1000]
     monkeypatch.setattr(rg.time, "time", lambda: clock[0])
     diagnostic = "Claude Code can't use your Claude subscription, please visit example.invalid/private"
-    answers = iter([(diagnostic, "exit 1")] * 4 + [("Reviewed the callers.\nVERDICT: CLEAN", "exit 0")])
+    answers = iter([(diagnostic, "exit 1")] * 4 + [(_envelope("claude", "Reviewed the callers.\nVERDICT: CLEAN"), "exit 0")])
     comments = []
     monkeypatch.setattr(rg, "run_reviewer", lambda *a: next(answers))
     monkeypatch.setattr(rg, "post_record", lambda pr, rec, heading, text: comments.append({
@@ -2384,6 +2398,38 @@ def test_outage_deduplication_requires_same_trusted_diff_provider_and_model():
         assert not rg._already_reported([_comment(rg.dc_replace(rec, **changes))], rec)
     completed = rg.dc_replace(rec, verdict="CLEAN", provider_outage=False)
     assert not rg._already_reported([_comment(rec), _comment(completed)], rec)
+
+
+def test_agy_incomplete_findings_allow_a_new_outage_report():
+    outage = full_record("k", "FAILED", 0, False, "antigravity", requested_model="gemini-a",
+                         provider_outage=True)
+    incomplete = full_record("k", "FINDINGS", 1, False, "antigravity")
+    assert rg._already_reported([_comment(outage)], outage)
+    assert not rg._already_reported([_comment(outage), _comment(incomplete)], outage)
+
+
+def test_agy_incomplete_findings_only_reset_their_own_pin():
+    outage_a = full_record("k", "FAILED", 0, False, "antigravity",
+                           requested_model="gemini-a", provider_outage=True)
+    outage_b = rg.dc_replace(outage_a, requested_model="gemini-b")
+    incomplete = rg.dc_replace(outage_b, verdict="FINDINGS", findings=1,
+                               scope="full-required", provider_outage=False)
+    comments = [_comment(outage_a), _comment(outage_b), _comment(incomplete)]
+    assert rg.parse_record(comments[-1]["body"]).requested_model == "gemini-b"
+    assert rg._already_reported(comments, outage_a)
+    assert not rg._already_reported(comments, outage_b)
+
+
+def test_render_marker_omits_unsafe_requested_model():
+    rec = rg.Record("k", "FAILED", 0, False, "antigravity", requested_model="bad model")
+    assert "requested_model=" not in rg.render_marker(rec)
+
+
+def test_claude_completion_allows_a_new_outage_report():
+    outage = full_record("k", "FAILED", 0, False, "claude", provider_outage=True)
+    completed = rg.dc_replace(outage, verdict="CLEAN", model="claude-opus-5-5", provider_outage=False)
+    assert rg._already_reported([_comment(outage)], outage)
+    assert not rg._already_reported([_comment(outage), _comment(completed)], outage)
 
 
 @pytest.mark.parametrize("provider", ["claude", "antigravity"])
@@ -2896,6 +2942,30 @@ def test_outage_does_not_erase_a_completed_review():
     comments = [_comment(full_record("k", "CLEAN", 0, False, "codex")),
                 _comment(full_record("k", "FAILED", 0, False, "claude"))]
     assert rg.latest_matching(comments, "k").verdict == "CLEAN"
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_incomplete_agy_findings_block_same_family_retry(repo, monkeypatch, capsys, in_flight):
+    head = _git(repo, "rev-parse", "HEAD")
+    key = rg.diff_key("master", head)
+    pin = rg.AGY_FAMILY_MODELS["google"]
+    rec = full_record(key, "FINDINGS", 1, False, "antigravity", head=head,
+                      scope="full-required", requested_model=pin)
+    comments = [_comment(rec, text="[P2] Missing input validation")]
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "codex/change"))
+    monkeypatch.setattr(rg, "pr_comments", lambda *args: comments)
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *args: {"openai"})
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{
+        "reviewer": "antigravity", "family": "google", "head": head, "key": key,
+    }] if in_flight else [])
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *args: pytest.fail("rerolled findings"))
+
+    args = SimpleNamespace(base="master", reviewer="antigravity", budget=30, fresh=False)
+    assert rg.cmd_review(args) == 1
+    assert "unresolved findings must be fixed or disposed" in capsys.readouterr().out
+    assert rg.key_review_coverage(comments, key) == (set(), {"google"}, set())
+    assert rg.passing_families(comments, key) == set()
 
 
 def test_native_evidence_outage_does_not_replace_unread_findings(repo, monkeypatch):
@@ -3846,17 +3916,19 @@ def test_a_malformed_provider_file_warns(monkeypatch, tmp_path, capsys):
 def test_candidates_are_alphabetical_not_author_or_provider_preferences(monkeypatch):
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
     assert rg.reviewer_candidates("claude/x") == ["antigravity", "claude", "codex"]
+    assert rg.AGY_FAMILY_MODELS["anthropic"] in rg.agy_family_lanes("codex/x", {"google"}, {"openai"}, [], "k")
     monkeypatch.setattr(rg, "disabled_providers", lambda: {"codex": "out"})
     assert rg.reviewer_candidates("antigravity/x") == ["antigravity", "claude"]
 
 
-def test_antigravity_is_skipped_when_agy_is_absent(monkeypatch):
-    monkeypatch.setattr(rg, "disabled_providers", lambda: {"codex": "out"})
-    assert rg.reviewer_candidates("claude/x") == ["claude"]
+@pytest.mark.parametrize("installed", [True, False])
+def test_automatic_candidates_require_available_cli(monkeypatch, installed):
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "antigravity" or installed)
+    expected = ["antigravity", "claude", "codex"] if installed else ["claude", "codex"]
+    assert rg.reviewer_candidates("claude/x") == expected
 
 
-def test_fallback_after_codex_is_now_antigravity_not_claude(monkeypatch):
-    # The case the candidate list changes: codex enabled, agy installed.
+def test_installed_candidates_do_not_imply_a_fallback_order(monkeypatch):
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: None)
     ran = []
@@ -3995,6 +4067,7 @@ def test_antigravity_runs_in_an_empty_workspace_read_only(monkeypatch, tmp_path)
     assert home != Path.home() and home.resolve().parent == Path(seen["cwd"]).resolve().parent
     assert seen["cwd"] != str(tmp_path) and seen["cwd"] != os.getcwd() and seen["listing"] == []
     assert not Path(seen["cwd"]).exists()  # the workspace is removed afterwards
+    text = rg._antigravity_text(text)
     assert rg.parse_verdict(text) == ("CLEAN", 0) and note == "exit 0"
 
 
@@ -4048,6 +4121,7 @@ _AGY_COMPLETE = (
 
 def _fake_agy(monkeypatch, answers):
     calls = []
+    real_popen = rg.subprocess.Popen
 
     class Proc:
         pid = 1
@@ -4055,6 +4129,8 @@ def _fake_agy(monkeypatch, answers):
             return 0
 
     def popen(cmd, stdout=None, stderr=None, cwd=None, **kw):
+        if cmd[0] == "git":
+            return real_popen(cmd, stdout=stdout, stderr=stderr, cwd=cwd, **kw)
         calls.append({"cmd": cmd, "cwd": cwd, "env": kw.get("env"),
                       "cwd_exists": Path(cwd).exists() if cwd else None})
         answer = answers.pop(0)
@@ -4075,6 +4151,7 @@ def test_a_truncated_agy_answer_is_resumed_not_accepted(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
     calls = _fake_agy(monkeypatch, [_AGY_TRUNCATED, _AGY_COMPLETE])
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    text = rg._antigravity_text(text)
     assert rg.parse_verdict(text) == ("FINDINGS", 1)
     assert "Full review." in text
     assert note == "exit 0"  # callers accept only exactly this
@@ -4258,6 +4335,7 @@ _AGY_DENIED = (
 def test_a_denied_command_stall_is_resumed_to_an_answer(monkeypatch, tmp_path):
     calls = _fake_agy(monkeypatch, [_AGY_DENIED, _AGY_COMPLETE])
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    text = rg._antigravity_text(text)
     assert note == "exit 0" and rg.parse_verdict(text) == ("FINDINGS", 1)
     second = calls[1]["cmd"]
     assert second[second.index("--conversation") + 1] == "conv-2"
@@ -4310,6 +4388,7 @@ def test_the_claude_reviewer_cannot_be_steered_or_write(monkeypatch, tmp_path):
     calls = _fake_agy(monkeypatch, ["### Review\n\nNone.\n\nVERDICT: CLEAN\n"])
     rg.run_reviewer("claude", "PROMPT", tmp_path, 30)
     cmd = calls[0]["cmd"]
+    assert cmd[cmd.index("--output-format") + 1] == "json"
     for flag in ("--safe-mode", "--restricted", "--strict-mcp-config", "--no-session-persistence"):
         assert flag in cmd
     assert cmd[cmd.index("--tools") + 1] == "Read,Grep,Glob"
@@ -4606,6 +4685,7 @@ def test_a_bare_agy_verdict_is_resumed_for_its_reasoning(monkeypatch, tmp_path):
                 + json.dumps(_REASONED) + '}\n')
     calls = _fake_agy(monkeypatch, [bare, reasoned])
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    text = rg._antigravity_text(text)
     assert note == "exit 0" and rg.has_reasoning(text)
     assert calls[1]["cmd"][2] == rg.AGY_RESUME_PROMPTS["bare"]
     assert "--conversation" in calls[1]["cmd"]
@@ -4627,7 +4707,7 @@ def test_any_reviewers_bare_verdict_falls_back_instead_of_recording(monkeypatch,
     monkeypatch.setattr(rg, "diff_text", lambda *args: "diff --git a/x b/x\n+x\n")
     monkeypatch.setattr(rg, "git", lambda *args: "abcd")
     monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a, **k: ("VERDICT: CLEAN", "exit 0"))
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a, **k: (_envelope("claude", "VERDICT: CLEAN"), "exit 0"))
     records = []
     monkeypatch.setattr(rg, "post_record", lambda *args: records.append(args))
     rc = rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude")
@@ -5247,52 +5327,43 @@ def test_supplemental_agy_default_leaves_the_hosted_lane_available(monkeypatch, 
     assert rg.agy_family_lanes("b", {"openai"}, {"anthropic"}, [], "k") == []
 
 
-@pytest.mark.parametrize("joining", [False, True])
-@pytest.mark.parametrize("verdict,expected", [("CLEAN", 0), ("FINDINGS", 1)])
-def test_supplemental_agy_reuses_its_result_without_rerolling(repo, monkeypatch, joining, verdict, expected):
-    key = "k" * 64
-    model = "gemma4:latest"
-    monkeypatch.setenv("REVIEW_AGY_MODEL", model)
-    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
-    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
-    rec = full_record(key, verdict, expected, False, "antigravity", model=model)
-    reads = iter([[], [_comment(rec)]] if joining else [[_comment(rec)]])
-    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, [_comment(rec)]))
-    if joining:
-        # The peer finishes between the initial read and lock acquisition.
-        monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
-    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("duplicated a supplemental review"))
-    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
-    assert rg.cmd_review(args) == expected
+@pytest.mark.parametrize("pin", ["gemma4:latest", "gemini bad pin"])
+def test_cmd_review_refuses_ineligible_agy_pin_before_locking(monkeypatch, capsys, pin):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
+    monkeypatch.setattr(rg, "_resolve", lambda *a: (1, "o/r", "k", "codex/x"))
+    monkeypatch.setattr(rg, "_open_review_lock", lambda *a, **kw: pytest.fail("locked an ineligible pin"))
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False)
+    assert rg.cmd_review(args) == rg.UNREVIEWED
+    assert "eligible model pin" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("already_posted", [False, True])
-@pytest.mark.parametrize("verdict", ["CLEAN", "FAILED"])
-def test_supplemental_join_cannot_take_a_hosted_result(repo, monkeypatch, already_posted, verdict):
-    key = "k" * 64
-    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
-    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
-    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
-    hosted = [_comment(full_record(key, verdict, 0, False, "antigravity", model="gemini-4-neon-high"))]
-    reads = iter([hosted if already_posted else [], hosted])
-    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, hosted))
-    # The supplemental peer exits without a result before we acquire its lock.
-    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
-    ran = []
-    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: ran.append(rg.agy_model_name()) or 0)
-    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
-    assert rg.cmd_review(args) == 0
-    assert ran == ["gemma4:latest"]
+@pytest.mark.parametrize("pin", ["gemma4:latest", "gemini bad pin"])
+def test_sweep_skips_ineligible_agy_pin(monkeypatch, capsys, tmp_path, pin):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [_pr(3)])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "current_record", lambda *a: None)
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: ["antigravity"])
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    monkeypatch.setattr(rg.subprocess, "run", lambda *a, **kw: pytest.fail("dispatched an ineligible pin"))
+    args = SimpleNamespace(reviewer=["antigravity"], quiet_minutes=0, dry_run=False,
+                           worktree=str(tmp_path / "wt"))
+    assert rg.cmd_sweep(args) == 0
+    assert "eligible model pin" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("selected, other", [
-    ("gemma4:latest", "gemini-4-neon-high"), ("gemini-4-neon-high", "gemma4:latest"),
+    (rg.AGY_FAMILY_MODELS["anthropic"], rg.AGY_FAMILY_MODELS["google"]),
+    (rg.AGY_FAMILY_MODELS["google"], rg.AGY_FAMILY_MODELS["anthropic"]),
 ])
 def test_joined_agy_clean_keeps_the_other_models_findings_open(repo, monkeypatch, selected, other):
     key = "k" * 64
     monkeypatch.setenv("REVIEW_AGY_MODEL", selected)
-    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
-    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "codex/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"openai"})
     peer = {"reviewer": "antigravity", "family": rg._provider_credit("antigravity")}
     monkeypatch.setattr(rg, "active_family_locks", lambda pr: [peer])
     comments = [_comment(full_record(key, "FINDINGS", 1, False, "antigravity", model=other)),
@@ -5366,7 +5437,8 @@ def test_sweep_supplies_a_missing_family_through_agy_when_its_provider_is_out(
     monkeypatch.setattr(rg, "passing_families", lambda *a: {covered})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    # Simulate an available gateway for the routing logic independently of CLI support.
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: list(rg.PROVIDER_ORDER))
     # Codex (the only native openai provider) is out; agy's GPT-OSS lane is not.
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: "quota" if p == "codex" else None)
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
@@ -5416,7 +5488,8 @@ def test_sweep_moves_on_only_when_a_review_could_not_start(monkeypatch, tmp_path
     monkeypatch.setattr(rg, "passing_families", lambda *a: {"google"})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.setattr(rg, "disabled_providers", lambda: {})
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
+    # Simulate an available gateway for the routing logic independently of CLI support.
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: list(rg.PROVIDER_ORDER))
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: "quota" if p == "codex" else None)
     monkeypatch.setattr(rg, "native_enabled", lambda: False)
     monkeypatch.setattr(rg, "native_activity_running", lambda *a: False)
@@ -5720,7 +5793,6 @@ def test_a_malformed_agy_model_is_never_written_into_a_marker(monkeypatch):
     assert rg.marker_model("a>b") == ""
     with rg._agy_model("gemini extra"):
         assert rg._provider_credit("antigravity") is None
-        assert not rg._agy_can_fallback(rg.agy_model_name())
     rec = full_record("k" * 64, "CLEAN", 0, False, "antigravity",
                     model=rg.marker_model("x reviewer=codex"))
     back = rg.parse_record(rg.render_marker(rec))
@@ -6110,7 +6182,7 @@ def test_required_family_skips_the_authors_family(monkeypatch, tmp_path):
     monkeypatch.setattr(rg, "passing_families", lambda *a: {"openai"})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
-    monkeypatch.setattr(rg, "second_family_candidates", lambda *a: ["claude", "antigravity"])
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda provider: True)
     monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
     monkeypatch.setattr(rg, "_run", lambda *a, **k: "")
     calls = []
@@ -6523,6 +6595,8 @@ def test_followup_reviewer_gets_delta_and_original_context(repo, reviewed_follow
     comments, fix = reviewed_followup
     captured, posted = [], []
     def review(provider, prompt, out, budget, materials):
+        if provider == "antigravity":
+            (out / "agy-model.txt").write_text(rg.agy_model_name())
         if materials is not None:
             files = dict(materials)
             delta, context = files['diff.patch'].decode(), files['prior-review.txt'].decode()
@@ -6530,7 +6604,7 @@ def test_followup_reviewer_gets_delta_and_original_context(repo, reviewed_follow
             delta = (out / 'diff.txt').read_text()
             context = (out / 'prior-review.txt').read_text()
         captured.append((delta, context))
-        return f'Examined docs and their callers.\nSCOPE: {scope}\nVERDICT: CLEAN', 'exit 0'
+        return _envelope(reviewer, f'Examined docs and their callers.\nSCOPE: {scope}\nVERDICT: CLEAN'), 'exit 0'
     monkeypatch.setattr(rg, 'run_reviewer', review)
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, *a: posted.append(rec))
     args = SimpleNamespace(base=fix.base, budget=30, followup=fix,
@@ -6557,6 +6631,8 @@ def test_followup_separates_merged_base_from_authored_work(repo, reviewed_follow
     fix.head, fix.base = _git(repo, 'rev-parse', 'HEAD'), _git(repo, 'rev-parse', 'master')
     fix.key = rg.diff_key(fix.base, fix.head)
     def review(provider, prompt, out, budget, materials):
+        if provider == "antigravity":
+            (out / "agy-model.txt").write_text(rg.agy_model_name())
         files = dict(materials) if materials is not None else {}
         delta = files['diff.patch'].decode() if files else (out / 'diff.txt').read_text()
         context = files['prior-review.txt'].decode() if files else (out / 'prior-review.txt').read_text()
@@ -6567,7 +6643,7 @@ def test_followup_separates_merged_base_from_authored_work(repo, reviewed_follow
         assert 'Unrelated upstream feature.' in context
         assert 'Current PR diff:' in context and '+a changed' in context
         assert 'upstream breadth alone' in context
-        return 'Examined the authored change and base integration.\nSCOPE: FOLLOWUP\nVERDICT: CLEAN', 'exit 0'
+        return _envelope(reviewer, 'Examined the authored change and base integration.\nSCOPE: FOLLOWUP\nVERDICT: CLEAN'), 'exit 0'
     monkeypatch.setattr(rg, 'run_reviewer', review)
     posted = []
     monkeypatch.setattr(rg, 'post_record', lambda pr, rec, *a: posted.append(rec))
@@ -6688,7 +6764,7 @@ def test_declined_agy_followup_keeps_titles_from_unwrapped_answer(repo, reviewed
         response = "[P1] Missing check in a.py:42\nSCOPE: FULL_REQUIRED\nVERDICT: CLEAN"
         raw = json.dumps({"status": "SUCCESS", "response": response, "conversationId": "private details"})
         (out / "last-message.txt").write_text(raw)
-        return rg._antigravity_text(raw), "exit 0"
+        return raw, "exit 0"
     monkeypatch.setattr(rg, "run_reviewer", run)
     monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
     posted = []
@@ -6698,6 +6774,37 @@ def test_declined_agy_followup_keeps_titles_from_unwrapped_answer(repo, reviewed
     rec = rg.parse_record(posted[0])
     assert rec.verdict == "FINDINGS" and rec.findings == 1 and rec.scope == "full-required"
     assert "[P1] Missing check in a.py:42" in posted[0] and "private details" not in posted[0]
+
+
+@pytest.mark.parametrize("prefix, note, error_envelope, findings", [
+    ("[P1] Missing check in a.py:42", "exit 1", True, 1),
+    ("[P1] Missing check in a.py:42", "killed at the time budget", False, 1),
+    ("SCOPE: FULL_REQUIRED", "exit 1", True, 0),
+    ("[P1] Missing check in a.py:42", "exit 0", True, 1),
+    ("SCOPE: FULL_REQUIRED", "exit 0", True, 0),
+])
+def test_incomplete_agy_followup_preserves_streamed_output(
+        repo, reviewed_followup, monkeypatch, prefix, note, error_envelope, findings):
+    _, fix = reviewed_followup
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-4-neon-high")
+    output = prefix
+    if error_envelope:
+        output += "\n" + json.dumps({"status": "ERROR", "error": "Individual quota reached.", "response": ""})
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(output, note))
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews="Original review")
+    assert rg._review_locked(args, 1, fix.key, "antigravity") == (1 if findings else rg.UNREVIEWED)
+    rec = rg.parse_record(posted[0])
+    assert rec.findings == findings and rec.scope == "full-required"
+    assert not rec.model and not rec.provider_outage
+    assert rec.requested_model == "gemini-4-neon-high"
+    if findings:
+        assert "FINDINGS(1) (incomplete review)" in posted[0]
+        assert prefix in posted[0]
+    else:
+        assert rec.verdict == "FAILED"
 
 
 def test_repeated_followups_recheck_cumulative_delta(repo, reviewed_followup):
@@ -7753,25 +7860,31 @@ def test_fallback_checks_cooldown_of_requested_model_before_launch(monkeypatch):
     assert launched == ["gemini-c"] and rg.agy_model_name() == "gemini-a"
 
 
-def test_agy_model_cli_flag_overrides_env_and_records_anthropic_family(repo, monkeypatch):
+@pytest.mark.parametrize("pin,family,status", [
+    ("gemini-4-neon-high", "google", "SUCCESS"),
+    ("claude-opus-5-5-high", "anthropic", "SUCCESS"),
+    ("claude-opus-5-5-high", "anthropic", "ERROR"),
+])
+def test_agy_credit_follows_completed_pin(repo, monkeypatch, pin, family, status):
     monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-4-argon-high")
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "require_open", lambda pr: None)
-    seen_models, records = [], []
-
-    def fake_run(reviewer, prompt, out_dir, budget, materials=None, *, retry_agy_default=False):
-        seen_models.append((rg.agy_model_name(), rg.provider_family("antigravity")))
-        return "Examined all changed lines and verified callers.\nVERDICT: CLEAN", "exit 0"
-
-    monkeypatch.setattr(rg, "run_reviewer", fake_run)
-    monkeypatch.setattr(rg, "post_record", lambda pr, rec, heading, text: records.append(rec))
-    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity",
-                           agy_model="claude-opus-5-5-high")
-    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
-    assert seen_models == [("claude-opus-5-5-high", "anthropic")]
-    assert len(records) == 1 and records[0].model == "claude-opus-5-5-high"
-    assert rg.record_family(records[0]) == "anthropic"
-    # Scope restores outside the call.
+    calls = _fake_agy(monkeypatch, [json.dumps({
+        "status": status, "response": "Checked all lines.\nVERDICT: CLEAN",
+    })])
+    records = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: records.append(rec))
+    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity", agy_model=pin)
+    expected = 0 if status == "SUCCESS" else rg.UNREVIEWED
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == expected
+    cmd = calls[0]["cmd"]
+    assert cmd[cmd.index("--model") + 1] == pin
+    rec = rg.parse_record(rg.render_marker(records[0]))
+    if status == "SUCCESS":
+        assert rec.verdict == "CLEAN" and rec.model == pin
+        assert rg.record_family(rec) == family
+    else:
+        assert rec.verdict == "FAILED" and not rec.model and rec.requested_model == pin
     assert rg.agy_model_name() == "gemini-4-argon-high"
 
 
@@ -7782,6 +7895,27 @@ def test_main_accepts_agy_model_and_rejects_malformed_agy_model(monkeypatch):
     assert seen["model"] == "claude-opus-5-5-high"
     with pytest.raises(SystemExit):
         rg.main(["review", "--reviewer", "antigravity", "--agy-model", "bad model>"])
+
+
+def test_second_family_pass_suggests_google_pin_when_agy_default_is_unpinned(monkeypatch, capsys):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "default")
+    _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"anthropic"},
+                       candidates=("antigravity",), authors=("openai",))
+    args = SimpleNamespace(base="origin/master", branch="x/y")
+    assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
+    suggested = "./scripts/dev/review.sh --fresh --reviewer antigravity"
+    out = capsys.readouterr().out
+    assert f'{suggested} --agy-model {rg.AGY_FAMILY_MODELS["google"]}' in out
+    assert out.count(suggested) == 1
+
+
+@pytest.mark.parametrize("override", [None, "default"])
+def test_cmd_review_refuses_unpinned_agy_before_locking(monkeypatch, capsys, override):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "default" if override is None else rg.AGY_DEFAULT_MODEL)
+    monkeypatch.setattr(rg, "_resolve", lambda *a: (1, "o/r", "k", "codex/x"))
+    monkeypatch.setattr(rg, "_open_review_lock", lambda *a, **kw: pytest.fail("locked an unpinned review"))
+    assert rg.cmd_review(SimpleNamespace(reviewer="antigravity", agy_model=override)) == rg.UNREVIEWED
+    assert "requires an eligible model pin" in capsys.readouterr().out
 
 
 def test_second_family_pass_judges_printed_candidates_without_one_shot_agy_model_override(monkeypatch, capsys):
@@ -8359,44 +8493,6 @@ def test_concurrent_agy_lanes_keep_separate_output_dirs():
     assert rg.review_out_dir(key, "codex") == Path(rg.CACHE_DIR) / key / "codex"
 
 
-def test_agy_google_invalid_model_falls_back_to_default_and_records_default(monkeypatch, tmp_path):
-    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
-    monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
-    invalid_json = json.dumps({
-        "conversation_id": "",
-        "status": "ERROR",
-        "response": "",
-        "error": 'invalid model selection (--model "gemini-4-neon-high" --effort ""): model gemini-4-neon-high is not recognized as a known model',
-    }) + "\n"
-    denied_json = json.dumps({
-        "conversation_id": "conv-fallback",
-        "status": "SUCCESS",
-        "response": "",
-        "denied_actions": ["run_command"],
-    }) + "\n"
-    complete_json = json.dumps({
-        "conversation_id": "conv-fallback",
-        "status": "SUCCESS",
-        "response": "Examined diff.patch and all callers cleanly.\nVERDICT: CLEAN\n",
-    }) + "\n"
-    calls = _fake_agy(monkeypatch, [
-        (invalid_json, 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'),
-        denied_json,
-        complete_json,
-    ])
-    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
-    assert note == "exit 0"
-    assert rg.parse_verdict(text) == ("CLEAN", 0)
-    assert len(calls) == 3
-    assert ["--model", "gemini-4-neon-high"] == calls[0]["cmd"][-2:]
-    assert "--model" not in calls[1]["cmd"]
-    assert "--model" not in calls[2]["cmd"] and "--conversation" in calls[2]["cmd"]
-    assert rg._effective_agy_model(tmp_path) == "default"
-    rec = rg.Record("k", "CLEAN", 0, False, "antigravity",
-                    model=rg.marker_model(rg._effective_agy_model(tmp_path)))
-    assert rg.record_family(rec) == "google"
-
-
 @pytest.mark.parametrize("pin", ["claude-opus-5-5-high", "gemma4:latest", "ollama:gemini"])
 def test_agy_non_google_invalid_model_never_falls_back_and_cools_down_only_that_model(monkeypatch, tmp_path, pin):
     monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
@@ -8458,33 +8554,8 @@ def test_agy_success_quoting_invalid_model_error_does_not_fall_back(monkeypatch,
     assert note == "exit 0"
     assert len(calls) == 1
     assert rg._effective_agy_model(tmp_path) == rg.AGY_DEFAULT_MODEL
+    text = rg._antigravity_text(text)
     assert rg.parse_verdict(text) == ("CLEAN", 0)
-
-
-def test_agy_fallback_log_scoping_does_not_leak_initial_invalid_model_into_cooldown(monkeypatch, tmp_path):
-    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
-    monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
-    invalid_err = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
-
-    # Case 1: post-fallback failure is generic ("unexpected EOF") -> no invalid_model cooldown.
-    _fake_agy(monkeypatch, [
-        ("", invalid_err),
-        ("", "unexpected EOF\n"),
-    ])
-    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
-    assert "unexpected EOF" in text and "invalid model selection" not in text
-    rg.remember_unavailable("antigravity", text, note)
-    assert rg.provider_cooldown("antigravity") is None
-
-    # Case 2: post-fallback failure is quota -> cooldown records quota, not invalid_model.
-    _fake_agy(monkeypatch, [
-        ("", invalid_err),
-        ("", 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","retryable":true}\n'),
-    ])
-    text2, note2 = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
-    assert "RESOURCE_EXHAUSTED" in text2
-    rg.remember_unavailable("antigravity", text2, note2)
-    assert rg.provider_cooldown("antigravity") == "quota"
 
 
 def test_agy_family_models_omits_retired_gpt_oss_pin():
@@ -8506,123 +8577,58 @@ def test_failed_runs_counts_default_fallback_failures_against_google_agy_only(mo
         assert rg.failed_runs(comments, "k", "antigravity") == 0
 
 
-def test_rejected_supplemental_pin_backs_off_even_without_time_for_fallback(monkeypatch):
-    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
-    rg.remember_unavailable("antigravity", "", "exit 1", invalid_model=True)
-    assert rg.provider_cooldown("antigravity") == "invalid_model"
-    assert rg._agy_default_cooldown() is None
-
-
-def test_agy_fallback_quota_cools_down_default_and_skips_further_default_fallback(tmp_path, monkeypatch):
-    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
-    monkeypatch.chdir(tmp_path)
+def test_explicit_agy_retry_keeps_rejected_pin_on_its_own_cooldown(repo, monkeypatch):
+    pin = rg.AGY_FAMILY_MODELS["google"]
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
-    monkeypatch.setattr(rg, "diff_text", lambda *a: "diff --git a/x b/x\n+x\n")
-    monkeypatch.setattr(rg, "git", lambda *a: "abcd")
-    monkeypatch.setattr(rg, "antigravity_prompt", lambda *a, **kw: "PROMPT")
-    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [("diff.patch", b"d")])
-    monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
-    monkeypatch.setattr(rg, "post_record", lambda *a: None)
-    invalid_err = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
-    quota_err = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","retryable":true}\n'
-
-    calls = _fake_agy(monkeypatch, [
-        ("", invalid_err),
-        ("", quota_err),
-    ])
-    rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "antigravity")
-    assert len(calls) == 2
-    assert rg.provider_cooldown("antigravity") is None  # rejected pin itself was not quota-exhausted
-    with rg._agy_model("default"):
-        assert rg.provider_cooldown("antigravity") == "quota"
-
-    # A subsequent run sees default is on cooldown and does not retry with default.
-    out2 = tmp_path / "run2"
-    out2.mkdir()
-    calls2 = _fake_agy(monkeypatch, [("", invalid_err)])
-    text2, note2 = rg.run_reviewer("antigravity", "PROMPT", out2, 30)
-    assert len(calls2) == 1
-    assert "skipping default fallback (quota cooldown)" in text2
-    assert rg.remember_unavailable("antigravity", text2, note2)
-    pin = rg._provider_hold("antigravity")
-    assert pin["reason"] == "invalid_model"
-    with rg._agy_model("default"):
-        assert pin["retry_after"] == rg._provider_hold("antigravity")["retry_after"]
-        rg.clear_provider_cooldown("antigravity")
-    assert rg.provider_cooldown("antigravity") is None
-
-
-@pytest.mark.parametrize("error", ["Individual quota reached. Resets in 5d.", "Authentication required."])
-def test_explicit_agy_retry_can_recover_default_after_pin_rejection(tmp_path, monkeypatch, error):
-    monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
-    monkeypatch.setattr(rg, "diff_text", lambda *a: "diff --git a/x b/x\n+x\n")
-    monkeypatch.setattr(rg, "git", lambda *a: "abcd")
-    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
     records = []
     monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: records.append(rec))
-    with rg._agy_model("default"):
-        assert rg.remember_unavailable("antigravity", error, "exit 3")
-    assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
-    invalid = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
-    complete = json.dumps({"status": "SUCCESS", "response": "Checked the changed lines and callers.\nVERDICT: CLEAN"})
-    calls = _fake_agy(monkeypatch, [("", invalid), complete])
-    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity", respect_provider_cooldown=True)
+    invalid = f'error: invalid model selection (--model "{pin}" --effort "")\n'
+    calls = _fake_agy(monkeypatch, [("", invalid)])
+    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity")
     assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
-    assert not calls
-    args.respect_provider_cooldown = False
+    assert rg.provider_cooldown("antigravity") == "invalid_model"
+    args.respect_provider_cooldown = True
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
+    assert len(calls) == 1 and calls[0]["cmd"][-2:] == ["--model", pin]
+    rec = rg.parse_record(rg.render_marker(records[0]))
+    assert rec.verdict == "FAILED" and not rec.model and rec.requested_model == pin
+    with rg._agy_model(rg.AGY_FAMILY_MODELS["anthropic"]):
+        assert rg.provider_cooldown("antigravity") is None
+
+
+def test_passing_pinned_review_clears_account_auth_hold(repo, monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", rg.AGY_FAMILY_MODELS["google"])
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "post_record", lambda *a: None)
+    assert rg.remember_unavailable("antigravity", "Authentication required.", "exit 3")
+    calls = _fake_agy(monkeypatch, [json.dumps({
+        "status": "SUCCESS", "response": "Checked the changed lines and callers.\nVERDICT: CLEAN",
+    })])
+    pin = rg.AGY_FAMILY_MODELS["anthropic"]
+    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity", agy_model=pin)
     assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
-    assert len(calls) == 2 and "--model" not in calls[1]["cmd"]
-    assert records[0].model == "default" and records[0].verdict == "CLEAN"
+    assert len(calls) == 1 and calls[0]["cmd"][-2:] == ["--model", pin]
     assert rg.provider_cooldown("antigravity") is None
-    with rg._agy_model("default"):
-        assert rg.provider_cooldown("antigravity") is None
 
 
-def test_releasing_default_preserves_independent_model_limits(monkeypatch):
-    now = 1000
-    monkeypatch.setattr(rg.time, "time", lambda: now)
-    with rg._agy_model("default"):
-        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 7d.", "exit 3")
-    for pin in ("gemini-a", "gemini-b"):
-        with rg._agy_model(pin):
-            assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
-    now += 10
-    with rg._agy_model("gemini-b"):
-        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 1h.", "exit 3")
-    with rg._agy_model("default"):
-        rg.clear_provider_cooldown("antigravity", 900)
-    with rg._agy_model("gemini-a"):
-        assert rg.provider_cooldown("antigravity") == "invalid_model"
-    with rg._agy_model("default"):
-        rg.clear_provider_cooldown("antigravity", now)
-    with rg._agy_model("gemini-a"):
-        assert rg.provider_cooldown("antigravity") is None
-    with rg._agy_model("gemini-b"):
-        assert rg.provider_cooldown("antigravity") == "quota"
+def test_unsafe_agy_model_keeps_outage_marker_parseable(repo, monkeypatch):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "bad model")
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "trusted_review_comment", lambda comment: True)
+    records = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: records.append(rec))
+    _fake_agy(monkeypatch, [("", "Authentication required.\n")])
+    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity")
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
+    rec = records[0]
+    assert rec.provider_outage and not rec.requested_model
+    body = rg.render_body(rec, "FAILED (provider unavailable)", "No review completed.")
+    assert "requested_model=" not in body
+    assert rg._already_reported([{"body": body}], rec)
 
 
-def test_recovered_pin_can_run_while_default_quota_is_still_held(monkeypatch):
-    now = 1000
-    monkeypatch.setattr(rg.time, "time", lambda: now)
-    with rg._agy_model("DEFAULT"):
-        assert rg.remember_unavailable("antigravity", "Quota reached.", "exit 3")
-    with rg._agy_model("gemini-a"):
-        assert rg.remember_unavailable("antigravity", "", rg.AGY_FALLBACK_HELD)
-    now += 10
-    with rg._agy_model("default"):
-        assert rg.remember_unavailable("antigravity", "Quota reached. Resets in 2h.", "exit 3")
-    with rg._agy_model("gemini-a"):
-        rg.clear_provider_cooldown("antigravity", 900)
-        assert rg._provider_hold("antigravity")["retry_after"] == now + 7200
-        rg.clear_provider_cooldown("antigravity", now)
-        assert rg.provider_cooldown("antigravity") is None
-    with rg._agy_model("default"):
-        assert rg.provider_cooldown("antigravity") == "quota"
-
-
-def test_agy_low_budget_invalid_google_pin_does_not_cool_down(monkeypatch, tmp_path):
+def test_agy_low_budget_invalid_google_pin_still_cools_down(monkeypatch, tmp_path):
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
     monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
     invalid_err = 'error: invalid model selection (--model "gemini-4-neon-high" --effort "")\n'
@@ -8642,7 +8648,7 @@ def test_agy_low_budget_invalid_google_pin_does_not_cool_down(monkeypatch, tmp_p
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 1)  # < AGY_RESUME_MIN_SECONDS
     assert len(calls) == 1 and note == "exit 1"
     rg.remember_unavailable("antigravity", text, note)
-    assert rg.provider_cooldown("antigravity") is None
+    assert rg.provider_cooldown("antigravity") == "invalid_model"
 
 
 def test_agy_success_envelope_nonzero_exit_quoting_invalid_model_does_not_cool_down(tmp_path, monkeypatch):
@@ -10584,6 +10590,143 @@ def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path
         assert rg.provider_cooldown("antigravity") is None
 
 
+@pytest.mark.parametrize("field", ["modelUsage", "canonicalModel", "provider", "outputTokens",
+                                   "stop_reason", "terminal_reason", "is_error", "executed_model"])
+def test_claude_ambiguous_or_incomplete_usage_cannot_identify_reviewer(field):
+    data = json.loads(_envelope("claude", "Checked every line.\nVERDICT: CLEAN"))
+    usage = data["modelUsage"]
+    if field == "modelUsage":
+        usage["claude-other-1"] = dict(next(iter(usage.values())), canonicalModel="claude-other-1")
+    elif field in ("canonicalModel", "provider", "outputTokens"):
+        next(iter(usage.values()))[field] = None
+    else:
+        data[field] = None
+    assert not rg._review_response("claude", data)[1]
+
+
+def test_duplicate_or_unstructured_execution_evidence_fails_closed():
+    raw = _envelope("claude", "Checked callers.\nVERDICT: CLEAN")
+    assert not rg._review_response("claude", json.loads(raw.replace("claude-fable", "claude-unknown")))[1]
+    for bad in (raw + raw, raw[:-1] + ', "is_error": false}', "VERDICT: CLEAN", "[]"):
+        assert rg._decode_review_result("claude", bad) is None
+    error = json.dumps({"type": "result", "is_error": True, "result": "Rate limit reached"})
+    assert rg._review_response("claude", json.loads(error)) == ("", "")
+    assert rg._provider_failure("claude", error, "exit 1")[0] == "quota"
+
+
+def test_live_claude_result_shape():
+    # Retained fields from the subscription CLI result for PR 3833.
+    raw = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "terminal_reason": "completed", "stop_reason": "end_turn",
+                      "modelUsage": {"claude-opus-5-5": {"canonicalModel": "claude-opus-5-5",
+                                                        "provider": "firstParty", "outputTokens": 16630}},
+                      "result": "VERDICT: FINDINGS(5)"})
+    assert rg._review_response("claude", json.loads(raw)) == ("VERDICT: FINDINGS(5)", "claude-opus-5-5")
+
+
+@pytest.mark.parametrize("provider", ["claude", "antigravity"])
+def test_unverified_success_does_not_reopen_dismissed_concerns(repo, monkeypatch, provider):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    msg = "[P2] Checked all callers, no defect.\nVERDICT: CLEAN"
+    data = json.loads(_envelope(provider, msg))
+    if provider == "claude":
+        del data["modelUsage"]
+    prefix = "Antigravity notice\n" if provider == "antigravity" else ""
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (prefix + json.dumps(data), "exit 0"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == rg.UNREVIEWED
+    assert posted[0][0].verdict == "FAILED"
+    detail = "unverified served model" if provider == "claude" else "no accepted Antigravity model pin"
+    assert detail in posted[0][1]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_agy_review_result_after_notice(repo, monkeypatch, valid):
+    pin = "gemini-4-neon-high"
+    prose = "Checked the review response handling across completed and failed runs.\nVERDICT: CLEAN"
+    result = _envelope("antigravity", prose) if valid else '[P2] Broken CLI output {"response":'
+    raw = f"Antigravity notice\n{result}\n \n"
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setattr(rg, "_effective_agy_model", lambda *a: pin)
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (raw, "exit 0"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
+    key = rg.diff_key("master", "HEAD")
+    status = rg._review_locked(SimpleNamespace(base="master", budget=30), 1, key, "antigravity")
+    rec, _, body = posted[0]
+    assert rec.findings == 0
+    if valid:
+        assert status == 0
+        assert (rec.verdict, rec.model, body) == ("CLEAN", pin, prose)
+    else:
+        assert status == rg.UNREVIEWED
+        assert (rec.verdict, rec.model) == ("FAILED", "")
+        assert "[P2]" not in body
+
+
+@pytest.mark.parametrize(("provider", "diagnostic"), [
+    ("claude", '{"type":"result","is_error":true,"result":"Rate limit reached"}'),
+    ("antigravity", 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}'),
+    ("antigravity", '{"status":"UNAUTHENTICATED"}'),
+])
+def test_verified_review_prose_cannot_trigger_outage(repo, monkeypatch, tmp_path, provider, diagnostic):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setattr(rg, "provider_state_path", lambda reviewer: tmp_path / f"{reviewer}.json")
+    pin = "gemini-4-neon-high"
+    monkeypatch.setattr(rg, "_effective_agy_model", lambda *a: pin)
+    prose = f"The diff quotes this CLI diagnostic:\n{diagnostic}"
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (_envelope(provider, prose), "exit 0"))
+    comments = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: comments.append(_owner(rg.render_body(*a))))
+    with rg._agy_model(pin):
+        assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == rg.UNREVIEWED
+        assert rg.provider_cooldown(provider) is None
+        assert len(comments) == 1
+        assert "failure=provider" not in comments[0]["body"]
+        assert rg.failed_runs(comments, "k", provider) == 1
+
+
+@pytest.mark.parametrize("provider, envelope, diagnostic", [
+    ("claude", {"type": "result", "is_error": True, "subtype": "error_max_turns"},
+     "Claude CLI error: error_max_turns"),
+    ("antigravity", {"status": "ERROR", "error": "Workspace rejected", "response": ""},
+     "Antigravity CLI error: Workspace rejected"),
+])
+def test_zero_exit_cli_error_keeps_diagnostic_locally(
+        repo, monkeypatch, capsys, provider, envelope, diagnostic):
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (json.dumps(envelope), "exit 0"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
+    key = rg.diff_key("master", "HEAD")
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, key, provider) == rg.UNREVIEWED
+    rec, heading, body = posted[0]
+    assert rec.verdict == "FAILED" and not rec.provider_outage and not rec.model
+    assert "FAILED (incomplete review)" in heading and diagnostic not in body
+    result_path = capsys.readouterr().out.split("[review] full result: ", 1)[1].splitlines()[0]
+    assert Path(result_path).read_text().splitlines()[0] == diagnostic
+
+
+def test_zero_exit_claude_error_prefers_outage_heading(repo, monkeypatch):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    error = json.dumps({"type": "result", "is_error": True, "result": "Rate limit reached"})
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (error, "exit 0"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", "claude") == rg.UNREVIEWED
+    assert posted[0][0].provider_outage and "provider unavailable" in posted[0][1]
+
+
+def test_empty_agy_success_keeps_stderr_for_cooldown(monkeypatch, tmp_path):
+    _fake_agy(monkeypatch, [('{"status":"SUCCESS","response":""}', "Rate limit reached")])
+    text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
+    assert note == "diagnostic only"
+    assert rg._provider_failure("antigravity", text, note)[0] == "quota"
+
+
 def test_agy_stderr_short_error_preserves_reset_delay(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     now = 1_800_000_000.0
@@ -10655,4 +10798,3 @@ def test_render_body_shows_model_and_record_reviewed_strips_model_header(monkeyp
     )
     bad_body = rg.render_body(rec_bad, "FAILED", "No review completed.")
     assert " · model `" not in bad_body
-

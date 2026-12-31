@@ -151,6 +151,10 @@ _BASELINE: frozenset[tuple[str, Optional[str]]] = frozenset({
     ("file_claim", "check"),
     ("file_claim", "claim"),
     ("file_claim", "release"),
+    # agent_mail only reads the operator's mailbox; it never acknowledges,
+    # replies or sends.
+    ("agent_mail", "list"),
+    ("agent_mail", "read"),
     # agent reads
     ("agent", "list"),
     ("agent", "get"),
