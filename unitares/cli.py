@@ -30,7 +30,7 @@ def main() -> int:
     args = sys.argv[1:]
     doctor = args[:1] == ["doctor"]
     remote = any(arg == "--remote" or arg.startswith("--remote=") for arg in args)
-    if remote or (doctor and "--with-token" in args):
+    if remote or "--caddy" in args or (doctor and "--with-token" in args):
         return _run_remote(args)
 
     sys.path.insert(0, str(server_root()))
@@ -44,7 +44,7 @@ def main() -> int:
     help_requested = "-h" in args or "--help" in args
     if help_requested and (len(args) == 1 or args[0] in ("connect", "doctor")):
         print("Remote setup and diagnostics")
-        print("  unitares connect --remote HOST [--apply]")
+        print("  unitares connect --remote HOST [--caddy] [--apply]")
         print("  unitares doctor --remote HTTPS_MCP_URL [--with-token] [--json]\n")
 
     return local_install.cli_main()

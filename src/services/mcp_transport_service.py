@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import ipaddress
 import os
 import urllib.parse
 from dataclasses import dataclass
@@ -157,6 +158,23 @@ PUBLIC_LISTENER_SCOPE_KEY = "unitares_public_listener"
 # Networks, not bare addresses: uvicorn matches a bare IPv6 address with its
 # zone id, so ``::1`` would miss a ``::1%lo`` peer the bypass still trusts.
 FORWARDED_ALLOW_IPS = "127.0.0.0/8,::1/128,::ffff:127.0.0.0/104"
+
+
+def _main_forwarded_allow_ips() -> str:
+    """Trust forwarded headers from loopback and one optional private proxy on the main listener."""
+    raw = os.getenv("UNITARES_MCP_PROXY_IP", "")
+    if not raw:
+        return FORWARDED_ALLOW_IPS
+    # Never pass raw configuration through to Uvicorn, which also accepts
+    # wildcards, networks, and comma-separated lists of trusted peers.
+    try:
+        peer = ipaddress.IPv4Address(raw)
+    except ipaddress.AddressValueError:
+        raise ValueError("UNITARES_MCP_PROXY_IP requires one RFC 1918 IPv4 address") from None
+    if not any(peer in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        raise ValueError("UNITARES_MCP_PROXY_IP requires one RFC 1918 IPv4 address")
+    # A dual-stack socket can report this same IPv4 peer as an IPv6 address.
+    return f"{FORWARDED_ALLOW_IPS},{peer},::ffff:{peer}/128"
 
 
 class LowercaseWebSocketHeaders:
@@ -796,7 +814,7 @@ def build_transport_runtime(
         limit_concurrency=100,
         timeout_keep_alive=5,
         timeout_graceful_shutdown=10,
-        forwarded_allow_ips=FORWARDED_ALLOW_IPS,
+        forwarded_allow_ips=_main_forwarded_allow_ips(),
         proxy_headers=True,
         ws="websockets-sansio",
     )
@@ -805,9 +823,8 @@ def build_transport_runtime(
     )
     public_server = None
     if public_socket is not None:
-        # Loopback only: the tunnel connector runs on this host. Same proxy
-        # header trust as the main listener, so REST/dashboard gates keep
-        # seeing the caller's forwarded address, not the connector's.
+        # The tunnel connector runs on loopback. Only the main listener
+        # also accepts forwarded headers from the configured bridge proxy.
         public_server = _follower_server_class()(
             main_server,
             uvicorn.Config(
