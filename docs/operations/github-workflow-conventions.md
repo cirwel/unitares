@@ -190,10 +190,12 @@ manual auto-merge arming.
       veto carries a verified grant of branch writing, readiness and queue
       entry, without a per-PR instruction, once it is stuck (conflicting,
       failing a required check after the queue's one automatic rerun, or behind
-      its base), its owner has been quiet `>=48h`, or its owner session has
-      confirmed ended (never from a failed lookup) after the PR reached review
-      (a review record exists or `ready-when-validated` is set). A draft that
-      never reached review waits the 48h. A veto is a `no-adopt` label, an
+      its base), its owner has been quiet `>=48h`, or it reached review (a
+      review record, or the PR marked ready for review, dated before the owner
+      session's last activity) and that session has since confirmed ended
+      (never from a failed lookup). A `ready-when-validated` draft is the
+      queue's to carry and qualifies only through the other conditions. A
+      draft that never reached review waits the 48h. A veto is a `no-adopt` label, an
       operator reservation in the title or body, or an approval or readiness
       label removed and left off other than by the queue's own promotion or
       renewal; when unsure who removed it, leave the PR. It never grants a
@@ -232,8 +234,9 @@ manual auto-merge arming.
     [standing grant](#standing-grant)), it may dispatch, without asking the
     operator, one fresh agent with a verified model from the PR's author
     family, given the findings but never a patch, to write, commit and push the
-    fixes on that PR only under that grant. A session other than the dispatcher
-    reviews the new head. (The operator approved this dispatch on 2026-12-31;
+    fixes on that PR only under that grant. The dispatcher reviews no head it
+    dispatched; another session of its family, or another eligible family,
+    does. (The operator approved this dispatch on 2026-12-31;
     agent-advisory, KG `2026-12-31T06:58:58.603949+00:00`.)
     If a cross-family commit is unavoidable, warn on the PR first so the waiver
     is requested once and early.
@@ -261,9 +264,9 @@ manual auto-merge arming.
 - <a id="declared-readiness"></a>**Agent-declared & conditional readiness
   (`ready-when-validated`):** Readiness is agent-declared, never
   operator-inferred (ask silent owners via the project channel). Silence, age
-  and green checks never transfer ownership by themselves; the
-  [standing grant](#standing-grant) sets the only conditions under which a
-  quiet or ended owner's PR passes to a successor.
+  and green checks never transfer ownership by themselves. Without a per-PR
+  operator grant, a quiet or ended owner's PR passes to a successor only under
+  the [standing grant](#standing-grant) or [12h adoption](#adoption).
   - When ending a session before CI/review finish, the delivery owner (opening
     owner, completed adopter, or named successor holding both readiness and
     queue-entry authority) may label a draft outside
