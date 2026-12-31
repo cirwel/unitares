@@ -217,21 +217,21 @@ WORKFLOWS: Dict[str, List[str]] = {
         "request_review",
     ],
     "onboarding": [
-        "onboard",  # 🚀 Portal tool - call FIRST
-        "process_agent_update",  # Start working
+        "start_session",
+        "sync_state",  # Start working
         "identity",  # (Optional) Check/name yourself later
         "agent(action='list')",  # See who else is here
     ],
     "monitoring": [
         "agent(action='list')",
-        "get_governance_metrics",
+        "check_working_state",
         "observe(action='agent')",
         "observe(action='aggregate')",
         "observe(action='anomalies')",
     ],
     "governance_cycle": [
-        "process_agent_update",
-        "get_governance_metrics"
+        "sync_state",
+        "check_working_state"
     ],
     "recovery": [
         "dialectic",  # View dialectic sessions (action=get/list)
@@ -425,7 +425,7 @@ def essential_toolkit() -> Dict[str, Any]:
         "default_path": [item["tool"] for item in getting_started_path()],
         "small_surface": "Use list_tools(lite=true) for the name-only index, or add essential_only=true to narrow it to the core workflow.",
         "preferred_consolidated_tools": {
-            "knowledge": "Use action='search'|'note'|'store' instead of older KG-specific tools.",
+            "knowledge": "Prefer search_shared_memory, store_finding and update_finding for routine work. Use knowledge for other actions.",
             "consult": "Use for advisory answers, critique, summaries, and generation; it is never an on-record verdict.",
             "request_review": "Use when you need governed, on-record judgment or paused-state recovery with reviewer provenance.",
             "dialectic": "Use the raw action router only for explicit session lifecycle operations after request_review.",

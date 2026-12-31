@@ -9,6 +9,12 @@ registries.
 
 ## Quick Reference: Adding a New Tool
 
+Before adding a public name, follow the [addition check](../integration/INTENT_MAP_AUDIT.md#addition-check).
+In the [By need table](../integration/INTENT_MAP.md#by-need), put the name in
+backticks under the preferred call or its alternatives. Use italics for
+standalone action names and fields in that table. Explain in the PR
+why the existing calls cannot serve that need. The registry test checks coverage.
+
 **Step 1: Define schema, description, and metadata.** `src/tool_schemas.py`
 builds schemas dynamically from Pydantic models — never hand-write schema
 literals. Add three things:

@@ -61,8 +61,8 @@ Project status & policies: [roadmap](ROADMAP.md),
   [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md),
   [`T3_CODE.md`](integration/T3_CODE.md),
   [`REMOTE_CONNECTORS.md`](integration/REMOTE_CONNECTORS.md),
-  [`INTENT_MAP.md`](integration/INTENT_MAP.md) *(draft)*,
-  [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md) *(draft)*
+  [`INTENT_MAP.md`](integration/INTENT_MAP.md),
+  [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md)
 
 ## Operations & developer internals
 
