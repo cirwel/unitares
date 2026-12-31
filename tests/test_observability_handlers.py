@@ -1860,7 +1860,7 @@ class _FakeAggregateConn:
       1. epoch lookup (fetchrow)
       2. state rollup (fetchrow)        — fields: total_agents, agents_with_data, ...
       3. paused_now (fetchval)          — count of core.agents WHERE status='paused',
-                                          computed OUTSIDE the active-only scope CTE
+                                          computed outside the active and waiting scope
       4. total_updates (fetchval)
       5. pauses_this_epoch (fetchval)   — lifecycle_paused count
       6. proceed_this_epoch (fetchval)  — trajectory_validated count
@@ -2003,6 +2003,11 @@ class TestHandleAggregateMetrics:
         assert agg["mean_coherence"] == pytest.approx(0.5)
         assert agg["mean_coherence_provenance"]["health_evidence"] is False
         assert agg["total_updates"] == 137000
+        # Completing a response keeps the agent and its updates in the fleet.
+        state_sql = next(sql for sql, _ in conn.fetchrow_calls if "WITH scope" in sql)
+        updates_sql = next(sql for sql, _ in conn.fetchval_calls if "total_updates" in sql)
+        for sql in (state_sql, updates_sql):
+            assert "a.status IN ('active', 'waiting_input')" in sql
         assert agg["pauses_this_epoch"] == 81
         assert agg["paused_now"] == 0
         assert agg["epoch"] == 3

@@ -1,10 +1,9 @@
 # Continue this project across assistants
 
 Use these instructions only in the trusted project directory the user selected.
-Use the SDK installed from a checkout containing the workspace module in a
-trusted virtual environment. Verify `python -I -m unitares_sdk.workspace --help`
-before starting. Keep the
-record local unless the user approves sharing it.
+Use a trusted virtual environment with the SDK installed. Verify
+`python -I -m unitares_sdk.workspace --help` before starting.
+Keep the record local unless the user approves sharing it.
 
 ## When starting or resuming
 
