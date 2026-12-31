@@ -184,9 +184,32 @@ manual auto-merge arming.
     established operator-only channel — GitHub login, author association, UUID
     footer, and acceptance comments do **not** prove operator origin (shared
     credentials). Leave the PR unchanged if origin or scope is ambiguous.
+    - <a id="standing-grant"></a>**Standing grant** (operator decision
+      2026-12-04, KG `2026-12-04T07:57:27.124026+00:00`): an agent-authored PR
+      with no live owner (its session confirmed ended, never from a failed
+      lookup, or its owner quiet `>=48h`) and no operator veto carries a
+      verified grant of branch writing, readiness and queue entry, without a
+      per-PR instruction, once it is conflicting or failing a required check,
+      its owner has been quiet `>=48h`, or it reached review (a review record,
+      or the PR opened as non-draft or marked ready for review, dated no later
+      than the owner session's last activity, and the PR not now back in draft,
+      whoever moved it there) before that session ended. A PR carrying
+      `approved-to-merge` passes only under [12h adoption](#adoption); a
+      `ready-when-validated` draft passes only once it is conflicting, failing
+      a required check, or its owner has been quiet `>=48h`. A veto is a
+      `no-adopt` label, a hold label (`operator-armed`, `automerge-hold`,
+      `no-auto-merge`), an operator reservation in the title or body, or
+      `approved-to-merge` removed with no content push just before it and not
+      re-added (the operator's veto, #2551); when unsure, leave the PR. It
+      never grants a
+      waiver or deployment. Claim the PR surface, re-verify eligibility, then
+      follow **Before acting**, citing this grant as the source.
     - Grants name the successor by UNITARES agent UUID and specify
       **separately** whether branch writing, readiness, and queue entry are
-      authorized; one scope never implies another.
+      authorized; one scope never implies another. A restart that declares its
+      predecessor carries forward that session's recorded grant only once the
+      predecessor has confirmed ended and only for the same task; waivers,
+      deploys and other tasks' grants never carry.
     - **Combined phrase:** A direct operator instruction to `handle`, `land`,
       `finish`, or `take over` a named PR grants branch writing, readiness, and
       queue entry for that PR, but **never** grants an operator waiver or
@@ -209,7 +232,16 @@ manual auto-merge arming.
     author family leaves only one of the three local-provider families, forcing
     a recorded GLM `zhipu` review or [operator waiver](#second-family-review)).
     A cross-family successor takes delivery only (readiness, queue label,
-    dispositions, PR text — no commits, which would also void its own review).
+    dispositions, PR text — no commits, which would also void its own review)
+    and writes no code. If it holds branch writing (its own grant,
+    [12h adoption](#adoption) or the [standing grant](#standing-grant)), it
+    may dispatch, without asking the
+    operator, one fresh agent with a verified model from the PR's author
+    family, given the findings but never a patch, to write, commit and push the
+    fixes on that PR only under that grant. The dispatcher reviews no head it
+    dispatched; another session of its family, or another eligible family,
+    does. (The operator approved this dispatch on 2026-12-31;
+    agent-advisory, KG `2026-12-31T06:58:58.603949+00:00`.)
     If a cross-family commit is unavoidable, warn on the PR first so the waiver
     is requested once and early.
   - **Author-set computation & stacks:** Keep every contributor's signature in
@@ -223,8 +255,8 @@ manual auto-merge arming.
 - <a id="adoption"></a>**Stuck queued PR adoption:** Applies only to PRs
   already carrying `approved-to-merge` stuck for **12 hours** (conflicting,
   failing/unreviewed required check, or stale approval) with **zero activity**
-  (no commit, comment, review, or label change from anyone). Requires no
-  separate operator assignment:
+  (no commit, comment, review, or label change from anyone) and no
+  [veto](#standing-grant). Requires no separate operator assignment:
   1. Post a handover comment stating why you are adopting it and add
      `Delivery mode: manual` above the PR body signatures (transfers delivery
      ownership including label renewal; preserve original author provenance).
@@ -235,8 +267,11 @@ manual auto-merge arming.
   If the owner replies on the PR, stop and hand it back.
 - <a id="declared-readiness"></a>**Agent-declared & conditional readiness
   (`ready-when-validated`):** Readiness is agent-declared, never
-  operator-inferred (ask silent owners via the project channel; silence, age,
-  and green checks never transfer ownership).
+  operator-inferred (ask silent owners via the project channel). Green checks
+  never transfer ownership. Without a per-PR operator grant, a quiet or ended
+  owner's PR passes to a successor only under the
+  [standing grant](#standing-grant) (which includes 48h of owner silence, by
+  the operator's 2026-12-04 choice) or [12h adoption](#adoption).
   - When ending a session before CI/review finish, the delivery owner (opening
     owner, completed adopter, or named successor holding both readiness and
     queue-entry authority) may label a draft outside
