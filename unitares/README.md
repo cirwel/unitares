@@ -42,8 +42,9 @@ Try it: with MCP connected, ask one new agent session *"Save a note in UNITARES:
 
 **Try two agents.** On a server that lists `file_claim`, ask one to use `file_claim` to announce a planned edit and give its reason. Ask the other to list active claims across checkouts before editing. Release the claim when done. The dashboard shows counts under Activity by default. Operators can see paths, holders and reasons.
 
-File claims are advisory. Automatic checks before edits require [optional client hooks](https://github.com/cirwel/unitares#connect-your-agent). The Claude Code and Codex plugins connect to an existing server, so start `uvx unitares` again after a reboot if you use their bundled connection.
+File claims are advisory. The server offers edit leases by default, even on versions without `file_claim`. Automatic checks before edits require [optional client hooks](https://github.com/cirwel/unitares#connect-your-agent). The Claude Code and Codex plugins connect to an existing server, so start `uvx unitares` again after a reboot if you use their bundled connection.
 
+- [Check what your version supports](https://github.com/cirwel/unitares/blob/master/docs/manual/02-install.md#what-your-version-supports)
 - [Two-session example](https://github.com/cirwel/unitares/blob/master/docs/guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work)
 - [Documentation and source](https://github.com/cirwel/unitares)
 - [Plugin for supported coding hosts](https://github.com/cirwel/unitares-governance-plugin)

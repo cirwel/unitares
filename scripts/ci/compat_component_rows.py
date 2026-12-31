@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the plugin and SDK rows of docs/COMPATIBILITY.md from the release.
+"""Refresh the install guide and plugin and SDK rows from the promoted release.
 
 The Promote Release `pin` job regenerates the published-server row
 (`compat_published_row.py`), but the plugin and SDK rows and the public site's
@@ -36,6 +36,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable
+
+if __package__:
+    from . import install_docs
+else:
+    import install_docs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPATIBILITY = REPO_ROOT / "docs" / "COMPATIBILITY.md"
@@ -174,8 +179,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=REPO_ROOT)
     args = parser.parse_args(argv)
     try:
+        if (args.root / "PUBLISHED_VERSION").read_text().strip() != args.version:
+            raise ValueError("install table requires PUBLISHED_VERSION to match the promotion")
+        manual = install_docs.render(args.root)
         done = regenerate(args.root, args.version, args.release_tag)
-    except (ValueError, subprocess.CalledProcessError, urllib.error.URLError) as exc:
+        (args.root / install_docs.MANUAL).write_text(manual)
+        done.append(f"install guide refreshed for {args.release_tag}")
+    except (ValueError, OSError, SyntaxError, subprocess.CalledProcessError) as exc:
         print(f"[compat-component-rows] {exc}", file=sys.stderr)
         return 1
     for line in done:

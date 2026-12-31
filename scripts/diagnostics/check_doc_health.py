@@ -1509,6 +1509,11 @@ _CONTESTED_CLAIMS: list[tuple[re.Pattern, str]] = [
 # qualifier.
 _CONTESTED_PARAGRAPH_CLAIMS: list[tuple[re.Pattern, str]] = [
     (
+        re.compile(r"only `?uvx unitares`? sets up by itself|plugin that stops two agents editing the same file"
+                   r"|their UNITARES plugin asks before each edit", re.I),
+        "Check install defaults against the promoted tag. Automatic edit checks require client hooks.",
+    ),
+    (
         re.compile(r"Claude Code loads edit hooks with the plugin|Claude Code.s plugin includes hooks"
                    r"|Antigravity and Hermes need the layer and a direct entry together"
                    r"|the optional plugin can block simultaneous edits"
