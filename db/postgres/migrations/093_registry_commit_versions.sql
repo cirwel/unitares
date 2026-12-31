@@ -5,9 +5,10 @@
 --
 -- updated_at cannot order writes: now() is the transaction's start time, so a
 -- transaction that starts first and commits second leaves the older stamp on
--- the newer row. Writers also include core.upsert_identity, which replaces
--- metadata wholesale, so a counter kept inside metadata can stand still or
--- move backwards.
+-- the newer row. Writers also include core.upsert_identity, which merges the
+-- caller's metadata over the stored keys (metadata || p_metadata), so a
+-- counter kept inside metadata can stand still or be overwritten with an
+-- older value.
 --
 -- The bump runs in a DEFERRABLE INITIALLY DEFERRED constraint trigger, which
 -- fires at COMMIT. Its upsert locks the agent's core.registry_versions row
