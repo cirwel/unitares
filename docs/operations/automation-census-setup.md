@@ -53,6 +53,7 @@ So a host only "sees" the schedulers it actually has:
 | `launchd` | `~/Library/LaunchAgents/*`, reconciled with the user domain's loaded/disabled state and latest exit code | macOS only |
 | `claude` | `~/.claude/tasks` (scheduler `claude-tasks`) | Claude Code users |
 | `codex` / `hermes` | `~/.codex/automations`, `~/.hermes/cron/jobs.json` | those tools only |
+| `t3-code` | `~/.t3/userdata/statev2.sqlite` (`scheduled_tasks` table, opened read-only) | T3 Code users |
 | `claude-hooks` | hook commands in `~/.claude/settings.json` / `settings.local.json` and installed Claude/Codex plugins' hook declarations, plus orphaned executables in `~/.claude/hooks` and plugin `hooks/` dirs | Claude Code / Codex plugin users |
 | `remote:<host>` | crontab + systemd timers on the ssh host named in `UNITARES_CENSUS_REMOTE_HOST` (opt-in; unset = skipped) | any host reachable by non-interactive `ssh` |
 | `external` | anything you declare by hand (see escape hatch) | any |
