@@ -186,16 +186,16 @@ manual auto-merge arming.
     credentials). Leave the PR unchanged if origin or scope is ambiguous.
     - <a id="standing-grant"></a>**Standing grant** (operator decision
       2026-12-04, KG `2026-12-04T07:57:27.124026+00:00`): an agent-authored PR
-      with no live owner (an owner quiet `>=48h` is not live) and no operator
-      veto carries a verified grant of branch writing, readiness and queue
-      entry, without a per-PR instruction, once it is conflicting or failing a
-      required check, its owner has been quiet `>=48h`, or it reached review (a
-      review record, or the PR opened as non-draft or marked ready for review,
-      dated no later than the owner session's last activity; never if the owner
-      converted it back to draft) and that session has
-      since confirmed ended (never from a failed lookup). A PR the queue is
+      with no live owner (its session confirmed ended, never from a failed
+      lookup, or its owner quiet `>=48h`) and no operator veto carries a
+      verified grant of branch writing, readiness and queue entry, without a
+      per-PR instruction, once it is conflicting or failing a required check,
+      its owner has been quiet `>=48h`, or it reached review (a review record,
+      or the PR opened as non-draft or marked ready for review, dated no later
+      than the owner session's last activity, and the PR not now back in draft,
+      whoever moved it there) before that session ended. A PR the queue is
       carrying (`ready-when-validated` or `approved-to-merge`) passes only
-      under [12h adoption](#adoption) or the quiet-owner condition. A veto is a
+      under [12h adoption](#adoption). A veto is a
       `no-adopt` label, a hold label (`operator-armed`, `automerge-hold`,
       `no-auto-merge`), an operator reservation in the title or body, or an
       approval or readiness label removed and left off other than by the
@@ -254,8 +254,8 @@ manual auto-merge arming.
 - <a id="adoption"></a>**Stuck queued PR adoption:** Applies only to PRs
   already carrying `approved-to-merge` stuck for **12 hours** (conflicting,
   failing/unreviewed required check, or stale approval) with **zero activity**
-  (no commit, comment, review, or label change from anyone). Requires no
-  separate operator assignment:
+  (no commit, comment, review, or label change from anyone) and no
+  [veto](#standing-grant). Requires no separate operator assignment:
   1. Post a handover comment stating why you are adopting it and add
      `Delivery mode: manual` above the PR body signatures (transfers delivery
      ownership including label renewal; preserve original author provenance).
