@@ -3,7 +3,7 @@
 Use these instructions only in the trusted project directory the user selected.
 Use a trusted virtual environment with the SDK installed. Verify
 `python -I -m unitares_sdk.workspace --help` before starting. Pull requests
-need a release after 0.7.2: `python -I -m unitares_sdk.workspace . resume --help`
+need SDK 0.7.3 or later: `python -I -m unitares_sdk.workspace . resume --help`
 then lists `--offline`.
 Keep the record local unless the user approves sharing it.
 
