@@ -307,7 +307,7 @@ def test_mutation_jobs_revalidate_before_writing():
         "attestations": "read",
         "packages": "write",
     }
-    assert "actions" not in JOBS["verify"]["permissions"]
+    assert JOBS["verify"]["permissions"] == {'contents': 'read', 'attestations': 'read', 'packages': 'read'}
     promote_names = [step.get("name") for step in JOBS["promote"]["steps"]]
     assert promote_names.index("Revalidate release evidence before moving latest") < (
         promote_names.index("Log in to GHCR")
