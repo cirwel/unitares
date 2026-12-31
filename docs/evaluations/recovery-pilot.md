@@ -73,24 +73,26 @@ so always report errors alongside repeated work.
 
 ### From a terminal
 
-In a trusted POSIX checkout, run a test from the repository root. Give each
-test a stable, non-sensitive ID and list its inputs. For example, to check the
-completion evaluator itself, run
+From the root of a trusted POSIX checkout, use the built-in completion
+profile to run `tests/test_completion_check.py`. A successor in the same
+checkout can check the saved result without executing pytest.
+
+```sh
+python3 -m scripts.dev.test_handoff run --profile completion
+python3 -m scripts.dev.test_handoff check --profile completion
+```
+
+The profile uses the same ID, command and six inputs as the explicit
+invocation below. Results work in either direction. Keep the input list in
+`scripts/dev/test_handoff.py` current when dependencies change. The profile
+does not discover transitive imports or environment changes.
+
+For a custom test, use a stable, non-sensitive ID, its input paths and
+the expected command from trusted settings. Replace `run` with `check` for
+comparison only. Use either a profile or the full explicit form.
 
 ```sh
 python3 -m scripts.dev.test_handoff run --id completion \
-  --file scripts/eval/completion_check.py --file src/outcome_corroboration.py \
-  --file pyproject.toml --file tests/conftest.py \
-  --file tests/test_completion_check.py --file tests/completion_check/synthetic-task-v0.json \
-  -- python3 -m pytest tests/test_completion_check.py -q --no-cov
-```
-
-A successor in the same checkout changes only `run` to `check`. Provide
-the expected command from trusted settings. The command after `--` is used
-for comparison only in this mode.
-
-```sh
-python3 -m scripts.dev.test_handoff check --id completion \
   --file scripts/eval/completion_check.py --file src/outcome_corroboration.py \
   --file pyproject.toml --file tests/conftest.py \
   --file tests/test_completion_check.py --file tests/completion_check/synthetic-task-v0.json \
