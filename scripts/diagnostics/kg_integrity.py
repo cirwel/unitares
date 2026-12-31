@@ -202,7 +202,12 @@ async def graph_report(
             retired.add((src, dst))
         if kind == "responds_to":
             response_types[src, dst] = response_type
-    related = {(r["id"], dst) for r in rows for dst in r["related_to"] or []}
+    related = {
+        (r["id"], dst)
+        for r in rows
+        for dst in r["related_to"] or []
+        if dst and dst != r["id"]
+    }
     replies = {
         (r["id"], r["response_to_id"]) for r in rows if r["response_to_id"] is not None
     }

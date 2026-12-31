@@ -1,9 +1,10 @@
 """Offline fixtures for the read-only KG diagnostic."""
 
 import json
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -62,7 +63,7 @@ class Snapshot:
                     ("legacy", "superseded", [], [], None),
                     ("reply", "superseded", None, None, None),
                     ("cold", "cold", ["b"], ["legacy"], None),
-                    ("new", "open", ["c"], ["missing"], "reply"),
+                    ("new", "open", ["c"], ["missing", "", "new"], "reply"),
                 )
             ]
         if "FROM knowledge.discovery_edges" in sql:
@@ -304,7 +305,13 @@ def test_content_snapshot_respects_model_and_sample(
         async def fetchrow(self, sql, *args):
             assert self.active and "FULL JOIN core.discovery_embeddings_bge_m3" in sql
             assert args == ("BAAI/bge-m3",)
-            return {"matching_label": 1, "older_timestamp": 1}
+            return {
+                "orphan_rows": 2,
+                "missing": 3,
+                "different_label": 4,
+                "matching_label": 1,
+                "older_timestamp": 1,
+            }
 
         async def fetch(self, sql, *args):
             if "e.embedding" not in sql:
@@ -329,6 +336,67 @@ def test_content_snapshot_respects_model_and_sample(
     assert audit.main(["--model", "bge-m3", "--check-content", "1"]) == expected_exit
     output = capsys.readouterr().out
     assert "private" not in output
-    content = json.loads(output)["embeddings"]["content"]
+    embeddings = json.loads(output)["embeddings"]
+    assert embeddings["orphan_rows"] == 2
+    assert embeddings["missing"] == 3
+    assert embeddings["different_label"] == 4
+    content = embeddings["content"]
     assert content["state"] == ("no_valid_vectors" if expected_exit else "measured")
     assert content["compared"] == (0 if expected_exit else 1)
+
+
+@pytest.mark.asyncio
+async def test_numpy_embedding_snapshot_uses_minilm_table():
+    conn = Mock()
+    conn.fetchval = AsyncMock(return_value=False)
+    result, sample = await audit.embedding_snapshot(conn, "numpy", 0)
+    assert result == {
+        "model": "numpy",
+        "table": "core.discovery_embeddings",
+        "expected_label": audit.local_embedding_model.VECTOR_LABEL,
+        "state": "table_absent",
+    }
+    assert conn.fetchval.await_args.args[1:] == ("core.discovery_embeddings",)
+    assert sample == []
+
+
+def test_cached_numpy_encoder_rejects_invalid_weights(monkeypatch, tmp_path):
+    model = audit.local_embedding_model
+    monkeypatch.setattr(model, "model_directory", lambda: tmp_path)
+    monkeypatch.setattr(model, "_digest", Mock(return_value="invalid"))
+    constructor = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(model, "MiniLM", constructor)
+    with pytest.raises(ValueError, match="invalid cached MiniLM weights"):
+        audit.cached_encoder("numpy", model.VECTOR_LABEL)
+    constructor.assert_not_called()
+
+
+def test_cached_transformer_encoder_is_local_only():
+    constructor = Mock()
+    with patch.dict(
+        sys.modules, {"sentence_transformers": Mock(SentenceTransformer=constructor)}
+    ):
+        assert audit.cached_encoder("bge-m3", "BAAI/bge-m3") is constructor.return_value
+    constructor.assert_called_once_with(
+        "BAAI/bge-m3", local_files_only=True, trust_remote_code=False, device="cpu"
+    )
+
+
+@pytest.mark.parametrize("env_schema", [None, "ConfiguredGraph"])
+def test_bare_compare_age_selects_schema(monkeypatch, capsys, env_schema):
+    class WithoutLegacyTables(Snapshot):
+        async def fetch(self, sql, *args):
+            if "FROM pg_class" in sql:
+                assert args == (env_schema or "governance_graph",)
+                return []
+            return await super().fetch(sql, *args)
+
+    if env_schema is None:
+        monkeypatch.delenv("DB_AGE_GRAPH", raising=False)
+    else:
+        monkeypatch.setenv("DB_AGE_GRAPH", env_schema)
+    monkeypatch.setattr(
+        audit.asyncpg, "connect", AsyncMock(return_value=WithoutLegacyTables())
+    )
+    assert audit.main(["--compare-age"]) == 2
+    assert json.loads(capsys.readouterr().out)["legacy"]["state"] == "unavailable"
