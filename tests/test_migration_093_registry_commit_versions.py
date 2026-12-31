@@ -26,15 +26,17 @@ def test_migration_093_is_transactional_and_registered():
 
 def test_migration_093_triggers_are_deferred_and_rerunnable():
     sql = MIGRATION.read_text(encoding="utf-8")
-    for table, trigger in (
-        ("agents", "trg_agents_registry_version"),
-        ("identities", "trg_identities_registry_version"),
-    ):
-        assert f"DROP TRIGGER IF EXISTS {trigger} ON core.{table};" in sql
-        block = sql[sql.index(f"CREATE CONSTRAINT TRIGGER {trigger}") :]
+    for table, events in (("agents", "INSERT OR UPDATE"), ("identities", "INSERT OR UPDATE OR DELETE")):
+        noted = f"trg_{table}_registry_noted"
+        assert f"DROP TRIGGER IF EXISTS {noted} ON core.{table};" in sql
+        assert f"CREATE TRIGGER {noted}\n    AFTER {events} ON core.{table}" in sql
+        bump = f"trg_{table}_registry_version"
+        assert f"DROP TRIGGER IF EXISTS {bump} ON core.{table};" in sql
+        block = sql[sql.index(f"CREATE CONSTRAINT TRIGGER {bump}") :]
         block = block[: block.index(";")]
-        assert f"AFTER INSERT OR UPDATE ON core.{table}" in block
+        assert f"AFTER {events} ON core.{table}" in block
         assert "DEFERRABLE INITIALLY DEFERRED" in block
+    assert "ORDER BY t.id" in sql
 
 
 def test_migration_093_uses_zero_postgres_extensions():
@@ -215,6 +217,56 @@ async def test_commit_time_bump_adds_no_lock_order_deadlock():
             assert (await a.fetchrow(_READ, agent_id))["version"] == before + 2
         finally:
             await _cleanup(a, agent_id, first)
+
+
+@pytest.mark.asyncio
+async def test_opposite_order_multi_agent_commits_do_not_deadlock():
+    """Version locks are taken in agent_id order, not in write order.
+
+    A writes agents[x] then identities[y]; B writes agents[y] then
+    identities[x]. A third connection holds the version row of the larger id,
+    so both commits queue behind it at once; locking in write order would let
+    A and B each take one version row and deadlock on the other.
+    """
+    async with _live_db() as connect:
+        a, b, holder = await connect(), await connect(), await connect()
+        x, y = sorted([await _new_agent(a), await _new_agent(a)])
+        ta, tb, th = a.transaction(), b.transaction(), holder.transaction()
+        try:
+            await th.start()
+            await holder.execute(
+                "SELECT 1 FROM core.registry_versions WHERE agent_id = $1 FOR UPDATE", y
+            )
+            await ta.start()
+            await a.execute("UPDATE core.agents SET notes = 'a' WHERE id = $1", x)
+            await a.execute("UPDATE core.identities SET status = 'paused' WHERE agent_id = $1", y)
+            await tb.start()
+            await b.execute("UPDATE core.agents SET notes = 'b' WHERE id = $1", y)
+            await b.execute("UPDATE core.identities SET status = 'paused' WHERE agent_id = $1", x)
+
+            commits = [asyncio.create_task(ta.commit()), asyncio.create_task(tb.commit())]
+            await asyncio.sleep(0.5)
+            await th.rollback()
+            await asyncio.wait_for(asyncio.gather(*commits), timeout=10)
+        finally:
+            await _cleanup(holder, x, th)
+            await _cleanup(a, x, ta)
+            await _cleanup(b, y, tb)
+            await _cleanup(a, y)
+
+
+@pytest.mark.asyncio
+async def test_deleting_only_the_identity_bumps_the_agent_version():
+    async with _live_db() as connect:
+        conn = await connect()
+        agent_id = await _new_agent(conn)
+        try:
+            version = "SELECT version FROM core.registry_versions WHERE agent_id = $1"
+            before = await conn.fetchval(version, agent_id)
+            await conn.execute("DELETE FROM core.identities WHERE agent_id = $1", agent_id)
+            assert await conn.fetchval(version, agent_id) == before + 1
+        finally:
+            await _cleanup(conn, agent_id)
 
 
 _VERSION_ROW = "SELECT count(*) FROM core.registry_versions WHERE agent_id = $1"
