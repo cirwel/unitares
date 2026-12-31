@@ -28,7 +28,7 @@ _local_spec.loader.exec_module(rl)
 
 def _envelope(reviewer, answer):
     if reviewer == "antigravity":
-        return json.dumps({"status": "SUCCESS", "response": answer, "executedModel": "gemini-4-neon-high"})
+        return json.dumps({"status": "SUCCESS", "response": answer})
     if reviewer == "claude":
         model = "claude-fable-5-2"
         return json.dumps({"type": "result", "subtype": "success", "is_error": False,
@@ -742,6 +742,8 @@ def test_default_followup_slims_prompt_while_fresh_and_full_force_full_scope(rep
     captured_contexts.clear()
     def full_review(reviewer, prompt, out_dir, *args, retry_agy_default=False):
         assert retry_agy_default == (reviewer == "antigravity")
+        if reviewer == "antigravity":
+            (out_dir / "agy-model.txt").write_text(rg.agy_model_name())
         captured_contexts.append("full" if not (out_dir / "prior-review.txt").exists() else "followup")
         return _envelope(reviewer, "Full review via an explicit request.\nVERDICT: CLEAN"), "exit 0"
 

@@ -1,1 +1,0 @@
-- **Client setup.** The install guides and first-run message now lead with a single MCP connection per client. Hermes uses direct MCP for tool calls. Lifecycle hooks are optional.

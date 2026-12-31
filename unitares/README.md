@@ -6,9 +6,9 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first (mac
 
 **Connect once per client.** UNITARES works without hooks in every client. For local MCP, use command `uvx` with the single argument `unitares`. The first client starts the server on demand. Later clients share it. For a running local server, you can instead enter `http://localhost:8767/mcp/`.
 
-Run the command below to start the server and see the dashboard address. If a setup prompt appears, pressing Enter or answering `y` sets up every client named in the question. To connect only some, answer `n` and run their commands below.
+Run the command below to start the server and see the dashboard address. If setup lists several clients by number, enter the numbers you want (for example, `1,3`), type `all`, or press Enter to skip. At a yes/no prompt, Enter accepts every client named. Answer `n` to skip. If your version has no prompt, use the manual commands below.
 
-**Already using the governance plugin in Claude Code or Codex?** Decline that prompt if it includes a client using the plugin. Skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
+**Already using the governance plugin in Claude Code or Codex?** Leave that client unselected. Skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
 
 ```bash
 uvx unitares
@@ -42,8 +42,9 @@ Try it: with MCP connected, ask one new agent session *"Save a note in UNITARES:
 
 **Try two agents.** On a server that lists `file_claim`, ask one to use `file_claim` to announce a planned edit and give its reason. Ask the other to list active claims across checkouts before editing. Release the claim when done. The dashboard shows counts under Activity by default. Operators can see paths, holders and reasons.
 
-File claims are advisory. Automatic checks before edits require [optional client hooks](https://github.com/cirwel/unitares#connect-your-agent). The Claude Code and Codex plugins connect to an existing server, so start `uvx unitares` again after a reboot if you use their bundled connection.
+File claims are advisory. The server offers edit leases by default, even on versions without `file_claim`. Automatic checks before edits require [optional client hooks](https://github.com/cirwel/unitares#connect-your-agent). The Claude Code and Codex plugins connect to an existing server, so start `uvx unitares` again after a reboot if you use their bundled connection.
 
+- [Check what your version supports](https://github.com/cirwel/unitares/blob/master/docs/manual/02-install.md#what-your-version-supports)
 - [Two-session example](https://github.com/cirwel/unitares/blob/master/docs/guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work)
 - [Documentation and source](https://github.com/cirwel/unitares)
 - [Plugin for supported coding hosts](https://github.com/cirwel/unitares-governance-plugin)

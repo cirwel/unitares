@@ -1,1 +1,1 @@
-- Require served model evidence for built-in Claude and Antigravity reviews. Missing or conflicting IDs leave the review incomplete and preserve actionable findings (#3833).
+- Require served model evidence for built-in Claude reviews. Credit completed Antigravity reviews to the family of the model pin kept by the final run. Unpinned fallbacks earn no coverage (#3833).

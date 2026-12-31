@@ -53,6 +53,9 @@ not target authorization.
 | Client connected to an existing server | MCP/HTTP access to the operator's deployment | Server provisioning, available integrations, access policy, and lifecycle hooks are the operator's responsibility. |
 | Bare process / incomplete dependencies | May initialize MCP and advertise tools | Unsupported for durable use: storage-backed calls need PostgreSQL and Redis. |
 
+The defaults below describe **current source**. For packages and release images,
+[compare versions](manual/02-install.md#what-your-version-supports) first.
+
 PostgreSQL (`UNITARES_KNOWLEDGE_BACKEND=postgres`) is the sole canonical
 knowledge backend across Compose, Glama, Homebrew, and local installs, storing
 findings, tags, typed edges (`related`, `responds_to`, `supersedes`), and

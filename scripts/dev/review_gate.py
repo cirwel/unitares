@@ -897,8 +897,11 @@ def stamp_record(rec: Record, base_ref: str, scope: str, text: str, args=None,
     rec.head = head or git("rev-parse", "HEAD").strip()
     rec.base = base_oid or git("rev-parse", base_ref).strip()
     rec.scope = scope
+    identity = rec.reviewer
+    if rec.reviewer in _HOSTED_MUSE_HOSTS:
+        identity += ":" + rec.model
     rec.review_id = getattr(args, "review_id", None) or hashlib.sha256(
-        (rec.reviewer + rec.head + rec.base + text).encode()).hexdigest()
+        (identity + rec.head + rec.base + text).encode()).hexdigest()
     if not REVIEWER_NAME_RE.fullmatch(rec.review_id):
         raise SystemExit("review_gate: --review-id must be a marker-safe identifier without whitespace")
     if scope == "fix":
@@ -915,7 +918,8 @@ _OBJECT_ID_RE = re.compile(r"[0-9a-f]{40,64}")
 # The two lines render_body writes under the marker, at that position only.
 _RECORD_HEADER_RE = re.compile(
     r"[ \t]*\n### Review record — (?P<heading>[^\n]*)\n[ \t]*\n"
-    r"Diff key `[^`\n]{1,12}` · reviewer `[^`\n]*`[ \t]*(?:\n|\Z)")
+    r"Diff key `[^`\n]{1,12}` · reviewer `[^`\n]*`"
+    r"(?: · model `[A-Za-z0-9_.:@/+-]+`)?[ \t]*(?:\n|\Z)")
 # The only text a posting client may leave after the verdict, each form whole
 # and last in the comment: the provenance signature the App wrapper stamps, or
 # the hosted session's credit line.
@@ -2312,8 +2316,8 @@ _FAMILY_TOKENS = {
     "xai": {"grok", "xai"},
     "deepseek": {"deepseek"},
 }
-# Kept outside _FAMILY_TOKENS so `meta` is author/cycle lineage only, never a
-# general review provider (only `with_muse_pair` grants capability-only Meta credit).
+# Names establish Meta lineage. Credit also requires an attested hosted
+# execution or the separate capability-only local pairing.
 _META_TOKENS = frozenset({"muse", "llama", "meta"})
 
 # Concrete Grok model ID (e.g. `grok-4`, `grok-4.7`, `grok-3-mini`,
@@ -2508,6 +2512,8 @@ def _supplied_model_valid(reviewer: str, model: str) -> bool:
     raw_mod = (model or "").strip()
     if not _valid_reviewer_label(raw_rev) or not raw_mod:
         return False
+    if raw_rev in _HOSTED_MUSE_HOSTS:
+        return raw_mod in _HOSTED_MUSE
     tokens = set(re.split(r"[^a-z]+", raw_rev.lower()))
     if tokens & {"antigravity", "agy"}:
         if not marker_model(raw_mod) or raw_mod.startswith("-"):
@@ -2561,6 +2567,10 @@ def _marker_model_evidence_valid(
     if raw_mod and not _supplied_model_valid(raw_rev, raw_mod):
         return False
     if executed_models:
+        # A hosted disposition may inherit its source model only when
+        # it carries no separate execution claim.
+        if raw_rev in _HOSTED_MUSE_HOSTS and not raw_mod:
+            return False
         if any(not _valid_reported_model(val) for val in executed_models):
             return False
         if len(executed_models) > 1 and any(
@@ -2597,8 +2607,7 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
     is_local = bool((tokens | model_tokens) & {"ollama", "local", "gemma"})
     if credit and is_local:
         return None
-    # Preserve historical agy markers. New reviews require execution
-    # evidence before publication, even for the default route.
+    # Preserve historical agy markers. New runs need a retained pin for credit.
     agy = bool(tokens & {"antigravity", "agy"})
     if agy and not raw_mod:
         return None
@@ -2625,8 +2634,15 @@ def _model_and_reviewer_family(reviewer: str, model: str, *, credit: bool) -> st
     return reviewer_family(raw_rev)
 
 
-# Meta is author lineage, not a general review provider. Only a checked
-# full local run can supply the capability-only pairing below.
+# Hosted review is attested by a trusted recorder, as for other manual reviews.
+# Never infer hosted execution from a default, a host label or author lineage.
+_HOSTED_MUSE_HOSTS = frozenset({"hosted:cli", "hosted:t3"})
+_HOSTED_MUSE = {
+    "muse-wonder-1.0", "muse-wonder-1.0-contributor",
+    "muse-ember-1.0", "muse-ember-1.1", "muse-spark-1.2", "muse-spark-1.3",
+}
+
+# Only a checked full local run can supply the capability-only pairing below.
 MUSE_MODEL = "muse-glimmer-1.5:30b"
 MUSE_REVIEWER_PREFIX = "muse-local@"
 
@@ -2640,6 +2656,8 @@ def _review_credit(reviewer: str, model: str) -> str | None:
     """Family eligible for independent review credit. Keep review status and
     author lineage (reviewer_family) separate from this decision."""
     family = _model_and_reviewer_family(reviewer, model, credit=True)
+    if (reviewer or "") in _HOSTED_MUSE_HOSTS:
+        return "meta" if family == "meta" and model in _HOSTED_MUSE else None
     return None if family == "meta" else family
 
 
@@ -2682,7 +2700,8 @@ def reviewer_family(reviewer: str) -> str | None:
     is OpenAI. For ``xai``, only a concrete Grok model ID (e.g. ``grok-4.7``,
     ``x-ai/grok-4.7``, ``cursor:grok-4.7``) qualifies — never bare hosts,
     family labels, or CLI/build tags. Muse/Llama/Meta tokens identify ``meta``
-    author/cycle lineage (never ordinary review credit). An unrecognised name
+    author/cycle lineage. Only a verified hosted record or the separate
+    local pairing earns Meta credit. An unrecognised name
     (a recorded "council") counts as NO family: counting it as its own would
     let two reviews from one family satisfy the two-family rule. Record such a
     review under a name that carries its family (e.g. "gemini-council",
@@ -2878,7 +2897,7 @@ def muse_reviewer_for(families: set[str], authors: set[str], base: str,
     Read the exact target policy without the legacy fallback to a local copy.
     Ordinary records, anchor/fix receipts and waivers get no local credit.
     """
-    if (not capability or not changed or not authors or "meta" in authors
+    if (not capability or not changed or not authors or "meta" in authors or "meta" in families
             or len(independent_families(families, authors)) != 1):
         return None
     try:
@@ -3053,7 +3072,7 @@ def eligible_families(authors: set[str], families: set[str]) -> list[str]:
     author family, and not already passed. Empty when authorship is unknown."""
     if not authors:
         return []
-    return sorted(set(_FAMILY_TOKENS) - set(authors) - set(families))
+    return sorted((set(_FAMILY_TOKENS) | {"meta"}) - set(authors) - set(families))
 
 
 # Same pattern as pr-babysitter.sh, _ship_resume.py, and check_detection_record.py
@@ -3086,6 +3105,12 @@ def waiver_target_paths(changed: list[str] | None, sensitive: list[str],
     if capability:
         return ["(changed paths unreadable)"] if changed is None else list(changed)
     return sensitive
+
+
+_META_ONLY_GUIDANCE = (
+    "A second-family waiver requires one independent pass, an operator decision "
+    "and a line allowance. Changes to the gate itself cannot be waived."
+)
 
 
 def second_family_check(conclusion: str, desc: str, sensitive: list[str],
@@ -3127,10 +3152,19 @@ def second_family_check(conclusion: str, desc: str, sensitive: list[str],
     excluded = sorted(set(families) & set(authors))
     excl_note = f"; excluded author family: {', '.join(excluded)}" if excluded else ""
     eligible = eligible_families(authors, independent)
+    only_meta = eligible == ["meta"]
     if muse_eligible and capability and not sensitive:
         eligible.append(f"meta (local {MUSE_MODEL})")
     if eligible:
+        # Present the two Meta routes as alternatives for one family slot.
+        if "meta" in eligible and eligible[-1].startswith("meta ("):
+            local = eligible.pop().removeprefix("meta (").removesuffix(")")
+            eligible[eligible.index("meta")] = f"meta (hosted or {local})"
+        elif only_meta:
+            eligible = ["meta via an authorized hosted Muse review"]
         tail = f"eligible to review: {', '.join(eligible)}"
+        if only_meta:
+            tail += ". " + _META_ONLY_GUIDANCE
     else:
         tail = ("no family outside the authors is left to review; needs an operator decision: "
                 "a second-family waiver with a line allowance for this diff, which the gate "
@@ -3650,10 +3684,8 @@ def optional_cli_installed(provider: str) -> bool:
 def reviewer_candidates(branch: str) -> list[str]:
     """Usable reviewers, alphabetically for display, never a preference order."""
     disabled = disabled_providers()
-    # agy 1.6.6 has no execution stamp. Keep explicit probes available,
-    # but never spend automatic review attempts or recommend its lanes.
-    return [p for p in PROVIDER_ORDER
-            if p != "antigravity" and p not in disabled and optional_cli_installed(p)]
+    usable = [p for p in PROVIDER_ORDER if p not in disabled and optional_cli_installed(p)]
+    return usable
 
 
 def selected_reviewers(explicit=None) -> list[str]:
@@ -3868,9 +3900,13 @@ def _provider_failure(reviewer: str, text: str, note: str) -> tuple[str, str] | 
             return None
         if not isinstance(data, dict) or data.get("status") not in ("ERROR", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED"):
             return None
-        # The status identifies the failure. Only the error field can give
-        # its reset time, never the model's response or other envelope data.
-        message = data["error"] if isinstance(data.get("error"), str) else ""
+        # The status identifies the failure. Only the error/short_error field
+        # can give its reset time, never the model's response or other envelope
+        # data (agy stdout JSON uses "error"; stderr AGY_ERROR uses "short_error").
+        err = data.get("error")
+        short_err = data.get("short_error")
+        message = (err if isinstance(err, str) and err.strip()
+                   else short_err if isinstance(short_err, str) else "")
         if data["status"] == "RESOURCE_EXHAUSTED":
             return "quota", message
         if data["status"] == "UNAUTHENTICATED":
@@ -3896,7 +3932,7 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
     if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour|opus|sonnet|haiku|fable) )?limit|"
                 r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:(?:individual|third-party) )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
-                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
+                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?: \(code \d+\))?(?=$|[.:!]| [·•∙]|,? resets? )",
                 message, re.I):
         return "quota", message
     return None
@@ -4022,8 +4058,8 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
     return data
 
 
-def _review_response(reviewer: str, raw: str) -> tuple[str, str]:
-    """Extract prose and served ID from the same CLI result, never from a prompt or pin."""
+def _review_response(reviewer: str, raw: str, agy_pin: str = "") -> tuple[str, str]:
+    """Extract the answer and its served Claude ID or accepted agy pin."""
     try:
         result = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
@@ -4051,15 +4087,11 @@ def _review_response(reviewer: str, raw: str) -> tuple[str, str]:
         text = result.get("response")
         if not isinstance(text, str):
             return "", ""
-        # Current agy releases report only a requested model at startup.
-        # A successful answer alone cannot identify the serving model.
-        # The family lock and author exclusions were chosen before launch.
-        if (result.get("status") != "SUCCESS" or not stamps
-                or _provider_credit(reviewer) != "google"):
-            return text, ""
-        model = stamps[0]
-        if not isinstance(model, str) or not re.fullmatch(r"gemini-[0-9]+(?:[.-][a-z0-9]+)+", model):
-            return text, ""
+        # agy reports no served model. Credit the pin kept by the final launch.
+        if (result.get("status") == "SUCCESS" and agy_pin.lower() != "default"
+                and _review_credit(reviewer, agy_pin)):
+            return text, agy_pin
+        return text, ""
     else:
         return "", ""
     if (set(re.split(r"[.-]", model)) & (_NON_MODEL_PREFIX_TOKENS | {"latest"})
@@ -4154,12 +4186,12 @@ def _agy_invalid_model(stdout: str, stderr: str) -> str | None:
 
 
 def _effective_agy_model(out_dir: Path) -> str:
-    """Routing choice for cooldowns only. Never execution evidence."""
+    """Return the final launch selection, or empty if no launch was recorded."""
     try:
         recorded = (out_dir / "agy-model.txt").read_text().strip()
     except OSError:
         recorded = ""
-    return recorded or agy_model_name()
+    return recorded
 
 
 def _agy_default_cooldown() -> str | None:
@@ -4631,6 +4663,8 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
             return text, failure
         return active_log, failure
     if isolated:
+        if rc == 0 and fallback_marker is None:
+            agy_model_file.write_text(agy_chosen + "\n")
         if _agy_invalid_model(text, active_log) is not None:
             agy_invalid_file.write_text("1\n")
         # Retain the envelope except when there is no answer to identify.
@@ -4683,7 +4717,9 @@ def _public_review_text(text: str) -> str:
 def render_body(rec: Record, heading: str, text: str) -> str:
     """The exact comment body a record is posted as (and `--emit` prints)."""
     body = f"{render_marker(rec)}\n### Review record — {heading}\n\n"
-    body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n"
+    model = marker_model(rec.model)
+    model_part = f" · model `{model}`" if model else ""
+    body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`{model_part}\n\n"
     public = _public_review_text(text)
     if public != text:
         body += ("*Local paths shortened, including in quotes. `…/` stands for the temporary root "
@@ -5895,6 +5931,7 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
                   f"families are unknown ({_UNKNOWN_AUTHORS_GUIDANCE}; have: {have}).")
         return NEEDS_SECOND_FAMILY
     muse = muse_reviewer_for(families, authors, base, changed, capability)
+    eligible = eligible_families(authors, independent)
     if candidates or lanes or muse:
         runs = "; ".join([f"./scripts/dev/review.sh --fresh --reviewer {c}" for c in candidates]
                          + [f"./scripts/dev/review.sh --fresh --reviewer antigravity --agy-model {m}"
@@ -5903,18 +5940,29 @@ def second_family_pass(args, repo: str, pr: int, key: str, head: str, result: in
             command = f"unitares-github -- review local --pr {pr} --model {MUSE_MODEL} --record"
             runs = f"{runs}; {command}" if runs else command
         next_step = f"run one of: {runs}"
-    elif not eligible_families(authors, independent):
+    elif eligible == ["meta"]:
+        next_step = "only manual hosted Muse review remains"
+    elif not eligible:
         next_step = (f"no family outside the authors ({', '.join(sorted(authors))}) is left to "
                      "review this diff; that needs an operator decision")
     else:
-        next_step = ("no other provider is eligible now (disabled, cooling down or exhausted "
+        next_step = ("no other automated provider is eligible now (disabled, cooling down or exhausted "
                      "on this diff)")
+    if "meta" in eligible:
+        next_step += (". With existing authorized access, use ./scripts/dev/review.sh record FILE "
+                      "--independent for a hosted Muse review with --reviewer-name hosted:cli "
+                      "or hosted:t3 and --served-model from the completed turn")
+    if eligible == ["meta"]:
+        next_step += ". " + _META_ONLY_GUIDANCE.rstrip(".")
+    if other := [family for family in eligible if family != "meta"]:
+        next_step += (". For an independent review from " + ", ".join(other)
+                      + ", use ./scripts/dev/review.sh record FILE --independent "
+                      "--reviewer-name <verified-model-id> with an ID that identifies the family. "
+                      "Only hosted Muse uses --served-model")
     subject_phrase = (f"{sensitive[0]} is security-sensitive"
                       if sensitive else "this PR is classified as capability")
     print(f"[review] NEEDS SECOND FAMILY: {subject_phrase} and needs review "
-          f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}. "
-          "Or record an independent review under a name that carries its model family "
-          "(e.g. gemini-…, gpt-…, glm-…, grok-4.7, deepseek-…) with ./scripts/dev/review.sh record --independent.")
+          f"coverage from two model families (have: {have}{note}). {next_step[0].upper()}{next_step[1:]}.")
     return NEEDS_SECOND_FAMILY
 
 
@@ -6250,14 +6298,16 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     # Failed attempts never establish completed coverage. Preserve concrete
     # findings and explicit scope requests even in partial provider JSON.
     answer = _review_answer(text, note, out_dir)
-    served_model = ""
+    agy_pin = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
+    review_model = ""
     unverified_clean = False
     if reviewer in {"claude", "antigravity"}:
-        prose, reported = _review_response(reviewer, answer)
+        prose, reported = _review_response(reviewer, answer, agy_pin)
         if note == "exit 0":
-            served_model = reported
-            if not served_model:
-                note = "unverified served model"
+            review_model = reported
+            if not review_model:
+                note = ("no accepted Antigravity model pin" if reviewer == "antigravity"
+                        else "unverified served model")
                 # A final CLEAN can list dismissed concerns. Only apply this
                 # to a completed answer, never an interrupted result.
                 if parse_verdict(prose) == ("CLEAN", 0):
@@ -6284,7 +6334,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     if parsed is not None and not has_reasoning(text):
         # Not a review: fall back to the next reviewer instead of recording it.
         parsed, note = None, "verdict without reasoning"
-    eff_agy_raw = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
+    eff_agy_raw = (agy_pin or agy_model_name()) if reviewer == "antigravity" else ""
     with _private_output(out_dir / "review.txt") as result:
         result.write(text if parsed else f"{note}\n\n{text}")
     if parsed is None:
@@ -6298,7 +6348,8 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                 outage = remember_unavailable(reviewer, text, note)
         partial = 0 if unverified_clean and not scope_declined else partial_finding_count(answer)
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
-                     model=served_model, provider_outage=bool(outage and not partial),
+                     model="" if reviewer == "antigravity" else review_model,
+                     provider_outage=bool(outage and not partial),
                      requested_model=eff_agy_raw if not partial else "")
         # Never send a CLI error, account detail or arbitrary exception to GitHub.
         if partial:
@@ -6308,7 +6359,8 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                     "Findings remain open. Full review required.").strip()
         else:
             detail = ("provider unavailable" if outage else
-                      note if note in {"unverified served model", "verdict without reasoning",
+                      note if note in {"unverified served model", "no accepted Antigravity model pin",
+                                       "verdict without reasoning",
                                        "full review required: follow-up scope not confirmed"}
                       else "incomplete review")
             heading = f"FAILED ({detail})"
@@ -6320,7 +6372,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                 clear_provider_cooldown(reviewer, started)
         else:
             clear_provider_cooldown(reviewer, started)
-        rec = Record(key, verdict, n, False, reviewer, model=served_model)
+        rec = Record(key, verdict, n, False, reviewer, model=review_model)
         heading = "CLEAN" if verdict == "CLEAN" else f"FINDINGS({n})"
     stamp_record(rec, args.base, "fix" if followup else "full", text,
                  argparse.Namespace(review_id=review_run_id,
@@ -6396,17 +6448,22 @@ def cmd_record(args) -> int:
     if not REVIEWER_NAME_RE.fullmatch(args.reviewer_name):
         raise SystemExit("review_gate: --reviewer-name must match [A-Za-z0-9_.:@/+-]+ "
                          "(it is a field in the record marker; whitespace or '>' would break it)")
+    served = getattr(args, "served_model", "")
+    if served or args.reviewer_name in _HOSTED_MUSE_HOSTS:
+        if args.reviewer_name not in _HOSTED_MUSE_HOSTS or _review_credit(args.reviewer_name, served) != "meta":
+            raise SystemExit("review_gate: expected hosted:cli or hosted:t3 and an exact --served-model "
+                             "from the completed turn. Supported IDs: " + ", ".join(sorted(_HOSTED_MUSE)))
     heading = (f"{verdict if verdict == 'CLEAN' else f'FINDINGS({n})'} "
                f"(recorded, reviewed by {args.reviewer_name})")
     if args.emit:
-        rec = Record(_resolve_offline(args), verdict, n, False, args.reviewer_name)
+        rec = Record(_resolve_offline(args), verdict, n, False, args.reviewer_name, model=served)
         stamp_record(rec, (getattr(args, "base", None) or DEFAULT_BASE), getattr(args, "scope", "full"), text, args)
         sys.stdout.write(render_body(rec, heading, text))
         print(f"[review] emitted, not posted: post the body above verbatim as a PR comment "
               f"({rec.status()[1]})", file=sys.stderr)
         return 0
     pr, repo, key, branch = resolved
-    rec = Record(key, verdict, n, False, args.reviewer_name)
+    rec = Record(key, verdict, n, False, args.reviewer_name, model=served)
     stamp_record(rec, args.base, getattr(args, "scope", "full"), text, args)
     if rec.scope == "fix" and not targeted_coverage_valid(repo, pr, rec, pr_comments(repo, pr)):
         print("[review] UNREVIEWED: no valid full source review; targeted receipt not posted")
@@ -6516,7 +6573,7 @@ def _dispose_emit(args) -> int:
     """Render a disposition offline. Copy the count, reviewer and URL from the open record.
 
     CI matches the diff key and finding count. Native reviews use the cited
-    review URL. To close a Muse finding on any PR, the marker must name the
+    review URL. To close a local Glimmer finding on any PR, the marker must name the
     exact muse-local@<digest> reviewer and the generated heading must cite
     the original comment URL. This applies even without Meta credit.
     """
@@ -7283,6 +7340,8 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--fixes-only", action="store_true", help="independent reviewer checked every change, interactions and prior findings; bounded corrections or clarifications only")
     rc.add_argument("--review-id", help="stable identity for the original complete review, reused by duplicate receipts")
     rc.add_argument("--reviewer-name", required=True)
+    rc.add_argument("--served-model", default="",
+                    help="attest the exact hosted Muse model reported for this independent review")
     rc.add_argument("--independent", action="store_true",
                     help="attest this is a separate review of the current diff, not the author's self-check")
     # SUPPRESS keeps the top-level --base when this one is not given.

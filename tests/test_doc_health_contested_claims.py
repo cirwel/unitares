@@ -352,6 +352,9 @@ def test_allows_the_canonical_sentence_and_the_paper_title(
 
 
 @pytest.mark.parametrize("claim", [
+    "Plugin that stops two agents editing the same file",
+    "Their UNITARES plugin asks before each edit.",
+    "Semantic search needs embeddings, which only `uvx unitares` sets up by itself.",
     "Claude Code loads edit hooks with the plugin.",
     "The optional plugin can block simultaneous edits with short leases.",
     "[Connect the governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle),\n"

@@ -70,6 +70,7 @@ def action(request, server):
     server.agent_metadata = {TARGET: meta}
     with patch_lifecycle_server(server, require_registered=(TARGET, None)), \
          patch_agent_storage() as storage:
+        storage.transition_response_state = AsyncMock(return_value=status)
         storage.update_agent = AsyncMock(return_value=True)
         storage.persist_runtime_state = AsyncMock(return_value=True)
         storage.archive_agent = AsyncMock(return_value=True)
@@ -142,7 +143,7 @@ async def test_a_paused_agent_cannot_resume_itself(server):
     server.agent_metadata = {TARGET: meta}
     with patch_lifecycle_server(server, require_registered=(TARGET, None)), \
          patch_agent_storage() as storage:
-        storage.update_agent = AsyncMock(return_value=True)
+        storage.transition_response_state = AsyncMock(return_value="paused")
         storage.persist_runtime_state = AsyncMock(return_value=True)
         with bound_caller(TARGET), no_operator():
             refused = _body(await _resume(server))
@@ -151,7 +152,7 @@ async def test_a_paused_agent_cannot_resume_itself(server):
         assert "recovery" in refused, refused
         assert meta.status == "paused"
         meta.add_lifecycle_event.assert_not_called()
-        storage.update_agent.assert_not_called()
+        storage.transition_response_state.assert_not_called()
 
         with bound_caller(TARGET), operator_caller():
             allowed = _body(await _resume(server))
@@ -194,7 +195,7 @@ async def test_operator_resume_agent_ignores_label_and_tag(server):
          patch("src.mcp_handlers.lifecycle.self_recovery.mcp_server", server), \
          patch("src.mcp_handlers.lifecycle.self_recovery.store_discovery_internal",
                new_callable=AsyncMock, create=True), \
-         patch("src.agent_storage.update_agent", new_callable=AsyncMock), \
+         patch("src.agent_storage.transition_response_state", return_value="paused"), \
          patch("src.agent_storage.persist_runtime_state", new_callable=AsyncMock):
         with bound_caller(OTHER), no_operator():
             refused = _body(await handle_operator_resume_agent(dict(arguments)))

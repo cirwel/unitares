@@ -287,13 +287,15 @@ async def _handle_request_dialectic_review(
 
     # Skip if agent is waiting for input (not stuck)
     if meta.status == "waiting_input":
+        from ..support.pause_ttl import WAITING_INPUT_GUIDANCE
+
         return success_response({
             "success": True,
             "skipped": True,
             "reason": "Agent is waiting_input; not stuck",
             "agent_id": agent_uuid,
             "status": meta.status,
-            "recommendation": "No dialectic needed. Use process_agent_update() when new work starts."
+            "recommendation": WAITING_INPUT_GUIDANCE,
         })
 
     # Skip auto-triggered sessions for non-reasoning agents (NON_REASONING_TAGS).

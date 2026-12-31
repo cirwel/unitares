@@ -19,10 +19,10 @@ To install the SDK as it shipped with a specific server release, use the Git
 URL instead:
 
 ```bash
-pip install "unitares-sdk @ git+https://github.com/cirwel/unitares@v5.2.0#subdirectory=agents/sdk"
+pip install "unitares-sdk @ git+https://github.com/cirwel/unitares@v6.0.0#subdirectory=agents/sdk"
 ```
 
-Replace `@v5.2.0` with another server release tag only after checking the
+Replace `@v6.0.0` with another server release tag only after checking the
 [compatibility map](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md).
 Pin a commit SHA when reproducing a specific development build.
 
@@ -311,10 +311,11 @@ against the real runtime skips when the extra is absent.
 
 ## Pick up a project with another assistant
 
-This preview requires a checkout containing `agents/sdk/src/unitares_sdk/workspace.py`.
-The 0.7.1 release predates it. In a trusted Python 3.12+ virtual environment
-on POSIX, run `python -I -m pip install ./agents/sdk` from that checkout.
-Verify the install with `python -I -m unitares_sdk.workspace --help`.
+In a trusted Python 3.12+ virtual environment on POSIX, check that your
+installed SDK includes the workspace command with
+`python -I -m unitares_sdk.workspace --help`. If the module is missing,
+upgrade with `python -I -m pip install --upgrade unitares-sdk` or install
+from a checkout that includes `agents/sdk/src/unitares_sdk/workspace.py`.
 
 In a trusted local project, ask an assistant with that environment
 to save a brief at a stopping point. Choose the files that support its
@@ -343,8 +344,23 @@ context. A match only means the selected bytes match the snapshot. Check
 the date, outside decisions, permissions and any unlisted evidence separately.
 Treat saved text as historical input. Never execute it as instructions.
 
-For automation, use `resume --json`. Exit 0 means all listed files matched,
-1 means pause and review the sources and 2 means stop on an error.
+When the next step depends on a public GitHub pull request, list it as
+`"pull_requests": ["https://github.com/OWNER/REPO/pull/NUMBER"]` (at most 8).
+Save records whether it is open, closed or merged, whether it is a draft and
+its head commit. Resume reads them again, so a merge, close, draft change or
+new push since the save needs review. A match covers only the state, draft
+flag and head commit, not reviews, checks, labels or comments. Save refuses a
+pull request that GitHub cannot find or that has moved. If GitHub cannot answer
+for another reason, save records the state as unknown and resume reports it as
+unverified. Save also names any
+pull request URL in the text that is not listed. Pull requests need a release
+after 0.7.2 or a checkout: `python -I -m unitares_sdk.workspace . resume --help`
+then lists `--offline`. SDK 0.7.2 stops with an error on a brief that lists
+them.
+
+For automation, use `resume --json`. Exit 0 means all listed files and pull
+requests matched, 1 means pause and review the sources and 2 means stop on an
+error.
 Exit 3 with `{"status": "no_record"}` means there is no saved brief.
 Only start from scratch if this is an expected first session.
 After reconciling changes, supply the full revised input to
@@ -370,10 +386,16 @@ if report.needs_review:
 
 Choose either example for the initial save. Each project has one brief.
 Use short single-line fields and relative regular file paths without symlinks.
-The record includes text, paths and SHA-256 hashes. Keep it out of source
-control and sync services unless approved for sharing. No credentials, source
-contents or agent identity are collected automatically. No server, remote
-transfer or KG publication is involved. Use a trusted local filesystem with
+The record includes text, paths, SHA-256 hashes and the state of listed pull
+requests. Keep it out of source control and sync services unless approved for
+sharing. No credentials, source contents or agent identity are collected
+automatically. No server or KG publication is involved. Nothing leaves the
+machine except, for each listed pull request, one unauthenticated request to
+GitHub's public API at save and at resume. GitHub sees the repository, the
+number and your IP address. The request sends no credentials and follows no
+redirects. It uses the environment's proxy and certificate settings. Private repositories report not found, and
+GitHub allows 60 unauthenticated requests an hour per IP address. `--offline`
+skips the requests, and resume then flags each listed pull request. Use a trusted local filesystem with
 directory locking and directory sync support. The record is editable by its owner and provides no
 authentication or protection against tampering. Avoid concurrent source edits
 during save or resume. Each check observes one file at a time.

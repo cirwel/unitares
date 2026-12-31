@@ -9,8 +9,7 @@ a successor or operator can retrieve the record and inspect its sources.
 
 “Federation” here means independent runtimes sharing one operator-controlled
 server and authority domain. Each runtime keeps its own models, tools, and
-execution loop, and communicates with peers through its own transport or A2A.
-Nothing in UNITARES replicates state across independent servers.
+execution loop. Nothing in UNITARES replicates state across independent servers.
 
 The operator is whoever administers a deployment, one person or a team holding
 its operator credentials, so "single-operator" means one administrative root,
@@ -20,7 +19,7 @@ organizations that do not share that root is the cross-operator track in
 
 ## How it fits together
 
-UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one operator-controlled server over MCP or HTTP, where they share a durable record while keeping their own models, tools, and loops. They interoperate with each other over their own transports or A2A; UNITARES is the record behind them, not the transport between them.
+UNITARES is self-hosted. Its single-operator federation kernel connects independent runtimes to one operator-controlled server over MCP or HTTP, where they share a durable record while keeping their own models, tools, and loops. Agents coordinate through that record: they claim files, ask other models for critique, open reviews that other agents answer, and find the corrections that replaced what they relied on. For live peer messaging they use their own transport or A2A alongside it.
 
 The record holds claims and evidence, review, outcomes, and reconstruction for later sessions, each bound to the process that recorded it.
 
@@ -28,23 +27,23 @@ When an agent checks in at a milestone, an instrument called EISV summarizes its
 
 ## Core workflows
 
-UNITARES exposes these day-to-day workflows, which operate directly without
-requiring a check-in loop:
+These work directly, with no check-in loop:
 
-1. **Coordinate concurrent edits.** The lease plane tracks claimed surfaces,
-   and companion host hooks (including advisory per-file edit leases for Claude
-   Code and Codex in `unitares-governance-plugin`) let cooperating sessions
-   claim a file before editing it.
-2. **Keep findings and supersessions across runtimes.** Agents search shared
-   memory before acting and record corrections with `supersedes` links so later
-   sessions see which claim is current alongside the replaced entry.
-3. **Preserve independent review and grounded outcomes.** Structured review
-   keeps objections and unresolved conditions attached across restarts, and
-   `record_result` stores observed test, build, or task outcomes alongside them.
+1. **Coordinate concurrent edits.** `file_claim` announces planned edits and
+   shows who else is on a file. The lease plane holds per-file edit leases, and
+   optional host hooks (Claude Code and Codex, in `unitares-governance-plugin`)
+   check them before an edit.
+2. **Keep findings and corrections across runtimes.** Agents search shared
+   memory before acting and record corrections with `supersedes` links, so later
+   sessions see which claim is current and what it replaced.
+3. **Review and record outcomes.** `request_review` opens a structured review
+   that another agent or a configured model answers. Objections and unresolved
+   conditions stay attached across restarts, and `record_result` stores observed
+   test, build, or task outcomes beside them.
 4. **Ask another model.** `consult` puts a plan, diff, or assumption in front of
-   a different model, or two or three at once, and returns each answer
-   separately. It is advice, logged apart from governed review, and needs a
-   model to be [configured](guides/CONSULT.md#turn-it-on).
+   one to three other models and returns each answer separately. It is advice,
+   logged apart from governed review, and needs a
+   [configured](guides/CONSULT.md#turn-it-on) model or host.
 
 The shared record answers five questions:
 
@@ -56,31 +55,27 @@ The shared record answers five questions:
 | **What happened?** | Typed outcome events preserve reported results and evidence grades, with prediction binding when supplied. |
 | **What can a successor recover?** | Knowledge search, review reads, history export, and authorized outcome-evidence reads let a client reconstruct the work from available records. |
 
-Git, scratchpads, and Markdown handoff notes carry code and in-flight task state;
-the UNITARES record sits alongside them so a finding can reference code, logs,
-test results, or a handoff document while retaining attribution, review history,
-and later corrections. See [capabilities and deployment](CAPABILITIES_AND_DEPLOYMENT.md)
-for tool names, service prerequisites, and retention and authorization boundaries.
+Git, scratchpads, and handoff notes carry code and in-flight task state. A
+finding can reference code, logs, test results, or a handoff document and keeps
+its attribution, review history, and later corrections.
+[Capabilities and deployment](CAPABILITIES_AND_DEPLOYMENT.md) lists tool names,
+service prerequisites, and retention and authorization boundaries.
 
 ## Interfaces and integration
 
-MCP is the primary agent interface. REST, the public SDK, host adapters, and
-the dashboard expose the same Core. Claude Code, Codex, Hermes, custom runtimes,
-and residents retain their own reasoning loops and interaction surfaces.
-
-The [interface contract](INTERFACE_CONTRACT.md) defines callable capabilities
-across MCP, REST discovery, and local stdio. A connected MCP client reaches every
-capability; a host integration (hooks or an adapter) adds automatic onboarding
-and check-ins. An integration may honor an explicitly configured policy
-actuator; an EISV recommendation alone carries no authority by default.
+MCP is the primary agent interface; REST, the public SDK, host adapters, and
+the dashboard expose the same Core. The [interface contract](INTERFACE_CONTRACT.md)
+defines every callable capability across MCP, REST discovery, and local stdio. A
+connected MCP client reaches every capability; a host integration (hooks or an
+adapter) adds automatic onboarding and check-ins. An EISV recommendation carries
+no authority unless an operator configures a policy actuator.
 
 ## Core and Resident are different products
 
 This repository ships **UNITARES Core** and specialized reference residents.
-Core owns identity, shared knowledge, review, outcomes, audit and coordination.
-It also ships EISV on the check-in path, where the instrument maintains state
-history and supplies assessment and guidance. Agents own their reasoning and
-execution; an operator owns every authority boundary.
+Core owns identity, shared knowledge, review, outcomes, audit and coordination,
+and runs EISV on the check-in path. Agents own their reasoning and execution; an
+operator owns every authority boundary.
 
 **UNITARES Resident** is a separate first-party agent runtime for persistent
 conversations, provider and tool adapters, scheduling, task queues, and operator
@@ -108,32 +103,26 @@ a new process:
    starts fresh, declares lineage only for a real handoff from an exited
    predecessor, and retrieves the findings, review, and available outcomes.
 
-Search, findings, structured review, outcome recording, and coordination leases
-operate directly; agents are guided to call `sync_state` only at meaningful
-milestones when holding a judgment the substrate cannot infer, while by default
-EISV evaluates every successful fresh check-in (including hook or adapter
-check-ins). An operator can already turn check-in scoring off at runtime with
-`UNITARES_CHECKIN_ASSESSOR=none` (used by the opt-in core Compose profile or
-`check_in_scores = false` in a local install, recording the checkpoint with no
-assessment), distinct from the pending optional-module extraction. When enabled, check-ins return an EISV behavioral state estimate and preserve the policy
-engine's raw recommendation under `policy_evaluation`. The default
-`UNITARES_POLICY_ACTUATION=observe` posture projects a recommended pause into
-non-coercive guidance: it creates no lifecycle hold and blocks no write.
-Operators that still need the historical circuit breaker can opt into
-`UNITARES_POLICY_ACTUATION=enforce`. Existing durable pauses remain real state
-until their normal recovery, review, operator, or expiry path lifts them. EISV
-continues to run in `observe`; that setting controls intervention authority.
-The [computation reference](EISV_COMPUTATION.md#role-runtime-and-evidence)
-documents its operational role, runtime status, and evidence.
+EISV runs only on check-ins, including hook and adapter check-ins; everything
+else above works without it. An operator turns scoring off with
+`UNITARES_CHECKIN_ASSESSOR=none` (`check_in_scores = false` in a local install,
+or the opt-in core Compose profile), which records the checkpoint with no
+assessment. When scoring is on, a check-in returns an EISV state estimate and
+the policy engine's raw recommendation under `policy_evaluation`. Under the
+default `UNITARES_POLICY_ACTUATION=observe`, a recommended pause becomes
+guidance: no hold, no blocked write. `enforce` restores the historical circuit
+breaker. A durable pause that already exists stays until its recovery, review,
+operator, or expiry path lifts it. The
+[computation reference](EISV_COMPUTATION.md#role-runtime-and-evidence) documents
+the instrument's role, runtime status, and evidence.
 
 ## Who it is for, and what "done" looks like
 
-Agents are direct users. One operator running several long-lived agents
-controls the deployment and chooses their runtimes and infrastructure. The
-goal is a retrievable record of claims, evidence, reviews, outcomes, and state
-interpretations across sessions while Git, handoff notes, and scratchpads carry
-code and task state. UNITARES connects those records alongside the outputs of
-evals, guardrails, and sandboxes.
+Agents are direct users. An operator running several long-lived agents
+controls the deployment and chooses their runtimes. Done means any session can
+retrieve the claims, evidence, reviews, outcomes, and state readings of earlier
+ones, beside the code in Git and the outputs of evals, guardrails, and
+sandboxes.
 
 ## Provenance
 

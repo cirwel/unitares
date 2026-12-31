@@ -1,1 +1,0 @@
-- **One-command install (`uvx unitares`):** long data paths (> 80 bytes, such as macOS `/private/var/folders/...` sandboxes or deep `XDG_DATA_HOME` directories) now use an atomic owner-only (`0700`) short runtime directory for the embedded PostgreSQL Unix socket instead of failing at startup, cleaned up automatically on `unitares stop`.

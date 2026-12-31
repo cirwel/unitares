@@ -67,6 +67,7 @@ def full_record(*args, **kwargs):
 def no_cloud_reads(monkeypatch, tmp_path):
     """Unit commands must not contact GitHub; native fixtures opt in explicitly."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(rg, "_agy_auth_lock_path", lambda: str(tmp_path / "agy-auth.lock"))
     monkeypatch.delenv("UNITARES_REVIEWER", raising=False)
     monkeypatch.setattr(rg, "_CARRY_BASES", {})
     monkeypatch.setattr(rg, "read_native", lambda *args: rg.NativeReview([]))
@@ -117,7 +118,7 @@ def _mock_git_head_without_commit_attribution(*args, **kwargs):
 
 def _envelope(reviewer, answer):
     if reviewer == "antigravity":
-        return json.dumps({"status": "SUCCESS", "response": answer, "executedModel": "gemini-4-neon-high"})
+        return json.dumps({"status": "SUCCESS", "response": answer})
     if reviewer == "claude":
         model = "claude-fable-5-2"
         return json.dumps({"type": "result", "subtype": "success", "is_error": False,
@@ -1054,12 +1055,12 @@ def test_a_valid_attestation_with_a_unicode_verifier_is_reviewed_not_carried(car
 
 def test_the_held_check_names_the_waiver_route_when_no_family_is_left():
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
-                                     {"anthropic"}, {"deepseek", "google", "openai", "xai", "zhipu"})
+                                     {"anthropic"}, {"deepseek", "google", "meta", "openai", "xai", "zhipu"})
     assert "no family outside the authors is left" in desc
     assert "waiver with a line allowance" in desc and "none of the gate's own files" in desc
     _, desc = rg.second_family_check("success", "clean", ["src/oauth_provider.py"],
                                      {"anthropic"}, {"openai"})
-    assert "eligible to review: deepseek, google, xai, zhipu" in desc and "waiver" not in desc
+    assert "eligible to review: deepseek, google, meta, xai, zhipu" in desc and "waiver" not in desc
 
 
 def test_the_carry_walks_through_several_base_merges(carry_repo):
@@ -3858,21 +3859,20 @@ def test_a_malformed_provider_file_warns(monkeypatch, tmp_path, capsys):
 
 def test_candidates_are_alphabetical_not_author_or_provider_preferences(monkeypatch):
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
-    assert rg.reviewer_candidates("claude/x") == ["claude", "codex"]
-    assert not rg.agy_family_lanes("claude/x", set(), {"anthropic"}, [], "k")
+    assert rg.reviewer_candidates("claude/x") == ["antigravity", "claude", "codex"]
+    assert rg.AGY_FAMILY_MODELS["anthropic"] in rg.agy_family_lanes("codex/x", {"google"}, {"openai"}, [], "k")
     monkeypatch.setattr(rg, "disabled_providers", lambda: {"codex": "out"})
-    assert rg.reviewer_candidates("antigravity/x") == ["claude"]
+    assert rg.reviewer_candidates("antigravity/x") == ["antigravity", "claude"]
 
 
 @pytest.mark.parametrize("installed", [True, False])
-def test_automatic_candidates_require_available_cli_and_served_id_support(monkeypatch, installed):
-    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p == "claude" or installed)
-    expected = ["claude", "codex"] if installed else ["claude"]
+def test_automatic_candidates_require_available_cli(monkeypatch, installed):
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda p: p != "antigravity" or installed)
+    expected = ["antigravity", "claude", "codex"] if installed else ["claude", "codex"]
     assert rg.reviewer_candidates("claude/x") == expected
 
 
-def test_fallback_after_codex_is_now_antigravity_not_claude(monkeypatch):
-    # The case the candidate list changes: codex enabled, agy installed.
+def test_installed_candidates_do_not_imply_a_fallback_order(monkeypatch):
     monkeypatch.setattr(rg, "optional_cli_installed", lambda p: True)
     monkeypatch.setattr(rg, "provider_cooldown", lambda p: None)
     ran = []
@@ -4065,6 +4065,7 @@ _AGY_COMPLETE = (
 
 def _fake_agy(monkeypatch, answers):
     calls = []
+    real_popen = rg.subprocess.Popen
 
     class Proc:
         pid = 1
@@ -4072,6 +4073,8 @@ def _fake_agy(monkeypatch, answers):
             return 0
 
     def popen(cmd, stdout=None, stderr=None, cwd=None, **kw):
+        if cmd[0] == "git":
+            return real_popen(cmd, stdout=stdout, stderr=stderr, cwd=cwd, **kw)
         calls.append({"cmd": cmd, "cwd": cwd, "env": kw.get("env"),
                       "cwd_exists": Path(cwd).exists() if cwd else None})
         answer = answers.pop(0)
@@ -4825,10 +4828,11 @@ def _muse_review(key, **kw):
 
 
 def test_muse_is_meta_for_authorship_only(repo):
+    # These local and bare labels establish only lineage.
     for label in ("ollama/muse-glimmer-1.5:30b", "meta-models/Muse-Glimmer-1.5-30B", "llama-4"):
         assert rg.signature_author_families(_signed(label)) == {"meta"}
         assert rg._review_credit(label, "") is None
-    assert "meta" not in rg.eligible_families({"openai"}, set())
+    assert "meta" in rg.eligible_families({"openai"}, set())
     assert rg.record_family(_muse_review("k" * 64)) is None
     assert "scripts/dev/review_local.py" in rg.WAIVER_NEVER
     assert rg.sensitive_paths(["scripts/dev/review_local.py"])
@@ -4862,8 +4866,10 @@ def test_muse_requires_matching_full_evidence_and_independent_host(monkeypatch):
     assert rg.muse_reviewer_for({"google"}, {"openai"}, "origin/master", ["new.py"], True)
     hint = rg.second_family_check("success", "ok", [], {"google"}, {"openai"},
                                   capability=True, muse_eligible=True)[1]
-    assert rg.MUSE_MODEL in hint
+    assert rg.MUSE_MODEL in hint and hint.count("meta") == 1
+    assert not rg.muse_reviewer_for({"meta"}, {"openai"}, "origin/master", ["new.py"], True)
     assert pair(clean) == {"google", "meta"}
+    assert pair(clean, families={"meta"}) == {"meta"}
     assert pair(clean, families=set()) == set()
     assert pair(clean, families={"openai"}) == {"openai"}
     assert pair(clean, authors=set()) == {"google"}
@@ -5246,7 +5252,10 @@ def test_the_notice_says_when_no_provider_is_eligible(monkeypatch, capsys):
     args = SimpleNamespace(base="origin/master", branch="x/y", budget=30)
     assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
     out = capsys.readouterr().out
-    assert "no other provider is eligible now" in out.lower() and "record --independent" in out
+    assert "no other automated provider is eligible now" in out.lower()
+    assert "record FILE --independent --reviewer-name <verified-model-id>" in out
+    assert "Only hosted Muse uses --served-model" in out
+    assert "hosted:cli" in out and "--served-model" in out
 
 
 def test_supplemental_agy_default_leaves_the_hosted_lane_available(monkeypatch, capsys):
@@ -6127,7 +6136,7 @@ def test_required_family_skips_the_authors_family(monkeypatch, tmp_path):
     monkeypatch.setattr(rg, "passing_families", lambda *a: {"openai"})
     monkeypatch.setattr(rg, "waiver_reason_for", lambda *a: None)
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
-    monkeypatch.setattr(rg, "second_family_candidates", lambda *a: ["claude", "antigravity"])
+    monkeypatch.setattr(rg, "optional_cli_installed", lambda provider: True)
     monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
     monkeypatch.setattr(rg, "_run", lambda *a, **k: "")
     calls = []
@@ -6540,6 +6549,8 @@ def test_followup_reviewer_gets_delta_and_original_context(repo, reviewed_follow
     comments, fix = reviewed_followup
     captured, posted = [], []
     def review(provider, prompt, out, budget, materials):
+        if provider == "antigravity":
+            (out / "agy-model.txt").write_text(rg.agy_model_name())
         if materials is not None:
             files = dict(materials)
             delta, context = files['diff.patch'].decode(), files['prior-review.txt'].decode()
@@ -6574,6 +6585,8 @@ def test_followup_separates_merged_base_from_authored_work(repo, reviewed_follow
     fix.head, fix.base = _git(repo, 'rev-parse', 'HEAD'), _git(repo, 'rev-parse', 'master')
     fix.key = rg.diff_key(fix.base, fix.head)
     def review(provider, prompt, out, budget, materials):
+        if provider == "antigravity":
+            (out / "agy-model.txt").write_text(rg.agy_model_name())
         files = dict(materials) if materials is not None else {}
         delta = files['diff.patch'].decode() if files else (out / 'diff.txt').read_text()
         context = files['prior-review.txt'].decode() if files else (out / 'prior-review.txt').read_text()
@@ -7770,26 +7783,31 @@ def test_fallback_checks_cooldown_of_requested_model_before_launch(monkeypatch):
     assert launched == ["gemini-c"] and rg.agy_model_name() == "gemini-a"
 
 
-@pytest.mark.parametrize("stamp", [{}, {"executedModel": "gemini-4-neon-high"}])
-def test_agy_model_cli_flag_overrides_env_but_cannot_prove_identity(repo, monkeypatch, stamp):
+@pytest.mark.parametrize("pin,family,status", [
+    ("gemini-4-neon-high", "google", "SUCCESS"),
+    ("claude-opus-5-5-high", "anthropic", "SUCCESS"),
+    ("claude-opus-5-5-high", "anthropic", "ERROR"),
+])
+def test_agy_credit_follows_completed_pin(repo, monkeypatch, pin, family, status):
     monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-4-argon-high")
     monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
     monkeypatch.setattr(rg, "require_open", lambda pr: None)
-    seen_models, records = [], []
-
-    def fake_run(reviewer, prompt, out_dir, budget, materials=None, *, retry_agy_default=False):
-        seen_models.append((rg.agy_model_name(), rg.provider_family("antigravity")))
-        return json.dumps({**stamp, "status": "SUCCESS", "response": "Checked all lines.\nVERDICT: CLEAN"}), "exit 0"
-
-    monkeypatch.setattr(rg, "run_reviewer", fake_run)
-    monkeypatch.setattr(rg, "post_record", lambda pr, rec, heading, text: records.append(rec))
-    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity",
-                           agy_model="claude-opus-5-5-high")
-    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
-    assert seen_models == [("claude-opus-5-5-high", "anthropic")]
-    assert len(records) == 1 and records[0].verdict == "FAILED" and not records[0].model
-    assert rg.parse_record(rg.render_marker(records[0])).requested_model == "claude-opus-5-5-high"
-    # Scope restores outside the call.
+    calls = _fake_agy(monkeypatch, [json.dumps({
+        "status": status, "response": "Checked all lines.\nVERDICT: CLEAN",
+    })])
+    records = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: records.append(rec))
+    args = SimpleNamespace(base="master", budget=30, reviewer="antigravity", agy_model=pin)
+    expected = 0 if status == "SUCCESS" else rg.UNREVIEWED
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == expected
+    cmd = calls[0]["cmd"]
+    assert cmd[cmd.index("--model") + 1] == pin
+    rec = rg.parse_record(rg.render_marker(records[0]))
+    if status == "SUCCESS":
+        assert rec.verdict == "CLEAN" and rec.model == pin
+        assert rg.record_family(rec) == family
+    else:
+        assert rec.verdict == "FAILED" and not rec.model and rec.requested_model == pin
     assert rg.agy_model_name() == "gemini-4-argon-high"
 
 
@@ -7891,17 +7909,42 @@ def test_a_waiver_is_bound_to_the_authorship_it_was_granted_against():
                            {"google", "openai"})[0] == "success"
 
 
+def test_only_hosted_muse_left_still_explains_operator_route():
+    authors = {"anthropic", "google", "openai", "xai", "zhipu"}
+    status, desc = rg.second_family_check("success", "clean", _PATHS, {"deepseek"}, authors)
+    assert status == "action_required" and "hosted Muse" in desc
+    assert "operator decision" in desc and "waiver" in desc and "cannot be waived" in desc
+    _, empty = rg.second_family_check("success", "clean", _PATHS, set(), authors | {"deepseek"})
+    assert "requires one independent pass" in empty
+    _, paired = rg.second_family_check("success", "clean", [], {"deepseek"}, authors,
+                                       capability=True, muse_eligible=True)
+    assert rg.MUSE_MODEL in paired and "operator decision" in paired and "waiver" in paired
+
+
+def test_manual_meta_notice_distinguishes_exhausted_families(monkeypatch, capsys):
+    authors = {"anthropic", "google", "openai", "xai", "zhipu"}
+    args = SimpleNamespace(base="origin/master", branch="x/y", budget=30)
+    for excluded in [authors, authors | {"meta"}]:
+        _second_family_env(monkeypatch, changed=["src/oauth_provider.py"], families={"deepseek"},
+                           candidates=(), authors=excluded)
+        assert rg.second_family_pass(args, "o/r", 1, "k", "h", 0) == rg.NEEDS_SECOND_FAMILY
+        out = capsys.readouterr().out
+        assert "operator decision" in out and "cooling down" not in out
+        assert ("hosted:cli" in out) == ("meta" not in excluded)
+        assert "gemini-" not in out and "For an independent review from" not in out
+
+
 def test_the_held_message_names_the_facts_and_the_route_but_no_command():
     held = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"anthropic"},
-                                  {"deepseek", "google", "openai", "xai", "zhipu"})
+                                  {"deepseek", "google", "meta", "openai", "xai", "zhipu"})
     assert held[0] == "action_required"
-    assert "authors: deepseek, google, openai, xai, zhipu" in held[1] and "needs an operator decision" in held[1]
+    assert "authors: deepseek, google, meta, openai, xai, zhipu" in held[1] and "needs an operator decision" in held[1]
     # It says which decision (operator ruling 2026-11-20: two successors on
     # #3222 read "operator decision" as "no route exists"), in words only:
     # nothing here can be pasted and run.
     assert "review.sh" not in held[1] and "--" not in held[1] and "waive " not in held[1]
     open_ = rg.second_family_check("success", "clean", ["src/oauth_provider.py"], {"google"}, {"anthropic"})
-    assert "eligible to review: deepseek, openai, xai, zhipu" in open_[1]
+    assert "eligible to review: deepseek, meta, openai, xai, zhipu" in open_[1]
 
 
 def test_waive_records_the_allowance_and_authors_and_refuses_an_allowance_below_the_change(monkeypatch):
@@ -7973,6 +8016,99 @@ def test_local_suggestions_skip_author_families_under_the_cleared_model_override
     assert "--reviewer antigravity" in out and "--reviewer claude" not in out
 
 
+def test_hosted_muse_records_share_one_family(repo, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(rg, "REVIEW_MIN_REASONING_CHARS", _REAL_FLOOR)
+    _pushed(repo, tmp_path)
+    text = tmp_path / "review.txt"
+    text.write_text(_REASONED)
+    comments = []
+    ids = set()
+    for host, model in [("cli", "muse-wonder-1.0-contributor"), ("cli", "muse-wonder-1.0"),
+                        ("t3", "muse-ember-1.1")]:
+        assert rg.main(["record", str(text), "--reviewer-name", "hosted:" + host,
+                        "--served-model", model, "--independent", "--emit"]) == 0
+        body = capsys.readouterr().out
+        rec = rg.parse_record(body)
+        assert rec.model == model and rec.reviewer == "hosted:" + host
+        for extra in ("executedModel=gemini-4", "executed_model=muse-glimmer-1.5:30b", "model=" + model):
+            conflict = rg.parse_record(body.replace(" -->", " " + extra + " -->", 1))
+            assert conflict.unverified_model and rg.record_family(conflict) is None
+        assert rec.review_id and rec.review_id not in ids
+        ids.add(rec.review_id)
+        comments.append({"author_association": "OWNER", "html_url": host, "body": body})
+    families = rg.passing_families(comments, rec.key)
+    assert families == {"meta"}
+    assert rg.second_family_check("success", "clean", _PATHS, families, {"google"})[0] == "action_required"
+    pair = families | {"openai"}
+    assert rg.second_family_check("success", "clean", _PATHS, pair, {"google"})[0] == "success"
+    for model in ["muse-wonder-1.0", "ollama:muse-glimmer-1.5:30b"]:
+        authors = rg.signature_author_families(f"Model: {model}\nUNITARES agent: 00000000-0000-4000-8000-000000000000")
+        assert authors == {"meta"}
+        assert rg.second_family_check("success", "clean", _PATHS, pair, authors)[0] == "action_required"
+
+
+@pytest.mark.parametrize("host,model", [
+    ("Hosted:CLI", "muse-wonder-1.0"), ("hosted:cli", "muse-ember-1.1-contributor"),
+    ("hosted:unknown", "muse-wonder-1.0"), ("hosted:localcli", "muse-wonder-1.0"),
+    ("hosted:codex2gemini", "muse-wonder-1.0"),
+    ("hosted:t3", ""), ("hosted:t3", "muse-glimmer-1.5:30b"),
+    ("hosted:t3", "muse-wonder-1.0-extra"), ("hosted:t3", "gemini-4"),
+    ("hosted:codex", "muse-wonder-1.0"), ("hosted:ollama", "muse-wonder-1.0"),
+    ("hosted:local", "muse-wonder-1.0"), ("hosted:cli", "local/muse-wonder-1.0"),
+    ("muse", ""), ("muse-wonder-1.0", ""), ("t3", "muse-wonder-1.0"),
+    ("antigravity", "muse-glimmer-1.5"), ("codex", "muse-wonder-1.0"),
+])
+def test_no_muse_credit_from_names_or_conflicting_metadata(host, model):
+    assert rg.record_family(full_record("k", "CLEAN", 0, False, host, model=model)) is None
+
+
+def test_other_hosted_names_preserve_existing_manual_credit():
+    assert rg.record_family(full_record("k", "CLEAN", 0, False, "hosted:gemini-council")) == "google"
+
+
+def test_hosted_disposition_cannot_supply_or_replace_model():
+    def coverage(original, answer, extra=""):
+        records = [full_record("k", "FINDINGS", 1, disposed, "hosted:t3", model=model)
+                   for model, disposed in [(original, False), (answer, True)]]
+        reply = _comment(records[1], text="1. fixed in abc")
+        reply["body"] = reply["body"].replace(" -->", extra + " -->", 1)
+        return rg.passing_families([_comment(records[0]), reply], "k")
+
+    for attr in ("executedModel", "executed_model"):
+        assert coverage("muse-ember-1.0", "", f" {attr}=muse-wonder-1.0") == set()
+
+    assert coverage("", "muse-wonder-1.0") == set()
+    assert coverage("muse-ember-1.0", "muse-wonder-1.0") == set()
+    assert coverage("muse-ember-1.0", "") == {"meta"}
+    assert coverage("muse-ember-1.0", "muse-ember-1.0") == {"meta"}
+
+
+def test_hosted_post_requires_independence_and_full_source(monkeypatch, tmp_path):
+    _sensitive_manual(monkeypatch, comments=[_comment(full_record("k", "CLEAN", 0, False, "codex"))])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, rec, *a: posted.append(rec))
+    path = tmp_path / "review.txt"
+    path.write_text(_REASONED)
+    args = ["record", str(path), "--reviewer-name", "hosted:t3", "--served-model", "muse-spark-1.3"]
+    with pytest.raises(SystemExit, match="independent"):
+        rg.main(args)
+    with pytest.raises(SystemExit, match="reviewed-from"):
+        rg.main([*args, "--independent", "--scope", "fix"])
+    assert not posted
+    assert rg.main([*args, "--independent"]) == 0
+    assert len(posted) == 1 and posted[0].model == "muse-spark-1.3"
+    assert rg.record_family(posted[0]) == "meta" and posted[0].full()
+
+
+def test_hosted_record_rejects_missing_or_misplaced_model(tmp_path):
+    path = tmp_path / "review.txt"
+    path.write_text(_REASONED)
+    for flags in [["hosted:t3"], ["hosted:cli", "--served-model", "muse-glimmer-1.5:30b"],
+                  ["codex", "--served-model", "muse-wonder-1.0"]]:
+        with pytest.raises(SystemExit, match="served-model"):
+            rg.main(["record", str(path), "--emit", "--independent", "--reviewer-name", *flags])
+
+
 def test_a_recorded_glm_review_supplies_its_own_family():
     assert rg.reviewer_family("glm-5.3") == rg.reviewer_family("z-ai/glm-5.3") == "zhipu"
     assert rg.reviewer_family("GLM-council") == "zhipu"
@@ -7998,7 +8134,7 @@ def test_independent_and_eligible_families_exclude_authors_and_fail_closed_when_
     assert rg.independent_families({"anthropic", "openai", "google"}, {"anthropic", "openai"}) == {"google"}
     assert rg.independent_families({"openai", "google"}, set()) == set()
     assert rg.eligible_families(set(), set()) == []
-    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["deepseek", "google", "xai", "zhipu"]
+    assert rg.eligible_families({"anthropic"}, {"openai"}) == ["deepseek", "google", "meta", "xai", "zhipu"]
 
 
 def test_second_family_check_excludes_author_families_and_fails_closed_on_unknown_authors():
@@ -8006,7 +8142,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert held[0] == "action_required"
     assert "have: openai" in held[1]
     assert "excluded author family: anthropic" in held[1]
-    assert "eligible to review: deepseek, google, xai, zhipu" in held[1]
+    assert "eligible to review: deepseek, google, meta, xai, zhipu" in held[1]
 
     assert rg.second_family_check(
         "success", "clean", _PATHS, {"anthropic", "openai", "google"}, {"anthropic"}
@@ -8022,7 +8158,7 @@ def test_second_family_check_excludes_author_families_and_fails_closed_on_unknow
     assert handover[0] == "action_required"
     assert "have: google" in handover[1]
     assert "excluded author family: anthropic" in handover[1]
-    assert "eligible to review: deepseek, xai, zhipu" in handover[1]
+    assert "eligible to review: deepseek, meta, xai, zhipu" in handover[1]
 
 
 def test_apply_waiver_reports_only_independent_reviewed_families():
@@ -8067,7 +8203,7 @@ def test_ci_fails_closed_on_unsigned_pr_and_excludes_author_family_reviews(monke
     res_self = run_ci(_SIGNED_BODY, both)
     assert res_self[3] == "action_required"
     assert "excluded author family: anthropic" in res_self[4]
-    assert "eligible to review: deepseek, google, xai, zhipu" in res_self[4]
+    assert "eligible to review: deepseek, google, meta, xai, zhipu" in res_self[4]
 
     gemini = _signed("gemini-4-carbon-high")
     assert run_ci(gemini, both)[3] == "success"
@@ -8259,7 +8395,7 @@ def test_concurrent_agy_lanes_keep_separate_output_dirs():
     assert rg.review_out_dir(key, "codex") == Path(rg.CACHE_DIR) / key / "codex"
 
 
-def test_agy_google_invalid_model_falls_back_to_default_and_records_default(monkeypatch, tmp_path):
+def test_agy_google_invalid_model_falls_back_and_keeps_default_routing(monkeypatch, tmp_path):
     monkeypatch.delenv("REVIEW_AGY_MODEL", raising=False)
     monkeypatch.setattr(rg, "provider_state_path", lambda r: tmp_path / f"{r}.json")
     invalid_json = json.dumps({
@@ -8293,9 +8429,7 @@ def test_agy_google_invalid_model_falls_back_to_default_and_records_default(monk
     assert "--model" not in calls[1]["cmd"]
     assert "--model" not in calls[2]["cmd"] and "--conversation" in calls[2]["cmd"]
     assert rg._effective_agy_model(tmp_path) == "default"
-    rec = rg.Record("k", "CLEAN", 0, False, "antigravity",
-                    model=rg.marker_model(rg._effective_agy_model(tmp_path)))
-    assert rg.record_family(rec) == "google"
+    assert rg._review_response("antigravity", complete_json, rg._effective_agy_model(tmp_path)) == (text, "")
 
 
 @pytest.mark.parametrize("pin", ["claude-opus-5-5-high", "gemma4:latest", "ollama:gemini"])
@@ -8474,12 +8608,10 @@ def test_explicit_agy_retry_can_recover_default_after_pin_rejection(tmp_path, mo
     assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
     assert not calls
     args.respect_provider_cooldown = False
-    assert rg.review_with_fallback(args, 1, "k", "antigravity") == 0
+    assert rg.review_with_fallback(args, 1, "k", "antigravity") == rg.UNREVIEWED
     assert len(calls) == 2 and "--model" not in calls[1]["cmd"]
-    assert records[0].model == "gemini-4-neon-high" and records[0].verdict == "CLEAN"
-    assert rg.provider_cooldown("antigravity") is None
-    with rg._agy_model("default"):
-        assert rg.provider_cooldown("antigravity") is None
+    rec = rg.parse_record(rg.render_marker(records[0]))
+    assert rec.verdict == "FAILED" and not rec.model and rec.requested_model == "default"
 
 
 def test_releasing_default_preserves_independent_model_limits(monkeypatch):
@@ -10486,19 +10618,6 @@ def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path
         assert rg.provider_cooldown("antigravity") is None
 
 
-@pytest.mark.parametrize("change", [
-    {"model": "gemini-4-neon-high"}, {"executedModel": "default"},
-    {"executedModel": "gemini-4-default"}, {"executedModel": "gemini-4-neon-high-unverified"},
-    {"executedModel": "gemini"}, {"executedModel": "grok-4.7"},
-    {"executedModel": "gemini-4-neon-high", "executed_model": "gemini-4-argon-high"},
-    {"executedModel": "gemini-4-neon-high", "status": "ERROR"},
-])
-def test_agy_unverified_identity_preserves_only_answer(change):
-    answer = '[P1] Wrong result. "executedModel": "gemini-4-neon-high"'
-    data = {"status": "SUCCESS", "response": answer, **change}
-    assert rg._review_response("antigravity", json.dumps(data)) == (answer, "")
-
-
 @pytest.mark.parametrize("field", ["modelUsage", "canonicalModel", "provider", "outputTokens",
                                    "stop_reason", "terminal_reason", "is_error", "executed_model"])
 def test_claude_ambiguous_or_incomplete_usage_cannot_identify_reviewer(field):
@@ -10539,12 +10658,15 @@ def test_unverified_success_does_not_reopen_dismissed_concerns(repo, monkeypatch
     monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
     msg = "[P2] Checked all callers, no defect.\nVERDICT: CLEAN"
     data = json.loads(_envelope(provider, msg))
-    del data["modelUsage" if provider == "claude" else "executedModel"]
+    if provider == "claude":
+        del data["modelUsage"]
     monkeypatch.setattr(rg, "run_reviewer", lambda *a: (json.dumps(data), "exit 0"))
     posted = []
     monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
     assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == rg.UNREVIEWED
-    assert posted[0][0].verdict == "FAILED" and "unverified served model" in posted[0][1]
+    assert posted[0][0].verdict == "FAILED"
+    detail = "unverified served model" if provider == "claude" else "no accepted Antigravity model pin"
+    assert detail in posted[0][1]
 
 
 def test_zero_exit_claude_error_prefers_outage_heading(repo, monkeypatch):
@@ -10562,3 +10684,76 @@ def test_empty_agy_success_keeps_stderr_for_cooldown(monkeypatch, tmp_path):
     text, note = rg.run_reviewer("antigravity", "PROMPT", tmp_path, 30)
     assert note == "diagnostic only"
     assert rg._provider_failure("antigravity", text, note)[0] == "quota"
+
+
+def test_agy_stderr_short_error_preserves_reset_delay(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    stderr_payload = "AGY_ERROR: " + json.dumps({
+        "short_error": ("RESOURCE_EXHAUSTED (code 429): Third-party quota reached. "
+                        "Please switch to Gemini models or upgrade your subscription to "
+                        "increase your limits. Resets in 97h54m53s."),
+        "status": "RESOURCE_EXHAUSTED",
+        "error_code": 429,
+        "code_kind": "http",
+        "retryable": True,
+    })
+    with rg._agy_model("claude-opus-5-5-high"):
+        assert rg.remember_unavailable("antigravity", stderr_payload, "exit 1")
+        agy_hold = rg._provider_hold("antigravity")
+        assert agy_hold["reason"] == "quota"
+        assert abs((agy_hold["retry_after"] - now) - (97 * 3600 + 54 * 60 + 53)) < 1.0
+    # Also verify status=ERROR with short_error starting with RESOURCE_EXHAUSTED (code 429):
+    err_status_payload = "AGY_ERROR: " + json.dumps({
+        "short_error": "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 12h30m.",
+        "status": "ERROR",
+    })
+    assert rg._provider_failure("antigravity", err_status_payload, "exit 1") == (
+        "quota",
+        "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 12h30m.",
+    )
+
+
+def test_render_body_shows_model_and_record_reviewed_strips_model_header(monkeypatch):
+    head = "a" * 40
+    base = "b" * 40
+    key = "c" * 64
+    monkeypatch.setattr(rg, "diff_key", lambda b, h: key if (b, h) == (base, head) else "wrong")
+    monkeypatch.setattr(rg, "REVIEW_MIN_REASONING_CHARS", _REAL_FLOOR)
+
+    rec_with_model = rg.Record(
+        key, "CLEAN", 0, False, "antigravity", model="claude-opus-5-5-high",
+        head=head, base=base, scope="full", review_id="rev-1",
+    )
+    reasoning = (
+        "Examined the full diff, tests, and failure classification paths in detail; "
+        "verified header stripping, short_error reset parsing, and every edge case cleanly."
+    )
+    body = rg.render_body(rec_with_model, "CLEAN · 1.2 min", f"{reasoning}\n\nVERDICT: CLEAN")
+    assert f"Diff key `{key[:12]}` · reviewer `antigravity` · model `claude-opus-5-5-high`\n" in body
+    assert rg.record_reviewed(rec_with_model, body) is True
+
+    # The visible model header (~90 non-ws chars) must be stripped before checking the 120-char floor;
+    # otherwise 45 non-ws chars of body + unstripped header would falsely pass.
+    short_text = "Examined the diff briefly without full reasoning details."
+    bare_body = rg.render_body(rec_with_model, "CLEAN · 0.1 min", f"{short_text}\nVERDICT: CLEAN")
+    assert rg.record_reviewed(rec_with_model, bare_body) is False
+
+    # Records without a model keep the original two-field header unchanged.
+    rec_plain = rg.Record(
+        key, "CLEAN", 0, False, "codex", model="",
+        head=head, base=base, scope="full", review_id="rev-2",
+    )
+    plain_body = rg.render_body(rec_plain, "CLEAN · 1.0 min", f"{reasoning}\n\nVERDICT: CLEAN")
+    assert f"Diff key `{key[:12]}` · reviewer `codex`\n" in plain_body
+    assert " · model `" not in plain_body
+    assert rg.record_reviewed(rec_plain, plain_body) is True
+
+    # Unsafe/non-marker model values are never rendered into the visible header.
+    rec_bad = rg.Record(
+        key, "FAILED", 0, False, "antigravity", model="bad `model`\ninject",
+        head=head, base=base, scope="full", review_id="rev-3",
+    )
+    bad_body = rg.render_body(rec_bad, "FAILED", "No review completed.")
+    assert " · model `" not in bad_body

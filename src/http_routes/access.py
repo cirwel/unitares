@@ -115,15 +115,15 @@ _TRUSTED_NETWORKS = list(BUILTIN_TRUSTED_NETWORKS)
 def _is_trusted_network(request) -> bool:
     """Check if request originates from a trusted network.
 
-    Reads ``request.client``: the TCP peer, except when that peer is a
-    loopback address listed in ``FORWARDED_ALLOW_IPS``
+    Reads ``request.client``: the TCP peer, except when that peer is on
+    loopback or is the exact main-listener proxy in ``UNITARES_MCP_PROXY_IP``
     (``src/services/mcp_transport_service.py``) and sent X-Forwarded-For,
     where uvicorn has already replaced it with the caller named there. That
     rewrite is what stops a same-host reverse proxy that sets the header from
     passing its callers through on its own loopback address, so the list must
     cover every loopback address trusted here. It does not help a forwarder
-    that sets no header (socat, an SSH tunnel), nor a proxy on a trusted
-    non-loopback address, whose X-Forwarded-For is ignored: their callers ride
+    that sets no header (socat, an SSH tunnel), nor an unlisted proxy on a
+    trusted network, whose X-Forwarded-For is ignored: their callers ride
     the forwarder's own trust. Front those with UNITARES_REST_STRICT or a
     bearer. A request on the
     public OAuth listener is never trusted: that socket exists to carry the

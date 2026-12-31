@@ -1,1 +1,0 @@
-- The Python SDK can save a local project brief and check its linked files when another agent resumes work on POSIX.

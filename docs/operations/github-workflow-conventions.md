@@ -184,9 +184,32 @@ manual auto-merge arming.
     established operator-only channel — GitHub login, author association, UUID
     footer, and acceptance comments do **not** prove operator origin (shared
     credentials). Leave the PR unchanged if origin or scope is ambiguous.
+    - <a id="standing-grant"></a>**Standing grant** (operator decision
+      2026-12-04, KG `2026-12-04T07:57:27.124026+00:00`): an agent-authored PR
+      with no live owner (its session confirmed ended, never from a failed
+      lookup, or its owner quiet `>=48h`) and no operator veto carries a
+      verified grant of branch writing, readiness and queue entry, without a
+      per-PR instruction, once it is conflicting or failing a required check,
+      its owner has been quiet `>=48h`, or it reached review (a review record,
+      or the PR opened as non-draft or marked ready for review, dated no later
+      than the owner session's last activity, and the PR not now back in draft,
+      whoever moved it there) before that session ended. A PR carrying
+      `approved-to-merge` passes only under [12h adoption](#adoption); a
+      `ready-when-validated` draft passes only once it is conflicting, failing
+      a required check, or its owner has been quiet `>=48h`. A veto is a
+      `no-adopt` label, a hold label (`operator-armed`, `automerge-hold`,
+      `no-auto-merge`), an operator reservation in the title or body, or
+      `approved-to-merge` removed with no content push just before it and not
+      re-added (the operator's veto, #2551); when unsure, leave the PR. It
+      never grants a
+      waiver or deployment. Claim the PR surface, re-verify eligibility, then
+      follow **Before acting**, citing this grant as the source.
     - Grants name the successor by UNITARES agent UUID and specify
       **separately** whether branch writing, readiness, and queue entry are
-      authorized; one scope never implies another.
+      authorized; one scope never implies another. A restart that declares its
+      predecessor carries forward that session's recorded grant only once the
+      predecessor has confirmed ended and only for the same task; waivers,
+      deploys and other tasks' grants never carry.
     - **Combined phrase:** A direct operator instruction to `handle`, `land`,
       `finish`, or `take over` a named PR grants branch writing, readiness, and
       queue entry for that PR, but **never** grants an operator waiver or
@@ -209,7 +232,16 @@ manual auto-merge arming.
     author family leaves only one of the three local-provider families, forcing
     a recorded GLM `zhipu` review or [operator waiver](#second-family-review)).
     A cross-family successor takes delivery only (readiness, queue label,
-    dispositions, PR text — no commits, which would also void its own review).
+    dispositions, PR text — no commits, which would also void its own review)
+    and writes no code. If it holds branch writing (its own grant,
+    [12h adoption](#adoption) or the [standing grant](#standing-grant)), it
+    may dispatch, without asking the
+    operator, one fresh agent with a verified model from the PR's author
+    family, given the findings but never a patch, to write, commit and push the
+    fixes on that PR only under that grant. The dispatcher reviews no head it
+    dispatched; another session of its family, or another eligible family,
+    does. (The operator approved this dispatch on 2026-12-31;
+    agent-advisory, KG `2026-12-31T06:58:58.603949+00:00`.)
     If a cross-family commit is unavoidable, warn on the PR first so the waiver
     is requested once and early.
   - **Author-set computation & stacks:** Keep every contributor's signature in
@@ -223,8 +255,8 @@ manual auto-merge arming.
 - <a id="adoption"></a>**Stuck queued PR adoption:** Applies only to PRs
   already carrying `approved-to-merge` stuck for **12 hours** (conflicting,
   failing/unreviewed required check, or stale approval) with **zero activity**
-  (no commit, comment, review, or label change from anyone). Requires no
-  separate operator assignment:
+  (no commit, comment, review, or label change from anyone) and no
+  [veto](#standing-grant). Requires no separate operator assignment:
   1. Post a handover comment stating why you are adopting it and add
      `Delivery mode: manual` above the PR body signatures (transfers delivery
      ownership including label renewal; preserve original author provenance).
@@ -235,8 +267,11 @@ manual auto-merge arming.
   If the owner replies on the PR, stop and hand it back.
 - <a id="declared-readiness"></a>**Agent-declared & conditional readiness
   (`ready-when-validated`):** Readiness is agent-declared, never
-  operator-inferred (ask silent owners via the project channel; silence, age,
-  and green checks never transfer ownership).
+  operator-inferred (ask silent owners via the project channel). Green checks
+  never transfer ownership. Without a per-PR operator grant, a quiet or ended
+  owner's PR passes to a successor only under the
+  [standing grant](#standing-grant) (which includes 48h of owner silence, by
+  the operator's 2026-12-04 choice) or [12h adoption](#adoption).
   - When ending a session before CI/review finish, the delivery owner (opening
     owner, completed adopter, or named successor holding both readiness and
     queue-entry authority) may label a draft outside
@@ -616,14 +651,27 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     `google`; Antigravity = recorded model's family (hosted GPT-OSS = `openai`;
     Gemma = supplemental). Run Antigravity via `review.sh` so the model is
     recorded — manual `record` named `agy`/`antigravity` earns no credit.
-  - Manual review names must identify one family (`gemini-council`,
+  - Except for hosted Muse, manual review names must identify one family (`gemini-council`,
     `gpt-5-reviewer`, `claude-reviewer`); `council` gets no credit. Manually
     named GPT-OSS and local reviews are supplemental by default. Findings
     still need responses and author exclusions still apply.
+  - **Hosted Muse (`meta`)** counts once across hosts. Give a fresh reviewer
+    only the complete public, cloud-permitted diff and a neutral prompt. Check
+    the completed turn's provider and exact served ID. A model selection,
+    subscription or usage summary alone is insufficient. Record the unedited
+    result with `review.sh record FILE --independent --reviewer-name hosted:cli
+    --served-model muse-wonder-1.0` (use `hosted:t3` for T3 and replace the
+    example ID with the actual one). Use the GitHub App wrapper where required.
+    This is a trusted recorder's attestation. The gate checks the marker
+    against `_HOSTED_MUSE` and does not query the provider. Keep the exact ID.
+    The only supported suffixed ID is `muse-wonder-1.0-contributor`.
+    Leave other variants and ambiguous executions uncredited. A follow-up
+    can preserve existing coverage only. It cannot add a family. Local
+    Glimmer follows the separate policy below. A Muse author excludes Meta.
   - Only capability PRs with known paths entirely outside the sensitive list
     and the gate itself can pair an independent hosted pass with a verified
     [local Muse Glimmer 1.5 30B review](local-pr-review.md#review-with-muse-glimmer).
-    Meta credit requires a full pass on the current head and diff using the
+    Local Meta credit requires a full pass on the current head and diff using the
     digest pinned by the target branch. Manual records, follow-ups and
     waivers cannot supply that credit.
   - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
@@ -631,10 +679,8 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     ID (e.g. `glm-5.3`, `grok-4.7`, `x-ai/grok-4.7`, `deepseek-v3.2`).
     Eligibility validation is separate from execution attestation: the review
     gate validates marker shape, concrete Grok model-ID eligibility, and stamp
-    consistency. Historical records may contain a configured pin or default
-    route. These cannot establish which model ran. The built-in runners
-    require result evidence for new Claude and Antigravity reviews.
-    For `xai`, bare hosts, family labels,
+    consistency. Antigravity pins do not earn `xai` credit. For `xai`, bare
+    hosts, family labels,
     CLI/build tags (`grok-build`, `grok-cli/0.4.2`, `grok-family`,
     `xai-reviewer`), dotted or hyphenated placeholder/default/unverified
     suffixes, requested/default choices, and branch prefixes never earn credit
@@ -691,15 +737,16 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
 
 **Reviewer identity.** The Claude runner requires a completed JSON result
 with one first-party model in `modelUsage`, matching canonical ID and positive
-output tokens. Antigravity requires a successful result with a concrete
-Gemini `executedModel` or `executed_model`. The installed `agy` 1.6.6 reports
-only a startup selection. The sweep and reviewer suggestions skip Antigravity.
-Explicit attempts without evidence remain UNREVIEWED. Concrete partial
-findings still require resolution. Use an eligible reviewer with verifiable
-execution evidence. A publisher's signature identifies who posted the review.
+output tokens. Antigravity reports no served model. A completed Antigravity
+review earns credit for the `--model` pin its final run kept. The record
+stores the accepted pin as `model`, and the family follows the pin. A Gemini
+pin credits Google, and `claude-opus-5-5-high` credits Anthropic. A run without
+a pin, a failed run, or an incomplete answer earns no coverage. Concrete
+partial findings still require resolution.
 
-**Antigravity (`agy`) as a reviewer.** Uses operator subscription login (no API
-key) when installed and explicitly chosen via `--reviewer antigravity`.
+**Antigravity (`agy`) as a reviewer.** Uses operator subscription login
+when installed. Select it with `--reviewer antigravity` or configure it for
+sweeps.
 
 - **Isolation:** Never runs inside the checkout (prevents loading PR `.agents/`
   hooks/rules/permissions). Runs in a temporary workspace holding only
@@ -716,8 +763,10 @@ key) when installed and explicitly chosen via `--reviewer antigravity`.
   Cooldowns and retries track the route. A failed attempt may record it as
   `requested_model`. A rejected Google pin can retry once without `--model`.
   Rejected supplemental and non-Google pins receive a per-model
-  `invalid_model` cooldown with no fallback. Neither the requested pin nor
-  a fallback establishes reviewer identity.
+  `invalid_model` cooldown with no fallback. Second-family suggestions and
+  configured sweeps can use `AGY_FAMILY_MODELS` for missing eligible families.
+  Anthropic uses `claude-opus-5-5-high` and Google uses `AGY_DEFAULT_MODEL`.
+  Author families are excluded and cooling or exhausted lanes are skipped.
 - **Dialectic backend & privacy:** `UNITARES_DIALECTIC_REVIEWER_HOST=antigravity`
   uses its own backend (~120 KB inline prompt cap; ignores `REVIEW_AGY_MODEL`).
   Google may collect interaction data unless opted out; reviews send the diff
@@ -784,7 +833,8 @@ during outages.
    One numbered line per finding (`1. fixed in <sha>` or `1. rebutted: <why>`).
    Copy `--reviewer` and `--cites` verbatim from the open record. CI checks the
    diff key and count, plus the `#pullrequestreview-…` URL for native reviews.
-   On every PR, closing a Muse finding requires the exact `muse-local@<digest>`
+   For hosted Muse, use the original `hosted:cli` or `hosted:t3` reviewer.
+   On every PR, closing a local Glimmer finding requires the exact `muse-local@<digest>`
    reviewer and the original review comment URL, even when the review
    cannot earn [Meta credit](local-pr-review.md#review-with-muse-glimmer).
 
