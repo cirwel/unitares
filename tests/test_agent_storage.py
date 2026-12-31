@@ -444,6 +444,15 @@ class TestUpdateAgent:
             assert "disabled_at = NULL" in conn.execute.await_args_list[1].args[0]
 
     @pytest.mark.asyncio
+    async def test_reactivation_reports_archived_pause_without_writing(self):
+        from src.db.mixins.identity import ArchivedPausePending
+
+        db, conn, _ = _mock_transactional_db(row={"id": "agent-1", "pause_token": "held"})
+        with pytest.raises(ArchivedPausePending):
+            await db.reactivate_archived_agent("agent-1")
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_updates_metadata_and_status(self):
         db = _mock_db()
         with patch("src.agent_storage.get_db", return_value=db):

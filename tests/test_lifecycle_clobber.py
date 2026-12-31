@@ -944,7 +944,7 @@ class TestCircuitBreakerPersistsRuntimeState:
     """The pause actuator publishes status, token and event atomically."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("timing", ["before_commit", "after_commit", "later_reset", "later_update"])
+    @pytest.mark.parametrize("timing", ["before_commit", "after_commit", "later_reset", "later_update", "later_completion"])
     async def test_refresh_during_update_increment(self, monkeypatch, timing):
         from src import agent_loop_detection as ald, agent_metadata_persistence as persistence
         from src.agent_metadata_model import AgentMetadata
@@ -956,7 +956,8 @@ class TestCircuitBreakerPersistsRuntimeState:
         page = AgentMetadata(AGENT_ID, "active", old, old, total_updates=1)
         if timing == "later_reset":
             page.lifecycle_events.append({"event": "safety_net_resumed", "timestamp": later})
-            page.total_updates = 2
+        if timing == "later_completion":
+            page.lifecycle_events.append({"event": "response_completed", "timestamp": later})
         if timing == "later_update":
             page.add_recent_update(later, "guide")
             page.last_update, page.total_updates = later, 3

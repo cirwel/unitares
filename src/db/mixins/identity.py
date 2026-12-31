@@ -11,6 +11,10 @@ from src.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
+class ArchivedPausePending(RuntimeError):
+    """An archived identity still carries an unresolved durable pause."""
+
+
 class CheckpointIdentityRefused(ValueError):
     """A new checkpoint cannot be accepted under this durable lifecycle state."""
 
@@ -258,16 +262,17 @@ class IdentityMixin:
             async with conn.transaction():
                 row = await conn.fetchrow(
                     """
-                    SELECT a.id FROM core.agents a
+                    SELECT a.id, i.metadata->>'paused_at' AS pause_token FROM core.agents a
                     JOIN core.identities i ON i.agent_id = a.id
                     WHERE a.id = $1 AND a.status = 'archived' AND i.status = 'archived'
-                      AND i.metadata->>'paused_at' IS NULL
                     FOR UPDATE OF a, i
                     """,
                     agent_id,
                 )
                 if row is None:
                     return False
+                if row.get("pause_token") is not None:
+                    raise ArchivedPausePending(agent_id)
                 agent = await conn.execute(
                     """UPDATE core.agents SET status = 'active', archived_at = NULL, updated_at = now()
                        WHERE id = $1 AND status = 'archived'""",

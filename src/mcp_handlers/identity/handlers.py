@@ -3071,6 +3071,8 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     agent_id = existing_identity.get("agent_id", agent_uuid)
                     label = existing_identity.get("label")
                     logger.info(f"[ONBOARD] Found archived agent {agent_uuid[:8]}... — auto-unarchiving")
+                    from src.db.mixins.identity import ArchivedPausePending
+
                     try:
                         db = get_db()
                         if not await db.reactivate_archived_agent(agent_uuid):
@@ -3091,6 +3093,11 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                             pass
                         logger.info(f"[ONBOARD] Auto-unarchived agent {agent_uuid[:8]}...")
                         _was_archived = True
+                    except ArchivedPausePending:
+                        return error_response(
+                            "The archived identity still has a durable pause. Ask the operator to reconcile it before resuming.",
+                            recovery={"reason": "archived_pause_pending"},
+                        )
                     except Exception as e:
                         logger.warning("[ONBOARD] Could not unarchive agent: %s", type(e).__name__)
                         return error_response(

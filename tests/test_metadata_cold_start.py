@@ -220,7 +220,7 @@ async def test_refresh_preserves_exact_local_suffix_across_repeated_event_names(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timing", [
-    "before", "during", "later_pause", "already_seen", "after_read", "split_during", "split_after",
+    "before", "during", "later_pause", "already_seen", "after_read", "split_during", "split_after", "then_complete",
 ])
 @pytest.mark.parametrize("outcome", ["expired", "already_active", "repaired_stale_pause_token"])
 async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
@@ -243,6 +243,8 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
     cache = {"agent": live}
     expire = AsyncMock(return_value={"applied": True, outcome: True})
 
+    completion = {"event": "response_completed", "timestamp": "2099-01-01T00:00:00+00:00"}
+
     async def snapshot():
         if after_read:
             return {"agent": loaded}
@@ -258,6 +260,10 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
                 loaded.lifecycle_events.append(event)
         elif timing == "later_pause":
             loaded.paused_at = "another-generation"
+        if timing == "then_complete":
+            target = persistence.response_cache_target("agent", live, completion, ("complete", None))
+            target.status, target.response_completed = "waiting_input", True
+            target.lifecycle_events.append(completion)
         return {"agent": loaded}
 
     monkeypatch.setattr(model, "_metadata_loaded", False)
@@ -270,7 +276,10 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
     await persistence.load_metadata_async()
     if after_read:
         assert await pause_ttl.maybe_auto_expire_pause_async("agent", live)
-    if timing == "later_pause":
+    if timing == "then_complete":
+        assert (loaded.status, loaded.paused_at, loaded.response_completed) == ("waiting_input", None, True)
+        assert loaded.lifecycle_events[-1] == completion
+    elif timing == "later_pause":
         assert (loaded.status, loaded.paused_at) == ("paused", "another-generation")
         assert loaded.lifecycle_events == [pause]
     else:

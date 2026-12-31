@@ -504,7 +504,8 @@ class CommittedUpdate:
         if not stamp or any(
             value and value > stamp for value in (
                 _time(recent[-1]) if recent else None,
-                _time(events[-1].get("timestamp")) if events else None,
+                max((_time(event.get("timestamp")) or stamp for event in events
+                     if event.get("event") == "safety_net_resumed"), default=None),
             )
         ):
             return
@@ -813,16 +814,7 @@ async def load_metadata_async(force: bool = False) -> None:
                 loaded.status = mirror[0]
                 if loaded.status == "active":
                     loaded.archived_at = None
-        for agent_id, before in list(refresh.before.items()):
-            live, loaded = agent_metadata.get(agent_id), result.get(agent_id)
-            if live is not None and loaded is not None:
-                _merge_lifecycle(
-                    loaded, live, before, refresh.transitions.get(agent_id, []),
-                    mirrored=refresh.mirrored.get(agent_id),
-                )
-        for agent_id, update in refresh.updates.items():
-            if agent_id in result:
-                update.apply(result[agent_id])
+        # Apply an exact-token repair before merging changes that followed it.
         for (agent_id, consumed), release in refresh.reconciled.items():
             loaded = result.get(agent_id)
             if loaded and loaded.status in ("active", "paused") and loaded.paused_at == consumed:
@@ -834,6 +826,16 @@ async def load_metadata_async(force: bool = False) -> None:
                         # Hydration must not broadcast a second lifecycle event.
                         loaded.lifecycle_events.append(event)
                         loaded.lifecycle_events = loaded.lifecycle_events[-AgentMetadata.MAX_LIFECYCLE_EVENTS:]
+        for agent_id, before in list(refresh.before.items()):
+            live, loaded = agent_metadata.get(agent_id), result.get(agent_id)
+            if live is not None and loaded is not None:
+                _merge_lifecycle(
+                    loaded, live, before, refresh.transitions.get(agent_id, []),
+                    mirrored=refresh.mirrored.get(agent_id),
+                )
+        for agent_id, update in refresh.updates.items():
+            if agent_id in result:
+                update.apply(result[agent_id])
         # An entry that appeared while the read was in flight and is absent
         # from its result is newer than the snapshot: an identity minted
         # meanwhile, or one a check-in read individually on a cache miss.
