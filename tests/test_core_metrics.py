@@ -1238,8 +1238,7 @@ class TestMarkResponseComplete:
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch_agent_storage() as mock_storage:
-            mock_storage.update_agent = AsyncMock()
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.transition_response_state = AsyncMock(return_value="active")
 
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({})
@@ -1257,8 +1256,7 @@ class TestMarkResponseComplete:
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
              patch_agent_storage() as mock_storage:
-            mock_storage.update_agent = AsyncMock()
-            mock_storage.persist_runtime_state = AsyncMock()
+            mock_storage.transition_response_state = AsyncMock(return_value="active")
 
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
             result = await handle_mark_response_complete({"summary": "Done with tests"})
@@ -1280,8 +1278,7 @@ class TestMarkResponseComplete:
         mock_server.agent_metadata = {"agent-1": meta}
 
         failing_storage = MagicMock()
-        failing_storage.update_agent = AsyncMock(side_effect=Exception("PG down"))
-        failing_storage.persist_runtime_state = AsyncMock()
+        failing_storage.transition_response_state = AsyncMock(side_effect=Exception("PG down"))
 
         with patch_lifecycle_server(mock_server, require_registered=("agent-1", None)), \
              patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True), \
