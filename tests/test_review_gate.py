@@ -10565,13 +10565,38 @@ def test_unverified_success_does_not_reopen_dismissed_concerns(repo, monkeypatch
     data = json.loads(_envelope(provider, msg))
     if provider == "claude":
         del data["modelUsage"]
-    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (json.dumps(data), "exit 0"))
+    prefix = "Antigravity notice\n" if provider == "antigravity" else ""
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (prefix + json.dumps(data), "exit 0"))
     posted = []
     monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
     assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == rg.UNREVIEWED
     assert posted[0][0].verdict == "FAILED"
     detail = "unverified served model" if provider == "claude" else "no accepted Antigravity model pin"
     assert detail in posted[0][1]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_agy_review_result_after_notice(repo, monkeypatch, valid):
+    pin = "gemini-4-neon-high"
+    prose = "Checked the review response handling across completed and failed runs.\nVERDICT: CLEAN"
+    result = _envelope("antigravity", prose) if valid else '[P2] Broken CLI output {"response":'
+    raw = f"Antigravity notice\n{result}\n \n"
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setattr(rg, "_effective_agy_model", lambda *a: pin)
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (raw, "exit 0"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
+    key = rg.diff_key("master", "HEAD")
+    status = rg._review_locked(SimpleNamespace(base="master", budget=30), 1, key, "antigravity")
+    rec, _, body = posted[0]
+    assert rec.findings == 0
+    if valid:
+        assert status == 0
+        assert (rec.verdict, rec.model, body) == ("CLEAN", pin, prose)
+    else:
+        assert status == rg.UNREVIEWED
+        assert (rec.verdict, rec.model) == ("FAILED", "")
+        assert "[P2]" not in body
 
 
 @pytest.mark.parametrize(("provider", "diagnostic"), [

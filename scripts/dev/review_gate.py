@@ -4021,9 +4021,16 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
     return data
 
 
+def _agy_result_line(raw: str) -> str:
+    lines = raw.strip().splitlines()
+    return lines[-1] if lines else ""
+
+
 def _review_response(reviewer: str, raw: str, agy_pin: str = "") -> tuple[str, str]:
     """Extract the answer and its served Claude ID or accepted agy pin."""
     try:
+        if reviewer == "antigravity":
+            raw = _agy_result_line(raw)
         result = json.loads(raw, object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
         return "", ""
@@ -6242,15 +6249,19 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                 # A final CLEAN can list dismissed concerns. Only apply this
                 # to a completed answer, never an interrupted result.
                 if parse_verdict(prose) == ("CLEAN", 0):
-                    data = json.loads(answer)
+                    data = json.loads(_agy_result_line(answer) if reviewer == "antigravity" else answer)
                     unverified_clean = (data.get("status") == "SUCCESS" if reviewer == "antigravity"
                                         else data.get("subtype") == "success"
                                         and data.get("terminal_reason") == "completed"
                                         and data.get("stop_reason") == "end_turn")
             else:
                 text = prose
-        # Keep interrupted plaintext findings, never the raw JSON diagnostics.
-        if prose or answer.lstrip().startswith("{"):
+        # Antigravity's answer must come from the envelope, even after a notice.
+        if reviewer == "antigravity":
+            answer = prose
+            if review_model:
+                text = prose
+        elif prose or answer.lstrip().startswith("{"):
             answer = prose
     scopes = re.findall(r"(?m)^SCOPE: (\w+)\s*$", partial_review_text(answer))
     explicit_refusal = bool(followup and scopes and scopes != ["FOLLOWUP"])
