@@ -2408,6 +2408,18 @@ def test_agy_incomplete_findings_allow_a_new_outage_report():
     assert not rg._already_reported([_comment(outage), _comment(incomplete)], outage)
 
 
+def test_agy_incomplete_findings_only_reset_their_own_pin():
+    outage_a = full_record("k", "FAILED", 0, False, "antigravity",
+                           requested_model="gemini-a", provider_outage=True)
+    outage_b = rg.dc_replace(outage_a, requested_model="gemini-b")
+    incomplete = rg.dc_replace(outage_b, verdict="FINDINGS", findings=1,
+                               scope="full-required", provider_outage=False)
+    comments = [_comment(outage_a), _comment(outage_b), _comment(incomplete)]
+    assert rg.parse_record(comments[-1]["body"]).requested_model == "gemini-b"
+    assert rg._already_reported(comments, outage_a)
+    assert not rg._already_reported(comments, outage_b)
+
+
 def test_render_marker_omits_unsafe_requested_model():
     rec = rg.Record("k", "FAILED", 0, False, "antigravity", requested_model="bad model")
     assert "requested_model=" not in rg.render_marker(rec)
@@ -6744,10 +6756,13 @@ def test_declined_agy_followup_keeps_titles_from_unwrapped_answer(repo, reviewed
     ("[P1] Missing check in a.py:42", "exit 1", True, 1),
     ("[P1] Missing check in a.py:42", "killed at the time budget", False, 1),
     ("SCOPE: FULL_REQUIRED", "exit 1", True, 0),
+    ("[P1] Missing check in a.py:42", "exit 0", True, 1),
+    ("SCOPE: FULL_REQUIRED", "exit 0", True, 0),
 ])
 def test_incomplete_agy_followup_preserves_streamed_output(
         repo, reviewed_followup, monkeypatch, prefix, note, error_envelope, findings):
     _, fix = reviewed_followup
+    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemini-4-neon-high")
     output = prefix
     if error_envelope:
         output += "\n" + json.dumps({"status": "ERROR", "error": "Individual quota reached.", "response": ""})
@@ -6760,6 +6775,7 @@ def test_incomplete_agy_followup_preserves_streamed_output(
     rec = rg.parse_record(posted[0])
     assert rec.findings == findings and rec.scope == "full-required"
     assert not rec.model and not rec.provider_outage
+    assert rec.requested_model == "gemini-4-neon-high"
     if findings:
         assert "FINDINGS(1) (incomplete review)" in posted[0]
         assert prefix in posted[0]
@@ -10561,16 +10577,16 @@ def test_claude_ambiguous_or_incomplete_usage_cannot_identify_reviewer(field):
         next(iter(usage.values()))[field] = None
     else:
         data[field] = None
-    assert not rg._review_response("claude", json.dumps(data))[1]
+    assert not rg._review_response("claude", data)[1]
 
 
 def test_duplicate_or_unstructured_execution_evidence_fails_closed():
     raw = _envelope("claude", "Checked callers.\nVERDICT: CLEAN")
-    assert not rg._review_response("claude", raw.replace("claude-fable", "claude-unknown"))[1]
+    assert not rg._review_response("claude", json.loads(raw.replace("claude-fable", "claude-unknown")))[1]
     for bad in (raw + raw, raw[:-1] + ', "is_error": false}', "VERDICT: CLEAN", "[]"):
-        assert rg._review_response("claude", bad) == ("", "")
+        assert rg._decode_review_result("claude", bad) is None
     error = json.dumps({"type": "result", "is_error": True, "result": "Rate limit reached"})
-    assert rg._review_response("claude", error) == ("", "")
+    assert rg._review_response("claude", json.loads(error)) == ("", "")
     assert rg._provider_failure("claude", error, "exit 1")[0] == "quota"
 
 
@@ -10581,7 +10597,7 @@ def test_live_claude_result_shape():
                       "modelUsage": {"claude-opus-5-5": {"canonicalModel": "claude-opus-5-5",
                                                         "provider": "firstParty", "outputTokens": 16630}},
                       "result": "VERDICT: FINDINGS(5)"})
-    assert rg._review_response("claude", raw) == ("VERDICT: FINDINGS(5)", "claude-opus-5-5")
+    assert rg._review_response("claude", json.loads(raw)) == ("VERDICT: FINDINGS(5)", "claude-opus-5-5")
 
 
 @pytest.mark.parametrize("provider", ["claude", "antigravity"])
@@ -10647,6 +10663,27 @@ def test_verified_review_prose_cannot_trigger_outage(repo, monkeypatch, tmp_path
         assert len(comments) == 1
         assert "failure=provider" not in comments[0]["body"]
         assert rg.failed_runs(comments, "k", provider) == 1
+
+
+@pytest.mark.parametrize("provider, envelope, diagnostic", [
+    ("claude", {"type": "result", "is_error": True, "subtype": "error_max_turns"},
+     "Claude CLI error: error_max_turns"),
+    ("antigravity", {"status": "ERROR", "error": "Workspace rejected", "response": ""},
+     "Antigravity CLI error: Workspace rejected"),
+])
+def test_zero_exit_cli_error_keeps_diagnostic_locally(
+        repo, monkeypatch, capsys, provider, envelope, diagnostic):
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (json.dumps(envelope), "exit 0"))
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(a))
+    key = rg.diff_key("master", "HEAD")
+    assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, key, provider) == rg.UNREVIEWED
+    rec, heading, body = posted[0]
+    assert rec.verdict == "FAILED" and not rec.provider_outage and not rec.model
+    assert "FAILED (incomplete review)" in heading and diagnostic not in body
+    result_path = capsys.readouterr().out.split("[review] full result: ", 1)[1].splitlines()[0]
+    assert Path(result_path).read_text().splitlines()[0] == diagnostic
 
 
 def test_zero_exit_claude_error_prefers_outage_heading(repo, monkeypatch):

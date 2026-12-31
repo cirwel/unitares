@@ -803,7 +803,7 @@ class Record:
     provider_outage: bool = False  # scheduling only, never review evidence
     unverified_model: bool = False  # parser flag: invalid, empty, duplicate, or conflicting reviewer/model evidence
 
-    requested_model: str = ""  # failed Antigravity route only, never review evidence
+    requested_model: str = ""  # incomplete Antigravity route only, never review evidence
 
     def retry_model(self) -> str:
         return self.requested_model or self.model
@@ -827,7 +827,7 @@ class Record:
 def render_marker(r: Record) -> str:
     model = f" model={r.model}" if r.model else ""
     requested_model = marker_model(r.requested_model)
-    if requested_model and r.verdict == "FAILED" and r.reviewer == "antigravity":
+    if requested_model and r.verdict in {"FAILED", "FINDINGS"} and r.reviewer == "antigravity":
         model += f" requested_model={requested_model}"
     failure = " failure=provider" if r.provider_outage and r.verdict == "FAILED" else ""
     provenance = "".join(f" {name}={getattr(r, name)}" for name in
@@ -870,7 +870,7 @@ def parse_record(body: str) -> Record | None:
             disposed=attrs.get("disposed") == "1",
             reviewer=attrs.get("reviewer", "unknown"),
             model=attrs.get("model", ""),
-            requested_model=(attrs.get("requested_model", "") if attrs["verdict"] == "FAILED"
+            requested_model=(attrs.get("requested_model", "") if attrs["verdict"] in {"FAILED", "FINDINGS"}
                              and attrs.get("reviewer") == "antigravity" else ""),
             provider_outage=attrs.get("failure") == "provider" and attrs["verdict"] == "FAILED",
             unverified_model=unverified_model,
@@ -4027,15 +4027,18 @@ def _agy_result_line(raw: str) -> str:
     return lines[-1] if lines else ""
 
 
-def _review_response(reviewer: str, raw: str, agy_pin: str = "") -> tuple[str, str]:
-    """Extract the answer and its served Claude ID or accepted agy pin."""
+def _decode_review_result(reviewer: str, raw: str) -> dict | None:
     try:
-        if reviewer == "antigravity":
-            raw = _agy_result_line(raw)
-        result = json.loads(raw, object_pairs_hook=_unique_fields)
+        result = json.loads(_agy_result_line(raw) if reviewer == "antigravity" else raw,
+                            object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
-        return "", ""
-    if not isinstance(result, dict):
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def _review_response(reviewer: str, result: dict | None, agy_pin: str = "") -> tuple[str, str]:
+    """Extract the answer and its served Claude ID or accepted agy pin."""
+    if result is None:
         return "", ""
     stamps = [result[k] for k in ("executedModel", "executed_model") if k in result]
     if reviewer == "claude":
@@ -4056,11 +4059,10 @@ def _review_response(reviewer: str, raw: str, agy_pin: str = "") -> tuple[str, s
             return text, ""
     elif reviewer == "antigravity":
         text = result.get("response")
-        if not isinstance(text, str):
+        if result.get("status") != "SUCCESS" or not isinstance(text, str):
             return "", ""
         # agy reports no served model. Credit the pin kept by the final launch.
-        if (result.get("status") == "SUCCESS" and agy_pin.lower() != "default"
-                and _review_credit(reviewer, agy_pin)):
+        if agy_pin.lower() != "default" and _review_credit(reviewer, agy_pin):
             return text, agy_pin
         return text, ""
     else:
@@ -6240,26 +6242,36 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     agy_pin = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
     review_model = ""
     unverified_clean = False
+    undecodable_agy = False
     if reviewer in {"claude", "antigravity"}:
-        prose, reported = _review_response(reviewer, answer, agy_pin)
+        envelope = _decode_review_result(reviewer, answer)
+        data = envelope or {}
+        prose, reported = _review_response(reviewer, envelope, agy_pin)
         if note == "exit 0":
+            if reviewer == "antigravity":
+                completed = data.get("status") == "SUCCESS"
+                undecodable_agy = envelope is None
+                if completed:
+                    answer = prose
+                elif data.get("status") == "ERROR":
+                    note = f"Antigravity CLI error: {_agy_error_text(answer)[:200]}"
+            else:
+                completed = (data.get("type") == "result" and data.get("is_error") is False
+                             and data.get("subtype") == "success"
+                             and data.get("terminal_reason") == "completed"
+                             and data.get("stop_reason") == "end_turn")
+                if data.get("is_error") is True:
+                    note = f"Claude CLI error: {str(data.get('subtype') or 'error')[:200]}"
             review_model = reported
-            if not review_model:
+            if review_model:
+                text = prose
+            elif completed:
                 note = ("no accepted Antigravity model pin" if reviewer == "antigravity"
                         else "unverified served model")
-                # A final CLEAN can list dismissed concerns. Only apply this
-                # to a completed answer, never an interrupted result.
-                if parse_verdict(prose) == ("CLEAN", 0):
-                    data = json.loads(_agy_result_line(answer) if reviewer == "antigravity" else answer)
-                    unverified_clean = (data.get("status") == "SUCCESS" if reviewer == "antigravity"
-                                        else data.get("subtype") == "success"
-                                        and data.get("terminal_reason") == "completed"
-                                        and data.get("stop_reason") == "end_turn")
-            else:
-                text = prose
-            # Completed Antigravity runs use only decoded envelope text.
-            if reviewer == "antigravity":
-                answer = prose
+                # A completed CLEAN can list dismissed concerns.
+                unverified_clean = parse_verdict(prose) == ("CLEAN", 0)
+            elif note == "exit 0":
+                note = "missing or incomplete CLI result"
         if reviewer == "claude" and (prose or answer.lstrip().startswith("{")):
             answer = prose
     scopes = re.findall(r"(?m)^SCOPE: (\w+)\s*$", partial_review_text(answer))
@@ -6287,15 +6299,17 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                                                   invalid_model=(out_dir / "agy-invalid-model.txt").exists())
             else:
                 outage = remember_unavailable(reviewer, raw_output, note)
-        partial = 0 if unverified_clean and not scope_declined else partial_finding_count(answer)
+        # A malformed final envelope cannot supply finding text.
+        finding_text = answer.rstrip().rpartition("\n")[0] if undecodable_agy else answer
+        partial = 0 if unverified_clean and not scope_declined else partial_finding_count(finding_text)
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
                      model="" if reviewer == "antigravity" else review_model,
                      provider_outage=bool(outage and not partial),
-                     requested_model=marker_model(eff_agy_raw) if not partial else "")
+                     requested_model=marker_model(eff_agy_raw))
         # Never send a CLI error, account detail or arbitrary exception to GitHub.
         if partial:
             heading = f"FINDINGS({partial}) (incomplete review)"
-            details = _partial_details(answer)
+            details = _partial_details(finding_text)
             text = (details + "\n\nIncomplete attempt with no completed review coverage. "
                     "Findings remain open. Full review required.").strip()
         else:
@@ -6579,7 +6593,7 @@ def _already_reported(comments, rec: Record) -> bool:
         if trusted_review_comment(comment) and (prior := comment_record(comment)):
             if (prior.key, prior.reviewer) == (rec.key, rec.reviewer) and (
                 rec.reviewer != "antigravity" or prior.retry_model() == rec.retry_model()
-                or (prior.verdict == "FINDINGS" and not prior.retry_model())
+                or not prior.retry_model()
             ):
                 return prior.verdict == "FAILED" and _outage_record(prior, comment["body"])
     return False
