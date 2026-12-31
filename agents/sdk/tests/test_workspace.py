@@ -582,6 +582,11 @@ def test_unusable_proxy_settings(tmp_path, github, tracked, monkeypatch, capsys)
     monkeypatch.setenv("HTTPS_PROXY", "http://:badport")
     assert project.resume().pulls[PR].reason == "proxy"
     monkeypatch.delenv("HTTPS_PROXY")
+    bundle = tmp_path / "bad.pem"
+    bundle.write_text("not a certificate\n")
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    assert project.resume().pulls[PR].reason == "certificates"
+    monkeypatch.delenv("SSL_CERT_FILE")
 
     def socks_without_socksio(**kwargs):
         raise ImportError(

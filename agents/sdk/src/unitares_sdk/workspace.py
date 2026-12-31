@@ -41,6 +41,7 @@ _TRANSPORT: Any = None  # tests substitute an httpx transport
 Reason = Literal[
     "offline",
     "proxy",
+    "certificates",
     "moved",
     "not_found",
     "rate_limited",
@@ -51,6 +52,7 @@ Reason = Literal[
 REASONS: dict[str, str] = {
     "offline": "not checked, offline",
     "proxy": "proxy setting unusable",
+    "certificates": "certificate setting unusable",
     "moved": "repository moved, update the URL",
     "not_found": "not found or private",
     "rate_limited": "GitHub rate limit reached",
@@ -347,7 +349,10 @@ def _read_pulls(
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-    except (ImportError, ValueError, OSError, httpx.InvalidURL):
+    except OSError:
+        # SSL_CERT_FILE or SSL_CERT_DIR names a missing or invalid bundle.
+        return {url: PullError("certificates") for url in urls}
+    except (ImportError, ValueError, httpx.InvalidURL):
         # For example a SOCKS proxy without socksio, or a malformed proxy URL.
         return {url: PullError("proxy") for url in urls}
     with client:
