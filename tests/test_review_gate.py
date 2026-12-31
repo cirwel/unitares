@@ -2400,6 +2400,19 @@ def test_outage_deduplication_requires_same_trusted_diff_provider_and_model():
     assert not rg._already_reported([_comment(rec), _comment(completed)], rec)
 
 
+def test_agy_incomplete_findings_allow_a_new_outage_report():
+    outage = full_record("k", "FAILED", 0, False, "antigravity", requested_model="gemini-a",
+                         provider_outage=True)
+    incomplete = full_record("k", "FINDINGS", 1, False, "antigravity")
+    assert rg._already_reported([_comment(outage)], outage)
+    assert not rg._already_reported([_comment(outage), _comment(incomplete)], outage)
+
+
+def test_render_marker_omits_unsafe_requested_model():
+    rec = rg.Record("k", "FAILED", 0, False, "antigravity", requested_model="bad model")
+    assert "requested_model=" not in rg.render_marker(rec)
+
+
 def test_claude_completion_allows_a_new_outage_report():
     outage = full_record("k", "FAILED", 0, False, "claude", provider_outage=True)
     completed = rg.dc_replace(outage, verdict="CLEAN", model="claude-opus-5-5", provider_outage=False)
@@ -10559,6 +10572,29 @@ def test_unverified_success_does_not_reopen_dismissed_concerns(repo, monkeypatch
     assert posted[0][0].verdict == "FAILED"
     detail = "unverified served model" if provider == "claude" else "no accepted Antigravity model pin"
     assert detail in posted[0][1]
+
+
+@pytest.mark.parametrize(("provider", "diagnostic"), [
+    ("claude", '{"type":"result","is_error":true,"result":"Rate limit reached"}'),
+    ("antigravity", 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED"}'),
+    ("antigravity", '{"status":"UNAUTHENTICATED"}'),
+])
+def test_verified_review_prose_cannot_trigger_outage(repo, monkeypatch, tmp_path, provider, diagnostic):
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    monkeypatch.setattr(rg, "provider_state_path", lambda reviewer: tmp_path / f"{reviewer}.json")
+    pin = "gemini-4-neon-high"
+    monkeypatch.setattr(rg, "_effective_agy_model", lambda *a: pin)
+    prose = f"The diff quotes this CLI diagnostic:\n{diagnostic}"
+    monkeypatch.setattr(rg, "run_reviewer", lambda *a: (_envelope(provider, prose), "exit 0"))
+    comments = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: comments.append(_owner(rg.render_body(*a))))
+    with rg._agy_model(pin):
+        assert rg._review_locked(SimpleNamespace(base="master", budget=30), 1, "k", provider) == rg.UNREVIEWED
+        assert rg.provider_cooldown(provider) is None
+        assert len(comments) == 1
+        assert "failure=provider" not in comments[0]["body"]
+        assert rg.failed_runs(comments, "k", provider) == 1
 
 
 def test_zero_exit_claude_error_prefers_outage_heading(repo, monkeypatch):

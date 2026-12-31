@@ -826,8 +826,9 @@ class Record:
 
 def render_marker(r: Record) -> str:
     model = f" model={r.model}" if r.model else ""
-    if r.requested_model and r.verdict == "FAILED" and r.reviewer == "antigravity":
-        model += f" requested_model={marker_model(r.requested_model)}"
+    requested_model = marker_model(r.requested_model)
+    if requested_model and r.verdict == "FAILED" and r.reviewer == "antigravity":
+        model += f" requested_model={requested_model}"
     failure = " failure=provider" if r.provider_outage and r.verdict == "FAILED" else ""
     provenance = "".join(f" {name}={getattr(r, name)}" for name in
                          ("head", "base", "scope", "review_id", "from_head", "from_key")
@@ -6226,7 +6227,8 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     minutes = (time.monotonic() - t0) / 60
     # Failed attempts never establish completed coverage. Preserve concrete
     # findings and explicit scope requests even in partial provider JSON.
-    answer = _review_answer(text, note, out_dir)
+    raw_output = text
+    answer = _review_answer(raw_output, note, out_dir)
     agy_pin = _effective_agy_model(out_dir) if reviewer == "antigravity" else ""
     review_model = ""
     unverified_clean = False
@@ -6268,13 +6270,13 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         result.write(text if parsed else f"{note}\n\n{text}")
     if parsed is None:
         outage = False
-        if not scope_declined:
+        if not scope_declined and not review_model:
             if reviewer == "antigravity":
                 with _agy_model(eff_agy_raw):
-                    outage = remember_unavailable(reviewer, text, note,
+                    outage = remember_unavailable(reviewer, raw_output, note,
                                                   invalid_model=(out_dir / "agy-invalid-model.txt").exists())
             else:
-                outage = remember_unavailable(reviewer, text, note)
+                outage = remember_unavailable(reviewer, raw_output, note)
         partial = 0 if unverified_clean and not scope_declined else partial_finding_count(answer)
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
                      model="" if reviewer == "antigravity" else review_model,
@@ -6567,6 +6569,7 @@ def _already_reported(comments, rec: Record) -> bool:
         if trusted_review_comment(comment) and (prior := comment_record(comment)):
             if (prior.key, prior.reviewer) == (rec.key, rec.reviewer) and (
                 rec.reviewer != "antigravity" or prior.retry_model() == rec.retry_model()
+                or (prior.verdict == "FINDINGS" and not prior.retry_model())
             ):
                 return prior.verdict == "FAILED" and _outage_record(prior, comment["body"])
     return False
