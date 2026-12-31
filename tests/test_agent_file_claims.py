@@ -55,7 +55,13 @@ async def database(live_postgres_backend, monkeypatch):
     async with live_postgres_backend.acquire() as conn:
         await conn.execute("TRUNCATE core.file_claims")
     monkeypatch.setattr("src.db.get_db", lambda: live_postgres_backend)
-    return live_postgres_backend
+    existing = asyncio.all_tasks()
+    yield live_postgres_backend
+    # HTTP dispatch schedules audit.tool_usage writes on this test's loop.
+    # Let them commit before backend teardown, or the next fixture's
+    # TRUNCATE can block on a connection left holding a row-exclusive lock.
+    await asyncio.gather(*(task for task in asyncio.all_tasks() - existing
+                           if task.get_name() == "persist_tool_usage"))
 
 
 @pytest.fixture
