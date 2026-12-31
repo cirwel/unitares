@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deploy:** ships `scripts/ops/deploy-tree-lock`, which keeps the Git-tracked files of a deployment checkout read-only at rest (untracked runtime state stays writable). The tree list is empty by default; name trees with `DEPLOY_TREE_LOCK_DIRS` or arguments. `deploy-lib.sh` fast-forwards and recovery resets now unlock and relock a locked tree through `UNITARES_DEPLOY_TREE_LOCK` (`auto` uses the bundled script) and run unchanged when no lock tool is installed (#3735, #3745).
 - **knowledge:** the plain PostgreSQL knowledge backend now does everything the AGE backend did: semantic and hybrid search, connectivity scoring, similar-by-tag, linking, orphan and stale queries, batch archival, concepts and `/v1/knowledge/flow`, with `confidence`, `archived_at` and `archive_reason` kept on each discovery (migration 089, which backfills them and missing edges from an AGE graph when one exists). `UNITARES_EMBEDDING_RUNTIME=numpy` now works on any PostgreSQL install, not only the `unitares` command's own database, running `all-MiniLM-L6-v2` without PyTorch or pgvector; `UNITARES_EMBEDDING_RUNTIME=none` is honoured everywhere (#3749).
 - **consult:** `UNITARES_CONSULT_MODEL_HINTS` (comma-separated model IDs, empty by default) publishes up to three local model examples in the `consult` `model` description, so an agent can pick a local model in one call. The examples set no default and restrict no choice, and registration never queries the model server for them. The `call_model` migration notice now names HF model selection alongside `temperature` and `max_tokens` (#3816).
+- **knowledge diagnostics:** `scripts/diagnostics/kg_integrity.py` reports knowledge-graph integrity from a read-only PostgreSQL snapshot: links, supersession, tag projection, concept membership and embedding coverage. JSON output defaults to aggregate counts. Optional checks compare retained AGE label tables with SQL (`--compare-age`) and re-encode a bounded sample with cached local weights (`--check-content N`). It writes nothing and needs no AGE runtime (#3789).
 ### Changed
 - `docs/CHANGELOG.md` now covers the current major version only. The `3.0.0` to `4.1.0` entries are unchanged in the changelog tagged at `v5.2.0`, which the file links to (#3683).
 - **check-ins (`#3460` step 3):** The live check-in wording experiment is off unless `UNITARES_CHECKIN_EXPERIMENT_ID` is set. It varied `tools/list` text, which the stateless `/mcp/` transport cannot attribute to a session, so no session was eligible for comparison. Recorded rows are kept and the metrics reader still reports them (#3630).
@@ -193,6 +194,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <!-- changelog-coverage-exempt: #3821 no-user-effect -->
 <!-- changelog-coverage-exempt: #3835 no-user-effect -->
 <!-- changelog-coverage-exempt: #3836 no-user-effect -->
+<!-- changelog-coverage-exempt: #3842 no-user-effect -->
 <!-- plugin-bundle-recut: v0.4.114 -->
 
 ---
