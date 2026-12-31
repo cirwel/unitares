@@ -393,9 +393,12 @@ def test_pull_request_limits(github, tracked, monkeypatch):
     assert len(github.seen) == sent
 
 
-def test_client_ignores_environment_and_redirects(github, tracked, monkeypatch):
+def test_no_credentials_or_redirects(tmp_path, github, tracked, monkeypatch):
     import httpx
 
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine api.github.com login someone password secret\n")
+    monkeypatch.setenv("NETRC", str(netrc))
     project, _ = tracked
     made = []
     real = httpx.Client
@@ -406,8 +409,6 @@ def test_client_ignores_environment_and_redirects(github, tracked, monkeypatch):
 
     monkeypatch.setattr(httpx, "Client", client)
     assert not project.resume().needs_review
-    # No .netrc, proxy or certificate settings from the environment.
-    assert made[0]["trust_env"] is False
     assert made[0]["follow_redirects"] is False
     assert all("authorization" not in request.headers for request in github.seen)
 
@@ -428,8 +429,9 @@ def test_save_with_unreadable_pull_request(tmp_path, brief, github, status, refu
     assert saved.pulls == {PR: None}
     github.pulls[3819] = pull_json()
     report = project.resume()
-    assert report.pulls[PR].status == "changed"
-    assert f"{PR} unknown at save -> open at" in report.render()
+    assert report.pulls[PR].status == "unverified"
+    assert report.needs_review
+    assert f"[unverified] {PR} unknown at save, now open at" in report.render()
 
 
 def test_stale_save_sends_no_request(tmp_path, github, tracked, brief):
@@ -525,9 +527,45 @@ def test_cli_reports_pull_requests(tmp_path, brief, github, monkeypatch, capsys)
     code, out = run("resume", "--json")
     assert code == 1
     result = json.loads(out.out)
-    assert result["pulls"][PR]["status"] == "changed"
+    assert result["pulls"][PR]["status"] == "unverified"
     assert result["pulls"][PR]["now"]["state"] == "merged"
     assert result["snapshot"]["pulls"] == {PR: None}
     code, out = run("resume", "--offline")
     assert code == 1
     assert "not checked, offline" in out.out
+
+
+def test_save_rechecks_revision_under_lock(
+    tmp_path, github, tracked, brief, monkeypatch
+):
+    from unitares_sdk import workspace as module
+
+    project, first = tracked
+    read = module._read_pulls
+
+    def competing_save(urls, **kwargs):
+        monkeypatch.setattr(module, "_read_pulls", read)
+        brief.next_action = "Saved by another writer"
+        project.save(brief, expected=first.revision)
+        return read(urls, **kwargs)
+
+    monkeypatch.setattr(module, "_read_pulls", competing_save)
+    brief.pull_requests = [PR]
+    with pytest.raises(ValueError, match="conflict"):
+        project.save(brief, expected=first.revision)
+    assert project.resume().snapshot.brief.next_action == "Saved by another writer"
+
+
+def test_deadline_stops_a_slow_body(github, tracked, monkeypatch):
+    from types import SimpleNamespace
+
+    import httpx
+
+    from unitares_sdk import workspace as module
+
+    project, _ = tracked
+    clock = iter(range(0, 1000, 20))
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    body = json.dumps(pull_json()).encode()
+    github.pulls[3819] = httpx.Response(200, content=iter([body[:10], body[10:]]))
+    assert project.resume().pulls[PR].reason == "timeout"

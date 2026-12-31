@@ -133,14 +133,17 @@ class PullState(BaseModel):
 
 
 class PullCheck(BaseModel):
-    status: Literal["unchanged", "changed", "unavailable"]
+    # unverified: GitHub could not report it at save, so there is no baseline.
+    status: Literal["unchanged", "changed", "unverified", "unavailable"]
     now: PullState | None = None
     reason: Reason | None = None
 
 
 class Snapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    # Version 2 adds pull requests. Records without them stay version 1.
+    # Each record uses the lowest version that can represent it, so older
+    # readers keep working on records that need nothing newer. Version 2 adds
+    # pull requests.
     version: Literal[1, 2]
     revision: UUID
     saved_at: datetime
@@ -180,6 +183,8 @@ class Report(BaseModel):
         before = saved.describe() if saved else "unknown at save"
         if check.status == "unavailable":
             detail = f"{REASONS[check.reason or 'network']}, saved {before}"
+        elif check.status == "unverified" and check.now:
+            detail = f"{before}, now {check.now.describe()}"
         elif check.status == "changed" and check.now:
             detail = f"{before} -> {check.now.describe()}"
         else:
@@ -318,7 +323,7 @@ def _read_pull(client: Any, url: str, deadline: float) -> PullState:
 def _read_pulls(
     urls: list[str], *, offline: bool = False
 ) -> dict[str, PullState | PullError]:
-    """Ask GitHub's public API, without credentials, proxies or redirects."""
+    """Ask GitHub's public API, without credentials or redirects."""
     if offline or not urls:
         return {url: PullError("offline") for url in urls}
     import httpx
@@ -327,8 +332,9 @@ def _read_pulls(
     results: dict[str, PullState | PullError] = {}
     with httpx.Client(
         transport=_TRANSPORT,
-        # Ignore .netrc, proxy and certificate settings from the environment.
-        trust_env=False,
+        # The environment's proxy and certificate settings apply, since agent
+        # sandboxes often reach GitHub only through a proxy. httpx sends no
+        # credentials it is not given (it reads .netrc only through NetRCAuth).
         follow_redirects=False,
         timeout=5.0,
         headers={
@@ -461,10 +467,15 @@ class Workspace:
                     status="unavailable", reason=result.reason
                 )
             else:
-                same = result == snapshot.pulls[url]
-                report.pulls[url] = PullCheck(
-                    status="unchanged" if same else "changed", now=result
+                saved = snapshot.pulls[url]
+                status = (
+                    "unverified"
+                    if saved is None
+                    else "unchanged"
+                    if result == saved
+                    else "changed"
                 )
+                report.pulls[url] = PullCheck(status=status, now=result)
         if self._read().revision != snapshot.revision:
             raise ValueError("brief replaced during verification, resume again")
         return report

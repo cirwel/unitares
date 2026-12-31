@@ -348,10 +348,15 @@ When the next step depends on a public GitHub pull request, list it as
 `"pull_requests": ["https://github.com/OWNER/REPO/pull/NUMBER"]` (at most 8).
 Save records whether it is open, closed or merged, whether it is a draft and
 its head commit. Resume reads them again, so a merge, close, draft change or
-new push since the save needs review. Save refuses a pull request that GitHub
-cannot find or that has moved. If GitHub cannot answer for another reason,
-save records the state as unknown and resume flags it. Save also names any
-pull request URL in the text that is not listed.
+new push since the save needs review. A match covers only the state, draft
+flag and head commit, not reviews, checks, labels or comments. Save refuses a
+pull request that GitHub cannot find or that has moved. If GitHub cannot answer
+for another reason, save records the state as unknown and resume reports it as
+unverified. Save also names any
+pull request URL in the text that is not listed. Pull requests need a release
+after 0.7.2 or a checkout: `python -I -m unitares_sdk.workspace . resume --help`
+then lists `--offline`. SDK 0.7.2 stops with an error on a brief that lists
+them.
 
 For automation, use `resume --json`. Exit 0 means all listed files and pull
 requests matched, 1 means pause and review the sources and 2 means stop on an
@@ -387,8 +392,8 @@ sharing. No credentials, source contents or agent identity are collected
 automatically. No server or KG publication is involved. Nothing leaves the
 machine except, for each listed pull request, one unauthenticated request to
 GitHub's public API at save and at resume. GitHub sees the repository, the
-number and your IP address. The request sends no credentials, ignores proxy
-settings and follows no redirects. Private repositories report not found, and
+number and your IP address. The request sends no credentials and follows no
+redirects. It uses the environment's proxy and certificate settings. Private repositories report not found, and
 GitHub allows 60 unauthenticated requests an hour per IP address. `--offline`
 skips the requests, and resume then flags each listed pull request. Use a trusted local filesystem with
 directory locking and directory sync support. The record is editable by its owner and provides no

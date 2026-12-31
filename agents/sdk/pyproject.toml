@@ -26,7 +26,8 @@ dependencies = [
     # against `httpx2`, which arrives as an mcp dependency — the SDK never
     # imports either directly, it asks `_mcp_httpx.mcp_httpx()` which one the
     # installed transport expects. Keep this declared so a 1.x install does
-    # not rely on mcp's transitive graph for it.
+    # not rely on mcp's transitive graph for it. The Workspace module also
+    # imports httpx directly, to read pull requests from GitHub.
     "httpx>=0.27.0,<1.0.0",
     # Widened past 2.0 by the httpx2 injection port. Also required so a
     # constrained `pip install` of this package does not hard-error when
