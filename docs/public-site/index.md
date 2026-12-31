@@ -79,8 +79,8 @@ What each UNITARES term means, defined by the question it answers.
 
 - [server v5.2.0](https://github.com/cirwel/unitares/releases/tag/v5.2.0)
 - [Server on PyPI](https://pypi.org/project/unitares/): `uvx unitares`
-- [Python SDK 0.7.1](https://pypi.org/project/unitares-sdk/0.7.1/):
-  `pip install unitares-sdk==0.7.1`
+- [Python SDK 0.7.2](https://pypi.org/project/unitares-sdk/0.7.2/):
+  `pip install unitares-sdk==0.7.2`
 - [Container](https://github.com/cirwel/unitares/pkgs/container/unitares):
   `ghcr.io/cirwel/unitares:v5.2.0`
 - [Compatibility matrix](https://github.com/cirwel/unitares/blob/master/docs/COMPATIBILITY.md)
