@@ -2,6 +2,10 @@
 
 [← Installation](02-install.md) · [Manual index](README.md) · [Next: Integrating agents →](04-integrating-agents.md)
 
+This chapter describes a build from current source. For a packaged install,
+[check your version](02-install.md#what-your-version-supports) before using
+file claims or changing search settings.
+
 ## 3.1 Starting it
 
 ```bash
@@ -167,7 +171,7 @@ curl -i https://gov.example.org/mcp/ -H 'Accept: text/event-stream'
 
 ### Search and retrieval flags
 
-Every install surface uses `postgres` with `UNITARES_EMBEDDING_RUNTIME=numpy`
+Fresh builds from this source use `postgres` with `UNITARES_EMBEDDING_RUNTIME=numpy`
 (pure-NumPy `all-MiniLM-L6-v2` + PostgreSQL FTS; pass `search_mode="fts"` to
 force FTS or set `UNITARES_EMBEDDING_RUNTIME=none`). For multilingual `bge-m3`
 with `pgvector` HNSW and hybrid fusion, overlay `docker-compose.full.yml` or
@@ -178,7 +182,7 @@ install `pip install -e ".[embeddings]"`.
 | `UNITARES_KNOWLEDGE_BACKEND` | `postgres` (canonical default; `age` is a deprecated alias) storing findings, tags, and edges (`related`, `responds_to`, `supersedes`) in `knowledge.discoveries`, `knowledge.discovery_tags`, and `knowledge.discovery_edges` without Apache AGE |
 | `UNITARES_EMBEDDING_RUNTIME` | `numpy` (pure-NumPy MiniLM over plain PostgreSQL), `none` (FTS-only), or unset (`sentence-transformers` + optional `pgvector`) |
 | `UNITARES_EMBEDDING_MODEL` | `sentence-transformers` model when `UNITARES_EMBEDDING_RUNTIME` is unset (e.g. `bge-m3`; unset uses `minilm`, keeping semantic search on) |
-| `UNITARES_ENABLE_HYBRID` | `1` enables reciprocal-rank fusion of semantic + FTS results (off by default; needs semantic search) |
+| `UNITARES_ENABLE_HYBRID` | `1` enables reciprocal-rank fusion of semantic + FTS results (on for local installs with MiniLM, off in base Compose) |
 | `UNITARES_ENABLE_RERANKER` | `1` cross-encoder re-scoring via `UNITARES_RERANKER_MODEL` (off by default; needs `sentence-transformers`) |
 | `UNITARES_ENABLE_RELATED_EXPANSION` | Off by default; leave off. Expands results via stored `related_to` tag-overlap links, creating a link-count feedback loop (see `related_expansion_enabled` in `src/retrieval.py`). Deprecated alias `UNITARES_ENABLE_GRAPH_EXPANSION` is still read when unset |
 
@@ -209,7 +213,7 @@ specifies the `postgres` role and password rather than a trust-auth DSN.
 
 ## 3.8 Parts you can switch on or off
 
-Docker quickstart runs the server, PostgreSQL (`pgcrypto` and `pg_trgm`
+The Docker quickstart built from this checkout runs the server, PostgreSQL (`pgcrypto` and `pg_trgm`
 required, optional `pgvector`; Apache AGE retired), Redis, the lease plane, and
 pure-NumPy MiniLM search (`UNITARES_EMBEDDING_RUNTIME=numpy`). Heavier or
 decision-changing parts stay off by default.
