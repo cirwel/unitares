@@ -38,15 +38,6 @@ CREATE TABLE IF NOT EXISTS core.registry_versions (
     last_xact  xid8
 );
 
--- Re-runnable: drop the cascading foreign key an earlier draft added.
-ALTER TABLE core.registry_versions
-    DROP CONSTRAINT IF EXISTS registry_versions_agent_id_fkey;
-DELETE FROM core.registry_versions rv
- WHERE NOT EXISTS (SELECT 1 FROM core.agents a WHERE a.id = rv.agent_id);
-
-COMMENT ON TABLE core.registry_versions IS
-    'Commit-ordered per-agent version of core.agents + core.identities, bumped once per writing transaction at commit (migration 093).';
-
 CREATE OR REPLACE FUNCTION core.note_registry_write()
 RETURNS TRIGGER AS $$
 DECLARE
@@ -133,6 +124,19 @@ CREATE CONSTRAINT TRIGGER trg_identities_registry_version
     AFTER INSERT OR UPDATE OR DELETE ON core.identities
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION core.bump_registry_version();
+
+-- Statements that lock core.registry_versions itself come after the trigger
+-- DDL on core.agents and core.identities, so a re-run takes table locks in
+-- the same order a registry writer's commit does (agents/identities first,
+-- then registry_versions) and cannot deadlock with one.
+-- Re-runnable: drop the cascading foreign key an earlier draft added.
+ALTER TABLE core.registry_versions
+    DROP CONSTRAINT IF EXISTS registry_versions_agent_id_fkey;
+DELETE FROM core.registry_versions rv
+ WHERE NOT EXISTS (SELECT 1 FROM core.agents a WHERE a.id = rv.agent_id);
+
+COMMENT ON TABLE core.registry_versions IS
+    'Commit-ordered per-agent version of core.agents + core.identities, bumped once per writing transaction at commit (migration 093).';
 
 INSERT INTO core.registry_versions (agent_id, version)
 SELECT id, 0 FROM core.agents

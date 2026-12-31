@@ -62,6 +62,27 @@ def test_no_runtime_code_or_migration_forces_immediate_constraints():
     assert not offenders, offenders
 
 
+def test_migration_093_locks_registry_versions_after_the_registry_tables():
+    """A re-run must take table locks in a writer's commit order.
+
+    Writers hold core.agents / core.identities locks and touch
+    core.registry_versions only at commit, so every statement that locks
+    core.registry_versions must follow the trigger DDL on the other two.
+    """
+    sql = MIGRATION.read_text(encoding="utf-8")
+    last_registry_ddl = max(
+        sql.index("CREATE CONSTRAINT TRIGGER trg_agents_registry_version"),
+        sql.index("CREATE CONSTRAINT TRIGGER trg_identities_registry_version"),
+    )
+    for statement in (
+        "ALTER TABLE core.registry_versions",
+        "DELETE FROM core.registry_versions rv",
+        "COMMENT ON TABLE core.registry_versions",
+        "INSERT INTO core.registry_versions (agent_id, version)",
+    ):
+        assert sql.index(statement) > last_registry_ddl, statement
+
+
 def test_migration_093_uses_zero_postgres_extensions():
     bundled = local_install._bundled_sql(MIGRATION)
     code_only = "\n".join(line.split("--")[0] for line in bundled.splitlines())
