@@ -53,7 +53,7 @@ commands, so uninstalling the old distribution second removes those commands.
 [`releases/archive/CHANGELOG-pre-3.0.md`](releases/archive/CHANGELOG-pre-3.0.md)
 (`2.22.1` and earlier).
 
-- [Python SDK 0.7.2](https://github.com/cirwel/unitares/tree/sdk-v0.7.2/agents/sdk)
+- Python SDK `0.7.2` ([source](https://github.com/cirwel/unitares/tree/sdk-v0.7.2/agents/sdk))
   adds the [Workspace API](https://github.com/cirwel/unitares/blob/sdk-v0.7.2/agents/sdk/WORKSPACE.md)
   for saving a local project brief and checking linked files on resume. Compared
   with 0.7.1, `GovernanceAgent` can also resume with a saved keyed session ID
