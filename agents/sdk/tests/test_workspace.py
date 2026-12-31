@@ -269,3 +269,265 @@ def test_sync_failure_reports_publication(tmp_path, brief, monkeypatch, fail_dir
         project.save(brief)
     assert (tmp_path / RECORD).exists() == fail_directory
     assert not list(tmp_path.glob(RECORD + ".*"))
+
+
+PR = "https://github.com/cirwel/unitares/pull/3819"
+OTHER = "https://github.com/cirwel/unitares/pull/3778"
+SHA = "a" * 40
+
+
+def pull_json(number=3819, state="open", merged=False, draft=False, sha=SHA):
+    return {
+        "number": number,
+        "state": state,
+        "merged": merged,
+        "draft": draft,
+        "head": {"sha": sha, "ref": "topic"},
+        "title": "Ignored",
+    }
+
+
+@pytest.fixture
+def github(monkeypatch):
+    """Answer pull request reads from a table and record each request."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    from unitares_sdk import workspace as module
+
+    fake = SimpleNamespace(pulls={}, seen=[])
+
+    def handler(request):
+        fake.seen.append(request)
+        answer = fake.pulls.get(int(request.url.path.rsplit("/", 1)[1]))
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, httpx.Response):
+            return answer
+        return httpx.Response(200, json=answer) if answer else httpx.Response(404)
+
+    monkeypatch.setattr(module, "_TRANSPORT", httpx.MockTransport(handler))
+    return fake
+
+
+@pytest.fixture
+def tracked(tmp_path, brief, github):
+    github.pulls[3819] = pull_json()
+    brief.pull_requests = [PR]
+    project = Workspace(tmp_path)
+    return project, project.save(brief)
+
+
+def test_merged_pull_request_needs_review(tmp_path, github, tracked):
+    project, saved = tracked
+    record = json.loads((tmp_path / RECORD).read_text())
+    assert record["version"] == 2
+    assert record["pulls"] == {PR: {"state": "open", "draft": False, "head": SHA}}
+    assert not project.resume().needs_review
+    request = github.seen[0]
+    assert str(request.url) == "https://api.github.com/repos/cirwel/unitares/pulls/3819"
+    github.pulls[3819] = pull_json(state="closed", merged=True)
+    report = project.resume()
+    assert report.needs_review
+    assert report.pulls[PR].status == "changed"
+    assert report.pulls[PR].now.state == "merged"
+    assert f"[changed] {PR} open at aaaaaaaaaaaa -> merged at aaaaaaaaaaaa" in (
+        report.render()
+    )
+    assert project.resume().snapshot == saved
+
+
+@pytest.mark.parametrize(
+    "now",
+    [pull_json(sha="b" * 40), pull_json(draft=True), pull_json(state="closed")],
+)
+def test_push_draft_or_close_needs_review(github, tracked, now):
+    project, _ = tracked
+    github.pulls[3819] = now
+    assert project.resume().pulls[PR].status == "changed"
+
+
+def _responses():
+    import httpx
+
+    moved = "https://api.github.com/repositories/1/pulls/3819"
+    return [
+        (httpx.Response(301, headers={"location": moved}), "moved"),
+        (httpx.Response(404), "not_found"),
+        (httpx.Response(403, headers={"x-ratelimit-remaining": "0"}), "rate_limited"),
+        (httpx.Response(429), "rate_limited"),
+        (httpx.Response(500), "bad_response"),
+        (httpx.Response(200, content=b"not json"), "bad_response"),
+        (httpx.Response(200, json=pull_json(number=1)), "bad_response"),
+        (httpx.Response(200, json=pull_json(merged="yes")), "bad_response"),
+        (httpx.Response(200, json=pull_json(merged=True)), "bad_response"),
+        (httpx.Response(200, json=pull_json(sha="xyz")), "bad_response"),
+        (httpx.ConnectError("down"), "network"),
+        (httpx.ReadTimeout("slow"), "timeout"),
+    ]
+
+
+@pytest.mark.parametrize("answer, reason", _responses())
+def test_unreadable_pull_request_needs_review(github, tracked, answer, reason):
+    from unitares_sdk.workspace import PullCheck
+
+    project, _ = tracked
+    github.pulls[3819] = answer
+    report = project.resume()
+    assert report.pulls[PR] == PullCheck(status="unavailable", reason=reason)
+    assert report.needs_review
+
+
+def test_pull_request_limits(github, tracked, monkeypatch):
+    from unitares_sdk import workspace as module
+
+    project, _ = tracked
+    monkeypatch.setattr(module, "PULL_BYTES", 64)
+    assert project.resume().pulls[PR].reason == "bad_response"
+    monkeypatch.setattr(module, "PULL_BYTES", 2**20)
+    monkeypatch.setattr(module, "PULL_SECONDS", 0)
+    sent = len(github.seen)
+    assert project.resume().pulls[PR].reason == "timeout"
+    assert project.resume(offline=True).pulls[PR].reason == "offline"
+    assert len(github.seen) == sent
+
+
+def test_client_ignores_environment_and_redirects(github, tracked, monkeypatch):
+    import httpx
+
+    project, _ = tracked
+    made = []
+    real = httpx.Client
+
+    def client(**kwargs):
+        made.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client)
+    assert not project.resume().needs_review
+    # No .netrc, proxy or certificate settings from the environment.
+    assert made[0]["trust_env"] is False
+    assert made[0]["follow_redirects"] is False
+    assert all("authorization" not in request.headers for request in github.seen)
+
+
+@pytest.mark.parametrize("status, refused", [(404, True), (301, True), (429, False)])
+def test_save_with_unreadable_pull_request(tmp_path, brief, github, status, refused):
+    import httpx
+
+    github.pulls[3819] = httpx.Response(status, headers={"location": PR})
+    brief.pull_requests = [PR]
+    project = Workspace(tmp_path)
+    if refused:
+        with pytest.raises(ValueError, match="cannot check"):
+            project.save(brief)
+        assert not (tmp_path / RECORD).exists()
+        return
+    saved = project.save(brief)
+    assert saved.pulls == {PR: None}
+    github.pulls[3819] = pull_json()
+    report = project.resume()
+    assert report.pulls[PR].status == "changed"
+    assert f"{PR} unknown at save -> open at" in report.render()
+
+
+def test_stale_save_sends_no_request(tmp_path, github, tracked, brief):
+    project, _ = tracked
+    sent = len(github.seen)
+    with pytest.raises(ValueError, match="conflict"):
+        project.save(brief)
+    assert len(github.seen) == sent
+    assert project.save(brief, expected=tracked[1].revision, offline=True).pulls == {
+        PR: None
+    }
+    assert len(github.seen) == sent
+
+
+def test_record_without_pull_requests_keeps_version_1(
+    tmp_path, brief, capsys, monkeypatch
+):
+    from unitares_sdk import workspace
+
+    Workspace(tmp_path).save(brief)
+    record = json.loads((tmp_path / RECORD).read_text())
+    assert record["version"] == 1
+    assert set(record) == {"version", "revision", "saved_at", "brief", "hashes"}
+    assert "pull_requests" not in record["brief"]
+    monkeypatch.setattr(sys, "argv", ["workspace", str(tmp_path), "resume", "--json"])
+    assert workspace.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert set(out) == {"snapshot", "checks", "needs_review"}
+    assert "pull_requests" not in out["snapshot"]["brief"]
+
+
+def test_inconsistent_pull_records(tmp_path, github, tracked):
+    project, _ = tracked
+    record = json.loads((tmp_path / RECORD).read_text())
+    (tmp_path / RECORD).write_text(json.dumps({**record, "version": 1}))
+    with pytest.raises(ValueError, match="version 2"):
+        project.resume()
+    (tmp_path / RECORD).write_text(json.dumps({**record, "pulls": {}}))
+    with pytest.raises(ValueError, match="incomplete"):
+        project.resume()
+
+
+@pytest.mark.parametrize(
+    "urls",
+    [
+        ["http://github.com/a/b/pull/1"],
+        ["https://github.com/a/b/pull/0"],
+        ["https://github.com/a/b/pull/01"],
+        ["https://github.com/a/b/pulls/1"],
+        ["https://github.com/a/b/issues/1"],
+        ["https://github.com/a/../pull/1"],
+        ["https://github.com/a/./pull/1"],
+        ["https://github.com/-a/b/pull/1"],
+        ["https://github.com/a--b/c/pull/1"],
+        ["https://github.com/" + "a" * 40 + "/b/pull/1"],
+        ["https://github.com/a/b/pull/1/"],
+        ["https://github.com/a/b/pull/1?x=1"],
+        ["https://github.com/a/b/pull/1#c"],
+        ["https://github.com.evil/a/b/pull/1"],
+        ["https://api.github.com/a/b/pull/1"],
+        [PR, PR.replace("cirwel", "Cirwel")],
+        [f"https://github.com/a/b/pull/{n}" for n in range(1, 10)],
+    ],
+)
+def test_invalid_pull_requests(brief, urls):
+    with pytest.raises(ValueError):
+        Brief(**{**brief.model_dump(), "pull_requests": urls})
+
+
+def test_cli_reports_pull_requests(tmp_path, brief, github, monkeypatch, capsys):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    import httpx
+
+    from unitares_sdk import workspace
+
+    def run(*args, data=b""):
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(data)))
+        monkeypatch.setattr(sys, "argv", ["workspace", str(tmp_path), *args])
+        code = workspace.main()
+        return code, capsys.readouterr()
+
+    github.pulls[3819] = httpx.Response(429)
+    brief.pull_requests = [PR]
+    brief.next_action = f"Follow {PR} and {OTHER}."
+    code, out = run("save", data=brief.model_dump_json().encode())
+    assert code == 0
+    assert f"Saved {PR} as unknown" in out.err
+    assert f"Not checked: {OTHER}" in out.err
+    assert f"Not checked: {PR}" not in out.err
+    github.pulls[3819] = pull_json(state="closed", merged=True)
+    code, out = run("resume", "--json")
+    assert code == 1
+    result = json.loads(out.out)
+    assert result["pulls"][PR]["status"] == "changed"
+    assert result["pulls"][PR]["now"]["state"] == "merged"
+    assert result["snapshot"]["pulls"] == {PR: None}
+    code, out = run("resume", "--offline")
+    assert code == 1
+    assert "not checked, offline" in out.out
