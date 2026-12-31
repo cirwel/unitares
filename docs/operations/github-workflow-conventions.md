@@ -647,9 +647,11 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
   follow-up reviewer's family.
 - **Family credit & supplemental reviewers:**
   - Native Codex / Codex CLI = `openai`; Claude = `anthropic`; Gemini =
-    `google`; Antigravity = recorded model's family (hosted GPT-OSS = `openai`;
-    Gemma = supplemental). Run Antigravity via `review.sh` so the model is
-    recorded — manual `record` named `agy`/`antigravity` earns no credit.
+    `google`; Antigravity = the family of the eligible model pin kept by a
+    completed run (hosted GPT-OSS = `openai`). Run Antigravity via `review.sh`
+    to record the pin. Direct reviews and first-pass sweeps skip pins that
+    cannot earn credit, including Gemma and `default`. Manual `record` named
+    `agy`/`antigravity` earns no credit.
   - Except for hosted Muse, manual review names must identify one family (`gemini-council`,
     `gpt-5-reviewer`, `claude-reviewer`); `council` gets no credit. Manually
     named GPT-OSS and local reviews are supplemental by default. Findings

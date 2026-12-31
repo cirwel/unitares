@@ -1737,8 +1737,8 @@ def test_pr_fields_carries_the_body():
 
 
 def test_an_unknown_author_family_excludes_no_reviewer(monkeypatch, tmp_path):
-    # Neither side known: agy runs an unclassified model on a contributor branch.
-    calls = _author_sweep(monkeypatch, tmp_path, "kenny/x", ["antigravity"], agy_model="mystery-model")
+    calls = _author_sweep(monkeypatch, tmp_path, "kenny/x", ["antigravity"],
+                          agy_model=rg.AGY_FAMILY_MODELS["google"])
     assert len(calls) == 1 and calls[0][1]["env"]["UNITARES_REVIEWER"] == "antigravity"
 
 
@@ -2398,6 +2398,13 @@ def test_outage_deduplication_requires_same_trusted_diff_provider_and_model():
         assert not rg._already_reported([_comment(rg.dc_replace(rec, **changes))], rec)
     completed = rg.dc_replace(rec, verdict="CLEAN", provider_outage=False)
     assert not rg._already_reported([_comment(rec), _comment(completed)], rec)
+
+
+def test_claude_completion_allows_a_new_outage_report():
+    outage = full_record("k", "FAILED", 0, False, "claude", provider_outage=True)
+    completed = rg.dc_replace(outage, verdict="CLEAN", model="claude-opus-5-5", provider_outage=False)
+    assert rg._already_reported([_comment(outage)], outage)
+    assert not rg._already_reported([_comment(outage), _comment(completed)], outage)
 
 
 @pytest.mark.parametrize("provider", ["claude", "antigravity"])
@@ -5271,52 +5278,43 @@ def test_supplemental_agy_default_leaves_the_hosted_lane_available(monkeypatch, 
     assert rg.agy_family_lanes("b", {"openai"}, {"anthropic"}, [], "k") == []
 
 
-@pytest.mark.parametrize("joining", [False, True])
-@pytest.mark.parametrize("verdict,expected", [("CLEAN", 0), ("FINDINGS", 1)])
-def test_supplemental_agy_reuses_its_result_without_rerolling(repo, monkeypatch, joining, verdict, expected):
-    key = "k" * 64
-    model = "gemma4:latest"
-    monkeypatch.setenv("REVIEW_AGY_MODEL", model)
-    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
-    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
-    rec = full_record(key, verdict, expected, False, "antigravity", model=model)
-    reads = iter([[], [_comment(rec)]] if joining else [[_comment(rec)]])
-    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, [_comment(rec)]))
-    if joining:
-        # The peer finishes between the initial read and lock acquisition.
-        monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
-    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: pytest.fail("duplicated a supplemental review"))
-    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
-    assert rg.cmd_review(args) == expected
+@pytest.mark.parametrize("pin", ["gemma4:latest", "gemini bad pin"])
+def test_cmd_review_refuses_ineligible_agy_pin_before_locking(monkeypatch, capsys, pin):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
+    monkeypatch.setattr(rg, "_resolve", lambda *a: (1, "o/r", "k", "codex/x"))
+    monkeypatch.setattr(rg, "_open_review_lock", lambda *a, **kw: pytest.fail("locked an ineligible pin"))
+    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False)
+    assert rg.cmd_review(args) == rg.UNREVIEWED
+    assert "eligible model pin" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("already_posted", [False, True])
-@pytest.mark.parametrize("verdict", ["CLEAN", "FAILED"])
-def test_supplemental_join_cannot_take_a_hosted_result(repo, monkeypatch, already_posted, verdict):
-    key = "k" * 64
-    monkeypatch.setenv("REVIEW_AGY_MODEL", "gemma4:latest")
-    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
-    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
-    hosted = [_comment(full_record(key, verdict, 0, False, "antigravity", model="gemini-4-neon-high"))]
-    reads = iter([hosted if already_posted else [], hosted])
-    monkeypatch.setattr(rg, "pr_comments", lambda *a: next(reads, hosted))
-    # The supplemental peer exits without a result before we acquire its lock.
-    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{"family": None, "reviewer": "antigravity"}])
-    ran = []
-    monkeypatch.setattr(rg, "review_with_fallback", lambda *a: ran.append(rg.agy_model_name()) or 0)
-    args = SimpleNamespace(reviewer="antigravity", budget=30, fresh=False, base="master")
-    assert rg.cmd_review(args) == 0
-    assert ran == ["gemma4:latest"]
+@pytest.mark.parametrize("pin", ["gemma4:latest", "gemini bad pin"])
+def test_sweep_skips_ineligible_agy_pin(monkeypatch, capsys, tmp_path, pin):
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
+    monkeypatch.setattr(rg, "repo_slug", lambda: "owner/repo")
+    monkeypatch.setattr(rg, "open_prs", lambda *a: [_pr(3)])
+    monkeypatch.setattr(rg, "git", _mock_git_head_without_commit_attribution)
+    monkeypatch.setattr(rg, "diff_key", lambda *a: "k")
+    monkeypatch.setattr(rg, "pr_comments", lambda *a: [])
+    monkeypatch.setattr(rg, "current_record", lambda *a: None)
+    monkeypatch.setattr(rg, "reviewer_candidates", lambda branch: ["antigravity"])
+    monkeypatch.setattr(rg, "review_lock", lambda *a: SimpleNamespace(holder_alive=lambda: False))
+    monkeypatch.setattr(rg.subprocess, "run", lambda *a, **kw: pytest.fail("dispatched an ineligible pin"))
+    args = SimpleNamespace(reviewer=["antigravity"], quiet_minutes=0, dry_run=False,
+                           worktree=str(tmp_path / "wt"))
+    assert rg.cmd_sweep(args) == 0
+    assert "eligible model pin" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("selected, other", [
-    ("gemma4:latest", "gemini-4-neon-high"), ("gemini-4-neon-high", "gemma4:latest"),
+    (rg.AGY_FAMILY_MODELS["anthropic"], rg.AGY_FAMILY_MODELS["google"]),
+    (rg.AGY_FAMILY_MODELS["google"], rg.AGY_FAMILY_MODELS["anthropic"]),
 ])
 def test_joined_agy_clean_keeps_the_other_models_findings_open(repo, monkeypatch, selected, other):
     key = "k" * 64
     monkeypatch.setenv("REVIEW_AGY_MODEL", selected)
-    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "claude/x"))
-    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"anthropic"})
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "codex/x"))
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *a: {"openai"})
     peer = {"reviewer": "antigravity", "family": rg._provider_credit("antigravity")}
     monkeypatch.setattr(rg, "active_family_locks", lambda pr: [peer])
     comments = [_comment(full_record(key, "FINDINGS", 1, False, "antigravity", model=other)),
@@ -7837,7 +7835,7 @@ def test_cmd_review_refuses_unpinned_agy_before_locking(monkeypatch, capsys, ove
     monkeypatch.setattr(rg, "_resolve", lambda *a: (1, "o/r", "k", "codex/x"))
     monkeypatch.setattr(rg, "_open_review_lock", lambda *a, **kw: pytest.fail("locked an unpinned review"))
     assert rg.cmd_review(SimpleNamespace(reviewer="antigravity", agy_model=override)) == rg.UNREVIEWED
-    assert "requires a model pin" in capsys.readouterr().out
+    assert "requires an eligible model pin" in capsys.readouterr().out
 
 
 def test_second_family_pass_judges_printed_candidates_without_one_shot_agy_model_override(monkeypatch, capsys):

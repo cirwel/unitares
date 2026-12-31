@@ -5101,8 +5101,9 @@ def cmd_review(args) -> int:
     require_agent_credential()  # before a reviewer spends minutes on a record it cannot post
     choices = selected_reviewers(args.reviewer)
     reviewer = choices[0] if choices else None
-    if reviewer == "antigravity" and agy_model_name() == "default":
-        print("[review] UNREVIEWED: Antigravity requires a model pin. "
+    if reviewer == "antigravity" and _provider_credit("antigravity") is None:
+        print(f"[review] UNREVIEWED: Antigravity requires an eligible model pin "
+              f"(selected {agy_model_name()!r}). "
               "Set --agy-model MODEL or unset REVIEW_AGY_MODEL to use the built-in pin.")
         return UNREVIEWED
     if getattr(args, "preflight", False):
@@ -6561,10 +6562,12 @@ def _outage_record(rec: Record, body: str) -> bool:
 
 
 def _already_reported(comments, rec: Record) -> bool:
-    """Record a continuing account outage once per diff, provider and model."""
+    """Deduplicate continuing outages per diff and provider, or per pin for agy."""
     for comment in reversed(comments):
         if trusted_review_comment(comment) and (prior := comment_record(comment)):
-            if (prior.key, prior.reviewer, prior.retry_model()) == (rec.key, rec.reviewer, rec.retry_model()):
+            if (prior.key, prior.reviewer) == (rec.key, rec.reviewer) and (
+                rec.reviewer != "antigravity" or prior.retry_model() == rec.retry_model()
+            ):
                 return prior.verdict == "FAILED" and _outage_record(prior, comment["body"])
     return False
 
@@ -7002,12 +7005,15 @@ def cmd_sweep(args) -> int:
             continue
         if reviewer is None:
             usable = reviewer_candidates(p["headRefName"])
+            if "antigravity" in choices and _provider_credit("antigravity") is None:
+                print(f"[sweep] PR #{n}: skipping Antigravity pin {agy_model_name()!r}. "
+                      "Antigravity requires an eligible model pin.")
+                usable = [provider for provider in usable if provider != "antigravity"]
             # A cooled local CLI can still request native Codex once on a
             # first pass. Follow-ups run locally and cannot use that route.
             request_marker = f"<!-- {NATIVE_REQUEST} head={head} key={key} -->"
             reviewer = next((provider for provider in choices
                              if provider in usable
-                             and (provider != "antigravity" or agy_model_name() != "default")
                              and not _skips_author_family(provider, authored_by)
                              and (not provider_cooldown(provider)
                                   or (provider == "codex" and native_enabled()
