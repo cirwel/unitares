@@ -971,6 +971,24 @@ def _is_plugin_name(name: str) -> bool:
     return name.lower() == "unitares-governance" or name.lower().startswith("plugin:unitares-governance:")
 
 
+def _display_command(target: str) -> list[str]:
+    """Read a CLI display, which can contain literal spaces and apostrophes."""
+    import shlex
+
+    # Some clients print the executable path verbatim. Don't absorb a separate
+    # absolute argument (e.g. ssh host /bin/uvx unitares) into the path.
+    if target.startswith("/") and not re.search(r"""\s[/.'"~-]""", target):
+        if target.endswith("/uvx unitares"):
+            return [target.removesuffix(" unitares"), "unitares"]
+        if target.endswith("/unitares"):
+            return [target]
+    try:
+        return shlex.split(target)
+    except ValueError:
+        # Client displays need not be shell-quoted, e.g. /Users/O'Brien/bin/tool.
+        return target.split()
+
+
 def _connection(target: str | list[str], port: int) -> tuple[bool, str]:
     """Recognize standard targets under custom names. Never display URLs, arguments or env."""
     if isinstance(target, str) and target.lower().startswith(("http://", "https://")):
@@ -982,15 +1000,7 @@ def _connection(target: str | list[str], port: int) -> tuple[bool, str]:
         return False, "remote HTTP"
     if not isinstance(target, str) and not (isinstance(target, list) and all(isinstance(v, str) for v in target)):
         raise ValueError("invalid server command")
-    if isinstance(target, str):
-        # Text clients may list an absolute executable path containing spaces.
-        import shlex
-
-        words = shlex.split(target)
-        if target.startswith("/") and target.endswith("/uvx unitares"):
-            words = [target[:-len(" unitares")], "unitares"]
-    else:
-        words = target
+    words = _display_command(target) if isinstance(target, str) else target
     if words:
         command = [Path(words[0]).name, *words[1:]]
         if command in (["uvx", "unitares"], ["unitares"]):
@@ -1114,7 +1124,13 @@ def _servers(tool: _Tool, output: str, port: int) -> list[_Registration]:
                 raise ValueError("incomplete server list")
             for line in lines:
                 name, sep, body = line.partition(": ")
-                target, _, status = body.partition(" - ")
+                # Split at the status marker, even if an argument or error
+                # message also contains " - ".
+                match = re.fullmatch(r"(.+) - ((?:[✓✔✘✗!⚠]|connected|failed|disabled|needs auth).*)", body, re.I)
+                if match:
+                    target, status = match.groups()
+                else:
+                    target, _, status = body.rpartition(" - ")
                 if not sep or not target or not status:
                     raise ValueError("unrecognized server line")
                 add(name, re.sub(r"\s+\((HTTP|SSE|stdio)\)$", "", target, flags=re.I), True, status)

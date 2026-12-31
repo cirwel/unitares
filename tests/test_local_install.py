@@ -1888,3 +1888,24 @@ def test_match_actual_command_or_active_local_mcp_endpoint_only(tmp_path, monkey
     asked = _answers(monkeypatch, "n")
     local_install._welcome(_home(tmp_path), 8767)
     assert len(asked) == 1 and "1) Claude Code  2) Codex  3) Antigravity  4) OpenCode" in asked[0]
+
+
+@pytest.mark.parametrize("program", ["claude", "agy"])
+@pytest.mark.parametrize(("command", "matches"), [
+    ("/Users/O'Brien/bin/tool", False),
+    ("/Users/O'Brien/.local/bin/uvx unitares", True),
+    ("node -e \"console.log('a - b')\"", False),
+    ("/opt/my tools/unitares", True),
+    ('uvx "unitares"', True),
+    ("/opt/my tools/uvx unitares", True),
+    ('"/opt/my tools/uvx" unitares', True),
+    ("/usr/bin/ssh devbox /opt/bin/uvx unitares", False),
+    ("/usr/bin/docker exec c /opt/bin/uvx unitares", False),
+    ("/usr/bin/ssh devbox /opt/bin/unitares", False),
+])
+def test_text_client_displays_are_not_shell_commands(program, command, matches):
+    tool = next(tool for tool in local_install._TOOLS if tool.program == program)
+    output = (f"work: {command} - ✔ Connected" if program == "claude" else
+              f"NAME TYPE STATUS COMMAND/URL\nwork stdio enabled {command}")
+    entries = local_install._servers(tool, output, 8767)
+    assert [entry.name for entry in entries] == (["work"] if matches else [])
