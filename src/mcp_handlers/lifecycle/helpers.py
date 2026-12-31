@@ -17,6 +17,7 @@ from src.identity.lineage_semantics import is_intentional_lineage_reason
 from src.logging_utils import get_logger
 from src.cache import get_metadata_cache
 from src.agent_metadata_model import AgentMetadata
+from src.agent_metadata_persistence import response_cache_target
 from ..utils import error_response
 
 logger = get_logger(__name__)
@@ -211,7 +212,9 @@ async def _resume_with_persistence(
             )]
 
         # A newer lifecycle event can publish locally before the commit returns.
-        if _cached_lifecycle(meta) == observed:
+        current = response_cache_target(agent_uuid, meta, event_entry, target)
+        if current is not None and _cached_lifecycle(meta) == observed:
+            meta = current
             meta.status = "active"
             if previous in ("waiting_input", "paused"):
                 meta.response_completed = False

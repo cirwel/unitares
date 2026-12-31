@@ -10,6 +10,7 @@ from mcp.types import TextContent
 from datetime import datetime, timedelta, timezone
 
 from src import agent_storage
+from src.agent_metadata_persistence import response_cache_target
 from src.checkin_assessor import assessor_enabled
 from src.mcp_handlers.shared import lazy_mcp_server as mcp_server
 from ..utils import (
@@ -203,7 +204,9 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
                 details={"agent_id": agent_id, "cause": str(e)},
             )]
 
-        if _cached_lifecycle(meta) == observed:
+        current = response_cache_target(agent_uuid, meta, event_entry, ("complete", None))
+        if current is not None and _cached_lifecycle(meta) == observed:
+            meta = current
             meta.status = "waiting_input"
             meta.last_response_at = now_iso
             meta.response_completed = True

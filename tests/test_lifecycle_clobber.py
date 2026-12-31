@@ -111,6 +111,133 @@ class TestResumeAgentPersistsRuntimeState:
 
 class TestMarkResponseCompletePersistsRuntimeState:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("resume", [False, True])
+    @pytest.mark.parametrize("timing", ["cold", "warm", "during_commit"])
+    async def test_bulk_load_does_not_undo_response_transition(self, monkeypatch, timing, resume):
+        from src import agent_metadata_model as model, agent_metadata_persistence as persistence
+        from src.mcp_handlers.lifecycle.operations import handle_mark_response_complete, handle_resume_agent
+        from src.mcp_handlers.support.pause_ttl import describe_write_gate
+
+        initial = "waiting_input" if resume else "active"
+        live = make_agent_meta(status=initial)
+        stale = make_agent_meta(status=initial, label="from-registry")
+        live.response_completed = stale.response_completed = resume
+        server = _server_with_agent(live)
+        if timing == "cold":
+            server.agent_metadata.clear()
+        monkeypatch.setattr(persistence, "agent_metadata", server.agent_metadata)
+        monkeypatch.setattr(model, "_metadata_loaded", False)
+        hydrate = AsyncMock()
+        monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", hydrate)
+
+        async def transition():
+            handler = handle_resume_agent if resume else handle_mark_response_complete
+            response = await handler({"agent_id": AGENT_ID})
+            assert json.loads(response[0].text)["success"]
+
+        async def snapshot():
+            # The page containing this agent has been read. A single-agent
+            # lookup can fill the cache while the rest of the registry loads.
+            if timing != "during_commit":
+                server.agent_metadata[AGENT_ID] = live
+                await transition()
+            return {AGENT_ID: stale, "unrelated": other}
+
+        async def commit(*args, **kwargs):
+            if timing == "during_commit":
+                await persistence.load_metadata_async()
+            return initial
+
+        other = make_agent_meta(status="paused")
+        monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+        graph = AsyncMock()
+        graph.query.return_value = []
+        with (
+            patch_agent_storage() as storage,
+            patch_lifecycle_server(server, require_registered=(AGENT_ID, None)),
+            patch("src.mcp_handlers.lifecycle.operations.resolve_agent_uuid", return_value=AGENT_ID),
+            patch("src.mcp_handlers.utils.verify_agent_ownership", return_value=True),
+            patch("src.knowledge_graph.get_knowledge_graph", AsyncMock(return_value=graph)),
+            patch("src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", AsyncMock()),
+            patch("src.mcp_handlers.lifecycle.operations._invalidate_agent_cache", AsyncMock()),
+        ):
+            storage.transition_response_state = commit
+            if timing == "during_commit":
+                await transition()
+            else:
+                await persistence.load_metadata_async()
+            await asyncio.sleep(0)  # run deferred Redis hydration
+
+        for cache in (server.agent_metadata, hydrate.await_args.args[0]):
+            assert cache["unrelated"] is other
+            current = cache[AGENT_ID]
+            assert current.label == "from-registry"
+            assert current.status == ("active" if resume else "waiting_input")
+            assert current.response_completed is (not resume)
+            assert ("resume" in describe_write_gate(current).get("note", "")) is (not resume)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status", "token", "expected"), [
+        ("paused", "old", "active"),
+        ("paused", "new", "paused"),
+        ("archived", None, "archived"),
+        ("active", "new", "active"),
+    ])
+    async def test_refresh_respects_holds_except_the_pause_consumed_by_resume(
+        self, monkeypatch, status, token, expected,
+    ):
+        from src import agent_metadata_model as model, agent_metadata_persistence as persistence
+        from src.mcp_handlers.lifecycle.helpers import _resume_with_persistence
+
+        live = make_agent_meta(status="paused", paused_at="old")
+        loaded = make_agent_meta(status=status, paused_at=token)
+        cache = {AGENT_ID: live}
+
+        async def snapshot():
+            storage = MagicMock(transition_response_state=AsyncMock(return_value="paused"))
+            previous, error = await _resume_with_persistence(
+                live, agent_uuid=AGENT_ID, event_name="resumed", reason="test",
+                target=("resume_paused", "old"), error_response_id=AGENT_ID,
+                error_action="resume", storage_module=storage,
+            )
+            assert previous == "paused" and error is None
+            return {AGENT_ID: loaded}
+
+        monkeypatch.setattr(model, "_metadata_loaded", False)
+        monkeypatch.setattr(persistence, "agent_metadata", cache)
+        monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+        monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+        with patch("src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", AsyncMock()):
+            await persistence.load_metadata_async()
+        assert cache[AGENT_ID].status == expected
+        assert cache[AGENT_ID].paused_at == (None if token == "old" else token)
+
+    @pytest.mark.asyncio
+    async def test_later_snapshot_with_the_committed_event_wins(self, monkeypatch):
+        from src import agent_metadata_model as model, agent_metadata_persistence as persistence
+
+        live = make_agent_meta(status="waiting_input")
+        live.response_completed = True
+        later = make_agent_meta(status="active")
+        event = {"event": "response_completed", "timestamp": "2026-12-30T12:00:00+00:00"}
+        later.lifecycle_events = [event, {"event": "resumed"}]
+        cache = {AGENT_ID: live}
+
+        async def snapshot():
+            persistence.response_cache_target(AGENT_ID, live, event, ("complete", None))
+            # A different worker resumed this agent before this page was read.
+            return {AGENT_ID: later}
+
+        monkeypatch.setattr(model, "_metadata_loaded", False)
+        monkeypatch.setattr(persistence, "agent_metadata", cache)
+        monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+        monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+        await persistence.load_metadata_async()
+        assert cache[AGENT_ID].status == "active"
+        assert not cache[AGENT_ID].response_completed
+        assert cache[AGENT_ID].lifecycle_events[-1]["event"] == "resumed"
+
+    @pytest.mark.asyncio
     async def test_resume_cannot_publish_ahead_of_an_earlier_completion(self):
         from src.mcp_handlers.lifecycle.operations import handle_mark_response_complete, handle_resume_agent
 

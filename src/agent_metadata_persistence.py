@@ -330,8 +330,10 @@ async def _hydrate_metadata_cache_async(snapshot: dict) -> None:
         return
     set_count = 0
     for agent_id, meta in snapshot.items():
+        if agent_metadata.get(agent_id) is not meta:
+            continue  # A later refresh replaced or removed this record.
         try:
-            await metadata_cache.set(agent_id, meta.to_dict(), ttl=300)
+            await asyncio.wait_for(metadata_cache.set(agent_id, meta.to_dict(), ttl=300), timeout=1.0)
             set_count += 1
         except Exception as e:
             logger.debug(f"Failed to cache metadata for {agent_id[:8]}...: {e}")
@@ -412,6 +414,54 @@ def _acquire_metadata_read_lock(timeout: float = 2.0) -> tuple[int, bool]:
     return lock_fd, lock_acquired
 
 
+# Each bulk read needs only the response commits that overlap it. Keep the
+# exact event stored by PostgreSQL: add_lifecycle_event stamps its own time.
+_Transition = tuple[str, str | None]
+_ResponseChanges = dict[str, list[tuple[dict, _Transition]]]
+_refresh_changes: dict[object, _ResponseChanges] = {}
+
+
+def _predates_response(meta: AgentMetadata, changes: list[tuple[dict, _Transition]]) -> bool:
+    """Never supersede a recorded commit or a hold the transition did not consume."""
+    if changes[-1][0] in meta.lifecycle_events:
+        return False
+    if meta.status == "paused":
+        return any(target == ("resume_paused", meta.paused_at) for _, target in changes)
+    return meta.status in ("active", "waiting_input") and meta.paused_at is None
+
+
+def response_cache_target(
+    agent_id: str, original: AgentMetadata, event: dict, transition: _Transition,
+) -> AgentMetadata | None:
+    """After commit, publish to the current object even if a bulk read replaced it."""
+    change = (event, transition)
+    for changes in list(_refresh_changes.values()):
+        changes.setdefault(agent_id, []).append(change)
+    current = agent_metadata.get(agent_id, original)
+    if current is original or _predates_response(current, [change]):
+        return current
+    return None
+
+
+def _merge_response_changes(result: dict[str, AgentMetadata], changed: _ResponseChanges) -> None:
+    for agent_id, changes in changed.items():
+        loaded = result.get(agent_id)
+        live = agent_metadata.get(agent_id)
+        if loaded is None or live is None or not _predates_response(loaded, changes):
+            continue
+        # Keep refreshed labels, trust, and all other unrelated metadata.
+        loaded.status = live.status
+        loaded.paused_at = live.paused_at
+        loaded.last_response_at = live.last_response_at
+        loaded.response_completed = live.response_completed
+        loaded.lifecycle_events = live.lifecycle_events
+        if any(target[0] != "complete" for _, target in changes):
+            loaded.loop_detected_at = live.loop_detected_at
+            loaded.loop_cooldown_until = live.loop_cooldown_until
+            loaded.recent_update_timestamps = live.recent_update_timestamps
+            loaded.recent_decisions = live.recent_decisions
+
+
 async def load_metadata_async(force: bool = False) -> None:
     """
     Async version of load_metadata() for use in async contexts.
@@ -425,7 +475,14 @@ async def load_metadata_async(force: bool = False) -> None:
 
     try:
         cached_before = set(agent_metadata)
-        result = await _load_metadata_from_postgres_async()
+        refresh = object()
+        changed = _refresh_changes[refresh] = {}
+        try:
+            result = await _load_metadata_from_postgres_async()
+        finally:
+            del _refresh_changes[refresh]
+        # Merge once, before publishing to both the process and Redis.
+        _merge_response_changes(result, changed)
         # An entry that appeared while the read was in flight and is absent
         # from its result is newer than the snapshot: an identity minted
         # meanwhile, or one a check-in read individually on a cache miss.
