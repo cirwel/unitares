@@ -193,14 +193,15 @@ manual auto-merge arming.
       its owner has been quiet `>=48h`, or it reached review (a review record,
       or the PR opened as non-draft or marked ready for review, dated no later
       than the owner session's last activity, and the PR not now back in draft,
-      whoever moved it there) before that session ended. A PR the queue is
-      carrying (`ready-when-validated` or `approved-to-merge`) passes only
-      under [12h adoption](#adoption). A veto is a
+      whoever moved it there) before that session ended. A PR carrying
+      `approved-to-merge` passes only under [12h adoption](#adoption); a
+      `ready-when-validated` draft passes only once it is conflicting, failing
+      a required check, or its owner has been quiet `>=48h`. A veto is a
       `no-adopt` label, a hold label (`operator-armed`, `automerge-hold`,
-      `no-auto-merge`), an operator reservation in the title or body, or an
-      approval or readiness label removed and left off other than by the
-      queue's own promotion or renewal; when unsure who removed it, leave the
-      PR. It never grants a
+      `no-auto-merge`), an operator reservation in the title or body, or
+      `approved-to-merge` removed with no content push just before it and not
+      re-added (the operator's veto, #2551); when unsure, leave the PR. It
+      never grants a
       waiver or deployment. Claim the PR surface, re-verify eligibility, then
       follow **Before acting**, citing this grant as the source.
     - Grants name the successor by UNITARES agent UUID and specify
