@@ -28,7 +28,7 @@ dependencies = [
     # the stdio server, the dialectic BEAM clients). It used to arrive
     # transitively via mcp 1.x; mcp 2.x depends on `httpx2` instead, so it must
     # be declared explicitly now.
-    "httpx>=0.27.0,<1.0.0",
+    "httpx>=0.29.0,<1.0.0",
     # Floor 2.3.2: the first numpy release with CPython 3.14 wheels.
     "numpy>=2.3.2,<3.0.0",
     # Parameter validation for every tool (src/mcp_handlers/schemas/) imports

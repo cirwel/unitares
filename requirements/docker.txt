@@ -13,7 +13,7 @@ mcp>=1.26.0,<3.0.0
 # HTTP client used directly on the server startup path (wave3a_beam_proxy, the
 # stdio server, the dialectic BEAM clients). Arrived transitively via mcp 1.x;
 # mcp 2.x depends on `httpx2` instead, so declare it explicitly.
-httpx>=0.27.0,<1.0.0
+httpx>=0.29.0,<1.0.0
 
 # Governance system core math (governance_core/ is in-repo, pure Python).
 # Floor 2.3.2: the first numpy release with CPython 3.14 wheels.
