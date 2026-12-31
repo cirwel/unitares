@@ -190,6 +190,18 @@ async def test_fresh_identity_read_answers_paused_and_held_without_a_write():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verbosity", ["minimal", "standard", "full"])
+async def test_waiting_identity_read_points_to_resume_without_holding_shared_writes(verbosity):
+    payload, validated = await real_metrics_payload(
+        {"verbosity": verbosity}, check_ins=2, status="waiting_input",
+    )
+    env = build_experience_envelope("check_working_state", "get_governance_metrics", payload, validated)
+    assert env["action_summary"]["writes_held"] is False
+    assert "agent(action='resume')" in env["next_action"]
+    assert "use_tool" in env["next_action"]
+
+
+@pytest.mark.asyncio
 async def test_paused_identity_read_says_writes_are_held():
     payload, validated = await real_metrics_payload(
         check_ins=2, status="paused", recent_decisions=["proceed", "pause"]
