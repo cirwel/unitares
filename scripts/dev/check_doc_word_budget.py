@@ -14,8 +14,9 @@ The rule:
 - A listed file that no longer exists is a stale entry and fails.
 
 With ``--base REF`` (CI passes the PR's diff base) the budget file itself is
-checked against its version at REF: an entry may not be raised, so a PR cannot
-absorb its own growth by editing the budget in the same change. Adding a file
+checked against its version at REF: an entry may not be raised, or removed
+while its document exists, so a PR cannot absorb its own growth by editing the
+budget in the same change. Adding a file
 is allowed; its budget is its size when it was added.
 
 ``--lower`` rewrites every entry down to its file's current count. It never
@@ -74,13 +75,21 @@ def read_base_budget(root: Path, ref: str) -> dict[str, int] | None:
     return parse_budget(result.stdout)[1]
 
 
-def raised_entries(base: dict[str, int], head: dict[str, int]) -> list[str]:
-    return [
+def raised_entries(root: Path, base: dict[str, int], head: dict[str, int]) -> list[str]:
+    """Entries raised, or dropped while their document still exists, relative to base."""
+    problems = [
         f"budget for {rel} raised from {base[rel]} to {n} words. Budgets only go down; "
         "cut the document instead."
         for rel, n in sorted(head.items())
         if rel in base and n > base[rel]
     ]
+    problems += [
+        f"budget entry for {rel} removed while the document still exists. "
+        "Keep the entry; remove it only when the file is deleted or moved."
+        for rel in sorted(set(base) - set(head))
+        if (root / rel).is_file()
+    ]
+    return problems
 
 
 def check(root: Path) -> tuple[list[str], list[str]]:
@@ -139,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         if base is None:
             notes.append(f"no budget file at {args.base}; skipping the raise comparison")
         else:
-            problems.extend(raised_entries(base, read_budget(args.root)[1]))
+            problems.extend(raised_entries(args.root, base, read_budget(args.root)[1]))
     print("🔍 Entry-document word budgets...")
     for note in notes:
         print(f"⚠️  {note}")

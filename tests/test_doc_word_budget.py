@@ -90,6 +90,17 @@ def test_raised_entry_against_base_fails(tmp_path: Path) -> None:
     assert mod.main(["--root", str(tmp_path), "--base", "HEAD"]) == 1
     base = mod.read_base_budget(tmp_path, "HEAD")
     head = mod.read_budget(tmp_path)[1]
-    assert mod.raised_entries(base, head) == [
+    assert mod.raised_entries(tmp_path, base, head) == [
         f"budget for {rel} raised from 10 to 12 words. Budgets only go down; cut the document instead."
+    ]
+
+
+def test_dropping_an_entry_for_an_existing_document_fails(tmp_path: Path) -> None:
+    kept = _doc(tmp_path, "README.md", 10)
+    dropped = _doc(tmp_path, "glossary.md", 10)
+    gone = "moved.md"
+    problems = mod.raised_entries(tmp_path, {kept: 10, dropped: 10, gone: 10}, {kept: 10})
+    assert problems == [
+        f"budget entry for {dropped} removed while the document still exists. "
+        "Keep the entry; remove it only when the file is deleted or moved."
     ]
