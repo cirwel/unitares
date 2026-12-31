@@ -40,6 +40,7 @@ _TRANSPORT: Any = None  # tests substitute an httpx transport
 
 Reason = Literal[
     "offline",
+    "proxy",
     "moved",
     "not_found",
     "rate_limited",
@@ -49,6 +50,7 @@ Reason = Literal[
 ]
 REASONS: dict[str, str] = {
     "offline": "not checked, offline",
+    "proxy": "proxy setting unusable",
     "moved": "repository moved, update the URL",
     "not_found": "not found or private",
     "rate_limited": "GitHub rate limit reached",
@@ -305,7 +307,7 @@ def _read_pull(client: Any, url: str, deadline: float) -> PullState:
                     raise PullError("timeout")
     except httpx.TimeoutException as exc:
         raise PullError("timeout") from exc
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise PullError("network") from exc
     try:
         pull = _GitHubPull.model_validate_json(bytes(body))
@@ -330,19 +332,25 @@ def _read_pulls(
 
     deadline = time.monotonic() + PULL_SECONDS
     results: dict[str, PullState | PullError] = {}
-    with httpx.Client(
-        transport=_TRANSPORT,
-        # The environment's proxy and certificate settings apply, since agent
-        # sandboxes often reach GitHub only through a proxy. httpx sends no
-        # credentials it is not given (it reads .netrc only through NetRCAuth).
-        follow_redirects=False,
-        timeout=5.0,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "unitares-sdk-workspace",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    ) as client:
+    try:
+        client = httpx.Client(
+            transport=_TRANSPORT,
+            # The environment's proxy and certificate settings apply, since
+            # agent sandboxes often reach GitHub only through a proxy. httpx
+            # sends no credentials it is not given (it reads .netrc only
+            # through NetRCAuth).
+            follow_redirects=False,
+            timeout=5.0,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "unitares-sdk-workspace",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+    except (ImportError, ValueError, OSError, httpx.InvalidURL):
+        # For example a SOCKS proxy without socksio, or a malformed proxy URL.
+        return {url: PullError("proxy") for url in urls}
+    with client:
         for url in urls:
             try:
                 results[url] = _read_pull(client, url, deadline)

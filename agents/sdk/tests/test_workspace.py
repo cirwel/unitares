@@ -569,3 +569,26 @@ def test_deadline_stops_a_slow_body(github, tracked, monkeypatch):
     body = json.dumps(pull_json()).encode()
     github.pulls[3819] = httpx.Response(200, content=iter([body[:10], body[10:]]))
     assert project.resume().pulls[PR].reason == "timeout"
+
+
+def test_unusable_proxy_settings(tmp_path, github, tracked, monkeypatch, capsys):
+    import httpx
+
+    from unitares_sdk import workspace as module
+
+    project, _ = tracked
+    # A real malformed proxy URL, read from the environment by httpx itself.
+    monkeypatch.setattr(module, "_TRANSPORT", None)
+    monkeypatch.setenv("HTTPS_PROXY", "http://:badport")
+    assert project.resume().pulls[PR].reason == "proxy"
+    monkeypatch.delenv("HTTPS_PROXY")
+
+    def socks_without_socksio(**kwargs):
+        raise ImportError(
+            "Using SOCKS proxy, but the 'socksio' package is not installed"
+        )
+
+    monkeypatch.setattr(httpx, "Client", socks_without_socksio)
+    monkeypatch.setattr(sys, "argv", ["workspace", str(tmp_path), "resume", "--json"])
+    assert module.main() == 1
+    assert json.loads(capsys.readouterr().out)["pulls"][PR]["reason"] == "proxy"
