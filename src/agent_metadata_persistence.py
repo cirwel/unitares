@@ -330,10 +330,19 @@ async def _hydrate_metadata_cache_async(snapshot: dict) -> None:
         return
     set_count = 0
     for agent_id, meta in snapshot.items():
-        if agent_metadata.get(agent_id) is not meta:
-            continue  # A later refresh replaced or removed this record.
+        if agent_metadata.get(agent_id) is not meta or meta.status == "deleted":
+            continue
         try:
-            await asyncio.wait_for(metadata_cache.set(agent_id, meta.to_dict(), ttl=300), timeout=1.0)
+            payload = meta.to_dict()
+            try:
+                await asyncio.wait_for(metadata_cache.set(agent_id, payload, ttl=300), timeout=1.0)
+            finally:
+                # A delayed SET can land after a transition's invalidation.
+                # Prefer a cache miss to keeping that stale snapshot for its TTL.
+                if agent_metadata.get(agent_id) is not meta or any(
+                    getattr(meta, key) != value for key, value in payload.items()
+                ):
+                    await asyncio.wait_for(metadata_cache.invalidate(agent_id), timeout=1.0)
             set_count += 1
         except Exception as e:
             logger.debug(f"Failed to cache metadata for {agent_id[:8]}...: {e}")
@@ -443,23 +452,71 @@ def response_cache_target(
     return None
 
 
-def _merge_response_changes(result: dict[str, AgentMetadata], changed: _ResponseChanges) -> None:
+def _loop_state(meta: AgentMetadata) -> tuple:
+    """Take a value snapshot: a check-in appends to the history lists in place."""
+    return (
+        getattr(meta, "loop_detected_at", None), getattr(meta, "loop_cooldown_until", None),
+        tuple(getattr(meta, "recent_update_timestamps", None) or ()),
+        tuple(getattr(meta, "recent_decisions", None) or ()),
+    )
+
+
+def _merge_response_changes(
+    result: dict[str, AgentMetadata], changed: _ResponseChanges, before: dict[str, tuple],
+) -> None:
     for agent_id, changes in changed.items():
         loaded = result.get(agent_id)
         live = agent_metadata.get(agent_id)
-        if loaded is None or live is None or not _predates_response(loaded, changes):
+        if loaded is None or live is None:
             continue
-        # Keep refreshed labels, trust, and all other unrelated metadata.
-        loaded.status = live.status
-        loaded.paused_at = live.paused_at
-        loaded.last_response_at = live.last_response_at
-        loaded.response_completed = live.response_completed
-        loaded.lifecycle_events = live.lifecycle_events
-        if any(target[0] != "complete" for _, target in changes):
-            loaded.loop_detected_at = live.loop_detected_at
-            loaded.loop_cooldown_until = live.loop_cooldown_until
-            loaded.recent_update_timestamps = live.recent_update_timestamps
-            loaded.recent_decisions = live.recent_decisions
+
+        # A page can include some or all of our commits. Replay only the
+        # missing suffix, using the exact timestamps written by PostgreSQL.
+        pending = changes
+        for i in range(len(changes) - 1, -1, -1):
+            if changes[i][0] in loaded.lifecycle_events:
+                pending = changes[i + 1:]
+                break
+        if pending and not _predates_response(loaded, pending):
+            continue
+        if not pending and (loaded.status not in ("active", "waiting_input") or loaded.paused_at is not None):
+            continue
+
+        # Seeing a response commit does not rule out a subsequent local hold.
+        held = live.status in ("paused", "archived", "deleted") or live.paused_at is not None
+        if pending or held:
+            loaded.status = live.status
+            loaded.paused_at = live.paused_at
+            loaded.archived_at = live.archived_at
+            loaded.response_completed = live.response_completed
+        for event, target in pending:
+            if target[0] == "complete":
+                loaded.last_response_at = event["timestamp"]
+            loaded.lifecycle_events.append(event)
+
+        # A completion does not reset loop state. Keep new local check-ins
+        # but let the registry refresh an unchanged, potentially stale cache.
+        loop = _loop_state(live)
+        # A reset already present in a later page must not erase a subsequent
+        # check-in on that page. Pending resets are applied separately below.
+        loop_changed = any(loop) and loop != before.get(agent_id)
+        if loop_changed or any(target[0] != "complete" for _, target in pending):
+            loaded.loop_detected_at, loaded.loop_cooldown_until = loop[:2]
+            loaded.recent_update_timestamps = list(loop[2])
+            loaded.recent_decisions = list(loop[3])
+
+        if held or loop_changed:
+            # Local events after publication have no entry in the response
+            # journal. Keep them without duplicating the local response stamp.
+            last_response = changes[-1][0]["event"]
+            tail = []
+            for event in reversed(live.lifecycle_events):
+                if event.get("event") == last_response:
+                    break
+                if event.get("event") in (live.status, "loop_detected") and event not in loaded.lifecycle_events:
+                    tail.append(event)
+            loaded.lifecycle_events.extend(reversed(tail))
+        loaded.lifecycle_events = loaded.lifecycle_events[-AgentMetadata.MAX_LIFECYCLE_EVENTS:]
 
 
 async def load_metadata_async(force: bool = False) -> None:
@@ -474,7 +531,7 @@ async def load_metadata_async(force: bool = False) -> None:
         return
 
     try:
-        cached_before = set(agent_metadata)
+        cached_before = {key: _loop_state(meta) for key, meta in list(agent_metadata.items())}
         refresh = object()
         changed = _refresh_changes[refresh] = {}
         try:
@@ -482,7 +539,7 @@ async def load_metadata_async(force: bool = False) -> None:
         finally:
             del _refresh_changes[refresh]
         # Merge once, before publishing to both the process and Redis.
-        _merge_response_changes(result, changed)
+        _merge_response_changes(result, changed, cached_before)
         # An entry that appeared while the read was in flight and is absent
         # from its result is newer than the snapshot: an identity minted
         # meanwhile, or one a check-in read individually on a cache miss.

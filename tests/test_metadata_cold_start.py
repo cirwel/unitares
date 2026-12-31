@@ -49,6 +49,122 @@ def _fake_identity(agent_id: str) -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["paused", "archived", "deleted", "loop"])
+@pytest.mark.parametrize("saw_commit", [False, True])
+async def test_refresh_preserves_later_local_changes(monkeypatch, change, saw_commit):
+    from src import agent_metadata_model as model, agent_metadata_persistence as persistence
+
+    agent_id = "overlap"
+    live = persistence._metadata_from_agent_record(_fake_agent_row(agent_id), "now")
+    loaded = persistence._metadata_from_agent_record(_fake_agent_row(agent_id), "now")
+    cache = {agent_id: live}
+    event = {"event": "response_completed", "timestamp": "first"}
+    hydrate = AsyncMock()
+
+    async def snapshot():
+        persistence.response_cache_target(agent_id, live, event, ("complete", None))
+        live.status, live.response_completed = "waiting_input", True
+        live.lifecycle_events.append(event)
+        if saw_commit:
+            loaded.status, loaded.response_completed = "waiting_input", True
+            loaded.lifecycle_events.append(event)
+        # Local mutations after this page was read but before bulk publication.
+        if change == "loop":
+            live.add_recent_update("second", "guide")
+            live.loop_detected_at, live.loop_cooldown_until = "second", "third"
+        else:
+            live.status = change
+            live.paused_at = "second" if change == "paused" else None
+            live.archived_at = "second" if change == "archived" else None
+        live.lifecycle_events.append({"event": "loop_detected" if change == "loop" else change, "timestamp": "second"})
+        return {agent_id: loaded}
+
+    monkeypatch.setattr(model, "_metadata_loaded", False)
+    monkeypatch.setattr(persistence, "agent_metadata", cache)
+    monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+    monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", hydrate)
+    await persistence.load_metadata_async()
+    await asyncio.sleep(0)
+    for view in (cache, hydrate.await_args.args[0]):
+        current = view[agent_id]
+        assert (current.status, current.paused_at, current.archived_at) == (
+            live.status, live.paused_at, live.archived_at,
+        )
+        assert current.recent_update_timestamps == live.recent_update_timestamps
+        assert current.recent_decisions == live.recent_decisions
+        assert current.loop_detected_at == live.loop_detected_at
+        assert current.loop_cooldown_until == live.loop_cooldown_until
+        assert current.lifecycle_events[-1] == live.lifecycle_events[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", [None, "old"])
+async def test_resume_keeps_durable_history_and_last_response(monkeypatch, before):
+    from src import agent_metadata_model as model, agent_metadata_persistence as persistence
+
+    live = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live.last_response_at = before
+    loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    loaded.status, loaded.last_response_at, loaded.response_completed = "waiting_input", "new", True
+    completion = {"event": "response_completed", "timestamp": "new"}
+    resume = {"event": "resumed", "timestamp": "commit"}
+    history = [{"event": "check_in", "timestamp": i} for i in range(model.AgentMetadata.MAX_LIFECYCLE_EVENTS)]
+    loaded.lifecycle_events = history[1:] + [completion]
+    cache = {"agent": live}
+
+    async def snapshot():
+        persistence.response_cache_target("agent", live, resume, ("resume", None))
+        live.lifecycle_events.append({"event": "resumed", "timestamp": "local"})
+        return {"agent": loaded}
+
+    monkeypatch.setattr(model, "_metadata_loaded", False)
+    monkeypatch.setattr(persistence, "agent_metadata", cache)
+    monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+    monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+    await persistence.load_metadata_async()
+    assert cache["agent"].status == "active"
+    assert cache["agent"].last_response_at == "new"
+    assert cache["agent"].lifecycle_events == history[2:] + [completion, resume]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["in_place", "replaced", "removed", "unchanged"])
+async def test_hydration_rechecks_after_delayed_set(monkeypatch, change):
+    from src import agent_metadata_persistence as persistence
+
+    agent_id = "delayed"
+    live = persistence._metadata_from_agent_record(_fake_agent_row(agent_id), "now")
+    cache = {agent_id: live}
+    redis = {}
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def delayed_set(key, data, ttl):
+        started.set()
+        await finish.wait()
+        redis[key] = data
+        return True
+
+    metadata_cache = AsyncMock()
+    metadata_cache.set.side_effect = delayed_set
+    metadata_cache.invalidate.side_effect = lambda key: redis.pop(key, None)
+    monkeypatch.setattr(persistence, "agent_metadata", cache)
+    monkeypatch.setattr("src.cache.get_metadata_cache", lambda: metadata_cache)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        group.create_task(persistence._hydrate_metadata_cache_async(dict(cache)))
+        await started.wait()
+        if change == "in_place":
+            live.status = "waiting_input"
+        elif change == "replaced":
+            cache[agent_id] = persistence._metadata_from_agent_record(_fake_agent_row(agent_id), "later")
+        elif change == "removed":
+            del cache[agent_id]
+        if change != "unchanged":
+            await metadata_cache.invalidate(agent_id)
+        finish.set()
+    assert (agent_id in redis) == (change == "unchanged")
+
+
+@pytest.mark.asyncio
 async def test_no_per_agent_provisional_fetch():
     """is_lineage_provisional must NOT be called per agent during cold load.
 
