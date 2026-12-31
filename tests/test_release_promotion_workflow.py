@@ -775,7 +775,7 @@ def test_pin_regenerates_the_published_row_after_the_version_update():
 def test_promotion_verifies_master_first_parent_ancestry_version_and_non_prerelease(tmp_path: Path):
     step = _step("verify", "Require the newest release, ahead of PUBLISHED_VERSION")
     release_page_step = _step("verify", "Require a published release page")
-    promote_recheck_step = _step("promote", "Revalidate release evidence after approval")
+    promote_recheck_step = _step("promote", "Revalidate release evidence before moving latest")
     pin_recheck_step = _step("pin", "Refuse a stale pin re-run")
     for s in (release_page_step, promote_recheck_step, pin_recheck_step):
         assert "isPrerelease" in s["run"]

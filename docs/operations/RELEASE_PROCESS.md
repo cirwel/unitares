@@ -30,11 +30,11 @@ The releasing agent performs every step in this section and in *SDK release*:
 the version choice, changelog, review, merge, tag, release page, Promote
 Release dispatch, the pin pull request and the `sdk-v*` tag (operator decision,
 2026-10-17, KG `2026-10-18T05:54:48.538440+00:00`). The operator has no act per
-release: Promote Release moves `latest` once its own checks pass. Until
-2026-12-22 the operator approved a `release-promotion` environment at that point,
-after the same checks had passed; that approval was removed as adding nothing
-they had not checked (operator, 2026-12-22, KG
-`2026-12-22T08:41:36.525445+00:00`). The agents' GitHub App
+release: Promote Release moves `latest` once its own checks pass. The
+operator once approved a `release-promotion` environment at that point, after
+the same checks had passed; it was removed on 2026-12-22, restored on
+2026-12-28, and dropped for good by operator decision on 2026-12-31 (KG
+`2026-12-31T10:53:42.807027+00:00`). Do not reinstate it without the operator. The agents' GitHub App
 holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
 `2026-10-18T10:37:46.085398+00:00`).
 

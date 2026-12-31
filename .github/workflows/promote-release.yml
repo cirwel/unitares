@@ -6,10 +6,11 @@ name: Promote Release
 # GHCR latest to the verified server digest without rebuilding; `pin` pushes a
 # branch that advances PUBLISHED_VERSION. The releasing agent opens that
 # branch's PR and queues it (GITHUB_TOKEN cannot open pull requests in this
-# repository by setting). No person approves the promotion: until 2026-12-22 a
-# required reviewer on a `release-promotion` environment did, after these same
-# checks had passed, and saw nothing they had not (operator, 2026-12-22,
-# KG 2026-12-22T08:41:36.525445+00:00).
+# repository by setting). No person approves the promotion. A required
+# reviewer on a `release-promotion` environment once did, after these same
+# checks had passed, and saw nothing they had not; the operator dropped that
+# gate for good on 2026-12-31 (KG 2026-12-31T10:53:42.807027+00:00). Do not
+# reinstate it without the operator.
 #
 # The lease-plane and database images are verified but never tagged `latest`.
 # The tagged docker-compose.yml already names them by the release tag
