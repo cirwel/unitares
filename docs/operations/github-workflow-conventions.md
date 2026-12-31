@@ -188,17 +188,19 @@ manual auto-merge arming.
       2026-12-04, KG `2026-12-04T07:57:27.124026+00:00`): an agent-authored PR
       with no live owner (an owner quiet `>=48h` is not live) and no operator
       veto carries a verified grant of branch writing, readiness and queue
-      entry, without a per-PR instruction, once it is stuck (conflicting,
-      failing a required check after the queue's one automatic rerun, or behind
-      its base), its owner has been quiet `>=48h`, or it reached review (a
-      review record, or the PR marked ready for review, dated before the owner
-      session's last activity) and that session has since confirmed ended
-      (never from a failed lookup). A `ready-when-validated` draft is the
-      queue's to carry and qualifies only through the other conditions. A
-      draft that never reached review waits the 48h. A veto is a `no-adopt` label, an
-      operator reservation in the title or body, or an approval or readiness
-      label removed and left off other than by the queue's own promotion or
-      renewal; when unsure who removed it, leave the PR. It never grants a
+      entry, without a per-PR instruction, once it is conflicting or failing a
+      required check after the queue's one automatic rerun, its owner has been
+      quiet `>=48h`, or it reached review (a review record, or the PR opened or
+      marked ready for review, dated no later than the owner session's last
+      activity, and not converted back to draft since) and that session has
+      since confirmed ended (never from a failed lookup). A PR the queue is
+      carrying (`ready-when-validated` or `approved-to-merge`) passes only
+      under [12h adoption](#adoption) or the quiet-owner condition. A veto is a
+      `no-adopt` label, a hold label (`operator-armed`, `automerge-hold`,
+      `no-auto-merge`), an operator reservation in the title or body, or an
+      approval or readiness label removed and left off other than by the
+      queue's own promotion or renewal; when unsure who removed it, leave the
+      PR. It never grants a
       waiver or deployment. Claim the PR surface, re-verify eligibility, then
       follow **Before acting**, citing this grant as the source.
     - Grants name the successor by UNITARES agent UUID and specify
