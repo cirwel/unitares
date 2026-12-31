@@ -740,8 +740,7 @@ def test_default_followup_slims_prompt_while_fresh_and_full_force_full_scope(rep
 
     # 2) --fresh forces a full review pass (consistent with github-workflow-conventions.md:598)!
     captured_contexts.clear()
-    def full_review(reviewer, prompt, out_dir, *args, retry_agy_default=False):
-        assert retry_agy_default == (reviewer == "antigravity")
+    def full_review(reviewer, prompt, out_dir, *args):
         if reviewer == "antigravity":
             (out_dir / "agy-model.txt").write_text(rg.agy_model_name())
         captured_contexts.append("full" if not (out_dir / "prior-review.txt").exists() else "followup")

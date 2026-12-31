@@ -611,10 +611,9 @@ waivable).
     sign-in/subscription failures pause **6h**.
   - Antigravity limits apply per model; lost access pauses all its models.
   - Next eligible sweep retries unchanged diffs post-cooldown; explicit
-    `--reviewer PROVIDER` can retry earlier once access returns (including the
-    default Gemini fallback for a rejected Google model). Passing clears
-    cooldown; pins waiting on fallback resume on recovery while other models
-    keep their limits.
+    `--reviewer PROVIDER` can retry earlier once access returns. A passing pinned
+    review clears its cooldown and any account-wide access hold. Other models
+    keep their own limits.
 - **Outage records & retries:** Public records stay `FAILED`; continuing
   quota/access failures renew the pause without repeating notices per
   diff/provider/model. Optional `failure=provider` affects retry count only
@@ -759,12 +758,10 @@ sweeps.
   `--disable-slash-commands`, which disables plan mode in `agy` 1.2.11); shell
   commands denied.
 - **Models & per-model tracking:** Default is Gemini 4 Neon (High); override
-  via `--agy-model <model>` or `REVIEW_AGY_MODEL` (`default` defers to `agy`).
-  Cooldowns and retries track the route. A failed attempt may record it as
-  `requested_model`. A rejected Google pin can retry once without `--model`.
-  Rejected supplemental and non-Google pins receive a per-model
-  `invalid_model` cooldown with no fallback. Second-family suggestions and
-  configured sweeps can use `AGY_FAMILY_MODELS` for missing eligible families.
+  via `--agy-model <model>` or `REVIEW_AGY_MODEL`. Built-in reviews require
+  a pin. A failed attempt may record it as `requested_model`. Any rejected
+  pin receives a per-model `invalid_model` cooldown. Second-family suggestions
+  and configured sweeps can use `AGY_FAMILY_MODELS` for missing eligible families.
   Anthropic uses `claude-opus-5-5-high` and Google uses `AGY_DEFAULT_MODEL`.
   Author families are excluded and cooling or exhausted lanes are skipped.
 - **Dialectic backend & privacy:** `UNITARES_DIALECTIC_REVIEWER_HOST=antigravity`

@@ -1965,7 +1965,6 @@ def agy_model_name(model: str | None = None) -> str:
     else the default; "default" means agy's own default, which is a Gemini model."""
     chosen = model if model is not None else (_AGY_MODEL_OVERRIDE or os.environ.get("REVIEW_AGY_MODEL", ""))
     chosen = chosen.strip() or AGY_DEFAULT_MODEL
-    # All spellings that omit --model must share the same fallback hold.
     return "default" if chosen.lower() == "default" else chosen
 
 
@@ -1975,10 +1974,6 @@ def agy_model_name(model: str | None = None) -> str:
 #: ran (record_family), so each lane supplies that family's coverage, not
 #: Google's. `gpt-oss-120b-medium` was removed from `agy models` on 2026-11-30
 #: alongside `gemini-4-argon-high`, leaving no OpenAI model in agy's catalog.
-#: A rejected non-Google or supplemental model cools down per model
-#: (`invalid_model` in `remember_unavailable`) instead of falling back to
-#: `default` (which is Gemini/Google); an eligible Google pin retries once
-#: without `--model` (`default`).
 AGY_FAMILY_MODELS = {
     "anthropic": "claude-opus-5-5-high",
     "google": AGY_DEFAULT_MODEL,
@@ -2044,7 +2039,6 @@ AGY_SILENT_AUTH_OK_MARK = "Print mode: silent auth succeeded"
 AGY_SILENT_AUTH_FAIL_MARK = "Print mode: silent auth failed"
 AGY_STDERR_AUTH_FAIL_MARKS = ("Authentication required", "AGY_HEADLESS_BROWSER_BLOCKED")
 AGY_SILENT_AUTH_FAILED_ERROR = "antigravity CLI is not signed in (silent keyring auth failed)"
-AGY_FALLBACK_HELD = "rejected model with default fallback on cooldown"
 
 
 def _agy_auth_lock_path() -> str:
@@ -2672,11 +2666,6 @@ def _record_matches_reviewer(rec: Record, reviewer: str, family: str | None) -> 
     return record_family(rec) == family and (family is not None or rec.reviewer == reviewer)
 
 
-def _agy_can_fallback(model: str) -> bool:
-    """Only a hosted Google reviewer already holds the default Gemini slot."""
-    return model.lower() != "default" and _review_credit("antigravity", model) == "google"
-
-
 def model_family(model: str) -> str | None:
     if (model or "").strip().lower() == "default":
         return "google"  # agy's own default model is Gemini
@@ -2690,7 +2679,8 @@ def provider_family(provider: str) -> str | None:
 
 def _provider_credit(provider: str) -> str | None:
     """Use the same family for scheduling, joining and the published record."""
-    return _review_credit(provider, agy_model_name() if provider == "antigravity" else "")
+    model = agy_model_name() if provider == "antigravity" else ""
+    return None if model == "default" else _review_credit(provider, model)
 
 
 def reviewer_family(reviewer: str) -> str | None:
@@ -3745,12 +3735,6 @@ def _availability(path: Path, now: float) -> dict:
     state = data if active(data) else {}
     if isinstance(models, dict):
         live = {m: e for m, e in models.items() if active(e)}
-        # A rejected Google pin waits only while its default fallback does.
-        # Keep the link on that hold, separate from the pin's own quota.
-        default = live.get("default", {})
-        pins = default.pop("rejected_pins", None)
-        if isinstance(pins, dict):
-            default["rejected_pins"] = {m: t for m, t in pins.items() if isinstance(t, (float, int))}
         if live:
             state["models"] = live
     return state
@@ -3762,12 +3746,7 @@ def _provider_hold(reviewer: str) -> dict:
     except OSError:
         return {}
     if reviewer == "antigravity" and not state.get("reason"):
-        models = state.get("models", {})
-        model = agy_model_name()
-        default = models.get("default", {})
-        if model not in models and model in default.get("rejected_pins", {}):
-            return dict(default, reason="invalid_model")
-        return models.get(model, {})
+        return state.get("models", {}).get(agy_model_name(), {})
     return state
 
 
@@ -3775,12 +3754,11 @@ def provider_cooldown(reviewer: str) -> str | None:
     return _provider_hold(reviewer).get("reason")
 
 
-def _update_availability(reviewer: str, entry: dict | None, started: float | None = None,
-                         *, rejected_pin: str = "") -> bool:
+def _update_availability(reviewer: str, entry: dict | None, started: float | None = None) -> bool:
     """Serialize per-login updates. An older completion cannot clear a newer failure."""
     path = provider_state_path(reviewer)
     try:
-        if not entry and not rejected_pin and not path.exists():
+        if not entry and not path.exists():
             return True
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with path.with_suffix(".lock").open("a") as lock:
@@ -3789,24 +3767,13 @@ def _update_availability(reviewer: str, entry: dict | None, started: float | Non
             state = _availability(path, time.time())
             models = state.pop("models", {})
             model = agy_model_name() if reviewer == "antigravity" else ""
-            if rejected_pin:
-                # Recheck under the lock. A concurrent recovery must win,
-                # and account-wide holds already apply to every model.
-                if state:
-                    return state["reason"] in {"subscription", "authentication"}
-                default = models.get("default", {})
-                if default.get("reason") != "quota":
-                    return False
-                default.setdefault("rejected_pins", {})[rejected_pin] = time.time()
-            elif entry:
+            if entry:
                 scoped = model and entry["reason"] in {"quota", "invalid_model"}
                 prior = models.get(model, {}) if scoped else state
                 # Overlapping failures can report different reset times.
                 # Retain both the longest hold and the latest observation.
                 combined = max((entry, prior), key=_retry_after).copy()
                 combined["observed_at"] = max(entry["observed_at"], prior.get("observed_at", 0))
-                if "rejected_pins" in prior:
-                    combined["rejected_pins"] = prior["rejected_pins"]
                 if scoped:
                     models[model] = combined
                 else:
@@ -3816,9 +3783,6 @@ def _update_availability(reviewer: str, entry: dict | None, started: float | Non
                     state = {}
                 if model and (started is None or models.get(model, {}).get("observed_at", 0) <= started):
                     models.pop(model, None)
-                pins = models.get("default", {}).get("rejected_pins", {})
-                if started is None or pins.get(model, 0) <= started:
-                    pins.pop(model, None)
             if models:
                 state["models"] = models
             if not state:
@@ -3941,13 +3905,11 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
 def remember_unavailable(reviewer: str, text: str, note: str, *,
                          invalid_model: bool | None = None) -> bool:
     """Exempt a failed attempt from the diff cap only when its backoff was saved."""
-    if reviewer == "antigravity" and note == AGY_FALLBACK_HELD:
-        return _update_availability(reviewer, None, rejected_pin=agy_model_name())
     failure = _provider_failure(reviewer, text, note)
     if not failure and reviewer == "antigravity" and note != "exit 0":
         detected = (_agy_invalid_model("", _agy_error_text(text)) is not None
                     if invalid_model is None else invalid_model)
-        if detected and not _agy_can_fallback(agy_model_name()):
+        if detected:
             failure = "invalid_model", ""
     if not failure:
         return False
@@ -4194,12 +4156,6 @@ def _effective_agy_model(out_dir: Path) -> str:
     return recorded
 
 
-def _agy_default_cooldown() -> str | None:
-    """Active cooldown on agy's ``default`` fallback model."""
-    with _agy_model("default"):
-        return provider_cooldown("antigravity")
-
-
 def _agy_stall(stdout: str, stderr: str) -> tuple[str | None, str | None]:
     """(kind, conversation id) when agy stopped without a usable answer.
 
@@ -4347,8 +4303,7 @@ def _private_output(path: Path):
 
 def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
                  materials: list[tuple[str, bytes]] | None = None,
-                 codex_model: str = "gpt-6.1-sol", codex_effort: str = "medium",
-                 *, retry_agy_default: bool = False) -> tuple[str, str]:
+                 codex_model: str = "gpt-6.1-sol", codex_effort: str = "medium") -> tuple[str, str]:
     """Return (final text, status note). Never raises on reviewer failure.
 
     ``materials`` are written into antigravity's workspace (see
@@ -4581,39 +4536,12 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
 
     resumes: dict[str, int] = {}
     stall: str | None = None
-    fallback_marker: str | None = None
     try:
         if not separate:
             _private_output(last).close()  # Codex writes its own last message
         with _private_output(log) as fh:
             # The first launch gets exactly the budget, as before resumes existed.
             rc, failure = launch(cmd, fh, budget_s)
-            if failure is None and isolated:
-                fh.flush()
-                stdout_now = last.read_text(errors="replace") if last.exists() else ""
-                stderr_now = log.read_text(errors="replace")
-                if (
-                    _agy_can_fallback(agy_chosen)
-                    and _agy_invalid_model(stdout_now, stderr_now)
-                    and deadline - time.monotonic() >= AGY_RESUME_MIN_SECONDS
-                ):
-                    default_cool = None if retry_agy_default else _agy_default_cooldown()
-                    if default_cool:
-                        failure = AGY_FALLBACK_HELD
-                        fh.write(f"\n[review_gate] agy model {agy_chosen} rejected; "
-                                 f"skipping default fallback ({default_cool} cooldown)\n")
-                        fh.flush()
-                        print(f"[review] antigravity model {agy_chosen} rejected; "
-                              f"default is cooling down ({default_cool})", file=sys.stderr)
-                    else:
-                        fallback_marker = f"[review_gate] agy model {agy_chosen} rejected; retrying with default"
-                        fh.write(f"\n{fallback_marker}\n")
-                        fh.flush()
-                        agy_model_file.write_text("default\n")
-                        print(f"[review] antigravity model {agy_chosen} rejected by agy; retrying with default",
-                              file=sys.stderr)
-                        cmd = ["agy", "-p", prompt, "--mode", "plan", "--sandbox", "--output-format", "json"]
-                        rc, failure = launch(cmd, fh, max(1.0, deadline - time.monotonic()))
             while failure is None and isolated:
                 fh.flush()
                 # agy writes stderr straight to the log's fd, so scope the
@@ -4642,9 +4570,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
             workspace.cleanup()
         if codex_dir:
             codex_dir.cleanup()
-    full_log = log.read_text(errors="replace") if log.exists() else ""
-    active_log = (full_log.rsplit(fallback_marker, 1)[-1].lstrip("\n")
-                  if fallback_marker and fallback_marker in full_log else full_log)
+    active_log = log.read_text(errors="replace") if log.exists() else ""
     resumed = sum(resumes.values())
     if failure is None and isolated and stall is not None:
         # Still stalled after its last resume, too little budget left, or no
@@ -4663,7 +4589,7 @@ def run_reviewer(reviewer: str, prompt: str, out_dir: Path, budget_s: int,
             return text, failure
         return active_log, failure
     if isolated:
-        if rc == 0 and fallback_marker is None:
+        if rc == 0:
             agy_model_file.write_text(agy_chosen + "\n")
         if _agy_invalid_model(text, active_log) is not None:
             agy_invalid_file.write_text("1\n")
@@ -5175,6 +5101,10 @@ def cmd_review(args) -> int:
     require_agent_credential()  # before a reviewer spends minutes on a record it cannot post
     choices = selected_reviewers(args.reviewer)
     reviewer = choices[0] if choices else None
+    if reviewer == "antigravity" and agy_model_name() == "default":
+        print("[review] UNREVIEWED: Antigravity requires a model pin. "
+              "Set --agy-model MODEL or unset REVIEW_AGY_MODEL to use the built-in pin.")
+        return UNREVIEWED
     if getattr(args, "preflight", False):
         if reviewer is None:
             print("[review] UNREVIEWED: choose a reviewer explicitly with --reviewer "
@@ -6288,9 +6218,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
     model = getattr(args, "codex_model", "gpt-6.1-sol")
     effort = getattr(args, "codex_effort", "medium")
     started = time.time()
-    if reviewer == "antigravity" and _explicit_retry(args, reviewer):
-        text, note = run_reviewer(reviewer, prompt, out_dir, args.budget, materials, retry_agy_default=True)
-    elif (model, effort) == ("gpt-6.1-sol", "medium"):
+    if (model, effort) == ("gpt-6.1-sol", "medium"):
         text, note = run_reviewer(reviewer, prompt, out_dir, args.budget, materials)
     else:
         text, note = run_reviewer(reviewer, prompt, out_dir, args.budget, materials, model, effort)
@@ -6350,7 +6278,7 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
         rec = Record(key, "FINDINGS" if partial else "FAILED", partial, False, reviewer,
                      model="" if reviewer == "antigravity" else review_model,
                      provider_outage=bool(outage and not partial),
-                     requested_model=eff_agy_raw if not partial else "")
+                     requested_model=marker_model(eff_agy_raw) if not partial else "")
         # Never send a CLI error, account detail or arbitrary exception to GitHub.
         if partial:
             heading = f"FINDINGS({partial}) (incomplete review)"
@@ -7079,6 +7007,7 @@ def cmd_sweep(args) -> int:
             request_marker = f"<!-- {NATIVE_REQUEST} head={head} key={key} -->"
             reviewer = next((provider for provider in choices
                              if provider in usable
+                             and (provider != "antigravity" or agy_model_name() != "default")
                              and not _skips_author_family(provider, authored_by)
                              and (not provider_cooldown(provider)
                                   or (provider == "codex" and native_enabled()
