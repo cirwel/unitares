@@ -722,10 +722,20 @@ def _extract_antigravity_result(output_lines: List[str]) -> tuple[str, Dict[str,
     tokens_used = usage.get("total_tokens")
     resumes = payload.get("resumes")
     error = payload.get("error")
+    pinned = payload.get("model_pinned")
+    pinned = pinned.strip() if isinstance(pinned, str) and pinned.strip() else None
+    # agy never reports the model that served the answer. A run that kept its
+    # --model pin and completed is credited to that pin; a fallback to agy's
+    # unnamed default, or a failed run, is credited to no model.
+    accepted = bool(pinned) and payload.get("status") == "SUCCESS" and not error
+    pin_fields: Dict[str, Any] = {"model_requested": pinned} if pinned else {}
     return (response if isinstance(response, str) else ""), {
         "model_used": None,
         "models_used": [],
-        "model_reporting_status": "unavailable_from_antigravity_json",
+        **pin_fields,
+        "model_reporting_status": (
+            "pinned_model_accepted" if accepted else "unavailable_from_antigravity_json"
+        ),
         "provider_usage": usage,
         "tokens_used": tokens_used if isinstance(tokens_used, int) else 0,
         "finish_reason": payload.get("status"),
@@ -1205,6 +1215,9 @@ def _terminal_result(
     if adapter_ok and terminal_answer_error:
         adapter_ok = False
         adapter_error = terminal_answer_error
+    if not adapter_ok and provenance.get("model_reporting_status") == "pinned_model_accepted":
+        # Only a run that delivered a complete answer can be credited to its pin.
+        provenance["model_reporting_status"] = "unavailable_from_antigravity_json"
     return {
         "ok": adapter_ok,
         "host_id": host_id,
