@@ -220,39 +220,58 @@ async def test_commit_time_bump_adds_no_lock_order_deadlock():
 
 
 @pytest.mark.asyncio
-async def test_opposite_order_multi_agent_commits_do_not_deadlock():
-    """Version locks are taken in agent_id order, not in write order.
+async def test_commit_locks_version_rows_in_agent_id_order():
+    """Version rows are locked in agent_id order, whatever order rows were written.
 
-    A writes agents[x] then identities[y]; B writes agents[y] then
-    identities[x]. A third connection holds the version row of the larger id,
-    so both commits queue behind it at once; locking in write order would let
-    A and B each take one version row and deadlock on the other.
+    That one global order is what keeps two multi-agent commits from each
+    taking one version row and deadlocking on the other. The writer touches
+    the larger id first; a third connection holds the smaller id's version
+    row, so the commit stops at it. Sorted locking means the larger id's row
+    is still free at that moment, which a NOWAIT probe confirms; locking in
+    write order (or in hash order) could already hold it.
     """
     async with _live_db() as connect:
-        a, b, holder = await connect(), await connect(), await connect()
-        x, y = sorted([await _new_agent(a), await _new_agent(a)])
-        ta, tb, th = a.transaction(), b.transaction(), holder.transaction()
+        writer, holder, probe = await connect(), await connect(), await connect()
+        small, large = sorted([await _new_agent(writer), await _new_agent(writer)])
+        tw, th, tp = writer.transaction(), holder.transaction(), probe.transaction()
+        commit = None
         try:
             await th.start()
             await holder.execute(
-                "SELECT 1 FROM core.registry_versions WHERE agent_id = $1 FOR UPDATE", y
+                "SELECT 1 FROM core.registry_versions WHERE agent_id = $1 FOR UPDATE", small
             )
-            await ta.start()
-            await a.execute("UPDATE core.agents SET notes = 'a' WHERE id = $1", x)
-            await a.execute("UPDATE core.identities SET status = 'paused' WHERE agent_id = $1", y)
-            await tb.start()
-            await b.execute("UPDATE core.agents SET notes = 'b' WHERE id = $1", y)
-            await b.execute("UPDATE core.identities SET status = 'paused' WHERE agent_id = $1", x)
-
-            commits = [asyncio.create_task(ta.commit()), asyncio.create_task(tb.commit())]
+            await tw.start()
+            await writer.execute("UPDATE core.agents SET notes = 'w' WHERE id = $1", large)
+            await writer.execute(
+                "UPDATE core.identities SET status = 'paused' WHERE agent_id = $1", small
+            )
+            commit = asyncio.create_task(tw.commit())
             await asyncio.sleep(0.5)
+            assert not commit.done(), "commit should be waiting on the held smaller row"
+
+            await tp.start()
+            locked = await probe.fetchval(
+                "SELECT 1 FROM core.registry_versions WHERE agent_id = $1 FOR UPDATE NOWAIT",
+                large,
+            )
+            assert locked == 1  # the larger id's row was not locked before the smaller
+            await tp.rollback()
+
             await th.rollback()
-            await asyncio.wait_for(asyncio.gather(*commits), timeout=10)
+            await asyncio.wait_for(commit, timeout=10)
         finally:
-            await _cleanup(holder, x, th)
-            await _cleanup(a, x, ta)
-            await _cleanup(b, y, tb)
-            await _cleanup(a, y)
+            # End every open transaction before deleting, so a failure above
+            # cannot leave cleanup waiting on a lock held by another connection.
+            if commit is not None and not commit.done():
+                commit.cancel()
+            for conn, tx in ((probe, tp), (holder, th), (writer, tw)):
+                if conn.is_in_transaction():
+                    try:
+                        await tx.rollback()
+                    except Exception:  # noqa: BLE001 - asyncpg refuses a failed tx object
+                        await conn.execute("ROLLBACK")
+            await _cleanup(writer, small)
+            await _cleanup(writer, large)
 
 
 @pytest.mark.asyncio
