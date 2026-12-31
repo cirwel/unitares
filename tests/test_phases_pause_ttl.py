@@ -17,7 +17,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.mcp_handlers.support.pause_ttl import (
-    _apply_in_memory_expire,
     _pause_is_stale,
     maybe_auto_expire_pause_async,
     maybe_auto_expire_pause_sync,
@@ -99,26 +98,21 @@ def test_pause_is_stale_respects_env_var_override(monkeypatch):
         importlib.reload(pause_ttl)
 
 
-# ─── _apply_in_memory_expire ───────────────────────────────────────────
+def test_publish_expiry_keeps_the_committed_event_and_clears_the_token():
+    from src.agent_metadata_model import AgentMetadata
+    from src.agent_metadata_persistence import publish_pause_release
 
-
-def test_apply_in_memory_expire_flips_status_and_clears_paused_at():
-    """Clears paused_at to preserve the system invariant
-    (status==paused ⟺ paused_at truthy). Original is returned for audit."""
-    meta = MagicMock()
-    meta.status = "paused"
-    meta.paused_at = "2026-05-09T04:38:00+00:00"
-    meta.add_lifecycle_event = MagicMock()
-
-    original = _apply_in_memory_expire(meta)
-
+    token = "2026-05-09T04:38:00+00:00"
+    meta = AgentMetadata("expiry", "paused", token, token, paused_at=token)
+    event = {
+        "event": "pause_auto_expired", "timestamp": "2026-05-12T04:39:00+00:00",
+        "reason": f"pause from {token} aged out", "pause_token": token,
+    }
+    with patch("src.agent_metadata_model._emit_lifecycle_event"):
+        assert publish_pause_release("expiry", meta, token, event)
     assert meta.status == "active"
     assert meta.paused_at is None
-    assert original == "2026-05-09T04:38:00+00:00"
-    meta.add_lifecycle_event.assert_called_once()
-    event_args = meta.add_lifecycle_event.call_args[0]
-    assert event_args[0] == "pause_auto_expired"
-    assert "aged out" in event_args[1]
+    assert meta.lifecycle_events == [event]
 
 
 # ─── maybe_auto_expire_pause_async (process_agent_update path) ─────────

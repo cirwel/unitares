@@ -300,6 +300,7 @@ class AgentMetadata:
         *,
         actuation_id: str | None = None,
         timestamp: str | None = None,
+        pause_token: str | None = None,
     ):
         """Use the committed event timestamp when publishing a durable transition."""
         ts = timestamp or datetime.now(timezone.utc).isoformat()
@@ -310,6 +311,8 @@ class AgentMetadata:
         }
         if actuation_id is not None:
             entry["actuation_id"] = actuation_id
+        if pause_token is not None:
+            entry["pause_token"] = pause_token
         self.lifecycle_events.append(entry)
         if len(self.lifecycle_events) > self.MAX_LIFECYCLE_EVENTS:
             self.lifecycle_events = self.lifecycle_events[-self.MAX_LIFECYCLE_EVENTS:]

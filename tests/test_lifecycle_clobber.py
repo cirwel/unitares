@@ -577,7 +577,7 @@ class TestExecuteResolutionPersistsRuntimeState:
                 "pause_token": pause_token,
                 "dialectic_conditions": [],
             }),
-        ):
+        ) as resume_mock:
             from src.mcp_handlers.dialectic.resolution import execute_resolution
 
             result = await execute_resolution(
@@ -593,7 +593,8 @@ class TestExecuteResolutionPersistsRuntimeState:
         assert meta.status == "active"
         assert meta.paused_at is None
         meta.add_lifecycle_event.assert_called_once_with(
-            "resumed", "Resumed via dialectic synthesis: reviewed correction"
+            "resumed", "Resumed via dialectic synthesis: reviewed correction",
+            timestamp=resume_mock.await_args.kwargs["lifecycle_event"]["timestamp"],
         )
 
     @pytest.mark.asyncio
@@ -852,7 +853,7 @@ class TestCircuitBreakerPersistsRuntimeState:
         meta.add_lifecycle_event.assert_called_once_with(
             "paused",
             "UNITARES high-risk verdict (risk_score=0.65)",
-            actuation_id=event["actuation_id"],
+            actuation_id=event["actuation_id"], timestamp=event["timestamp"],
         )
 
     @pytest.mark.asyncio
@@ -1000,6 +1001,7 @@ class TestCircuitBreakerPersistsRuntimeState:
         meta.add_lifecycle_event.assert_called_once_with(
             "safety_net_resumed",
             kwargs["lifecycle_event"]["reason"],
+            timestamp=kwargs["lifecycle_event"]["timestamp"],
         )
 
     @pytest.mark.asyncio

@@ -23,7 +23,7 @@ from src.agent_metadata_model import agent_metadata
 from src import eisv_instrument
 from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_state_async
 from src.agent_identity_auth import verify_agent_ownership
-from src.agent_metadata_persistence import load_metadata_async
+from src.agent_metadata_persistence import load_metadata_async, publish_pause_release
 from src.perf_monitor import record_ms as _perf_record_ms
 from src.loop_rules import LoopWindow, evaluate_loop_rules, to_utc
 from src.mcp_handlers.lifecycle.recovery_policy import read_risk_authority, render_risk
@@ -755,6 +755,7 @@ async def execute_admitted_update_async(
                     "paused",
                     decision_reason,
                     actuation_id=actuation_id,
+                    timestamp=pause_event["timestamp"],
                 )
             logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
 
@@ -1007,13 +1008,8 @@ async def _safety_net_resume(agent_id: str, reason: str) -> None:
                 getattr(meta, "status", None) == "paused"
                 and getattr(meta, "paused_at", None) == expected_pause_token
             ):
-                meta.status = "active"
-                meta.paused_at = None
-                meta.loop_cooldown_until = None
-                meta.loop_detected_at = None
-                meta.recent_update_timestamps = []
-                meta.recent_decisions = []
-                meta.add_lifecycle_event("safety_net_resumed", resume_reason)
+                if not publish_pause_release(agent_id, meta, expected_pause_token, lifecycle_event):
+                    return
                 logger.info(
                     "Agent '%s' safety-net resumed "
                     "(risk=%s, void_active=%s, coherence=%.2f "

@@ -67,27 +67,6 @@ def _pause_is_stale(paused_at: Optional[str]) -> bool:
         return False
 
 
-def _apply_in_memory_expire(meta: Any) -> Optional[str]:
-    """Flip status and clear paused_at in-memory; record a lifecycle event.
-
-    Returns the original paused_at string for use by callers that need
-    to log it. Preserves the system invariant that
-    `status == "paused" ⟺ paused_at is truthy` (asserted at
-    `src/agent_metadata_model.py:260` and read at
-    `src/auto_ground_truth.py:285`).
-    """
-    original_paused_at = meta.paused_at
-    meta.status = "active"
-    meta.paused_at = None
-    meta.add_lifecycle_event(
-        "pause_auto_expired",
-        f"pause from {original_paused_at} aged out beyond "
-        f"PAUSE_AUTO_EXPIRE_SECONDS; categorizer re-evaluation triggered "
-        f"on this gate-traversal",
-    )
-    return original_paused_at
-
-
 _TTL_RECOVERY_REFUSAL_ATTR = "_pause_ttl_recovery_refusal"
 
 
@@ -270,8 +249,9 @@ async def _expire_pause_durably(
         getattr(meta, "status", None) == "paused"
         and getattr(meta, "paused_at", None) == original_paused_at
     ):
-        _apply_in_memory_expire(meta)
-        return True
+        from src.agent_metadata_persistence import publish_pause_release
+
+        return publish_pause_release(agent_uuid, meta, original_paused_at, lifecycle_event)
     # Another process published a newer cache pause while the transaction was
     # in flight. The old durable generation did expire, but this traversal must
     # still respect the newer local pause.
@@ -375,10 +355,9 @@ def _parse_utc(value: Any) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-# A pause's lifecycle event is stamped at or after paused_at: exactly at it when
-# persisted, and after it in memory (add_lifecycle_event takes its own clock,
-# after at least one database round trip). An older pause's event is always
-# before the current paused_at, since a later pause moves paused_at forward.
+# A pause shares its persisted timestamp with the local event. Older
+# clients stamped the local event after the database round trip.
+# An older pause's event precedes the current paused_at.
 # So the current pause's event is the latest "paused" event not earlier than
 # paused_at; the slack only absorbs sub-second clock and serialization noise.
 _PAUSE_EVENT_EARLY_SLACK_SECONDS = 1.0

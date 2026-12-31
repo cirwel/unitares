@@ -1392,7 +1392,7 @@ class _FakeMetaForResolution:
     status: str = "paused"
     paused_at: Optional[str] = "2025-01-01"
     dialectic_conditions: list = field(default_factory=list)
-    def add_lifecycle_event(self, event_type, details):
+    def add_lifecycle_event(self, event_type, details, *, timestamp):
         pass
 
 

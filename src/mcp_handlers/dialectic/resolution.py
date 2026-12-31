@@ -9,6 +9,7 @@ from typing import Dict, Any, Optional
 from datetime import datetime
 from types import SimpleNamespace
 
+from src.agent_metadata_persistence import publish_pause_release
 from src.dialectic_protocol import DialecticSession, Resolution
 from src.dialectic_reviewed_work import read_reviewed_work_authorship
 from src.logging_utils import get_logger
@@ -325,11 +326,10 @@ async def execute_resolution(
                 # CAS above proves that repaired generation was consumed. A
                 # different non-empty cache token may be a newer pause, so it
                 # remains write-held.
-                meta.status = "active"
-                meta.paused_at = None
-                meta.add_lifecycle_event("resumed", resume_reason)
+                publish_pause_release(agent_id, meta, expected_pause_token, lifecycle_event)
         status_changed = True
     elif meta.status == "paused":
+        original_pause = meta.paused_at
         resume_reason = f"Resumed via dialectic synthesis: {resolution.root_cause}"
         lifecycle_event = {
             "event": "resumed",
@@ -358,9 +358,8 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        meta.status = "active"
-        meta.paused_at = None
-        meta.add_lifecycle_event("resumed", resume_reason)
+        if meta.paused_at == original_pause and meta.status in ("active", "paused"):
+            publish_pause_release(agent_id, meta, original_pause, lifecycle_event)
         status_changed = True
 
     # If linked to discovery, update discovery status based on resolution

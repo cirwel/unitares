@@ -48,10 +48,10 @@ def _make_metadata(
         last_update=now.isoformat(),
     )
 
-    def add_lifecycle_event(event_type, detail):
+    def add_lifecycle_event(event_type, detail, *, timestamp=None):
         if not hasattr(meta, "_lifecycle_events"):
             meta._lifecycle_events = []
-        meta._lifecycle_events.append((event_type, detail))
+        meta._lifecycle_events.append((event_type, detail, timestamp))
 
     meta.add_lifecycle_event = add_lifecycle_event
     return meta
@@ -392,8 +392,9 @@ class TestSafetyNetResume:
         assert meta.status == "active"
         assert meta.paused_at is None
         assert meta.loop_cooldown_until is None
-        assert any("safety_net_resumed" in str(e) for e in meta._lifecycle_events)
         resume.assert_awaited_once()
+        event = resume.await_args.kwargs["lifecycle_event"]
+        assert meta._lifecycle_events == [("safety_net_resumed", event["reason"], event["timestamp"])]
         assert resume.await_args.kwargs["expected_pause_token"] == pause_token
 
     @pytest.mark.asyncio
