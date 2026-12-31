@@ -1,10 +1,11 @@
 # Hooks: on for the fleet, opt-in for outside installs: v0
 
-**Status: draft for operator decision, 2026-12-31.** Nothing here is built.
-This revision replaces a first draft that made hooks the default for every
-`uvx unitares` install. A Grok 4.7 critique (§8) and the operator's recorded
-preference showed that was the wrong default. The choices in §6 are the
-operator's.
+**Status: decided 2026-12-31; steps in §7 not yet built.** The operator chose
+"fleet on, outside opt-in, keep full set, yes cloud" (KG
+`2026-12-31T23:22:20.599574+00:00`). That answers Q1 to Q3 in §6. An earlier
+draft made hooks the default for every `uvx unitares` install. A Grok 4.7
+critique (§8) and the operator's recorded preference showed that was the
+wrong default.
 
 ## 1. Direction
 
@@ -102,21 +103,17 @@ against the hook scripts):
 | File leases | `pre-edit`, `post-edit-release`, `post-edit-batch-release`. Fail open while `UNITARES_FILE_LEASES_REQUIRED=0`. |
 | Other guards | `pre-push`, `post-tool-failure`, `user-prompt-submit` |
 
-The fleet already runs the full set on this Mac. The proposal does not cut
-handlers now. It makes the fleet's profile explicit and verified, then decides
-any cut from evidence (§6, Q2). If a cut is made, it goes through
+The fleet already runs the full set on this Mac and keeps it (§6, Q2). The
+work is to make its profile explicit and verified. A later cut would go through
 `hooks/claude-hooks.json` and `scripts/dev/render-claude-hooks-plugin.py` in
-the plugin repo, not by editing the generated plugin. Codex already has a
-`thin` profile in fleet-ops; one list for both hosts would halve what is
-maintained.
+the plugin repo, not by editing the generated plugin.
 
-## 6. Decisions for the operator
+## 6. Decisions (operator, 2026-12-31)
 
-- **Q1.** Confirm the direction in §1: fleet on, outside opt-in.
-- **Q2.** Fleet handler set: keep the full set, or align Claude with the Codex
-  `thin` profile (dropping `post-edit` and the other high-cost handlers).
-- **Q3.** Cloud sessions are the operator's own. Should
-  `cloud-session-setup.sh` install `unitares-hooks` there too? Their MCP
+- **Q1, direction:** fleet on, outside opt-in, as in §1.
+- **Q2, fleet handler set:** keep the full set. No cut to the Codex `thin`
+  profile.
+- **Q3, cloud sessions:** yes, they install `unitares-hooks`. Their MCP
   connection is a remote connector, so §3's local connection gap does not
   apply. Their hooks reach the server only through an `https://`
   `UNITARES_SERVER_URL` on port 443, at a host on the environment's network
@@ -134,7 +131,7 @@ Each step is its own PR.
 2. **unitares:** the `_welcome` text names the opt-in path in §4. This is
    sequenced after the open installer PRs #3726 and #3779, which edit the same
    file.
-3. **unitares, if Q3 is yes:** `cloud-session-setup.sh` installs
+3. **unitares:** `cloud-session-setup.sh` installs
    `unitares-hooks` beside the main plugin.
 4. **Evidence:** compare EISV from hook check-ins with EISV from manual
    check-ins for the same agents. Thresholds are stated before looking. Per the
