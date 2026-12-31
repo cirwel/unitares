@@ -1,1 +1,0 @@
-- `consult(project_dir=...)` lets the Claude and Codex hosts read one project the operator has listed, read-only, instead of only the pasted brief. Off by default, and only for callers on the server's machine. Failed consultations now record why.
