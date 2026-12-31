@@ -1,1 +1,0 @@
-- **install:** `unitares --help` now lists the `status` and `stop` commands the README describes; before, it showed no commands at all.
