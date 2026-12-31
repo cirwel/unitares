@@ -24,7 +24,8 @@ from src import eisv_instrument
 from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_state_async
 from src.agent_identity_auth import verify_agent_ownership
 from src.agent_metadata_persistence import (
-    CommittedUpdate, accept_committed_pause, load_metadata_async, mark_registry_change, publish_pause_release,
+    CommittedUpdate, accept_committed_pause, confirm_pause_binding, load_metadata_async,
+    mark_registry_change, publish_pause_release,
 )
 from src.perf_monitor import record_ms as _perf_record_ms
 from src.loop_rules import LoopWindow, evaluate_loop_rules, to_utc
@@ -740,19 +741,15 @@ async def execute_admitted_update_async(
             # already contain this exact pause, even followed by a resume.
             current = agent_metadata.get(agent_id, meta)
             publish = pause_event not in (getattr(current, "lifecycle_events", None) or [])
-            if reused_pause_generation and current is not meta and current.status in ("active", "waiting_input"):
-                # No event with this actuation ID was written for a reused
-                # generation. A replacement could predate the other worker's
-                # pause or follow its release. Resolve that ambiguity once.
+            if reused_pause_generation:
+                # A release may have mutated this same object while the
+                # actuator was waiting. Only a stable binding proves reuse.
                 try:
-                    binding = await agent_storage.read_authoritative_pause_binding(agent_id)
-                    publish = binding.get("status") == "paused" and binding.get("pause_token") == cache_pause_token
+                    publish = await confirm_pause_binding(agent_id, cache_pause_token, current)
                 except Exception as exc:
                     logger.warning("Cannot confirm reused pause: %s", type(exc).__name__)
                     publish = False
-                latest = agent_metadata.get(agent_id, current)
-                publish = publish and latest is current
-                current = latest
+                current = agent_metadata.get(agent_id, current)
             meta = current
             publish = publish and meta.status in ("active", "waiting_input", "paused")
             if durable_pause_applied and not reused_pause_generation:
@@ -822,7 +819,7 @@ async def execute_admitted_update_async(
 
             try:
                 auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
-                if (auto_recovery and durable_pause_applied
+                if (auto_recovery and durable_pause_applied and (not reused_pause_generation or publish)
                         and meta.status == "paused" and meta.paused_at == cache_pause_token):
                     task = loop.create_task(_auto_initiate_dialectic_recovery(agent_id, decision_reason))
                     _background_tasks.add(task)

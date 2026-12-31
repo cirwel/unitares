@@ -4031,7 +4031,7 @@ class TestHandleOnboardV2:
         assert data.get("agent_id") is not None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("reactivated", [True, False, RuntimeError("transaction failed"), "held"])
+    @pytest.mark.parametrize("reactivated", [True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived"])
     async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
         from src import agent_metadata_persistence as persistence
@@ -4047,7 +4047,29 @@ class TestHandleOnboardV2:
         from src.db.mixins.identity import ArchivedPausePending
 
         outcome = ArchivedPausePending(test_uuid) if reactivated == "held" else reactivated
-        mock_db.reactivate_archived_agent = AsyncMock(side_effect=[outcome])
+        raced = reactivated in ("cold", "warm", "rearchived")
+        if raced:
+            if reactivated == "cold":
+                patch_onboard_deps.agent_metadata.clear()
+            else:
+                archived.archived_at = None
+
+            async def commit(key):
+                # A refresh read the original archive, then finished before
+                # the reactivation transaction returned to this handler.
+                patch_onboard_deps.agent_metadata[key] = SimpleNamespace(
+                    status="archived", archived_at="earlier", paused_at=None,
+                )
+                return True
+
+            row = SimpleNamespace(status="active", archived_at=None, paused_at=None)
+            if reactivated == "rearchived":
+                row.status, row.archived_at = "archived", "later"
+            lookup = AsyncMock(return_value=row)
+            monkeypatch.setattr(persistence, "_read_agent_metadata", lookup)
+            mock_db.reactivate_archived_agent = AsyncMock(side_effect=commit)
+        else:
+            mock_db.reactivate_archived_agent = AsyncMock(side_effect=[outcome])
         mock_redis.get.return_value = {
             "agent_id": test_uuid,
             "display_agent_id": "Claude_20260207",
@@ -4062,7 +4084,15 @@ class TestHandleOnboardV2:
         data = parse_result(result)
 
         mock_db.reactivate_archived_agent.assert_awaited_once_with(test_uuid)
-        if reactivated is not True:
+        if raced:
+            archived = patch_onboard_deps.agent_metadata[test_uuid]
+            if reactivated == "rearchived":
+                assert data["success"] is False
+                assert (archived.status, archived.archived_at) == ("archived", "later")
+                return
+            assert archived.status == "active"
+            lookup.assert_awaited_once_with(test_uuid)
+        elif reactivated is not True:
             assert data["success"] is False
             if reactivated == "held":
                 assert "docs/operations/archived-pause-recovery.md" in data["error"]

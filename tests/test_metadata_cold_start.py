@@ -1178,6 +1178,7 @@ async def test_reread_preserves_live_until_stable(monkeypatch, timing):
     monkeypatch.setattr(p, "_hydrate_metadata_cache_async", hydrate)
     live._registry_updated_at = datetime(2100, 1, 1, tzinfo=timezone.utc)
     page._registry_updated_at = datetime(2099, 1, 1, tzinfo=timezone.utc)
+    fresh._registry_updated_at = datetime(2101, 1, 1, tzinfo=timezone.utc)
 
     async def snapshot():
         if timing != "newer_fill":
@@ -1240,3 +1241,81 @@ async def test_cold_read_discards_fill_invalidated_during_await(monkeypatch, sou
         monkeypatch.setattr(p, "_read_agent_metadata", lookup)
         assert await p.load_agent_metadata_from_postgres("agent") is fresh
     assert not p._refresh_changes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["settled", "final", "other_during_final", "deleted"])
+async def test_newer_individual_fill_during_targeted_read(monkeypatch, when):
+    from src import agent_metadata_persistence as p
+
+    def row(key, version):
+        meta = p._metadata_from_agent_record(_fake_agent_row(key), "now")
+        meta._registry_updated_at = f"2026-01-01T00:00:0{version}Z"
+        return meta
+
+    key = "other" if when == "other_during_final" else "agent"
+    cache = {}
+    fill = row(key, 3)
+    fill.status = "archived"
+    hydrate = AsyncMock()
+
+    async def page():
+        if when == "deleted":
+            cache[key] = fill
+        else:
+            p.mark_registry_change("agent")
+        return {name: row(name, 1) for name in ("agent", "other")}
+
+    async def latest(requested):
+        if when == "deleted":
+            return None
+        if when == "settled" and lookup.await_count == 2:
+            return row(requested, 4)
+        if when != "settled" and lookup.await_count < 3:
+            p.mark_registry_change(requested)
+        else:
+            cache[key] = fill
+        return row(requested, 2)
+
+    lookup = AsyncMock(side_effect=latest)
+    monkeypatch.setattr(p, "agent_metadata", cache)
+    monkeypatch.setattr(p._model, "_metadata_loaded", False)
+    monkeypatch.setattr(p, "_hydrate_metadata_cache_async", hydrate)
+    monkeypatch.setattr(p, "_load_metadata_from_postgres_async", page)
+    monkeypatch.setattr(p, "_read_agent_metadata", lookup)
+    await p.load_metadata_async(force=True)
+    await asyncio.sleep(0)
+    if when == "deleted":
+        assert key not in cache
+        assert key not in hydrate.await_args.args[0]
+    elif when == "settled":
+        assert lookup.await_count == 2
+        assert cache[key]._registry_updated_at.endswith("04Z")
+        assert hydrate.await_args.args[0][key] is cache[key]
+    else:
+        assert lookup.await_count == 3
+        assert cache[key] is fill
+        assert key not in hydrate.await_args.args[0]
+
+
+@pytest.mark.parametrize("event", ["resumed", "pause_auto_expired", "pause_metadata_reconciled", None])
+@pytest.mark.parametrize("incident", [1, 2, 3])
+def test_registry_cooldown_clear_preserves_only_later_refusals(event, incident):
+    from src import agent_metadata_persistence as p
+
+    old, before, cleared, after, until = [f"2026-01-01T00:00:0{i}Z" for i in range(5)]
+    row = _fake_agent_row("agent")
+    row.metadata.update(recent_update_timestamps=[old], recent_decisions=["guide"])
+    if event:
+        row.metadata["lifecycle_events"] = [{"event": event, "timestamp": cleared}]
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), old)
+    loaded = p._metadata_from_agent_record(row, cleared)
+    loaded._registry_updated_at = cleared
+    refused = (before, cleared, after)[incident - 1]
+    live.loop_detected_at, live.loop_cooldown_until = refused, until
+    live.loop_incidents = [{"detected_at": refused}]
+    p._merge_process_local(loaded, live)
+    assert loaded.loop_detected_at == (refused if incident == 3 else None)
+    assert loaded.loop_cooldown_until == (until if incident == 3 else None)
+    assert loaded.recent_update_timestamps == [old]
+    assert loaded.recent_decisions == ["guide"]

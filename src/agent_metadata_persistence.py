@@ -204,7 +204,7 @@ async def load_agent_metadata_from_postgres(agent_id: str) -> Optional[AgentMeta
         for _ in range(3):
             generation = read.generations.get(agent_id)
             meta = await _read_agent_metadata(agent_id)
-            if read.generations.get(agent_id) == generation:
+            if read.generations.get(agent_id) == generation and not _behind_live_row(agent_id, meta):
                 return meta
     raise RuntimeError("Registry changed repeatedly during metadata lookup")
 
@@ -531,6 +531,10 @@ class _Refresh:
     generations: dict[str, int] = field(default_factory=dict)
     superseded: bool = False
 
+    def invalidate(self, key: str) -> None:
+        if self.agent_id is None or self.agent_id == key:
+            self.generations[key] = self.generations.get(key, 0) + 1
+
 
 _refresh_changes: dict[object, _Refresh] = {}
 
@@ -548,8 +552,21 @@ def _track_read(agent_id: str | None = None):
 def mark_registry_change(agent_id: str) -> None:
     """Invalidate snapshots, never replay a write on top of a different row."""
     for read in list(_refresh_changes.values()):
-        if read.agent_id is None or read.agent_id == agent_id:
-            read.generations[agent_id] = read.generations.get(agent_id, 0) + 1
+        read.invalidate(agent_id)
+
+
+async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata) -> bool:
+    """Require a stable, authoritative binding before reusing a pause."""
+    from src import agent_storage
+
+    with _track_read(agent_id) as read:
+        binding = await agent_storage.read_authoritative_pause_binding(agent_id)
+        if read.generations or agent_metadata.get(agent_id) is not meta:
+            return False
+    if binding.get("status") == "active" and meta.status == "paused" and meta.paused_at == token:
+        # A stale copy of this exact generation may already be cached.
+        publish_pause_release(agent_id, meta, token, None)
+    return binding.get("status") == "paused" and binding.get("pause_token") == token
 
 
 async def read_cached_metadata(cache, agent_id: str) -> dict | None:
@@ -674,35 +691,47 @@ def _merge_process_local(loaded: AgentMetadata, live: AgentMetadata) -> None:
     updates = loaded.recent_update_timestamps
     latest = _time(updates[-1]) if updates else None
     reset = _latest_detector_reset(loaded)
-    if refused and all(not t or refused > t for t in (reset, latest, _time(loaded.loop_detected_at))):
+    # PostgreSQL can clear a cooldown without resetting detector history.
+    # Require a strictly later refusal even if the release event aged out.
+    cleared = None if loaded.loop_cooldown_until else _time(getattr(loaded, "_registry_updated_at", None))
+    if refused and all(not t or refused > t for t in (cleared, reset, latest, _time(loaded.loop_detected_at))):
         loaded.loop_detected_at = live.loop_detected_at
         loaded.loop_cooldown_until = live.loop_cooldown_until
         loaded.loop_incidents = list(incidents)
 
 
-async def _refresh_changed_rows(read: _Refresh, result: dict) -> set[str]:
-    """Reread dirty rows without removing the live entries between awaits.
+def _behind_live_row(key: str, candidate: AgentMetadata | None) -> bool:
+    """Compare registry reads only. A confirmed deletion has no row version."""
+    if candidate is None:
+        return False
+    live = _time(getattr(agent_metadata.get(key), "_registry_updated_at", None))
+    version = _time(getattr(candidate, "_registry_updated_at", None))
+    return live is not None and (version is None or version < live)
 
-    updated_at is PostgreSQL transaction time, not a unique commit sequence.
-    A competing, apparently newer DB snapshot warrants a fresh SELECT, never
-    a field-by-field vote or a comparison against the application clock.
+
+async def _refresh_changed_rows(read: _Refresh, result: dict) -> set[str]:
+    """A row must pass both checks after the last await, including at the retry limit.
+
+    PostgreSQL transaction times can flag a competing fill but cannot order
+    commits. A local write invalidates a read regardless of its timestamp.
     """
-    # A busy or temporarily unavailable row must not starve the whole registry.
-    # During every await a writer can invalidate even a previously settled row.
     settled: dict[str, int] = {}
-    deferred: set[str] = set()
+
+    def pending() -> set[str]:
+        # A competing fill can invalidate even a previously settled row.
+        # Track it like a write, including if the reread finds a deletion.
+        for key, row in result.items():
+            if _behind_live_row(key, row):
+                read.invalidate(key)
+        return {key for key, gen in read.generations.items() if settled.get(key) != gen}
+
+    failed: set[str] = set()
+    remaining = pending()
     for _ in range(3):
-        # A concurrent individual fill can also arrive during a targeted read.
-        for key, loaded in result.items():
-            current = _time(getattr(agent_metadata.get(key), "_registry_updated_at", None))
-            page = _time(getattr(loaded, "_registry_updated_at", None))
-            if current and page and current > page:
-                read.generations.setdefault(key, 1)
-        pending = [key for key, gen in read.generations.items()
-                   if key not in deferred and settled.get(key) != gen]
-        if not pending or read.superseded:
+        retry = remaining - failed
+        if not retry:
             break
-        for key in pending:
+        for key in retry:
             if read.superseded:
                 return set()
             generation = read.generations[key]
@@ -710,14 +739,15 @@ async def _refresh_changed_rows(read: _Refresh, result: dict) -> set[str]:
                 fresh = await _read_agent_metadata(key)
             except Exception as exc:
                 logger.warning("Keeping live metadata for %s after %s", key[:8], type(exc).__name__)
-                deferred.add(key)
+                failed.add(key)
                 continue
             if fresh is None:
                 result.pop(key, None)
             else:
                 result[key] = fresh
             settled[key] = generation
-    return {key for key, gen in read.generations.items() if settled.get(key) != gen}
+        remaining = pending()
+    return remaining
 
 
 async def load_metadata_async(force: bool = False) -> None:
@@ -984,6 +1014,23 @@ def register_minted_agent_in_dict(
         api_key=api_key,
     )
     return True
+
+
+async def publish_reactivation(agent_id: str, observed: tuple) -> bool:
+    """Resolve a competing cache fill without lifting a later archive or hold."""
+    if mirror_status_to_dict(agent_id, "active", reactivated=True, observed=observed):
+        return True
+    # The archive time may have appeared during the transaction. It could
+    # belong to either the consumed archive or a later one. Ask the registry.
+    fresh = await load_agent_metadata_from_postgres(agent_id)
+    if fresh is None:
+        agent_metadata.pop(agent_id, None)
+        return False
+    live = agent_metadata.get(agent_id)
+    if live is not None:
+        _merge_process_local(fresh, live)
+    agent_metadata[agent_id] = fresh
+    return fresh.status == "active" and fresh.paused_at is None
 
 
 def mirror_status_to_dict(

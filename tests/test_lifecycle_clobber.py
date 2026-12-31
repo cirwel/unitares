@@ -1218,7 +1218,10 @@ class TestCircuitBreakerPersistsRuntimeState:
         auto_recovery.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("replacement", [None, "resumed", "still_paused", "failed_read", "raced_read"])
+    @pytest.mark.parametrize("replacement", [
+        None, "resumed", "still_paused", "failed_read", "raced_read",
+        "released_in_place", "release_during_binding", "stale_paused",
+    ])
     async def test_existing_durable_pause_generation_is_reused(self, replacement):
         from src import agent_loop_detection as ald
         from src import agent_storage
@@ -1239,8 +1242,21 @@ class TestCircuitBreakerPersistsRuntimeState:
 
         cache = {AGENT_ID: meta}
 
+        from src import agent_metadata_persistence as p
+        recovery = AsyncMock()
+
+        def release():
+            p.publish_dialectic_release(
+                AGENT_ID, meta, "pause-existing",
+                {"event": "resumed", "timestamp": "2026-01-01T00:00:01Z", "reason": "review"}, [],
+            )
+
         async def pause(*args, **kwargs):
-            if replacement:
+            if replacement == "released_in_place":
+                release()
+            elif replacement == "stale_paused":
+                meta.status, meta.paused_at = "paused", "pause-existing"
+            elif replacement and replacement != "release_during_binding":
                 cache[AGENT_ID] = make_agent_meta(status="active", loop_cooldown_until=None)
             return {
                 "applied": False,
@@ -1248,9 +1264,10 @@ class TestCircuitBreakerPersistsRuntimeState:
                 "current_pause_token": "pause-existing",
             }
 
+        released = replacement in ("resumed", "released_in_place", "stale_paused")
         binding = AsyncMock(return_value={
-            "status": "active" if replacement == "resumed" else "paused",
-            "pause_token": None if replacement == "resumed" else "pause-existing",
+            "status": "active" if released else "paused",
+            "pause_token": None if released else "pause-existing",
         })
         uncertain = replacement in ("failed_read", "raced_read")
 
@@ -1262,7 +1279,15 @@ class TestCircuitBreakerPersistsRuntimeState:
 
         if uncertain:
             binding.side_effect = reread
-        with patch.object(ald, "agent_metadata", cache), \
+        if replacement == "release_during_binding":
+            async def stale_binding(*args):
+                release()
+                return {"status": "paused", "pause_token": "pause-existing"}
+            binding.side_effect = stale_binding
+        uncertain = uncertain or released or replacement == "release_during_binding"
+        with patch.object(p, "agent_metadata", cache), \
+             patch.object(ald, "_auto_initiate_dialectic_recovery", recovery), \
+             patch.object(ald, "agent_metadata", cache), \
              patch.object(ald, "monitors", {AGENT_ID: monitor}), \
              patch.object(ald, "verify_agent_ownership", return_value=(True, None)), \
              patch.object(ald, "detect_loop_pattern", return_value=(False, "")), \
@@ -1280,8 +1305,9 @@ class TestCircuitBreakerPersistsRuntimeState:
                 )
 
         meta = cache[AGENT_ID]
-        assert binding.await_count == int(replacement is not None)
+        binding.assert_awaited_once_with(AGENT_ID)
         if uncertain:
+            recovery.assert_not_called()
             assert result["auto_recovery_initiated"] is False
             assert "confirm" in result["auto_recovery_note"].lower()
             assert "self_recovery" in result["auto_recovery_note"]
@@ -1289,7 +1315,7 @@ class TestCircuitBreakerPersistsRuntimeState:
             compact = _compact_enforcement(result["enforcement"])
             assert compact["auto_recovery_initiated"] is False
             assert compact["auto_recovery_note"] == result["auto_recovery_note"]
-        if replacement == "resumed" or uncertain:
+        if uncertain:
             assert (meta.status, meta.paused_at) == ("active", None)
         else:
             assert meta.status == "paused"
@@ -1300,7 +1326,11 @@ class TestCircuitBreakerPersistsRuntimeState:
             result["enforcement"]["effect"]
             == "durable_pause_generation_already_present"
         )
-        meta.add_lifecycle_event.assert_not_called()
+        if replacement in ("released_in_place", "release_during_binding"):
+            meta.add_lifecycle_event.assert_called_once()
+            assert meta.add_lifecycle_event.call_args.args[0] == "resumed"
+        else:
+            meta.add_lifecycle_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_safety_net_resume_persists_paused_at_clear_and_event(self):
