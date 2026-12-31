@@ -406,6 +406,8 @@ async def execute_resolution(
             logger.warning(f"Could not update discovery {session.discovery_id}: {e}")
             # Don't fail resolution if discovery update fails
 
+    # A registry reload can replace the object while persistence is awaited.
+    meta = mcp_server.agent_metadata.get(agent_id, meta)
     result = {
         "success": True,
         "agent_id": agent_id,

@@ -105,6 +105,44 @@ async def test_refresh_preserves_later_local_changes(monkeypatch, change, saw_co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_refresh_keeps_refused_admission_cooldown_without_a_new_update(monkeypatch, repeat):
+    from src import agent_loop_detection as loops, agent_metadata_persistence as persistence
+
+    row = _fake_agent_row("agent")
+    timestamps = [f"2026-01-01T00:00:0{i}+00:00" for i in range(3)]
+    if repeat:
+        row.metadata["loop_detected_at"] = timestamps[0]
+    live = persistence._metadata_from_agent_record(row, "now")
+    loaded = persistence._metadata_from_agent_record(row, "now")
+    for stamp in timestamps:
+        live.add_recent_update(stamp, "guide")
+        loaded.add_recent_update(stamp, "guide")
+    cache = {"agent": live}
+    monkeypatch.setattr(loops, "agent_metadata", cache)
+    monkeypatch.setattr(loops, "verify_agent_ownership", lambda *_: (True, ""))
+    monkeypatch.setattr(loops, "policy_actuation_posture", lambda: "enforce")
+    monkeypatch.setattr(loops, "detect_loop_pattern", lambda _: (True, "Rapid update pattern"))
+    monkeypatch.setattr(persistence._model, "_emit_lifecycle_event", MagicMock())
+    monkeypatch.setattr(persistence, "agent_metadata", cache)
+    monkeypatch.setattr(persistence._model, "_metadata_loaded", False)
+    monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+
+    async def snapshot():
+        with pytest.raises(loops.LoopDetectedError):
+            await loops.validate_update_admission_async("agent", "k")
+        return {"agent": loaded}
+
+    monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+    await persistence.load_metadata_async()
+    assert cache["agent"] is loaded
+    assert loaded.loop_cooldown_until == live.loop_cooldown_until is not None
+    assert loaded.loop_detected_at == live.loop_detected_at is not None
+    assert loaded.recent_update_timestamps == timestamps
+    assert loaded.recent_decisions == ["guide"] * 3
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["cold", "warm", "pause", "newer_local_pause", "unrelated_event"])
 async def test_refresh_respects_a_later_durable_resume(monkeypatch, case):
     from src import agent_metadata_model as model, agent_metadata_persistence as persistence
@@ -228,7 +266,9 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timing", ["pending", "seen", "replaced", "new_pause"])
+@pytest.mark.parametrize("timing", [
+    "pending", "seen", "replaced", "new_pause", "seen_replaced", "later_read", "new_update",
+])
 async def test_safety_net_refresh_clears_only_the_consumed_pause(monkeypatch, timing):
     from src import agent_metadata_model as model, agent_metadata_persistence as persistence
 
@@ -241,9 +281,16 @@ async def test_safety_net_refresh_clears_only_the_consumed_pause(monkeypatch, ti
         meta.loop_detected_at = token
         meta.add_recent_update(token, "pause")
     loaded.lifecycle_events = [{"event": "paused", "timestamp": token}]
-    if timing == "seen":
-        loaded.status, loaded.paused_at, loaded.loop_detected_at = "active", None, None
-        loaded.lifecycle_events.append(event)
+    later = "2026-01-01T00:00:05+00:00"
+    if timing in ("seen", "seen_replaced", "later_read", "new_update"):
+        # Legacy release rows retained the pre-pause detector window.
+        row = _fake_agent_row("agent")
+        row.metadata.update(
+            lifecycle_events=[*loaded.lifecycle_events, event],
+            recent_update_timestamps=[token, later] if timing == "new_update" else [token],
+            recent_decisions=["pause", "proceed"] if timing == "new_update" else ["pause"],
+        )
+        loaded = persistence._metadata_from_agent_record(row, "now")
     if timing == "new_pause":
         loaded.paused_at = "newer-token"
     cache = {"agent": live}
@@ -257,21 +304,31 @@ async def test_safety_net_refresh_clears_only_the_consumed_pause(monkeypatch, ti
     monkeypatch.setattr(persistence._model, "_metadata_loaded", False)
     monkeypatch.setattr(persistence, "agent_metadata", cache)
     monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
-    monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+    hydrate = AsyncMock()
+    monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", hydrate)
+    if timing == "later_read":
+        assert persistence.publish_pause_release("agent", live, token, event)
     await persistence.load_metadata_async(force=True)
-    if timing in ("replaced", "new_pause"):
-        assert persistence.publish_pause_release("agent", live, token, event) == (timing == "replaced")
+    await asyncio.sleep(0)
+    assert hydrate.await_args.args[0]["agent"] is loaded
+    if timing in ("seen_replaced", "later_read"):
+        assert loaded.recent_update_timestamps == loaded.recent_decisions == []
+    if timing in ("replaced", "new_pause", "seen_replaced", "new_update"):
+        assert persistence.publish_pause_release("agent", live, token, event) == (timing != "new_pause")
     if timing == "new_pause":
         assert (loaded.status, loaded.paused_at) == ("paused", "newer-token")
         assert event not in loaded.lifecycle_events
     else:
         assert (loaded.status, loaded.paused_at, loaded.loop_detected_at) == ("active", None, None)
-        assert loaded.recent_update_timestamps == loaded.recent_decisions == []
+        assert loaded.recent_update_timestamps == ([later] if timing == "new_update" else [])
+        assert loaded.recent_decisions == (["proceed"] if timing == "new_update" else [])
         assert loaded.lifecycle_events.count(event) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["committed", "optimistic", "rearchived", "mid_read_archive"])
+@pytest.mark.parametrize("case", [
+    "committed", "optimistic", "rearchived", "mid_read_archive", "paused", "waiting_input",
+])
 async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(monkeypatch, case):
     from src import agent_metadata_persistence as persistence
 
@@ -281,6 +338,7 @@ async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(m
     live.status = "active" if case == "mid_read_archive" else "archived"
     loaded._registry_updated_at = "2099-01-01T00:00:00Z" if case == "rearchived" else "2000-01-01T00:00:00Z"
     cache = {"agent": live}
+    at = "2026-01-01T00:00:03Z"
 
     async def snapshot():
         if case == "mid_read_archive":
@@ -288,6 +346,14 @@ async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(m
         live.status = "active"
         if case != "optimistic":
             persistence.mirror_status_to_dict("agent", "active")
+        if case == "waiting_input":
+            event = {"event": "response_completed", "timestamp": at}
+            persistence.response_cache_target("agent", live, event, ("complete", None))
+            live.status, live.response_completed = case, True
+            live.lifecycle_events.append(event)
+        elif case == "paused":
+            live.status, live.paused_at = case, at
+            live.lifecycle_events.append({"event": "paused", "timestamp": at})
         return {"agent": loaded}
 
     monkeypatch.setattr(persistence._model, "_metadata_loaded", False)
@@ -295,7 +361,14 @@ async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(m
     monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
     monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
     await persistence.load_metadata_async(force=True)
-    assert loaded.status == ("active" if case in ("committed", "mid_read_archive") else "archived")
+    if case in ("paused", "waiting_input"):
+        assert loaded.status == case
+        assert loaded.lifecycle_events == live.lifecycle_events
+        assert loaded.paused_at == (at if case == "paused" else None)
+        assert loaded.response_completed == (case == "waiting_input")
+        assert loaded.last_response_at == (at if case == "waiting_input" else None)
+    else:
+        assert loaded.status == ("active" if case in ("committed", "mid_read_archive") else "archived")
 
 
 @pytest.mark.asyncio

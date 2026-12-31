@@ -780,11 +780,12 @@ class TestReadAuthoritativePauseBinding:
 class TestResumeAgentIfPauseToken:
 
     @pytest.mark.asyncio
-    async def test_exact_token_merges_locked_conditions_and_updates_both_statuses(self):
+    @pytest.mark.parametrize("event", ["dialectic_resumed", "safety_net_resumed"])
+    async def test_exact_token_merges_locked_conditions_and_updates_both_statuses(self, event):
         existing_condition = {"condition": "preserve durable condition"}
         added_condition = {"condition": "add reviewer condition"}
         old_event = {"event": "paused"}
-        resume_event = {"event": "dialectic_resumed"}
+        resume_event = {"event": event}
         db, conn, transaction = _mock_transactional_db(
             row={
                 "agent_status": "paused",
@@ -793,6 +794,8 @@ class TestResumeAgentIfPauseToken:
                     "paused_at": "pause-1",
                     "dialectic_conditions": [existing_condition],
                     "lifecycle_events": [old_event],
+                    "recent_update_timestamps": ["pre-pause"],
+                    "recent_decisions": ["pause"],
                 },
             },
             execute_results=("UPDATE 1", "UPDATE 1"),
@@ -822,6 +825,9 @@ class TestResumeAgentIfPauseToken:
         assert "status = 'active'" in identity_update.args[0]
         assert identity_update.args[1] == "agent-1"
         metadata_patch = json.loads(identity_update.args[2])
+        if event == "safety_net_resumed":
+            assert metadata_patch.pop("recent_update_timestamps", None) == []
+            assert metadata_patch.pop("recent_decisions", None) == []
         assert metadata_patch == {
             "paused_at": None,
             "loop_cooldown_until": None,

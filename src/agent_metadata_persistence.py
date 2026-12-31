@@ -102,7 +102,7 @@ def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
     Shared by the bulk cold-start loader and the single-agent loader so the
     two cannot disagree about which persisted fields reach the cache.
     """
-    return AgentMetadata(
+    meta = AgentMetadata(
         agent_id=agent.agent_id,
         status=agent.status or "active",
         created_at=agent.created_at.isoformat() if agent.created_at else now,
@@ -139,6 +139,25 @@ def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
         loop_detected_at=agent.metadata.get("loop_detected_at"),
         loop_cooldown_until=agent.metadata.get("loop_cooldown_until"),
     )
+    # Older safety-net releases left their pre-pause detector window in
+    # storage. Trim it on both cold and individual reads, before Redis fill.
+    if meta.recent_update_timestamps:
+        release = next((
+            event for event in reversed(meta.lifecycle_events)
+            if isinstance(event, dict) and event.get("event") == "safety_net_resumed"
+        ), None)
+        released = _time(release.get("timestamp")) if release else None
+        if released:
+            start = 0
+            for stamp in meta.recent_update_timestamps:
+                parsed = _time(stamp)
+                if parsed is None or parsed > released:
+                    break
+                start += 1
+            if start:
+                meta.recent_update_timestamps = meta.recent_update_timestamps[start:]
+                meta.recent_decisions = meta.recent_decisions[start:]
+    return meta
 
 
 async def load_agent_lifecycle_from_postgres(agent_id: str) -> Optional[AgentMetadata]:
@@ -583,10 +602,12 @@ def _merge_lifecycle(
     # confirmed mirror, never an optimistic status edit, to lift an archive.
     row_time = _time(getattr(loaded, "_registry_updated_at", None))
     mirrored_after_read = (
-        mirrored is not None and mirrored[0] == now.status
+        mirrored is not None
         and (row_time is None or mirrored[1] > row_time)
-        and (now.status in ("archived", "deleted") or (
-            now.status == "active" and loaded.status == "archived" and loaded.paused_at is None
+        and ((mirrored[0] == now.status and now.status in ("archived", "deleted")) or (
+            # A committed reactivation can itself be followed by a new hold.
+            mirrored[0] == "active" and loaded.status == "archived" and loaded.paused_at is None
+            and now.status in ("active", "waiting_input", "paused")
         ))
     )
     if not mirrored_after_read:
@@ -634,18 +655,11 @@ def _merge_lifecycle(
         kind not in ("complete", "release_pause") or event["event"] == "safety_net_resumed"
         for event, (kind, _) in pending
     )
-    if changes and not pending and not durable and marker and marker.get("event") == "safety_net_resumed":
-        # A safety-net release also clears the local update window. The
-        # durable token transaction clears only the cooldown fields.
-        updates = getattr(loaded, "recent_update_timestamps", None)
-        latest = _time(updates[-1]) if updates else None
-        released = _time(marker.get("timestamp"))
-        reset = not latest or (released is not None and released >= latest)
     if reset or now.loop != before.loop:
         detected, cooldown, timestamps, decisions = now.loop
         updates = getattr(loaded, "recent_update_timestamps", None)
         latest = _time(updates[-1]) if updates else None
-        local_update = _time(timestamps[-1]) if timestamps else _time(detected)
+        local_update = _time(timestamps[-1]) if timestamps else None
         newer_update = local_update and (not cutoff or local_update > cutoff) and (
             not latest or local_update > latest
         )
@@ -653,6 +667,13 @@ def _merge_lifecycle(
             loaded.loop_detected_at, loaded.loop_cooldown_until = detected, cooldown
             loaded.recent_update_timestamps = list(timestamps)
             loaded.recent_decisions = list(decisions)
+        elif cooldown and now.loop[:2] != before.loop[:2]:
+            # Refusal sets a cooldown without appending an update. Repeated
+            # incidents advance detected_at only on the incident itself.
+            incidents = getattr(live, "loop_incidents", None)
+            at = _time(incidents[-1].get("detected_at")) if incidents else _time(detected)
+            if at and all(not t or at > t for t in (cutoff, latest, _time(loaded.loop_detected_at))):
+                loaded.loop_detected_at, loaded.loop_cooldown_until = detected, cooldown
 
     for event, target in pending:
         if target[0] == "complete":

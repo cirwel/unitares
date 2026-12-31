@@ -490,7 +490,8 @@ class TestExecuteResolutionPersistsRuntimeState:
         assert "agreed root cause" in event.get("reason", "")
 
     @pytest.mark.asyncio
-    async def test_token_resume_publishes_exact_durable_condition_tail(self):
+    @pytest.mark.parametrize("replacement", [None, "same_pause", "newer_pause"])
+    async def test_token_resume_publishes_exact_durable_condition_tail(self, replacement):
         old_conditions = [
             {"condition": f"old-{index}"} for index in range(20)
         ]
@@ -520,15 +521,25 @@ class TestExecuteResolutionPersistsRuntimeState:
         mock_server.agent_metadata = {AGENT_ID: meta}
         mock_server.load_metadata_async = AsyncMock(return_value=None)
 
-        with patch(
-            "src.mcp_handlers.dialectic.resolution.mcp_server", mock_server
-        ), patch(
-            "src.agent_storage.resume_agent_if_pause_token",
-            new=AsyncMock(return_value={
+        async def commit(*args, **kwargs):
+            if replacement:
+                token = pause_token if replacement == "same_pause" else "newer"
+                current = make_agent_meta(status="paused", paused_at=token)
+                current.add_lifecycle_event = MagicMock()
+                mock_server.agent_metadata[AGENT_ID] = current
+            return {
                 "applied": True,
                 "pause_token": pause_token,
                 "dialectic_conditions": durable_conditions,
-            }),
+            }
+
+        with patch(
+            "src.mcp_handlers.dialectic.resolution.mcp_server", mock_server
+        ), patch(
+            "src.agent_metadata_persistence.agent_metadata", mock_server.agent_metadata
+        ), patch(
+            "src.agent_storage.resume_agent_if_pause_token",
+            new=commit,
         ):
             from src.mcp_handlers.dialectic.resolution import execute_resolution
 
@@ -541,6 +552,14 @@ class TestExecuteResolutionPersistsRuntimeState:
             )
 
         assert result["success"] is True
+        current = mock_server.agent_metadata[AGENT_ID]
+        assert result["new_status"] == current.status
+        if replacement == "newer_pause":
+            assert (current.status, current.paused_at) == ("paused", "newer")
+            current.add_lifecycle_event.assert_not_called()
+            return
+        assert current.status == "active"
+        assert current.dialectic_conditions == durable_conditions
         assert meta.dialectic_conditions == durable_conditions
         assert old_conditions[0] not in meta.dialectic_conditions
         assert all(item in meta.dialectic_conditions for item in new_conditions)

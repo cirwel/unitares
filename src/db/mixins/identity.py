@@ -587,6 +587,10 @@ class IdentityMixin:
                     "lifecycle_events": events[-max_events:],
                     "dialectic_conditions": dialectic_conditions,
                 }
+                if lifecycle_event.get("event") == "safety_net_resumed":
+                    # Reset the detector in the same transaction as the release.
+                    # An ordinary dialectic resume retains its update history.
+                    metadata_patch.update(recent_update_timestamps=[], recent_decisions=[])
 
                 agent_result = await conn.execute(
                     """
