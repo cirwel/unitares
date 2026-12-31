@@ -1,0 +1,1 @@
+- **consult:** an Antigravity consult now reports the `--model` pin its run carried as `model_requested`, including the default pin when the caller named none, and marks a completed run that kept its pin `pinned_model_accepted`. A failed run or a fallback to agy's unnamed default reports no pin. agy still reports no served model, so substitution stays `unobservable`.

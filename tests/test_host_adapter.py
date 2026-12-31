@@ -891,6 +891,25 @@ def test_invoke_antigravity_happy_path(monkeypatch):
     assert prov["model_used"] is None
     assert prov["antigravity_resumes"] == {"denied": 1}
     assert prov["provider_thread_id"] == "c-1"
+    # No pin in the envelope (an older client): nothing to credit.
+    assert prov["model_reporting_status"] == "unavailable_from_antigravity_json"
+
+
+@pytest.mark.parametrize("fields, requested, status", [
+    ({"status": "SUCCESS", "model_pinned": "gemini-4-neon-high"},
+     "gemini-4-neon-high", "pinned_model_accepted"),
+    # A fallback to agy's unnamed default carries no pin.
+    ({"status": "SUCCESS", "model_pinned": None}, None, "unavailable_from_antigravity_json"),
+    ({"status": "ERROR", "model_pinned": "gemini-4-neon-high", "error": "quota"},
+     "gemini-4-neon-high", "unavailable_from_antigravity_json"),
+])
+def test_antigravity_credits_only_a_pin_a_completed_run_kept(fields, requested, status):
+    answer = {"schema": "unitares.terminal_answer.v1", "status": "complete", "answer": "hi"}
+    _, meta = ha._extract_antigravity_result(
+        [_agy_envelope(response=json.dumps(answer), **fields)])
+    assert meta.get("model_requested") == requested
+    assert meta["model_reporting_status"] == status
+    assert meta["model_used"] is None and meta["models_used"] == []
 
 
 def test_invoke_antigravity_client_error_fails_even_on_a_valid_envelope(monkeypatch):

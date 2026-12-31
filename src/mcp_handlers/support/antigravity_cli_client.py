@@ -760,6 +760,10 @@ def run(environ: dict[str, str], stream: Any = sys.stdout) -> int:
         "conversation_id": cid,
         "exit_status": code,
         "resumes": resumes,
+        # The --model the final run carried, or None after the fallback to
+        # agy's unnamed default. agy reports no served model, so this pin is
+        # the only model a completed run can be credited to.
+        "model_pinned": flags[flags.index("--model") + 1] if "--model" in flags else None,
     }
     error = None
     if code != 0:

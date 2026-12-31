@@ -734,6 +734,36 @@ async def test_delegate_inference_carries_model_reporting_status_and_reroutes(mo
     assert inference["model_used"] is None
     assert inference["model_reporting_status"] == "unavailable_from_exec_jsonl"
     assert inference["model_reroutes"][0]["toModel"] == "gpt-b"
+    assert inference["model_requested"] is None
+
+
+@pytest.mark.asyncio
+async def test_delegate_inference_reports_a_pin_the_host_client_chose(monkeypatch):
+    """The caller named no model, but the host client pinned one (Antigravity
+    does): the record names the model actually asked for."""
+    monkeypatch.setattr(di, "get_inference_host", lambda _host_id: _codex_host())
+    monkeypatch.setattr(di, "get_context_resolved_agent_id", lambda: "uuid-requester")
+
+    async def fake_invoke(host_id, prompt, **kwargs):
+        assert kwargs.get("model") is None
+        return {
+            "ok": True, "host_id": host_id, "text": "answer", "exit_status": 0,
+            "provenance": {
+                "model_used": None,
+                "model_requested": "gemini-4-neon-high",
+                "model_reporting_status": "pinned_model_accepted",
+                "tokens_used": 3,
+                "terminal_answer": {"schema": "unitares.terminal_answer.v1", "status": "complete"},
+            },
+        }
+
+    monkeypatch.setattr(di, "invoke_host_adapter", fake_invoke)
+    parsed = _payload(await di.handle_delegate_inference({
+        "prompt": "question", "host_id": "codex:host-adapter",
+    }))
+    inference = parsed["inference"]
+    assert inference["model_requested"] == "gemini-4-neon-high"
+    assert inference["model_reporting_status"] == "pinned_model_accepted"
 
 
 @pytest.mark.asyncio
