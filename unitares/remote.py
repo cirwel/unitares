@@ -12,10 +12,12 @@ import secrets
 import sys
 import tempfile
 import time
+from typing import TYPE_CHECKING
 from urllib.request import parse_http_list
 import warnings
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 
 class RemoteError(Exception):
@@ -230,6 +232,13 @@ def _doctor(url: str, with_token: bool, as_json: bool) -> int:
         if not match:
             raise RemoteError("Use the exact HTTPS endpoint on port 443, e.g. https://gov.example.org/mcp.")
         origin = _origin(match[1])
+        try:
+            import httpx
+        except ImportError:
+            raise RemoteError(
+                "Remote diagnostics require httpx. Install the UNITARES package dependencies "
+                "in the launcher's Python environment."
+            ) from None
         stage = "TLS and OAuth challenge"
         headers = {"Accept": "application/json, text/event-stream"}
         with httpx.Client(timeout=8, trust_env=False, follow_redirects=False,
@@ -317,3 +326,7 @@ def remote_main(argv: list[str]) -> int:
     except (EOFError, OSError, getpass.GetPassWarning, KeyboardInterrupt):
         print("unitares: could not read input or create the private .env.", file=sys.stderr)
     return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(remote_main(sys.argv[1:]))

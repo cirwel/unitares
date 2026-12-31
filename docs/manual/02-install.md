@@ -7,39 +7,52 @@
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/), on macOS
 or Linux (on Windows, inside WSL).
 
-Using the [governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle)
-for Claude Code or Codex? Start `uvx unitares` in a terminal and skip registration
-for that client. The plugin connects to the running server.
+Connect each client once over MCP. Use command `uvx` with the single
+argument `unitares`, or choose your [client's command](../../README.md#install).
+No hooks are required. A client can also connect to a running local server
+at `http://localhost:8767/mcp/`.
 
-For direct MCP, add `uvx unitares` as a local (stdio) server command or
-register it from your CLI.
-
-```bash
-agy mcp add unitares -- uvx unitares      # Antigravity CLI
-claude mcp add unitares -- uvx unitares   # Claude Code
-codex mcp add unitares -- uvx unitares    # Codex
-```
+Using the [governance plugin](../integration/MCP_CLIENTS.md#plugins-and-skills)
+for Claude Code or Codex? Start `uvx unitares` in a terminal. If the setup
+prompt includes that client, answer `n` for the whole group and connect other
+clients individually. The plugin connects to the running server.
 
 The first agent starts the server and later ones share it. If UNITARES already runs on
 this machine on port 8767, however it was installed, agents join that one. If it
 runs on another port, set `UNITARES_LOCAL_PORT` to that port in each agent's
 entry; otherwise they start a second server with its own data.
 
-| In a terminal | |
-|---|---|
-| `uvx unitares` | start the server and print the dashboard address |
-| `uvx unitares connect` | repeat the first-run offer to connect Claude Code, Codex, Antigravity and OpenCode on builds that support it. Version 5.2.0 has neither the prompt nor this command. |
-| `uvx unitares status` | show the dashboard, your data and your settings file |
-| `uvx unitares stop` | stop it and keep your data |
+Use `uvx unitares status` to find your settings and dashboard while the server
+is running. `uvx unitares stop` stops the local server and keeps your data.
 
-The settings in `settings.toml` default to on. Changes take effect at the next
-start. Version 5.2.0 includes `file_claims`, `other_models` and `check_in_scores`
-(EISV). Builds with local semantic search also include `search_by_meaning`.
+### What your version supports
+
+Check the package with `uvx unitares --version`. The release column describes
+the promoted tag. PyPI and cached installs can lag. For current source, run
+`uvx --from . unitares` in a trusted checkout. If you join an existing server,
+check its tools separately. A newer client cannot add a tool to that server.
+
+<!-- BEGIN install features -->
+| Feature | Release `5.2.0` | Current source |
+|---|---|---|
+| Repeat client setup | Use manual commands | `uvx --from . unitares connect` |
+| Local edit leases | On by default | On by default |
+| Advisory `file_claim` in the initial tool list | No | Yes |
+| Local `settings.toml` keys | `file_claims`, `other_models`, `check_in_scores` | `file_claims`, `other_models`, `check_in_scores`, `search_by_meaning` |
+| Local search by meaning | Unavailable | On by default. Disable with `search_by_meaning = false` |
+| Compose embedding runtime | `unset` | `numpy` |
+| Compose knowledge backend | `age` | `postgres` |
+<!-- END install features -->
+
+If setup offers to connect clients, pressing Enter accepts the whole group.
+Without the prompt, use the [manual commands](../../README.md#install).
+Change only the `settings.toml` keys your build accepts. An unknown key
+prevents startup. Remove it and restart if you see “there is no setting”.
 
 ### File claims and edit leases
 
-**Edit leases are on by default**, including in 5.2.0. The local server's
-`file_claims` setting controls this service. [Edit hooks](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle)
+**The local server offers edit leases by default.** The `file_claims` setting
+controls this service. [Optional edit hooks](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle)
 request a lease before each supported edit and release it afterwards.
 Turning off leases leaves the separate advisory tool available on builds that include it.
 
@@ -48,28 +61,30 @@ with `file_claim`. The tool appears in the initial MCP list from interface 3.9.0
 It needs migration 088. The one-command install applies it automatically on a
 build that includes it. A fresh Docker volume runs the bundled migrations.
 For an existing server, check its migration plan before upgrading.
-The published 5.2.0 package and images predate the tool. To try unreleased changes,
+Check the [version table](#what-your-version-supports) first. To try unreleased changes,
 build the current source with `docker compose up -d --wait --build`.
 
-The dashboard's **Activity** tab shows counts by default. To see paths,
+On builds with file claims, the dashboard's **Activity** tab shows counts by default. To see paths,
 holders, reasons and expiry times, ask a connected agent to list active
 claims with `file_claim(action="check")` in its bound session. For dashboard
 details, see [operator access](03-running-the-server.md#34-the-dashboard).
 
 ### Search by meaning
 
-Search by meaning can find a finding when you ask for it in other words. Its model,
-all-MiniLM-L6-v2 (about 91 MB), is downloaded once, in the background, from huggingface.co and
-the hf.co servers it points to. The model then runs on your machine: searching sends nothing off it.
-Until the model is there, search matches words, and a failed download is tried again while the
-server runs. The model works best in English and reads about the first 200 words of a finding;
-word search covers the rest. To start without downloading it, run
-`UNITARES_EMBEDDING_RUNTIME=none uvx unitares` the first time, then set `search_by_meaning = false`.
-A settings file from an earlier version has no such line; add it to turn the search off.
+Check the [version table](#what-your-version-supports) before configuring search.
+With word search alone there is no search model to download. Leave the search
+setting out of `settings.toml` on those builds.
 
-All installs store findings and relational links (`knowledge.discovery_edges`)
-in PostgreSQL (Apache AGE is retired); [Docker adds](03-running-the-server.md#38-parts-you-can-switch-on-or-off)
-Redis, the Elixir lease plane, and optional `bge-m3`/hybrid search.
+When local semantic search is enabled, UNITARES downloads all-MiniLM-L6-v2
+(about 91 MB) once in the background from huggingface.co and its hf.co servers.
+The model runs locally. Until it is ready, search matches words and the server
+retries failed downloads. The model works best in English and reads about the
+first 200 words of a finding. Word search covers the rest.
+
+On builds with the search switch, set `UNITARES_EMBEDDING_RUNTIME=none`
+in the environment before the first start to avoid the initial download.
+Use the setting in the table for later starts. Changes take effect on restart.
+In Compose, an unset runtime means the stack does not select MiniLM by default.
 
 To update, run `uvx unitares stop`, then `uvx --refresh unitares`.
 
@@ -137,8 +152,9 @@ or Antigravity, see [Ask another model](../guides/CONSULT.md).
 
 ## Next
 
-[Connect the governance plugin](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle),
-to add automatic edit leases for supported tools.
+[Connect a client over MCP](../integration/MCP_CLIENTS.md#ways-to-reach-the-server).
+For automatic leases on supported edits, enable
+[optional edit hooks](../integration/MCP_CLIENTS.md#layers-that-add-the-lifecycle).
 
 ---
 

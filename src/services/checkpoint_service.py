@@ -143,6 +143,18 @@ async def _accept_checkpoint(ctx) -> None:
             "This idempotency key is already bound to different submitted check-in content.",
         ) from exc
     except CheckpointIdentityRefused as exc:
+        if exc.reason == "durable_status_mismatch":
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_REFUSED",
+                "Agent and identity statuses disagree. Ask the operator to reconcile the "
+                "lifecycle records and verify any holds before retrying sync_state.",
+            ) from exc
+        if exc.agent_status == exc.identity_status == "waiting_input":
+            from src.mcp_handlers.support.pause_ttl import WAITING_INPUT_GUIDANCE
+
+            raise CheckpointBoundaryStop(
+                "CHECKPOINT_REFUSED", f"Agent is waiting_input. {WAITING_INPUT_GUIDANCE}",
+            ) from exc
         raise CheckpointBoundaryStop("CHECKPOINT_REFUSED", "Durable identity is not active and consistent.") from exc
     except CheckpointBoundaryStop:
         raise
