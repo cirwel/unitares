@@ -114,6 +114,10 @@ def test_the_result_names_the_pin_the_final_run_carried(tmp_path):
 
     assert default_run["model_pinned"] == client.DEFAULT_MODEL
     assert named_run["model_pinned"] == "gemini-x"
+    (tmp_path / "literal").mkdir()
+    script, _ = _fake_agy(tmp_path / "literal", [ANSWERED])
+    _, literal_default = _run(script, HA_MODEL="default")
+    assert literal_default["model_pinned"] is None  # agy's unnamed default
 
 
 def test_a_retired_default_retries_once_on_agys_own_default(tmp_path):

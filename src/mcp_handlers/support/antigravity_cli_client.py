@@ -118,6 +118,14 @@ AGY_FLAGS = ("--mode", "plan", "--sandbox", "--output-format", "json")
 #: it matches AGY_DEFAULT_MODEL in scripts/dev/review_gate.py. Without it agy
 #: chose its own unnamed default. A caller's HA_MODEL always wins.
 DEFAULT_MODEL = "gemini-4-neon-high"
+def _final_pin(flags: list[str] | tuple[str, ...]) -> str | None:
+    """The named model a run's flags carry; None for none or agy's "default"."""
+    if "--model" not in flags:
+        return None
+    pin = flags[flags.index("--model") + 1].strip()
+    return None if not pin or pin.lower() == "default" else pin
+
+
 #: agy's refusal of a --model it does not know, as when Google retires one
 #: (gemini-4-argon-high, 2026-11-30). Same wording the review gate matches.
 INVALID_MODEL_RE = re.compile(
@@ -761,9 +769,9 @@ def run(environ: dict[str, str], stream: Any = sys.stdout) -> int:
         "exit_status": code,
         "resumes": resumes,
         # The --model the final run carried, or None after the fallback to
-        # agy's unnamed default. agy reports no served model, so this pin is
-        # the only model a completed run can be credited to.
-        "model_pinned": flags[flags.index("--model") + 1] if "--model" in flags else None,
+        # agy's unnamed default (or a literal "default" pin). agy reports no
+        # served model, so this pin is the only model a run can be credited to.
+        "model_pinned": _final_pin(flags),
     }
     error = None
     if code != 0:

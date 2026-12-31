@@ -595,7 +595,9 @@ async def run_delegated_inference(
         "model_reroutes": adapter_provenance.get("model_reroutes") or [],
         # A host client may pin a model when the caller names none (Antigravity
         # does); report the model actually asked for.
-        "model_requested": request.model or adapter_provenance.get("model_requested"),
+        "model_requested": (
+            (request.model or "").strip() or adapter_provenance.get("model_requested")
+        ),
         "task_type": request.task_type,
         "privacy_class": host.get("privacy_class"),
         "cost_class": host.get("cost_class"),

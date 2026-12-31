@@ -1215,6 +1215,9 @@ def _terminal_result(
     if adapter_ok and terminal_answer_error:
         adapter_ok = False
         adapter_error = terminal_answer_error
+    if not adapter_ok and provenance.get("model_reporting_status") == "pinned_model_accepted":
+        # Only a run that delivered a complete answer can be credited to its pin.
+        provenance["model_reporting_status"] = "unavailable_from_antigravity_json"
     return {
         "ok": adapter_ok,
         "host_id": host_id,
