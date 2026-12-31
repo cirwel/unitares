@@ -26,15 +26,17 @@ the local Ollama service and the same trusted posters as other reviews.
 
 The gate requires a full review of the current head and diff, with a clean
 verdict or complete dispositions. A manual model name, a review of an
-earlier head or a targeted fix check cannot supply Meta coverage. An
+earlier head or a targeted fix check cannot supply local Meta coverage. An
 advisory review of selected files remains advisory.
 
-For a Muse finding, `review.sh dispose` binds the response to the original
+For a local Glimmer finding, `review.sh dispose` binds the response to the original
 run ID, head and base. For [offline dispositions](github-workflow-conventions.md#recording-a-review-without-gh)
 on any PR, copy the full `muse-local@<digest>` name into `--reviewer` and the
 original review comment URL into `--cites`. The response closes findings only
-for that run. Only the latest verified full Muse review of the current head
-and diff can earn Meta credit.
+for that run. Only the latest verified full Glimmer review of the current
+head and diff can earn local Meta credit. Hosted Muse follows the
+[manual review rules](github-workflow-conventions.md#second-family-review).
+Both routes share one Meta family.
 
 ### Other local reviews
 

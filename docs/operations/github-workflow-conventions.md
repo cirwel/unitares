@@ -651,14 +651,27 @@ before the queue arms merge). Markdown-only `docs/proposals/*.md` remain
     `google`; Antigravity = recorded model's family (hosted GPT-OSS = `openai`;
     Gemma = supplemental). Run Antigravity via `review.sh` so the model is
     recorded — manual `record` named `agy`/`antigravity` earns no credit.
-  - Manual review names must identify one family (`gemini-council`,
+  - Except for hosted Muse, manual review names must identify one family (`gemini-council`,
     `gpt-5-reviewer`, `claude-reviewer`); `council` gets no credit. Manually
     named GPT-OSS and local reviews are supplemental by default. Findings
     still need responses and author exclusions still apply.
+  - **Hosted Muse (`meta`)** counts once across hosts. Give a fresh reviewer
+    only the complete public, cloud-permitted diff and a neutral prompt. Check
+    the completed turn's provider and exact served ID. A model selection,
+    subscription or usage summary alone is insufficient. Record the unedited
+    result with `review.sh record FILE --independent --reviewer-name hosted:cli
+    --served-model muse-wonder-1.0` (use `hosted:t3` for T3 and replace the
+    example ID with the actual one). Use the GitHub App wrapper where required.
+    This is a trusted recorder's attestation. The gate checks the marker
+    against `_HOSTED_MUSE` and does not query the provider. Keep the exact ID.
+    The only supported suffixed ID is `muse-wonder-1.0-contributor`.
+    Leave other variants and ambiguous executions uncredited. A follow-up
+    can preserve existing coverage only. It cannot add a family. Local
+    Glimmer follows the separate policy below. A Muse author excludes Meta.
   - Only capability PRs with known paths entirely outside the sensitive list
     and the gate itself can pair an independent hosted pass with a verified
     [local Muse Glimmer 1.5 30B review](local-pr-review.md#review-with-muse-glimmer).
-    Meta credit requires a full pass on the current head and diff using the
+    Local Meta credit requires a full pass on the current head and diff using the
     digest pinned by the target branch. Manual records, follow-ups and
     waivers cannot supply that credit.
   - **GLM (`zhipu`), Grok (`xai`), DeepSeek (`deepseek`):** Count as classified
@@ -816,7 +829,8 @@ during outages.
    One numbered line per finding (`1. fixed in <sha>` or `1. rebutted: <why>`).
    Copy `--reviewer` and `--cites` verbatim from the open record. CI checks the
    diff key and count, plus the `#pullrequestreview-…` URL for native reviews.
-   On every PR, closing a Muse finding requires the exact `muse-local@<digest>`
+   For hosted Muse, use the original `hosted:cli` or `hosted:t3` reviewer.
+   On every PR, closing a local Glimmer finding requires the exact `muse-local@<digest>`
    reviewer and the original review comment URL, even when the review
    cannot earn [Meta credit](local-pr-review.md#review-with-muse-glimmer).
 
