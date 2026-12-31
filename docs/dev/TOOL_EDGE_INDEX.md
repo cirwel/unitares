@@ -20,7 +20,7 @@ wired). See
 [`dormant-capability-registry.md`](../operations/dormant-capability-registry.md)
 for the false-positive history this avoids.
 
-**44 registered tools · 9 consolidated (60 actions) · 9 aliases.**
+**45 registered tools · 10 consolidated (62 actions) · 9 aliases.**
 
 ## Content-addressed snapshots
 
@@ -48,11 +48,11 @@ removal authority.
 | Mode | Declared | Advertised | Declared only | Advertised only |
 |---|---:|---:|---|---|
 | `progressive` | 14 | 14 | — | — |
-| `minimal` | 52 | 52 | — | — |
-| `lite` | 52 | 52 | — | — |
-| `operator_readonly` | 52 | 52 | — | — |
-| `operator_recovery` | 52 | 52 | — | — |
-| `full` | 52 | 52 | — | — |
+| `minimal` | 53 | 53 | — | — |
+| `lite` | 53 | 53 | — | — |
+| `operator_readonly` | 53 | 53 | — | — |
+| `operator_recovery` | 53 | 53 | — | — |
+| `full` | 53 | 53 | — | — |
 
 ### Workflow alias views
 
@@ -95,6 +95,7 @@ edits that changed no edge.
 |---|---|---|---|---|
 | `admin` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/admin.py AdminParams` | 20s | — |
 | `agent` | `src/mcp_handlers/consolidated.py action_router` | `src/mcp_handlers/schemas/lifecycle.py AgentParams` | 20s | — |
+| `agent_mail` | `src/mcp_handlers/support/agent_mail.py action_router` | `src/mcp_handlers/schemas/agent_mail.py AgentMailParams` | 30s | — |
 | `archive_old_test_agents` | `src/mcp_handlers/lifecycle/operations.py handle_archive_old_test_agents` | `src/mcp_handlers/schemas/lifecycle.py ArchiveOldTestAgentsParams` | 20s | — |
 | `archive_orphan_agents` | `src/mcp_handlers/lifecycle/operations.py handle_archive_orphan_agents` | `src/mcp_handlers/schemas/lifecycle.py ArchiveOrphanAgentsParams` | 30s | — |
 | `bind_session` | `src/mcp_handlers/identity/handlers.py handle_bind_session` | `src/mcp_handlers/schemas/identity.py BindSessionParams` | 5s | identity=pre_onboard |
@@ -170,6 +171,13 @@ runs (`from→to`, filled only when the destination is absent).
 | `release_presence` | `src/mcp_handlers/lifecycle/mutation.py handle_release_presence` | — |
 | `resume` | `src/mcp_handlers/lifecycle/operations.py handle_resume_agent` | — |
 | `update` | `src/mcp_handlers/lifecycle/mutation.py handle_update_agent_metadata` | — |
+
+### `agent_mail` · default `list`
+
+| Action | Delegate | Remaps |
+|---|---|---|
+| `list` | `src/mcp_handlers/support/agent_mail.py handle_list_agent_mail` | — |
+| `read` | `src/mcp_handlers/support/agent_mail.py handle_read_agent_mail` | — |
 
 ### `calibration` · default `check`
 

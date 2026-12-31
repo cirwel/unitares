@@ -790,6 +790,23 @@ class AuditLogger:
         )
         self._schedule_postgres_write(asdict(entry))
 
+    def log_agent_mail_read(self, *, agent_id: Optional[str], details: Dict) -> None:
+        """Record that an agent read the agent mailbox, never what it read.
+
+        ``details`` names the action, the credential that admitted the request,
+        and for a read the message id and trust tier, so the operator can see
+        who opened which message. Subjects, senders and bodies are left out.
+        Postgres only, for the reason given on ``log_consultation``.
+        """
+        entry = AuditEntry(
+            timestamp=datetime.now().isoformat(),
+            agent_id=agent_id,
+            event_type="agent_mail_read",
+            confidence=0.0,
+            details=details,
+        )
+        self._schedule_postgres_write(asdict(entry))
+
     def log_inference_call(
         self,
         *,

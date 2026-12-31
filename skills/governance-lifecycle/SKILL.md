@@ -55,7 +55,7 @@ source_files:
 ## Don't Panic: six rules
 
 Mostly Harmless Guide to the normal agent path, verified against interface
-contract `3.13.0` on 2026-12-30.
+contract `3.14.0` on 2026-12-31.
 
 1. **Keep process identity honest.** If your host has not bound this process,
    call `start_session(force_new=true)` once and reuse its `client_session_id`
@@ -241,7 +241,7 @@ MCP, REST, and stdio start with a **14-tool progressive surface**. Use
 `list_tools(lite=true)` for the contract version and full name index,
 `describe_tool(tool_name=..., action=...)` for full parameter text, and
 `use_tool(tool_name=..., arguments={...})` for omitted tools.
-`UNITARES_TOOL_ADVERTISEMENT=full` advertises all 52 schemas (44 registered + 8
+`UNITARES_TOOL_ADVERTISEMENT=full` advertises all 53 schemas (45 registered + 8
 workflow aliases); legacy `GOVERNANCE_TOOL_MODE` is ignored.
 
 - **Advertised by default (14 tools — call directly):**

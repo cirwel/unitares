@@ -165,6 +165,9 @@ ordinary install does not need them.
 | `GOVERNANCE_WARMUP_STRUCTURAL_GRACE` | `'true'` | — | config/governance_config.py |
 | `UNITARES_ACTOR_WORK_TOOL_STATS` | `'1'` | Return True when behavioral tool stats read clean actor DB work tools | src/behavioral_sensor.py |
 | `UNITARES_AGENT_LOCK_BACKEND` | `'advisory'` | Select the agent-lock backend: Postgres advisory locks or fcntl file locks | src/state_locking.py |
+| `UNITARES_AGENT_MAIL_CONFIG` | `''` | Path of a unitares-mail config.json (url, token) for agent_mail, used instead of the URL and token variables; owned by the server's user, mode 0600, not a symlink | src/agent_mail.py |
+| `UNITARES_AGENT_MAIL_TOKEN` | `''` | Bearer token agent_mail sends to UNITARES_AGENT_MAIL_URL; set both or neither, and not with UNITARES_AGENT_MAIL_CONFIG | src/agent_mail.py |
+| `UNITARES_AGENT_MAIL_URL` | `''` | Agent mailbox (email-ingress Worker) base URL for agent_mail; https, or http on loopback. Unset, with no UNITARES_AGENT_MAIL_CONFIG, agent_mail is off | src/agent_mail.py |
 | `UNITARES_AIC_SIGNING_KEY` | `None (no reader fallback)` | Load the server signing key (identity attestations and dialectic resolution receipts) from a seed, or from the env var | src/identity/agent_identity_credential.py |
 | `UNITARES_ANCHORS_DIR` | `None (no reader fallback)` | Return the anchors directory path | src/identity/substrate.py, src/resident_progress/registry.py |
 | `UNITARES_AUDIT_LOG` | `None (no reader fallback)` | — | src/audit_log.py |
