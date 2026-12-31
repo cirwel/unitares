@@ -6740,6 +6740,33 @@ def test_declined_agy_followup_keeps_titles_from_unwrapped_answer(repo, reviewed
     assert "[P1] Missing check in a.py:42" in posted[0] and "private details" not in posted[0]
 
 
+@pytest.mark.parametrize("prefix, note, error_envelope, findings", [
+    ("[P1] Missing check in a.py:42", "exit 1", True, 1),
+    ("[P1] Missing check in a.py:42", "killed at the time budget", False, 1),
+    ("SCOPE: FULL_REQUIRED", "exit 1", True, 0),
+])
+def test_incomplete_agy_followup_preserves_streamed_output(
+        repo, reviewed_followup, monkeypatch, prefix, note, error_envelope, findings):
+    _, fix = reviewed_followup
+    output = prefix
+    if error_envelope:
+        output += "\n" + json.dumps({"status": "ERROR", "error": "Individual quota reached.", "response": ""})
+    monkeypatch.setattr(rg, "run_reviewer", _interrupted_reviewer(output, note))
+    monkeypatch.setattr(rg, "antigravity_materials", lambda *a: [])
+    posted = []
+    monkeypatch.setattr(rg, "post_record", lambda pr, *a: posted.append(rg.render_body(*a)))
+    args = SimpleNamespace(base=fix.base, budget=30, followup=fix, followup_reviews="Original review")
+    assert rg._review_locked(args, 1, fix.key, "antigravity") == (1 if findings else rg.UNREVIEWED)
+    rec = rg.parse_record(posted[0])
+    assert rec.findings == findings and rec.scope == "full-required"
+    assert not rec.model and not rec.provider_outage
+    if findings:
+        assert "FINDINGS(1) (incomplete review)" in posted[0]
+        assert prefix in posted[0]
+    else:
+        assert rec.verdict == "FAILED"
+
+
 def test_repeated_followups_recheck_cumulative_delta(repo, reviewed_followup):
     comments, fix = reviewed_followup
     comments.append(_comment(fix))

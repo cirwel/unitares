@@ -3536,8 +3536,9 @@ def partial_review_text(text: str) -> str:
     except ValueError:
         return text
     if isinstance(data, dict) and isinstance(data.get("response"), str):
-        # A final error envelope may follow findings streamed before the failure.
-        return "\n".join([*FINDING_TITLE_RE.findall(prefix), data["response"]])
+        # A final error envelope may follow findings and a scope decision.
+        scopes = re.findall(r"(?m)^SCOPE: \w+[^\S\n]*$", prefix)
+        return "\n".join([*FINDING_TITLE_RE.findall(prefix), *scopes, data["response"]])
     return text
 
 
@@ -6256,12 +6257,10 @@ def _review_locked(args, pr: int, key: str, reviewer: str) -> int:
                                         and data.get("stop_reason") == "end_turn")
             else:
                 text = prose
-        # Antigravity's answer must come from the envelope, even after a notice.
-        if reviewer == "antigravity":
-            answer = prose
-            if review_model:
-                text = prose
-        elif prose or answer.lstrip().startswith("{"):
+            # Completed Antigravity runs use only decoded envelope text.
+            if reviewer == "antigravity":
+                answer = prose
+        if reviewer == "claude" and (prose or answer.lstrip().startswith("{")):
             answer = prose
     scopes = re.findall(r"(?m)^SCOPE: (\w+)\s*$", partial_review_text(answer))
     explicit_refusal = bool(followup and scopes and scopes != ["FOLLOWUP"])
