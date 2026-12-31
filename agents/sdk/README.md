@@ -353,8 +353,8 @@ flag and head commit, not reviews, checks, labels or comments. Save refuses a
 pull request that GitHub cannot find or that has moved. If GitHub cannot answer
 for another reason, save records the state as unknown and resume reports it as
 unverified. Save also names any
-pull request URL in the text that is not listed. Pull requests need a release
-after 0.7.2 or a checkout: `python -I -m unitares_sdk.workspace . resume --help`
+pull request URL in the text that is not listed. Pull requests need SDK
+0.7.3 or later: `python -I -m unitares_sdk.workspace . resume --help`
 then lists `--offline`. SDK 0.7.2 stops with an error on a brief that lists
 them.
 
