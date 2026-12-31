@@ -126,7 +126,7 @@ structural snapshots**; current capabilities and setup are described in
 | Documents | **328** |
 | Companion repositories | **7**, including the SDK, host adapter, Raspberry Pi testbed, and resident userland; see [Sibling repos](README.md#sibling-repos) |
 
-The tool/router counts were recorded 2026-12-27, with `file_claim` added, from the
+The tool/router counts were recorded 2026-12-31, with `agent_mail` added, from the
 generated [tool index](dev/TOOL_EDGE_INDEX.md); the alias inventory reflects the 2026-09-28 legacy alias retirements in `src/mcp_handlers/tool_stability.py` (24 in `#2576` plus 37 pre-consolidation names). The test, migration,
 module, and document counts were recorded 2026-10-18 from the committed tree at
 `dd793928ad5ebc136a35815fbfd510c666f2e982`; the

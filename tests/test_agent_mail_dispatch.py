@@ -102,6 +102,16 @@ async def test_mcp_a_caller_without_proof_reads_nothing(send, worker, signals):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("signals", [{}, {"mcp_session_id": "shared"}, {"oauth_client_id": "oauth:cli"}])
+async def test_mcp_unproven_callers_read_nothing_with_strict_identity_off(send, worker, monkeypatch, signals):
+    """The handler's own proof check holds whatever STRICT_IDENTITY_REQUIRED says."""
+    monkeypatch.setenv("STRICT_IDENTITY_REQUIRED", "false")
+    reply = await send({"action": "list"}, **signals)
+    assert reply.get("success") is not True, reply
+    assert worker == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("arguments", [
     {"action": "list", "agent_uuid": AMY},
     {"action": "list", "client_session_id": "oauth:cli"},

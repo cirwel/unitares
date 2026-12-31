@@ -186,6 +186,29 @@ def test_mixing_the_file_and_a_variable_is_refused(monkeypatch, tmp_path, name):
     assert caught.value.code == "MAIL_MISCONFIGURED"
 
 
+@pytest.mark.parametrize("content", [
+    {}, {"url": "", "token": ""}, {"base_url": URL, "api_token": TOKEN}, {"url": None, "token": 123},
+    {"url": URL}, {"token": TOKEN},
+])
+def test_a_config_file_without_a_url_and_token_is_misconfigured_not_off(monkeypatch, tmp_path, content):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(content))
+    os.chmod(path, 0o600)
+    monkeypatch.setenv(mail.CONFIG_ENV, str(path))
+    with pytest.raises(mail.MailError) as caught:
+        mail.load_config()
+    assert caught.value.code == "MAIL_MISCONFIGURED"
+
+
+def test_a_fifo_config_is_refused_without_blocking(monkeypatch, tmp_path):
+    fifo = tmp_path / "config.json"
+    os.mkfifo(fifo, 0o600)
+    monkeypatch.setenv(mail.CONFIG_ENV, str(fifo))
+    with pytest.raises(mail.MailError) as caught:
+        mail.load_config()  # would hang on open() without O_NONBLOCK
+    assert caught.value.code == "MAIL_MISCONFIGURED"
+
+
 def test_a_config_file_that_is_not_an_object_is_refused(monkeypatch, tmp_path):
     path = tmp_path / "config.json"
     path.write_text("[]")

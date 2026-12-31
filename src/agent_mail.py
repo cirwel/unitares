@@ -108,7 +108,11 @@ class MailConfig:
 
 
 def _read_config_file(path: Path) -> tuple[str, str]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    # O_NONBLOCK: opening a FIFO with no writer would otherwise block the
+    # event loop before fstat could refuse it; it changes nothing for a
+    # regular file.
+    flags = (os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0))
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -159,6 +163,13 @@ def load_config() -> MailConfig | None:
                 f"Set either {URL_ENV} and {TOKEN_ENV}, or {CONFIG_ENV}, not both.",
             )
         url, token = _read_config_file(Path(config_path).expanduser())
+        if not url or not token:
+            # The operator asked for a config file, so an empty or misnamed one
+            # is a mistake to report, not a mailbox switched off.
+            raise MailError(
+                "MAIL_MISCONFIGURED",
+                f"{CONFIG_ENV} names a file without a non-empty string url and token.",
+            )
     if not url and not token:
         return None
     if not url or not token:
