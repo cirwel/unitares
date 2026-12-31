@@ -4031,7 +4031,7 @@ class TestHandleOnboardV2:
         assert data.get("agent_id") is not None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("reactivated", [True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived"])
+    @pytest.mark.parametrize("reactivated", [True, False, RuntimeError("transaction failed"), "held", "cold", "warm", "rearchived", "cache_failure"])
     async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
         from src import agent_metadata_persistence as persistence
@@ -4047,7 +4047,7 @@ class TestHandleOnboardV2:
         from src.db.mixins.identity import ArchivedPausePending
 
         outcome = ArchivedPausePending(test_uuid) if reactivated == "held" else reactivated
-        raced = reactivated in ("cold", "warm", "rearchived")
+        raced = reactivated in ("cold", "warm", "rearchived", "cache_failure")
         if raced:
             if reactivated == "cold":
                 patch_onboard_deps.agent_metadata.clear()
@@ -4066,6 +4066,8 @@ class TestHandleOnboardV2:
             if reactivated == "rearchived":
                 row.status, row.archived_at = "archived", "later"
             lookup = AsyncMock(return_value=row)
+            if reactivated == "cache_failure":
+                lookup.side_effect = RuntimeError("private database failure")
             monkeypatch.setattr(persistence, "_read_agent_metadata", lookup)
             mock_db.reactivate_archived_agent = AsyncMock(side_effect=commit)
         else:
@@ -4086,6 +4088,12 @@ class TestHandleOnboardV2:
         mock_db.reactivate_archived_agent.assert_awaited_once_with(test_uuid)
         if raced:
             archived = patch_onboard_deps.agent_metadata[test_uuid]
+            if reactivated == "cache_failure":
+                assert data["success"] and data["auto_resumed"]
+                assert data["previous_status"] == "archived"
+                assert "cache" in data["cache_sync_warning"].lower()
+                assert "private database failure" not in str(data)
+                return
             if reactivated == "rearchived":
                 assert data["success"] is False
                 assert (archived.status, archived.archived_at) == ("archived", "later")

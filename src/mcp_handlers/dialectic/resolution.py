@@ -344,6 +344,8 @@ async def execute_resolution(
         runtime_persisted = await agent_storage.persist_runtime_state(
             agent_id,
             paused_at=None,
+            loop_detected_at=None,
+            loop_cooldown_until=None,
             append_lifecycle_event=lifecycle_event,
         )
         status_persisted = runtime_persisted is True and await agent_storage.update_agent(

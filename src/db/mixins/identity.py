@@ -11,6 +11,17 @@ from src.logging_utils import get_logger
 logger = get_logger(__name__)
 
 
+# Migration 093 orders both registry tables at commit. Keep the version in
+# the identity SELECT so paging and single-row reads use the same snapshot.
+_REGISTRY_IDENTITY_SQL = """
+    SELECT i.identity_id, i.agent_id, i.api_key_hash, i.created_at, i.updated_at,
+           i.status, i.parent_agent_id, i.spawn_reason, i.disabled_at, i.last_activity_at, i.metadata,
+           COALESCE(rv.version, 0) AS registry_version
+      FROM core.identities i
+      LEFT JOIN core.registry_versions rv ON rv.agent_id = i.agent_id
+"""
+
+
 class ArchivedPausePending(RuntimeError):
     """An archived identity still carries an unresolved durable pause."""
 
@@ -151,12 +162,7 @@ class IdentityMixin:
     async def get_identity(self, agent_id: str) -> Optional[IdentityRecord]:
         async with self.acquire() as conn:
             row = await conn.fetchrow(
-                """
-                SELECT identity_id, agent_id, api_key_hash, created_at, updated_at,
-                       status, parent_agent_id, spawn_reason, disabled_at, last_activity_at, metadata
-                FROM core.identities
-                WHERE agent_id = $1
-                """,
+                _REGISTRY_IDENTITY_SQL + " WHERE i.agent_id = $1",
                 agent_id,
             )
             if not row:
@@ -229,9 +235,7 @@ class IdentityMixin:
             if status:
                 rows = await conn.fetch(
                     f"""
-                    SELECT i.identity_id, i.agent_id, i.api_key_hash, i.created_at, i.updated_at,
-                           i.status, i.parent_agent_id, i.spawn_reason, i.disabled_at, i.last_activity_at, i.metadata
-                    FROM core.identities i
+                    {_REGISTRY_IDENTITY_SQL}
                     WHERE i.status = $1{participated_clause}
                     ORDER BY i.created_at DESC
                     LIMIT $2 OFFSET $3
@@ -249,9 +253,7 @@ class IdentityMixin:
                 )
                 rows = await conn.fetch(
                     f"""
-                    SELECT i.identity_id, i.agent_id, i.api_key_hash, i.created_at, i.updated_at,
-                           i.status, i.parent_agent_id, i.spawn_reason, i.disabled_at, i.last_activity_at, i.metadata
-                    FROM core.identities i{no_status_where}
+                    {_REGISTRY_IDENTITY_SQL}{no_status_where}
                     ORDER BY i.created_at DESC
                     LIMIT $1 OFFSET $2
                     """,
@@ -422,6 +424,7 @@ class IdentityMixin:
                 else:
                     patch.update(
                         loop_detected_at=None, loop_cooldown_until=None,
+                        loop_clear_id=lifecycle_event.get("timestamp"),
                         recent_update_timestamps=[], recent_decisions=[],
                     )
 
@@ -656,6 +659,7 @@ class IdentityMixin:
                 metadata_patch = {
                     "paused_at": None,
                     "loop_cooldown_until": None,
+                    "loop_clear_id": lifecycle_event.get("timestamp"),
                     "loop_detected_at": None,
                     "lifecycle_events": events[-max_events:],
                     "dialectic_conditions": dialectic_conditions,
@@ -834,6 +838,7 @@ class IdentityMixin:
                 metadata_patch = {
                     "paused_at": None,
                     "loop_cooldown_until": None,
+                    "loop_clear_id": lifecycle_event.get("timestamp"),
                     "loop_detected_at": None,
                     "lifecycle_events": events[-max_events:],
                 }
@@ -1682,6 +1687,7 @@ class IdentityMixin:
             spawn_reason=row["spawn_reason"],
             disabled_at=row["disabled_at"],
             last_activity_at=row.get("last_activity_at"),
+            registry_version=row.get("registry_version", 0),
             metadata=json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"],
         )
 

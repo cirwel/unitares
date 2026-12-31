@@ -1410,9 +1410,7 @@ async def handle_get_agent_metadata(arguments: Sequence[TextContent]) -> list:
                 # Found in Redis cache - use it directly
                 logger.debug(f"Metadata cache hit: {target_agent[:8]}...")
                 agent_id = target_agent
-                # Convert cached dict back to AgentMetadata for consistency
-                from src.agent_state import AgentMetadata
-                meta = AgentMetadata(**cached_meta)
+                meta = cached_meta
                 # Fill the in-memory cache. Both membership checks above ran
                 # with no await between the second one and this write, so it
                 # never replaces a live record.

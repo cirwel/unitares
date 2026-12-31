@@ -117,7 +117,14 @@ async def test_refresh_keeps_refused_admission_cooldown_without_a_new_update(mon
     timestamps = [f"2026-01-01T00:00:0{i}+00:00" for i in range(3)]
     if repeat:
         row.metadata["loop_detected_at"] = timestamps[0]
+    row.registry_version = 17
+    row.metadata["loop_clear_id"] = "prior-clear"
     live = persistence._metadata_from_agent_record(row, "now")
+    # A failed recovery write advances the version but does not lift the hold.
+    from datetime import datetime, timezone
+    row.registry_version = 18
+    row.updated_at = datetime(2100, 1, 1, tzinfo=timezone.utc)
+    row.metadata["recovery_attempt_at"] = row.updated_at.isoformat()
     loaded = persistence._metadata_from_agent_record(row, "now")
     for stamp in timestamps:
         live.add_recent_update(stamp, "guide")
@@ -142,6 +149,7 @@ async def test_refresh_keeps_refused_admission_cooldown_without_a_new_update(mon
     assert cache["agent"] is loaded
     assert loaded.loop_cooldown_until == live.loop_cooldown_until is not None
     assert loaded.loop_detected_at == live.loop_detected_at is not None
+    assert loaded.loop_incidents[-1]["registry_version"] == 17
     assert loaded.recent_update_timestamps == timestamps
     assert loaded.recent_decisions == ["guide"] * 3
 
@@ -399,7 +407,7 @@ async def test_refresh_only_accepts_committed_reactivation_of_an_older_archive(m
     loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
     loaded.status = "archived"
     live.status = "active" if case in ("mid_read_archive", "early_edit") else "archived"
-    loaded._registry_updated_at = "2099-01-01T00:00:00Z" if case == "rearchived" else "2000-01-01T00:00:00Z"
+    loaded._registry_version = 2 if case == "rearchived" else 0
     if case == "resolved_token":
         loaded.paused_at = live.paused_at = "resolved"
     if case == "new_pause":
@@ -1106,7 +1114,8 @@ async def test_registry_commit_during_paging_uses_one_authoritative_row(monkeypa
     page, live, other = [p._metadata_from_agent_record(_fake_agent_row(key), "now")
                          for key in ("agent", "agent", "other")]
     row = _fake_agent_row("agent")
-    row.updated_at = datetime(2101, 1, 1, tzinfo=timezone.utc)
+    row.updated_at = datetime(2001, 1, 1, tzinfo=timezone.utc)
+    row.registry_version = 2
     cold = case in {"archived", "deleted", "rearchived"}
     cache = {} if cold else {"agent": live}
     read = AsyncMock(return_value=row)
@@ -1120,7 +1129,7 @@ async def test_registry_commit_during_paging_uses_one_authoritative_row(monkeypa
     async def snapshot():
         if case in ("clock_skew", "rearchived"):
             page.status = live.status = "archived"
-            page._registry_updated_at = live._registry_updated_at = datetime(2100, 1, 1, tzinfo=timezone.utc)
+            page._registry_version = live._registry_version = 1
             p.mirror_status_to_dict("agent", "active", reactivated=True)
             if case == "clock_skew":
                 assert live.status == "active"
@@ -1128,7 +1137,7 @@ async def test_registry_commit_during_paging_uses_one_authoritative_row(monkeypa
                 row.status = "archived"
                 current = await p.load_agent_metadata_from_postgres("agent")
                 assert current.status == "archived"
-                assert current._registry_updated_at == row.updated_at
+                assert current._registry_version == row.registry_version
                 cache["agent"] = current
         elif case in ("archived", "deleted"):
             row.status = case
@@ -1166,7 +1175,6 @@ async def test_registry_commit_during_paging_uses_one_authoritative_row(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timing", ["during_reread", "cancel", "failed", "hot", "newer_fill"])
 async def test_reread_preserves_live_until_stable(monkeypatch, timing):
-    from datetime import datetime, timezone
     from src import agent_metadata_persistence as p
 
     live, page, fresh, other = [p._metadata_from_agent_record(_fake_agent_row(key), "now")
@@ -1176,9 +1184,9 @@ async def test_reread_preserves_live_until_stable(monkeypatch, timing):
     monkeypatch.setattr(p, "agent_metadata", cache)
     monkeypatch.setattr(p._model, "_metadata_loaded", False)
     monkeypatch.setattr(p, "_hydrate_metadata_cache_async", hydrate)
-    live._registry_updated_at = datetime(2100, 1, 1, tzinfo=timezone.utc)
-    page._registry_updated_at = datetime(2099, 1, 1, tzinfo=timezone.utc)
-    fresh._registry_updated_at = datetime(2101, 1, 1, tzinfo=timezone.utc)
+    live._registry_version = 2
+    page._registry_version = 1
+    fresh._registry_version = 3
 
     async def snapshot():
         if timing != "newer_fill":
@@ -1250,7 +1258,7 @@ async def test_newer_individual_fill_during_targeted_read(monkeypatch, when):
 
     def row(key, version):
         meta = p._metadata_from_agent_record(_fake_agent_row(key), "now")
-        meta._registry_updated_at = f"2026-01-01T00:00:0{version}Z"
+        meta._registry_version = version
         return meta
 
     key = "other" if when == "other_during_final" else "agent"
@@ -1290,7 +1298,7 @@ async def test_newer_individual_fill_during_targeted_read(monkeypatch, when):
         assert key not in hydrate.await_args.args[0]
     elif when == "settled":
         assert lookup.await_count == 2
-        assert cache[key]._registry_updated_at.endswith("04Z")
+        assert cache[key]._registry_version == 4
         assert hydrate.await_args.args[0][key] is cache[key]
     else:
         assert lookup.await_count == 3
@@ -1309,13 +1317,48 @@ def test_registry_cooldown_clear_preserves_only_later_refusals(event, incident):
     if event:
         row.metadata["lifecycle_events"] = [{"event": event, "timestamp": cleared}]
     live = p._metadata_from_agent_record(_fake_agent_row("agent"), old)
+    row.registry_version = 3
+    row.metadata["loop_clear_id"] = cleared  # survives a trimmed event history
     loaded = p._metadata_from_agent_record(row, cleared)
-    loaded._registry_updated_at = cleared
-    refused = (before, cleared, after)[incident - 1]
+    # Wall clocks deliberately disagree with the registry order.
+    refused = (after, cleared, before)[incident - 1]
     live.loop_detected_at, live.loop_cooldown_until = refused, until
-    live.loop_incidents = [{"detected_at": refused}]
+    live.loop_incidents = [{"detected_at": refused, "registry_version": incident}]
     p._merge_process_local(loaded, live)
     assert loaded.loop_detected_at == (refused if incident == 3 else None)
     assert loaded.loop_cooldown_until == (until if incident == 3 else None)
     assert loaded.recent_update_timestamps == [old]
     assert loaded.recent_decisions == ["guide"]
+
+
+@pytest.mark.asyncio
+async def test_reactivation_respects_unobserved_active_pause(monkeypatch):
+    from src import agent_metadata_persistence as p
+
+    live = p._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    monkeypatch.setattr(p, "agent_metadata", {"agent": live})
+    observed = p.cached_lifecycle(None)
+    live.paused_at = "new-hold"
+    read = AsyncMock(return_value=deepcopy(live))
+    monkeypatch.setattr(p, "load_agent_metadata_from_postgres", read)
+    assert not await p.publish_reactivation("agent", observed)
+    read.assert_awaited_once_with("agent")
+    assert live.paused_at == "new-hold"
+
+
+@pytest.mark.asyncio
+async def test_redis_fill_retains_registry_evidence_without_exposing_it():
+    from src import agent_metadata_persistence as p
+
+    row = _fake_agent_row("agent")
+    row.registry_version = 11
+    row.metadata["loop_clear_id"] = "old"
+    meta = p._metadata_from_agent_record(row, "now")
+    redis = AsyncMock()
+    await p.cache_current_metadata(redis, {"agent": meta}, "agent", meta)
+    redis.get.return_value = redis.set.await_args.args[1]
+    restored = await p.read_cached_metadata(redis, "agent")
+    assert restored._registry_version == 11
+    assert restored._loop_clear_id == "old"
+    assert "_registry_version" not in restored.to_dict()
+    assert "_loop_clear_id" not in restored.to_dict()

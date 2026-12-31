@@ -235,7 +235,10 @@ async def _expire_pause_durably(
         ):
             from src.agent_metadata_persistence import publish_pause_release
 
-            return publish_pause_release(agent_uuid, meta, original_paused_at, None)
+            return publish_pause_release(
+                agent_uuid, meta, original_paused_at, None,
+                clear_id=lifecycle_event["timestamp"] if resume.get("repaired_stale_pause_token") else None,
+            )
         return getattr(meta, "status", None) != "paused"
 
     logger.warning(

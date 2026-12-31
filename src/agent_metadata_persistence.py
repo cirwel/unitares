@@ -177,8 +177,9 @@ def _metadata_from_agent_record(agent, now: str) -> AgentMetadata:
         loop_cooldown_until=agent.metadata.get("loop_cooldown_until"),
     )
     # Both loaders read this in the same SELECT as status and metadata.
-    # Keep it process-private, outside the serialized Redis payload.
-    meta._registry_updated_at = agent.updated_at
+    # Keep ordering evidence outside public AgentMetadata serialization.
+    meta._registry_version = getattr(agent, "registry_version", 0)
+    meta._loop_clear_id = agent.metadata.get("loop_clear_id")
     _trim_detector_window(meta)
     return meta
 
@@ -374,6 +375,9 @@ async def cache_current_metadata(cache, registry, agent_id: str, meta: AgentMeta
     if registry.get(agent_id) is not meta or meta.status == "deleted":
         return False
     payload = meta.to_dict()
+    for field in ("_registry_version", "_loop_clear_id"):
+        if field in vars(meta):
+            payload[field] = getattr(meta, field)
     try:
         written = await asyncio.wait_for(cache.set(agent_id, payload, ttl=300), timeout=1.0)
     finally:
@@ -521,6 +525,7 @@ def cached_lifecycle(meta: AgentMetadata | None) -> tuple:
     return (
         getattr(meta, "status", None), getattr(meta, "paused_at", None),
         getattr(meta, "last_response_at", None), getattr(meta, "archived_at", None),
+        getattr(meta, "_archive_generation", getattr(meta, "_registry_version", 0)),
     )
 
 
@@ -569,13 +574,24 @@ async def confirm_pause_binding(agent_id: str, token: str, meta: AgentMetadata) 
     return binding.get("status") == "paused" and binding.get("pause_token") == token
 
 
-async def read_cached_metadata(cache, agent_id: str) -> dict | None:
-    """Redis has no registry version. Reject a hit racing a known write."""
+async def read_cached_metadata(cache, agent_id: str) -> AgentMetadata | None:
+    """Restore private ordering evidence and reject a hit racing a known write."""
+    from src.agent_state import AgentMetadata
     if any(agent_id in read.generations for read in list(_refresh_changes.values())):
         return None
     with _track_read(agent_id) as read:
         value = await asyncio.wait_for(cache.get(agent_id), timeout=1.0)
-        return None if read.generations else value
+        if read.generations or not value:
+            return None
+        fields = dict(value)
+        version = fields.pop("_registry_version", 0)
+        clear = fields.pop("_loop_clear_id", None)
+        if type(version) is not int or version < 0:
+            return None
+        meta = AgentMetadata(**fields)
+        meta._registry_version = version
+        meta._loop_clear_id = clear
+        return meta
 
 
 def _time(value: str | datetime | None) -> datetime | None:
@@ -629,7 +645,7 @@ def publish_dialectic_release(
 
 def publish_pause_release(
     agent_id: str, meta: AgentMetadata, token: str | None, event: dict | None,
-    *, status_mirrored: bool = False,
+    *, status_mirrored: bool = False, clear_id: str | None = None,
 ) -> bool:
     """Publish the committed event only to the generation the caller released."""
     mark_registry_change(agent_id)
@@ -645,8 +661,11 @@ def publish_pause_release(
         # TTL reconciliation observed an already-active identity. Drop only
         # that stale token without inventing a new expiry event or audit.
         _clear_pause(current)
+        if clear_id:
+            current._loop_clear_id = clear_id
         return True
     _clear_pause(current)
+    current._loop_clear_id = event["timestamp"]
     if event["event"] == "safety_net_resumed":
         current.recent_update_timestamps = []
         current.recent_decisions = []
@@ -687,33 +706,38 @@ def _merge_process_local(loaded: AgentMetadata, live: AgentMetadata) -> None:
     incidents = getattr(live, "loop_incidents", None)
     if not incidents or not live.loop_cooldown_until:
         return
-    refused = _time(incidents[-1].get("detected_at"))
-    updates = loaded.recent_update_timestamps
-    latest = _time(updates[-1]) if updates else None
-    reset = _latest_detector_reset(loaded)
-    # PostgreSQL can clear a cooldown without resetting detector history.
-    # Require a strictly later refusal even if the release event aged out.
-    cleared = None if loaded.loop_cooldown_until else _time(getattr(loaded, "_registry_updated_at", None))
-    if refused and all(not t or refused > t for t in (cleared, reset, latest, _time(loaded.loop_detected_at))):
-        loaded.loop_detected_at = live.loop_detected_at
-        loaded.loop_cooldown_until = live.loop_cooldown_until
-        loaded.loop_incidents = list(incidents)
+    incident = incidents[-1]
+    # A refused admission exists only in memory. Even a failed recovery
+    # advances the registry version. Require a new clear in that later row.
+    # The event stamp is an opaque identifier, retained beyond the event tail.
+    if not loaded.loop_cooldown_until:
+        clear = getattr(loaded, "_loop_clear_id", None)
+        observed = incident.get("registry_version", 0)
+        if (getattr(loaded, "_registry_version", 0) > observed and clear
+                and clear != getattr(live, "_loop_clear_id", None)):
+            return
+    else:
+        refused = _time(incident.get("detected_at"))
+        detected = _time(loaded.loop_detected_at)
+        if not refused or (detected and refused <= detected):
+            return
+    loaded.loop_detected_at = live.loop_detected_at
+    loaded.loop_cooldown_until = live.loop_cooldown_until
+    loaded.loop_incidents = list(incidents)
 
 
 def _behind_live_row(key: str, candidate: AgentMetadata | None) -> bool:
     """Compare registry reads only. A confirmed deletion has no row version."""
     if candidate is None:
         return False
-    live = _time(getattr(agent_metadata.get(key), "_registry_updated_at", None))
-    version = _time(getattr(candidate, "_registry_updated_at", None))
-    return live is not None and (version is None or version < live)
+    return getattr(candidate, "_registry_version", 0) < getattr(agent_metadata.get(key), "_registry_version", 0)
 
 
 async def _refresh_changed_rows(read: _Refresh, result: dict) -> set[str]:
     """A row must pass both checks after the last await, including at the retry limit.
 
-    PostgreSQL transaction times can flag a competing fill but cannot order
-    commits. A local write invalidates a read regardless of its timestamp.
+    Committed versions order competing fills. A local write invalidates a
+    read even before its committed version has been fetched.
     """
     settled: dict[str, int] = {}
 
@@ -1035,6 +1059,7 @@ async def publish_reactivation(agent_id: str, observed: tuple) -> bool:
 
 def mirror_status_to_dict(
     agent_uuid: str, status: str, *, reactivated: bool = False, observed: tuple | None = None,
+    disabled_at: datetime | None = None,
 ) -> bool:
     """Mirror a `core.identities.status` write into the in-memory dict.
 
@@ -1053,12 +1078,17 @@ def mirror_status_to_dict(
     if reactivated:
         if meta.status not in ("archived", "active", "paused", "waiting_input"):
             return False
-        if meta.status != "active" and observed is not None and cached_lifecycle(meta) != observed:
+        if observed is not None and cached_lifecycle(meta) != observed:
             return False
         meta.paused_at = None
         meta.response_completed = False
     meta.status = status
-    if status == "active":
+    if status == "archived":
+        meta.archived_at = (disabled_at or datetime.now(timezone.utc)).isoformat()
+        # A supplied archived_at may be reused. Distinguish even two
+        # identical local writes until a registry read supplies the version.
+        meta._archive_generation = object()
+    elif status == "active":
         meta.archived_at = None
     meta.last_update = datetime.now(timezone.utc).isoformat()
     return True

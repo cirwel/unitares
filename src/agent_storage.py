@@ -106,6 +106,7 @@ class AgentRecord:
     # Extra metadata (from core.identities.metadata JSONB)
     metadata: Dict[str, Any] = field(default_factory=dict)
     disabled_at: Optional[datetime] = None
+    registry_version: int = 0
 
 
 async def get_agent(agent_id: str) -> Optional[AgentRecord]:
@@ -141,6 +142,7 @@ async def get_agent(agent_id: str) -> Optional[AgentRecord]:
         status=identity.status,
         created_at=identity.created_at,
         updated_at=identity.updated_at,
+        registry_version=getattr(identity, "registry_version", 0),
         disabled_at=getattr(identity, "disabled_at", None),
         last_activity_at=identity.last_activity_at,
         tags=identity.metadata.get("tags", []),
@@ -308,7 +310,7 @@ async def update_agent(
         # active/archived inversion class).
         try:
             from src.agent_metadata_persistence import mirror_status_to_dict
-            mirror_status_to_dict(agent_id, status)
+            mirror_status_to_dict(agent_id, status, disabled_at=disabled_at)
         except Exception as e:
             logger.debug("Status mirror failed: %s", type(e).__name__)
 
@@ -367,6 +369,11 @@ async def persist_runtime_state(
     ):
         if value is not _RUNTIME_STATE_UNSET:
             updates[name] = value
+
+    if loop_cooldown_until is None:
+        updates["loop_clear_id"] = (
+            (append_lifecycle_event or {}).get("timestamp") or datetime.now(timezone.utc).isoformat()
+        )
 
     if append_lifecycle_event is not None:
         identity = None
@@ -515,7 +522,7 @@ async def archive_agent(
     # S21-b §3
     try:
         from src.agent_metadata_persistence import mirror_status_to_dict
-        mirror_status_to_dict(agent_id, "archived")
+        mirror_status_to_dict(agent_id, "archived", disabled_at=disabled_at)
     except Exception as e:
         logger.debug("Status mirror failed during archive: %s", type(e).__name__)
 
@@ -631,6 +638,7 @@ async def list_agents(
             status=identity.status,
             created_at=identity.created_at,
             updated_at=identity.updated_at,
+            registry_version=getattr(identity, "registry_version", 0),
             disabled_at=getattr(identity, "disabled_at", None),
             last_activity_at=identity.last_activity_at,
             tags=identity.metadata.get("tags", []),

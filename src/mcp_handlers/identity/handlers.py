@@ -2933,6 +2933,7 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
     existing_identity = None
     created_fresh_identity = False  # Track if we got a fresh identity to persist
     _was_archived = False  # Track if agent was auto-unarchived
+    _cache_sync_warning = None
     if not force_new:
         # Token-based resume is the only name-free resume path (PATH 2.8).
         # Name-based reconnection was removed 2026-04-17 — a label alone is
@@ -3080,7 +3081,15 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                         if not await db.reactivate_archived_agent(agent_uuid):
                             raise RuntimeError("Could not reactivate the archived agent")
                         try:
-                            if not await publish_reactivation(agent_uuid, observed):
+                            published = await publish_reactivation(agent_uuid, observed)
+                        except Exception as exc:
+                            logger.warning("[ONBOARD] Reactivation cache sync failed: %s", type(exc).__name__)
+                            _cache_sync_warning = (
+                                "Reactivation committed. The local cache could not be synchronized "
+                                "and may still show the previous status."
+                            )
+                        else:
+                            if not published:
                                 raise RuntimeError("Reactivation superseded by a later registry change")
                         finally:
                             # The transaction committed even if the follow-up read failed.
@@ -3650,6 +3659,8 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
         onboard_origin_basis=recorded_onboard_origin_basis,
     )
 
+    if _cache_sync_warning:
+        result["cache_sync_warning"] = _cache_sync_warning
     await _maybe_write_bootstrap_checkin(arguments, agent_uuid, client_hint, result)
 
     # S1-a (2026-04-24): grace-period deprecation surface. onboard() called

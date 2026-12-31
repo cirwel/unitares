@@ -554,6 +554,7 @@ async def validate_update_admission_async(
             meta.loop_incidents = []
 
         incident = {
+            'registry_version': getattr(meta, '_registry_version', 0),
             'detected_at': datetime.now(timezone.utc).isoformat(),
             'reason': loop_reason,
             'cooldown_seconds': cooldown_seconds,
