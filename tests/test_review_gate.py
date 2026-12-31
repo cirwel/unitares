@@ -2944,6 +2944,30 @@ def test_outage_does_not_erase_a_completed_review():
     assert rg.latest_matching(comments, "k").verdict == "CLEAN"
 
 
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_incomplete_agy_findings_block_same_family_retry(repo, monkeypatch, capsys, in_flight):
+    head = _git(repo, "rev-parse", "HEAD")
+    key = rg.diff_key("master", head)
+    pin = rg.AGY_FAMILY_MODELS["google"]
+    rec = full_record(key, "FINDINGS", 1, False, "antigravity", head=head,
+                      scope="full-required", requested_model=pin)
+    comments = [_comment(rec, text="[P2] Missing input validation")]
+    monkeypatch.setenv("REVIEW_AGY_MODEL", pin)
+    monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", key, "codex/change"))
+    monkeypatch.setattr(rg, "pr_comments", lambda *args: comments)
+    monkeypatch.setattr(rg, "pr_authors_or_unknown", lambda *args: {"openai"})
+    monkeypatch.setattr(rg, "active_family_locks", lambda pr: [{
+        "reviewer": "antigravity", "family": "google", "head": head, "key": key,
+    }] if in_flight else [])
+    monkeypatch.setattr(rg, "review_with_fallback", lambda *args: pytest.fail("rerolled findings"))
+
+    args = SimpleNamespace(base="master", reviewer="antigravity", budget=30, fresh=False)
+    assert rg.cmd_review(args) == 1
+    assert "unresolved findings must be fixed or disposed" in capsys.readouterr().out
+    assert rg.key_review_coverage(comments, key) == (set(), {"google"}, set())
+    assert rg.passing_families(comments, key) == set()
+
+
 def test_native_evidence_outage_does_not_replace_unread_findings(repo, monkeypatch):
     monkeypatch.setattr(rg, "_resolve", lambda args: (1, "o/r", "k", "codex/change"))
     monkeypatch.setattr(rg, "pr_comments", lambda *args: [])

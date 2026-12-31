@@ -2662,9 +2662,17 @@ def record_family(rec: Record) -> str | None:
     return _review_credit(rec.reviewer, rec.model)
 
 
+def _open_findings_family(rec: Record) -> str | None:
+    if (rec.reviewer == "antigravity" and rec.verdict == "FINDINGS"
+            and not rec.disposed and rec.scope == "full-required"):
+        return model_family(marker_model(rec.retry_model()))
+    return None
+
+
 def _record_matches_reviewer(rec: Record, reviewer: str, family: str | None) -> bool:
     """A supplemental caller can only join supplemental work by the same reviewer."""
-    return record_family(rec) == family and (family is not None or rec.reviewer == reviewer)
+    target_family = record_family(rec) or _open_findings_family(rec)
+    return target_family == family and (family is not None or rec.reviewer == reviewer)
 
 
 def model_family(model: str) -> str | None:
@@ -3011,6 +3019,8 @@ def key_review_coverage(
                 blocked_fams.add(fam)
                 if rec.full():
                     completed.add(fam)
+            elif fam := _open_findings_family(rec):
+                blocked_fams.add(fam)
             else:
                 blocked_revs.add(rec.reviewer)
             if rec.scope == "fix" and _record_model_evidence_valid(rec) and followup_objects_valid(rec):
