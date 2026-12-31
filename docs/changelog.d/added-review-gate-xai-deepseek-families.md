@@ -1,1 +1,0 @@
-- **review gate:** Added `xai` (`grok`, `xai`) and `deepseek` (`deepseek`) as harness-agnostic classified reviewer families alongside `zhipu` in `scripts/dev/review_gate.py` (recorded via `review.sh record --independent`, keeping local/Ollama models supplemental), and classified Antigravity `third-party quota` diagnostics with their reported reset delay.

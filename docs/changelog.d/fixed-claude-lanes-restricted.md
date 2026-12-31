@@ -1,1 +1,0 @@
-- Claude host and reviewer lanes run with `--restricted` in an empty working directory, as the council lane already did.

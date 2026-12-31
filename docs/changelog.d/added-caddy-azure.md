@@ -1,1 +1,0 @@
-- Deploy a fresh server with the Azure template or use `unitares connect --remote HOST --caddy --apply` on an existing Docker host. Caddy handles HTTPS and the same hostname configures OAuth and passkeys.

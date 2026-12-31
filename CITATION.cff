@@ -5,8 +5,8 @@ message: >
   (listed under references) covers the Feb–Apr 2026 EISV state-estimation model
   and calibration study rather than the full accountability kernel.
 type: software
-version: "5.2.0"
-date-released: "2026-12-23"
+version: "6.0.0"
+date-released: "2026-12-31"
 authors:
   - family-names: Wang
     given-names: Kenny

@@ -1,1 +1,0 @@
-- Choose individual clients in first-run setup or `uvx unitares connect`. Setup recognizes standard local connections under custom names, lists existing entries separately and skips clients whose settings it cannot read.
