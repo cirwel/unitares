@@ -16,16 +16,32 @@
 -- Taking that lock last, at commit, adds no new lock-order cycle with the
 -- agents and identities row locks writers already hold. A reader joins the
 -- row in the same statement, so the version it sees is the version of the row
--- state it sees. A missing row reads as 0. Rows are not removed when an agent
--- is deleted, so a reused id keeps counting upwards.
+-- state it sees. A missing row reads as 0. A version row is deleted with its
+-- agent (agent ids are UUIDs and are not reused), and the bump skips an agent
+-- that the same transaction deleted before commit.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
 CREATE TABLE IF NOT EXISTS core.registry_versions (
-    agent_id   TEXT PRIMARY KEY,
+    agent_id   TEXT PRIMARY KEY REFERENCES core.agents(id) ON DELETE CASCADE,
     version    BIGINT NOT NULL DEFAULT 0 CHECK (version >= 0),
     last_xact  xid8
 );
+
+-- Re-runnable: a table created without the foreign key gains it here.
+DELETE FROM core.registry_versions rv
+ WHERE NOT EXISTS (SELECT 1 FROM core.agents a WHERE a.id = rv.agent_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'core.registry_versions'::regclass AND contype = 'f'
+    ) THEN
+        ALTER TABLE core.registry_versions
+            ADD CONSTRAINT registry_versions_agent_id_fkey
+            FOREIGN KEY (agent_id) REFERENCES core.agents(id) ON DELETE CASCADE;
+    END IF;
+END $$;
 
 COMMENT ON TABLE core.registry_versions IS
     'Commit-ordered per-agent version of core.agents + core.identities, bumped once per writing transaction at commit (migration 093).';
@@ -42,7 +58,8 @@ BEGIN
     END IF;
 
     INSERT INTO core.registry_versions AS rv (agent_id, version, last_xact)
-    VALUES (v_agent_id, 1, pg_current_xact_id())
+    SELECT v_agent_id, 1, pg_current_xact_id()
+     WHERE EXISTS (SELECT 1 FROM core.agents WHERE id = v_agent_id)
     ON CONFLICT (agent_id) DO UPDATE
         SET version = rv.version + 1,
             last_xact = EXCLUDED.last_xact

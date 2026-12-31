@@ -89,10 +89,13 @@ async def _new_agent(conn) -> str:
     return agent_id
 
 
-async def _cleanup(conn, agent_id: str) -> None:
+async def _cleanup(conn, agent_id: str, tx=None) -> None:
+    # A failed test can leave a manual transaction open or aborted; end it so
+    # the deletes run and commit instead of masking the original failure.
+    if tx is not None and conn.is_in_transaction():
+        await tx.rollback()
     await conn.execute("DELETE FROM core.identities WHERE agent_id = $1", agent_id)
     await conn.execute("DELETE FROM core.agents WHERE id = $1", agent_id)
-    await conn.execute("DELETE FROM core.registry_versions WHERE agent_id = $1", agent_id)
 
 
 _READ = """
@@ -109,10 +112,10 @@ async def test_version_orders_commits_when_updated_at_cannot():
     async with _live_db() as connect:
         a, b = await connect(), await connect()
         agent_id = await _new_agent(a)
+        first = a.transaction()
         try:
             before = (await a.fetchrow(_READ, agent_id))["version"]
 
-            first = a.transaction()
             await first.start()
             await a.fetchval("SELECT now()")  # fix A's transaction start time
             await asyncio.sleep(0.05)
@@ -136,7 +139,7 @@ async def test_version_orders_commits_when_updated_at_cannot():
             assert after_b["version"] == before + 1
             assert after_a["version"] == before + 2
         finally:
-            await _cleanup(a, agent_id)
+            await _cleanup(a, agent_id, first)
 
 
 @pytest.mark.asyncio
@@ -185,20 +188,21 @@ async def test_commit_time_bump_adds_no_lock_order_deadlock():
     async with _live_db() as connect:
         a, b = await connect(), await connect()
         agent_id = await _new_agent(a)
+        first = a.transaction()
         try:
             before = (await a.fetchrow(_READ, agent_id))["version"]
-            first = a.transaction()
             await first.start()
             await a.execute("UPDATE core.agents SET notes = 'a' WHERE id = $1", agent_id)
 
-            async with b.transaction():
-                await asyncio.wait_for(
-                    b.execute(
+            async def identities_only_writer():
+                # The deferred bump runs at COMMIT, so the timeout must cover it.
+                async with b.transaction():
+                    await b.execute(
                         "UPDATE core.identities SET status = 'paused' WHERE agent_id = $1",
                         agent_id,
-                    ),
-                    timeout=5,
-                )
+                    )
+
+            await asyncio.wait_for(identities_only_writer(), timeout=5)
 
             await asyncio.wait_for(
                 a.execute(
@@ -210,7 +214,38 @@ async def test_commit_time_bump_adds_no_lock_order_deadlock():
             await first.commit()
             assert (await a.fetchrow(_READ, agent_id))["version"] == before + 2
         finally:
-            await _cleanup(a, agent_id)
+            await _cleanup(a, agent_id, first)
+
+
+_VERSION_ROW = "SELECT count(*) FROM core.registry_versions WHERE agent_id = $1"
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_agent_removes_its_version_row():
+    async with _live_db() as connect:
+        conn = await connect()
+        agent_id = await _new_agent(conn)
+        try:
+            assert await conn.fetchval(_VERSION_ROW, agent_id) == 1
+        finally:
+            await _cleanup(conn, agent_id)
+        assert await conn.fetchval(_VERSION_ROW, agent_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_agent_created_and_deleted_in_one_transaction_commits():
+    """The commit-time bump must not trip the foreign key for a deleted agent."""
+    async with _live_db() as connect:
+        conn = await connect()
+        agent_id = f"mig093-{uuid.uuid4()}"
+        async with conn.transaction():
+            await conn.execute("INSERT INTO core.agents (id, api_key) VALUES ($1, 'k')", agent_id)
+            await conn.execute(
+                "INSERT INTO core.identities (agent_id, api_key_hash) VALUES ($1, 'h')", agent_id
+            )
+            await conn.execute("DELETE FROM core.identities WHERE agent_id = $1", agent_id)
+            await conn.execute("DELETE FROM core.agents WHERE id = $1", agent_id)
+        assert await conn.fetchval(_VERSION_ROW, agent_id) == 0
 
 
 @pytest.mark.asyncio
