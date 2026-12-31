@@ -1219,7 +1219,7 @@ def test_instructions_describe_a_no_assessor_server(no_assessor, mode):
     )
 
     text = build_server_instructions(mode)
-    assert "no assessor runs here, so it returns no verdict or risk." in text
+    assert "no assessor runs here, so no verdict or risk." in text
     assert "raw recommendation, and effective action" not in text
     assert len(text.encode("utf-8")) <= INSTRUCTIONS_MAX_BYTES
     for phrase in _REQUIRED_IN_EVERY_MODE + _REQUIRED_BY_MODE[mode]:
@@ -1233,8 +1233,9 @@ def test_instructions_on_the_default_server_are_unchanged(monkeypatch):
     monkeypatch.delenv("UNITARES_CHECKIN_ASSESSOR", raising=False)
     text = build_server_instructions("progressive")
     assert (
-        "sync_state records a check-in, raw recommendation, and effective action; "
-        "a bounded excerpt of its report text is kept."
+        "Call sync_state at milestones (a handoff, a revised belief): it records a "
+        "check-in, raw recommendation, and effective action, and keeps a bounded "
+        "excerpt of its report text."
     ) in text
     assert "no assessor" not in text
 

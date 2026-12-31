@@ -1,0 +1,1 @@
+- Independent reviews from hosted Muse can count as one Meta family across hosts when the recorder attests the exact served model. Local Glimmer retains its separate capability-only pairing rules.

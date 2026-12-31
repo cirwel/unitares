@@ -1,1 +1,1 @@
-- The Python SDK can save a local project brief and check its linked files when another agent resumes work on POSIX.
+- Python SDK 0.7.2 adds the [Workspace API](https://github.com/cirwel/unitares/blob/sdk-v0.7.2/agents/sdk/WORKSPACE.md) to save a local project brief and check its linked files when another agent resumes work on POSIX (#3819).
