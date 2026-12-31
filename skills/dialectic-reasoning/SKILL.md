@@ -5,7 +5,7 @@ description: >
   requesting structured review, submitting a thesis, reviewing another agent's
   thesis, or synthesizing conditions for resolution. Covers structured
   argumentation and convergence.
-last_verified: "2026-11-29"
+last_verified: "2026-12-30"
 freshness_days: 28
 source_files:
   - unitares/docs/EISV_COMPUTATION.md
@@ -18,8 +18,6 @@ source_files:
   - unitares/db/postgres/migrations/077_dialectic_transcript_revision.sql
   - unitares/db/postgres/migrations/078_dialectic_resolution_saga_revision.sql
   - unitares/src/mcp_handlers/dialectic/handlers.py
-  # Added 2026-09-14: participant resolution and the same-bound-caller gate
-  # for thesis, antithesis, and synthesis live here.
   - unitares/src/mcp_handlers/dialectic/auth.py
   - unitares/src/mcp_handlers/dialectic/session.py
   - unitares/src/mcp_handlers/dialectic/responses.py
@@ -48,13 +46,18 @@ Use a dialectic session for structured, evidence-backed review when:
 
 Dialectics are structured review, not punishment.
 
-## Bind Before You Submit & Read Compact Progress
+## Bind Before You Submit & Progressive Tool Access
 
+- **Progressive surface:** `request_review` is advertised by default; the
+  `dialectic` router is omitted from the 14-tool progressive listing, so invoke
+  its actions via `use_tool(tool_name="dialectic", arguments={...})` (direct
+  `dialectic(...)` calls work under `UNITARES_TOOL_ADVERTISEMENT=full`).
 - `thesis`, `antithesis`, and `synthesis` require a bound caller (`start_session`
-  or `identity`); omit `agent_id` so transport carries your bound UUID (an
-  explicit `agent_id` cannot act for another participant). Check
-  `identity_assurance` when binding strength matters.
-- Check session progress with `dialectic(action="get", session_id="<id>", fields="compact")`
+  or `identity`); pass `client_session_id` and omit `agent_id` so transport
+  carries your bound UUID (an explicit `agent_id` cannot act for another
+  participant). Check `identity_assurance` when binding strength matters.
+- Check session progress with
+  `use_tool(tool_name="dialectic", arguments={"action": "get", "session_id": "<id>", "fields": "compact"})`
   (contract 2.3.0+): keeps turn-taking guidance, resolution, authorship,
   attestation, and effect status while omitting the full transcript (read the
   full transcript before forming a judgment or replying). `action="list"` with
@@ -71,25 +74,31 @@ Dialectics are structured review, not punishment.
 `request_review` is the friendly one-call default (reuses `issue_description` as
 the thesis when no separate thesis fields are sent; pass
 `use_brief_as_thesis=false` for a neutral two-call request, which raw
-`dialectic(action="request")` uses by default):
+`use_tool(tool_name="dialectic", arguments={"action": "request", ...})` uses by
+default):
 
-```
-request_review(issue_description="What you want verified, your position, and the evidence")
+```json
+request_review({"issue_description": "What you want verified, your position, and the evidence"})
 ```
 
-Or submit an explicit thesis (reusing the saved brief via `use_brief_as_thesis: true`
-when already in the thesis phase; for an applied pause only the paused agent may
-submit):
+Or submit an explicit thesis (reusing the saved brief via
+`"use_brief_as_thesis": true` when already in the thesis phase; for an applied
+pause only the paused agent may submit):
 
+```json
+use_tool({
+  "tool_name": "dialectic",
+  "arguments": {
+    "action": "thesis",
+    "session_id": "<session-id>",
+    "reasoning": "Why I should resume / why my position is correct",
+    "root_cause": "Observed facts vs. hypothesis (always required)",
+    "proposed_conditions": ["Concrete, checkable condition 1"]
+  }
+})
 ```
-dialectic(
-  action: "thesis",
-  session_id: "<session-id>",
-  reasoning: "Why I should resume / why my position is correct",
-  root_cause: "Observed facts vs. hypothesis (always required)",
-  proposed_conditions: ["Concrete, checkable condition 1"]  # required for recovery sessions
-)
-```
+
+(`proposed_conditions` is required for recovery sessions.)
 
 - **Proxy conflict recusal**: when filing on behalf of another UNITARES agent,
   pass every known author UUID in `reviewed_work_author_agent_ids=["<uuid>"]`
@@ -102,30 +111,40 @@ dialectic(
 An assigned reviewer submits an antithesis addressing the thesis directly with
 specific concerns and observed EISV metrics:
 
-```
-dialectic(
-  action: "antithesis",
-  session_id: "<session-id>",
-  reasoning: "Counter-arguments to the thesis",
-  concerns: ["Specific risk 1", "Specific risk 2"],
-  observed_metrics: { E: 0.45, I: 0.38, S: 0.62, V: 0.18 }
-)
+```json
+use_tool({
+  "tool_name": "dialectic",
+  "arguments": {
+    "action": "antithesis",
+    "session_id": "<session-id>",
+    "reasoning": "Counter-arguments to the thesis",
+    "concerns": ["Specific risk 1", "Specific risk 2"],
+    "observed_metrics": {"E": 0.45, "I": 0.38, "S": 0.62, "V": 0.18}
+  }
+})
 ```
 
 If a review came from **outside this server** (Codex, another model, a subagent
-council), record it with `dialectic(action="consult")` (no reviewer slot
-required; carries **no authority**, never advances phase or refreshes liveness):
+council), record it with `action: "consult"` (no reviewer slot required; carries
+**no authority**, never advances phase or refreshes liveness):
 
-```
-dialectic(
-  action: "consult",
-  session_id: "<session-id>",
-  reasoning: "<outside reviewer's argument; required>",
-  agrees: false,
-  proposed_conditions: ["<condition>"],
-  concerns: ["<finding>"],
-  reviewer_provenance: { backend: "codex-cli", model_used: "<model>", consult_source: "<invoker>" }
-)
+```json
+use_tool({
+  "tool_name": "dialectic",
+  "arguments": {
+    "action": "consult",
+    "session_id": "<session-id>",
+    "reasoning": "<outside reviewer's argument; required>",
+    "agrees": false,
+    "proposed_conditions": ["<condition>"],
+    "concerns": ["<finding>"],
+    "reviewer_provenance": {
+      "backend": "codex-cli",
+      "model_used": "<model>",
+      "consult_source": "<invoker>"
+    }
+  }
+})
 ```
 
 - ⛔ **Exact `reviewer_kind` spelling**: valid agent-suppliable kinds are
@@ -138,21 +157,19 @@ dialectic(
   `judgment_formed: false` on `antithesis` (records abstention without claiming
   the slot or filing a rejection). Never backfill past runs.
 
-When filing `reviewer_provenance` extras, hitting the 8-consult limit, or
-inspecting server-captured `paused_agent_state`, read
-`references/facilitation-and-effects.md`
-(remote MCP: `skills(name="dialectic-reasoning", reference="facilitation-and-effects.md")`).
-
 ## Phase 3: Synthesis
 
-```
-dialectic(
-  action: "synthesis",
-  session_id: "<session-id>",
-  reasoning: "How we reconcile the thesis and antithesis",
-  agrees: true/false,
-  proposed_conditions: ["Negotiated condition 1"]
-)
+```json
+use_tool({
+  "tool_name": "dialectic",
+  "arguments": {
+    "action": "synthesis",
+    "session_id": "<session-id>",
+    "reasoning": "How we reconcile the thesis and antithesis",
+    "agrees": true,
+    "proposed_conditions": ["Negotiated condition 1"]
+  }
+})
 ```
 
 For an independent review, the reviewer owes the first synthesis verdict before
@@ -189,13 +206,16 @@ Read these fields before assuming a session is hung or late:
   `SESSION_RESOLUTION_IN_PROGRESS`, reload the session before acting.
 - If a response reports an interrupted resolution effect (`pending`, `applying`,
   `unknown_partial`), do **not** repeat participant moves or assume the pause
-  lifted — hand off to an operator (`dialectic(action="reconcile_effect")`).
+  lifted — hand off to an operator
+  (`use_tool(tool_name="dialectic", arguments={"action": "reconcile_effect", "session_id": "..."})`).
 
-When `wait_assessment` is `overdue` or `null`, `check_timeout=true`,
-`awaiting_facilitation`, `reassign`, `reconcile_effect`, `legacy_unbound_session`,
-or `attestation` (`unsigned_by_design`) appears, read
-`references/facilitation-and-effects.md`
-(remote MCP: `skills(name="dialectic-reasoning", reference="facilitation-and-effects.md")`).
+When filing `reviewer_provenance` extras, hitting the 8-consult limit,
+inspecting `paused_agent_state`, or handling `wait_assessment` (`overdue`/`null`),
+`check_timeout=true`, `awaiting_facilitation`, `reassign`, `reconcile_effect`,
+`legacy_unbound_session`, or `attestation` (`unsigned_by_design`), read
+`references/facilitation-and-effects.md` (remote MCP — wrap in `use_tool` on
+the progressive surface:
+`skills(name="dialectic-reasoning", reference="facilitation-and-effects.md")`).
 
 ## How to Participate Well
 

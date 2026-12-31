@@ -6,8 +6,10 @@ Private utilities used across query, mutation, and operations modules.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Optional, Sequence
+from weakref import WeakValueDictionary
 
 from mcp.types import TextContent
 from src import agent_storage
@@ -127,6 +129,29 @@ async def manual_archive_liveness_signals(
     return signals
 
 
+def _recovery_target(meta) -> tuple[str, str | None]:
+    """Snapshot the pause before awaiting a safety reading or logging a reflection."""
+    if meta is not None and meta.status == "paused":
+        return "resume_paused", meta.paused_at
+    return "recover", None
+
+
+# PostgreSQL orders durable writes, but the committing coroutine can yield
+# before it publishes to the shared metadata object. Keep those two steps
+# ordered per agent on this event loop. Entries expire with the last waiter.
+_response_locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
+
+
+def _response_lock(agent_uuid: str) -> asyncio.Lock:
+    key = (id(asyncio.get_running_loop()), agent_uuid)
+    return _response_locks.setdefault(key, asyncio.Lock())
+
+
+def _cached_lifecycle(meta) -> tuple:
+    """Fields a concurrent pause, completion or archival can change while we await storage."""
+    return meta.status, getattr(meta, "paused_at", None), getattr(meta, "last_response_at", None)
+
+
 async def _resume_with_persistence(
     meta,
     *,
@@ -137,49 +162,64 @@ async def _resume_with_persistence(
     error_action: str,
     cache_agent_id: Optional[str] = None,
     details_key: str = "agent_id",
+    target: tuple[str, str | None],
+    reflection_logged: Optional[bool] = None,
     storage_module=agent_storage,
-) -> Optional[Sequence[TextContent]]:
-    """Apply the canonical persist-first resume pattern.
-
-    Returns an error response sequence on persistence failure, or None on
-    success. In-memory metadata is mutated only after PostgreSQL writes and
-    cache invalidation complete, preventing the P011 DB/memory drift class from
-    reappearing across resume handlers.
-    """
+) -> tuple[str | None, Optional[Sequence[TextContent]]]:
+    """Return the durable previous status or a refusal, updating cache only after commit."""
     event_entry = {
         "event": event_name,
         "reason": reason,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    try:
-        await storage_module.update_agent(agent_uuid, status="active")
-        await storage_module.persist_runtime_state(
-            agent_uuid,
-            paused_at=None,
-            loop_detected_at=None,
-            loop_cooldown_until=None,
-            append_lifecycle_event=event_entry,
-        )
-        await _invalidate_agent_cache(cache_agent_id or agent_uuid)
-    except Exception as e:
-        logger.warning(
-            "PostgreSQL update failed for %s: %s",
-            error_action,
-            e,
-            exc_info=True,
-        )
-        return [error_response(
-            f"Failed to {error_action} agent '{error_response_id}': persistence error",
-            error_code="PERSIST_FAILED",
-            error_category="system_error",
-            details={details_key: error_response_id, "cause": str(e)},
-        )]
+    transition, pause_token = target
+    error_details: dict[str, str | bool] = {details_key: error_response_id}
+    if reflection_logged is not None:
+        error_details["reflection_logged"] = reflection_logged
+    async with _response_lock(agent_uuid):
+        observed = _cached_lifecycle(meta)
+        try:
+            previous = await storage_module.transition_response_state(
+                agent_uuid, transition=transition, lifecycle_event=event_entry,
+                expected_pause_token=pause_token,
+            )
+            if not previous:
+                return None, [error_response(
+                    "Cannot resume this agent. Check the current lifecycle state.",
+                    error_code="AGENT_NOT_RESUMABLE", error_category="state_error",
+                    details=error_details,
+                    recovery={
+                        "action": (
+                            f"Check agent(action='get', agent_id='{agent_uuid}'). If the reported "
+                            "state conflicts with this refusal, ask the operator to compare the "
+                            "durable agent and identity records and check for holds before retrying."
+                        ),
+                    },
+                )]
+        except Exception as e:
+            logger.warning(
+                "PostgreSQL update failed for %s: %s",
+                error_action,
+                e,
+                exc_info=True,
+            )
+            return None, [error_response(
+                f"Failed to {error_action} agent '{error_response_id}': persistence error",
+                error_code="PERSIST_FAILED",
+                error_category="system_error",
+                details={**error_details, "cause": str(e)},
+            )]
 
-    meta.status = "active"
-    meta.paused_at = None
-    clear_loop_detector_state(meta)
-    meta.add_lifecycle_event(event_name, reason)
-    return None
+        # A newer lifecycle event can publish locally before the commit returns.
+        if _cached_lifecycle(meta) == observed:
+            meta.status = "active"
+            if previous in ("waiting_input", "paused"):
+                meta.response_completed = False
+            meta.paused_at = None
+            clear_loop_detector_state(meta)
+            meta.add_lifecycle_event(event_name, reason)
+    await _invalidate_agent_cache(cache_agent_id or agent_uuid)
+    return previous, None
 
 
 async def _archive_one_agent(
@@ -232,7 +272,7 @@ async def archive_one_agent(
 async def _invalidate_agent_cache(agent_id: str) -> None:
     """Invalidate Redis metadata cache for an agent. Best-effort, never raises."""
     try:
-        await get_metadata_cache().invalidate(agent_id)
+        await asyncio.wait_for(get_metadata_cache().invalidate(agent_id), timeout=1.0)
     except Exception as e:
         logger.debug(f"Cache invalidation failed: {e}")
 
