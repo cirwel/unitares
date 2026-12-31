@@ -3072,14 +3072,14 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     label = existing_identity.get("label")
                     logger.info(f"[ONBOARD] Found archived agent {agent_uuid[:8]}... — auto-unarchiving")
                     from src.db.mixins.identity import ArchivedPausePending
+                    from src.agent_metadata_persistence import cached_lifecycle, mirror_status_to_dict
 
                     try:
                         db = get_db()
+                        observed = cached_lifecycle(get_mcp_server().agent_metadata.get(agent_uuid))
                         if not await db.reactivate_archived_agent(agent_uuid):
                             raise RuntimeError("Could not reactivate the archived agent")
-                        from src.agent_metadata_persistence import mirror_status_to_dict
-
-                        mirror_status_to_dict(agent_uuid, "active", reactivated=True)
+                        mirror_status_to_dict(agent_uuid, "active", reactivated=True, observed=observed)
                         try:
                             from src.cache import get_metadata_cache
                             await asyncio.wait_for(get_metadata_cache().invalidate(agent_uuid), timeout=1.0)

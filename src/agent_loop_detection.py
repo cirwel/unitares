@@ -656,10 +656,6 @@ async def execute_admitted_update_async(
                 "recent_update_timestamps": timestamps,
                 "recent_decisions": decisions,
             })
-            _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
-            if meta is not None:
-                meta = agent_metadata.get(agent_id, meta)
-                CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, meta)
         except Exception as e:
             # Record the failed-persist sample under a distinct key so the
             # success-path series (`ode.persist_ms`) reflects only successful
@@ -670,6 +666,15 @@ async def execute_admitted_update_async(
             if meta is not None:
                 meta = agent_metadata.get(agent_id, meta)
                 meta.total_updates += 1
+        else:
+            # Cache publication cannot turn a committed increment into a failed write.
+            _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
+            if meta is not None:
+                meta = agent_metadata.get(agent_id, meta)
+                if type(new_count) is int and new_count > 0:
+                    CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, meta)
+                else:
+                    logger.warning("No confirmed update count for %s; skipping cache publication", agent_id[:8])
 
         # Enforce pause decisions (circuit breaker)
         if (

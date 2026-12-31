@@ -4031,7 +4031,7 @@ class TestHandleOnboardV2:
         assert data.get("agent_id") is not None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("reactivated", [True, False, RuntimeError("transaction failed")])
+    @pytest.mark.parametrize("reactivated", [True, False, RuntimeError("transaction failed"), "held"])
     async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
         from src import agent_metadata_persistence as persistence
@@ -4044,7 +4044,10 @@ class TestHandleOnboardV2:
         monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
         refresh = persistence._Refresh({test_uuid: persistence._Lifecycle.capture(archived)})
         monkeypatch.setattr(persistence, "_refresh_changes", {object(): refresh})
-        mock_db.reactivate_archived_agent = AsyncMock(side_effect=[reactivated])
+        from src.db.mixins.identity import ArchivedPausePending
+
+        outcome = ArchivedPausePending(test_uuid) if reactivated == "held" else reactivated
+        mock_db.reactivate_archived_agent = AsyncMock(side_effect=[outcome])
         mock_redis.get.return_value = {
             "agent_id": test_uuid,
             "display_agent_id": "Claude_20260207",
@@ -4061,7 +4064,11 @@ class TestHandleOnboardV2:
         mock_db.reactivate_archived_agent.assert_awaited_once_with(test_uuid)
         if reactivated is not True:
             assert data["success"] is False
-            assert "reactivate" in data["error"]
+            if reactivated == "held":
+                assert "docs/operations/archived-pause-recovery.md" in data["error"]
+                assert data["recovery"]["reason"] == "archived_pause_pending"
+            else:
+                assert "reactivate" in data["error"]
             assert refresh.mirrored == {}
             assert (archived.status, archived.archived_at) == ("archived", "earlier")
             return

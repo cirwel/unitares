@@ -17,7 +17,7 @@ from src.identity.lineage_semantics import is_intentional_lineage_reason
 from src.logging_utils import get_logger
 from src.cache import get_metadata_cache
 from src.agent_metadata_model import AgentMetadata
-from src.agent_metadata_persistence import response_cache_target
+from src.agent_metadata_persistence import cached_lifecycle, response_cache_target
 from ..utils import error_response
 
 logger = get_logger(__name__)
@@ -148,11 +148,6 @@ def _response_lock(agent_uuid: str) -> asyncio.Lock:
     return _response_locks.setdefault(key, asyncio.Lock())
 
 
-def _cached_lifecycle(meta) -> tuple:
-    """Fields a concurrent pause, completion or archival can change while we await storage."""
-    return meta.status, getattr(meta, "paused_at", None), getattr(meta, "last_response_at", None)
-
-
 async def _resume_with_persistence(
     meta,
     *,
@@ -179,7 +174,7 @@ async def _resume_with_persistence(
     if reflection_logged is not None:
         error_details["reflection_logged"] = reflection_logged
     async with _response_lock(agent_uuid):
-        observed = _cached_lifecycle(meta)
+        observed = cached_lifecycle(meta)
         try:
             previous = await storage_module.transition_response_state(
                 agent_uuid, transition=transition, lifecycle_event=event_entry,
@@ -213,8 +208,10 @@ async def _resume_with_persistence(
             )]
 
         # A newer lifecycle event can publish locally before the commit returns.
-        current = response_cache_target(agent_uuid, meta, event_entry, target)
-        if current is not None and _cached_lifecycle(meta) == observed:
+        current = response_cache_target(
+            agent_uuid, meta, event_entry, target, observed=observed,
+        )
+        if current is not None:
             meta = current
             meta.status = "active"
             if previous in ("waiting_input", "paused"):

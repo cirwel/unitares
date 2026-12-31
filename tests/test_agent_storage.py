@@ -425,7 +425,7 @@ class TestUpdateAgent:
     @pytest.mark.parametrize("results", [(), ("UPDATE 0",), ("UPDATE 1", "UPDATE 0"), ("UPDATE 1", "UPDATE 1")])
     async def test_reactivation_requires_both_writes(self, results):
         db, conn, transaction = _mock_transactional_db(
-            row={"id": "agent-1"} if results else None, execute_results=results,
+            row={"agent_status": "archived", "identity_status": "archived"} if results else None, execute_results=results,
         )
         if "UPDATE 0" in results:
             with pytest.raises(RuntimeError):
@@ -446,12 +446,40 @@ class TestUpdateAgent:
     @pytest.mark.asyncio
     async def test_reactivation_accepts_archived_identity_with_active_agent(self):
         db, conn, _ = _mock_transactional_db(
-            row={"id": "agent-1", "status": "active"}, execute_results=("UPDATE 1", "UPDATE 1"),
+            row={"agent_status": "active", "identity_status": "archived"}, execute_results=("UPDATE 1", "UPDATE 1"),
         )
         assert await db.reactivate_archived_agent("agent-1")
         # The SELECT and the guarded write must both allow a partial archive.
-        assert "a.status IN ('archived', 'active')" in conn.fetchrow.await_args.args[0]
-        assert "status IN ('archived', 'active')" in conn.execute.await_args_list[0].args[0]
+        assert "a.status IN ('archived', 'active'," in conn.fetchrow.await_args.args[0]
+        assert "status = $2" in conn.execute.await_args_list[0].args[0]
+        assert conn.execute.await_args_list[0].args[2] == "active"
+
+    @pytest.mark.asyncio
+    async def test_racing_reactivation_is_read_only_after_success(self):
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": "active", "identity_status": "active", "pause_token": None},
+        )
+        assert await db.reactivate_archived_agent("agent-1")
+        assert "i.status = 'active'" in conn.fetchrow.await_args.args[0]
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["waiting_input", "paused"])
+    async def test_partial_archive_has_a_recovery_path(self, status):
+        from src.db.mixins.identity import ArchivedPausePending
+
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": status, "identity_status": "archived", "pause_token": None},
+            execute_results=("UPDATE 1", "UPDATE 1"),
+        )
+        if status == "paused":
+            with pytest.raises(ArchivedPausePending):
+                await db.reactivate_archived_agent("agent-1")
+            conn.execute.assert_not_awaited()
+        else:
+            assert await db.reactivate_archived_agent("agent-1")
+            assert "response_completed" in conn.execute.await_args_list[1].args[0]
+        assert f"'{status}'" in conn.fetchrow.await_args.args[0]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("release", ["resumed", "pause_auto_expired", "safety_net_resumed"])
@@ -462,7 +490,8 @@ class TestUpdateAgent:
             {"event": release, "timestamp": "2026-01-01T00:01:00Z"},
         ]
         db, conn, _ = _mock_transactional_db(
-            row={"id": "agent-1", "pause_token": token, "events": json.dumps(events)},
+            row={"agent_status": "archived", "identity_status": "archived",
+                 "pause_token": token, "events": json.dumps(events)},
             execute_results=("UPDATE 1", "UPDATE 1"),
         )
         assert await db.reactivate_archived_agent("agent-1")
@@ -482,7 +511,9 @@ class TestUpdateAgent:
     async def test_reactivation_reports_archived_pause_without_writing(self, events):
         from src.db.mixins.identity import ArchivedPausePending
 
-        db, conn, _ = _mock_transactional_db(row={"id": "agent-1", "pause_token": "held", "events": events})
+        db, conn, _ = _mock_transactional_db(
+            row={"agent_status": "archived", "identity_status": "archived", "pause_token": "held", "events": events},
+        )
         with pytest.raises(ArchivedPausePending):
             await db.reactivate_archived_agent("agent-1")
         conn.execute.assert_not_awaited()

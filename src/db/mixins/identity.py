@@ -284,30 +284,40 @@ class IdentityMixin:
             async with conn.transaction():
                 row = await conn.fetchrow(
                     """
-                    SELECT a.id, i.metadata->>'paused_at' AS pause_token,
+                    SELECT a.status AS agent_status, i.status AS identity_status,
+                           i.metadata->>'paused_at' AS pause_token,
                            i.metadata->'lifecycle_events' AS events
-                      FROM core.agents a
-                    JOIN core.identities i ON i.agent_id = a.id
-                    WHERE a.id = $1 AND a.status IN ('archived', 'active') AND i.status = 'archived'
-                    FOR UPDATE OF a, i
+                      FROM core.agents a JOIN core.identities i ON i.agent_id = a.id
+                     WHERE a.id = $1 AND (
+                         (i.status = 'archived' AND a.status IN ('archived', 'active', 'waiting_input', 'paused'))
+                         OR (i.status = 'active' AND a.status = 'active'
+                             AND i.disabled_at IS NULL AND a.archived_at IS NULL)
+                     )
+                     FOR UPDATE OF a, i
                     """,
                     agent_id,
                 )
                 if row is None:
                     return False
                 token = row.get("pause_token")
+                if row["identity_status"] == "active":
+                    # Another proved resume won the locks. Never write over it.
+                    return token is None
+                if row["agent_status"] == "paused" and token is None:
+                    raise ArchivedPausePending(agent_id)
                 if token is not None and not _archived_pause_resolved(token, row.get("events")):
                     raise ArchivedPausePending(agent_id)
                 agent = await conn.execute(
                     """UPDATE core.agents SET status = 'active', archived_at = NULL, updated_at = now()
-                       WHERE id = $1 AND status IN ('archived', 'active')""",
-                    agent_id,
+                       WHERE id = $1 AND status = $2""",
+                    agent_id, row["agent_status"],
                 )
                 if agent != "UPDATE 1":
                     raise RuntimeError("Archived agent reactivation failed")
                 identity = await conn.execute(
                     """UPDATE core.identities SET status = 'active', disabled_at = NULL,
-                              metadata = metadata - 'paused_at', updated_at = now()
+                              metadata = (metadata - 'paused_at') || '{"response_completed":false}'::jsonb,
+                              updated_at = now()
                        WHERE agent_id = $1 AND status = 'archived'""",
                     agent_id,
                 )
