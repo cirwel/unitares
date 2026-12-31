@@ -311,10 +311,11 @@ against the real runtime skips when the extra is absent.
 
 ## Pick up a project with another assistant
 
-This preview requires a checkout containing `agents/sdk/src/unitares_sdk/workspace.py`.
-The 0.7.1 release predates it. In a trusted Python 3.12+ virtual environment
-on POSIX, run `python -I -m pip install ./agents/sdk` from that checkout.
-Verify the install with `python -I -m unitares_sdk.workspace --help`.
+In a trusted Python 3.12+ virtual environment on POSIX, check that your
+installed SDK includes the workspace command with
+`python -I -m unitares_sdk.workspace --help`. If the module is missing,
+upgrade with `python -I -m pip install --upgrade unitares-sdk` or install
+from a checkout that includes `agents/sdk/src/unitares_sdk/workspace.py`.
 
 In a trusted local project, ask an assistant with that environment
 to save a brief at a stopping point. Choose the files that support its

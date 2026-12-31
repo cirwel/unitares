@@ -722,10 +722,10 @@ Manage agents, view metadata, and handle agent states
 - **Timeout:** 5s
 - **Related:** `process_agent_update`, `agent(action='get')`
 
-Mark this agent as finished responding and waiting for input without running a governance cycle; to log work use sync_state.
-Sets lifecycle status to waiting_input so stuck detection and review requests skip it; requires a session-owned registered agent.
+Mark this response complete and wait for input. Call agent(action='resume') before the next sync_state.
+Requires a registered agent owned by this session. Waiting agents skip stuck detection and dialectic review requests.
 
-Mark this agent as finished responding and waiting for input, without running a governance cycle: it sets lifecycle status to waiting_input, which takes the agent out of stuck detection and makes a dialectic review requested on it come back skipped rather than opening a session. Requires an already-registered agent the calling session owns. Use process_agent_update for a full check-in with a decision.
+Completion sets waiting_input without running a governance cycle. While waiting, new check-ins are refused. You can still replay an existing checkpoint receipt.
 
 USE CASES:
 - Signal that agent has finished their response/thought
@@ -741,7 +741,8 @@ RETURNS:
   "agent_id": "string",
   "status": "waiting_input",
   "last_response_at": "ISO timestamp",
-  "response_completed": true
+  "response_completed": true,
+  "next_action": "Call agent(action='resume') before the next sync_state. If agent is hidden, call use_tool(tool_name='agent', arguments={'action': 'resume'}) with the same session."
 }
 ~~~
 
@@ -766,7 +767,8 @@ EXAMPLE RESPONSE:
   "agent_id": "test_agent_001",
   "status": "waiting_input",
   "last_response_at": "2025-11-26T19:55:15",
-  "response_completed": true
+  "response_completed": true,
+  "next_action": "Call agent(action='resume') before the next sync_state. If agent is hidden, call use_tool(tool_name='agent', arguments={'action': 'resume'}) with the same session."
 }
 ~~~
 
@@ -914,23 +916,23 @@ EXAMPLE: agent(action="list")
 - **Timeout:** 15s
 - **Related:** `agent`, `self_recovery`
 
-Resume another agent's paused session on operator authority; to resume your own agent use self_recovery.
-Requires a valid X-Unitares-Operator token; refuses active void or risk > 0.80, and logs an operator_intervention entry. Find targets with detect_stuck_agents.
+Resume another agent on operator authority. Use self_recovery for your own agent.
+Requires a valid X-Unitares-Operator token. On an assessed server, active void or risk above 0.80 blocks recovery.
 
-Resume ANOTHER agent's paused session on operator authority, clearing its pause and loop-detector cooldown; the request must carry a valid X-Unitares-Operator token; a self-claimed 'operator' label or tag grants nothing. Refuses outright on an active void or risk above 0.80, and on elevated or unreadable risk until you pass force=true, an override the input schema does not advertise. A resume logs an operator_intervention entry to the knowledge graph under the caller. self_recovery resumes your own session; detect_stuck_agents lists targets.
-
-USE CASES:
-- Emergency recovery when normal paths fail
-- Operator has verified state externally
-- Requires operator privileges
+Use detect_stuck_agents to find a target. A label or tag cannot grant operator authority. Elevated or unreadable risk requires force=true. After a successful resume, the server attempts to log an operator_intervention under the caller. Check audit_note for the outcome.
 
 ~~~text
 RETURNS:
 {
   "success": true,
-  "action": "resumed",
-  "message": "string",
-  "operator_override": true
+  "action": "operator_resume",
+  "operator_id": "string",
+  "target_agent_id": "string",
+  "reason": "string",
+  "previous_status": "paused",
+  "force_used": false,
+  "warnings": [],
+  "audit_note": "This intervention has been logged to the knowledge graph"
 }
 ~~~
 

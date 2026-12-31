@@ -1,0 +1,1 @@
+- The shell launcher now runs `connect --remote` and `doctor --remote` from the caller's working directory, including through symlinks. It skips local session setup and preserves diagnostic exit codes.

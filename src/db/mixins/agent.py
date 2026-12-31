@@ -169,17 +169,17 @@ class AgentMixin:
                 return None
 
     async def find_agent_by_label(self, label: str) -> Optional[str]:
-        """Find agent UUID by label. Prefers active agents, most recently updated."""
+        """Return the most recently updated active or waiting holder of a label."""
         async with self.acquire() as conn:
             try:
                 rows = await conn.fetch(
-                    "SELECT id FROM core.agents WHERE label = $1 AND status = 'active' "
+                    "SELECT id FROM core.agents WHERE label = $1 AND status IN ('active', 'waiting_input') "
                     "ORDER BY updated_at DESC",
                     label
                 )
                 if len(rows) > 1:
                     logger.warning(
-                        f"[IDENTITY] Multiple active agents with label '{label}': "
+                        f"[IDENTITY] Multiple active or waiting agents with label '{label}': "
                         f"{[str(r['id'])[:12] for r in rows]} — returning most recent"
                     )
                 return str(rows[0]["id"]) if rows else None
