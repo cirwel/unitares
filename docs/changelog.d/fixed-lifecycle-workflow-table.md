@@ -1,0 +1,1 @@
+- Restored the workflow table in the main governance lifecycle skill so the plugin can check each workflow name against its handler during sync.

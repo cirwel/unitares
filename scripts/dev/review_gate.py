@@ -909,7 +909,8 @@ _OBJECT_ID_RE = re.compile(r"[0-9a-f]{40,64}")
 # The two lines render_body writes under the marker, at that position only.
 _RECORD_HEADER_RE = re.compile(
     r"[ \t]*\n### Review record — (?P<heading>[^\n]*)\n[ \t]*\n"
-    r"Diff key `[^`\n]{1,12}` · reviewer `[^`\n]*`[ \t]*(?:\n|\Z)")
+    r"Diff key `[^`\n]{1,12}` · reviewer `[^`\n]*`"
+    r"(?: · model `[A-Za-z0-9_.:@/+-]+`)?[ \t]*(?:\n|\Z)")
 # The only text a posting client may leave after the verdict, each form whole
 # and last in the comment: the provenance signature the App wrapper stamps, or
 # the hosted session's credit line.
@@ -3885,9 +3886,13 @@ def _provider_failure(reviewer: str, text: str, note: str) -> tuple[str, str] | 
             return None
         if not isinstance(data, dict) or data.get("status") not in ("ERROR", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED"):
             return None
-        # The status identifies the failure. Only the error field can give
-        # its reset time, never the model's response or other envelope data.
-        message = data["error"] if isinstance(data.get("error"), str) else ""
+        # The status identifies the failure. Only the error/short_error field
+        # can give its reset time, never the model's response or other envelope
+        # data (agy stdout JSON uses "error"; stderr AGY_ERROR uses "short_error").
+        err = data.get("error")
+        short_err = data.get("short_error")
+        message = (err if isinstance(err, str) and err.strip()
+                   else short_err if isinstance(short_err, str) else "")
         if data["status"] == "RESOURCE_EXHAUSTED":
             return "quota", message
         if data["status"] == "UNAUTHENTICATED":
@@ -3913,7 +3918,7 @@ def _classify_diagnostic(message: str) -> tuple[str, str] | None:
     if re.match(r"(?:you've hit your (?:(?:weekly|usage|session|5-hour|opus|sonnet|haiku|fable) )?limit|"
                 r"(?:claude (?:ai|opus|sonnet|haiku|fable) )?(?:weekly|usage) limit|(?:(?:individual|third-party) )?quota|"
                 r"rate[ _]limit(?:ed|_error)?|resource_exhausted|429)"
-                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?=$|[.:!]| [·•∙]|,? resets? )",
+                r"(?: (?:reached|exceeded|exhausted)(?: for this model)?)?(?: \(code \d+\))?(?=$|[.:!]| [·•∙]|,? resets? )",
                 message, re.I):
         return "quota", message
     return None
@@ -4648,7 +4653,9 @@ def _public_review_text(text: str) -> str:
 def render_body(rec: Record, heading: str, text: str) -> str:
     """The exact comment body a record is posted as (and `--emit` prints)."""
     body = f"{render_marker(rec)}\n### Review record — {heading}\n\n"
-    body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`\n\n"
+    model = marker_model(rec.model)
+    model_part = f" · model `{model}`" if model else ""
+    body += f"Diff key `{rec.key[:12]}` · reviewer `{rec.reviewer}`{model_part}\n\n"
     public = _public_review_text(text)
     if public != text:
         body += ("*Local paths shortened, including in quotes. `…/` stands for the temporary root "

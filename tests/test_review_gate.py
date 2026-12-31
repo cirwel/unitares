@@ -10582,3 +10582,77 @@ def test_agy_third_party_quota_classifies_with_reset_delay(monkeypatch, tmp_path
         assert abs((agy_hold["retry_after"] - now) - (109 * 3600 + 7 * 60 + 38)) < 1.0
     with rg._agy_model("gemini-4-neon-high"):
         assert rg.provider_cooldown("antigravity") is None
+
+
+def test_agy_stderr_short_error_preserves_reset_delay(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    now = 1_800_000_000.0
+    monkeypatch.setattr(rg.time, "time", lambda: now)
+    stderr_payload = "AGY_ERROR: " + json.dumps({
+        "short_error": ("RESOURCE_EXHAUSTED (code 429): Third-party quota reached. "
+                        "Please switch to Gemini models or upgrade your subscription to "
+                        "increase your limits. Resets in 97h54m53s."),
+        "status": "RESOURCE_EXHAUSTED",
+        "error_code": 429,
+        "code_kind": "http",
+        "retryable": True,
+    })
+    with rg._agy_model("claude-opus-5-5-high"):
+        assert rg.remember_unavailable("antigravity", stderr_payload, "exit 1")
+        agy_hold = rg._provider_hold("antigravity")
+        assert agy_hold["reason"] == "quota"
+        assert abs((agy_hold["retry_after"] - now) - (97 * 3600 + 54 * 60 + 53)) < 1.0
+    # Also verify status=ERROR with short_error starting with RESOURCE_EXHAUSTED (code 429):
+    err_status_payload = "AGY_ERROR: " + json.dumps({
+        "short_error": "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 12h30m.",
+        "status": "ERROR",
+    })
+    assert rg._provider_failure("antigravity", err_status_payload, "exit 1") == (
+        "quota",
+        "RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 12h30m.",
+    )
+
+
+def test_render_body_shows_model_and_record_reviewed_strips_model_header(monkeypatch):
+    head = "a" * 40
+    base = "b" * 40
+    key = "c" * 64
+    monkeypatch.setattr(rg, "diff_key", lambda b, h: key if (b, h) == (base, head) else "wrong")
+    monkeypatch.setattr(rg, "REVIEW_MIN_REASONING_CHARS", _REAL_FLOOR)
+
+    rec_with_model = rg.Record(
+        key, "CLEAN", 0, False, "antigravity", model="claude-opus-5-5-high",
+        head=head, base=base, scope="full", review_id="rev-1",
+    )
+    reasoning = (
+        "Examined the full diff, tests, and failure classification paths in detail; "
+        "verified header stripping, short_error reset parsing, and every edge case cleanly."
+    )
+    body = rg.render_body(rec_with_model, "CLEAN · 1.2 min", f"{reasoning}\n\nVERDICT: CLEAN")
+    assert f"Diff key `{key[:12]}` · reviewer `antigravity` · model `claude-opus-5-5-high`\n" in body
+    assert rg.record_reviewed(rec_with_model, body) is True
+
+    # The visible model header (~90 non-ws chars) must be stripped before checking the 120-char floor;
+    # otherwise 45 non-ws chars of body + unstripped header would falsely pass.
+    short_text = "Examined the diff briefly without full reasoning details."
+    bare_body = rg.render_body(rec_with_model, "CLEAN · 0.1 min", f"{short_text}\nVERDICT: CLEAN")
+    assert rg.record_reviewed(rec_with_model, bare_body) is False
+
+    # Records without a model keep the original two-field header unchanged.
+    rec_plain = rg.Record(
+        key, "CLEAN", 0, False, "codex", model="",
+        head=head, base=base, scope="full", review_id="rev-2",
+    )
+    plain_body = rg.render_body(rec_plain, "CLEAN · 1.0 min", f"{reasoning}\n\nVERDICT: CLEAN")
+    assert f"Diff key `{key[:12]}` · reviewer `codex`\n" in plain_body
+    assert " · model `" not in plain_body
+    assert rg.record_reviewed(rec_plain, plain_body) is True
+
+    # Unsafe/non-marker model values are never rendered into the visible header.
+    rec_bad = rg.Record(
+        key, "FAILED", 0, False, "antigravity", model="bad `model`\ninject",
+        head=head, base=base, scope="full", review_id="rev-3",
+    )
+    bad_body = rg.render_body(rec_bad, "FAILED", "No review completed.")
+    assert " · model `" not in bad_body
+

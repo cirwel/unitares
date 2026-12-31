@@ -71,6 +71,53 @@ so always report errors alongside repeated work.
 
 ## Rechecking a pass against the current files
 
+### From a terminal
+
+From the root of a trusted POSIX checkout, use the built-in completion
+profile to run `tests/test_completion_check.py`. A successor in the same
+checkout can check the saved result without executing pytest.
+
+```sh
+python3 -m scripts.dev.test_handoff run --profile completion
+python3 -m scripts.dev.test_handoff check --profile completion
+```
+
+The profile uses the same ID, command and six inputs as the explicit
+invocation below. Results work in either direction. Keep the input list in
+`scripts/dev/test_handoff.py` current when dependencies change. The profile
+does not discover transitive imports or environment changes.
+
+For a custom test, use a stable, non-sensitive ID, its input paths and
+the expected command from trusted settings. Replace `run` with `check` for
+comparison only. Use either a profile or the full explicit form.
+
+```sh
+python3 -m scripts.dev.test_handoff run --id completion \
+  --file scripts/eval/completion_check.py --file src/outcome_corroboration.py \
+  --file pyproject.toml --file tests/conftest.py \
+  --file tests/test_completion_check.py --file tests/completion_check/synthetic-task-v0.json \
+  -- python3 -m pytest tests/test_completion_check.py -q --no-cov
+```
+
+A check prints JSON and exits 0 for a matching pass or 1 when a rerun is
+needed. Exit 2 with a diagnostic means the result was unavailable, busy or
+invalid. A run streams test output and returns the test exit code on normal
+completion. It invalidates the prior result before running, so an interrupted
+attempt cannot leave the older pass available. Stop the whole test process
+group if you must interrupt it. Killing only the wrapper can leave a test
+process running after its lock is released.
+
+Only the latest result per ID is kept in the ignored `.unitares/test-results/`
+directory. This file contains a tool result with the ID, timestamp, exit code
+and a digest on success. It omits raw arguments, file contents and output.
+Neither mode submits a server check-in. Use trusted storage. Anyone who can
+edit the file can change this advisory evidence. A matching pass says
+nothing about inputs missing from the list, executable permissions or the
+runtime environment. Keep terminal output private. Diagnostics can include
+local paths and test output goes directly to the terminal.
+
+### From Python
+
 The separate completion evaluator can compare a past test with a working tree
 even if the handoff omitted the last edit. A trusted local caller chooses the
 command and lists its source, tests, fixtures and configuration. For example,

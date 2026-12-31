@@ -1,6 +1,11 @@
 # Reading knowledge-graph statistics
 
-**Last verified:** 2026-10-13
+**Last verified:** 2026-12-30
+
+Under default progressive advertisement, `knowledge` is omitted from the 14-tool
+initial surface — invoke it via
+`use_tool(tool_name="knowledge", arguments={"action": "stats"})` (direct
+`knowledge(...)` calls work under `UNITARES_TOOL_ADVERTISEMENT=full`).
 
 `knowledge(action="stats")` reports two populations. Use
 `stats.canonical_current_total` for the corpus total, and read its scope from
@@ -24,9 +29,9 @@ The live response already includes `count_scope_warning` explaining this
 distinction; the labeling shipped in [PR #1873](https://github.com/cirwel/unitares/pull/1873).
 
 Do not assume every difference has the same cause. Lifecycle queries span all
-epochs; the raw aggregate requests the current epoch, but AGE has no epoch
-property and reports all epochs. Compare the two scope objects before doing
-arithmetic. Lifecycle queries also have a 10,000-row limit per status and the
+epochs; the raw aggregate requests the current epoch (the retired AGE backend
+historically had no epoch property and reported all epochs; legacy `age` now
+aliases `postgres`). Compare the two scope objects before doing arithmetic. Lifecycle queries also have a 10,000-row limit per status and the
 reads are not one transactional snapshot. The raw aggregate can therefore
 remain the corpus-size authority even when subtracting the outside statuses
 does not reconcile the legacy subtotal. If raw aggregation fails, the response

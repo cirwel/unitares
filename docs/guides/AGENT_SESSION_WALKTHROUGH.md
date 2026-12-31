@@ -136,7 +136,7 @@ start_session {"force_new": true, "name": "upload-fixer", "model_type": "claude"
  "identity_resolution_outcome": "minted_force_new",
  "label_is": "social_or_cosmetic",
  "identity_assurance": {"tier": "weak", "session_source": "ip_ua_fingerprint", "caller_proven": false, "baseline": "fresh_identity"},
- "next_action": "Save agent_uuid and client_session_id, then check in with sync_state(response_text='...', complexity=0.5, client_session_id=...) as you work. Tier describes this mint only; check_working_state(client_session_id=...) confirms threading."
+ "next_action": "Save agent_uuid and client_session_id, then check in with sync_state(response_text='...', complexity=0.5, client_session_id=...) at milestones (a handoff, a revised belief). Tier describes this mint only; check_working_state(client_session_id=...) confirms threading."
 }
 ```
 
@@ -370,7 +370,7 @@ start_session {
  "client_session_id": "agent-4a3e900d-485-ltmtnp5azvdbjw7k6lt4",
  "agent_uuid": "4a3e900d-485c-4f57-b316-d1cf9fa364ae",
  "identity_resolution_outcome": "minted_force_new",
- "next_action": "Save agent_uuid and client_session_id, then check in with sync_state(response_text='...', complexity=0.5, client_session_id=...) as you work. Tier describes this mint only; check_working_state(client_session_id=...) confirms threading. Declared lineage for this fork is already recorded; do not redeclare it on the current session.",
+ "next_action": "Save agent_uuid and client_session_id, then check in with sync_state(response_text='...', complexity=0.5, client_session_id=...) at milestones (a handoff, a revised belief). Tier describes this mint only; check_working_state(client_session_id=...) confirms threading. Declared lineage for this fork is already recorded; do not redeclare it on the current session.",
  "state_summary": {"lineage_state": "provisional", "episode_fork_kind": "identity_lineage", "predecessor_uuid": "a266a51c-65d8-4249-9b8e-fb3133182609"}
 }
 ```

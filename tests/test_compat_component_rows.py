@@ -81,6 +81,19 @@ def test_rows_and_every_sdk_pin_move_together(tmp_path: Path):
     assert "| Published server/container | `v9.1.0` | Verified release. |" in compat
 
 
+def test_sdk_promotion_preserves_release_notes(tmp_path: Path):
+    # A historical link can keep its URL but lose its version in the label.
+    root = _tree(tmp_path)
+    matrix = root / "docs" / "COMPATIBILITY.md"
+    original = (REPO / "docs" / "COMPATIBILITY.md").read_text()
+    matrix.write_text(original)
+    _run(root, tags=("sdk-v99.0.0",))
+    promoted = matrix.read_text()
+    assert "pip install unitares-sdk==99.0.0" in promoted
+    heading = "**Release compatibility notes**"
+    assert promoted.split(heading, 1)[1] == original.split(heading, 1)[1]
+
+
 def test_no_recut_leaves_the_plugin_row(tmp_path: Path):
     root = _tree(tmp_path, CHANGELOG.replace("<!-- plugin-bundle-recut: v0.2.0 -->", ""))
     done = _run(root)

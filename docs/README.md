@@ -61,8 +61,8 @@ Project status & policies: [roadmap](ROADMAP.md),
   [`MCP_CLIENTS.md`](integration/MCP_CLIENTS.md),
   [`T3_CODE.md`](integration/T3_CODE.md),
   [`REMOTE_CONNECTORS.md`](integration/REMOTE_CONNECTORS.md),
-  [`INTENT_MAP.md`](integration/INTENT_MAP.md) *(draft)*,
-  [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md) *(draft)*
+  [`INTENT_MAP.md`](integration/INTENT_MAP.md),
+  [`INTENT_MAP_AUDIT.md`](integration/INTENT_MAP_AUDIT.md)
 
 ## Operations & developer internals
 
@@ -70,6 +70,7 @@ Project status & policies: [roadmap](ROADMAP.md),
   [Operator runbook](operations/OPERATOR_RUNBOOK.md),
   [port registry](operations/DEFINITIVE_PORTS.md),
   [database architecture](operations/database_architecture.md),
+  [offline record export](operations/OFFLINE_EXPORT.md),
   [deployment-data caveat](operations/DEPLOYMENT_DATA_CAVEAT.md).
 - **`dev/`** — developer-internal references:
   [`CANONICAL_SOURCES.md`](dev/CANONICAL_SOURCES.md) (dispute resolution),
