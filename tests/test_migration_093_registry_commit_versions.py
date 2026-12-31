@@ -52,7 +52,12 @@ def test_no_runtime_code_or_migration_forces_immediate_constraints():
     for root in ("src", "agents", "scripts", "db"):
         for path in (ROOT / root).rglob("*"):
             if path.suffix in {".py", ".sql", ".sh"} and path.is_file():
-                if re.search(r"SET\s+CONSTRAINTS", path.read_text(encoding="utf-8", errors="ignore"), re.IGNORECASE):
+                marker = "--" if path.suffix == ".sql" else "#"
+                code = "\n".join(
+                    line.split(marker, 1)[0]
+                    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                )
+                if re.search(r"SET\s+CONSTRAINTS", code, re.IGNORECASE):
                     offenders.append(str(path.relative_to(ROOT)))
     assert not offenders, offenders
 
