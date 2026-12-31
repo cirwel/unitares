@@ -1220,7 +1220,7 @@ class TestCircuitBreakerPersistsRuntimeState:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("replacement", [
         None, "resumed", "still_paused", "failed_read", "raced_read",
-        "released_in_place", "release_during_binding", "stale_paused",
+        "released_in_place", "release_during_binding", "stale_paused", "resumed_no_auto",
     ])
     async def test_existing_durable_pause_generation_is_reused(self, replacement):
         from src import agent_loop_detection as ald
@@ -1264,7 +1264,7 @@ class TestCircuitBreakerPersistsRuntimeState:
                 "current_pause_token": "pause-existing",
             }
 
-        released = replacement in ("resumed", "released_in_place", "stale_paused")
+        released = replacement in ("resumed", "released_in_place", "stale_paused", "resumed_no_auto")
         binding = AsyncMock(return_value={
             "status": "active" if released else "paused",
             "pause_token": None if released else "pause-existing",
@@ -1285,7 +1285,11 @@ class TestCircuitBreakerPersistsRuntimeState:
                 return {"status": "paused", "pause_token": "pause-existing"}
             binding.side_effect = stale_binding
         uncertain = uncertain or released or replacement == "release_during_binding"
+        auto = uncertain and replacement != "resumed_no_auto"
+        trips = []
         with patch.object(p, "agent_metadata", cache), \
+             patch.object(ald, "_governance_pause_timestamps", trips), \
+             patch("src.broadcaster.broadcaster_instance.broadcast_event", new_callable=AsyncMock) as broadcast, \
              patch.object(ald, "_auto_initiate_dialectic_recovery", recovery), \
              patch.object(ald, "agent_metadata", cache), \
              patch.object(ald, "monitors", {AGENT_ID: monitor}), \
@@ -1297,7 +1301,7 @@ class TestCircuitBreakerPersistsRuntimeState:
              patch.object(agent_storage, "read_authoritative_pause_binding", binding), \
              patch.object(ald, "save_monitor_state_async", AsyncMock()):
             with patch.dict("os.environ", {
-                "UNITARES_AUTO_DIALECTIC_RECOVERY": "1" if uncertain else "0",
+                "UNITARES_AUTO_DIALECTIC_RECOVERY": "1" if auto else "0",
                 "UNITARES_POLICY_ACTUATION": "enforce",
             }):
                 result = await ald.process_update_authenticated_async(
@@ -1306,26 +1310,35 @@ class TestCircuitBreakerPersistsRuntimeState:
 
         meta = cache[AGENT_ID]
         binding.assert_awaited_once_with(AGENT_ID)
-        if uncertain:
-            recovery.assert_not_called()
-            assert result["auto_recovery_initiated"] is False
-            assert "confirm" in result["auto_recovery_note"].lower()
-            assert "self_recovery" in result["auto_recovery_note"]
-            from src.mcp_handlers.response_formatter import _compact_enforcement
-            compact = _compact_enforcement(result["enforcement"])
-            assert compact["auto_recovery_initiated"] is False
-            assert compact["auto_recovery_note"] == result["auto_recovery_note"]
+        enforcement = result["enforcement"]
         if uncertain:
             assert (meta.status, meta.paused_at) == ("active", None)
+            assert enforcement["requested"] is True
+            assert enforcement["applied"] is enforcement["durable"] is False
+            assert enforcement["effect"] is enforcement["actuation_id"] is enforcement["applied_at"] is None
+            assert not enforcement.get("reused_pause_generation")
+            assert not result.get("paused") and not result.get("circuit_breaker_triggered")
+            assert not trips
+            broadcast.assert_not_called()
+            recovery.assert_not_called()
+            from src.mcp_handlers.response_formatter import _compact_enforcement
+            compact = _compact_enforcement(enforcement)
+            assert compact["applied"] is False
+            assert compact["failure"] == "pause_generation_unconfirmed"
+            if auto:
+                assert result["auto_recovery_initiated"] is False
+                assert "confirm" in result["auto_recovery_note"].lower()
+                assert "self_recovery" in result["auto_recovery_note"]
+                assert compact["auto_recovery_initiated"] is False
+                assert compact["auto_recovery_note"] == result["auto_recovery_note"]
         else:
             assert meta.status == "paused"
             assert meta.paused_at == "pause-existing"
-        assert result["enforcement"]["durable"] is True
-        assert result["enforcement"]["reused_pause_generation"] is True
-        assert (
-            result["enforcement"]["effect"]
-            == "durable_pause_generation_already_present"
-        )
+            assert enforcement["applied"] is enforcement["durable"] is True
+            assert enforcement["reused_pause_generation"] is True
+            assert enforcement["effect"] == "durable_pause_generation_already_present"
+            assert len(trips) == 1
+            broadcast.assert_called_once()
         if replacement in ("released_in_place", "release_during_binding"):
             meta.add_lifecycle_event.assert_called_once()
             assert meta.add_lifecycle_event.call_args.args[0] == "resumed"

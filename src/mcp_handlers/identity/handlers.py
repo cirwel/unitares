@@ -3080,13 +3080,15 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                         observed = cached_lifecycle(get_mcp_server().agent_metadata.get(agent_uuid))
                         if not await db.reactivate_archived_agent(agent_uuid):
                             raise RuntimeError("Could not reactivate the archived agent")
+                        failed_entry = None
                         try:
                             published = await publish_reactivation(agent_uuid, observed)
                         except Exception as exc:
                             logger.warning("[ONBOARD] Reactivation cache sync failed: %s", type(exc).__name__)
+                            failed_entry = get_mcp_server().agent_metadata.get(agent_uuid)
                             _cache_sync_warning = (
-                                "Reactivation committed. The local cache could not be synchronized "
-                                "and may still show the previous status."
+                                "Reactivation committed. Local cache sync failed. "
+                                "The next check-in will reload the identity."
                             )
                         else:
                             if not published:
@@ -3098,6 +3100,12 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                                 await asyncio.wait_for(get_metadata_cache().invalidate(agent_uuid), timeout=1.0)
                             except Exception:
                                 pass
+                        # Invalidate Redis first so a concurrent query cannot
+                        # refill the vacant slot with the old archive.
+                        if failed_entry is not None:
+                            cache = get_mcp_server().agent_metadata
+                            if cache.get(agent_uuid) is failed_entry:
+                                cache.pop(agent_uuid, None)
                         # The mirror also reaches in-flight reads. Load only
                         # on cold start instead of forcing a full registry read.
                         try:

@@ -721,7 +721,6 @@ async def execute_admitted_update_async(
                         # process already committed the pause. Reuse that
                         # generation; publishing ``now`` would invent an
                         # uncommitted token and make recovery fail closed.
-                        durable_pause_applied = True
                         reused_pause_generation = True
                         cache_pause_token = existing_token
                         pause_persistence_error = None
@@ -753,13 +752,14 @@ async def execute_admitted_update_async(
                 current = agent_metadata.get(agent_id, current)
             meta = current
             publish = publish and meta.status in ("active", "waiting_input", "paused")
-            if durable_pause_applied and not reused_pause_generation:
+            if durable_pause_applied:
                 accepted = accept_committed_pause(agent_id, meta, pause_event, observed_token=observed_token)
                 publish = publish and accepted
             else:
+                publish = publish and meta.paused_at in (None, cache_pause_token)
                 if reused_pause_generation:
                     mark_registry_change(agent_id)
-                publish = publish and meta.paused_at in (None, cache_pause_token)
+                    durable_pause_applied = publish
             if publish:
                 meta_state = getattr(meta, "__dict__", {})
                 ttl_refusal = meta_state.get("_pause_ttl_recovery_refusal")
@@ -770,64 +770,71 @@ async def execute_admitted_update_async(
                     meta_state.pop("_pause_ttl_recovery_refusal", None)
                 meta.status = "paused"
                 meta.paused_at = cache_pause_token
-            actuation_id = mark_circuit_breaker_enforcement_applied(
-                result,
-                actor="agent_loop_detection",
-                effect=(
-                    CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
-                    if reused_pause_generation
-                    else CIRCUIT_BREAKER_DURABLE_EFFECT
-                    if durable_pause_applied
-                    else CIRCUIT_BREAKER_IN_MEMORY_EFFECT
-                ),
-                actuation_id=actuation_id,
-                applied_at=now,
-            )
-            result["enforcement"]["durable"] = durable_pause_applied
-            if reused_pause_generation:
-                result["enforcement"]["reused_pause_generation"] = True
-            if pause_persistence_error:
-                result["enforcement"]["persistence_error"] = (
-                    pause_persistence_error
-                )
-            if publish and not reused_pause_generation:
-                meta.add_lifecycle_event(
-                    "paused",
-                    decision_reason,
+            # A newly committed pause is an actuation even if a refresh
+            # already saw it. Reuse and local fallback require publication.
+            if durable_pause_applied or publish:
+                actuation_id = mark_circuit_breaker_enforcement_applied(
+                    result,
+                    actor="agent_loop_detection",
+                    effect=(
+                        CIRCUIT_BREAKER_REUSED_DURABLE_EFFECT
+                        if reused_pause_generation
+                        else CIRCUIT_BREAKER_DURABLE_EFFECT
+                        if durable_pause_applied
+                        else CIRCUIT_BREAKER_IN_MEMORY_EFFECT
+                    ),
                     actuation_id=actuation_id,
-                    timestamp=pause_event["timestamp"],
+                    applied_at=now,
                 )
-            logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
+                if reused_pause_generation:
+                    result["enforcement"]["reused_pause_generation"] = True
+                if publish and not reused_pause_generation:
+                    meta.add_lifecycle_event(
+                        "paused",
+                        decision_reason,
+                        actuation_id=actuation_id,
+                        timestamp=pause_event["timestamp"],
+                    )
+                logger.warning(f"⚠️  Circuit breaker triggered for agent '{agent_id}': {decision_reason}")
 
-            # Telemetry: record governance pause timestamp
-            _governance_pause_timestamps.append(datetime.now(timezone.utc))
+                # Telemetry: record governance pause timestamp
+                _governance_pause_timestamps.append(datetime.now(timezone.utc))
 
-            # Broadcast circuit_breaker_trip event
-            try:
-                from src.broadcaster import broadcaster_instance
-                task = loop.create_task(broadcaster_instance.broadcast_event(
-                    "circuit_breaker_trip",
-                    agent_id=agent_id,
-                    payload={
-                        "reason": decision_reason,
-                        "actuation_id": actuation_id,
-                    },
-                ))
-                _background_tasks.add(task)
-                task.add_done_callback(_background_tasks.discard)
-            except Exception as e:
-                logger.debug(f"Could not broadcast circuit_breaker_trip: {e}")
+                # Broadcast circuit_breaker_trip event
+                try:
+                    from src.broadcaster import broadcaster_instance
+                    task = loop.create_task(broadcaster_instance.broadcast_event(
+                        "circuit_breaker_trip",
+                        agent_id=agent_id,
+                        payload={
+                            "reason": decision_reason,
+                            "actuation_id": actuation_id,
+                        },
+                    ))
+                    _background_tasks.add(task)
+                    task.add_done_callback(_background_tasks.discard)
+                except Exception as e:
+                    logger.debug(f"Could not broadcast circuit_breaker_trip: {e}")
+            else:
+                result["enforcement"].update(
+                    applied=False, effect=None, actor=None, actuation_id=None, applied_at=None,
+                    failure="pause_generation_unconfirmed",
+                    note="Could not confirm the current pause generation. No pause was applied.",
+                )
+            result["enforcement"]["durable"] = durable_pause_applied
+            if pause_persistence_error:
+                result["enforcement"]["persistence_error"] = pause_persistence_error
 
             try:
                 auto_recovery = os.getenv("UNITARES_AUTO_DIALECTIC_RECOVERY", "1").strip().lower() not in ("0", "false", "no")
-                if (auto_recovery and durable_pause_applied and (not reused_pause_generation or publish)
+                if (auto_recovery and durable_pause_applied
                         and meta.status == "paused" and meta.paused_at == cache_pause_token):
                     task = loop.create_task(_auto_initiate_dialectic_recovery(agent_id, decision_reason))
                     _background_tasks.add(task)
                     task.add_done_callback(_background_tasks.discard)
                     result["auto_recovery_initiated"] = True
                     result["auto_recovery_note"] = "Dialectic recovery auto-initiated (self-governance mode)"
-                elif auto_recovery and durable_pause_applied:
+                elif auto_recovery and (durable_pause_applied or reused_pause_generation):
                     result["auto_recovery_initiated"] = False
                     result["auto_recovery_note"] = (
                         "Could not confirm the current pause generation. "

@@ -4068,6 +4068,15 @@ class TestHandleOnboardV2:
             lookup = AsyncMock(return_value=row)
             if reactivated == "cache_failure":
                 lookup.side_effect = RuntimeError("private database failure")
+                redis_cache = AsyncMock()
+
+                async def invalidate(key):
+                    # A concurrent metadata query can fill a vacant slot from
+                    # the stale Redis entry until invalidation completes.
+                    patch_onboard_deps.agent_metadata.setdefault(key, archived)
+
+                redis_cache.invalidate.side_effect = invalidate
+                monkeypatch.setattr("src.cache.get_metadata_cache", lambda: redis_cache)
             monkeypatch.setattr(persistence, "_read_agent_metadata", lookup)
             mock_db.reactivate_archived_agent = AsyncMock(side_effect=commit)
         else:
@@ -4087,13 +4096,21 @@ class TestHandleOnboardV2:
 
         mock_db.reactivate_archived_agent.assert_awaited_once_with(test_uuid)
         if raced:
-            archived = patch_onboard_deps.agent_metadata[test_uuid]
             if reactivated == "cache_failure":
                 assert data["success"] and data["auto_resumed"]
                 assert data["previous_status"] == "archived"
                 assert "cache" in data["cache_sync_warning"].lower()
                 assert "private database failure" not in str(data)
+                redis_cache.invalidate.assert_awaited_once_with(test_uuid)
+                assert test_uuid not in patch_onboard_deps.agent_metadata
+                # The next check-in can now fetch the committed active row.
+                from src.mcp_handlers.updates.phases import _hydrate_registered_agent
+                lookup.side_effect = None
+                ctx = SimpleNamespace(agent_uuid=test_uuid, mcp_server=patch_onboard_deps)
+                assert await _hydrate_registered_agent(ctx) is None
+                assert patch_onboard_deps.agent_metadata[test_uuid].status == "active"
                 return
+            archived = patch_onboard_deps.agent_metadata[test_uuid]
             if reactivated == "rearchived":
                 assert data["success"] is False
                 assert (archived.status, archived.archived_at) == ("archived", "later")
