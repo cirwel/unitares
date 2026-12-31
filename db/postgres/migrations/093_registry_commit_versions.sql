@@ -21,33 +21,26 @@
 -- order, so they form no cycle with each other or with the agents and
 -- identities row locks writers already hold. A reader joins the row in the
 -- same statement, so the version it sees is the version of the row state it
--- sees. A missing row reads as 0. A version row is deleted with its agent
--- (agent ids are UUIDs and are not reused); the bump skips an agent the same
--- transaction deleted before commit, and deleting only an identity row bumps
--- its agent's version.
+-- sees. A missing row reads as 0. Deleting only an identity row bumps its
+-- agent's version. Deleting an agent removes its version row in the same
+-- sorted commit-time pass; there is deliberately no foreign key, because an
+-- ON DELETE CASCADE would lock the version row during the DELETE statement,
+-- outside agent_id order, and could deadlock with a concurrent identity
+-- writer waiting at commit. Agent ids are UUIDs and are not reused.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
 CREATE TABLE IF NOT EXISTS core.registry_versions (
-    agent_id   TEXT PRIMARY KEY REFERENCES core.agents(id) ON DELETE CASCADE,
+    agent_id   TEXT PRIMARY KEY,
     version    BIGINT NOT NULL DEFAULT 0 CHECK (version >= 0),
     last_xact  xid8
 );
 
--- Re-runnable: a table created without the foreign key gains it here.
+-- Re-runnable: drop the cascading foreign key an earlier draft added.
+ALTER TABLE core.registry_versions
+    DROP CONSTRAINT IF EXISTS registry_versions_agent_id_fkey;
 DELETE FROM core.registry_versions rv
  WHERE NOT EXISTS (SELECT 1 FROM core.agents a WHERE a.id = rv.agent_id);
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint
-         WHERE conrelid = 'core.registry_versions'::regclass AND contype = 'f'
-    ) THEN
-        ALTER TABLE core.registry_versions
-            ADD CONSTRAINT registry_versions_agent_id_fkey
-            FOREIGN KEY (agent_id) REFERENCES core.agents(id) ON DELETE CASCADE;
-    END IF;
-END $$;
 
 COMMENT ON TABLE core.registry_versions IS
     'Commit-ordered per-agent version of core.agents + core.identities, bumped once per writing transaction at commit (migration 093).';
@@ -57,7 +50,9 @@ RETURNS TRIGGER AS $$
 DECLARE
     v_ids TEXT[];
 BEGIN
-    IF TG_TABLE_NAME = 'agents' THEN
+    IF TG_TABLE_NAME = 'agents' AND TG_OP = 'DELETE' THEN
+        v_ids := ARRAY[OLD.id];
+    ELSIF TG_TABLE_NAME = 'agents' THEN
         v_ids := ARRAY[NEW.id];
     ELSIF TG_OP = 'DELETE' THEN
         v_ids := ARRAY[OLD.agent_id];
@@ -79,30 +74,37 @@ CREATE OR REPLACE FUNCTION core.bump_registry_version()
 RETURNS TRIGGER AS $$
 DECLARE
     v_touched TEXT := current_setting('unitares.registry_touched', true);
+    v_id TEXT;
 BEGIN
     IF v_touched IS NULL OR v_touched = '' THEN
         RETURN NULL;
     END IF;
     PERFORM set_config('unitares.registry_touched', '', true);
 
-    -- Sorted, so concurrent multi-agent commits lock version rows in one
-    -- global order.
-    INSERT INTO core.registry_versions AS rv (agent_id, version, last_xact)
-    SELECT t.id, 1, pg_current_xact_id()
-      FROM (SELECT DISTINCT unnest(string_to_array(rtrim(v_touched, E'\n'), E'\n')) AS id) t
-     WHERE EXISTS (SELECT 1 FROM core.agents a WHERE a.id = t.id)
-     ORDER BY t.id
-    ON CONFLICT (agent_id) DO UPDATE
-        SET version = rv.version + 1,
-            last_xact = EXCLUDED.last_xact
-        WHERE rv.last_xact IS DISTINCT FROM EXCLUDED.last_xact;
+    -- One pass in agent_id order, so every version-row lock a transaction
+    -- takes, whether bump or delete, follows one global order.
+    FOR v_id IN
+        SELECT DISTINCT unnest(string_to_array(rtrim(v_touched, E'\n'), E'\n')) AS id
+         ORDER BY id
+    LOOP
+        IF EXISTS (SELECT 1 FROM core.agents WHERE id = v_id) THEN
+            INSERT INTO core.registry_versions AS rv (agent_id, version, last_xact)
+            VALUES (v_id, 1, pg_current_xact_id())
+            ON CONFLICT (agent_id) DO UPDATE
+                SET version = rv.version + 1,
+                    last_xact = EXCLUDED.last_xact
+                WHERE rv.last_xact IS DISTINCT FROM EXCLUDED.last_xact;
+        ELSE
+            DELETE FROM core.registry_versions WHERE agent_id = v_id;
+        END IF;
+    END LOOP;
     RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_agents_registry_noted ON core.agents;
 CREATE TRIGGER trg_agents_registry_noted
-    AFTER INSERT OR UPDATE ON core.agents
+    AFTER INSERT OR UPDATE OR DELETE ON core.agents
     FOR EACH ROW EXECUTE FUNCTION core.note_registry_write();
 
 DROP TRIGGER IF EXISTS trg_identities_registry_noted ON core.identities;
@@ -112,7 +114,7 @@ CREATE TRIGGER trg_identities_registry_noted
 
 DROP TRIGGER IF EXISTS trg_agents_registry_version ON core.agents;
 CREATE CONSTRAINT TRIGGER trg_agents_registry_version
-    AFTER INSERT OR UPDATE ON core.agents
+    AFTER INSERT OR UPDATE OR DELETE ON core.agents
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION core.bump_registry_version();
 

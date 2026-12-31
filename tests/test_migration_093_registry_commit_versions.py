@@ -26,7 +26,8 @@ def test_migration_093_is_transactional_and_registered():
 
 def test_migration_093_triggers_are_deferred_and_rerunnable():
     sql = MIGRATION.read_text(encoding="utf-8")
-    for table, events in (("agents", "INSERT OR UPDATE"), ("identities", "INSERT OR UPDATE OR DELETE")):
+    for table in ("agents", "identities"):
+        events = "INSERT OR UPDATE OR DELETE"
         noted = f"trg_{table}_registry_noted"
         assert f"DROP TRIGGER IF EXISTS {noted} ON core.{table};" in sql
         assert f"CREATE TRIGGER {noted}\n    AFTER {events} ON core.{table}" in sql
@@ -36,7 +37,8 @@ def test_migration_093_triggers_are_deferred_and_rerunnable():
         block = block[: block.index(";")]
         assert f"AFTER {events} ON core.{table}" in block
         assert "DEFERRABLE INITIALLY DEFERRED" in block
-    assert "ORDER BY t.id" in sql
+    assert "ORDER BY id\n    LOOP" in sql
+    assert "REFERENCES core.agents" not in sql  # no cascade lock outside agent_id order
 
 
 def test_migration_093_uses_zero_postgres_extensions():
@@ -264,6 +266,8 @@ async def test_commit_locks_version_rows_in_agent_id_order():
             # cannot leave cleanup waiting on a lock held by another connection.
             if commit is not None and not commit.done():
                 commit.cancel()
+                # Let the cancellation finish before reusing the connection.
+                await asyncio.gather(commit, return_exceptions=True)
             for conn, tx in ((probe, tp), (holder, th), (writer, tw)):
                 if conn.is_in_transaction():
                     try:
@@ -272,6 +276,49 @@ async def test_commit_locks_version_rows_in_agent_id_order():
                         await conn.execute("ROLLBACK")
             await _cleanup(writer, small)
             await _cleanup(writer, large)
+
+
+@pytest.mark.asyncio
+async def test_agent_delete_does_not_deadlock_with_an_identity_writer():
+    """An agent DELETE must not lock the version row before commit.
+
+    T1 holds the identity row and will lock the version row at commit; T2
+    deletes the agent, which waits for T1's identity row. A cascading foreign
+    key would have T2 take the version row first and deadlock with T1.
+    """
+    async with _live_db() as connect:
+        t1c, t2c = await connect(), await connect()
+        agent_id = await _new_agent(t1c)
+        t1, t2 = t1c.transaction(), t2c.transaction()
+        deleter = None
+        try:
+            await t1.start()
+            await t1c.execute(
+                "UPDATE core.identities SET status = 'paused' WHERE agent_id = $1", agent_id
+            )
+
+            async def delete_agent():
+                await t2.start()
+                await t2c.execute("DELETE FROM core.identities WHERE agent_id = $1", agent_id)
+                await t2c.execute("DELETE FROM core.agents WHERE id = $1", agent_id)
+                await t2.commit()
+
+            deleter = asyncio.create_task(delete_agent())
+            await asyncio.sleep(0.3)
+            await asyncio.wait_for(t1.commit(), timeout=10)
+            await asyncio.wait_for(deleter, timeout=10)
+            assert await t1c.fetchval(_VERSION_ROW, agent_id) == 0
+        finally:
+            if deleter is not None and not deleter.done():
+                deleter.cancel()
+                await asyncio.gather(deleter, return_exceptions=True)
+            for conn, tx in ((t1c, t1), (t2c, t2)):
+                if conn.is_in_transaction():
+                    try:
+                        await tx.rollback()
+                    except Exception:  # noqa: BLE001
+                        await conn.execute("ROLLBACK")
+            await _cleanup(t1c, agent_id)
 
 
 @pytest.mark.asyncio
