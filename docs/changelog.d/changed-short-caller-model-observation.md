@@ -1,1 +1,0 @@
-- Interface contract 3.4.0: Routine tool replies carry a short caller_model_observation (caller UUID, model identifier, exactness, verification, observed_at and scope); identity and check_working_state still return the whole block.

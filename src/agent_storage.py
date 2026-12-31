@@ -310,6 +310,18 @@ async def update_agent(
     return True
 
 
+async def transition_response_state(
+    agent_id: str, *, transition: str, lifecycle_event: dict[str, Any],
+    expected_pause_token: str | None = None,
+) -> str | None:
+    """Persist one guarded transition and return its previous status, or None if refused."""
+    await _ensure_db_ready()
+    return await get_db().transition_response_state(
+        agent_id, transition=transition, lifecycle_event=lifecycle_event,
+        expected_pause_token=expected_pause_token,
+    )
+
+
 _RUNTIME_STATE_UNSET = object()
 
 

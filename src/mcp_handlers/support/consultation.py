@@ -528,6 +528,19 @@ def _find_next_peer(
     return None, []
 
 
+#: Antigravity serves models from several labs but reports none; a run is
+#: credited to the pin it accepted, so the host's declared family (google)
+#: holds only for a Google pin. Anything else gets no family here.
+_GOOGLE_MODEL_PREFIXES = ("gemini", "gemma")
+
+
+def _pin_outside_google(safe: Dict[str, Any]) -> bool:
+    if safe.get("model_reporting_status") != "pinned_model_accepted":
+        return False
+    pin = safe.get("model_requested")
+    return not (isinstance(pin, str) and pin.lower().startswith(_GOOGLE_MODEL_PREFIXES))
+
+
 def _safe_provenance(
     outcome: InferenceOutcome,
     *,
@@ -573,7 +586,7 @@ def _safe_provenance(
     # file may set it); declared, not inferred from what the backend says.
     if isinstance(safe.get("host_id"), str):
         family = inference_config.host_family(safe["host_id"])
-        if family is not None:
+        if family is not None and not _pin_outside_google(safe):
             safe["family"] = family
     # Attribution is the dispatch-resolved caller, never a backend assertion.
     safe["requester_uuid"] = requester_uuid

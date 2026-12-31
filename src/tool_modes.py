@@ -162,15 +162,22 @@ def _actuation_posture_note() -> str:
     return _ACTUATION_POSTURE_NOTES.get(posture, "")
 
 
+# Names when to check in. Without it, agents reading only these instructions
+# closed a handed-off edit with record_result or a note and no check-in
+# (MCP-only lifecycle runs, 2026-12-30). The examples come from the check-in
+# guidance agents already get: a handoff or a revised belief, not a step
+# merely completing.
 _CHECKIN_SENTENCE = (
-    "sync_state records a check-in, raw recommendation, and effective action; "
-    "a bounded excerpt of its report text is kept."
+    "Call sync_state at milestones (a handoff, a revised belief): it records a "
+    "check-in, raw recommendation, and effective action, and keeps a "
+    "bounded excerpt of its report text."
 )
-# No longer than the default sentence: the default string sits 3 bytes under
+# No longer than the default sentence: the default string sits 6 bytes under
 # the 1,400-byte budget (tests/test_tool_modes.py).
 _CHECKIN_SENTENCE_NO_ASSESSOR = (
-    "sync_state records a check-in and a bounded report excerpt; no assessor "
-    "runs here, so it returns no verdict or risk."
+    "Call sync_state at milestones (a handoff, a revised belief): it records a "
+    "check-in and a bounded report excerpt; no assessor runs here, so no "
+    "verdict or risk."
 )
 
 

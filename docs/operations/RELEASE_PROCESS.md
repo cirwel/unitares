@@ -6,8 +6,10 @@ package reached a registry. `VERSION` identifies the source tree;
 `PUBLISHED_VERSION` identifies the most recent server release whose tag,
 release page, and container were verified. Public install pins follow
 `PUBLISHED_VERSION`, so a source-version bump cannot advertise missing artifacts.
-The root README carries no pin: its install command reads `PUBLISHED_VERSION`
-from master at install time, so merging the publication PR updates it.
+The README's `uvx unitares` resolves the package from PyPI. Its description
+comes from `unitares/README.md` at the release tag. A merged README edit
+reaches PyPI with the next publication. Check the installed version if the
+registry or a local cache still serves the previous release.
 Merging a change under `docs/public-site/` does deploy GitHub Pages; it does
 not publish a server tag or container.
 
@@ -27,11 +29,12 @@ citation triage and skill-attestation pruning into a multi-hour audit.
 The releasing agent performs every step in this section and in *SDK release*:
 the version choice, changelog, review, merge, tag, release page, Promote
 Release dispatch, the pin pull request and the `sdk-v*` tag (operator decision,
-2026-10-17, KG `2026-10-18T05:54:48.538440+00:00`). The operator's one act per
-release is approving the `release-promotion` environment, which GitHub enforces
-with a required reviewer who must be a user or team (temporarily removed on
-2026-12-22 in #3600 per `agent-advisory` KG `2026-12-22T08:41:36.525445+00:00`
-and restored on 2026-12-28 per KG `2026-12-28T08:23:19.297726+00:00`). The agents' GitHub App
+2026-10-17, KG `2026-10-18T05:54:48.538440+00:00`). The operator has no act per
+release: Promote Release moves `latest` once its own checks pass. The
+operator once approved a `release-promotion` environment at that point, after
+the same checks had passed; it was removed on 2026-12-22, restored on
+2026-12-28, and dropped for good by operator decision on 2026-12-31 (KG
+`2026-12-31T10:53:42.807027+00:00`). Do not reinstate it without the operator. The agents' GitHub App
 holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
 `2026-10-18T10:37:46.085398+00:00`).
 
@@ -128,14 +131,18 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
    ```bash
    unitares-github -- gh workflow run promote-release.yml -f tag=vX.Y.Z
    ```
-8. **[Operator] Approve the `release-promotion` environment.**
-   In the GitHub Actions run for `Promote Release`, after `verify` and
-   `native-bootstrap` pass, approve the `release-promotion` environment. The
-   `promote` job re-verifies freshness and points `ghcr.io/cirwel/unitares:latest`
+8. **[Releasing agent] Let `Promote Release` finish.**
+   Once `verify` and `native-bootstrap` pass, the `promote` job re-verifies
+   freshness and points `ghcr.io/cirwel/unitares:latest`
    at the verified multi-arch index digest without rebuilding, and the `pin` job
    pushes branch `publish/vX.Y.Z` updating `PUBLISHED_VERSION`, install pins, and
    `docs/COMPATIBILITY.md` rows (`compat_published_row.py` and
-   `compat_component_rows.py`).
+   `compat_component_rows.py`). The latter also regenerates the
+   [install table](../manual/02-install.md#what-your-version-supports) from
+   the promoted tag and current checkout. With tags available, run
+   `python3 scripts/ci/install_docs.py --write` after changing a default.
+   `python3 scripts/ci/published_claims.py` checks the table and copyable
+   commands and settings offline in Release Seams.
 9. **[Releasing agent] Open and merge the `publish/vX.Y.Z` pin PR.**
    Open the PR from `publish/vX.Y.Z` (using the command in the `Promote Release`
    run summary or `--after-merge` output), run independent review, and merge it
@@ -198,13 +205,12 @@ holds `actions: write` for the dispatch (operator decision, 2026-10-18, KG
 
 Publication creates the versioned artifact. Promotion moves `latest` to an
 already verified artifact without rebuilding it. The Promote Release workflow
-performs the steps below behind the `release-promotion` environment; they are
+performs the steps below once its checks pass; they are
 written out so the operation can be audited, or run by hand if the workflow is
 unavailable (for example, on a repository's very first release before `latest`
 exists).
 
-One-time setup: create the `release-promotion` environment with at least one
-required reviewer (user or team). Docker documents this single-index operation
+Docker documents this single-index operation
 as a [carbon copy](https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/).
 
 Record the release tag, source commit, multi-architecture **index digest**, both

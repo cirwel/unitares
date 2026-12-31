@@ -4,46 +4,47 @@ One shared record for the AI coding agents on your machine: what each one found,
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first (macOS, Linux, or Windows inside WSL) — no Python setup needed.
 
-Run `uvx unitares` in a terminal to start the server, print the dashboard address, and (on first run; later via `uvx unitares connect`) offer to connect Claude Code, Codex, Antigravity, or OpenCode. Planning to use the [governance plugin](https://github.com/cirwel/unitares-governance-plugin) for Claude Code or Codex? Decline that prompt (or remove an existing entry with `claude mcp remove unitares -s user` / `codex mcp remove unitares`) and skip `claude mcp add` / `codex mcp add` below, since the plugin connects them itself. (In any local stdio MCP client, `uvx unitares` also works as the server command, where the first agent starts the server and later ones share it.)
+**Connect once per client.** UNITARES works without hooks in every client. For local MCP, use command `uvx` with the single argument `unitares`. The first client starts the server on demand. Later clients share it. For a running local server, you can instead enter `http://localhost:8767/mcp/`.
+
+Run the command below to start the server and see the dashboard address. If setup lists several clients by number, enter the numbers you want (for example, `1,3`), type `all`, or press Enter to skip. At a yes/no prompt, Enter accepts every client named. Answer `n` to skip. If your version has no prompt, use the manual commands below.
+
+**Already using the governance plugin in Claude Code or Codex?** Leave that client unselected. Skip `claude mcp add` or `codex mcp add` for that client. The plugin supplies its own connection. Adding both can list every tool twice.
 
 ```bash
 uvx unitares
 ```
 
-Or connect one CLI by hand:
-
-Antigravity CLI (also kept alongside the plugin's hook installer):
+<details><summary>Manual setup — run only the command for your client</summary>
 
 ```bash
-agy mcp add unitares -- uvx unitares
+agy mcp add unitares uvx unitares
 ```
-
-Claude Code (MCP only, without the plugin):
 
 ```bash
-claude mcp add --scope user unitares -- uvx unitares
+claude mcp add unitares --scope user -- uvx unitares
 ```
-
-Codex (MCP only, without the plugin):
 
 ```bash
 codex mcp add unitares -- uvx unitares
 ```
 
-Hermes Agent (hooks plugin via [`unitares-host-adapter`](https://github.com/cirwel/unitares-host-adapter) — start `uvx unitares` first, set `UNITARES_MCP_URL=http://localhost:8767/mcp/` when prompted, and add UNITARES as a Hermes MCP server for direct tool calls):
-
 ```bash
-hermes plugins install unitares
+hermes mcp add unitares --command uvx --args unitares
 ```
 
-The first start downloads about 100 MB and creates the database, so run `uvx unitares` in a terminal before connecting an agent.
+```bash
+opencode mcp add --global unitares -- uvx unitares
+```
+
+</details>
 
 Try it: with MCP connected, ask one new agent session *"Save a note in UNITARES: hello from session one."* In another session, ask *"What notes are in UNITARES?"* `uvx unitares status` shows your data and settings paths while the server runs, and `uvx unitares stop` stops it and keeps your data.
 
 **Try two agents.** On a server that lists `file_claim`, ask one to use `file_claim` to announce a planned edit and give its reason. Ask the other to list active claims across checkouts before editing. Release the claim when done. The dashboard shows counts under Activity by default. Operators can see paths, holders and reasons.
 
-Any connected MCP client can do this without a plugin. File claims are advisory. The optional plugin adds short edit leases that can block simultaneous writes in supported tools.
+File claims are advisory. The server offers edit leases by default, even on versions without `file_claim`. Automatic checks before edits require [optional client hooks](https://github.com/cirwel/unitares#connect-your-agent). The Claude Code and Codex plugins connect to an existing server, so start `uvx unitares` again after a reboot if you use their bundled connection.
 
+- [Check what your version supports](https://github.com/cirwel/unitares/blob/master/docs/manual/02-install.md#what-your-version-supports)
 - [Two-session example](https://github.com/cirwel/unitares/blob/master/docs/guides/AGENT_SESSION_WALKTHROUGH.md#check-for-concurrent-work)
 - [Documentation and source](https://github.com/cirwel/unitares)
 - [Plugin for supported coding hosts](https://github.com/cirwel/unitares-governance-plugin)

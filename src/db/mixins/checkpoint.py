@@ -23,6 +23,8 @@ from src.checkpoints import (
 from src.logging_utils import get_logger
 from src.report_excerpt import make_report_excerpt
 
+from .identity import CheckpointIdentityRefused
+
 logger = get_logger(__name__)
 
 
@@ -50,6 +52,28 @@ def checked_assessor(assessor: str) -> str:
     return assessor
 
 
+async def _existing_receipt(
+    conn, identity_id: int, key: str, payload: bytes, *, retry_safe: bool,
+) -> CheckpointReceipt | None:
+    """Read an immutable receipt after the caller has checked identity scope."""
+    stream = await conn.fetchrow(
+        "SELECT digest_salt FROM core.checkpoint_streams WHERE identity_id = $1",
+        identity_id,
+    )
+    if stream is None:
+        return None
+    key_digest, request_digest = checkpoint_digests(stream["digest_salt"], key, payload)
+    row = await conn.fetchrow(
+        "SELECT * FROM core.checkpoints WHERE identity_id = $1 AND idempotency_key_digest = $2",
+        identity_id, key_digest,
+    )
+    if row is None:
+        return None
+    if not hmac.compare_digest(row["request_digest"], request_digest):
+        raise CheckpointConflict(str(row["checkpoint_id"]))
+    return checkpoint_receipt(row, replayed=True, retry_safe=retry_safe)
+
+
 class CheckpointMixin:
     async def lookup_checkpoint(
         self, *, agent_id: str, identity_id: int, idempotency_key: str, request_payload: bytes | str,
@@ -61,22 +85,7 @@ class CheckpointMixin:
         payload = checkpoint_request_bytes(request_payload)
         async with self.acquire() as conn:
             await self.verify_checkpoint_identity_scope(conn, agent_id, identity_id)
-            stream = await conn.fetchrow(
-                "SELECT digest_salt FROM core.checkpoint_streams WHERE identity_id = $1",
-                identity_id,
-            )
-            if stream is None:
-                return None
-            key_digest, request_digest = checkpoint_digests(stream["digest_salt"], key, payload)
-            row = await conn.fetchrow(
-                "SELECT * FROM core.checkpoints WHERE identity_id = $1 AND idempotency_key_digest = $2",
-                identity_id, key_digest,
-            )
-            if row is None:
-                return None
-            if not hmac.compare_digest(row["request_digest"], request_digest):
-                raise CheckpointConflict(str(row["checkpoint_id"]))
-            return checkpoint_receipt(row, replayed=True, retry_safe=True)
+            return await _existing_receipt(conn, identity_id, key, payload, retry_safe=True)
 
     async def accept_checkpoint(
         self, *, agent_id: str, identity_id: int, idempotency_key: str | None,
@@ -105,21 +114,21 @@ class CheckpointMixin:
                 # For a new append acquire the lifecycle locks BEFORE any FK
                 # INSERT takes a key-share lock on identities. Reversing these
                 # locks can deadlock against pause's agents -> identities order.
-                prior_stream = await conn.fetchrow(
-                    "SELECT digest_salt FROM core.checkpoint_streams WHERE identity_id = $1",
-                    identity_id,
-                )
-                if prior_stream is not None:
-                    prior_key, prior_digest = checkpoint_digests(prior_stream["digest_salt"], key, payload)
-                    prior = await conn.fetchrow(
-                        "SELECT * FROM core.checkpoints WHERE identity_id = $1 AND idempotency_key_digest = $2",
-                        identity_id, prior_key,
-                    )
-                    if prior is not None:
-                        if not hmac.compare_digest(prior["request_digest"], prior_digest):
-                            raise CheckpointConflict(str(prior["checkpoint_id"]))
-                        return checkpoint_receipt(prior, replayed=True, retry_safe=retry_safe)
-                locked_identity = await self.lock_active_checkpoint_identity(conn, agent_id)
+                prior = await _existing_receipt(conn, identity_id, key, payload, retry_safe=retry_safe)
+                if prior is not None:
+                    return prior
+                try:
+                    locked_identity = await self.lock_active_checkpoint_identity(conn, agent_id)
+                except CheckpointIdentityRefused as exc:
+                    # A concurrent append and lifecycle change may both have
+                    # committed since our first read. Only recover a receipt
+                    # for the same identity under the locks, never append here.
+                    if retry_safe and exc.reason == "identity_not_active":
+                        await self.verify_checkpoint_identity_scope(conn, agent_id, identity_id)
+                        prior = await _existing_receipt(conn, identity_id, key, payload, retry_safe=True)
+                        if prior is not None:
+                            return prior
+                    raise
                 if locked_identity != identity_id:
                     raise ValueError("checkpoint identity scope does not match authenticated agent")
                 await conn.execute(

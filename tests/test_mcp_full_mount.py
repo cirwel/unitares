@@ -247,6 +247,37 @@ async def test_mcp_progressive_override_narrows_when_process_default_is_full(
     assert lite_payload["advertisement"]["direct_count"] == 14
 
 
+@pytest.mark.asyncio
+async def test_progressive_client_can_discover_and_call_an_omitted_tool(monkeypatch):
+    # Supply the background probe's snapshot. Exercise both real handlers and
+    # the mounted transport without depending on live infrastructure.
+    monkeypatch.delenv("WAVE_3A_HEALTH_CHECK_ON_BEAM", raising=False)
+    monkeypatch.delenv("WAVE_3A_DESCRIBE_TOOL_ON_BEAM", raising=False)
+    monkeypatch.setattr(
+        "src.services.health_snapshot.get_snapshot",
+        lambda: ({"status": "healthy"}, 1.0, 123.0),
+    )
+    async with _mounted_mcp_app() as app:
+        async with _open_mcp_session(app, "/mcp/") as session:
+            await session.initialize()
+            listing = await session.list_tools()
+            direct = {t.name for t in listing.tools}
+            assert "health_check" not in direct
+            assert {"list_tools", "describe_tool", "use_tool"} <= direct
+            index = await session.call_tool("list_tools", {"lite": True})
+            assert "health_check" in {t["name"] for t in json.loads(index.content[0].text)["tools"]}
+            description = await session.call_tool(
+                "describe_tool", {"tool_name": "health_check", "lite": True}
+            )
+            detail = json.loads(description.content[0].text)
+            assert detail["tool"] == "health_check"
+            assert detail["parameters"]
+            result = await session.call_tool(
+                "use_tool", {"tool_name": "health_check", "arguments": {"lite": True}}
+            )
+            assert json.loads(result.content[0].text)["status"] == "healthy"
+
+
 def test_identity_tool_mode_info_reflects_request_advertisement_mode():
     assert _build_tool_mode_info(verbose=True)["current_mode"] == "progressive"
     assert _build_tool_mode_info(verbose=True)["visible_tools"] == 14

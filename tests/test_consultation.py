@@ -2564,6 +2564,24 @@ async def test_family_reaches_the_compact_result(monkeypatch):
     assert parsed["family"] == "anthropic"
 
 
+@pytest.mark.parametrize("pin, family", [
+    ("gemini-4-neon-high", "google"),
+    # agy also serves other labs' models; the host's family is not theirs.
+    ("claude-opus-5-5-high", None),
+])
+@pytest.mark.asyncio
+async def test_an_antigravity_run_takes_google_only_for_a_google_pin(monkeypatch, pin, family):
+    served = _served_by("antigravity:host-adapter")
+    served.inference.update(model_used=None, model_requested=pin,
+                            model_reporting_status="pinned_model_accepted")
+    _thorough_as(monkeypatch, caller=SessionSignals(), available={"antigravity:host-adapter"},
+                 results={"antigravity:host-adapter": served})
+    parsed = _payload(await co.handle_consult(
+        {"brief": "q", "host_id": "antigravity:host-adapter", "privacy": "cloud_allowed"}))
+    assert parsed["success"] is True
+    assert parsed.get("family") == family
+
+
 @pytest.mark.asyncio
 async def test_failover_with_no_next_host_records_nothing_after_the_last_tried(monkeypatch):
     calls = _thorough_as(monkeypatch, caller=SessionSignals(), available={"claude:host-adapter"},

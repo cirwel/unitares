@@ -87,6 +87,22 @@ contract `3.13.0` on 2026-12-30.
 
 [Walkthrough: clean exit and handoff](https://github.com/cirwel/unitares/blob/master/docs/guides/AGENT_SESSION_WALKTHROUGH.md)
 
+## Primary Workflow Names
+
+Use the workflow name for each task. The last column shows which tool handles
+the call. On the default surface, call `update_finding` through `use_tool`.
+
+| Task | Primary workflow tool | Raw implementation tool |
+|---|---|---|
+| Start a fresh process identity | `start_session(force_new=true, ...)` | `onboard` |
+| Report a milestone | `sync_state(response_text=..., complexity=...)` | `process_agent_update` |
+| Check your working state | `check_working_state(client_session_id=...)` | `get_governance_metrics` |
+| Search shared knowledge | `search_shared_memory(query=...)` | `knowledge(action="search")` |
+| Record an outcome | `record_result(...)` | `outcome_event` |
+| Ask for a structured review | `request_review(issue_description=...)` | `dialectic(action="request")` |
+| Store a durable finding | `store_finding(summary=..., discovery_type=...)` | `knowledge(action="store")` |
+| Update a durable finding | `update_finding(discovery_id=..., ...)` | `knowledge(action="update")` |
+
 ## Starting a Session
 
 If your host harness already bound this process (session-start notice or
@@ -281,4 +297,4 @@ Load locally from `references/` or remotely via `use_tool(tool_name="skills", ar
 |---|---|---|
 | `references/checkpoints-and-envelopes.md` | `skills(name="governance-lifecycle", reference="checkpoints-and-envelopes.md")` | `response_shape`, `raw_governance_hint`, `episode_fork_kind`, `idempotent_replay`, `unconfirmed` receipts, `epistemic_class`, `PREDICTION_REUSE_CONFLICT`, `calibration_excluded`/`calibration_admission`, `review_suggested` |
 | `references/identity-and-recovery.md` | `skills(name="governance-lifecycle", reference="identity-and-recovery.md")` | Identity/lineage refusals, `rebind_refused`, `credentials_withheld`, expired `continuity_token`, pause expiry, `legacy_unbound_session`, `self_recovery` blockers / `risk_authority` |
-| `references/tools-and-envelopes.md` | `skills(name="governance-lifecycle", reference="tools-and-envelopes.md")` | Omitted-tool discovery, workflow-to-raw mapping, `essential`/`common`/`advanced` tiers, unauthenticated diagnostics, `consult` vs `dialectic`, `check_working_state` `unbound`, `knowledge_changes` |
+| `references/tools-and-envelopes.md` | `skills(name="governance-lifecycle", reference="tools-and-envelopes.md")` | Omitted-tool discovery, `essential`/`common`/`advanced` tiers, unauthenticated diagnostics, `consult` vs `dialectic`, `check_working_state` `unbound`, `knowledge_changes` |
