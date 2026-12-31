@@ -23,7 +23,7 @@ from src.agent_metadata_model import agent_metadata
 from src import eisv_instrument
 from src.agent_monitor_state import monitors, save_monitor_state, save_monitor_state_async
 from src.agent_identity_auth import verify_agent_ownership
-from src.agent_metadata_persistence import load_metadata_async, publish_pause_release
+from src.agent_metadata_persistence import CommittedUpdate, load_metadata_async, publish_pause_release
 from src.perf_monitor import record_ms as _perf_record_ms
 from src.loop_rules import LoopWindow, evaluate_loop_rules, to_utc
 from src.mcp_handlers.lifecycle.recovery_policy import read_risk_authority, render_risk
@@ -646,14 +646,18 @@ async def execute_admitted_update_async(
         try:
             from src import agent_storage
             db = agent_storage.get_db()
+            # Freeze exactly what is sent. The registry can be replaced or
+            # receive another update while the count increment is in flight.
+            timestamps = list(meta.recent_update_timestamps) if meta else [now]
+            decisions = list(meta.recent_decisions) if meta else [decision_action]
             new_count = await db.increment_update_count(agent_id, extra_metadata={
-                "recent_update_timestamps": meta.recent_update_timestamps if meta else [now],
-                "recent_decisions": meta.recent_decisions if meta else [decision_action],
+                "recent_update_timestamps": timestamps,
+                "recent_decisions": decisions,
             })
             _perf_record_ms("ode.persist_ms", (time.perf_counter() - _t_persist) * 1000.0)
             if meta is not None:
                 meta = agent_metadata.get(agent_id, meta)
-                meta.total_updates = max(meta.total_updates, new_count)
+                CommittedUpdate(new_count, now, tuple(timestamps), tuple(decisions)).publish(agent_id, meta)
         except Exception as e:
             # Record the failed-persist sample under a distinct key so the
             # success-path series (`ode.persist_ms`) reflects only successful
@@ -725,11 +729,25 @@ async def execute_admitted_update_async(
             # disagreement and refuses rather than minting an active no-op.
             # A refresh can publish while storage is awaited. Its row may
             # already contain this exact pause, even followed by a resume.
-            meta = agent_metadata.get(agent_id, meta)
-            seen = pause_event in (getattr(meta, "lifecycle_events", None) or [])
-            publish = not seen and (
-                meta.status == "active"
-                or (meta.status == "paused" and meta.paused_at in (None, cache_pause_token))
+            current = agent_metadata.get(agent_id, meta)
+            publish = pause_event not in (getattr(current, "lifecycle_events", None) or [])
+            if reused_pause_generation and current is not meta and current.status in ("active", "waiting_input"):
+                # No event with this actuation ID was written for a reused
+                # generation. A replacement could predate the other worker's
+                # pause or follow its release. Resolve that ambiguity once.
+                try:
+                    binding = await agent_storage.read_authoritative_pause_binding(agent_id)
+                    publish = binding.get("status") == "paused" and binding.get("pause_token") == cache_pause_token
+                except Exception as exc:
+                    logger.warning("Cannot confirm reused pause: %s", type(exc).__name__)
+                    publish = False
+                latest = agent_metadata.get(agent_id, current)
+                publish = publish and latest is current
+                current = latest
+            meta = current
+            publish = (
+                publish and meta.status in ("active", "waiting_input", "paused")
+                and meta.paused_at in (None, cache_pause_token)
             )
             if publish:
                 meta_state = getattr(meta, "__dict__", {})

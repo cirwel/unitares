@@ -219,7 +219,9 @@ async def test_refresh_preserves_exact_local_suffix_across_repeated_event_names(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timing", ["before", "during", "later_pause", "already_seen", "after_read"])
+@pytest.mark.parametrize("timing", [
+    "before", "during", "later_pause", "already_seen", "after_read", "split_during", "split_after",
+])
 @pytest.mark.parametrize("outcome", ["expired", "already_active", "repaired_stale_pause_token"])
 async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
     from src import agent_metadata_model as model, agent_metadata_persistence as persistence
@@ -229,17 +231,20 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
     loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
     token = "2026-01-01T00:00:01+00:00"
     pause = {"event": "paused", "timestamp": token}
-    if timing in ("before", "after_read"):
+    after_read = timing in ("after_read", "split_after")
+    if timing == "before" or after_read:
         live.status, live.paused_at = "paused", token
         live.lifecycle_events.append({**pause, "timestamp": "2026-01-01T00:00:01.1+00:00"})
     loaded.status, loaded.paused_at = "paused", token
+    if timing.startswith("split_"):
+        loaded.status = "active"
     loaded.loop_cooldown_until = token
     loaded.lifecycle_events.append(pause)
     cache = {"agent": live}
     expire = AsyncMock(return_value={"applied": True, outcome: True})
 
     async def snapshot():
-        if timing == "after_read":
+        if after_read:
             return {"agent": loaded}
         if timing != "before":
             live.status, live.paused_at = "paused", token
@@ -263,7 +268,7 @@ async def test_refresh_during_pause_expiry(monkeypatch, timing, outcome):
     monkeypatch.setattr("src.agent_storage.expire_pause_if_token", expire)
     monkeypatch.setattr(pause_ttl, "_emit_audit", MagicMock())
     await persistence.load_metadata_async()
-    if timing == "after_read":
+    if after_read:
         assert await pause_ttl.maybe_auto_expire_pause_async("agent", live)
     if timing == "later_pause":
         assert (loaded.status, loaded.paused_at) == ("paused", "another-generation")

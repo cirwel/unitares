@@ -3073,14 +3073,8 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                     logger.info(f"[ONBOARD] Found archived agent {agent_uuid[:8]}... — auto-unarchiving")
                     try:
                         db = get_db()
-                        if not await db.update_agent_fields(agent_uuid, status="active"):
+                        if not await db.reactivate_archived_agent(agent_uuid):
                             raise RuntimeError("Could not reactivate the archived agent")
-                        # S21-b §3: also write core.identities.status. The pre-S21-b
-                        # auto-unarchive only touched core.agents, generating the
-                        # 88-row identity='archived'/agent='active' inversion class
-                        # the reconciler has to clean up. Mirror both surfaces here.
-                        if not await db.update_identity_status(agent_uuid, "active", None):
-                            raise RuntimeError("Could not reactivate the archived identity")
                         from src.agent_metadata_persistence import mirror_status_to_dict
 
                         mirror_status_to_dict(agent_uuid, "active")
@@ -3098,7 +3092,11 @@ async def handle_onboard_v2(arguments: Dict[str, Any]) -> Sequence[TextContent]:
                         logger.info(f"[ONBOARD] Auto-unarchived agent {agent_uuid[:8]}...")
                         _was_archived = True
                     except Exception as e:
-                        logger.warning(f"[ONBOARD] Could not unarchive agent: {e}")
+                        logger.warning("[ONBOARD] Could not unarchive agent: %s", type(e).__name__)
+                        return error_response(
+                            "Could not reactivate the archived identity.",
+                            recovery={"reason": "resume_failed"},
+                        )
                 # If resume=False, archived agent is ignored — fall through to create new
             elif resume:
                 # Explicit resume: reuse existing UUID

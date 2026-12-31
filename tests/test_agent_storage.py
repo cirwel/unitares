@@ -130,6 +130,7 @@ def _mock_transactional_db(*, row, execute_results=()):
     acquire = _AsyncContext(conn)
     db.acquire = MagicMock(return_value=acquire)
     for method_name in (
+        "reactivate_archived_agent",
         "pause_agent_with_token",
         "resume_agent_if_pause_token",
         "expire_pause_if_token",
@@ -405,6 +406,42 @@ class TestGetOrCreateAgent:
 # ---------------------------------------------------------------------------
 
 class TestUpdateAgent:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["update_agent_fields", "update_identity_metadata", "update_identity_status"])
+    async def test_refused_write_never_mirrors_status(self, failure):
+        from src.agent_storage import update_agent
+        db = _mock_db()
+        getattr(db, failure).return_value = False
+        with patch("src.agent_storage.get_db", return_value=db), patch(
+            "src.agent_metadata_persistence.mirror_status_to_dict"
+        ) as mirror:
+            assert await update_agent("agent-1", status="active") is False
+        mirror.assert_not_called()
+        if failure != "update_identity_status":
+            db.update_identity_status.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("results", [(), ("UPDATE 0",), ("UPDATE 1", "UPDATE 0"), ("UPDATE 1", "UPDATE 1")])
+    async def test_reactivation_requires_both_archived_rows(self, results):
+        db, conn, transaction = _mock_transactional_db(
+            row={"id": "agent-1"} if results else None, execute_results=results,
+        )
+        if "UPDATE 0" in results:
+            with pytest.raises(RuntimeError):
+                await db.reactivate_archived_agent("agent-1")
+            assert transaction.exit_exc_type is RuntimeError
+        else:
+            assert await db.reactivate_archived_agent("agent-1") is bool(results)
+            assert transaction.exit_exc_type is None
+        query = conn.fetchrow.await_args.args[0]
+        assert "FOR UPDATE OF a, i" in query
+        assert "a.status = 'archived'" in query and "i.status = 'archived'" in query
+        assert "paused_at" in query
+        assert conn.execute.await_count == len(results)
+        if len(results) == 2:
+            assert "archived_at = NULL" in conn.execute.await_args_list[0].args[0]
+            assert "disabled_at = NULL" in conn.execute.await_args_list[1].args[0]
 
     @pytest.mark.asyncio
     async def test_updates_metadata_and_status(self):

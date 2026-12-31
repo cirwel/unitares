@@ -9,7 +9,7 @@ from typing import Dict, Any, Optional
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from src.agent_metadata_persistence import publish_pause_release
+from src.agent_metadata_persistence import publish_dialectic_release, publish_pause_release
 from src.dialectic_protocol import DialecticSession, Resolution
 from src.dialectic_reviewed_work import read_reviewed_work_authorship
 from src.logging_utils import get_logger
@@ -321,28 +321,12 @@ async def execute_resolution(
                 "status_changed": False,
             }
 
-        durable_conditions = list(resume.get("dialectic_conditions") or [])
-        if meta is None:
-            meta = mcp_server.agent_metadata.get(agent_id)
-        if meta is not None:
-            # Publish only after commit. The locked durable writer owns the
-            # bounded condition list; merging the pre-commit cache here would
-            # resurrect entries that the durable 20-item cap just evicted.
-            meta.dialectic_conditions = durable_conditions
-            cached_pause_token = getattr(meta, "paused_at", None)
-            if (
-                getattr(meta, "status", None) == "paused"
-                and (
-                    not cached_pause_token
-                    or cached_pause_token == expected_pause_token
-                )
-            ):
-                # A tokenless paused cache is a legacy-invalid snapshot that
-                # the durable pause writer repairs. The successful exact-token
-                # CAS above proves that repaired generation was consumed. A
-                # different non-empty cache token may be a newer pause, so it
-                # remains write-held.
-                publish_pause_release(agent_id, meta, expected_pause_token, lifecycle_event)
+        # The durable writer owns the bounded tail. Never merge it with
+        # pre-commit conditions that may have been evicted by the cap.
+        publish_dialectic_release(
+            agent_id, meta, expected_pause_token or "", lifecycle_event,
+            list(resume.get("dialectic_conditions") or []),
+        )
         status_changed = True
     elif meta.status == "paused":
         original_pause = meta.paused_at
@@ -362,7 +346,7 @@ async def execute_resolution(
             paused_at=None,
             append_lifecycle_event=lifecycle_event,
         )
-        status_persisted = await agent_storage.update_agent(
+        status_persisted = runtime_persisted is True and await agent_storage.update_agent(
             agent_id, status="active"
         )
         if runtime_persisted is not True or status_persisted is not True:

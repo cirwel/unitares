@@ -4031,7 +4031,8 @@ class TestHandleOnboardV2:
         assert data.get("agent_id") is not None
 
     @pytest.mark.asyncio
-    async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch):
+    @pytest.mark.parametrize("reactivated", [True, False, RuntimeError("transaction failed")])
+    async def test_onboard_auto_unarchives_agent(self, patch_onboard_deps, mock_db, mock_redis, mock_raw_redis, monkeypatch, reactivated):
         """onboard() auto-unarchives an archived agent and sets auto_resumed flag."""
         from src import agent_metadata_persistence as persistence
         from src.mcp_handlers.identity.handlers import handle_onboard_v2
@@ -4043,7 +4044,7 @@ class TestHandleOnboardV2:
         monkeypatch.setattr(persistence, "agent_metadata", patch_onboard_deps.agent_metadata)
         refresh = persistence._Refresh({test_uuid: persistence._Lifecycle.capture(archived)})
         monkeypatch.setattr(persistence, "_refresh_changes", {object(): refresh})
-        mock_db.update_identity_status.return_value = True
+        mock_db.reactivate_archived_agent = AsyncMock(side_effect=[reactivated])
         mock_redis.get.return_value = {
             "agent_id": test_uuid,
             "display_agent_id": "Claude_20260207",
@@ -4053,18 +4054,22 @@ class TestHandleOnboardV2:
             identity_id="i1", metadata={}, status="archived"
         )
         mock_db.get_agent_label.return_value = "ArchivedAgent"
-        mock_db.update_agent_fields.return_value = True
 
         result = await handle_onboard_v2({"client_session_id": "onboard-archived", "resume": True})
         data = parse_result(result)
 
+        mock_db.reactivate_archived_agent.assert_awaited_once_with(test_uuid)
+        if reactivated is not True:
+            assert data["success"] is False
+            assert "reactivate" in data["error"]
+            assert refresh.mirrored == {}
+            assert (archived.status, archived.archived_at) == ("archived", "earlier")
+            return
         assert data["success"] is True
         assert data["is_new"] is False
         assert data.get("auto_resumed") is True
         assert data.get("previous_status") == "archived"
         assert "reactivated" in data.get("welcome", "").lower()
-        # Verify DB update was called
-        mock_db.update_agent_fields.assert_called_with(test_uuid, status="active")
         assert refresh.mirrored[test_uuid][0] == "active"
         assert (archived.status, archived.archived_at) == ("active", None)
 

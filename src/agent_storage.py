@@ -271,7 +271,7 @@ async def update_agent(
 
     # Update core.agents
     if hasattr(db, "update_agent_fields"):
-        await db.update_agent_fields(
+        if not await db.update_agent_fields(
             agent_id=agent_id,
             status=status,
             purpose=purpose,
@@ -279,7 +279,8 @@ async def update_agent(
             tags=tags,
             parent_agent_id=parent_agent_id,
             spawn_reason=spawn_reason,
-        )
+        ):
+            return False
 
     # Update core.identities metadata
     metadata_updates = {}
@@ -292,12 +293,14 @@ async def update_agent(
     metadata_updates["updated_at"] = datetime.now(timezone.utc).isoformat()
 
     if metadata_updates:
-        await db.update_identity_metadata(agent_id, metadata_updates, merge=True)
+        if not await db.update_identity_metadata(agent_id, metadata_updates, merge=True):
+            return False
 
     # Update status if provided
     if status is not None:
         disabled_at = datetime.now(timezone.utc) if status in ("archived", "deleted") else None
-        await db.update_identity_status(agent_id, status, disabled_at)
+        if not await db.update_identity_status(agent_id, status, disabled_at):
+            return False
         # S21-b §3: mirror PG status into the in-memory dict so the auth
         # check doesn't return stale-positive (live verification's 67-row
         # active/archived inversion class).

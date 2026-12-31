@@ -252,6 +252,38 @@ class IdentityMixin:
             )
             return [self._row_to_identity(r) for r in rows]
 
+    async def reactivate_archived_agent(self, agent_id: str) -> bool:
+        """Reactivate both status copies only while the proved archive still holds."""
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT a.id FROM core.agents a
+                    JOIN core.identities i ON i.agent_id = a.id
+                    WHERE a.id = $1 AND a.status = 'archived' AND i.status = 'archived'
+                      AND i.metadata->>'paused_at' IS NULL
+                    FOR UPDATE OF a, i
+                    """,
+                    agent_id,
+                )
+                if row is None:
+                    return False
+                agent = await conn.execute(
+                    """UPDATE core.agents SET status = 'active', archived_at = NULL, updated_at = now()
+                       WHERE id = $1 AND status = 'archived'""",
+                    agent_id,
+                )
+                if agent != "UPDATE 1":
+                    raise RuntimeError("Archived agent reactivation failed")
+                identity = await conn.execute(
+                    """UPDATE core.identities SET status = 'active', disabled_at = NULL, updated_at = now()
+                       WHERE agent_id = $1 AND status = 'archived'""",
+                    agent_id,
+                )
+                if identity != "UPDATE 1":
+                    raise RuntimeError("Archived identity reactivation failed")
+        return True
+
     async def update_identity_status(
         self,
         agent_id: str,
