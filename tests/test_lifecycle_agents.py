@@ -2495,6 +2495,29 @@ class TestGetAgentMetadataEdgeCases:
         assert mock_cache.set.await_args.args[0] == "agent-uuid-123"
 
     @pytest.mark.asyncio
+    async def test_get_metadata_invalidates_fill_that_raced_completion(self, server):
+        from src.mcp_handlers.lifecycle.handlers import handle_get_agent_metadata
+
+        agent_id = "agent-uuid-123"
+        live = make_agent_meta(status="active")
+        server.agent_metadata = {agent_id: live}
+        server.monitors = {}
+        cache = AsyncMock()
+        redis = {}
+
+        async def delayed_set(key, payload, ttl):
+            live.status = "waiting_input"
+            await cache.invalidate(key)
+            redis[key] = payload
+
+        cache.set.side_effect = delayed_set
+        cache.invalidate.side_effect = lambda key: redis.pop(key, None)
+        with patch_lifecycle_server(server), patch("src.cache.get_metadata_cache", return_value=cache):
+            await handle_get_agent_metadata({"target_agent": agent_id})
+        cache.set.assert_awaited_once()
+        assert agent_id not in redis
+
+    @pytest.mark.asyncio
     async def test_get_metadata_live_record_installed_during_cache_read_wins(self, server):
         """A live record that appears while the cache read is awaited must win:
         the stale snapshot is neither returned nor written over it.

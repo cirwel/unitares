@@ -1259,10 +1259,14 @@ class TestMarkResponseComplete:
             mock_storage.transition_response_state = AsyncMock(return_value="active")
 
             from src.mcp_handlers.lifecycle.handlers import handle_mark_response_complete
-            result = await handle_mark_response_complete({"summary": "Done with tests"})
+            await handle_mark_response_complete({"summary": "Done with tests"})
 
+            mock_storage.transition_response_state.assert_awaited_once()
+            event = mock_storage.transition_response_state.await_args.kwargs["lifecycle_event"]
+            assert event["reason"] == "Done with tests"
+            assert event["timestamp"] == meta.last_response_at
             meta.add_lifecycle_event.assert_called_once_with(
-                "response_completed", "Done with tests"
+                "response_completed", "Done with tests", timestamp=event["timestamp"]
             )
 
     @pytest.mark.asyncio

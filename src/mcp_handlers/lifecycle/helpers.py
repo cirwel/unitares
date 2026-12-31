@@ -220,7 +220,7 @@ async def _resume_with_persistence(
                 meta.response_completed = False
             meta.paused_at = None
             clear_loop_detector_state(meta)
-            meta.add_lifecycle_event(event_name, reason)
+            meta.add_lifecycle_event(event_name, reason, timestamp=event_entry["timestamp"])
     await _invalidate_agent_cache(cache_agent_id or agent_uuid)
     return previous, None
 

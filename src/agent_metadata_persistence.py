@@ -11,10 +11,12 @@ import json
 import time
 import fcntl
 import asyncio
+from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime, timezone
 
 from src.logging_utils import get_logger
+from src.loop_rules import to_utc
 from src.agent_metadata_model import (
     project_root,
     AgentMetadata,
@@ -202,6 +204,7 @@ async def load_agent_metadata_from_postgres(agent_id: str) -> Optional[AgentMeta
                 meta.trust_tier_num = tier_info.get("tier", 0)
     except Exception as e:
         logger.debug(f"Trust tier load skipped for {agent_id[:8]}...: {e}")
+    observe_metadata_fill(agent_id, meta)
     return meta
 
 
@@ -314,6 +317,23 @@ async def _load_metadata_from_postgres_async() -> dict:
     return result
 
 
+async def cache_current_metadata(cache, registry, agent_id: str, meta: AgentMetadata) -> bool:
+    """Fill Redis only while this record is current, including across the SET."""
+    if registry.get(agent_id) is not meta or meta.status == "deleted":
+        return False
+    payload = meta.to_dict()
+    try:
+        written = await asyncio.wait_for(cache.set(agent_id, payload, ttl=300), timeout=1.0)
+    finally:
+        # A delayed SET can land after a transition's invalidation.
+        stale = registry.get(agent_id) is not meta or any(
+            getattr(meta, key) != value for key, value in payload.items()
+        )
+        if stale:
+            await asyncio.wait_for(cache.invalidate(agent_id), timeout=1.0)
+    return written and not stale
+
+
 async def _hydrate_metadata_cache_async(snapshot: dict) -> None:
     """Fire-and-forget redis cache hydration after the in-memory dict is
     populated. Sequential `await metadata_cache.set` for ~3000 agents was
@@ -330,20 +350,9 @@ async def _hydrate_metadata_cache_async(snapshot: dict) -> None:
         return
     set_count = 0
     for agent_id, meta in snapshot.items():
-        if agent_metadata.get(agent_id) is not meta or meta.status == "deleted":
-            continue
         try:
-            payload = meta.to_dict()
-            try:
-                await asyncio.wait_for(metadata_cache.set(agent_id, payload, ttl=300), timeout=1.0)
-            finally:
-                # A delayed SET can land after a transition's invalidation.
-                # Prefer a cache miss to keeping that stale snapshot for its TTL.
-                if agent_metadata.get(agent_id) is not meta or any(
-                    getattr(meta, key) != value for key, value in payload.items()
-                ):
-                    await asyncio.wait_for(metadata_cache.invalidate(agent_id), timeout=1.0)
-            set_count += 1
+            if await cache_current_metadata(metadata_cache, agent_metadata, agent_id, meta):
+                set_count += 1
         except Exception as e:
             logger.debug(f"Failed to cache metadata for {agent_id[:8]}...: {e}")
     if set_count:
@@ -423,14 +432,68 @@ def _acquire_metadata_read_lock(timeout: float = 2.0) -> tuple[int, bool]:
     return lock_fd, lock_acquired
 
 
-# Each bulk read needs only the response commits that overlap it. Keep the
-# exact event stored by PostgreSQL: add_lifecycle_event stamps its own time.
 _Transition = tuple[str, str | None]
-_ResponseChanges = dict[str, list[tuple[dict, _Transition]]]
-_refresh_changes: dict[object, _ResponseChanges] = {}
+_Change = tuple[dict, _Transition]
 
 
-def _predates_response(meta: AgentMetadata, changes: list[tuple[dict, _Transition]]) -> bool:
+@dataclass(frozen=True)
+class _Lifecycle:
+    """Value snapshot of the mutable fields a registry read can race."""
+
+    status: str
+    paused_at: str | None
+    archived_at: str | None
+    loop: tuple
+    last_event: dict | None
+
+    @classmethod
+    def capture(cls, meta: AgentMetadata) -> _Lifecycle:
+        events = getattr(meta, "lifecycle_events", None)
+        return cls(
+            getattr(meta, "status", "active"), getattr(meta, "paused_at", None),
+            getattr(meta, "archived_at", None),
+            (
+                getattr(meta, "loop_detected_at", None), getattr(meta, "loop_cooldown_until", None),
+                tuple(getattr(meta, "recent_update_timestamps", None) or ()),
+                tuple(getattr(meta, "recent_decisions", None) or ()),
+            ),
+            events[-1] if events else None,
+        )
+
+
+@dataclass
+class _Refresh:
+    before: dict[str, _Lifecycle]
+    responses: dict[str, list[_Change]] = field(default_factory=dict)
+
+
+_refresh_changes: dict[object, _Refresh] = {}
+
+
+def observe_metadata_fill(agent_id: str, meta: AgentMetadata) -> None:
+    """An individual cache fill during a cold load is a baseline, not a mutation."""
+    for refresh in list(_refresh_changes.values()):
+        if agent_id not in refresh.before:
+            refresh.before[agent_id] = _Lifecycle.capture(meta)
+
+
+def _time(value: str | None) -> datetime | None:
+    try:
+        return to_utc(value) if value else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None  # Legacy events can lack a comparable timestamp.
+
+
+def _keep_recovery(target: AgentMetadata, source: AgentMetadata) -> None:
+    """Recovery grace starts at the most recent attempt, independently of resume."""
+    attempt = getattr(source, "recovery_attempt_at", None)
+    if attempt and attempt != getattr(target, "recovery_attempt_at", None):
+        old, new = _time(getattr(target, "recovery_attempt_at", None)), _time(attempt)
+        if new and (not old or new > old):
+            target.recovery_attempt_at = attempt
+
+
+def _predates_response(meta: AgentMetadata, changes: list[_Change]) -> bool:
     """Never supersede a recorded commit or a hold the transition did not consume."""
     if changes[-1][0] in meta.lifecycle_events:
         return False
@@ -444,79 +507,99 @@ def response_cache_target(
 ) -> AgentMetadata | None:
     """After commit, publish to the current object even if a bulk read replaced it."""
     change = (event, transition)
-    for changes in list(_refresh_changes.values()):
-        changes.setdefault(agent_id, []).append(change)
     current = agent_metadata.get(agent_id, original)
+    observe_metadata_fill(agent_id, current)
+    for refresh in list(_refresh_changes.values()):
+        refresh.responses.setdefault(agent_id, []).append(change)
+    if current is not original:
+        _keep_recovery(current, original)
     if current is original or _predates_response(current, [change]):
         return current
     return None
 
 
-def _loop_state(meta: AgentMetadata) -> tuple:
-    """Take a value snapshot: a check-in appends to the history lists in place."""
-    return (
-        getattr(meta, "loop_detected_at", None), getattr(meta, "loop_cooldown_until", None),
-        tuple(getattr(meta, "recent_update_timestamps", None) or ()),
-        tuple(getattr(meta, "recent_decisions", None) or ()),
-    )
+def _after(events: list[dict], marker: dict | None) -> list[dict]:
+    """A bounded log can roll over. Match the exact event, including its timestamp."""
+    for i in range(len(events) - 1, -1, -1):
+        if events[i] == marker:
+            return events[i + 1:]
+    return events
 
 
-def _merge_response_changes(
-    result: dict[str, AgentMetadata], changed: _ResponseChanges, before: dict[str, tuple],
+def _merge_lifecycle(
+    loaded: AgentMetadata, live: AgentMetadata, before: _Lifecycle, changes: list[_Change],
 ) -> None:
-    for agent_id, changes in changed.items():
-        loaded = result.get(agent_id)
-        live = agent_metadata.get(agent_id)
-        if loaded is None or live is None:
-            continue
+    _keep_recovery(loaded, live)
+    now = _Lifecycle.capture(live)
+    if not changes and now == before:
+        return
 
-        # A page can include some or all of our commits. Replay only the
-        # missing suffix, using the exact timestamps written by PostgreSQL.
-        pending = changes
-        for i in range(len(changes) - 1, -1, -1):
-            if changes[i][0] in loaded.lifecycle_events:
-                pending = changes[i + 1:]
+    # PostgreSQL may already include a prefix of the commits. A later durable
+    # resume takes precedence over earlier local holds and detector updates.
+    pending = changes
+    marker = before.last_event
+    for i in range(len(changes) - 1, -1, -1):
+        if changes[i][0] in loaded.lifecycle_events:
+            marker = changes[i][0]
+            pending = changes[i + 1:]
+            break
+    if pending and not _predates_response(loaded, pending):
+        return
+    if not pending and (loaded.status not in ("active", "waiting_input") or loaded.paused_at is not None):
+        if changes or (loaded.status, loaded.paused_at) != (before.status, before.paused_at):
+            return
+
+    durable = _after(loaded.lifecycle_events, marker)
+    cutoff = _time(durable[-1].get("timestamp")) if durable else None
+    local = _after(live.lifecycle_events, marker)
+    if not pending and durable:
+        # A shared event establishes ordering without relying on wall clocks.
+        for event in reversed(durable):
+            if event in local:
+                local = _after(local, event)
                 break
-        if pending and not _predates_response(loaded, pending):
-            continue
-        if not pending and (loaded.status not in ("active", "waiting_input") or loaded.paused_at is not None):
-            continue
+        if cutoff:
+            local = [e for e in local if (_time(e.get("timestamp")) or cutoff) > cutoff]
 
-        # Seeing a response commit does not rule out a subsequent local hold.
-        held = live.status in ("paused", "archived", "deleted") or live.paused_at is not None
-        if pending or held:
-            loaded.status = live.status
-            loaded.paused_at = live.paused_at
-            loaded.archived_at = live.archived_at
+    # Order each field by its own evidence. A newer informational event
+    # (e.g. stuck_detected) says nothing about the age of a pause or cooldown.
+    status_changed = (now.status, now.paused_at, now.archived_at) != (
+        before.status, before.paused_at, before.archived_at,
+    )
+    hold = _time(now.paused_at if now.status == "paused" else now.archived_at)
+    newer_hold = hold and cutoff and hold > cutoff
+    # Deletion records its time on the event alone.
+    deleted = now.status == "deleted" and any(e.get("event") == "deleted" for e in local)
+    if pending or (status_changed and (not durable or newer_hold or deleted)):
+        loaded.status = live.status
+        loaded.paused_at = live.paused_at
+        loaded.archived_at = live.archived_at
+        if pending:
             loaded.response_completed = live.response_completed
-        for event, target in pending:
-            if target[0] == "complete":
-                loaded.last_response_at = event["timestamp"]
+
+    reset = any(target[0] != "complete" for _, target in pending)
+    if reset or now.loop != before.loop:
+        detected, cooldown, timestamps, decisions = now.loop
+        updates = getattr(loaded, "recent_update_timestamps", None)
+        latest = _time(updates[-1]) if updates else None
+        local_update = _time(timestamps[-1]) if timestamps else _time(detected)
+        newer_update = local_update and (not cutoff or local_update > cutoff) and (
+            not latest or local_update > latest
+        )
+        if reset or (not durable and not latest) or newer_update:
+            loaded.loop_detected_at, loaded.loop_cooldown_until = detected, cooldown
+            loaded.recent_update_timestamps = list(timestamps)
+            loaded.recent_decisions = list(decisions)
+
+    for event, target in pending:
+        if target[0] == "complete":
+            loaded.last_response_at = event["timestamp"]
+        if event not in local:
             loaded.lifecycle_events.append(event)
-
-        # A completion does not reset loop state. Keep new local check-ins
-        # but let the registry refresh an unchanged, potentially stale cache.
-        loop = _loop_state(live)
-        # A reset already present in a later page must not erase a subsequent
-        # check-in on that page. Pending resets are applied separately below.
-        loop_changed = any(loop) and loop != before.get(agent_id)
-        if loop_changed or any(target[0] != "complete" for _, target in pending):
-            loaded.loop_detected_at, loaded.loop_cooldown_until = loop[:2]
-            loaded.recent_update_timestamps = list(loop[2])
-            loaded.recent_decisions = list(loop[3])
-
-        if held or loop_changed:
-            # Local events after publication have no entry in the response
-            # journal. Keep them without duplicating the local response stamp.
-            last_response = changes[-1][0]["event"]
-            tail = []
-            for event in reversed(live.lifecycle_events):
-                if event.get("event") == last_response:
-                    break
-                if event.get("event") in (live.status, "loop_detected") and event not in loaded.lifecycle_events:
-                    tail.append(event)
-            loaded.lifecycle_events.extend(reversed(tail))
-        loaded.lifecycle_events = loaded.lifecycle_events[-AgentMetadata.MAX_LIFECYCLE_EVENTS:]
+    for event in local:
+        if event not in loaded.lifecycle_events:
+            loaded.lifecycle_events.append(event)
+    loaded.lifecycle_events = loaded.lifecycle_events[-AgentMetadata.MAX_LIFECYCLE_EVENTS:]
 
 
 async def load_metadata_async(force: bool = False) -> None:
@@ -531,15 +614,19 @@ async def load_metadata_async(force: bool = False) -> None:
         return
 
     try:
-        cached_before = {key: _loop_state(meta) for key, meta in list(agent_metadata.items())}
-        refresh = object()
-        changed = _refresh_changes[refresh] = {}
+        refresh = _Refresh({key: _Lifecycle.capture(meta) for key, meta in list(agent_metadata.items())})
+        cached_before = set(refresh.before)
+        token = object()
+        _refresh_changes[token] = refresh
         try:
             result = await _load_metadata_from_postgres_async()
         finally:
-            del _refresh_changes[refresh]
+            del _refresh_changes[token]
         # Merge once, before publishing to both the process and Redis.
-        _merge_response_changes(result, changed, cached_before)
+        for agent_id, before in list(refresh.before.items()):
+            live, loaded = agent_metadata.get(agent_id), result.get(agent_id)
+            if live is not None and loaded is not None:
+                _merge_lifecycle(loaded, live, before, refresh.responses.get(agent_id, []))
         # An entry that appeared while the read was in flight and is absent
         # from its result is newer than the snapshot: an identity minted
         # meanwhile, or one a check-in read individually on a cache miss.
@@ -694,6 +781,7 @@ def get_or_create_metadata(
         if emit_lifecycle_created:
             metadata.add_lifecycle_event("created")
 
+        observe_metadata_fill(agent_id, metadata)
         agent_metadata[agent_id] = metadata
 
         if emit_lifecycle_created:
@@ -781,6 +869,7 @@ def register_minted_agent_in_dict(
         node_index=node_index,
         api_key=api_key,
     )
+    observe_metadata_fill(agent_uuid, agent_metadata[agent_uuid])
     return True
 
 

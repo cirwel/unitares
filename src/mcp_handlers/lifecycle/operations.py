@@ -210,7 +210,7 @@ async def handle_mark_response_complete(arguments: Dict[str, Any]) -> Sequence[T
             meta.status = "waiting_input"
             meta.last_response_at = now_iso
             meta.response_completed = True
-            meta.add_lifecycle_event("response_completed", event_details)
+            meta.add_lifecycle_event("response_completed", event_details, timestamp=now_iso)
     await _invalidate_agent_cache(agent_uuid)
 
     # MAINTENANCE PROMPT: Surface open discoveries from this session

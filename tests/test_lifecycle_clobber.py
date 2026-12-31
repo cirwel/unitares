@@ -213,6 +213,48 @@ class TestMarkResponseCompletePersistsRuntimeState:
         assert cache[AGENT_ID].paused_at == (None if token == "old" else token)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("during_commit", [True, False])
+    async def test_recovery_stamp_survives_overlapping_refresh(self, monkeypatch, during_commit):
+        from src import agent_metadata_model as model, agent_metadata_persistence as persistence
+        from src.mcp_handlers.lifecycle.helpers import _resume_with_persistence
+
+        live = make_agent_meta(status="waiting_input", recovery_attempt_at=None)
+        loaded = make_agent_meta(status="waiting_input", recovery_attempt_at=None)
+        cache = {AGENT_ID: live}
+        stamp = "2026-12-31T00:00:00+00:00"
+
+        async def commit(*args, **kwargs):
+            if during_commit:
+                await persistence.load_metadata_async()
+            return "waiting_input"
+
+        async def recover():
+            live.recovery_attempt_at = stamp
+            previous, error = await _resume_with_persistence(
+                live, agent_uuid=AGENT_ID, event_name="resumed", reason="recovery",
+                target=("recover", None), error_response_id=AGENT_ID, error_action="resume",
+                storage_module=MagicMock(transition_response_state=commit),
+            )
+            assert previous == "waiting_input" and error is None
+
+        async def snapshot():
+            if not during_commit:
+                await recover()
+            return {AGENT_ID: loaded}
+
+        monkeypatch.setattr(model, "_metadata_loaded", False)
+        monkeypatch.setattr(persistence, "agent_metadata", cache)
+        monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+        monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+        with patch("src.mcp_handlers.lifecycle.helpers._invalidate_agent_cache", AsyncMock()):
+            if during_commit:
+                await recover()
+            else:
+                await persistence.load_metadata_async()
+        assert cache[AGENT_ID].status == "active"
+        assert cache[AGENT_ID].recovery_attempt_at == stamp
+
+    @pytest.mark.asyncio
     async def test_later_snapshot_with_the_committed_event_wins(self, monkeypatch):
         from src import agent_metadata_model as model, agent_metadata_persistence as persistence
 

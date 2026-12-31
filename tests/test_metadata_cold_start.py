@@ -50,7 +50,7 @@ def _fake_identity(agent_id: str) -> SimpleNamespace:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["paused", "archived", "deleted", "loop"])
-@pytest.mark.parametrize("saw_commit", [False, True])
+@pytest.mark.parametrize("saw_commit", [False, True, None], ids=["pending", "seen", "no-response"])
 async def test_refresh_preserves_later_local_changes(monkeypatch, change, saw_commit):
     from src import agent_metadata_model as model, agent_metadata_persistence as persistence
 
@@ -58,13 +58,17 @@ async def test_refresh_preserves_later_local_changes(monkeypatch, change, saw_co
     live = persistence._metadata_from_agent_record(_fake_agent_row(agent_id), "now")
     loaded = persistence._metadata_from_agent_record(_fake_agent_row(agent_id), "now")
     cache = {agent_id: live}
-    event = {"event": "response_completed", "timestamp": "first"}
+    if change == "deleted":
+        # Deletion has an event but no deleted_at field on AgentMetadata.
+        loaded.lifecycle_events.append({"event": "resumed", "timestamp": "2026-12-31T00:00:00+00:00"})
+    event = {"event": "response_completed", "timestamp": "2026-12-31T00:00:01+00:00"}
     hydrate = AsyncMock()
 
     async def snapshot():
-        persistence.response_cache_target(agent_id, live, event, ("complete", None))
-        live.status, live.response_completed = "waiting_input", True
-        live.lifecycle_events.append(event)
+        if saw_commit is not None:
+            persistence.response_cache_target(agent_id, live, event, ("complete", None))
+            live.status, live.response_completed = "waiting_input", True
+            live.lifecycle_events.append(event)
         if saw_commit:
             loaded.status, loaded.response_completed = "waiting_input", True
             loaded.lifecycle_events.append(event)
@@ -76,7 +80,10 @@ async def test_refresh_preserves_later_local_changes(monkeypatch, change, saw_co
             live.status = change
             live.paused_at = "second" if change == "paused" else None
             live.archived_at = "second" if change == "archived" else None
-        live.lifecycle_events.append({"event": "loop_detected" if change == "loop" else change, "timestamp": "second"})
+        live.lifecycle_events.append({
+            "event": "loop_detected" if change == "loop" else change,
+            "timestamp": "2026-12-31T00:00:02+00:00",
+        })
         return {agent_id: loaded}
 
     monkeypatch.setattr(model, "_metadata_loaded", False)
@@ -98,23 +105,38 @@ async def test_refresh_preserves_later_local_changes(monkeypatch, change, saw_co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("before", [None, "old"])
-async def test_resume_keeps_durable_history_and_last_response(monkeypatch, before):
+@pytest.mark.parametrize("case", ["cold", "warm", "pause", "newer_local_pause", "unrelated_event"])
+async def test_refresh_respects_a_later_durable_resume(monkeypatch, case):
     from src import agent_metadata_model as model, agent_metadata_persistence as persistence
 
     live = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
-    live.last_response_at = before
     loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
-    loaded.status, loaded.last_response_at, loaded.response_completed = "waiting_input", "new", True
-    completion = {"event": "response_completed", "timestamp": "new"}
-    resume = {"event": "resumed", "timestamp": "commit"}
-    history = [{"event": "check_in", "timestamp": i} for i in range(model.AgentMetadata.MAX_LIFECYCLE_EVENTS)]
-    loaded.lifecycle_events = history[1:] + [completion]
-    cache = {"agent": live}
+    cache = {} if case == "cold" else {"agent": live}
+
+    def at(second):
+        return f"2026-12-31T00:00:0{second}+00:00"
+
+    complete = {"event": "response_completed", "timestamp": at(2)}
+    resume = {"event": "resumed", "timestamp": at(4)}
+    pause = {"event": "paused", "timestamp": at(5 if case == "newer_local_pause" else 3)}
+    paused = case in ("pause", "unrelated_event")
+    durable = [complete, *([pause] if paused else []), resume]
+    extra = [{"event": "stuck_detected", "timestamp": at(6)}] if case == "unrelated_event" else []
+    loaded.lifecycle_events = durable.copy()
+    loaded.add_recent_update(at(4), "proceed")
 
     async def snapshot():
-        persistence.response_cache_target("agent", live, resume, ("resume", None))
-        live.lifecycle_events.append({"event": "resumed", "timestamp": "local"})
+        if case in ("cold", "warm", "unrelated_event"):
+            live.add_recent_update(at(1), "guide")
+            live.loop_detected_at, live.loop_cooldown_until = at(1), at(9)
+        cache["agent"] = live
+        persistence.response_cache_target("agent", live, complete, ("complete", None))
+        live.status, live.response_completed = "waiting_input", True
+        live.lifecycle_events.append(complete)
+        if paused or case == "newer_local_pause":
+            live.status, live.paused_at = "paused", pause["timestamp"]
+            live.lifecycle_events.append(pause)
+        live.lifecycle_events.extend(extra)
         return {"agent": loaded}
 
     monkeypatch.setattr(model, "_metadata_loaded", False)
@@ -122,6 +144,76 @@ async def test_resume_keeps_durable_history_and_last_response(monkeypatch, befor
     monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
     monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
     await persistence.load_metadata_async()
+    current = cache["agent"]
+    later_pause = case == "newer_local_pause"
+    assert current.status == ("paused" if later_pause else "active")
+    assert current.paused_at == (at(5) if later_pause else None)
+    assert current.lifecycle_events == durable + ([pause] if later_pause else []) + extra
+    assert current.recent_update_timestamps == [at(4)]
+    assert current.recent_decisions == ["proceed"]
+    assert current.loop_detected_at is current.loop_cooldown_until is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_exact_local_suffix_across_repeated_event_names(monkeypatch):
+    from src import agent_metadata_model as model, agent_metadata_persistence as persistence
+
+    live = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    cache = {"agent": live}
+    live.lifecycle_events = [{"event": "old", "timestamp": "before"}]
+    resume = {"event": "resumed", "timestamp": "first"}
+    tail = [{"event": name, "timestamp": str(index)} for index, name in enumerate(
+        ("stuck_detected", "resumed", "safety_net_resumed", "pause_auto_expired")
+    )]
+
+    async def snapshot():
+        persistence.response_cache_target("agent", live, resume, ("resume", None))
+        live.lifecycle_events.extend([resume, *tail])
+        return {"agent": loaded}
+
+    monkeypatch.setattr(model, "_metadata_loaded", False)
+    monkeypatch.setattr(persistence, "agent_metadata", cache)
+    monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+    monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+    await persistence.load_metadata_async()
+    assert cache["agent"].lifecycle_events == [resume, *tail]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", [None, "old"])
+async def test_resume_keeps_durable_history_and_last_response(monkeypatch, before):
+    from src import agent_metadata_model as model, agent_metadata_persistence as persistence
+    from src.mcp_handlers.lifecycle import helpers
+
+    live = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    live.last_response_at = before
+    loaded = persistence._metadata_from_agent_record(_fake_agent_row("agent"), "now")
+    loaded.status, loaded.last_response_at, loaded.response_completed = "waiting_input", "new", True
+    completion = {"event": "response_completed", "timestamp": "new"}
+    storage = MagicMock(transition_response_state=AsyncMock(return_value="waiting_input"))
+    history = [{"event": "check_in", "timestamp": i} for i in range(model.AgentMetadata.MAX_LIFECYCLE_EVENTS)]
+    loaded.lifecycle_events = history[1:] + [completion]
+    cache = {"agent": live}
+
+    async def snapshot():
+        previous, error = await helpers._resume_with_persistence(
+            live, agent_uuid="agent", event_name="resumed", reason="user requested",
+            target=("resume", None), error_response_id="agent", error_action="resume",
+            storage_module=storage,
+        )
+        assert previous == "waiting_input" and error is None
+        return {"agent": loaded}
+
+    monkeypatch.setattr(model, "_metadata_loaded", False)
+    monkeypatch.setattr(persistence, "agent_metadata", cache)
+    monkeypatch.setattr(persistence, "_load_metadata_from_postgres_async", snapshot)
+    monkeypatch.setattr(persistence, "_hydrate_metadata_cache_async", AsyncMock())
+    monkeypatch.setattr(helpers, "_invalidate_agent_cache", AsyncMock())
+    monkeypatch.setattr(model, "_emit_lifecycle_event", MagicMock())
+    await persistence.load_metadata_async()
+    resume = storage.transition_response_state.await_args.kwargs["lifecycle_event"]
+    assert live.lifecycle_events == [resume]
     assert cache["agent"].status == "active"
     assert cache["agent"].last_response_at == "new"
     assert cache["agent"].lifecycle_events == history[2:] + [completion, resume]

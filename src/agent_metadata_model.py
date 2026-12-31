@@ -299,9 +299,10 @@ class AgentMetadata:
         reason: str = None,
         *,
         actuation_id: str | None = None,
+        timestamp: str | None = None,
     ):
-        """Add a lifecycle event with timestamp. Broadcasts via event bus."""
-        ts = datetime.now(timezone.utc).isoformat()
+        """Use the committed event timestamp when publishing a durable transition."""
+        ts = timestamp or datetime.now(timezone.utc).isoformat()
         entry = {
             "event": event,
             "timestamp": ts,
